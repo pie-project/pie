@@ -1460,6 +1460,7 @@ fn fires_refused_together_for_room_that_stands_go_again_one_by_one() {
 }
 
 /// The engine refuses `requests`, fired together, with `why`, for `placement`.
+#[allow(clippy::vec_box, reason = "as the queues hold them")]
 fn refused(
     requests: Vec<Box<PendingRequest>>,
     why: &str,

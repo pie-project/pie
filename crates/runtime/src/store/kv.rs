@@ -163,12 +163,6 @@ pub struct KvStore {
     reclaimable: std::cell::Cell<Option<(Instant, std::time::Duration, u32)>>,
     /// Pages came idle or were set aside since that count.
     idle_moved: std::cell::Cell<bool>,
-    /// The same for idle cache below the device: see
-    /// [`Self::below_device_cache_pages`].
-    #[allow(clippy::type_complexity)]
-    /// The same for what of it the retention keys let go, and the keys'
-    /// revision it was read under: see [`Self::droppable_below_device`].
-    #[allow(clippy::type_complexity)]
     /// The reclaim order the last reclaim left: see [`Self::kept_order`].
     order: Option<KeptOrder>,
     /// The owners (an entry of none, by its id) whose entries joined or left

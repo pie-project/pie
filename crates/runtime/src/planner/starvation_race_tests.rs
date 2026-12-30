@@ -899,7 +899,6 @@ impl PoolPort for BindRoomPool {
                 held: kv,
                 free: self.free.lock().clone(),
                 headroom: *self.headroom.lock(),
-                ..Default::default()
             };
         }
         let Some(occupant) = *self.occupant.lock() else {

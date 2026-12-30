@@ -1282,10 +1282,7 @@ impl ResidencyPlanner {
                 }
             }
         });
-        if !self.commit_evictions(head, picks, true) {
-            return false;
-        }
-        true
+        self.commit_evictions(head, picks, true)
     }
 
     pub(super) fn salvage_free_pages(&self) -> bool {

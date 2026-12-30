@@ -601,6 +601,10 @@ pub(super) struct BindRespond {
     >,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a launch, the large one, is most of what is queued"
+)]
 pub(super) enum QueuedItem {
     Launch(QueuedLaunch),
     /// A program's registration, first step: the engine checks it and
