@@ -194,17 +194,6 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        self.keep.is_some()
-    }
-
-    /// Whether `contents()` names these bytes on the host.
-    #[must_use]
-    pub fn is_host(&self) -> bool {
-        self.host
-    }
-
-    #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }

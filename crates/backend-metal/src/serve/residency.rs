@@ -127,13 +127,6 @@ impl Shell {
         Ok(self.arena.rung_reach(to).div_ceil(chunk) * chunk)
     }
 
-    /// The bytes the span backs from the range's end now: the rung's
-    /// carve, and nothing guest beside it.
-    #[must_use]
-    pub fn span_covered(&self) -> u64 {
-        self.pools.covered()
-    }
-
     /// See `Engine::guest_state`: what an instance of `program_id` at
     /// `extents` and its pair hold in `Instance` slots.
     pub fn guest_state(

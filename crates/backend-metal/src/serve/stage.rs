@@ -2164,39 +2164,6 @@ impl Shell {
         Ok((Some(seat), CaptureRows(rows)))
     }
 
-    /// The last fire's capturing lanes' rows, read back from their
-    /// readers: each one's source lane, key row and page row (none where no
-    /// lane of it captured). A later fire may write its own over them.
-    #[allow(clippy::type_complexity)]
-    pub fn score_rows(&mut self) -> Result<Vec<(u32, Vec<f32>, Vec<f32>)>> {
-        self.drain()?;
-        let Some(layout) = self.capture.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let (key_bytes, _) = capture_row_bytes(layout.keys, layout.pages);
-        let read = |instance: engine::InstanceId, at: u64, floats: u32| -> Result<Vec<f32>> {
-            let mut out = vec![0u8; floats as usize * 4];
-            self.programs.read_capture(instance, at, &mut out)?;
-            Ok(out
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
-        };
-        self.last_capture
-            .0
-            .iter()
-            .map(|&(source, instance)| {
-                Ok((
-                    source,
-                    read(instance, 0, layout.keys)?,
-                    read(instance, key_bytes, layout.pages)?,
-                ))
-            })
-            .collect()
-    }
-
     /// Copies each token row a pass in flight put into the fire's token
     /// seat, on the device, ahead of the forward: the queue runs it after
     /// that pass, so the cell holds its token by then.

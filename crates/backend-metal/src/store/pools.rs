@@ -721,7 +721,6 @@ pub struct Pools {
     shape_rows: [Vec<u32>; 2],
     /// Each distinct set of record slots a state row's pieces lie in.
     bands: Vec<Vec<u32>>,
-    rs: Option<RsRows>,
     /// A windowed load's rings ([`Rows::ring`]).
     ring: Option<RingRows>,
     /// The page tables a fire stages, by the list each pages.
@@ -919,7 +918,6 @@ impl Pools {
             } else {
                 rows.bands
             },
-            rs: rows.rs,
             ring: rows.ring,
             tables: rows.tables,
             rows: rows.rows,
@@ -1109,12 +1107,6 @@ impl Pools {
             .flatten()
             .map(|&slot| record.get(slot as usize).map_or(-1, |&id| id as i32))
             .collect()
-    }
-
-    /// The rs buffer's place in a record, where the load buffers one.
-    #[must_use]
-    pub fn rs_rows(&self) -> Option<&RsRows> {
-        self.rs.as_ref()
     }
 
     /// A lane's rs-list pages as kernels address them, in token order from
@@ -1459,16 +1451,6 @@ impl Pools {
         }
     }
 
-    /// The most pages a seat takes in any window list.
-    #[must_use]
-    pub fn window_pages_per_slot(&self) -> u32 {
-        (0..MAX_WINDOWS)
-            .filter(|&k| self.layout.window(k).is_some())
-            .map(|k| self.window_paging(k).pages_per_slot)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// A window list `k` page's bytes: what its page id steps by in a
     /// chunk ([`super::pool::PageIds`]).
     fn window_stride(&self, k: usize) -> u64 {
@@ -1535,11 +1517,6 @@ impl Pools {
             u64::from(chunk) * self.layout.chunk_bytes + u64::from(index) * window.slot_bytes,
             self.pool.slot_page(chunk * per + index, per),
         ))
-    }
-
-    /// Window table `k`'s slot bytes.
-    pub fn window_slot_bytes(&self, k: usize) -> Result<u64> {
-        Ok(self.shape(WINDOWS[k.min(MAX_WINDOWS - 1)])?.slot_bytes)
     }
 
     /// Window table `k`'s slots a chunk.

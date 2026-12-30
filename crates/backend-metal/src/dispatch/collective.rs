@@ -1,3 +1,4 @@
+#[cfg(target_vendor = "apple")]
 use crate::kernels_metal::collective;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
@@ -276,7 +277,9 @@ impl Run<'_> {
                     })?;
                     return self.host_write("collective.all_reduce", t, &out);
                 }
-                collective::all_reduce(self.ctx(), self.tensor(*buf)?)
+                Err(crate::kernels_metal::Error::Unsupported {
+                    op: "collective.all_reduce",
+                })
             }
             Collective::AllGather { x, y, comm } => {
                 if self.is_dry() {
@@ -348,7 +351,9 @@ impl Run<'_> {
                     }
                     return self.host_write("collective.all_gather", ty, &recv);
                 }
-                collective::all_gather(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
+                Err(crate::kernels_metal::Error::Unsupported {
+                    op: "collective.all_gather",
+                })
             }
             Collective::ReduceScatter { x, y, comm } => {
                 if self.is_dry() {
@@ -405,7 +410,9 @@ impl Run<'_> {
                     })?;
                     return self.host_write("collective.reduce_scatter", ty, &out);
                 }
-                collective::reduce_scatter(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
+                Err(crate::kernels_metal::Error::Unsupported {
+                    op: "collective.reduce_scatter",
+                })
             }
             Collective::Send { .. } => {
                 if self.is_dry() || self.host_comm_active() {

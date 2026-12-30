@@ -1186,26 +1186,6 @@ impl Prepared {
         self.recommit()
     }
 
-    /// Whether the lane table, as the pool holds it, names the status word
-    /// where it lies now; `None` for a stage with no lane table.
-    #[cfg(test)]
-    pub fn commit_slot_names_status(&self) -> Result<Option<bool>> {
-        let Some(grouped) = self.grouped.as_ref() else {
-            return Ok(None);
-        };
-        let at = grouped.shape.record_offset(THE_LANE).ok_or_else(|| {
-            Fault::program("program::launch", "the one lane is outside the lane table")
-        })?;
-        let mut word = [0u8; 8];
-        grouped.table.read(
-            at + std::mem::offset_of!(LaneRecord, commit_slot) as u64,
-            &mut word,
-        )?;
-        Ok(Some(
-            Some(u64::from_le_bytes(word)) == self.status.address_at(0),
-        ))
-    }
-
     /// The lane record names the status word where it lies now: its GPU
     /// address is baked into the lane table.
     fn recommit(&mut self) -> Result<()> {

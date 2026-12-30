@@ -682,7 +682,7 @@ impl Pool {
     /// # Errors
     ///
     /// [`Fault::Program`] for a range outside the carve; a heap the system
-    /// refuses as [`Elastic::map_top`](crate::device::elastic::Elastic::map_top).
+    /// refuses as [`Elastic::map_ranges`](crate::device::elastic::Elastic::map_ranges).
     pub fn touch(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
         let (carve, end) = (self.carve_local(), self.bytes() - self.last_start());
         if let Some(&(at, len)) = ranges
@@ -817,12 +817,6 @@ impl Pool {
                 })?;
         }
         Ok(())
-    }
-
-    /// The span's committed segments from the top.
-    #[must_use]
-    pub fn committed_span(&self) -> u32 {
-        self.span
     }
 
     /// The top's bytes, backed or not: the span from the heap seam under

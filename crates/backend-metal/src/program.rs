@@ -966,11 +966,6 @@ impl Plane {
             .map(|(buffer, offset)| (buffer.clone(), offset)))
     }
 
-    /// Reads `into.len()` bytes of `instance`'s score rows from byte `at`.
-    pub fn read_capture(&self, instance: InstanceId, at: u64, into: &mut [u8]) -> Result<()> {
-        self.session_of(instance)?.read_capture(at, into)
-    }
-
     fn session_of(&self, instance: InstanceId) -> Result<&Session> {
         self.instances
             .get(&instance)

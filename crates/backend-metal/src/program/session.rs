@@ -341,50 +341,6 @@ impl Session {
         Some((held.buffer(), held.offset() + capture_pad(held)))
     }
 
-    /// Bytes `[at, at + into.len())` of this instance's beam group state,
-    /// read on the host through the pool's heaps; refused by name
-    /// where its program states no parents.
-    pub fn read_beam(&self, at: u64, into: &mut [u8]) -> Result<()> {
-        let held = self.beam.as_ref().ok_or_else(|| {
-            Fault::program(
-                "program::session",
-                "an instance holding no beam state read as one",
-            )
-        })?;
-        if at
-            .checked_add(into.len() as u64)
-            .is_none_or(|end| end > held.bytes())
-        {
-            return Err(Fault::program(
-                "program::session",
-                format!(
-                    "a read of {} bytes at {at} of a beam state of {}",
-                    into.len(),
-                    held.bytes()
-                ),
-            ));
-        }
-        // Through the heaps the region's bytes lie in (a placement buffer
-        // has no host contents of its own).
-        held.read(capture_pad(held) + at, into)
-    }
-
-    /// The host address of the u32 at byte `at` of this instance's beam
-    /// group state ([`held::Held::host_word`]); `None` where it holds none.
-    #[must_use]
-    pub fn beam_word(&self, at: u64) -> Option<held::HostWord> {
-        let held = self.beam.as_ref()?;
-        held.host_word(capture_pad(held) + at)
-    }
-
-    /// The GPU address of this instance's beam group state now, at
-    /// [`CAPTURE_ALIGN`]; `None` where its program states no parents.
-    #[must_use]
-    pub fn beam_row(&self) -> Option<u64> {
-        let held = self.beam.as_ref()?;
-        held.buffer().address_at(held.offset() + capture_pad(held))
-    }
-
     /// Where the next pass's positions cell lies (`Port::Positions` from a
     /// channel): the cell at the head its staging cursors name, one u32 a
     /// row, copied on the device into the staged rotations before the
@@ -424,14 +380,6 @@ impl Session {
             return Ok(None);
         };
         self.rings.cell_at(channel, cursor.head).map(Some)
-    }
-
-    /// Reads `into.len()` bytes of this instance's score rows from byte `at`.
-    pub fn read_capture(&self, at: u64, into: &mut [u8]) -> Result<()> {
-        let held = self.capture.as_ref().ok_or_else(|| {
-            Fault::program("program::session", "this instance holds no score rows")
-        })?;
-        held.read(capture_pad(held) + at, into)
     }
 
     /// The instance's bind-time tables and rings go in `pooled`'s slots.
@@ -668,14 +616,6 @@ impl Session {
             }
         }
         cursors
-    }
-
-    /// The cell at channel `channel`'s head, as the engine's port reads see
-    /// it (`ports::resolve`): for a test of the port's view.
-    #[cfg(test)]
-    pub fn head_cell(&self, channel: u32) -> Result<Vec<u8>> {
-        let head = self.cursors_now()[channel as usize].head;
-        self.rings.read_cell(channel as usize, head)
     }
 
     #[must_use]

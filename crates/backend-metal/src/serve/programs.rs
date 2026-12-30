@@ -195,23 +195,6 @@ impl Shell {
         self.program_instance(instance_id)
     }
 
-    /// Whether instance `id` keeps two passes in flight (tests: which
-    /// instances a take may leave flying).
-    #[must_use]
-    pub fn programs_runs_ahead(&self, id: engine::InstanceId) -> bool {
-        self.programs.runs_ahead(id)
-    }
-
-    /// Frames in flight carrying instance `id` (tests: what a take left
-    /// flying).
-    #[must_use]
-    pub fn frames_carrying(&self, id: engine::InstanceId) -> usize {
-        self.inflight
-            .iter()
-            .filter(|flight| flight.attached.iter().any(|(held, _)| *held == id))
-            .count()
-    }
-
     /// Releases a registered program no instance binds.
     pub fn close_program(&mut self, id: engine::ProgramId) -> Result<()> {
         self.programs.close_program(id)

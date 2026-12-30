@@ -176,11 +176,6 @@ impl Metal {
         self.shell.as_mut()
     }
 
-    #[must_use]
-    pub fn capabilities(&self) -> Option<&Capabilities> {
-        self.caps.as_ref()
-    }
-
     pub fn open(&mut self, slot: u32) -> EngineResult<()> {
         self.loaded_mut()?.open(slot).map_err(fault)
     }
@@ -758,14 +753,7 @@ impl Drop for Metal {
     }
 }
 
-impl Metal {
-    /// Names the tensor-parallel group this rank opens once it loads (the
-    /// bootstrap's spec; its slots sized at load where left zero).
-    #[cfg(target_vendor = "apple")]
-    pub fn set_tp_group(&mut self, spec: crate::tp::GroupSpec) {
-        self.tp_spec = Some(spec);
-    }
-}
+impl Metal {}
 
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool

@@ -45,8 +45,7 @@
 //! is given back; from then on a set naming a new slot for an atom, or a set
 //! that is not held, is refused. The kernels do not change between the cases:
 //! one kernel reads through the table whatever the entries say, and reads
-//! the contiguous weight where nothing is stated, so a load that states no
-//! shape runs the kernels it ran before the cache.
+//! the contiguous weight where nothing is stated.
 //!
 //! The address tables and hit counters are buffers the kernels bind; a
 //! weight's own allocation is reached only through addresses, so it is kept
