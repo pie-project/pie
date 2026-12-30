@@ -105,7 +105,6 @@ pub struct Delta {
     pub retention_tiers: ColumnDelta<Prefix, TierSet>,
     pub placement_workers: ColumnDelta<String, Vec<String>>,
     pub placement_helpers: ColumnDelta<String, Vec<String>>,
-    pub replication_workers: ColumnDelta<Prefix, Vec<String>>,
     /// pie's extension: group -> tenants, sorted.
     pub share_groups: ColumnDelta<String, Vec<String>>,
     /// pie's extension: Tier-1 cluster memory governance directives.
@@ -867,7 +866,6 @@ impl Host {
             tables::RETENTION_TIERS => mark(&mut tables.retention_tiers, prefix, why),
             tables::PLACEMENT_WORKERS => mark(&mut tables.placement_workers, key.to_string(), why),
             tables::PLACEMENT_HELPERS => mark(&mut tables.placement_helpers, key.to_string(), why),
-            tables::REPLICATION_WORKERS => mark(&mut tables.replication_workers, prefix, why),
             _ => false,
         };
         drop(tables);
@@ -903,7 +901,6 @@ impl Host {
             retention_tiers: take(&mut t.retention_tiers),
             placement_workers: take(&mut t.placement_workers),
             placement_helpers: take(&mut t.placement_helpers),
-            replication_workers: take(&mut t.replication_workers),
             share_groups: take(&mut t.share_groups),
             memory_budgets: take(&mut t.memory_budgets),
             terminate: std::mem::take(&mut t.terminate),

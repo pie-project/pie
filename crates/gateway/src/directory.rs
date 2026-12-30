@@ -54,13 +54,4 @@ impl Directory {
     pub fn pools(&self) -> Vec<WorkerId> {
         self.view.pools.clone()
     }
-
-    /// Where `worker` serves its pages' bytes.
-    pub fn peer(&self, worker: WorkerId) -> Option<String> {
-        self.view
-            .peers
-            .iter()
-            .find(|(w, _)| *w == worker)
-            .map(|(_, peer)| peer.clone())
-    }
 }

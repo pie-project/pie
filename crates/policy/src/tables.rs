@@ -176,7 +176,7 @@ impl<K: Hash + Eq + Clone, V: Clone + PartialEq> Column<K, V> {
     }
 }
 
-/// A retention or replication key: a working set and how many of its
+/// A retention key: a working set and how many of its
 /// first tokens (none: all).
 pub type Prefix = (String, Option<u32>);
 
@@ -253,21 +253,19 @@ pub const RETENTION_PRIORITY: &str = "pie:policy/retention-priority";
 pub const RETENTION_TIERS: &str = "pie:policy/retention-tiers";
 pub const PLACEMENT_WORKERS: &str = "pie:policy/placement-workers";
 pub const PLACEMENT_HELPERS: &str = "pie:policy/placement-helpers";
-pub const REPLICATION_WORKERS: &str = "pie:policy/replication-workers";
 pub const TERMINATE: &str = "pie:policy/terminate";
 /// pie's extension: cross-tenant share grants.
 pub const SHARE_GROUPS: &str = "pie:policy/share-groups";
 /// pie's extension: Tier-1 cluster memory governance.
 pub const MEMORY_BUDGETS: &str = "pie:policy/memory-budgets";
 
-pub const COLUMNS: [&str; 9] = [
+pub const COLUMNS: [&str; 8] = [
     SCHEDULE_PRIORITY,
     SCHEDULE_HOLD,
     RETENTION_PRIORITY,
     RETENTION_TIERS,
     PLACEMENT_WORKERS,
     PLACEMENT_HELPERS,
-    REPLICATION_WORKERS,
     SHARE_GROUPS,
     MEMORY_BUDGETS,
 ];
@@ -281,7 +279,6 @@ pub struct Tables {
     pub retention_tiers: Column<Prefix, TierSet>,
     pub placement_workers: Column<String, Vec<String>>,
     pub placement_helpers: Column<String, Vec<String>>,
-    pub replication_workers: Column<Prefix, Vec<String>>,
     /// Group -> tenants, sorted (`pie:policy/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
     /// `(worker, scope)` -> budget directive (`pie:policy/memory-budgets`).
@@ -304,7 +301,6 @@ pub struct Staged {
     pub retention_tiers: Stage<Prefix, TierSet>,
     pub placement_workers: Stage<String, Vec<String>>,
     pub placement_helpers: Stage<String, Vec<String>>,
-    pub replication_workers: Stage<Prefix, Vec<String>>,
     pub share_groups: Stage<String, Vec<String>>,
     pub memory_budgets: Stage<BudgetTarget, BudgetDirective>,
     /// A note set (some) or deleted (none), in order.
@@ -324,7 +320,6 @@ impl Tables {
         any |= self.retention_tiers.commit(staged.retention_tiers);
         any |= self.placement_workers.commit(staged.placement_workers);
         any |= self.placement_helpers.commit(staged.placement_helpers);
-        any |= self.replication_workers.commit(staged.replication_workers);
         any |= self.share_groups.commit(staged.share_groups);
         any |= self.memory_budgets.commit(staged.memory_budgets);
         for (subject, name, value) in staged.notes {
@@ -366,7 +361,6 @@ impl Tables {
                 RETENTION_TIERS => self.retention_tiers.withdraw(),
                 PLACEMENT_WORKERS => self.placement_workers.withdraw(),
                 PLACEMENT_HELPERS => self.placement_helpers.withdraw(),
-                REPLICATION_WORKERS => self.replication_workers.withdraw(),
                 SHARE_GROUPS => self.share_groups.withdraw(),
                 MEMORY_BUDGETS => self.memory_budgets.withdraw(),
                 _ => false,
@@ -385,9 +379,7 @@ impl Tables {
 
     pub fn reap_working_set(&mut self, id: &str) -> bool {
         self.notes.remove(&Subject::WorkingSet(id.to_string()));
-        self.retention_priority.reap(|k| k.0 == id)
-            | self.retention_tiers.reap(|k| k.0 == id)
-            | self.replication_workers.reap(|k| k.0 == id)
+        self.retention_priority.reap(|k| k.0 == id) | self.retention_tiers.reap(|k| k.0 == id)
     }
 
     /// Reaps all notes and `memory-budgets` rows targeting a departed worker.

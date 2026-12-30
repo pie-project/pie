@@ -52,7 +52,6 @@ pub struct Rig {
     pub tiers: Table<Prefix, u8>,
     pub placed: Table<String, Vec<String>>,
     pub helpers: Table<String, Vec<String>>,
-    pub copies: Table<Prefix, Vec<String>>,
 }
 
 pub fn whole(set: &str) -> Prefix {
@@ -77,7 +76,6 @@ impl Rig {
             tiers: Table::default(),
             placed: Table::default(),
             helpers: Table::default(),
-            copies: Table::default(),
         }
     }
 
@@ -92,7 +90,6 @@ impl Rig {
         self.tiers.take(delta.retention_tiers);
         self.placed.take(delta.placement_workers);
         self.helpers.take(delta.placement_helpers);
-        self.copies.take(delta.replication_workers);
     }
 
     /// When the policy asked to be called again.

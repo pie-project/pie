@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use fabric::control::{
-    Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, PoolInfo, PoolOrders,
-    RoutingTable, WorkerInfo, WorkerStatus,
+    Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, PoolInfo, RoutingTable,
+    WorkerInfo, WorkerStatus,
 };
 use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
@@ -57,10 +57,6 @@ impl Control for ControlServer {
 
     async fn watch_gateway(self, _: tarpc::context::Context, since: u64) -> RoutingTable {
         self.handle.watch_gateway_poll(since).await
-    }
-
-    async fn watch_pool(self, _: tarpc::context::Context, id: PoolId, since: u64) -> PoolOrders {
-        self.handle.watch_pool_poll(id, since).await
     }
 
     async fn report_state(

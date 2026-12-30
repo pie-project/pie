@@ -157,11 +157,7 @@ mod tests {
     }
 
     fn table(workers: Vec<RoutableWorker>) -> RoutingTable {
-        RoutingTable {
-            epoch: 1,
-            workers,
-            author: None,
-        }
+        RoutingTable { epoch: 1, workers }
     }
 
     fn cluster() -> RoutingTable {

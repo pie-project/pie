@@ -8,5 +8,4 @@ mod keep_session;
 mod pin;
 mod priority;
 mod rebalance;
-mod replicate;
 mod rig;

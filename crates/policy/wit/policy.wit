@@ -30,7 +30,6 @@ world cluster {
     import terminate;
     import placement-workers;
     import placement-helpers;
-    import replication-workers;
     import share-groups;
     import memory-budgets;
 

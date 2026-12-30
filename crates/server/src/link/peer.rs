@@ -381,7 +381,6 @@ pub async fn report_state(control: fabric::control::ControllerLink, worker: Work
                 .collect();
         let walk = walk.elapsed();
         let report = fabric::gateway::StateReport {
-            peer: None,
             added: if full {
                 now.iter().copied().collect()
             } else {

@@ -66,17 +66,6 @@ interface placement-helpers {
     get-refused: func() -> list<tuple<process-id, error-code>>;
 }
 
-interface replication-workers {
-    use types.{prefix, worker-id, error-code};
-    get: func(prefix: prefix) -> option<list<worker-id>>;
-    set: func(prefix: prefix, value: list<worker-id>) -> result<_, error-code>;
-    set-list: func(entries: list<tuple<prefix, list<worker-id>>>) -> result<_, error-code>;
-    delete: func(prefix: prefix);
-    set-default: func(value: list<worker-id>) -> result<_, error-code>;
-    clear: func();
-    get-refused: func() -> list<tuple<prefix, error-code>>;
-}
-
 interface share-groups {
     use types.{error-code};
     type group = string;

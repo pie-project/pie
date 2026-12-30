@@ -360,15 +360,6 @@ impl WorkerControl for WorkerControlServer {
         }
     }
 
-    async fn replicate(
-        self,
-        _: tarpc::context::Context,
-        _keys: Vec<[u8; 32]>,
-        _from: String,
-    ) -> Result<u32, String> {
-        Err("a worker takes no kv from another".into())
-    }
-
     async fn feed(
         self,
         _: tarpc::context::Context,

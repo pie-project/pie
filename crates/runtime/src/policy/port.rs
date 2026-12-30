@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     /// Every built-in is a worker's or a cluster's: a worker host loads the
-    /// first, which write no placement, replication or share column, and
+    /// first, which write no placement or share column, and
     /// refuses the second by name.
     #[test]
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {

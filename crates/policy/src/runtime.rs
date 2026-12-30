@@ -391,12 +391,6 @@ column!(pie::policy::placement_helpers::Host, placement_helpers,
     value: Vec<String> => |v| v, back: |v| v,
     valid: |s, v| known_workers(s, v));
 
-column!(pie::policy::replication_workers::Host, replication_workers,
-    key: wit::Prefix => |k| prefix(k), back: |k| wit_prefix(k),
-    live: |s, k| s.has_working_set(&k.0),
-    value: Vec<String> => |v| v, back: |v| v,
-    valid: |s, v| known_workers(s, v));
-
 impl pie::policy::types::Host for Ctx {}
 
 /// A share grant as the column keeps it: its tenants sorted, once each.

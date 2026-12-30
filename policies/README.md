@@ -31,7 +31,6 @@ while every worker is full. They write the same columns, so load only one.
 | `pin` | launch on the named worker | `worker` |
 | `drain-migrate` | move a draining worker's turns to the least loaded | `worker` |
 | `rebalance` | move turns off a worker running two more than another | `worker` |
-| `replicate` | keep each cached run on two decode workers | |
 | `noop` | writes nothing | |
 
 A turn that holds handles or is tied to its worker is never moved.
