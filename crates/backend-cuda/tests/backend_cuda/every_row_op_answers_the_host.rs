@@ -180,7 +180,7 @@ fn plane(param: &Param) -> Vec<f32> {
     }
 }
 
-/// The host's logits at `tokens`' last row.
+/// The host's logits over `tokens`.
 fn host(trace: &Trace, tokens: &[u32], word: u64) -> Vec<f32> {
     let named = |name: &str, _: usize| {
         let param = trace.params.iter().find(|param| param.name == name);
@@ -194,7 +194,7 @@ fn host(trace: &Trace, tokens: &[u32], word: u64) -> Vec<f32> {
     let backend_cpu::forward::Values::F32(rows) = logits.expect("logits").values else {
         panic!("float logits")
     };
-    rows[rows.len() - rows.len() / tokens.len()..].to_vec()
+    rows
 }
 
 #[test]
@@ -248,7 +248,9 @@ fn every_row_op_answers_the_host() {
             }
             let got = shell.fire(&fired).expect("the lanes fire");
             for (at, ((word, tokens), got)) in lanes.iter().zip(&got).enumerate() {
+                // The host may read out every row, the card its last.
                 let want = host(&trace, tokens, *word);
+                let want = want[want.len().saturating_sub(got.len())..].to_vec();
                 let most = want.iter().fold(1e-3f32, |most, v| most.max(v.abs()));
                 let off = (got.iter().zip(&want))
                     .any(|(g, w)| (g - w).abs() > case.bar * most || g.is_nan());
