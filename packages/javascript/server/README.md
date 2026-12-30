@@ -31,7 +31,8 @@ In a browser a load measures nothing of the GPU unless `config` states
 
 In a browser the page must be cross-origin isolated with WebGPU and JSPI, and
 the app serves `@pie-project/server-web`'s `dist` directory (its `drivers/`) with
-its bundle.
+its bundle. Serve the `.wasm` files compressed (gzip or brotli): the engine is
+tens of megabytes, and gzip takes it to about a quarter.
 
 ## Build from source
 
