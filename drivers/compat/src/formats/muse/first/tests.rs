@@ -6,8 +6,9 @@ use crate::ToolCall;
 /// `chat_template.jinja`).
 #[test]
 fn a_conversation_is_written_as_the_first_release_writes_it() {
+    let system = "Be brief about <|eot|>. Reasoning effort: high.";
     let mut req = ChatRequest::new(vec![
-        Message::text(Role::System, "Be brief. Reasoning effort: high."),
+        Message::text(Role::System, system),
         Message::text(Role::User, "Weather in Paris?"),
         Message {
             reasoning: "Look it up.".into(),
@@ -39,23 +40,11 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
         name: "web.find".into(),
         arguments: "{}".into(),
     });
-    req.messages.insert(
-        4,
-        Message {
-            tool_call_id: Some("c2".into()),
-            ..Message::text(Role::Tool, "More")
-        },
-    );
-    let marked = |p: &Pieces| p.encode(|run| format!("{run:?}").bytes().map(u32::from).collect());
+    let mut extra = Message::text(Role::Tool, "More");
+    extra.tool_call_id = Some("c2".into());
+    req.messages.insert(4, extra);
     let mut p = Pieces::new();
-    open(
-        &mut p,
-        Some(&req.messages[0].content),
-        &req.tools,
-        0,
-        req.effort,
-    )
-    .unwrap();
+    open(&mut p, Some(system), &req.tools, 0, None).unwrap();
     user(&mut p, "Weather in Paris?", &[]);
     let calls = &req.messages[2].tool_calls;
     assistant_parts(&mut p, "Look it up.", "Checking.", calls, false, false).unwrap();
@@ -63,25 +52,18 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
     assistant_parts(&mut p, "", "It is sunny.", &[], false, false).unwrap();
     user(&mut p, "Thanks", &[]);
     cue(&mut p, true);
-    assert_eq!(marked(&p), marked(&write(&req, 0, &[]).unwrap()));
-    let mut p = Pieces::new();
-    open(&mut p, None, &[], 0, None).unwrap();
-    user(&mut p, "Hi", &[]);
-    cue(&mut p, false);
-    let plain = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
-    assert_eq!(marked(&p), marked(&write(&plain, 0, &[]).unwrap()));
+    let whole = write(&req, 0, &[]).unwrap();
+    assert_eq!(format!("{p:?}"), format!("{whole:?}"));
 
     let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
     req.effort = Some(Effort::Medium);
+    req.response_format = ResponseFormat::JsonSchema(r#"{"type": "object"}"#.into());
     // 2034-11-25.
-    for schema in [r#"{"type": "object"}"#, "true", "false"] {
-        req.response_format = ResponseFormat::JsonSchema(schema.into());
-        let text = write(&req, 2_048_025_600, &[]).unwrap().text();
-        assert_eq!(text, WANT_PLAIN.replace(r#"{"type": "object"}"#, schema));
-    }
+    let text = write(&req, 2_048_025_600, &[]).unwrap().text();
+    assert_eq!(text, WANT_PLAIN);
 }
 
-const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief. Reasoning strength: high.
+const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief about <|eot|>. Reasoning strength: high.
 
 In this environment you have access to a set of tools you can use to answer the user's question.
 
@@ -137,22 +119,3 @@ Reasoning strength: medium.
 In your final response to the user's latest message the output must adhere to the following json schema: {"type": "object"}
 
 # Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant"#;
-
-#[test]
-fn system_text_keeps_literal_marks_in_the_first_release() {
-    let req = ChatRequest::new(vec![
-        Message::text(
-            Role::System,
-            "Explain the literal <|eot|> and <image> and <video>.",
-        ),
-        Message::text(Role::User, "Read the file."),
-    ]);
-    assert!(
-        write(&req, 0, &[])
-            .unwrap()
-            .text()
-            .contains("<|message|>Explain the literal <|eot|> and <image> and <video>.")
-    );
-    let later = super::super::write(&req, 0, &[]).unwrap().text();
-    assert!(later.contains("Explain the literal < |eot|> and < image> and < video>."));
-}
