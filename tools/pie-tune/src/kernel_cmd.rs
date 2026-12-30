@@ -1,6 +1,5 @@
-//! `pie-tune kernel`: inspect built-in static kernel catalogs, export hot `CoverTask`
-//! specs, build offline recipes, and verify drop-in packs in an isolated worker
-//! process.
+//! `pie-tune kernel`: inspect built-in static kernel catalogs, build offline recipes, and
+//! verify drop-in packs in an isolated worker process.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,9 +24,6 @@ pub enum KernelCmd {
 
     /// Validate a `.poem` pattern or kernel manifest (`pattern_def` / `optim` / `kernel`).
     Check(CheckArgs),
-
-    /// Export uncovered hot trace spans for a model as `CoverTask` JSON files.
-    Export(ExportArgs),
 
     /// Run an offline kernel recipe build (`build.sh` or `Makefile`) in a pack folder.
     Build(BuildArgs),
@@ -54,22 +50,6 @@ pub struct CheckArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct ExportArgs {
-    /// Catalog model name (e.g. `qwen3(layers=2,size=0p6b)`).
-    #[arg(long)]
-    pub model: String,
-    /// Target backend (`cuda`, `rocm`, `metal`, `gpu`, `xla`).
-    #[arg(short = 't', long, default_value = "cuda")]
-    pub target: String,
-    /// Output directory where `CoverTask` JSON files are written.
-    #[arg(short = 'o', long)]
-    pub out: PathBuf,
-    /// Minimum span recurrence count to emit a `CoverTask`.
-    #[arg(long, default_value_t = 1)]
-    pub min_occurrences: usize,
-}
-
-#[derive(Args, Debug)]
 pub struct BuildArgs {
     /// Drop-in kernel pack folder containing `build.sh` or `Makefile`.
     pub dir: PathBuf,
@@ -82,17 +62,6 @@ pub struct TestArgs {
     /// Backend target (`cuda`, `rocm`, `metal`, `gpu`, `xla`).
     #[arg(short = 't', long, default_value = "cuda")]
     pub target: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
-pub struct CoverTask {
-    pub task_id: String,
-    pub model: String,
-    pub target: String,
-    pub span: [u32; 2],
-    pub occurrences: usize,
-    pub ops: Vec<String>,
-    pub buckets: Vec<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -194,20 +163,6 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
                 ),
             }))
         }
-        KernelCmd::Export(args) => {
-            let tasks =
-                export_cover_tasks(&args.model, &args.target, &args.out, args.min_occurrences)?;
-            Ok(Answer::report(SimpleReport {
-                action: "export".into(),
-                detail: format!(
-                    "wrote {} CoverTask JSON file(s) for `{}` ({}) to {}",
-                    tasks.len(),
-                    args.model,
-                    args.target,
-                    args.out.display()
-                ),
-            }))
-        }
         KernelCmd::Build(args) => {
             let tool = run_offline_recipe_build(&args.dir)?;
             Ok(Answer::report(SimpleReport {
@@ -270,60 +225,6 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
             }))
         }
     }
-}
-
-/// Traces `model`, annotates built-in covers for `target`, profiles remaining
-/// uncovered hot spans, and writes `task_NNN.json` files into `out_dir`.
-pub fn export_cover_tasks(
-    model: &str,
-    target: &str,
-    out_dir: &Path,
-    min_occurrences: usize,
-) -> Result<Vec<CoverTask>> {
-    let platform = match target {
-        "cuda" | "rocm" => poem::Platform::Cuda,
-        "metal" => poem::Platform::Metal,
-        "gpu" | "vulkan" => poem::Platform::Vulkan,
-        "wgpu" => poem::Platform::Wgpu,
-        "xla" => poem::Platform::Xla,
-        "cerebras" => poem::Platform::Cerebras,
-        other => bail!("unknown target `{other}`"),
-    };
-    let raw =
-        poem_compiler::catalog::trace_of(model, poem::Dtype::Bf16, poem::Dtype::Bf16, platform);
-    let catalog = poem_compiler::kernels::load_catalog(target);
-    let annotated = poem_compiler::fuse::select::annotate_specs(raw, &catalog, &BTreeMap::new());
-    let spans = poem_exec::profile::profile_uncovered(&annotated, min_occurrences.max(1));
-
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("create export dir {}", out_dir.display()))?;
-    let mut tasks = Vec::with_capacity(spans.len());
-    for (idx, sp) in spans.into_iter().enumerate() {
-        let Some(first) = sp.occurrences.first() else {
-            continue;
-        };
-        let ops: Vec<String> = (first.start..first.end)
-            .filter_map(|ni| annotated.nodes.get(ni as usize))
-            .map(|n| {
-                use poem_ir::Operands as _;
-                n.op.name().to_owned()
-            })
-            .collect();
-        let task = CoverTask {
-            task_id: format!("task_{idx:03}"),
-            model: model.to_owned(),
-            target: target.to_owned(),
-            span: [first.start, first.end],
-            occurrences: sp.occurrences.len(),
-            ops,
-            buckets: vec![1, 4, 8, 16, 32, 64, 128, 256],
-        };
-        let path = out_dir.join(format!("{}.json", task.task_id));
-        let json = serde_json::to_string_pretty(&task)?;
-        std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
-        tasks.push(task);
-    }
-    Ok(tasks)
 }
 
 /// Runs an offline build recipe (`build.sh` or `Makefile`) inside `dir`.
