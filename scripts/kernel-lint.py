@@ -472,6 +472,13 @@ def slang_host(unit):
     return None
 
 
+def slang_launched(unit):
+    """Whether a manifest launches `unit`: its plans are its host."""
+    source = f'source = "{unit}.slang"'
+    return any(source in path.read_text()
+               for tree in SLANG_MANIFESTS for path in sorted((REPO / tree).rglob("*.poem")))
+
+
 def slang_checks():
     findings = []
     all_units = {}
@@ -482,7 +489,7 @@ def slang_checks():
             group = unit.split("/")[0]
             if "/" not in unit or group not in GROUPS:
                 findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")
-            elif group != "prim" and slang_host(unit) is None:
+            elif group != "prim" and slang_host(unit) is None and not slang_launched(unit):
                 findings.append(f"{tree_rel}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
     entries = {name for names in all_units.values() for name in names}
     patterns = []

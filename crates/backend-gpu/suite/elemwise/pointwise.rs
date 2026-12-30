@@ -4,6 +4,7 @@
 
 use crate::gpu::{Gpu, close, noise};
 use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::elemwise::pointwise::{BinaryOp, binary};
 use poem_ir::Dtype;
 
 fn silu(v: f64) -> f64 {
@@ -52,7 +53,7 @@ fn the_pointwise_kernels_answer_the_reference() {
         gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::tanh(k, bt(x)));
         close(&gpu.down(x, n + 1), &tanhed, &format!("tanh bf16 {shape}"));
         let z = gpu.zeros(n + 1);
-        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::add(k, bt(x0), bt(y0), bt(z)));
+        gpu.run(|k| binary(k, BinaryOp::Add, bt(x0), bt(y0), bt(z)));
         close(&gpu.down(z, n), &summed[..n], &format!("add bf16 {shape}"));
 
         let x = gpu.up_f32(&xv);
@@ -65,7 +66,7 @@ fn the_pointwise_kernels_answer_the_reference() {
         close(&gpu.down_f32(x, n + 1), &want, &format!("silu f32 {shape}"));
         let (x, y) = (gpu.up_f32(&xv), gpu.up_f32(&yv));
         let z = gpu.up_f32(&vec![0.0; n + 1]);
-        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::add(k, ft(x), ft(y), ft(z)));
+        gpu.run(|k| binary(k, BinaryOp::Add, ft(x), ft(y), ft(z)));
         let want: Vec<f64> = xv
             .iter()
             .zip(&yv)
