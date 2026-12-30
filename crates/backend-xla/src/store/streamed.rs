@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
+use engine::chunk::{ShapeId, WeightKind, WeightResidency, WeightShape};
 use poem_ir::{Def, Dtype, Gather, Linear, Operands, Operation, Trace};
 
 use crate::error::{Fault, Result};
@@ -135,8 +135,6 @@ pub struct Shape {
     pub slots: Vec<u32>,
     /// The staging slots the runtime named.
     pub staging: Vec<u32>,
-    /// Reads since the uses were last taken, an atom each.
-    pub uses: Vec<u32>,
 }
 
 impl Shape {
@@ -169,10 +167,6 @@ impl Shape {
     #[must_use]
     pub fn chunks(&self) -> u32 {
         self.count.div_ceil(self.per_chunk.max(1))
-    }
-
-    fn resident(&self) -> u32 {
-        u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
     }
 }
 
@@ -390,7 +384,6 @@ impl Streamed {
                 first_chunk: 0,
                 slots: Vec::new(),
                 staging: Vec::new(),
-                uses: Vec::new(),
             });
             next += 1;
         }
@@ -476,7 +469,6 @@ impl Streamed {
                 first_chunk: 0,
                 slots: Vec::new(),
                 staging: Vec::new(),
-                uses: Vec::new(),
             });
             next += 1;
         }
@@ -537,7 +529,6 @@ impl Streamed {
             shape.per_chunk = u32::try_from(chunk_bytes / shape.slot_bytes).unwrap_or(u32::MAX);
             shape.first_chunk = at;
             shape.slots = (0..shape.count).map(|a| at * shape.per_chunk + a).collect();
-            shape.uses = vec![0; shape.count as usize];
             at += shape.chunks();
         }
         Ok(at - first)
@@ -767,66 +758,6 @@ impl Streamed {
     #[must_use]
     pub fn whole(&self) -> bool {
         self.shapes.iter().all(|s| !s.slots.contains(&NOT_HELD))
-    }
-
-    /// Whether every expert of `layer` (a trace layer) lies in a slot.
-    #[must_use]
-    pub fn layer_whole(&self, at: usize, layer_at: usize) -> bool {
-        let shape = &self.shapes[at];
-        let Form::Experts { experts, .. } = shape.form else {
-            return true;
-        };
-        let from = layer_at * experts as usize;
-        shape.slots[from..from + experts as usize]
-            .iter()
-            .all(|&s| s != NOT_HELD)
-    }
-
-    /// Counts one read of each of `atoms` of shape `at`.
-    pub fn count(&mut self, at: usize, atoms: impl IntoIterator<Item = u32>) {
-        let uses = &mut self.shapes[at].uses;
-        for atom in atoms {
-            if let Some(n) = uses.get_mut(atom as usize) {
-                *n = n.saturating_add(1);
-            }
-        }
-    }
-
-    /// The uses counted since the last call, zeroed, and where each shape's
-    /// atoms lie.
-    pub fn uses(&mut self) -> (Vec<(WeightAtom, u32)>, Vec<WeightHeld>) {
-        let mut uses = Vec::new();
-        let mut held = Vec::with_capacity(self.shapes.len());
-        for shape in &mut self.shapes {
-            for (atom, n) in shape.uses.iter_mut().enumerate() {
-                if *n > 0 {
-                    uses.push((
-                        WeightAtom {
-                            shape: shape.id,
-                            atom: atom as u32,
-                        },
-                        std::mem::take(n),
-                    ));
-                }
-            }
-            let resident = shape.resident();
-            held.push(WeightHeld {
-                shape: shape.id,
-                resident,
-                host: shape.count - resident,
-            });
-        }
-        (uses, held)
-    }
-
-    /// Whether any atom lies in logical chunks `chunks`.
-    #[must_use]
-    pub fn holds_in(&self, chunks: std::ops::Range<u32>) -> bool {
-        self.shapes.iter().any(|s| {
-            s.slots
-                .iter()
-                .any(|&r| r != NOT_HELD && chunks.contains(&(r / s.per_chunk.max(1))))
-        })
     }
 }
 

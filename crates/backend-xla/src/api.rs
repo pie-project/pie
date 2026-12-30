@@ -1106,7 +1106,7 @@ impl engine::Programs for Xla {
 
     /// A beam group's state (BEAM-PAGE-LISTS §4) is the instance's resident
     /// state: one run of `Instance` slots the runtime takes at the bind,
-    /// live to the close, moved whole by a park (`Rebind::Instance::resident`),
+    /// live to the close,
     /// laid from the load's paging and frames in flight.
     fn guest_state(
         &self,
@@ -1234,7 +1234,7 @@ impl engine::Programs for Xla {
         Ok(bound)
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         if let (Some(held), Some(shell)) = (self.adapters.remove(&id), self.shell.as_mut()) {
             shell.release_adapter(id, held);
         }
@@ -1244,8 +1244,7 @@ impl engine::Programs for Xla {
                 .flush_for_close(id, pool.as_ref())
                 .map_err(refusal)?;
         }
-        self.programs.close_instance(id).map_err(refusal)?;
-        Ok(0)
+        self.programs.close_instance(id).map_err(refusal)
     }
 
     /// Refused: an adapter is an instance's, landed at its bind in the

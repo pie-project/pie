@@ -2089,73 +2089,6 @@ impl Shell {
         Ok(())
     }
 
-    /// Where each of `slots` (host tier refs, shape by shape) lies in the
-    /// host chunks, and its bytes, in order.
-    fn tier_spans(&self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> Result<Vec<(u64, u64)>> {
-        let facts = self.pools.facts();
-        let chunk = facts.chunk_bytes;
-        let mut spans = Vec::new();
-        for (id, refs) in slots {
-            let shape = facts.shape(*id).ok_or_else(|| Fault::Unbound {
-                what: format!("slot shape {id}, which this load does not state"),
-            })?;
-            for &slot in refs {
-                spans.push((shape.tier_offset(chunk, slot), shape.slot_bytes));
-            }
-        }
-        Ok(spans)
-    }
-
-    /// See `Tiers::read`: host tier slots' bytes, shape by
-    /// shape, each as `copy_tier` lays it (the device slot's bytes). Copies
-    /// into the host tier land before `copy_tier` returns.
-    pub fn read_tier_slots(&self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> Result<Vec<u8>> {
-        let spans = self.tier_spans(slots)?;
-        let total: u64 = spans.iter().map(|&(_, len)| len).sum();
-        let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        for (offset, len) in spans {
-            out.extend_from_slice(self.host.read(offset, len)?);
-        }
-        Ok(out)
-    }
-
-    /// See `Tiers::write`: `bytes`, laid out as
-    /// [`Self::read_tier_slots`] returns them, into host tier slots; refused
-    /// whole when the byte count differs.
-    pub fn write_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> Result<()> {
-        let spans = self.tier_spans(slots)?;
-        let need: u64 = spans.iter().map(|&(_, len)| len).sum();
-        if bytes.len() as u64 != need {
-            return Err(Fault::Ceiling {
-                what: "bytes of host tier slots",
-                need,
-                have: bytes.len() as u64,
-            });
-        }
-        // every span inside the tier before any lands
-        for &(offset, len) in &spans {
-            self.host.read(offset, len)?;
-        }
-        let new: u64 = (spans.iter())
-            .filter(|&&(offset, _)| self.host.lands_new(offset))
-            .map(|&(_, len)| len)
-            .sum();
-        if new > 0 {
-            self.make_host_room(new, None)?;
-        }
-        let mut at = 0usize;
-        for (offset, len) in spans {
-            let len = usize::try_from(len).unwrap_or(usize::MAX);
-            self.host.write(offset, &bytes[at..at + len])?;
-            at += len;
-        }
-        Ok(())
-    }
-
     #[must_use]
     pub fn bank_seats(&self) -> Vec<crate::weights::BankSeat> {
         self.weights.bank_seats()
@@ -2266,17 +2199,6 @@ impl Shell {
     /// `instance` lets go of adapter `id`.
     pub fn release_adapter(&mut self, instance: engine::program::InstanceId, id: u32) {
         self.adapters.release(instance, id);
-    }
-
-    /// Adapter `id` moved to `slots`; its id now.
-    pub fn rebind_adapter(&mut self, id: u32, slots: &[u32]) -> Option<u32> {
-        match self.adapters.slots(id) {
-            Some(_) => self.adapters.rebind(id, slots),
-            None => slots
-                .first()
-                .copied()
-                .filter(|&first| self.adapters.slots(first).is_some()),
-        }
     }
 
     #[must_use]
@@ -3706,15 +3628,6 @@ impl Shell {
                     .map_or((0, feed.lane), |row| (row.row_offset, feed.lane))
             })
             .collect();
-        let mut real_rows = vec![false; tokens.len()];
-        for row in composition.lanes() {
-            if (row.source as usize) < real {
-                let from = row.row_offset as usize;
-                for r in real_rows.iter_mut().skip(from).take(row.rows as usize) {
-                    *r = true;
-                }
-            }
-        }
         let runs_now = self.deferred.is_none() && !self.device.is_dry();
         let staged_weights = stream::stream_fire(
             &mut self.streamed,
@@ -3725,7 +3638,6 @@ impl Shell {
             &tokens,
             &token_feeds,
             &feed_rows,
-            &real_rows,
             runs_now,
             self.stage_all,
         )?;

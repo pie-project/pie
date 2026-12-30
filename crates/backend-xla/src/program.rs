@@ -51,9 +51,6 @@ struct Instance {
     beam: Option<crate::beam::Seat>,
 
     channels: Vec<ChannelId>,
-    /// The `Channel` slots of the rings the instance holds itself, as its
-    /// binding (or the last rebind) names them.
-    own_rings: Vec<engine::program::RingSlots>,
 
     poisoned: Arc<AtomicBool>,
 
@@ -828,77 +825,12 @@ impl Plane {
         Some(at)
     }
 
-    /// Instance `id`'s beam state moved to the `Instance` run at `row`
-    /// (`Engine::rebind_slots`: the runtime copied it there).
-    pub fn rebind_beam(&mut self, id: InstanceId, row: u32) {
-        if let Some(seat) = self
-            .instances
-            .get_mut(&id)
-            .and_then(|seat| seat.beam.as_mut())
-        {
-            seat.row = row;
-        }
-    }
-
     #[must_use]
     pub fn package(
         &self,
         program: ProgramId,
     ) -> Option<&eta_compiler::codegen::launch::LaunchPackage> {
         self.programs.get(&program).map(|plan| &plan.package)
-    }
-
-    /// An instance's carried rings moved (`Engine::rebind_slots`): the
-    /// runtime copied their cells into the fresh `Channel` slots `rings`
-    /// names, so the instance reads and writes them there from now on.
-    pub fn rebind(
-        &mut self,
-        id: InstanceId,
-        rings: &[engine::program::RingSlots],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let held = self.instances.get(&id).ok_or(Refusal::Closed {
-            what: "instance",
-            id: id.0,
-        })?;
-        let (cells, fed) = self.rows_of(held.program, &held.channels, rings, cell_row)?;
-        if let Some(held) = self.instances.get_mut(&id) {
-            held.cells = cells;
-            held.fed = fed;
-            held.own_rings = rings.to_vec();
-        }
-        Ok(())
-    }
-
-    /// A registered channel's ring moved to fresh `Channel` slots (a park
-    /// and its return): every instance bound to it reads and writes its
-    /// cells there from now on.
-    pub fn rebind_channel(
-        &mut self,
-        id: ChannelId,
-        slots: &[u32],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let Some(held) = self.channel_slots.get_mut(&id) else {
-            return Err(Refusal::Closed {
-                what: "channel",
-                id: id.0,
-            });
-        };
-        *held = slots.to_vec();
-        let bound: Vec<InstanceId> = (self.instances.iter())
-            .filter(|(_, seat)| seat.channels.contains(&id))
-            .map(|(&at, _)| at)
-            .collect();
-        for at in bound {
-            let seat = &self.instances[&at];
-            let (cells, fed) =
-                self.rows_of(seat.program, &seat.channels, &seat.own_rings, cell_row)?;
-            let seat = self.instances.get_mut(&at).expect("listed above");
-            seat.cells = cells;
-            seat.fed = fed;
-        }
-        Ok(())
     }
 
     /// The `Channel` slots a registered channel's ring takes in the pool:
@@ -1068,17 +1000,6 @@ impl Plane {
         Ok(())
     }
 
-    /// What a pass of `program` takes on the device beyond the load's own,
-    /// from its stages as registration compiled them; none for a program
-    /// the host interprets.
-    #[must_use]
-    pub fn fire_facts(&self, program: ProgramId, load_temp: u64) -> engine::program::FireFacts {
-        self.forms
-            .get(program)
-            .map(|form| self.stages.fire_facts(form.key, &form.pooled(), load_temp))
-            .unwrap_or_default()
-    }
-
     /// Program `program`'s device form, where its every stage lowers.
     #[must_use]
     pub fn compiled_form(&self, program: ProgramId) -> Option<&Arc<crate::guest::Compiled>> {
@@ -1206,7 +1127,6 @@ impl Plane {
                 geometry: binding.geometry,
                 beam,
                 channels: binding.channels.clone(),
-                own_rings: binding.ring_slots.clone(),
                 poisoned,
                 cells,
                 on_device: false,
@@ -1217,7 +1137,6 @@ impl Plane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 

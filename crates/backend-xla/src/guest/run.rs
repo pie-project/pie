@@ -709,50 +709,6 @@ impl Stages {
         std::mem::take(&mut self.evicted)
     }
 
-    /// What a pass of the program `key` names takes on the device beyond
-    /// the load's own (`Engine::fire_facts`), from its stages as
-    /// registration compiled them: at each lane rung, the largest temp past
-    /// `load_temp` (the runtime's one temp reservation is the largest loaded
-    /// program's) and the outputs its stages return (not the pool they
-    /// alias). `fixed + lanes · a_lane` covers every rung, up to `top`.
-    /// `carried` names the group variant (the program's carried channels).
-    #[must_use]
-    pub fn fire_facts(
-        &self,
-        key: [u8; 32],
-        carried: &[u32],
-        load_temp: u64,
-    ) -> engine::program::FireFacts {
-        let mut by_lanes: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        // A group's passes (the carried variants): what a fire holds.
-        for ((k, _, batch, c), staged) in &self.map {
-            if *k != key || c.as_slice() != carried {
-                continue;
-            }
-            let Some(program) = &staged.program else {
-                continue;
-            };
-            let m = program.memory;
-            let entry = by_lanes.entry(batch.lanes).or_default();
-            entry.0 = entry.0.max(m.temp.saturating_sub(load_temp));
-            entry.1 += m.output.saturating_sub(m.alias);
-        }
-        let bytes = |lanes: u32| by_lanes.get(&lanes).map_or(0, |&(t, o)| t + o);
-        let one = bytes(1);
-        let a_lane = by_lanes
-            .keys()
-            .filter(|&&r| r > 1)
-            .map(|&r| bytes(r).saturating_sub(one).div_ceil(u64::from(r - 1)))
-            .max()
-            .unwrap_or(0);
-        engine::program::FireFacts {
-            a_lane,
-            fixed: one.saturating_sub(a_lane),
-            max_lanes: by_lanes.keys().copied().max().unwrap_or(0),
-            laid: engine::program::LaidLanes::PowerOfTwo,
-        }
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.map.len()

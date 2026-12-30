@@ -74,15 +74,14 @@ fn encode(readouts: &[Vec<u32>]) -> Vec<u8> {
     out
 }
 
-/// Fires the scenario under `held`; the readouts' bits, the uses read and
-/// the chunks the load seated its weights in.
+/// Fires the scenario under `held`; the readouts' bits and the chunks the load seated its weights in.
 fn served(
     name: &str,
     context: u32,
     long: Option<u32>,
     kind: WeightKind,
     held: Held,
-) -> (Vec<u8>, engine::chunk::WeightUses, u32) {
+) -> (Vec<u8>, u32) {
     let mut model = Model::load(name, None, context, 7);
     let facts = model.loaded.caps.chunks.clone();
     let chunks: u32 = facts
@@ -106,7 +105,6 @@ fn served(
         "{name}: {held:?}: the scenario took {:?}",
         started.elapsed()
     );
-    let uses = engine::WeightCache::uses(&mut model.engine).expect("the uses read");
     if held == Held::Whole {
         // The host copy is gone: a residency that moves an atom is refused.
         let moved = residency(&facts.weights, Held::Moved);
@@ -122,7 +120,7 @@ fn served(
             "{name}: a held set keeps no host copy to move an atom with"
         );
     }
-    (encode(&readouts), uses, chunks)
+    (encode(&readouts), chunks)
 }
 
 fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind) {
@@ -138,7 +136,7 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
         Held::Half,
         Held::Whole,
     ] {
-        let (bits, uses, chunks) = served(name, context, long, kind, held);
+        let (bits, chunks) = served(name, context, long, kind, held);
         // The base build's programs at this pool size: a load that streams
         // nothing (its programs are the base build's, `PIE_XLA_DUMP`
         // shows), its pool grown by the chunks the weights were seated in.
@@ -151,17 +149,6 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
             "{name}: {held:?} answers otherwise than the base build's programs at its pool size"
         );
         eprintln!("{name}: {held:?} = the base build's programs at its pool size, bit for bit");
-        assert!(
-            !uses.uses.is_empty(),
-            "{name}: {held:?}: the fires read weights"
-        );
-        let resident: u32 = uses.held.iter().map(|h| h.resident).sum();
-        let host: u32 = uses.held.iter().map(|h| h.host).sum();
-        match held {
-            Held::None => assert_eq!(resident, 0, "{name}: none resident"),
-            Held::Half => assert!(resident > 0 && host > 0, "{name}: half resident"),
-            _ => assert_eq!(host, 0, "{name}: {held:?}: every atom resident"),
-        }
         match &seated {
             None => seated = Some(bits.clone()),
             Some(want) => assert!(

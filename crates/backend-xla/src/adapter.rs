@@ -365,32 +365,6 @@ pub fn plane_banks(sink: &Sink, seats: &[BankSeat]) -> Result<Vec<BankSeat>> {
     Ok(out)
 }
 
-/// The content key of an adapter (`Engine::adapter_key`): two independent
-/// 64-bit digests (FNV-1a high, SipHash low) of the sink's site word and, in
-/// the sink's plane order, each plane's bank role, its seed's length and its
-/// seed, word for word as CUDA's and Metal's, so one adapter keys the same
-/// on every engine.
-#[must_use]
-pub fn adapter_digest<'a>(sites: u32, planes: impl Iterator<Item = (&'a str, &'a [u8])>) -> u128 {
-    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut sip = std::collections::hash_map::DefaultHasher::new();
-    let mut eat = |bytes: &[u8]| {
-        use std::hash::Hasher;
-        for byte in bytes {
-            fnv = (fnv ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        sip.write(bytes);
-    };
-    eat(&sites.to_le_bytes());
-    for (bank, wire) in planes {
-        eat(bank.as_bytes());
-        eat(&(wire.len() as u64).to_le_bytes());
-        eat(wire);
-    }
-    let sip = std::hash::Hasher::finish(&sip);
-    (u128::from(fnv) << 64) | u128::from(sip)
-}
-
 pub fn planes_of(
     role: Role,
     stated: u32,
@@ -473,8 +447,8 @@ pub fn bf16_bits(value: f32) -> u16 {
 
 /// The adapters landed in the pool's `Adapter` slots, each named by its
 /// first slot ref (what its lanes route by) and held by the instances that
-/// bound it: the runtime keys an adapter by its content
-/// (`Engine::adapter_key`), so instances that carry the same adapter bind
+/// bound it: the runtime keys an adapter by its content,
+/// so instances that carry the same adapter bind
 /// the same slots and it lands once.
 #[derive(Debug, Default)]
 pub struct Landings {
@@ -522,21 +496,6 @@ impl Landings {
                 self.held.remove(&id);
             }
         }
-    }
-
-    /// Adapter `id` now lies in `slots` (the runtime moved it).
-    pub fn rebind(&mut self, id: u32, slots: &[u32]) -> Option<u32> {
-        let mut landing = self.held.remove(&id)?;
-        landing.slots = slots.to_vec();
-        let first = *slots.first()?;
-        self.held.insert(first, landing);
-        Some(first)
-    }
-
-    /// Adapter `id`'s slots, one a plane in [`plane_banks`] order.
-    #[must_use]
-    pub fn slots(&self, id: u32) -> Option<&[u32]> {
-        self.held.get(&id).map(|landing| landing.slots.as_slice())
     }
 
     /// The slot adapter `id` holds bank `bank`'s plane in.

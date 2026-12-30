@@ -63,11 +63,6 @@ pub struct Device {
     /// Where a program a serving fire waits on is counted, from the end of
     /// the load on ([`Device::report_to`]).
     live: std::sync::OnceLock<engine::live::Live>,
-    /// The largest temp of any program compiled or loaded, and of the
-    /// load's own at its seal: the runtime's one temp reservation is the
-    /// largest loaded program's, so a later program adds only its excess.
-    temp_max: std::sync::atomic::AtomicU64,
-    sealed_temp: std::sync::atomic::AtomicU64,
     ordinal: usize,
     kind: String,
     /// The PJRT plugin's build (`Client::platform_version`): what the
@@ -147,8 +142,6 @@ impl Device {
             sealed: std::sync::atomic::AtomicBool::new(false),
             misses: std::sync::atomic::AtomicU64::new(0),
             live: std::sync::OnceLock::new(),
-            temp_max: std::sync::atomic::AtomicU64::new(0),
-            sealed_temp: std::sync::atomic::AtomicU64::new(0),
             dump: std::env::var_os("PIE_XLA_DUMP").map(PathBuf::from),
             disk: disk_cache(),
             set: Mutex::new(std::collections::HashSet::new()),
@@ -197,8 +190,6 @@ impl Device {
             sealed: std::sync::atomic::AtomicBool::new(false),
             misses: std::sync::atomic::AtomicU64::new(0),
             live: std::sync::OnceLock::new(),
-            temp_max: std::sync::atomic::AtomicU64::new(0),
-            sealed_temp: std::sync::atomic::AtomicU64::new(0),
             dump: std::env::var_os("PIE_XLA_DUMP").map(PathBuf::from),
             disk: None,
             set: Mutex::new(std::collections::HashSet::new()),
@@ -518,8 +509,6 @@ impl Device {
             }
         };
         let memory = exe.compiled_memory().unwrap_or_default();
-        self.temp_max
-            .fetch_max(memory.temp, std::sync::atomic::Ordering::Relaxed);
         let program = Arc::new(Program {
             exe: Some(Arc::new(exe)),
             sig,
@@ -662,8 +651,6 @@ impl Device {
             "xla loaded a cached program by its traced key"
         );
         let memory = exe.compiled_memory().unwrap_or_default();
-        self.temp_max
-            .fetch_max(memory.temp, std::sync::atomic::Ordering::Relaxed);
         let program = Arc::new(Program {
             exe: Some(Arc::new(exe)),
             sig,
@@ -1009,23 +996,8 @@ impl Device {
                 "xla program cache: the load's set, never evicted"
             );
         }
-        self.sealed_temp.store(
-            self.temp_max.load(std::sync::atomic::Ordering::Relaxed),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         self.sealed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The largest temp of the load's own programs (those compiled before
-    /// the seal; every one so far where it has not sealed).
-    #[must_use]
-    pub fn load_temp(&self) -> u64 {
-        if self.sealed.load(std::sync::atomic::Ordering::Relaxed) {
-            self.sealed_temp.load(std::sync::atomic::Ordering::Relaxed)
-        } else {
-            self.temp_max.load(std::sync::atomic::Ordering::Relaxed)
-        }
     }
 
     /// From now on every program a serving fire waits on (built, or loaded
