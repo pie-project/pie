@@ -81,4 +81,6 @@ pub use shapes::{
     Attachments, FireShape, StatedSteps, StepComposition, StepFacts, StepGap, StepKind, StepRules,
     StepShape, StepShapes, Treatment,
 };
-pub use transfer::{DeviceReach, KvCopy, KvMove, MemoryDomain};
+pub use transfer::{
+    DeviceReach, KvCopy, KvHandle, KvLayout, KvLayoutKind, KvMove, KvRegion, MemoryDomain,
+};

@@ -1,3 +1,4 @@
+use poem_ir::Dtype;
 use serde::{Deserialize, Serialize};
 
 /// Where memory sits, by who can address it, never by whose device it is.
@@ -31,6 +32,77 @@ impl MemoryDomain {
             MemoryDomain::Device { ordinal, .. } => Some(ordinal),
             MemoryDomain::HostPinned | MemoryDomain::LocalDisk => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KvLayoutKind {
+    KvSeparate,
+    FusedLatent,
+}
+
+impl KvLayoutKind {
+    #[must_use]
+    pub const fn planes(self) -> u64 {
+        match self {
+            KvLayoutKind::KvSeparate => 2,
+            KvLayoutKind::FusedLatent => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvLayout {
+    pub num_layers: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub page_size: u32,
+    pub dtype: Dtype,
+    pub kind: KvLayoutKind,
+    #[serde(default)]
+    pub storage_format: String,
+    #[serde(default)]
+    pub region_page_bytes: Vec<u64>,
+}
+
+impl KvLayout {
+    #[must_use]
+    pub fn page_bytes(&self) -> u64 {
+        if !self.region_page_bytes.is_empty() {
+            return self.region_page_bytes.iter().copied().sum();
+        }
+        let elements = u64::from(self.num_layers)
+            * self.kind.planes()
+            * u64::from(self.num_kv_heads)
+            * u64::from(self.head_dim)
+            * u64::from(self.page_size);
+        (elements * self.dtype.bits()).div_ceil(8)
+    }
+
+    #[must_use]
+    pub fn compatible_with(&self, other: &KvLayout) -> bool {
+        self == other
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvRegion {
+    pub base: u64,
+    pub len: u64,
+    pub page_stride: u64,
+    pub domain: MemoryDomain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvHandle {
+    pub regions: Vec<KvRegion>,
+    pub layout: KvLayout,
+}
+
+impl KvHandle {
+    #[must_use]
+    pub fn page_bytes(&self) -> u64 {
+        self.layout.page_bytes()
     }
 }
 
