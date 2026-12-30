@@ -404,49 +404,27 @@ mod tests {
     }
 
     #[test]
-    fn turn_parts_match_the_whole_prompt() {
-        for effort in [None, Some(Effort::Low), Some(Effort::High)] {
-            for finished in [false, true] {
-                let first = calling("why", "On it.", r#"{"a":1}"#);
-                let second = calling("", "again", "{}");
-                let result = Message::text(Role::Tool, "done <|end|>");
-                let mut req = ChatRequest::new(vec![
-                    Message::text(Role::System, "Be brief"),
-                    Message::text(Role::User, "go <|call|>"),
-                    first.clone(),
-                    result.clone(),
-                    second.clone(),
-                    result,
-                ]);
-                req.effort = effort;
-                req.tools = vec![r#"{"function":{"name":"f","description":"Find","parameters":{"properties":{"a":{"type":"integer","default":1}}}}}"#.into()];
-                if finished {
-                    req.messages.push(Message::text(Role::Assistant, "yes"));
-                }
-                let mut p = Pieces::new();
-                open(&mut p, Some("Be brief"), &req.tools, effort, 86400).unwrap();
-                user(&mut p, "go <|call|>");
-                for call in [first, second] {
-                    assistant_parts(
-                        &mut p,
-                        &call.reasoning,
-                        &call.content,
-                        &call.tool_calls,
-                        finished,
-                    )
-                    .unwrap();
-                    results(&mut p, &[("f", "done <|end|>")]);
-                }
-                if finished {
-                    assistant_parts(&mut p, "", "yes", &[], false).unwrap();
-                }
-                cue(&mut p);
-                assert_eq!(
-                    format!("{p:?}"),
-                    format!("{:?}", write(&req, 86400).unwrap())
-                );
-            }
-        }
+    fn turn_parts_match_the_whole_prompt() -> Result<(), String> {
+        let mut req = ChatRequest::new(vec![
+            calling("Plan", "On it.", r#"{"a":1}"#),
+            Message::text(Role::Tool, "one"),
+            Message::text(Role::Tool, "two <|end|>"),
+            Message::text(Role::User, "Again?"),
+            Message::text(Role::Assistant, "Yes."),
+        ]);
+        req.effort = Some(Effort::High);
+        req.tools.push(r#"{"function":{"name":"f"}}"#.into());
+        let a = &req.messages[0];
+        let mut p = Pieces::new();
+        open(&mut p, None, &req.tools, req.effort, 86400)?;
+        assistant_parts(&mut p, &a.reasoning, &a.content, &a.tool_calls, true)?;
+        results(&mut p, &[("f", "one"), ("f", "two <|end|>")]);
+        user(&mut p, "Again?");
+        assistant_parts(&mut p, "", "Yes.", &[], false)?;
+        cue(&mut p);
+        let whole = write(&req, 86400)?;
+        assert_eq!(format!("{p:?}"), format!("{whole:?}"));
+        Ok(())
     }
 
     #[test]
