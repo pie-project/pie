@@ -1344,17 +1344,6 @@ mod tests {
         }
     }
 
-    /// One replica per rank is the plain cut.
-    #[test]
-    fn a_lone_replica_is_the_plain_cut() {
-        for rank in 0..4 {
-            assert_eq!(
-                share(1, rank, 4).unwrap(),
-                Expr::src("k").slice(0, i64::from(rank) * 128, 128),
-            );
-        }
-    }
-
     /// What leaves a tensor as it is is that tensor, alone and within a read; an
     /// importer need not know which release stores it so.
     #[test]

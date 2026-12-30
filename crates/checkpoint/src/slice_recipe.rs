@@ -328,10 +328,7 @@ impl SliceRecipe {
             }
         };
 
-        Ok(Self {
-            name,
-            slice,
-        })
+        Ok(Self { name, slice })
     }
 
     /// Reads the sliced tensor bytes directly from `source_bytes` into `dst`.

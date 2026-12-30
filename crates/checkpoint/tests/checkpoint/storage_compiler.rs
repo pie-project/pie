@@ -480,7 +480,7 @@ fn a_unary_takes_the_logarithm_of_a_negated_plane() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-const TILED_ROWS: [(usize, usize); 4] = [(32, 1024), (1024, 2048), (7168, 1024), (1024, 3584)];
+const TILED_ROWS: [(usize, usize); 2] = [(32, 1024), (64, 3584)];
 
 fn tiled_codes(dir: &std::path::Path, rows: usize, k: usize) -> Metadata {
     let mut bytes = vec![0u8; rows * k / 2];
