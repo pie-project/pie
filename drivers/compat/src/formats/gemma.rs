@@ -488,7 +488,8 @@ mod tests {
 
     #[test]
     fn words_stay_on_the_release_s_side_of_the_call() {
-        let body = serde_json::json!({
+        use inferlet::pieces::Mark::Control;
+        let body = json!({
             "messages": [
                 {"role":"system","content":"  Be concise.  "},
                 {"role":"user","content":"Hello, world!"},
@@ -503,7 +504,13 @@ mod tests {
         let bolt = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|>Found `<|tool_call>` literally.<|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>";
         let gemma = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|><|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>Found `<|tool_call>` literally.<turn|>\n";
         for (name, want) in [("nemotron35_bolt", bolt), ("gemma4_e", gemma)] {
-            assert_eq!(variant(name).write(&req, &[]).unwrap().0.text(), want);
+            let (pieces, _) = variant(name).write(&req, &[]).unwrap();
+            assert_eq!(pieces.text(), want);
+            let marks = pieces.encode(|run| {
+                let controls = run.iter().filter(|(m, _)| *m == Control);
+                vec![1; controls.map(|(_, s)| s.matches(CALL_OPEN).count()).sum()]
+            });
+            assert_eq!(marks.tokens, [1]);
         }
     }
 
