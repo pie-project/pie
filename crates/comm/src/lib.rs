@@ -114,8 +114,6 @@ pub enum CommTransportKind {
     /// (`backend_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
     /// channel's UDS coordinator.
     MetalShm,
-    /// NIXL RDMA / GPUDirect P2P transfer.
-    Nixl,
     /// macOS Thunderbolt 5 RDMA over UC verbs (`/usr/lib/librdma.dylib`,
     /// LID-only per-link L2 segments, `RDMA_WRITE_WITH_IMM` + TCP OOB bootstrap).
     TbRdma,
@@ -359,7 +357,7 @@ pub enum ReduceOp {
 /// Device/shard-side collective and point-to-point backend contract keyed by [`CommId`].
 ///
 /// Implementations wrap in-process channels (`backend-cpu`), NCCL/RCCL
-/// (`backend-cuda`), NIXL RDMA, or TCP/SHM links for cross-node/heterogeneous PP.
+/// (`backend-cuda`), or TCP/SHM links for cross-node/heterogeneous PP.
 pub trait CollectiveBackend: Send + Sync {
     /// Returns the local rank within `comm`.
     fn rank(&self, comm: CommId) -> CommResult<u32>;

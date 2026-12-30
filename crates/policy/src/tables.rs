@@ -266,7 +266,7 @@ pub struct Tables {
     pub placement_helpers: Column<String, Vec<String>>,
     /// Group -> tenants, sorted (`pie:policy/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
-    /// `(worker, scope)` -> budget directive (`pie:policy/memory-budgets`).
+    /// Worker -> budget directive (`pie:policy/memory-budgets`).
     pub memory_budgets: Column<String, BudgetDirective>,
     /// Notes, by subject, then by (writer, name).
     pub notes: HashMap<Subject, HashMap<(String, String), Value>>,
