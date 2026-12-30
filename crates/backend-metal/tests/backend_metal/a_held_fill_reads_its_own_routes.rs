@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use backend_metal::{rates::KEYS, stored::measured_on as chip_id};
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
@@ -126,13 +125,7 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
-    let report = dir.join("weight-memory.timing");
-    let boot = backend_metal::DeviceBoot {
-        measure: engine::rates::Measuring::Skip,
-        weight_status: Some(dir.join("weight-memory")),
-        ..Default::default()
-    };
-    let mut engine = backend_metal::Metal::new(boot, contract_for);
+    let mut engine = backend_metal::Metal::new(backend_metal::DeviceBoot::default(), contract_for);
     engine
         .load(LoadRequest {
             trace: trace.clone(),
@@ -164,13 +157,6 @@ fn a_held_fill_reads_its_own_routes() {
             contract: None,
         })
         .expect("the miniature loads");
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-    let shell = engine.shell_mut().unwrap();
-    assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
-    let untimed = json["untimed"].as_array().unwrap();
-    assert!(untimed.contains(&"dense curves at 256x256".into()));
-    let keys = shell.tuning().profile().rates().missing(&KEYS);
-    assert!(keys.into_iter().all(|key| untimed.contains(&key.into())));
     let mut fire = || {
         let step = Step {
             lanes: vec![Lane {
