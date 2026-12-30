@@ -422,28 +422,6 @@ pub fn planes(counts: &Counts, multiplied: Option<&[(u32, u32)]>) -> Vec<(u32, u
     planes
 }
 
-/// `tactic`'s time, ns, at `rows` of one `n x k` plane by its curve there
-/// (`rates`): past the curve's last point at that point's rate, never
-/// below it. `None` where no point was timed at the plane.
-#[must_use]
-pub fn plane_ns(
-    target: Target,
-    rates: &profile::rates::Rates,
-    tactic: Tactic,
-    (n, k): (u32, u32),
-    rows: u32,
-) -> Option<f64> {
-    let curves = rates.kernel_curves.as_deref()?;
-    let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
-    let (&(first, _), &(most, last)) = (found.curve.first()?, found.curve.last()?);
-    let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
-    if rows > most {
-        return (last > 0.0).then(|| flops(rows) / (last * 1e3));
-    }
-    let at = rows.max(first);
-    profile::curves::interpolate(&found.curve, f64::from(at)).map(|t| flops(at) / (t * 1e3))
-}
-
 /// The dense tactic over `rungs` (ascending rows) on `target`, the model's
 /// dense planes (`planes`, [`planes`]: each a dispatch reading its plane)
 /// weighed over `rates`; `full` the rows the chunker cuts a prompt by, whose

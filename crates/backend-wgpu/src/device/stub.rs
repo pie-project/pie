@@ -61,11 +61,6 @@ impl Context {
     }
 
     #[must_use]
-    pub fn measures_outside(&self) -> bool {
-        match self.never {}
-    }
-
-    #[must_use]
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         match self.never {}
     }
@@ -312,11 +307,6 @@ impl Buffer {
         _owner: backend_gpu::Owner,
     ) -> Result<Buffer> {
         Err(Fault::Deviceless)
-    }
-
-    #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        match self.never {}
     }
 
     #[must_use]

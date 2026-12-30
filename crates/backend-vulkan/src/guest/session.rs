@@ -44,9 +44,6 @@ pub struct Library {
     seat_layout: vk::DescriptorSetLayout,
     /// By call; why one is missing where it did not lower or build.
     pipelines: std::sync::Mutex<Vec<std::result::Result<vk::Pipeline, String>>>,
-    /// Pipelines [`Library::forget`] took out, which a session may still
-    /// dispatch: destroyed with the library.
-    retired: std::sync::Mutex<Vec<vk::Pipeline>>,
     /// Pipelines built after the load, at a bind.
     serving: std::sync::atomic::AtomicU64,
     /// Where every live instance's slots and heap lie ([`Claims`]).
@@ -57,12 +54,11 @@ impl Drop for Library {
     fn drop(&mut self) {
         let d = &self.core.device;
         let built = self.pipelines.get_mut().expect("library lock poisoned");
-        let retired = self.retired.get_mut().expect("library lock poisoned");
         // SAFETY: the last `Arc<Library>` is gone with the plane and every
         // session that ran its pipelines; each session settles its frames
         // before it drops, so no pending command uses them.
         unsafe {
-            for pipeline in built.iter().flatten().chain(retired.iter()) {
+            for pipeline in built.iter().flatten() {
                 d.destroy_pipeline(*pipeline, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -159,7 +155,6 @@ impl Library {
             set_layout,
             seat_layout,
             pipelines: std::sync::Mutex::new(pipelines),
-            retired: std::sync::Mutex::default(),
             serving: std::sync::atomic::AtomicU64::new(0),
             claims: Claims::default(),
         })
@@ -199,21 +194,6 @@ impl Library {
     #[must_use]
     pub fn built_serving(&self) -> u64 {
         self.serving.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Takes call `call`'s pipeline out, so the next bind that dispatches
-    /// it builds it: the counter's control.
-    pub fn forget(&self, call: u32) {
-        let mut pipelines = self.pipelines.lock().expect("library lock poisoned");
-        if let Some(slot) = pipelines.get_mut(call as usize) {
-            let was = std::mem::replace(slot, Err("forgotten".to_owned()));
-            if let Ok(pipeline) = was {
-                self.retired
-                    .lock()
-                    .expect("library lock poisoned")
-                    .push(pipeline);
-            }
-        }
     }
 
     /// Call `call`'s pipeline; one the load did not build is built now,

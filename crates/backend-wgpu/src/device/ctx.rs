@@ -979,12 +979,6 @@ impl Context {
         0
     }
 
-    /// Whether [`Context::outside`] is measured: never under wgpu.
-    #[must_use]
-    pub fn measures_outside(&self) -> bool {
-        false
-    }
-
     /// The most workgroups one dispatch launches on each axis.
     #[must_use]
     pub fn max_groups(&self) -> [u32; 3] {

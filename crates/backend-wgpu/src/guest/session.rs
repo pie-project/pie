@@ -518,16 +518,6 @@ impl Library {
         self.serving.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Takes call `call`'s pipeline out, so the next bind that dispatches
-    /// it builds it: the counter's control. A session that holds it keeps
-    /// its own handle.
-    pub fn forget(&self, call: u32) {
-        let mut pipelines = self.pipelines.lock().expect("library lock poisoned");
-        if let Some(slot) = pipelines.get_mut(call as usize) {
-            *slot = Err("forgotten".to_owned());
-        }
-    }
-
     /// Call `call`'s pipeline; one the load did not build is built now,
     /// counted, and named.
     fn pipeline(&self, call: u32) -> Result<wgpu::ComputePipeline> {

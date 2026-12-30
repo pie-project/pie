@@ -1776,13 +1776,6 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
             .map_or(0, |library| library.built_serving())
     }
 
-    #[cfg(feature = "wgpu")]
-    fn forget_step(&mut self, call: u32) {
-        if let Some(library) = &self.library {
-            library.forget(call);
-        }
-    }
-
     fn facts(
         &self,
         program: ProgramId,

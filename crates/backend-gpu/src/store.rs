@@ -1530,12 +1530,6 @@ impl<B: GpuApi> Pools<B> {
             .any(|row| matches!(row, Row::State { .. } | Row::Kv { ring: Some(_), .. }))
     }
 
-    /// Whether the load holds recurrent state rows.
-    #[must_use]
-    pub fn has_recurrent(&self) -> bool {
-        self.rows.iter().any(|row| matches!(row, Row::State { .. }))
-    }
-
     #[must_use]
     pub fn watermark(&self) -> engine::frame::Demand {
         self.watermark
@@ -2203,10 +2197,6 @@ impl<B: GpuApi> Pools<B> {
             }
             _ => Ok(()),
         }
-    }
-
-    pub fn unseat_disk(&mut self) {
-        self.disk = None;
     }
 
     /// The disk tier's chunks.

@@ -255,13 +255,6 @@ pub trait Programs<B: Serve>: Default {
         0
     }
 
-    /// Takes guest step call `call`'s pipeline out, so the next bind that
-    /// dispatches it builds it while serving: the control of
-    /// [`Programs::built_serving`].
-    fn forget_step(&mut self, call: u32) {
-        let _ = call;
-    }
-
     /// What an instance of `program` holds in the pool's `Instance` and
     /// `Channel` slots (`Engine::program_facts`).
     fn facts(&self, program: ProgramId, place: &Place<'_, B>) -> Result<ProgramFacts, Refusal>;

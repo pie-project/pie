@@ -2,7 +2,6 @@
 //! frame timed by the device's two timestamps around it: what
 //! `pie-tune vulkan --rates` states in the device's profile.
 
-use backend_gpu::backend::Tactics as _;
 use backend_gpu::error::Result;
 
 use crate::device::{Api, Context, Frame};
@@ -202,27 +201,4 @@ pub fn measure_saying(
         say,
     )
     .map(|measured| on(device, measured))
-}
-
-/// The bf16 matmul rate of `device` at `(m, n, k)`, under the tactic
-/// `tuning` picks ([`backend_gpu::rates::gemm_rate`]).
-pub fn gemm_rate(
-    device: &Context,
-    tuning: &crate::tuning::Tuning,
-    mnk: (u32, u32, u32),
-) -> Result<f64> {
-    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
-    backend_gpu::rates::gemm_rate::<Api>(device, tuning.gemm(tier, mnk.0), &timer, mnk)
-}
-
-/// The attention rate of `device` at `shape`, through the kernel a served
-/// fire takes there ([`backend_gpu::rates::attention_rate`]).
-pub fn attention_rate(
-    device: &Context,
-    tuning: &crate::tuning::Tuning,
-    shape: engine::rates::AttnShape,
-    launch: f64,
-) -> Result<f64> {
-    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
-    backend_gpu::rates::attention_rate::<Api, _>(device, tuning, tier, &timer, shape, launch)
 }

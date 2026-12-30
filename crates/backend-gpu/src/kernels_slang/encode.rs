@@ -433,11 +433,6 @@ pub fn head_grid(
     ])
 }
 
-#[must_use]
-pub const fn head_group(grid: [u32; 3]) -> [u32; 3] {
-    [grid[0], 1, 1]
-}
-
 pub(crate) fn refuse(op: &'static str, detail: impl Into<String>) -> Error {
     Error::Backend {
         op,

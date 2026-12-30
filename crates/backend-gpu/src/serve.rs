@@ -2146,22 +2146,6 @@ impl<B: Serve> Shell<B> {
         named
     }
 
-    /// What a load of `boot` names from its fires at `rung` alone, or where
-    /// [`Shell::load`] names them where `None`: a fire of
-    /// each class and of every mix that cuts a region, staged and walked
-    /// into a sink that fires nothing. Nothing is reserved.
-    pub fn named_at(boot: Boot<'_, B>, rung: Option<u32>) -> Result<Asks> {
-        let (mut boot, mut fitted) = Shell::fit(boot)?;
-        let asks = Shell::name_held(&mut boot, &mut fitted)?;
-        let asks = Shell::lengthen(&mut boot, &mut fitted, asks)?;
-        match rung {
-            None => Ok(asks),
-            Some(_) => {
-                Shell::name(&boot, &fitted, rung)?.map_err(|(_, what)| Fault::Unbound { what })
-            }
-        }
-    }
-
     /// [`Shell::name_all`], or where no load that reads every class's smallest
     /// clip is laid, of a program that serves its text without them, the load
     /// that does that alone: the last it gives up. One with nothing else to
@@ -6035,27 +6019,6 @@ impl<B: Serve> Shell<B> {
         self.dense.tactics_at(rows)
     }
 
-    /// The entry points the dense matmul fires at `rows` over each of the
-    /// model's planes: what the load must have built before ready.
-    pub fn dense_entries_at(&self, rows: u32) -> Result<Vec<&'static str>> {
-        self.dense_planes
-            .iter()
-            .map(|&(n, k, ..)| {
-                crate::kernels_slang::linear::gemm::entry(
-                    B::TARGET,
-                    self.dense.at(rows, n, k),
-                    n,
-                    k,
-                )
-                .map(|fire| fire.entrypoint)
-                .map_err(|why| Fault::Device {
-                    call: "dense entry",
-                    why: why.to_string(),
-                })
-            })
-            .collect()
-    }
-
     /// What this load timed, each by name: its profile's (`rates`, the
     /// dense curves, `resident_workgroups`) and the shell's (the bound
     /// probe). Empty: it measured nothing.
@@ -6082,30 +6045,6 @@ impl<B: Serve> Shell<B> {
         keys.sort_unstable();
         keys.dedup();
         keys
-    }
-
-    /// Every kernel whose pipeline is built, in the order built.
-    #[must_use]
-    pub fn built_kernels(&self) -> Vec<&'static str> {
-        B::built_since(&self.pipelines, 0)
-    }
-
-    /// The stored settle's row of a range `bottom..=top` that replaced the
-    /// curves' kernel with `tactic` (`profile::curves::DenseSettled::ranges`).
-    #[must_use]
-    pub fn settled_row(
-        bottom: u32,
-        top: u32,
-        tactic: crate::kernels_slang::linear::gemm::Tactic,
-    ) -> [u32; 6] {
-        [
-            bottom,
-            top,
-            1,
-            tactic.vector,
-            u32::from(tactic.wide),
-            tier_number(tactic.tier),
-        ]
     }
 
     /// The engine placed the load's programs: the shell fires from here.
@@ -7538,11 +7477,6 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
-    pub fn airborne_steps(&self) -> usize {
-        self.inflight.len()
-    }
-
-    #[must_use]
     pub fn watermark(&self) -> Demand {
         self.pools.watermark()
     }
@@ -7892,11 +7826,6 @@ impl<B: Serve> Shell<B> {
                 })
             })
             .collect()
-    }
-
-    #[must_use]
-    pub fn kv_page_bytes(&self) -> u64 {
-        self.pools.page_bytes()
     }
 
     /// Where `slots` lays each capturing lane's rows: the segment buffer
@@ -8887,21 +8816,6 @@ impl<B: Serve> Shell<B> {
         self.submit_bound.as_ref()
     }
 
-    /// For a test: the stated bound restated at `bound_ns`, every estimate
-    /// read at the ratio the rates step measured alone from here (no probe
-    /// re-times the clock, nothing measured kept), so a test admits a step
-    /// at a ratio it knows. A load whose boot states no bound is left as it
-    /// is.
-    #[doc(hidden)]
-    pub fn hold_to(&mut self, bound_ns: f64) {
-        if let Some(held) = self.submit_bound.as_mut() {
-            held.bound_ns = bound_ns;
-            held.scale = 1.0;
-            held.measured = crate::submit::Measured::default();
-            self.probe = None;
-        }
-    }
-
     /// Under a stated submit bound, re-times the device's clock where frame
     /// `frame` follows an idle device: where the device's queue is empty as
     /// its first step goes out (every submission made on it so far landed,
@@ -9001,13 +8915,6 @@ impl<B: Serve> Shell<B> {
     #[must_use]
     pub fn last_picks(&self) -> &[String] {
         &self.last_picks
-    }
-
-    /// The device time, ns, of the last fire whose time [`Shell::track`]
-    /// read, under a stated bound.
-    #[must_use]
-    pub fn last_landed_ns(&self) -> Option<u64> {
-        self.last_landed
     }
 
     /// Under a stated submit bound, every landed fire's device time filled

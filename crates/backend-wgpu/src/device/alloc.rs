@@ -284,11 +284,6 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        false
-    }
-
-    #[must_use]
     pub fn is_host(&self) -> bool {
         self.slab.mappable
     }

@@ -2086,11 +2086,6 @@ impl Context {
     }
 
     #[must_use]
-    pub fn pipeline_cache_path(&self) -> Option<&std::path::Path> {
-        self.pipeline_cache.path()
-    }
-
-    #[must_use]
     pub fn pipeline_cache(&self) -> &PipelineCache {
         &self.pipeline_cache
     }
