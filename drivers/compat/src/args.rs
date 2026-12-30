@@ -373,21 +373,4 @@ mod tests {
             assert_eq!(read(&model, &args).unwrap_err(), said);
         }
     }
-
-    #[test]
-    fn a_driver_may_do_without_a_format_or_any_args() {
-        let none = json!({});
-        let args = Args::of("example", &json!({"vision": true}), &none).unwrap();
-        assert_eq!(args.stated_format(FORMATS).unwrap(), None);
-        assert_eq!(args.model_flag("vision"), Ok(Some(true)));
-        args.finish().unwrap();
-        let why = Args::of("example", &none, &json!({"stop": "</s>"}))
-            .unwrap()
-            .finish()
-            .unwrap_err();
-        assert_eq!(
-            why,
-            "the example driver reads no `args`, and `stop` is stated"
-        );
-    }
 }

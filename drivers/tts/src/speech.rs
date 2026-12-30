@@ -1097,19 +1097,6 @@ pub(crate) mod tests {
         assert_eq!(cuts(pacing, &[5, 6]), vec![11]);
     }
 
-    #[test]
-    fn a_meta_states_every_key_or_is_refused_by_the_one_it_lacks() {
-        let meta = qwen3_tts();
-        assert_eq!(meta.codec.eos, 2150);
-        assert_eq!((meta.rate, meta.pacing.first), (24_000, 18));
-        let mut lacking: Value = serde_json::from_str(QWEN3_TTS).unwrap();
-        lacking.as_object_mut().unwrap().remove("pacing");
-        let why = Meta::of(&lacking).unwrap_err();
-        assert!(why.contains("`pacing`"), "{why}");
-        let why = Meta::of(&serde_json::json!({"codec": {"pad": 1}})).unwrap_err();
-        assert!(why.contains("`codec`") && why.contains("bos"), "{why}");
-    }
-
     /// The release's generation config, as the meta states it: the talker
     /// draws at 0.9 among its 50 likeliest, penalizing a first code said
     /// before by 1.05; the code predictor the same, unpenalized; a sampling

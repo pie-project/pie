@@ -1565,6 +1565,7 @@ name = "marked"
 version = "0.7.0"
 dependencies = [
  "inferlet",
+ "serde_json",
 ]
 
 [[package]]

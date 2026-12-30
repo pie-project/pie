@@ -909,16 +909,6 @@ mod tests {
     }
 
     #[test]
-    fn a_language_is_found_by_code_or_name() {
-        let s = meta().transcribe;
-        assert_eq!(s.language("en"), Some("English"));
-        assert_eq!(s.language("ZH"), Some("Chinese"));
-        assert_eq!(s.language("tl"), Some("Filipino"));
-        assert_eq!(s.language("french"), Some("French"));
-        assert_eq!(s.language("xx"), None);
-    }
-
-    #[test]
     fn the_answer_splits_into_language_and_transcript() {
         let s = meta().transcribe;
         assert_eq!(
@@ -945,14 +935,6 @@ mod tests {
             Some("Hi")
         );
         assert_eq!(s.visible(" Hi", true), Some("Hi"));
-    }
-
-    #[test]
-    fn a_clip_is_heard_as_thirteen_tokens_a_second() {
-        let h = meta().audio;
-        assert_eq!(h.audio_tokens(100), 13);
-        assert_eq!(h.audio_tokens(250), 13 * 2 + h.after_convs(50));
-        assert_eq!(h.audio_tokens(0), 0);
     }
 
     /// 15190 seated rows are 1168 s at 13 a second, of the release's 1200

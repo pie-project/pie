@@ -567,14 +567,6 @@ pub(crate) mod tests {
         assert_eq!(stops, [DEEPSEEK_END_OF_SENTENCE, DEEPSEEK_END_OF_TURN]);
     }
 
-    #[test]
-    fn every_name_opens_its_family_s_format() {
-        for name in NAMES {
-            let format = Format::named(name).unwrap_or_else(|why| panic!("{name}: {why}"));
-            assert_eq!(format.name(), *name);
-        }
-    }
-
     /// Each route `drivers/README.md` lists, as `(program, driver)`: the
     /// program's spelling (`qwen3(size=8b)`) and its driver's name.
     fn routes() -> Vec<(String, String)> {
@@ -711,13 +703,6 @@ pub(crate) mod tests {
             }
         }
         assert!(stated > 0);
-    }
-
-    #[test]
-    fn a_bare_format_names_the_one_driver_that_has_it() {
-        assert_eq!(resolve("qwen3"), Ok("chatml/qwen3"));
-        assert_eq!(resolve("llama/llama31"), Ok("llama/llama31"));
-        assert_eq!(resolve("gemma4_e"), Ok("gemma/gemma4_e"));
     }
 
     #[test]

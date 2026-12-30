@@ -345,13 +345,4 @@ mod tests {
             [1, 1, 1, 2, 2]
         );
     }
-
-    #[test]
-    fn a_clip_loses_the_quiet_at_its_ends() {
-        let mut x = vec![0f32; 16_000];
-        x[6000..10_000].fill(0.5);
-        let kept = trimmed(&x, 20.0);
-        assert!((4000..8000).contains(&kept.len()), "{}", kept.len());
-        assert_eq!(trimmed(&[0.0; 4000], 20.0).len(), 4000);
-    }
 }

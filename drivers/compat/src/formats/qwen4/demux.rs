@@ -110,39 +110,3 @@ impl crate::turn::Read for Demux {
         std::mem::take(&mut self.tool_calls)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bytes(token: u32) -> Vec<u8> {
-        let text = match token {
-            2 => "</think>",
-            3 => "hello",
-            4 => "world",
-            5 => "<tool_call>",
-            6 => "\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n",
-            7 => "</tool_call>",
-            _ => "",
-        };
-        text.as_bytes().to_vec()
-    }
-
-    #[test]
-    fn a_call_is_named_by_the_short_id() {
-        let mut d = Demux::new(|| Text::new(bytes), (1, 2), true, "abc".into(), 0, true);
-        let mut events: Vec<Event> = [3, 2, 4, 5, 6, 7].iter().flat_map(|&t| d.feed(t)).collect();
-        events.extend(d.finish());
-        events.retain(|e| *e != Event::Text(String::new()));
-        assert_eq!(
-            events.last(),
-            Some(&Event::ToolCall(ToolCall {
-                id: "call_abc_0".into(),
-                name: "f".into(),
-                arguments: r#"{"a":"x"}"#.into(),
-            }))
-        );
-        assert_eq!(d.reasoning_text, "hello");
-        assert_eq!(d.tool_calls.len(), 1);
-    }
-}

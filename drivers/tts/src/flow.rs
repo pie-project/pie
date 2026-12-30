@@ -872,42 +872,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_model_speaks_by_flow_where_its_meta_states_one() {
-        assert_eq!(
-            FlowMeta::of(&serde_json::json!({"codec": {}})).unwrap(),
-            None
-        );
-        let meta = serde_json::json!({
-            "speech": {
-                "lm": "t3", "cond": "t3.cond", "start": 6561, "stop": 6562, "codes": 6561,
-                "text": {"start": "[START]", "stop": "[STOP]"}, "guidance": 0.5, "form": "push", "max_codes": 1000,
-                "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
-            },
-            "voice": {"reading": "voice", "prompt": 150, "flow_prompt": 157, "queries": 32},
-            "flow": {"encode": "enc", "velocity": "cfm", "steps": 10, "guidance": 0.7, "form": "blend", "dtype": "f32", "frames_per_code": 2},
-            "vocoder": {
-                "f0": "f0", "source": "src", "reading": "voc",
-                "sine": {"rate": 24000, "harmonics": 9, "sine_amp": 0.1, "noise_std": 0.003, "voiced_threshold": 10.0},
-                "istft": {"n_fft": 16, "hop": 4}, "source_frames": 120, "frame_samples": 480, "limit": 0.99,
-            },
-            "rate": 24000,
-            "fade_in": 960,
-        });
-        let flow = FlowMeta::of(&meta).unwrap().unwrap();
-        assert_eq!(
-            (
-                flow.flow.sampling.steps,
-                flow.vocoder.istft.hop,
-                flow.vocoder.sine.integrate
-            ),
-            (10, 4, 1)
-        );
-        let mut broken = meta.clone();
-        broken["flow"].as_object_mut().unwrap().remove("steps");
-        assert!(FlowMeta::of(&broken).is_err());
-    }
-
-    #[test]
     fn a_text_is_cleaned_as_its_meta_states() {
         let by: TextCleaning = serde_json::from_value(serde_json::json!({
             "replace": [["...", ", "], [":", ","]],

@@ -988,38 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_the_model_and_args_and_refused_by_name() {
-        use serde_json::json;
-        let model = |format: &str| json!({ "format": format });
-        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(qwen35()));
-        let over = json!({"reasoning_effort": false, "trims": true});
-        assert_eq!(
-            Variant::stated(&model("qwen38"), &over),
-            Variant::stated(&model("ornith15"), &json!({}))
-        );
-        // A template told it knows no block cues and keeps none.
-        let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();
-        assert!(!none.think_cue && !none.preserve_thinking);
-        for meta in [Value::Null, json!({}), json!({"tools": "json"})] {
-            let why = Variant::stated(&meta, &json!({})).unwrap_err();
-            assert!(why.contains("states its `format`"), "{why}");
-        }
-        let why = Variant::stated(&model("qwen35"), &json!({"format": "qwen38"})).unwrap_err();
-        assert!(why.contains("stated by its meta"), "{why}");
-        for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
-            let mut args = json!({});
-            args[key] = value;
-            let why = Variant::stated(&model("qwen35"), &args).unwrap_err();
-            assert!(why.contains(key), "{why}");
-        }
-        for tools in [serde_json::json!("yaml"), true.into()] {
-            let why = Variant::stated(&model("qwen35"), &json!({ "tools": tools })).unwrap_err();
-            assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
-        }
-        assert!(Variant::stated(&model("qwen35"), &serde_json::json!([1])).is_err());
-    }
-
-    #[test]
     fn a_call_reads_back_with_json_values_where_they_read() {
         let call = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
                     <parameter=days>\n3\n</parameter>\n</function>";

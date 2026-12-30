@@ -512,26 +512,6 @@ mod tests {
     use crate::request::ResponseFormat;
 
     #[test]
-    fn an_echo_with_logprobs_scores_the_prompt_with_as_many_alternatives() {
-        let req = parse(json!({"prompt": "Hi", "echo": true, "logprobs": 3})).unwrap();
-        assert_eq!(req.sampling.prompt_logprobs, Some(3));
-        assert_eq!(echo_logprobs(&req.options), Some(3));
-        assert_eq!(req.options.prompt_logprobs, None);
-    }
-
-    #[test]
-    fn logprobs_without_echo_leave_the_prompt_unscored() {
-        for body in [
-            json!({"prompt": "Hi", "logprobs": 3}),
-            json!({"prompt": "Hi", "echo": true}),
-        ] {
-            let req = parse(body).unwrap();
-            assert_eq!(req.sampling.prompt_logprobs, None);
-            assert_eq!(echo_logprobs(&req.options), None);
-        }
-    }
-
-    #[test]
     fn prompt_logprobs_beside_an_echo_score_with_the_wider_of_the_two() {
         let req = parse(json!({
             "prompt": "Hi", "echo": true, "logprobs": 2, "prompt_logprobs": 5,

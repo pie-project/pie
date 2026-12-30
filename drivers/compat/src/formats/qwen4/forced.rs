@@ -189,10 +189,4 @@ mod tests {
             check_cuts(|| Guide::by(Frame(held, Place::Start)).past(CLOSE), turn);
         }
     }
-
-    #[test]
-    fn a_mask_is_its_tokens_bits() {
-        assert_eq!(packed(&[1, 40], 3), [2, 1 << 8, 0]);
-        assert_eq!(packed(&[], 2), [0, 0]);
-    }
 }

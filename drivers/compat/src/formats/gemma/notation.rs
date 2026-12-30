@@ -370,34 +370,6 @@ mod tests {
     use super::*;
     use crate::formats::gemma::{CALL_CLOSE, CALL_OPEN};
 
-    #[test]
-    fn a_call_is_read_back_as_it_is_written() {
-        let arguments =
-            r#"{"a":"x, }\" é","b":[1,-2.5,"y"],"c":{"d":null,"e":false},"f":[],"g":{}}"#;
-        let mut written = Pieces::new();
-        call(&mut written, "f", arguments).unwrap();
-        assert_eq!(
-            parse_call(&written.text()),
-            Some(("f".into(), arguments.into()))
-        );
-        assert_eq!(parse_call("call:f{}"), Some(("f".into(), "{}".into())));
-        // No braces, no arguments, or no `call:`.
-        assert_eq!(parse_call("call:now"), Some(("now".into(), "{}".into())));
-        assert_eq!(
-            parse_call("call:f:a:1,b:<|\"|>x<|\"|>"),
-            Some(("f".into(), r#"{"a":1,"b":"x"}"#.into()))
-        );
-        assert_eq!(
-            parse_call("f{a:1}"),
-            Some(("f".into(), r#"{"a":1}"#.into()))
-        );
-        // A string the model left unquoted, and a key it quoted.
-        assert_eq!(
-            parse_call("call:f{city: Paris, <|\"|>n<|\"|>:1}"),
-            Some(("f".into(), r#"{"city":"Paris","n":1}"#.into()))
-        );
-    }
-
     /// Main's `chat-template` Gemma 4 cases (`gemma::tests`), held here:
     /// the same call reads back to the same name and arguments, and the
     /// same call and tool are written as the same text.

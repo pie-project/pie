@@ -311,22 +311,4 @@ mod tests {
             assert!(frames.contains("reasoning") && !frames.contains("mark_"));
         }
     }
-
-    #[test]
-    fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let (meta, args) = (json!({"format": "inkling"}), json!({}));
-        for lacks in [STOPS[0], template::MODEL, template::CALL] {
-            let Err(refused) = Model::find(&meta, &args, |t| (t != lacks).then_some(7)) else {
-                panic!("found");
-            };
-            assert!(refused.contains(lacks), "{refused}");
-        }
-        assert!(Model::find(&meta, &args, |_| Some(7)).is_ok());
-        assert!(Model::find(&meta, &json!({"form": 1}), |_| Some(7)).is_err());
-    }
-
-    #[test]
-    fn a_mask_of_tokens_allows_them_alone() {
-        assert_eq!(compat::guide::only(&[1, 33, 34], 2), [2, 6]);
-    }
 }

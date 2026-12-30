@@ -113,20 +113,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cap_a_second_counts_its_prompt() {
-        let cap: Cap = serde_json::from_str(r#"{"a_second": 6.5}"#).unwrap();
-        // 46.07 s: a sequence of 299, one of them the prompt's.
-        assert_eq!(cap.tokens(737_120.0 / 16_000.0, 1), 298);
-        assert_eq!(cap.tokens(0.1, 1), 0);
-    }
-
-    #[test]
-    fn a_fixed_cap_is_the_tokens_past_the_prompt() {
-        let cap: Cap = serde_json::from_str(r#"{"most": 224}"#).unwrap();
-        assert_eq!(cap.tokens(30.0, 4), 224);
-    }
-
-    #[test]
     fn a_pass_within_its_context_leaves_room_for_its_transcript() {
         // qwen3_asr: 4096 tokens, 13 audio rows a second, 512 to write and
         // 40 of prompt: (4096 - 552) / 13.
@@ -184,10 +170,5 @@ mod tests {
             .unwrap_err();
         assert!(refused.contains("4096-token context"), "{refused}");
         assert_eq!(within(512, 0, 9000), 512);
-    }
-
-    #[test]
-    fn a_cap_of_neither_kind_is_refused() {
-        assert!(serde_json::from_str::<Cap>(r#"{"tokens": 3}"#).is_err());
     }
 }

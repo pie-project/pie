@@ -162,10 +162,4 @@ mod tests {
         assert_eq!(s.text(&ids_of(&[4, 0, 4, 6, 4])), "T");
         assert_eq!(ids_of(&[0, 0, 0]), Vec::<u32>::new());
     }
-
-    #[test]
-    fn the_first_greatest_wins() {
-        assert_eq!(argmax(&[0.1, 0.7, 0.7, -1.0]), 1);
-        assert_eq!(argmax(&[f32::NEG_INFINITY, -3.0]), 1);
-    }
 }

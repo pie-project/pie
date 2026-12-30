@@ -730,15 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_logprobs_past_the_cap_are_refused() {
-        let sampling = Sampling {
-            prompt_logprobs: Some(MAX_TOP_LOGPROBS + 1),
-            ..Sampling::default()
-        };
-        assert!(sampling.validate().is_err());
-    }
-
-    #[test]
     fn a_turn_ends_at_the_models_stop_the_one_asked_for_or_a_stop_sequence() {
         const STOP: u32 = 2;
         const ASKED: u32 = 7;

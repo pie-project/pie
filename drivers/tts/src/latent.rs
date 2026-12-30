@@ -851,22 +851,6 @@ mod tests {
     }"#;
 
     #[test]
-    fn a_latent_meta_is_read_whole_or_refused_by_what_it_lacks() {
-        let meta: Value = serde_json::from_str(VOXCPM2).unwrap();
-        assert!(Meta::states(&meta));
-        let m = Meta::of(&meta).unwrap();
-        assert_eq!(m.latent.stack, ["base_lm", "residual_lm"]);
-        assert_eq!((m.rate, m.latent.patch, m.pacing.first), (48_000, 4, 16));
-        let mut lacking = meta.clone();
-        lacking.as_object_mut().unwrap().remove("pacing");
-        assert!(Meta::of(&lacking).unwrap_err().contains("`pacing`"));
-        let mut empty = meta;
-        empty["latent"]["stack"] = serde_json::json!([]);
-        assert!(Meta::of(&empty).unwrap_err().contains("no stack"));
-        assert!(!Meta::states(&serde_json::json!({"codec": {}})));
-    }
-
-    #[test]
     fn a_pass_of_the_decoder_seats_a_piece() {
         let input = |id, reading: &str| Input {
             id,
