@@ -7,8 +7,8 @@
 //! result; its route's `args` may turn them off (`vision = false`).
 
 use crate::args::Args;
-use crate::tools::schema::{admits, arguments, tojson};
 use crate::request::Still;
+use crate::tools::schema::{arguments, tojson, typed};
 use crate::vision::Vision;
 use crate::{ChatRequest, Message, Part, Role, Thinking, ToolCall};
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -284,43 +284,6 @@ key ::= [A-Za-z0-9_.-]+
 value ::= ([^<] | "<" [^/])*
 tool ::= {names}"#
     ))
-}
-
-/// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
-pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
-        return arguments.to_string();
-    };
-    let schema = tools
-        .iter()
-        .find_map(|tool| {
-            let tool: Value = serde_json::from_str(tool).ok()?;
-            let function = tool.get("function").unwrap_or(&tool);
-            (function["name"] == name).then(|| function["parameters"].clone())
-        })
-        .unwrap_or_default();
-    for (key, value) in &mut arguments {
-        if let Value::String(text) = value
-            && !is_string(text, &schema["properties"][key])
-            && let Ok(json) = serde_json::from_str(text)
-        {
-            *value = json;
-        }
-    }
-    Value::Object(arguments).to_string()
-}
-
-/// Whether `text` is a string to its schema: one of the strings it lists, or
-/// any where it allows strings and `text` is not the `null` of one that
-/// allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    schema["const"] == text
-        || schema["enum"]
-            .as_array()
-            .is_some_and(|of| of.iter().any(|one| one == text))
-        || (admits(schema, "string") && !(text == "null" && admits(schema, "null")))
 }
 
 /// The release's one template, as a [`crate::tagged`] driver serves it.

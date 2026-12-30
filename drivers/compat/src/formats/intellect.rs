@@ -8,7 +8,7 @@
 pub mod demux;
 
 use crate::args::Args;
-use crate::tools::schema::tojson;
+use crate::tools::schema::{lists, tojson, typed_by};
 use crate::{ChatRequest, Effort, Message, Role};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value, json};
@@ -172,37 +172,21 @@ fn answered(messages: &[Message], at: usize) -> Option<&str> {
 }
 
 /// The arguments of a call to `name`, each the text the model wrote: a
-/// string where its tool's schema allows no other kind or it reads as none
-/// the schema allows, else the JSON it spells.
+/// string where its tool's schema lists it as one, allows no other kind or
+/// it reads as none the schema allows, else the JSON it spells.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
-        return arguments.to_string();
-    };
-    let schema = tools
-        .iter()
-        .find_map(|tool| {
-            let tool: Value = serde_json::from_str(tool).ok()?;
-            let function = tool.get("function").unwrap_or(&tool);
-            (function["name"] == name).then(|| function["parameters"].clone())
-        })
-        .unwrap_or_default();
-    for (key, value) in &mut arguments {
-        let (Value::String(text), Some(schema)) = (&*value, schema["properties"].get(key)) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<Value>(text) else {
-            continue;
-        };
+    typed_by(name, arguments, tools, |text, schema| {
+        if schema.is_null() || lists(text, schema) {
+            return None;
+        }
+        let json: Value = serde_json::from_str(text).ok()?;
         let read = match kinds(schema) {
             None => true,
             Some(kinds) if !kinds.contains(&"string") => true,
             Some(kinds) => !json.is_string() && kinds.contains(&kind(&json, &kinds)),
         };
-        if read {
-            *value = json;
-        }
-    }
-    Value::Object(arguments).to_string()
+        read.then_some(json)
+    })
 }
 
 /// The kinds of value a schema allows by its type, its types or its

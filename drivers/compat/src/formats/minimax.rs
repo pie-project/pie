@@ -6,7 +6,7 @@
 //! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
-use crate::tools::schema::{admits, arguments, tojson};
+use crate::tools::schema::{admits, arguments, is_string, parameters, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -509,18 +509,13 @@ fn elements(mut text: &str) -> Option<(Vec<(String, Value)>, &str)> {
 }
 
 /// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
+/// schema says it is, in an object's or a list's parts too: a string where
+/// the schema says string, else JSON where it reads as JSON.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
     let Ok(mut arguments) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_string();
     };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"].clone())
-    });
-    read(&mut arguments, &schema.unwrap_or_default());
+    read(&mut arguments, &parameters(name, tools));
     arguments.to_string()
 }
 
@@ -551,12 +546,6 @@ fn read(value: &mut Value, schema: &Value) {
         }
         _ => {}
     }
-}
-
-/// Whether `text` is a string to its schema: one that allows strings, and
-/// not the `null` of one that allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
 }
 
 impl crate::tagged::Family for Variant {

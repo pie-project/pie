@@ -5,7 +5,7 @@
 //! kept. Cascade 3 keeps it all, and has the results in a turn of their own.
 
 use crate::args::Args;
-use crate::tools::schema::{admits, arguments, tojson};
+use crate::tools::schema::{admits, arguments, is_string, tojson, typed_by};
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
 use inferlet::pieces::{Mark, Pieces, answer};
 use serde_json::{Map, Value};
@@ -322,21 +322,7 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
 /// and `None` (as the template spells them) where it says boolean or null,
 /// else JSON where it reads as JSON.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
-        return arguments.to_string();
-    };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"]["properties"].clone())
-    });
-    for (key, value) in &mut arguments {
-        let schema = schema.as_ref().map_or(&Value::Null, |of| &of[key]);
-        if let Some(read) = value.as_str().and_then(|text| read(text, schema)) {
-            *value = read;
-        }
-    }
-    Value::Object(arguments).to_string()
+    typed_by(name, arguments, tools, read)
 }
 
 /// `text` as `schema` has it, where it is no string.
@@ -345,7 +331,7 @@ fn read(text: &str, schema: &Value) -> Option<Value> {
         "True" | "true" if admits(schema, "boolean") => Some(Value::Bool(true)),
         "False" | "false" if admits(schema, "boolean") => Some(Value::Bool(false)),
         "None" | "null" if admits(schema, "null") => Some(Value::Null),
-        _ if admits(schema, "string") => None,
+        _ if is_string(text, schema) => None,
         _ => serde_json::from_str(text).ok(),
     }
 }
