@@ -4,9 +4,6 @@ use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{Ctx, refuse};
 use crate::kernels_cuda::tensor::Tensor;
 
-/// Bytes of one `vllm::Signal`, rounded up to what a rank allocates.
-pub const SIGNAL_BYTES: u64 = 4096;
-
 /// A rank's view of a group whose ranks map one another's memory; its
 /// collectives read the peers' stages directly instead of going through NCCL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,44 +140,6 @@ pub fn all_gather(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
     {
         let _ = comm;
         Err(crate::kernels_cuda::jit::runtimeless(OP))
-    }
-}
-
-/// Runs `body`'s collectives as one NCCL group, so several small gathers on
-/// the same communicator and stream go out as one launch instead of one each.
-pub fn grouped<R>(op: &'static str, body: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-    #[cfg(feature = "rocm")]
-    {
-        let nccl = rccl(op)?;
-        // SAFETY: `ncclGroupStart` takes no arguments; it opens a group on this
-        // thread.
-        answered(op, "ncclGroupStart", unsafe {
-            if crate::kernels_cuda::sizing::active() {
-                // A size-only walk (`crate::kernels_cuda::sizing`) runs no collective.
-                sys::NCCL_SUCCESS
-            } else {
-                (nccl.ncclGroupStart)()
-            }
-        })?;
-        let ran = body();
-        // SAFETY: closes the group opened above, on the same thread, whatever
-        // `body` answered.
-        let ended = answered(op, "ncclGroupEnd", unsafe {
-            if crate::kernels_cuda::sizing::active() {
-                // A size-only walk (`crate::kernels_cuda::sizing`) runs no collective.
-                sys::NCCL_SUCCESS
-            } else {
-                (nccl.ncclGroupEnd)()
-            }
-        });
-        let out = ran?;
-        ended?;
-        Ok(out)
-    }
-    #[cfg(not(feature = "rocm"))]
-    {
-        let _ = op;
-        body()
     }
 }
 

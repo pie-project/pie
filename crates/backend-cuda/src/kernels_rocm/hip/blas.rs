@@ -357,30 +357,3 @@ pub unsafe fn gemm_batched(
     // SAFETY: the caller guarantees `handle` is live and bound.
     unsafe { with_workspace(blas, handle, CALL, workspace, &run) }
 }
-
-/// A rocBLAS handle owned by its creator, destroyed on drop.
-pub struct Handle(Blas);
-
-impl Handle {
-    pub fn new() -> Result<Self, Refused> {
-        const CALL: &str = "rocblas_create_handle";
-        let mut handle: Blas = core::ptr::null_mut();
-        // SAFETY: `handle` is the live local rocBLAS writes the new handle to.
-        answered(CALL, unsafe { create(&raw mut handle) })?;
-        Ok(Self(handle))
-    }
-
-    #[must_use]
-    pub fn raw(&self) -> Blas {
-        self.0
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if let Ok(blas) = sys::rocblas() {
-            // SAFETY: the handle came from `rocblas_create_handle`, destroyed once.
-            unsafe { (blas.rocblas_destroy_handle)(self.0) };
-        }
-    }
-}

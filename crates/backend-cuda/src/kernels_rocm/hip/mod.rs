@@ -112,32 +112,6 @@ macro_rules! check {
     }};
 }
 
-/// How many HIP devices this process can see.
-pub fn device_count() -> Result<u32, Error> {
-    let mut count: c_int = 0;
-    check!("hip.device_count", hipGetDeviceCount(&raw mut count));
-    Ok(u32::try_from(count).unwrap_or(0))
-}
-
-pub fn set_device(ordinal: u32) -> Result<(), Error> {
-    let ordinal = c_int::try_from(ordinal).map_err(|_| Error::Backend {
-        op: "hip.set_device",
-        detail: format!("ordinal {ordinal} does not fit an int"),
-    })?;
-    check!("hip.set_device", hipSetDevice(ordinal));
-    Ok(())
-}
-
-/// Threads per wavefront: 64 on CDNA (MI-series), 32 on RDNA.
-pub fn warp_size(ordinal: u32) -> Result<u32, Error> {
-    let mut value: c_int = 0;
-    check!(
-        "hip.warp_size",
-        hipDeviceGetAttribute(&raw mut value, sys::ATTR_WARP_SIZE, ordinal as c_int)
-    );
-    Ok(value as u32)
-}
-
 /// The compute units of device `ordinal` that this process's queues run
 /// on, as the engine stated them from the process's CU masks
 /// ([`hold_queue_units`]); every count of the device's units here answers
@@ -189,133 +163,6 @@ pub fn all_multiprocessors(ordinal: u32) -> Result<u32, Error> {
         )
     );
     Ok(value as u32)
-}
-
-/// A device allocation, freed on drop.
-pub struct Buffer {
-    ptr: *mut c_void,
-    bytes: usize,
-}
-
-impl Buffer {
-    pub fn alloc(bytes: usize) -> Result<Self, Error> {
-        let mut ptr: *mut c_void = core::ptr::null_mut();
-        check!("hip.alloc", hipMalloc(&raw mut ptr, bytes.max(1)));
-        Ok(Self { ptr, bytes })
-    }
-
-    pub fn from_slice<T: Copy>(host: &[T]) -> Result<Self, Error> {
-        let buffer = Self::alloc(size_of_val(host))?;
-        check!(
-            "hip.upload",
-            hipMemcpy(
-                buffer.ptr,
-                host.as_ptr().cast(),
-                buffer.bytes,
-                sys::MEMCPY_HOST_TO_DEVICE
-            )
-        );
-        Ok(buffer)
-    }
-
-    pub fn read<T: Copy + Default>(&self) -> Result<Vec<T>, Error> {
-        let mut host = vec![T::default(); self.bytes / size_of::<T>()];
-        check!(
-            "hip.download",
-            hipMemcpy(
-                host.as_mut_ptr().cast(),
-                self.ptr,
-                size_of_val(host.as_slice()),
-                sys::MEMCPY_DEVICE_TO_HOST
-            )
-        );
-        Ok(host)
-    }
-
-    #[must_use]
-    pub fn device_ptr(&self) -> u64 {
-        self.ptr as u64
-    }
-
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if let Ok(api) = sys::api() {
-            // SAFETY: `ptr` came from `hipMalloc` and is freed exactly once.
-            unsafe { (api.hip.hipFree)(self.ptr) };
-        }
-    }
-}
-
-pub struct Stream(sys::Stream);
-
-impl Stream {
-    pub fn new() -> Result<Self, Error> {
-        let mut stream: sys::Stream = core::ptr::null_mut();
-        check!("hip.stream", hipStreamCreate(&raw mut stream));
-        Ok(Self(stream))
-    }
-
-    pub fn synchronize(&self) -> Result<(), Error> {
-        check!("hip.synchronize", hipStreamSynchronize(self.0));
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn raw(&self) -> sys::Stream {
-        self.0
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        if let Ok(api) = sys::api() {
-            kfd::forget(self.0);
-            // SAFETY: the stream came from `hipStreamCreate` and is destroyed once.
-            unsafe { (api.hip.hipStreamDestroy)(self.0) };
-        }
-    }
-}
-
-/// A point on a stream's timeline, for timing the work between two.
-pub struct Event(rt::Event);
-
-impl Event {
-    pub fn new() -> Result<Self, Error> {
-        let mut event: rt::Event = core::ptr::null_mut();
-        check!("hip.event", hipEventCreate(&raw mut event));
-        Ok(Self(event))
-    }
-
-    pub fn record(&self, stream: &Stream) -> Result<(), Error> {
-        check!("hip.event_record", hipEventRecord(self.0, stream.0));
-        Ok(())
-    }
-
-    /// Milliseconds from `start` to `self`, waiting for `self` to land.
-    pub fn since(&self, start: &Event) -> Result<f32, Error> {
-        check!("hip.event_sync", hipEventSynchronize(self.0));
-        let mut ms = 0f32;
-        check!(
-            "hip.event_elapsed",
-            hipEventElapsedTime(&raw mut ms, start.0, self.0)
-        );
-        Ok(ms)
-    }
-}
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        if let Ok(api) = sys::api() {
-            // SAFETY: the event came from `hipEventCreate` and is destroyed once.
-            unsafe { (api.hip.hipEventDestroy)(self.0) };
-        }
-    }
 }
 
 /// A compiled code object plus the mangled names hiprtc lowered each
@@ -494,129 +341,29 @@ pub fn compile(
     })
 }
 
-/// A loaded code object, unloaded on drop.
-pub struct Module(sys::Module);
-
-impl Module {
-    pub fn load(code: &[u8]) -> Result<Self, Error> {
-        // A kernel that asks HIP for a buffer at its first launch would
-        // allocate on the device after the load: refused by name.
-        code_object::refuse_late_buffers(code).map_err(|detail| Error::Backend {
-            op: "hip.module_load",
-            detail,
-        })?;
-        let mut module: sys::Module = core::ptr::null_mut();
-        check!(
-            "hip.module_load",
-            hipModuleLoadData(&raw mut module, code.as_ptr().cast())
-        );
-        Ok(Self(module))
-    }
-
-    pub fn function(&self, symbol: &str) -> Result<Function, Error> {
-        let name = CString::new(symbol).map_err(|_| Error::Backend {
-            op: "hip.function",
-            detail: format!("`{symbol}` contains a NUL"),
-        })?;
-        let mut function: sys::Function = core::ptr::null_mut();
-        check!(
-            "hip.function",
-            hipModuleGetFunction(&raw mut function, self.0, name.as_ptr())
-        );
-        Ok(Function(function))
-    }
-}
-
-impl Drop for Module {
-    fn drop(&mut self) {
-        if let Ok(api) = sys::api() {
-            // SAFETY: the module came from `hipModuleLoadData` and is unloaded once.
-            unsafe { (api.hip.hipModuleUnload)(self.0) };
-        }
-    }
-}
-
-/// A kernel inside a [`Module`]; valid only while that module is loaded.
-#[derive(Clone, Copy)]
-pub struct Function(sys::Function);
-
-impl Function {
-    /// Enqueues the kernel. `params` holds one pointer per kernel argument,
-    /// each pointing at that argument's value, as `hipModuleLaunchKernel`
-    /// reads them.
-    ///
-    /// # Safety
-    /// The argument count, order and types in `params` must match the
-    /// kernel's signature, and every device pointer among them must stay
-    /// live until the stream reaches the launch.
-    pub unsafe fn launch(
-        self,
-        stream: &Stream,
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_bytes: u32,
-        params: &mut [*mut c_void],
-    ) -> Result<(), Error> {
-        check!(
-            "hip.launch",
-            hipModuleLaunchKernel(
-                self.0,
-                grid[0],
-                grid[1],
-                grid[2],
-                block[0],
-                block[1],
-                block[2],
-                shared_bytes,
-                stream.raw(),
-                params.as_mut_ptr(),
-                core::ptr::null_mut(),
-            )
-        );
-        Ok(())
-    }
-}
-
-/// Which way a [`memcpy_async`] moves bytes.
-#[derive(Clone, Copy, Debug)]
-pub enum Direction {
-    HostToDevice,
-    DeviceToHost,
-    DeviceToDevice,
-}
-
-/// Enqueues `bytes` from `src` to `dst` on `stream`; `Err` names the HIP
-/// code it answered.
+/// Enqueues `bytes` from the host's `src` to the device's `dst` on `stream`;
+/// `Err` names the HIP code it answered.
 ///
 /// # Safety
-/// Both ranges must be live for `bytes` until the stream reaches the copy,
-/// and on the side `kind` says.
+/// Both ranges must be live for `bytes` until the stream reaches the copy.
 pub unsafe fn memcpy_async(
     dst: *mut c_void,
     src: *const c_void,
     bytes: usize,
-    kind: Direction,
     stream: sys::Stream,
 ) -> Result<(), sys::HipError> {
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
-    // stand-in; a read of one back to the host has no answer there.
+    // stand-in.
     if crate::kernels_cuda::sizing::active()
         && (crate::kernels_cuda::sizing::stands_in(dst.addr())
             || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
-        return match kind {
-            Direction::DeviceToHost => Err(801),
-            _ => Ok(()),
-        };
+        return Ok(());
     }
     let api = sys::api().map_err(|_| -1)?;
-    let kind = match kind {
-        Direction::HostToDevice => sys::MEMCPY_HOST_TO_DEVICE,
-        Direction::DeviceToHost => sys::MEMCPY_DEVICE_TO_HOST,
-        Direction::DeviceToDevice => sys::MEMCPY_DEVICE_TO_DEVICE,
-    };
     // SAFETY: the caller vouches for both ranges and the stream.
-    let code = unsafe { (api.hip.hipMemcpyAsync)(dst, src, bytes, kind, stream) };
+    let code =
+        unsafe { (api.hip.hipMemcpyAsync)(dst, src, bytes, sys::MEMCPY_HOST_TO_DEVICE, stream) };
     if code == sys::HIP_SUCCESS {
         Ok(())
     } else {

@@ -2,9 +2,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
-use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
-};
+use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, kernel, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const FILE: &str = "attn/index.hip";
@@ -35,12 +33,6 @@ const LIST_ROWS: u32 = 512;
 const SUMMARY: usize = 16;
 const CANDIDATES: usize = 4096;
 
-/// One thread per head, in whole wavefronts.
-#[must_use]
-fn q_rope_block(n_heads: i32) -> u32 {
-    (n_heads.unsigned_abs().div_ceil(64) * 64).clamp(64, 1024)
-}
-
 pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<(), Error> {
     if pool.layout != 0 {
         return Err(refuse(
@@ -62,71 +54,6 @@ pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<()
         ));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn layernorm_rope(
-    ctx: &Ctx,
-    k: &mut Tensor,
-    positions: Tensor,
-    weight: Tensor,
-    bias: Tensor,
-    eps: f32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_layernorm_rope";
-    dtype_dispatch!(OP, k.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let head_dim = count(OP, "the index key row's width", k.width)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, "::pie::attn::index_knorm_rope"))
-            .apply(Launch::per_row(k.rows, K_BLOCK)),
-        &[
-            k.arg(),
-            weight.arg(),
-            bias.arg(),
-            positions.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn rope(
-    ctx: &Ctx,
-    q: &mut Tensor,
-    positions: Tensor,
-    heads: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_rope";
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let n_heads = count(OP, "the head count this rotation states", heads)?;
-    let head_dim = stated(OP, head_dim)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, "::pie::attn::index_q_rope"))
-            .apply(Launch::per_row(q.rows, q_rope_block(n_heads))),
-        &[
-            q.arg(),
-            positions.arg(),
-            n_heads.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            ctx.stage(),
-        ],
-    )
 }
 
 pub fn kv_append(

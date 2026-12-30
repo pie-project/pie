@@ -4,15 +4,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// Grouped GEMMs the hipBLASLt leg has launched, for tests.
-#[cfg(all(feature = "rocm", feature = "test-support"))]
-pub(super) static LT_FIRES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-#[cfg(all(feature = "rocm", feature = "test-support"))]
-pub fn lt_grouped_fires() -> u64 {
-    LT_FIRES.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// The most the hipBLASLt leg stages: its routes' rows in and out. The load
 /// lays that staging for good (`jit::device` places every slab at load), so
 /// this bounds the device memory the leg holds: a chosen bound, not a
@@ -159,11 +150,6 @@ pub(super) fn lt_launch(
     // SAFETY: the argument array was written on this stream, its records
     // naming staged planes and the bank, all live through the fire.
     unsafe { lib.launch(at, experts + 1, args, grid, stream) }.map_err(|why| refuse(op, why))?;
-    // A size-only walk launches nothing.
-    #[cfg(feature = "test-support")]
-    if !crate::kernels_cuda::sizing::active() {
-        LT_FIRES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
     Ok(())
 }
 

@@ -107,7 +107,6 @@ impl Solution {
 
 /// A loaded grouped library: its launchable solutions and its code object.
 pub struct Library {
-    pub dtype: Dtype,
     pub solutions: Vec<Solution>,
     module: sys::Module,
     cus: u32,
@@ -237,7 +236,6 @@ impl Library {
             return Err(format!("hipModuleLoadData({stem}.co) answered {status}"));
         }
         Ok(Self {
-            dtype,
             solutions,
             module,
             cus: super::multiprocessors(device as u32).map_err(|e| e.to_string())?,
