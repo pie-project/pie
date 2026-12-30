@@ -25,7 +25,7 @@ fn a_floored_window_is_read_by_its_fused_attention_under_generated_regions() {
 
     // Annotated as a load does it, its joins' branches laid side by side.
     let mut trace = poem_compiler::testing::deployment(FLOORED).trace(Platform::Cuda);
-    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+    poem_compiler::regime::desugar_with_defaults(&mut trace)
         .unwrap_or_else(|why| panic!("{FLOORED}: {why}"));
     let trace = annotate_specs_where(trace, &catalog, |s| s.stage == KernelStage::Pre, &none);
     let trace = annotate_specs_where(trace, &catalog, backend_cuda::sole_reader, &none);

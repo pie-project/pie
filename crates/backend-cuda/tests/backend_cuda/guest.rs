@@ -328,7 +328,6 @@ pub fn registration(
         program_hash,
         emitted_kernels: emit_program(backend, &stages, bound),
         emitter_version: backend.emitter_version(),
-        region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
         launch: eta_compiler::codegen::launch::build(bound, &stages),
         ..Default::default()
     }

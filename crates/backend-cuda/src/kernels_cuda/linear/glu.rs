@@ -89,11 +89,3 @@ pub fn swiglu(
         ],
     )
 }
-
-/// Whether routed GLU rows `y` may land read back through e4m3 a 1x128 block:
-/// bf16, whole 128-column blocks.
-#[cfg(feature = "cuda")]
-#[must_use]
-pub(crate) fn routed_e4m3_spans(y: &Tensor) -> bool {
-    y.dtype == dtype::Dtype::Bf16 && y.width.is_multiple_of(128)
-}

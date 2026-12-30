@@ -1027,7 +1027,7 @@ impl Pools {
             return Ok(0);
         }
         let chunks = (1 + self.weight_chunks_all()).saturating_add(self.fire_chunks());
-        let pages = self.chunks.growth_for(chunks.min(self.fitted), false)?;
+        let pages = self.chunks.growth_for(chunks.min(self.fitted), None)?;
         Ok(pages.saturating_mul(self.pool.page_bytes()))
     }
 

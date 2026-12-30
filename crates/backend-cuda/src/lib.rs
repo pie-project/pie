@@ -268,7 +268,7 @@ mod tests {
                 #[cfg(feature = "rocm")]
                 let trace = {
                     let mut trace = trace;
-                    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+                    poem_compiler::regime::desugar_with_defaults(&mut trace)
                         .expect("a catalog deployment desugars");
                     crate::split_arm::clone_shared_into_arms(trace)
                 };
