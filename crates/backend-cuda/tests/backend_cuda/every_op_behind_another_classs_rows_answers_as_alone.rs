@@ -61,9 +61,7 @@ impl Rig for Cuda {
     }
 
     fn device() -> engine::Allowance {
-        engine::Allowance {
-            budget: Some(BUDGET),
-        }
+        crate::common::past_held(0, BUDGET)
     }
 
     fn ran(engine: &mut Self::Engine, _way: usize) -> Ran {
