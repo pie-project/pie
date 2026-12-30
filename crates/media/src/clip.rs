@@ -373,13 +373,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clip_every_case() {
-        every_pcm_depth_and_float_reads_to_the_same_samples();
-        a_resampled_tone_keeps_its_band_and_images_none_above_it();
-        a_coded_tone_is_the_tone_and_a_broken_one_is_refused();
-    }
-
     /// A WAV file of `frames`, each `channels` samples of `depth` bits.
     fn wav_of(format: u16, depth: u16, channels: u16, rate: u32, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -403,6 +396,7 @@ mod tests {
         out
     }
 
+    #[test]
     fn every_pcm_depth_and_float_reads_to_the_same_samples() {
         let rate = 16_000;
         let pcm16: Vec<u8> = [16384i16, -32768]
@@ -430,6 +424,7 @@ mod tests {
     /// A 1 kHz tone at 16 kHz, resampled to 24 kHz: the tone as it was, of
     /// `ceil(len · 3 / 2)` samples, and nothing of its image at 15 kHz
     /// (16 - 1), which a linear interpolation leaves above 8 kHz.
+    #[test]
     fn a_resampled_tone_keeps_its_band_and_images_none_above_it() {
         let tone = |rate: f64, n: usize| -> Vec<f32> {
             (0..n)
@@ -462,6 +457,7 @@ mod tests {
 
     /// The tone each of `sound/`'s files was coded from, a quarter of a second
     /// at 16 kHz; bare AAC has no word for the frame its coder led in with.
+    #[test]
     fn a_coded_tone_is_the_tone_and_a_broken_one_is_refused() {
         let tone = |i: usize| -> f32 {
             let edge = (i as f64 / 400.0).min((4000 - i) as f64 / 400.0).min(1.0);

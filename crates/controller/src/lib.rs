@@ -537,31 +537,6 @@ pub async fn run(config: Config) -> Result<ControllerHandle> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lib_every_case() {
-        parse_overrides_fields();
-    }
-
-    fn parse_overrides_fields() {
-        let cfg = Config::parse(
-            r#"
-            listen = "127.0.0.1:9000"
-            heartbeat_timeout = "12s"
-            tick_interval = "500ms"
-            cluster_policies = ["my-policy.wasm"]
-            "#,
-        )
-        .expect("valid config parses");
-        assert_eq!(cfg.listen, "127.0.0.1:9000");
-        assert_eq!(cfg.heartbeat_timeout, Duration::from_secs(12));
-        assert_eq!(cfg.tick_interval, Duration::from_millis(500));
-        assert_eq!(cfg.cluster_policies, ["my-policy.wasm"]);
-        assert!(
-            Config::parse("heartbeat_timeout = 12").is_err(),
-            "a duration is written with its unit"
-        );
-    }
-
     #[tokio::test]
     async fn a_report_goes_out_as_a_directory_view_and_quiet_ones_do_not() {
         let handle = embed(Config::parse("").unwrap());

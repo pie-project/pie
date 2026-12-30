@@ -968,13 +968,6 @@ pub fn encode_h264(
 mod tests {
     use super::*;
 
-    #[test]
-    fn nvenc_every_case() {
-        the_struct_layouts_match_the_header();
-        the_version_words_are_the_headers_macros();
-        reordering_is_off_after_configuring();
-    }
-
     /// On a card (`--ignored`): its NVENC answers H.264 bounds of a frame
     /// side past 0, the smallest within the largest, the same twice; an
     /// even frame below its smallest is refused by name with them, and one
@@ -1013,6 +1006,7 @@ mod tests {
         assert_eq!(pictures.len(), 1);
     }
 
+    #[test]
     fn the_struct_layouts_match_the_header() {
         assert_eq!(size_of::<Guid>(), 16);
         assert_eq!(size_of::<CapsParam>(), 256);
@@ -1027,6 +1021,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RcParams, tail), 40);
     }
 
+    #[test]
     fn the_version_words_are_the_headers_macros() {
         let api = api_version(13, 1);
         assert_eq!(api, 0x0100_000d);
@@ -1043,6 +1038,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn reordering_is_off_after_configuring() {
         // SAFETY: `Config` is `repr(C)` integers, GUIDs and raw pointers, for
         // which all-zero is a valid value.

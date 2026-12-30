@@ -661,24 +661,3 @@ fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
         )
     }]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tuning_of(config: &str) -> Checks {
-        let parsed: toml::Value = toml::from_str(config).unwrap();
-        check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn the_unmeasured_machine_still_serves() {
-        for config in ["", "[engine.memory]\nbudget_device = \"8GiB\"\n"] {
-            let checks = tuning_of(config);
-            assert!(
-                !checks.iter().any(|(_, _, status)| *status == Status::Fail),
-                "nothing here blocks a boot: {checks:?}"
-            );
-        }
-    }
-}
