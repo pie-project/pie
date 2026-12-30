@@ -34,22 +34,9 @@ pub fn build(
     contract: &ModelContract,
     target: StorageTarget,
 ) -> Result<LoadPlan> {
-    build_instance(metadata, contract, target, None)
-}
-
-pub fn build_instance(
-    metadata: &Metadata,
-    contract: &ModelContract,
-    target: StorageTarget,
-    instance: Option<u32>,
-) -> Result<LoadPlan> {
     let sources = Sources::new(metadata).stating(&contract.factors);
     let partition = Partition::new(target.tp_rank, target.tp_size);
     let resolver = Resolver::new(&sources, partition).for_expert_rank(target.ep_rank);
-    let resolver = match instance {
-        Some(index) => resolver.for_instance(index),
-        None => resolver,
-    };
     let mut builder = Builder {
         sources: &sources,
         program: LoadPlan::empty(target),
@@ -414,9 +401,7 @@ impl Builder<'_> {
             | Expr::Concat { .. }
             | Expr::Transmute { .. }
             | Expr::Shard { .. }
-            | Expr::Experts { .. }
-            | Expr::SrcIndexed(_)
-            | Expr::Select { .. } => (self.affine(&expr, &decl)?, decl),
+            | Expr::Experts { .. } => (self.affine(&expr, &decl)?, decl),
         };
 
         check_declared_encoding(contract, &decl)?;

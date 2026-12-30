@@ -30,7 +30,6 @@ fn inkling2_loads_reading_its_logits_again_through_its_cut_blend_cover() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let rules = engine::StepRules::runtime();

@@ -304,7 +304,6 @@ fn lays(expr: &Expr) -> bool {
                 | Expr::Concat { .. }
                 | Expr::Transmute { .. }
                 | Expr::Shard { .. }
-                | Expr::Select { .. }
         );
     });
     lays
@@ -926,7 +925,6 @@ mod tests {
                     Encoding::Raw(DType::Bf16),
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target_tp2 = StorageTarget {
@@ -960,7 +958,6 @@ mod tests {
                     Encoding::Raw(DType::Bf16),
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let err = compile(&metadata, &contract_bad_slice, StorageTarget::default()).unwrap_err();
@@ -991,7 +988,6 @@ mod tests {
                     Encoding::Raw(DType::Bf16),
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let plan_g = compile(&metadata, &contract_good_gather, StorageTarget::default())
@@ -1021,7 +1017,6 @@ mod tests {
                     Encoding::Raw(DType::Bf16),
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let err_g = compile(&metadata, &contract_bad_gather, StorageTarget::default()).unwrap_err();

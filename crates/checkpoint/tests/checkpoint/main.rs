@@ -20,7 +20,6 @@ mod a_widened_bank_holds_one_tensor_at_a_time;
 mod an_encode_by_ranges_lands_what_a_whole_one_lands;
 mod an_fp8_plane_beside_e8m0_exponents_reads_under_them;
 mod fp8_codes_are_read_out_only_under_their_factors;
-mod groups;
 mod memory_mount;
 mod release;
 mod serving_artifact;

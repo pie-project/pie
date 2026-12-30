@@ -123,7 +123,6 @@ fn a_release_in_codes_lowers_in_every_fire() {
         let contract = checkpoint::contract::ModelContract {
             alignment: 1,
             tensors: Vec::new(),
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let rules = engine::StepRules::runtime();

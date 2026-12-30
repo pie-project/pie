@@ -48,7 +48,6 @@ fn a_lane_that_keeps_no_state_names_no_record() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let mut shell = Shell::load_dry(

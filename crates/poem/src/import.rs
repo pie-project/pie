@@ -745,7 +745,6 @@ impl<'a> Builder<'a> {
         Ok(ModelContract {
             alignment: ALIGNMENT,
             tensors,
-            groups: Vec::new(),
             factors,
         })
     }
@@ -5510,7 +5509,6 @@ mod tests {
         let mut contract = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
@@ -5526,7 +5524,6 @@ mod tests {
         let mut odd = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 6)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
@@ -5590,7 +5587,6 @@ mod tests {
             let contract = ModelContract {
                 alignment: 64,
                 tensors: tensors.expect("the columns are read"),
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let target = checkpoint::plan::StorageTarget {
@@ -5771,7 +5767,6 @@ mod tests {
             let contract = ModelContract {
                 alignment: 64,
                 tensors: computed(&src, &w, expr)?,
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let target = checkpoint::plan::StorageTarget {
@@ -5818,7 +5813,6 @@ mod tests {
                 .into_iter()
                 .flat_map(|w| read(w).expect("a read"))
                 .collect(),
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let told = requantized(&contract, &src).expect("told");
@@ -6186,7 +6180,6 @@ mod tests {
             let mut contract = checkpoint::contract::ModelContract {
                 alignment: 1,
                 tensors: [leg("q", unit.clone()), leg("k", second)].concat(),
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let join = crate::Join {
@@ -6299,7 +6292,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6404,7 +6396,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6526,7 +6517,6 @@ mod tests {
         let contract = ModelContract {
             alignment: 64,
             tensors: landed,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target = checkpoint::plan::StorageTarget {
@@ -6617,7 +6607,6 @@ mod tests {
         let contract = ModelContract {
             alignment: 64,
             tensors,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target = checkpoint::plan::StorageTarget {

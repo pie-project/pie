@@ -79,7 +79,6 @@ fn contract(plane: &Plane, encoding: Encoding) -> ModelContract {
             vec![plane.rows as i64, plane.cols as i64],
             encoding,
         )],
-        groups: Vec::new(),
         // Its codes are scaled by the exponents beside them, as stated.
         factors: [("w.weight", "w.scale")]
             .map(|(codes, factors)| (codes.to_string(), factors.to_string()))

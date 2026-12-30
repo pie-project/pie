@@ -14,7 +14,6 @@ fn load(trace: Trace, tokens: u32, patches: Option<poem_compiler::PatchLadder>) 
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 2);

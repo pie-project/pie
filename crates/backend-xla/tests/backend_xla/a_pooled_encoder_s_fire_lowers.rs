@@ -13,7 +13,6 @@ fn a_pooled_encoder_s_fire_lowers() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let trace = poem_compiler::catalog::trace_of(

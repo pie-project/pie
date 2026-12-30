@@ -48,7 +48,6 @@ fn a_constant_lands_as_the_bytes_it_carries() {
                 raw,
             ),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
 

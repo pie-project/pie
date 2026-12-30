@@ -26,7 +26,6 @@ fn a_grouped_and_a_vector_operand_lower_in_every_fire() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let rules = engine::StepRules::runtime();

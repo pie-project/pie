@@ -1831,7 +1831,6 @@ impl Program {
                     return Ok(ModelContract {
                         alignment: 0,
                         tensors: Vec::new(),
-                        groups: Vec::new(),
                         factors: BTreeMap::new(),
                     });
                 }

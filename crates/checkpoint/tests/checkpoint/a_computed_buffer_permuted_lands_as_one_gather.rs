@@ -55,7 +55,6 @@ fn a_computed_buffer_permuted_lands_as_one_gather() {
             TensorContract::new("padded", padded, vec![3, 4], f32_raw()).internal(),
             TensorContract::new("laid", laid, vec![2, 3, 2], f32_raw()),
         ],
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");

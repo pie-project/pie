@@ -1242,7 +1242,6 @@ mod host_copy {
                 TensorContract::new("table", Expr::src("stored"), vec![8, 2], raw.clone()),
                 TensorContract::new("route", constant, vec![8, 2], raw),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let plan = compile_streaming(&metadata, &contract, StorageTarget::default())

@@ -13,7 +13,6 @@ fn a_windowed_program_loads_with_few_lanes() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     for lanes in [1, 2, 4] {

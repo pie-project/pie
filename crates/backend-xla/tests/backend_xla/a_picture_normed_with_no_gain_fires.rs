@@ -28,7 +28,6 @@ fn fire_a_picture(name: &str, side: u32, patch: usize, last: i32) -> Result<(), 
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let ladder = poem_compiler::PatchLadder::new(1024, 4);

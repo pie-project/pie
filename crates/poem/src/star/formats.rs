@@ -223,20 +223,6 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         )))
     }
 
-    /// Every `stride`-th run of `len` along `axis`.
-    fn select(
-        this: &ExprValue,
-        #[starlark(require = pos)] axis: u32,
-        #[starlark(require = pos)] stride: i64,
-        #[starlark(require = pos)] len: i64,
-    ) -> anyhow::Result<ExprValue> {
-        Ok(ExprValue(this.0.clone().select(
-            self::axis(axis)?,
-            stride,
-            len,
-        )))
-    }
-
     /// `len` items of `axis` from `start`, every `step`-th.
     fn stride(
         this: &ExprValue,

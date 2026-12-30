@@ -29,7 +29,6 @@ fn a_plane_is_read_back_on_the_clips_own_grid() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 8);

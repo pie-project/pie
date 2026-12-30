@@ -22,7 +22,6 @@ fn a_clip_is_read_out_of_its_decoder_s_kv() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let mut shell = Shell::load_dry(

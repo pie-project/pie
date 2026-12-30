@@ -65,13 +65,6 @@ pub enum Expr {
         experts: i64,
         slots: i64,
     },
-    SrcIndexed(String),
-    Select {
-        src: Box<Expr>,
-        axis: Axis,
-        stride: i64,
-        len: i64,
-    },
     Repack {
         src: Box<Expr>,
         layout: RepackLayout,
@@ -290,8 +283,6 @@ pub type ContractFor<T> = fn(&T, &std::path::Path) -> Result<ModelContract, Stri
 pub struct ModelContract {
     pub alignment: u32,
     pub tensors: Vec<TensorContract>,
-    #[serde(default)]
-    pub groups: Vec<GroupContract>,
     /// The block factors (or e8m0 exponents) each release's FP8 plane read
     /// through a cast is scaled by, by the plane's name, as its import states
     /// them: a release spells them beside its codes, and only its reader
@@ -346,13 +337,6 @@ impl ModelContract {
             .find(|tensor| tensor.name == name)
             .is_none_or(|tensor| tensor.expr.reads_as_stored())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupContract {
-    pub name: String,
-    pub arity: u32,
-    pub tensors: Vec<TensorContract>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,12 +451,11 @@ impl Expr {
     #[must_use]
     pub fn reads_as_stored(&self) -> bool {
         match self {
-            Expr::Src(_) | Expr::SrcIndexed(_) => true,
+            Expr::Src(_) => true,
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
             | Expr::Shard { src, .. }
-            | Expr::Experts { src, .. }
-            | Expr::Select { src, .. } => src.reads_as_stored(),
+            | Expr::Experts { src, .. } => src.reads_as_stored(),
             _ => false,
         }
     }
@@ -497,8 +480,6 @@ impl Expr {
             Expr::Unary { .. } => "Unary",
             Expr::Sum { .. } => "Sum",
             Expr::Coded { .. } => "Coded",
-            Expr::SrcIndexed(_) => "SrcIndexed",
-            Expr::Select { .. } => "Select",
         }
     }
 
@@ -506,15 +487,10 @@ impl Expr {
     pub fn is_sharded(&self) -> bool {
         match self {
             Expr::Shard { .. } | Expr::Experts { .. } => true,
-            Expr::Src(_)
-            | Expr::Out(_)
-            | Expr::Fill { .. }
-            | Expr::Const { .. }
-            | Expr::SrcIndexed(_) => false,
+            Expr::Src(_) | Expr::Out(_) | Expr::Fill { .. } | Expr::Const { .. } => false,
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
             | Expr::Gather { src, .. }
-            | Expr::Select { src, .. }
             | Expr::Transmute { src, .. }
             | Expr::Repack { src, .. }
             | Expr::Unary { src, .. }
@@ -545,19 +521,6 @@ impl Expr {
 
     pub fn out(name: impl Into<String>) -> Self {
         Expr::Out(name.into())
-    }
-
-    pub fn src_indexed(template: impl Into<String>) -> Self {
-        Expr::SrcIndexed(template.into())
-    }
-
-    pub fn select(self, axis: u8, stride: i64, len: i64) -> Self {
-        Expr::Select {
-            src: Box::new(self),
-            axis: Axis(axis),
-            stride,
-            len,
-        }
     }
 
     pub fn slice(self, axis: u8, start: i64, len: i64) -> Self {
@@ -716,19 +679,13 @@ impl Expr {
 
     pub fn is_affine(&self) -> bool {
         match self {
-            Expr::Src(_)
-            | Expr::Out(_)
-            | Expr::Fill { .. }
-            | Expr::Const { .. }
-            | Expr::SrcIndexed(_) => true,
+            Expr::Src(_) | Expr::Out(_) | Expr::Fill { .. } | Expr::Const { .. } => true,
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
             | Expr::Gather { src, .. }
             | Expr::Transmute { src, .. } => src.is_affine(),
             Expr::Concat { parts, .. } => parts.iter().all(Expr::is_affine),
-            Expr::Shard { src, .. } | Expr::Select { src, .. } | Expr::Experts { src, .. } => {
-                src.is_affine()
-            }
+            Expr::Shard { src, .. } | Expr::Experts { src, .. } => src.is_affine(),
             Expr::Repack { .. }
             | Expr::Cast { .. }
             | Expr::Scale { .. }
@@ -766,11 +723,7 @@ impl Expr {
     pub fn visit<'a>(&'a self, seen: &mut impl FnMut(&'a Expr)) {
         seen(self);
         match self {
-            Expr::Src(_)
-            | Expr::Out(_)
-            | Expr::Fill { .. }
-            | Expr::Const { .. }
-            | Expr::SrcIndexed(_) => {}
+            Expr::Src(_) | Expr::Out(_) | Expr::Fill { .. } | Expr::Const { .. } => {}
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
             | Expr::Gather { src, .. }
@@ -778,7 +731,6 @@ impl Expr {
             | Expr::Repack { src, .. }
             | Expr::Shard { src, .. }
             | Expr::Experts { src, .. }
-            | Expr::Select { src, .. }
             | Expr::Unary { src, .. }
             | Expr::Sum { src, .. }
             | Expr::Cast { src, .. } => src.visit(seen),
@@ -814,11 +766,7 @@ impl Expr {
     ) -> Result<Expr, Error> {
         let mut boxed = |src: Box<Expr>| -> Result<Box<Expr>, Error> { Ok(Box::new(f(*src)?)) };
         Ok(match self {
-            Expr::Src(_)
-            | Expr::Out(_)
-            | Expr::Fill { .. }
-            | Expr::Const { .. }
-            | Expr::SrcIndexed(_) => self,
+            Expr::Src(_) | Expr::Out(_) | Expr::Fill { .. } | Expr::Const { .. } => self,
             Expr::Slice {
                 src,
                 axis,
@@ -847,17 +795,6 @@ impl Expr {
                 src: boxed(src)?,
                 axis,
                 indices,
-            },
-            Expr::Select {
-                src,
-                axis,
-                stride,
-                len,
-            } => Expr::Select {
-                src: boxed(src)?,
-                axis,
-                stride,
-                len,
             },
             Expr::Transmute { src, to } => Expr::Transmute {
                 src: boxed(src)?,

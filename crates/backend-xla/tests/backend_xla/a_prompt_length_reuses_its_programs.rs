@@ -39,7 +39,6 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>, (lanes, tokens): (u32
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     Shell::load_dry(

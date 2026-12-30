@@ -155,7 +155,6 @@ mod tests {
                 lands("coded.biases", Expr::src("shard.1").scale(-8.0), 2)
                     .offsetting("coded".to_string()),
             ],
-            groups: Vec::new(),
             factors: BTreeMap::new(),
         };
         let bytes = |name: &str| Some(if name == "table" { 48 } else { 40 });

@@ -41,31 +41,7 @@ struct Scope<'a> {
     partition: Partition,
     /// The expert-parallel rank whose slots an [`Expr::Experts`] reads.
     expert_rank: u32,
-    instance: Option<u32>,
     what: String,
-}
-
-impl Scope<'_> {
-    fn instance(&self, node: &str) -> Result<i64, Error> {
-        self.instance.map(i64::from).ok_or_else(|| {
-            Error::Contract(format!(
-                "{node} names a group instance, but '{}' is not declared inside \
-                 a group",
-                self.what
-            ))
-        })
-    }
-}
-
-pub fn substitute_index(template: &str, index: u32) -> Result<String, Error> {
-    let braces = template.matches('{').count();
-    if braces != 1 || template.matches('}').count() != 1 || !template.contains("{}") {
-        return Err(Error::Contract(format!(
-            "indexed source template '{template}' must contain exactly one '{{}}' \
-             and no other brace"
-        )));
-    }
-    Ok(template.replace("{}", &index.to_string()))
 }
 
 pub struct Resolver<'a> {
@@ -80,7 +56,6 @@ impl<'a> Resolver<'a> {
                 resolved: Checked::default(),
                 partition,
                 expert_rank: 0,
-                instance: None,
                 what: String::new(),
             },
         }
@@ -90,11 +65,6 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn for_expert_rank(mut self, rank: u32) -> Self {
         self.scope.expert_rank = rank;
-        self
-    }
-
-    pub fn for_instance(mut self, instance: u32) -> Self {
-        self.scope.instance = Some(instance);
         self
     }
 
@@ -157,28 +127,6 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
                 "no contract named '{name}' is declared before this one"
             ))
         }),
-        Expr::SrcIndexed(template) => {
-            let index = scope.instance("SrcIndexed")?;
-            let name = substitute_index(template, index as u32)?;
-            let ty = scope.checkpoint.tensor_type(&name).ok_or_else(|| {
-                Error::Checkpoint(format!(
-                    "checkpoint has no tensor named '{name}' (instance {index} of \
-                     template '{template}')"
-                ))
-            })?;
-            scope.resolved.sources.insert(name, ty.clone());
-            Ok(ty)
-        }
-        Expr::Select {
-            src,
-            axis,
-            stride,
-            len,
-        } => {
-            let ty = infer(src, scope)?;
-            let _ = stride;
-            infer_slice(&ty, *axis, 0, *len)
-        }
         Expr::Fill { value, ty } => infer_fill(*value, ty),
         Expr::Const { ty, bytes } => infer_const(ty, bytes),
         Expr::Slice {
@@ -381,26 +329,6 @@ fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
         let ty = infer(&src, scope)?;
         let to = infer_transmute(&ty, &to, &src)?;
         return Ok(if to == ty { src } else { src.transmute(to) });
-    }
-    if let Expr::SrcIndexed(template) = &expr {
-        let index = scope.instance("SrcIndexed")?;
-        return Ok(Expr::Src(substitute_index(template, index as u32)?));
-    }
-    if let Expr::Select {
-        src,
-        axis,
-        stride,
-        len,
-    } = expr
-    {
-        let index = scope.instance("Select")?;
-        let src = specialize(*src, scope)?;
-        let start = index
-            .checked_mul(stride)
-            .or_overflow("a Select's start offset")?;
-        let ty = infer(&src, scope)?;
-        infer_slice(&ty, axis, start, len)?;
-        return Ok(src.slice(axis.0, start, len));
     }
     if let Expr::Experts {
         src,

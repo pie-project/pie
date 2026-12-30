@@ -15,7 +15,6 @@ fn load(slots: u32) -> backend_xla::Result<Shell> {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     Shell::load_dry(

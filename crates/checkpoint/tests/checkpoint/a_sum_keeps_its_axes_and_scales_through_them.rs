@@ -44,7 +44,6 @@ fn planes(dir: &std::path::Path, planes: &[(&str, Vec<i64>, Vec<f32>)]) -> Metad
 
 fn contract(tensors: Vec<TensorContract>) -> ModelContract {
     ModelContract {
-        groups: Vec::new(),
         alignment: 1,
         tensors,
         factors: Default::default(),

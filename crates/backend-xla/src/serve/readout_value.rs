@@ -41,7 +41,6 @@ fn a_readout_program_reads_the_logits_the_host_s_forward_makes() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let paging = crate::store::kv::Paging::of(16, 512, 4, 128).expect("the paging lays out");

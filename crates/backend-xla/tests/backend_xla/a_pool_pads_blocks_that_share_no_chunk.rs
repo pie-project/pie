@@ -71,7 +71,6 @@ fn a_pool_pads_blocks_that_share_no_chunk_with_a_ring_s_page() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let shell = Shell::load_dry(

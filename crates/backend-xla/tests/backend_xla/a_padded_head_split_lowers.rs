@@ -24,7 +24,6 @@ fn lays_its_ladder(name: &str) {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let rules = engine::StepRules::runtime();

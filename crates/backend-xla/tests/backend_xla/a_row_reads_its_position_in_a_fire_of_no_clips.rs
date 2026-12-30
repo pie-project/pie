@@ -39,7 +39,6 @@ fn a_row_reads_its_position_in_a_fire_of_no_clips() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let trace = trace_hybrid("cells-beside-a-clip", &CellsBesideAClip, Platform::Xla);
