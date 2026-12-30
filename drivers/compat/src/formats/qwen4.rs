@@ -255,10 +255,10 @@ tool-name ::= {names}"#
 }
 
 /// A call between its `<tool_call>` tokens as its name and its arguments'
-/// JSON object, read as the encoder's `parse_assistant_response_ids` reads
-/// it: each value JSON where it reads as JSON, and a string where it does
-/// not. A value runs to the first `</parameter>` on a line of its own, so
-/// one that spells it mid-line is whole.
+/// JSON object, split as the encoder's `parse_assistant_response_ids` splits
+/// it, each value the text the model wrote. A value runs to the first
+/// `</parameter>` on a line of its own, so one that spells it mid-line is
+/// whole.
 pub fn parse_call(span: &str) -> Option<(String, String)> {
     let span = after_newline(span)?.strip_prefix("<function=")?;
     let (name, body) = split_line(span)?;
@@ -280,8 +280,7 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
             break;
         };
         let text = value[..end].strip_suffix('\r').unwrap_or(&value[..end]);
-        let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into()));
-        arguments.insert(key.to_string(), parsed);
+        arguments.insert(key.to_string(), Value::String(text.into()));
         body = &value[end + "\n</parameter>".len()..];
         opened = false;
     }
@@ -316,7 +315,7 @@ mod tests {
             ("", "f {}"),
             (
                 "<parameter=a>\nx\n</parameter>\n<parameter=b>\n3\n</parameter>\n",
-                r#"f {"a":"x","b":3}"#,
+                r#"f {"a":"x","b":"3"}"#,
             ),
             ("<parameter=a>\n\n</parameter>\n", r#"f {"a":""}"#),
             (
@@ -325,7 +324,7 @@ mod tests {
             ),
             (
                 "<parameter=a>\r\n{\"k\": [1]}\r\n</parameter>\r\n",
-                r#"f {"a":{"k":[1]}}"#,
+                r#"f {"a":"{\"k\": [1]}"}"#,
             ),
             ("<parameter=a>\nnever closed\n", "f {}"),
         ] {

@@ -7,6 +7,7 @@ pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
 
 use crate::formats::qwen4::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call};
+use crate::tools::schema::typed;
 
 pub use crate::turn::Event;
 
@@ -18,18 +19,20 @@ pub struct Demux {
     choice: u32,
     pub reasoning_text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// The tools whose schemas a call's values are read by.
+    schemas: Vec<String>,
 }
 
 impl Demux {
     /// `inside` is whether the prompt's cue left a thinking block open;
-    /// `tools` whether the request's tools can be called.
+    /// `tools` are the request's that can be called.
     pub fn new(
         text: fn() -> Text,
         think: (u32, u32),
         inside: bool,
         short_id: String,
         choice: u32,
-        tools: bool,
+        tools: &[String],
     ) -> Self {
         let protocol = Protocol {
             think_open: vec![think.0],
@@ -43,11 +46,12 @@ impl Demux {
             hold: vec![TOOL_CALL_OPEN.into()],
         };
         Self {
-            inner: demux::Demux::new(text, protocol, tools),
+            inner: demux::Demux::new(text, protocol, !tools.is_empty()),
             short_id,
             choice,
             reasoning_text: String::new(),
             tool_calls: Vec::new(),
+            schemas: tools.to_vec(),
         }
     }
 
@@ -80,8 +84,8 @@ impl Demux {
                 demux::Event::ToolCall { name, arguments } => {
                     let call = ToolCall {
                         id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
+                        arguments: typed(&name, &arguments, &self.schemas),
                         name,
-                        arguments,
                     };
                     self.tool_calls.push(call.clone());
                     Event::ToolCall(call)

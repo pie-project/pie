@@ -122,9 +122,9 @@ impl Model {
         })
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
-        let callable = !req.callable_tools().is_empty();
         let bytes = inferlet::tokenizer::said;
-        let demux = Demux::new(bytes, self.marks, callable, raw).spark(self.format.spark);
+        let demux =
+            Demux::new(bytes, self.marks, req.callable_tools(), raw).spark(self.format.spark);
         Ok(Opened {
             prompt,
             guide,

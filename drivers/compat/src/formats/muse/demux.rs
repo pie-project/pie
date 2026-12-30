@@ -37,8 +37,8 @@ enum Place {
 pub struct Demux {
     bytes: fn(u32) -> Vec<u8>,
     marks: Marks,
-    /// The request's tools can be called.
-    tools: bool,
+    /// The request's tools that can be called.
+    tools: Vec<String>,
     /// The decoder of the message's text.
     text: TextDecoder,
     /// `None` is a raw prompt's continuation: every token is content.
@@ -67,7 +67,7 @@ fn header_at(text: &str) -> Option<usize> {
 impl Demux {
     /// The answer begins inside a header: the cue wrote `<|start|>assistant`.
     /// `bytes` are a token's.
-    pub fn new(bytes: fn(u32) -> Vec<u8>, marks: Marks, tools: bool, raw: bool) -> Self {
+    pub fn new(bytes: fn(u32) -> Vec<u8>, marks: Marks, tools: Vec<String>, raw: bool) -> Self {
         Self {
             bytes,
             marks,
@@ -157,7 +157,7 @@ impl Demux {
             Some("self") => Kind::Reasoning,
             None | Some("") if self.spark => Kind::Reasoning,
             Some("developer") if self.spark => Kind::Dropped,
-            Some(to) if self.tools && !matches!(to, "" | "user" | "commentary") => {
+            Some(to) if !self.tools.is_empty() && !matches!(to, "" | "user" | "commentary") => {
                 Kind::Call(String::new())
             }
             _ => Kind::Content,
@@ -196,7 +196,7 @@ impl Demux {
         self.say(rest, events);
         match &self.place {
             Some(Place::Message(Kind::Reasoning)) => events.push(Event::ReasoningEnd),
-            Some(Place::Message(Kind::Call(written))) => match calls(written) {
+            Some(Place::Message(Kind::Call(written))) => match calls(written, &self.tools) {
                 Some(calls) => events.extend(
                     calls
                         .into_iter()

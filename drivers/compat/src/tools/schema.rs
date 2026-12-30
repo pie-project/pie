@@ -55,9 +55,10 @@ pub fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, Stri
 }
 
 /// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
+/// of its alternatives; OpenAPI's `nullable` allows null.
 pub fn admits(schema: &Value, kind: &str) -> bool {
     match &schema["type"] {
+        _ if kind == "null" && schema["nullable"] == true => true,
         Value::String(one) => one == kind,
         Value::Array(several) => several.iter().any(|one| one == kind),
         _ => ["anyOf", "oneOf"]
@@ -68,11 +69,18 @@ pub fn admits(schema: &Value, kind: &str) -> bool {
     }
 }
 
-/// Whether `text` is a string to its schema: one of the strings it lists, or
-/// any where it allows strings and `text` is not the `null` of one that
-/// allows that too.
-pub fn is_string(text: &str, schema: &Value) -> bool {
-    lists(text, schema) || (admits(schema, "string") && !(text == "null" && admits(schema, "null")))
+/// What `text` is to its schema, `None` where a string: one the schema lists,
+/// or any where it allows strings. A boolean or a null it allows is read ahead
+/// of those, in JSON's spelling or in Python's, as some templates write them.
+pub fn read(text: &str, schema: &Value) -> Option<Value> {
+    match text {
+        _ if lists(text, schema) => None,
+        "True" | "true" if admits(schema, "boolean") => Some(Value::Bool(true)),
+        "False" | "false" if admits(schema, "boolean") => Some(Value::Bool(false)),
+        "None" | "null" if admits(schema, "null") => Some(Value::Null),
+        _ if admits(schema, "string") => None,
+        _ => serde_json::from_str(text).ok(),
+    }
 }
 
 /// Whether a schema lists the string `text` among the values it allows.
@@ -89,21 +97,27 @@ pub fn parameters(name: &str, tools: &[String]) -> Value {
         .iter()
         .find_map(|tool| {
             let tool: Value = serde_json::from_str(tool).ok()?;
-            let function = tool.get("function").unwrap_or(&tool);
-            (function["name"] == name).then(|| function["parameters"].clone())
+            declared(name, &tool).cloned()
         })
         .unwrap_or_default()
 }
 
+/// The schema `tool` declares for `name`: its own, or a namespace's member's,
+/// called `namespace.member`.
+fn declared<'a>(name: &str, tool: &'a Value) -> Option<&'a Value> {
+    if let Some(members) = tool["tools"].as_array() {
+        let member = name.strip_prefix(tool["name"].as_str()?)?;
+        let member = member.strip_prefix('.')?;
+        return members.iter().find_map(|tool| declared(member, tool));
+    }
+    let function = tool.get("function").unwrap_or(tool);
+    (function["name"] == name).then(|| &function["parameters"])
+}
+
 /// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
+/// schema says it is ([`read`]).
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    typed_by(name, arguments, tools, |text, schema| {
-        (!is_string(text, schema))
-            .then(|| serde_json::from_str(text).ok())
-            .flatten()
-    })
+    typed_by(name, arguments, tools, read)
 }
 
 /// [`typed`], a text as `read` has it under its schema (null where the tool
@@ -142,16 +156,22 @@ mod tests {
                 "b": {"type": ["string", "null"]},
                 "c": {"type": ["integer", "null"]},
                 "d": {"enum": ["1", 2]},
+                "h": {"type": "boolean"},
+                "i": {"type": "integer", "nullable": true},
+                "j": {"type": "string"},
             }}}})
             .to_string(),
         ];
         assert_eq!(
             typed(
                 "f",
-                r#"{"a":"02139","b":"null","c":"7","d":"1","e":"{\"x\":1}","g":"a b"}"#,
+                r#"{"a":"02139","b":"null","c":"7","d":"1","e":"{\"x\":1}","g":"a b","h":"True","i":"None","j":"True"}"#,
                 &tools
             ),
-            r#"{"a":"02139","b":null,"c":7,"d":"1","e":{"x":1},"g":"a b"}"#
+            r#"{"a":"02139","b":null,"c":7,"d":"1","e":{"x":1},"g":"a b","h":true,"i":null,"j":"True"}"#
         );
+        let space =
+            [json!({"type": "namespace", "name": "n", "tools": [serde_json::from_str::<Value>(&tools[0]).unwrap()]}).to_string()];
+        assert_eq!(typed("n.f", r#"{"j":"1"}"#, &space), r#"{"j":"1"}"#);
     }
 }

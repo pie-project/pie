@@ -80,7 +80,7 @@ fn a_spark_reply_is_read_by_its_recipients() {
             message: 257,
             eom: 258,
         };
-        let mut demux = Demux::new(bytes, marks, true, false).spark(true);
+        let mut demux = Demux::new(bytes, marks, vec!["{}".into()], false).spark(true);
         let (mut events, mut rest) = (Vec::new(), reply);
         while !rest.is_empty() {
             let mark = MARKS.iter().position(|mark| rest.starts_with(mark));

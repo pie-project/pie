@@ -1,8 +1,9 @@
-//! A schema may list the strings an argument may be (`enum`, `const`) and
-//! state no `type`. One that also reads as JSON, `"1"` or `"true"`, is a
-//! string all the same, in every family whose calls are untyped text.
+//! A schema says an argument is a string by its `type`, or lists the strings
+//! it may be (`enum`, `const`) and states none. One that also reads as JSON,
+//! `"1"` or `"true"`, is a string all the same, in every family whose calls
+//! are untyped text.
 
-use compat::formats::{glm, hunyuan, intellect, lfm, mimo, minimax, nemotron};
+use compat::formats::{chatml, glm, hunyuan, intellect, lfm, mimo, minimax, muse, nemotron, qwen4};
 use compat::tagged::{CallSyntax, Family};
 use compat::tools::schema;
 use serde_json::json;
@@ -15,6 +16,19 @@ fn read<F: Family>(family: &F, text: &str, tools: &[String]) -> String {
     };
     let (name, arguments) = calls.into_iter().next().expect("the text holds a call");
     family.held(name, arguments, tools).remove(0).1
+}
+
+/// The arguments of the one call `text` holds, by the ChatML readers.
+fn demuxed(text: &str, tools: &[String]) -> [String; 2] {
+    let bytes = || chatml::demux::Text::new(|token| vec![token as u8]);
+    let id = String::new;
+    let mut chatml = chatml::demux::Demux::new(bytes, None, false, id(), 0, tools, true);
+    let mut qwen4 = qwen4::demux::Demux::new(bytes, (256, 257), false, id(), 0, tools);
+    for token in text.bytes().map(u32::from) {
+        chatml.feed(token);
+        qwen4.feed(token);
+    }
+    [chatml.tool_calls, qwen4.tool_calls].map(|mut calls| calls.remove(0).arguments)
 }
 
 #[test]
@@ -37,6 +51,13 @@ fn an_argument_a_schema_lists_as_a_string_stays_one() {
             "1",
             json!("1"),
         ),
+        (json!({"type": "string"}), "{\"a\":1}", json!("{\"a\":1}")),
+        (
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+            "1",
+            json!("1"),
+        ),
+        (json!({"type": ["string", "null"]}), "null", json!(null)),
         // (a number listed, or one no list names, is a number)
         (json!({"enum": [1, 2]}), "1", json!(1)),
         (json!({"type": "integer"}), "1", json!(1)),
@@ -51,6 +72,12 @@ fn an_argument_a_schema_lists_as_a_string_stays_one() {
         let want = json!({ "size": want }).to_string();
         let text = json!({ "size": value }).to_string();
         let ns = "]<]minimax[>[";
+        let [chatml, qwen4] = demuxed(
+            &format!(
+                "<tool_call>\n<function=pick>\n<parameter=size>\n{value}\n</parameter>\n</function>\n</tool_call>"
+            ),
+            &tools,
+        );
         for (family, got) in [
             (
                 "glm",
@@ -108,8 +135,28 @@ fn an_argument_a_schema_lists_as_a_string_stays_one() {
                     &tools,
                 ),
             ),
-            ("nemotron", nemotron::typed("pick", &text, &tools)),
+            (
+                "nemotron",
+                read(
+                    &nemotron::Variant::default(),
+                    &format!("<function=pick><parameter=size>{value}</parameter></function>"),
+                    &tools,
+                ),
+            ),
             ("intellect", intellect::typed("pick", &text, &tools)),
+            ("chatml", chatml),
+            ("qwen4", qwen4),
+            (
+                "muse",
+                muse::calls(
+                    &format!(
+                        "<atem:function_calls>\n<atem:invoke name=\"pick\">\n<atem:parameter name=\"size\">{value}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+                    ),&tools
+                )
+                .expect("the text holds a call")
+                .remove(0)
+                .1,
+            ),
             ("invoke", schema::typed("pick", &text, &tools)),
         ] {
             if got != want {

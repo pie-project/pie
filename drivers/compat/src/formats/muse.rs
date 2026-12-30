@@ -11,12 +11,13 @@ pub mod demux;
 pub mod first;
 
 use crate::args::Args;
-use crate::tools::schema::{tojson, truthy};
+use crate::tools::schema::{tojson, truthy, typed};
 use crate::tools::xml::Shape;
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
+use inferlet::demux::CallList;
 use inferlet::pieces::{Pieces, Span};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// The tokens that end a turn (the release's `generation_config.json`):
 /// `<|eom|>` ends a message and the turn goes on.
@@ -548,31 +549,14 @@ fn recipients(r: &Release, tools: &[String]) -> String {
     out
 }
 
-/// The calls a message to a tool makes, each argument JSON where it reads
-/// as JSON, else its text.
-pub fn calls(text: &str) -> Option<Vec<(String, String)>> {
-    let calls = crate::tools::xml::read(text, &SHAPE)?;
-    Some(
-        calls
-            .into_iter()
-            .map(|(name, arguments)| {
-                let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&arguments) else {
-                    return (name, arguments);
-                };
-                let arguments: Map<String, Value> = arguments
-                    .into_iter()
-                    .map(|(key, value)| match value {
-                        Value::String(text) => (
-                            key,
-                            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-                        ),
-                        other => (key, other),
-                    })
-                    .collect();
-                (name, Value::Object(arguments).to_string())
-            })
-            .collect(),
-    )
+/// The calls a message to a tool makes, each argument read by its tool's
+/// schema among `tools`.
+pub fn calls(text: &str, tools: &[String]) -> Option<CallList> {
+    let mut calls = crate::tools::xml::read(text, &SHAPE)?;
+    for (name, arguments) in &mut calls {
+        *arguments = typed(name, arguments, tools);
+    }
+    Some(calls)
 }
 
 #[cfg(test)]

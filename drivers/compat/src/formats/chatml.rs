@@ -900,8 +900,7 @@ pub fn parse_json_call(span: &str) -> Option<(String, String)> {
 }
 
 /// A `<function=NAME><parameter=K>V</parameter>…</function>` span as the
-/// name and its arguments' JSON object; each value JSON where it reads as
-/// JSON, and a string where it does not.
+/// name and its arguments' JSON object, each value the text the model wrote.
 pub fn parse_call(span: &str) -> Option<(String, String)> {
     const FUNCTION_OPEN: &str = "<function=";
     const FUNCTION_CLOSE: &str = "</function>";
@@ -923,54 +922,10 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         let end = value.find(PARAMETER_CLOSE)?;
         let text = value[..end].strip_prefix('\n').unwrap_or(&value[..end]);
         let text = text.strip_suffix('\n').unwrap_or(text);
-        let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
-        arguments.insert(key, parsed);
+        arguments.insert(key, Value::String(text.to_string()));
         body = &value[end + PARAMETER_CLOSE.len()..];
     }
     Some((name, Value::Object(arguments).to_string()))
-}
-
-/// The arguments of a call to one of `tools`, `True`, `False` and `None` read
-/// as JSON's where the tool's schema has the argument a boolean or nullable:
-/// Qwen3-Coder's template shows the model its past calls spelled so. One the
-/// schema has a string, or does not name, stays the text it is.
-pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<String> {
-    let tool = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let tool = tool.get("function").cloned().unwrap_or(tool);
-        (tool["name"] == name).then_some(tool)
-    })?;
-    let properties = tool["parameters"]["properties"].as_object()?;
-    let mut arguments: Value = serde_json::from_str(arguments).ok()?;
-    for (key, value) in arguments.as_object_mut()? {
-        let (kind, read) = match value.as_str() {
-            Some("True") => ("boolean", Value::Bool(true)),
-            Some("False") => ("boolean", Value::Bool(false)),
-            Some("None") => ("null", Value::Null),
-            _ => continue,
-        };
-        if properties.get(key).is_some_and(|of| allows(of, kind)) {
-            *value = read;
-        }
-    }
-    Some(arguments.to_string())
-}
-
-/// Whether `schema` names `kind` among its types: its `type`, one or a list,
-/// or a branch of its `anyOf` or `oneOf`; OpenAPI's `nullable` names null.
-fn allows(schema: &Value, kind: &str) -> bool {
-    let branches = |key: &str| {
-        schema[key]
-            .as_array()
-            .is_some_and(|of| of.iter().any(|branch| allows(branch, kind)))
-    };
-    schema["type"] == kind
-        || schema["type"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|named| named == kind))
-        || branches("anyOf")
-        || branches("oneOf")
-        || (kind == "null" && schema["nullable"] == true)
 }
 
 #[cfg(test)]
@@ -988,12 +943,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_reads_back_with_json_values_where_they_read() {
+    fn a_call_reads_back_with_its_values_as_text() {
         let call = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
                     <parameter=days>\n3\n</parameter>\n</function>";
         assert_eq!(
             parse_call(call),
-            Some(("get_weather".into(), r#"{"city":"Paris","days":3}"#.into()))
+            Some((
+                "get_weather".into(),
+                r#"{"city":"Paris","days":"3"}"#.into()
+            ))
         );
     }
 
