@@ -76,16 +76,9 @@ impl Pool {
             .retain(|held| held.bytes() == base || held.bytes() == widest || widest == base);
     }
 
-    /// The least free readback buffer of `need` bytes, waited for where every one is held by a
-    /// frame not yet collected; in the tab, where no wait blocks the page's
-    /// one thread, refused by name instead.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::never_loop,
-            reason = "the tab refuses where natively it waits and loops"
-        )
-    )]
+    /// The least free readback buffer of `need` bytes, waited for where every
+    /// one is held by a frame not yet collected: in the tab by giving up its
+    /// turn, for the page to land one.
     pub fn take(self: &Arc<Self>, need: u64) -> Result<Arc<Outbox>> {
         let mut state = self.lock();
         if need > state.widest {
@@ -112,12 +105,13 @@ impl Pool {
             #[cfg(target_arch = "wasm32")]
             {
                 drop(state);
-                return Err(Fault::Ceiling {
-                    what: "free guest readback buffers (every one a frame not yet collected \
-                           holds; the tab waits on none)",
-                    need: 1,
-                    have: 0,
-                });
+                if !crate::device::host::can_block() {
+                    return Err(Fault::Blocking {
+                        call: "a free guest readback buffer",
+                    });
+                }
+                web_std::thread::yield_now();
+                state = self.lock();
             }
             #[cfg(not(target_arch = "wasm32"))]
             {

@@ -514,8 +514,7 @@ impl Core {
 
     /// A place among the guest frames open at once, waited for where each is
     /// taken: a guest frame gives its own back as it is submitted, and waits
-    /// for none while it holds one. In the tab, whose one thread runs a guest
-    /// pass to its submit before the next, none is ever wanting.
+    /// for none while it holds one.
     fn take_guest_place(&self) -> Result<()> {
         let (places, freed) = &self.guest_places;
         let mut free = places.lock().expect("guest places lock poisoned");
@@ -525,6 +524,12 @@ impl Core {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = freed;
+        #[cfg(target_arch = "wasm32")]
+        while *free == 0 && host::can_block() {
+            drop(free);
+            web_std::thread::yield_now();
+            free = places.lock().expect("guest places lock poisoned");
+        }
         *free = free.checked_sub(1).ok_or(Fault::Device {
             call: "guest frame",
             why: format!("each of {GUEST_FRAMES} is open"),
