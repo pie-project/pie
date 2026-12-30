@@ -1027,7 +1027,7 @@ impl Pools {
             return Ok(0);
         }
         let chunks = (1 + self.weight_chunks_all()).saturating_add(self.fire_chunks());
-        let pages = self.chunks.growth_for(chunks.min(self.fitted), None)?;
+        let pages = self.chunks.growth_for(chunks.min(self.fitted), false)?;
         Ok(pages.saturating_mul(self.pool.page_bytes()))
     }
 
@@ -1455,131 +1455,6 @@ impl Pools {
             )
         })
     }
-
-    /// Zeroes the use record on `stream`, behind the fires that counted:
-    /// what the shell's own synthetic fires read (arming the lattice) is
-    /// no use the runtime orders its weight cache by. Waits for the
-    /// stream, so no snapshot taken before lands after the record restarts.
-    pub fn forget_weight_uses(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
-        for (at, bytes) in self.counters() {
-            crate::device::zero_span_on(stream, at, bytes)?;
-        }
-        crate::device::ctx::sync(stream)?;
-        if let Some(record) = &mut self.use_record {
-            record.host.zero();
-            record.base.fill(0);
-        }
-        Ok(())
-    }
-
-    /// Every read counter of the caches as `(device address, bytes)`: a
-    /// row cache's a block, an expert bank's an expert, in the order
-    /// [`Pools::weight_uses`] reads them.
-    pub(super) fn counters(&self) -> Vec<(u64, usize)> {
-        self.row_caches
-            .iter()
-            .map(|cache| (cache.hits.ptr(), cache.slots.len() * 4))
-            .chain(self.expert_caches.iter().flat_map(|cache| {
-                cache.planes.iter().filter_map(|bank| {
-                    let experts = cache.shape.experts[bank.layer as usize] as usize;
-                    bank.hits.as_ref().map(|hits| (hits.ptr(), experts * 4))
-                })
-            }))
-            .collect()
-    }
-
-    /// See `WeightCache::uses`: each block's reads since the last call.
-    /// The counters run on (never zeroed but by
-    /// [`Pools::forget_weight_uses`]); each call enqueues a snapshot of them
-    /// into mapped host memory on `stream` behind the fires that counted,
-    /// and answers with what the previous call's snapshot holds past the
-    /// one before it. No call waits for the stream, so the record lags a
-    /// call behind the fires, which the runtime's windows of several calls
-    /// absorb.
-    pub fn weight_uses(
-        &mut self,
-        stream: *mut core::ffi::c_void,
-    ) -> Result<engine::chunk::WeightUses> {
-        let counters = self.counters();
-        if self.use_record.is_none() {
-            let bytes: usize = counters.iter().map(|&(_, bytes)| bytes).sum();
-            let host = crate::device::Pinned::mapped(bytes.max(4))?;
-            host.zero();
-            self.use_record = Some(UseRecord {
-                host,
-                base: vec![0; bytes / 4],
-            });
-        }
-        let record = self
-            .use_record
-            .as_mut()
-            .expect("the use record was just made");
-        let mut reads = Vec::with_capacity(record.base.len());
-        for (at, base) in record.base.iter_mut().enumerate() {
-            // SAFETY: inside the record's mapped host span; a snapshot copy
-            // may land meanwhile, and an aligned u32 is read whole.
-            let now = unsafe { record.host.host().cast::<u32>().add(at).read_volatile() };
-            reads.push(now.wrapping_sub(*base));
-            *base = now;
-        }
-        let mut spans = Vec::with_capacity(counters.len());
-        let mut into = record.host.host() as u64;
-        for &(at, bytes) in &counters {
-            spans.push((into, at, bytes));
-            into += bytes as u64;
-        }
-        crate::device::copy_batch(stream, true, &spans)?;
-        let mut uses = Vec::new();
-        let mut reads = reads.into_iter();
-        for cache in &self.row_caches {
-            for (atom, reads) in reads.by_ref().take(cache.slots.len()).enumerate() {
-                if reads > 0 {
-                    uses.push((
-                        engine::chunk::WeightAtom {
-                            shape: cache.shape.id,
-                            atom: atom as u32,
-                        },
-                        reads,
-                    ));
-                }
-            }
-        }
-        for cache in &self.expert_caches {
-            for bank in cache.planes.iter().filter(|bank| bank.hits.is_some()) {
-                let experts = cache.shape.experts[bank.layer as usize] as usize;
-                for (expert, reads) in reads.by_ref().take(experts).enumerate() {
-                    if reads > 0 {
-                        uses.push((
-                            engine::chunk::WeightAtom {
-                                shape: cache.shape.id,
-                                atom: cache.shape.first(bank.layer) + expert as u32,
-                            },
-                            reads,
-                        ));
-                    }
-                }
-            }
-        }
-        let held = self
-            .row_caches
-            .iter()
-            .map(|cache| (cache.shape.id, &cache.slots))
-            .chain(
-                self.expert_caches
-                    .iter()
-                    .map(|cache| (cache.shape.id, &cache.slots)),
-            )
-            .map(|(shape, slots)| {
-                let resident = slots.iter().flatten().count() as u32;
-                engine::chunk::WeightHeld {
-                    shape,
-                    resident,
-                    host: slots.len() as u32 - resident,
-                }
-            })
-            .collect();
-        Ok(engine::chunk::WeightUses { uses, held })
-    }
 }
 
 /// One plane of a row-streamed table's cache: its slot offset and row stride,
@@ -1606,15 +1481,6 @@ pub(super) struct RowCache {
     pub(super) hits: crate::device::Buffer,
     /// The slot ref each block is cached in.
     pub(super) slots: Vec<Option<u32>>,
-}
-
-/// The caches' read counters as last snapshotted: mapped host memory a
-/// snapshot copy lands in, every counter in [`Pools::counters`] order, and
-/// each counter's value as the last answer read it.
-#[derive(Debug)]
-pub(super) struct UseRecord {
-    pub(super) host: crate::device::Pinned,
-    pub(super) base: Vec<u32>,
 }
 
 /// One bank of an expert shape's cache: its plane in an expert's slot, the

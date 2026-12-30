@@ -4,8 +4,8 @@ use eta_compiler::codegen::launch::{LaunchRegion, LaunchStagePlan};
 use eta_compiler::plan::{LibraryOp, RegionKind};
 use eta_exec::{
     Extents, LANE_HEADER_BYTES, LANE_RECORD_BYTES, LaneChannelSlot, LaneHeader, LaneRecord,
-    LaneShape, Launch, Launches, Layout, NO_TICKET, OpParams, SCRATCH_ALIGN, SCRATCH_DUMMY_BYTES,
-    SCRATCH_POISON, ValueDesc, describe_launched, region_rows,
+    LaneShape, Launch, Launches, Layout, NO_TICKET, OpParams, SCRATCH_ALIGN, ValueDesc,
+    describe_launched, region_rows,
 };
 use eta_ir::Dtype;
 use eta_ir::container::HostRole;
@@ -1850,13 +1850,6 @@ impl Prepared {
         // shared memory), strided by row; every other block's is its own.
         let stride = (self.temporary_bytes / strided) & !(SCRATCH_ALIGN as u32 - 1);
         args.u32(rows).u32(stride).ptr(arenas.at).u32(0);
-        // A value stated to take no bytes lies on the lane's dummy bytes: a
-        // build with `test-slot-fill` poisons them before every launch, so a
-        // kernel that reads one answers wrongly where a golden sees it.
-        // Without the feature no build writes anything here.
-        if cfg!(feature = "test-slot-fill") {
-            self.poison_dummy(stream)?;
-        }
         // A region whose rows split runs a launch a phase: every block's
         // partials are written by a launch's end, and the next folds them, so
         // no block of it waits on another (its grid need not be resident at
@@ -2032,39 +2025,6 @@ impl Prepared {
         }
         #[cfg(not(feature = "device"))]
         let _ = (arenas, pitch, stream);
-        Ok(())
-    }
-
-    /// The fire's lanes' dummy bytes (the first [`SCRATCH_DUMMY_BYTES`] of
-    /// each lane's scratch, where every value that takes no bytes lies)
-    /// filled with [`SCRATCH_POISON`].
-    fn poison_dummy(&self, stream: *mut core::ffi::c_void) -> Result<()> {
-        #[cfg(feature = "device")]
-        {
-            use crate::device::dr;
-            for &scratch in &self.lane_scratch_host[..self.filled as usize] {
-                // SAFETY: each lane's scratch, its instance's, is no shorter
-                // than its dummy bytes.
-                let code = unsafe {
-                    dr::cuMemsetD2D32Async(
-                        scratch,
-                        SCRATCH_DUMMY_BYTES as usize,
-                        SCRATCH_POISON,
-                        (SCRATCH_DUMMY_BYTES / 4) as usize,
-                        1,
-                        stream.cast(),
-                    )
-                };
-                if code != dr::CUresult::CUDA_SUCCESS {
-                    return Err(Fault::Device {
-                        call: "cuMemsetD2D32Async",
-                        code: code as i32,
-                    });
-                }
-            }
-        }
-        #[cfg(not(feature = "device"))]
-        let _ = (stream, SCRATCH_POISON, SCRATCH_DUMMY_BYTES);
         Ok(())
     }
 }

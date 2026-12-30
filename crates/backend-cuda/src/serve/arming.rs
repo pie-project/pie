@@ -416,9 +416,7 @@ impl Shell {
                     .map_err(|error| Fault::from(crate::error::kernel(error)))?;
             }
         }
-        let armed = self.arm_lattice(false);
-        self.pools.forget_weight_uses(self.device.stream())?;
-        armed
+        self.arm_lattice(false)
     }
 
     /// Arms the lattice, an expert-parallel rank with its collectives

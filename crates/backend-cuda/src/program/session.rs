@@ -251,11 +251,6 @@ impl Session {
         Ok(session)
     }
 
-    /// Points the rings at `place`, where their pool slots lie now.
-    pub fn rebase(&mut self, place: &super::launch::Place) -> Result<()> {
-        self.rings.rebase(place)
-    }
-
     /// Each ring's cell at `place`, pointing nothing ([`Rings::cells`]).
     pub fn ring_cells(&self, place: &super::launch::Place) -> Result<Vec<u64>> {
         self.rings.cells(place)
@@ -368,16 +363,6 @@ impl Session {
     #[must_use]
     pub const fn fires(&self) -> u64 {
         self.fires
-    }
-
-    #[must_use]
-    pub const fn poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// Fails the instance: every later fire of it is refused by name.
-    pub fn poison(&mut self) {
-        self.poisoned = true;
     }
 
     #[must_use]

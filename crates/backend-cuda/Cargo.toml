@@ -64,11 +64,6 @@ test-support = []
 # A device runtime, either one; enable `cuda` or `rocm`.
 device = []
 
-# Fills memory nothing should read before a launch (a guest lane's dummy
-# bytes), so a kernel that does read it answers wrongly where a golden
-# sees it. Off, no build writes those bytes.
-test-slot-fill = []
-
 # A test build's pins (`Knobs::pin`, `Knobs::weights`): fires launched
 # eagerly, or a load with no weight shape. No profile or config reaches them;
 # serving captures every fire. The crate's own tests turn it on below.

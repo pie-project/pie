@@ -48,7 +48,6 @@ pub mod staged_h2d;
 pub mod store;
 pub mod stored;
 pub mod synth;
-pub mod tap;
 pub mod top;
 pub mod tune;
 pub mod voxels;

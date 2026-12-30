@@ -550,11 +550,6 @@ impl Shell {
         self.pools.row_blocks()
     }
 
-    /// See `WeightCache::uses`.
-    pub fn weight_uses(&mut self) -> crate::Result<engine::chunk::WeightUses> {
-        self.pools.weight_uses(self.device.stream())
-    }
-
     /// From here on lanes name their slots by slot ref.
     pub fn take_refs(&mut self) {
         self.pools.take_refs();

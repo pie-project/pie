@@ -397,7 +397,6 @@ impl Shell {
                 group: None,
                 inputs: &[],
                 reports: 0,
-                tap: None,
             })
             .collect()
     }

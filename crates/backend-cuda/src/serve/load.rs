@@ -4036,12 +4036,11 @@ impl Shell {
         })?;
         // The streams a serving load copies on: synchronous copies on the
         // null stream (the weights' upload among them), fires and read-backs
-        // on the device's, taps on its tap stream, tier moves on its swap.
+        // on the device's, tier moves on its swap.
         #[cfg(feature = "rocm")]
         crate::kernels_cuda::hip::warm_copies(&[
             core::ptr::null_mut(),
             device.stream().cast(),
-            device.tap_stream().cast(),
             device.swap_stream().cast(),
         ])
         .map_err(|why| Fault::Unbound {
@@ -4427,11 +4426,6 @@ impl Shell {
         let served_adapters = boot.knobs.adapters.served.len() as u32;
         let adapter_fact = adapter_fact(&compiled.classes, &corrected);
         let compiled_towered = compiled.order_for(poem_ir::RowAxis::Patches).is_some();
-        // A tensor-parallel rank holds its band of every page's heads, not
-        // the page: it reads nothing out.
-        let kv_taps = (boot.world.size <= 1)
-            .then(|| pools.tap_groups(&crate::tap::row_last_nodes(&boot.trace)))
-            .flatten();
         let ring_runs = pools
             .ring()
             .map(|(_, ring)| ring.pages)
@@ -4593,8 +4587,6 @@ impl Shell {
             programs,
             settlement: crate::settle::Settlement::open(boot.runahead.staging_depth())?,
             taps: Vec::new(),
-            kv_taps,
-            tap_sink: None,
             airborne,
             owed: super::Owed::new(),
             guest_faults: Vec::new(),

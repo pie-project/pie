@@ -238,10 +238,10 @@ pub struct Shell {
     grouped: poem_ir::ClassSet,
     adapters: crate::blob::Adapters,
     /// Adapters landed in `SlotRole::Adapter` pool slots, keyed by a monotonic
-    /// landing id so parked/reused slot refs can never alias a different adapter.
+    /// landing id so reused slot refs can never alias a different adapter.
     landings: std::collections::BTreeMap<u64, AdapterLanding>,
     /// Active `slots[0] -> landing_key` lookup for resident `SlotRole::Adapter`
-    /// items (cleared on park/evict so freed slot refs never alias).
+    /// items (cleared on evict so freed slot refs never alias).
     active_landings: std::collections::BTreeMap<u32, u64>,
     /// Which landing each bound instance holds.
     held_landing: std::collections::BTreeMap<engine::InstanceId, u64>,
@@ -398,12 +398,6 @@ pub struct Shell {
     programs: ProgramPlane,
     settlement: crate::settle::Settlement,
     taps: Vec<Option<crate::device::Pinned>>,
-    /// How a tapped lane's pages are read out, a layer's planes at a time:
-    /// each group's layer, planes, and spans of a host slot. `None`: this
-    /// load reads no layer out as it goes ([`crate::tap`]).
-    kv_taps: Option<Vec<crate::store::TapGroup>>,
-    /// Where taps tell what they read.
-    tap_sink: Option<engine::TapSink>,
     airborne: crate::settle::Airborne,
     owed: Owed,
     /// The guest passes of the step under way that faulted their lanes.
@@ -615,24 +609,6 @@ impl Shell {
         (!layers.is_empty()).then_some(crate::ep::Shape { layers, widest })
     }
 
-    /// Whether a lane may ask this load for a tap: it reads its layers out
-    /// as they go, and someone is told what it read.
-    #[must_use]
-    pub fn taps_kv(&self) -> bool {
-        self.kv_taps.is_some() && self.tap_sink.is_some()
-    }
-
-    /// The groups a tap reads a host slot's planes in, as spans of it.
-    #[must_use]
-    pub fn tap_groups(&self) -> Option<engine::TapGroups> {
-        let groups = self.kv_taps.as_ref()?;
-        Some(groups.iter().map(|group| group.spans.clone()).collect())
-    }
-
-    pub fn on_tapped(&mut self, sink: engine::TapSink) {
-        self.tap_sink = Some(sink);
-    }
-
     #[must_use]
     pub fn buffer_pages(&self) -> u32 {
         0
@@ -673,51 +649,9 @@ impl Shell {
         self.arena.drop_rungs();
     }
 
-    /// See [`crate::store::Pools::keep_contiguous`]: before the load's
-    /// last fit.
-    pub fn keep_contiguous(&mut self) {
-        self.pools.keep_contiguous();
-    }
-
     /// Backs every page the pools declare ([`crate::store::Pools::back_whole`]).
     pub fn back_whole(&mut self) -> Result<()> {
         self.pools.back_whole()
-    }
-
-    /// The kv planes, for another worker to read in place
-    /// ([`crate::store::Pools::export_kv`]). One rank's planes hold a band of
-    /// each layer's heads, so a tensor-parallel load is refused until a
-    /// handle carries every rank's.
-    pub fn export_kv(&mut self, world: crate::World) -> Result<engine::KvHandle> {
-        if world.size > 1 {
-            return Err(Fault::Residency(
-                "a tensor-parallel load's kv is split across its ranks, and a handle names \
-                 one rank's planes"
-                    .to_string(),
-            ));
-        }
-        let ordinal = u32::try_from(self.ordinal()).map_err(|_| {
-            Fault::Residency(format!("device ordinal {} names no device", self.ordinal()))
-        })?;
-        let exported = self.pools.export_kv(ordinal)?;
-        let layout = engine::KvLayout {
-            num_layers: exported.layers,
-            num_kv_heads: exported.heads,
-            head_dim: exported.head_dim,
-            page_size: exported.page_size,
-            dtype: exported.dtype,
-            kind: engine::KvLayoutKind::KvSeparate,
-            storage_format: format!("cuda {} {:?}", self.trace().name, exported.dtype),
-            region_page_bytes: exported
-                .regions
-                .iter()
-                .map(|region| region.page_stride)
-                .collect(),
-        };
-        Ok(engine::KvHandle {
-            regions: exported.regions,
-            layout,
-        })
     }
 
     /// Device pools' worth of host kv the unstated default seats at most
@@ -729,8 +663,7 @@ impl Shell {
     /// measured the device ([`crate::store::staging_ring_for`]; `None` seats
     /// no tier), from `stated` bytes shared by `ranks`, within the host memory
     /// the load left: whole chunks of the state pool's size, every shape's
-    /// slots parking in them, and as many host kv slots for byte reads
-    /// ([`Self::read_host_kv`], a tap's read-out). Unstated, it holds `seats`
+    /// slots parking in them. Unstated, it holds `seats`
     /// sequences at `context` tokens beside every state row, and at least
     /// one device pool's worth.
     pub fn seat_host_kv(
@@ -740,7 +673,7 @@ impl Shell {
         context: u32,
         ranks: u32,
         ring: Option<crate::store::Ring>,
-    ) -> Result<u32> {
+    ) -> Result<()> {
         let ranks = u64::from(ranks.max(1));
         let row = self.state_row_bytes();
         let rows = if row > 0 {
@@ -775,13 +708,9 @@ impl Shell {
                 .max(seated.min(whole.saturating_mul(Self::HOST_POOLS)))
                 .min(free / 2),
         };
-        // Both from the one budget, pinned as they are first touched: the
-        // shelf a load does not move through costs nothing.
-        self.pools
-            .seat_host(u32::try_from(budget.checked_div(page).unwrap_or(0)).unwrap_or(u32::MAX));
-        self.pools.seat_tier(budget, ring)?;
-        Ok(self.pools.host_pages())
+        self.pools.seat_tier(budget, ring)
     }
+
     /// Seats this rank's share of `budget` disk bytes under `dir`: disk
     /// chunks of a pool chunk each, any state shape's slots in any chunk,
     /// laid out as the device's, the division stated at
@@ -868,49 +797,6 @@ impl Shell {
         Ok(chunks)
     }
 
-    #[must_use]
-    pub fn host_kv_layout(&self, ranks: u32) -> Option<state::PageLayout> {
-        self.pools.host_kv_layout(ranks)
-    }
-
-    /// Once the moves and read-outs that write `slots` have landed: host
-    /// slots are written only on the swap and tap streams, so the fires
-    /// beside them go on.
-    pub fn read_host_kv(&mut self, slots: &[u32]) -> Result<Vec<u8>> {
-        self.pools.settle_host_slots(slots)?;
-        self.pools.read_host_kv(slots)
-    }
-
-    /// Once every copy into the host tier has landed (the swap stream's and
-    /// the stream's own): see `Tiers::read`.
-    pub fn read_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-    ) -> Result<Vec<u8>> {
-        self.pools.settle_all_swaps()?;
-        crate::device::ctx::sync(self.device.stream())?;
-        self.pools.read_tier_slots(slots)
-    }
-
-    /// Behind every copy that touches the host tier: see
-    /// `Tiers::write`.
-    pub fn write_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> Result<()> {
-        self.pools.settle_all_swaps()?;
-        crate::device::ctx::sync(self.device.stream())?;
-        self.pools.write_tier_slots(slots, bytes)
-    }
-
-    /// Behind the moves and read-outs that touch `slots`, so none still
-    /// reads or writes them; the fires beside them go on.
-    pub fn write_host_kv(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()> {
-        self.pools.settle_host_slots(slots)?;
-        self.pools.write_host_kv(slots, bytes)
-    }
-
     /// Direct device-KV page read in canonical `ShardLayout` order for shard-side
     /// `Shard -> Pool -> Shard` P/D export (zero host-tier dependency).
     pub fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
@@ -924,16 +810,6 @@ impl Shell {
         crate::device::ctx::sync(self.device.stream())?;
         self.pools
             .write_device_kv_bytes(self.device.stream(), pages, bytes)
-    }
-
-    pub fn swap_kv(&mut self, to_host: bool, device: &[u32], host: &[u32]) -> Result<()> {
-        self.pools.swap_kv(
-            self.device.stream(),
-            self.device.swap_stream(),
-            to_host,
-            device,
-            host,
-        )
     }
 
     #[must_use]
@@ -1120,15 +996,12 @@ impl Shell {
         self.adapter_tick = self.adapter_tick.wrapping_add(1);
         landing.last_used = self.adapter_tick;
         landing.holders.insert(instance);
-        landing.active_holders.insert(instance);
         self.held_landing.insert(instance, key);
         Some(landing.id)
     }
 
     /// Lands the adapter `instance` carries (`planes`, one per bank) in the
-    /// `SlotRole::Adapter` pool slots `slots` (in bank-name order). Keeps a
-    /// clean host copy of the planes so reloadable eviction can re-upload
-    /// on unpark without D2H writeback. When `pinned_channels` is non-empty,
+    /// `SlotRole::Adapter` pool slots `slots` (in bank-name order). When `pinned_channels` is non-empty,
     /// the landing stays resident in `slots` across sequential requests until
     /// one of those backing channels closes (`release_channel_landings`) or
     /// it is evicted LRU when idle to stay within `ADAPTER_IDS`.
@@ -1213,9 +1086,10 @@ impl Shell {
         let landing = AdapterLanding {
             id,
             refs: slots.to_vec(),
-            planes,
+            planes: (planes.into_iter())
+                .map(|(bank, bytes)| (bank, bytes.len() as u64))
+                .collect(),
             holders: std::iter::once(instance).collect(),
-            active_holders: std::iter::once(instance).collect(),
             pinned_channels,
             last_used: self.adapter_tick,
         };
@@ -1280,79 +1154,8 @@ impl Shell {
         Ok(())
     }
 
-    /// Marks `instance` as parked on its adapter landing: when the last active
-    /// holder parks, releases the active slot mapping and points the adapter id
-    /// back at the zero plane so freed reloadable slots can be reused safely.
-    pub fn park_adapter(&mut self, instance: engine::InstanceId) {
-        let Some(&key) = self.held_landing.get(&instance) else {
-            return;
-        };
-        let Some(landing) = self.landings.get_mut(&key) else {
-            return;
-        };
-        landing.active_holders.remove(&instance);
-        if landing.active_holders.is_empty() {
-            let old_refs = std::mem::take(&mut landing.refs);
-            let planes = landing.planes.clone();
-            let id = landing.id;
-            self.unindex_landing_slots(&old_refs, key);
-            // Synchronize device stream before zeroing table_buf so no in-flight
-            // graph replay dereferences a cleared pointer mid-kernel.
-            let _ = crate::device::ctx::sync(self.device.stream());
-            for (bank, _) in &planes {
-                let _ = self.weights.point_adapter(bank, id, None);
-            }
-        }
-    }
-
-    /// Re-seats `instance`'s adapter at `slots` (after unpark from reloadable
-    /// eviction or chunk compaction), re-uploading from the clean host copy if
-    /// those slots are not already live, and updating the bank pointer tables.
-    pub fn rebind_adapter(&mut self, instance: engine::InstanceId, slots: &[u32]) -> Result<()> {
-        let Some(&key) = self.held_landing.get(&instance) else {
-            return Ok(());
-        };
-        if slots.is_empty() {
-            return Ok(());
-        }
-        let Some(landing) = self.landings.get(&key) else {
-            return Ok(());
-        };
-        if landing.refs == slots && !landing.active_holders.is_empty() {
-            if let Some(landing) = self.landings.get_mut(&key) {
-                landing.active_holders.insert(instance);
-            }
-            return Ok(());
-        }
-        let already_live = self
-            .active_landings
-            .get(&slots[0])
-            .and_then(|k| self.landings.get(k))
-            .is_some_and(|other| other.refs == slots && !other.active_holders.is_empty());
-        let old_refs = landing.refs.clone();
-        let planes = landing.planes.clone();
-        if !already_live {
-            self.upload_adapter_planes(slots, &planes)?;
-        }
-        self.unindex_landing_slots(&old_refs, key);
-        let Some(landing) = self.landings.get_mut(&key) else {
-            return Ok(());
-        };
-        landing.refs = slots.to_vec();
-        landing.active_holders.insert(instance);
-        let id = landing.id;
-        for &slot in slots {
-            self.active_landings.entry(slot).or_insert(key);
-        }
-        for ((bank, _), &slot) in planes.iter().zip(slots) {
-            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
-            self.weights.point_adapter(bank, id, Some(addr))?;
-        }
-        Ok(())
-    }
-
     /// Detaches `instance` from its landed adapter; when the last holder closes,
-    /// frees the host copy and resets the pointer table entry to the zero plane.
+    /// resets the pointer table entry to the zero plane.
     pub fn detach_adapter(&mut self, instance: engine::InstanceId) {
         let Some(key) = self.held_landing.remove(&instance) else {
             return;
@@ -1361,24 +1164,8 @@ impl Shell {
             return;
         };
         landing.holders.remove(&instance);
-        landing.active_holders.remove(&instance);
         if landing.holders.is_empty() && landing.pinned_channels.is_empty() {
-            if let Some(landing) = self.landings.remove(&key) {
-                self.unindex_landing_slots(&landing.refs, key);
-                let _ = crate::device::ctx::sync(self.device.stream());
-                for (bank, _) in &landing.planes {
-                    let _ = self.weights.point_adapter(bank, landing.id, None);
-                }
-            }
-        } else if landing.active_holders.is_empty() && landing.pinned_channels.is_empty() {
-            let old_refs = std::mem::take(&mut landing.refs);
-            let planes = landing.planes.clone();
-            let id = landing.id;
-            self.unindex_landing_slots(&old_refs, key);
-            let _ = crate::device::ctx::sync(self.device.stream());
-            for (bank, _) in &planes {
-                let _ = self.weights.point_adapter(bank, id, None);
-            }
+            self.evict_landing(key);
         }
     }
 
@@ -1709,30 +1496,6 @@ impl Shell {
         bytes: u64,
     ) -> engine::program::Footprint {
         self.pools.guest_footprint(role, bytes)
-    }
-
-    /// Instance `id`'s process parked (`engine::Rebind::Parked`).
-    pub fn park_program(&mut self, id: engine::InstanceId, kept: bool) -> Result<()> {
-        self.park_adapter(id);
-        let pools = &self.pools;
-        self.programs
-            .park(id, kept, &|item, bytes| pools.guest_item(item, bytes))
-    }
-
-    /// Instance `id`'s items lie in `slots` now.
-    pub fn rebind_program(
-        &mut self,
-        id: engine::InstanceId,
-        slots: crate::program::Slots,
-    ) -> Result<()> {
-        let stream = self.device.stream();
-        let pools = &self.pools;
-        self.programs.rebind(
-            id,
-            slots,
-            &|item, bytes| pools.guest_item(item, bytes),
-            stream,
-        )
     }
 
     /// Settles the guest batches whose steps have landed: their channels'
@@ -2350,14 +2113,13 @@ impl EnqueuedPhase for Enqueued<'_> {
     }
 }
 
-/// An adapter landed in `SlotRole::Adapter` pool slots, keeping its clean host
-/// planes copy so reloadable eviction can re-upload on unpark without D2H.
+/// An adapter landed in `SlotRole::Adapter` pool slots, each plane's bank and
+/// bytes in its slots' order.
 struct AdapterLanding {
     id: u32,
     refs: Vec<u32>,
-    planes: Vec<(String, Vec<u8>)>,
+    planes: Vec<(String, u64)>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
-    active_holders: std::collections::BTreeSet<engine::InstanceId>,
     pinned_channels: Vec<engine::ChannelId>,
     last_used: u64,
 }
@@ -2372,10 +2134,10 @@ fn landed_planes(
         .values()
         .flat_map(|landing| {
             let slots = landing.planes.iter().zip(&landing.refs);
-            slots.map(move |((bank, plane), slot)| {
+            slots.map(move |((bank, bytes), slot)| {
                 let slot = std::slice::from_ref(slot);
                 pools
-                    .guest_span(engine::chunk::SlotRole::Adapter, slot, plane.len() as u64)
+                    .guest_span(engine::chunk::SlotRole::Adapter, slot, *bytes)
                     .map(|at| (bank.clone(), landing.id, at))
             })
         })

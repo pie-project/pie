@@ -682,9 +682,7 @@ impl Pools {
         if !elastic::mapped_on_demand() {
             return Ok(self.chunk_bytes(chunks));
         }
-        let growth = self
-            .chunks
-            .growth_for(chunks, placed.then_some(self.contiguous))?;
+        let growth = self.chunks.growth_for(chunks, placed)?;
         Ok(claim_of(
             growth,
             self.pool.page_bytes(),
@@ -1047,11 +1045,9 @@ impl Pools {
     ) -> Result<Fitted> {
         // What the load's own fires seated past where the pool parts goes
         // back first: the fit reads the card without it.
-        self.chunks
-            .clear_past_parting(&mut self.pool, self.contiguous)?;
+        self.chunks.clear_past_parting(&mut self.pool)?;
         let fitted = self.last_fit((bodies, programs), (settled, true, false), resident)?;
-        self.chunks
-            .state_fitted(self.fitted_chunks(), self.contiguous)?;
+        self.chunks.state_fitted(self.fitted_chunks())?;
         Ok(fitted)
     }
 
@@ -1076,14 +1072,6 @@ impl Pools {
             }
             fitted => fitted,
         }
-    }
-
-    /// The pool's chunks stay in one run from the range's base, where
-    /// another worker reads its pages in place ([`Pools::export_kv`]): the
-    /// chunks skipped past the fit are those right under the activation,
-    /// and no rung lends its span to state.
-    pub fn keep_contiguous(&mut self) {
-        self.contiguous = true;
     }
 
     /// The bytes the last fit lacked of the card, where it refused for them.
@@ -1116,7 +1104,7 @@ impl Pools {
         };
         Ok(self
             .chunks
-            .growth_for(chunks, placed.then_some(self.contiguous))?
+            .growth_for(chunks, placed)?
             .saturating_add(boundary))
     }
 

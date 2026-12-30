@@ -751,9 +751,6 @@ pub struct Run<'c> {
 
     stood: Cell<Option<(u32, u32, Standing)>>,
 
-    /// The fire's taps, told of each node's layer as it is enqueued.
-    tapping: Option<&'c crate::tap::Tapping>,
-
     /// The values an expert region makes, by id (`CompiledModel::expert`).
     expert: &'c [bool],
 
@@ -864,7 +861,6 @@ impl<'c> Run<'c> {
             copy: CopyPlan::default(),
             ceilings: Ceilings::default(),
             stood: Cell::new(None),
-            tapping: None,
             expert: &[],
             readout_rowed: (&[], None),
             packing_rowed: &[],
@@ -933,12 +929,6 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn ceilings(mut self, ceilings: Ceilings<'c>) -> Self {
         self.ceilings = ceilings;
-        self
-    }
-
-    #[must_use]
-    pub fn tapping(mut self, tapping: Option<&'c crate::tap::Tapping>) -> Self {
-        self.tapping = tapping;
         self
     }
 
@@ -1105,13 +1095,6 @@ impl<'c> Run<'c> {
     /// The step's token bucket, every rank's under expert parallelism.
     pub(crate) fn bucket(&self) -> u32 {
         self.ceilings.pad_on(poem_ir::RowAxis::Tokens).bucket
-    }
-
-    /// The walk has completed all nodes strictly before `node_end`.
-    pub(crate) fn reached(&self, node_end: u32) {
-        if let Some(tapping) = self.tapping {
-            tapping.reached(node_end);
-        }
     }
 
     fn standing(&self) -> Standing {

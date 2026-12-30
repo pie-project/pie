@@ -323,7 +323,7 @@ impl Seats {
 pub const DEFAULT_WORK_QUEUES: u32 = 8;
 
 /// The work queues a rank may hold at once: its compute stream and the
-/// copy, tap and side streams that run beside it.
+/// copy and side streams that run beside it.
 const QUEUES_A_RANK: u32 = 4;
 
 /// Wires `ordinals` (one rank each, in rank order) for expert parallelism
