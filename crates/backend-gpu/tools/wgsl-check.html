@@ -6,7 +6,11 @@
   // How long the adapter's compiler has for one pipeline (`?limit=`, in
   // seconds). Over a shader or two SwiftShader's takes minutes and more memory
   // than a CI machine has; a card's driver takes under a second.
-  const LIMIT = 1000 * (new URLSearchParams(location.search).get("limit") ?? 60);
+  const query = new URLSearchParams(location.search);
+  const LIMIT = 1000 * (query.get("limit") ?? 60);
+  // The shaders whose pipeline this adapter is not asked to build (`?unbuilt=`,
+  // names or files, a comma between two): Tint checks their modules alone.
+  const UNBUILT = (query.get("unbuilt") ?? "").split(",").filter(Boolean);
   const out = document.getElementById("out");
   const log = (s) => { out.textContent += s + "\n"; console.log(s); };
   const after = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -53,6 +57,8 @@
     const failures = [];
     const beyond = [];
     const uncompiled = [];
+    const stale = UNBUILT.filter((of) => !index.some(({ name, file }) => of === name || of === file));
+    if (stale.length) { log(`\`unbuilt\` names no shader: ${stale.join(", ")}`); return 2; }
     const renew = async (name) => {
       gpu = await open();
       if (!gpu) log(`no WebGPU adapter came back after ${name}`);
@@ -76,6 +82,11 @@
           await Promise.race([after(0), gpu.gone]);
           const errors = said.messages.filter((m) => m.type === "error");
           if (errors.length) { refused(errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`)); break; }
+          if (UNBUILT.includes(entry.name) || UNBUILT.includes(entry.file)) {
+            uncompiled.push(entry.name);
+            log(`SKIP ${at}: Tint takes it; its pipeline is not asked of this adapter (\`unbuilt\`)`);
+            break;
+          }
           module = made;
           const pipeline = validated(gpu, () => {
             gpu.device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
@@ -110,7 +121,7 @@
         }
       }
     }
-    log(`\n${index.length - failures.length - beyond.length - uncompiled.length} ok, ${failures.length} refused by Tint, ${beyond.length} beyond this adapter's limits, ${uncompiled.length} its compiler does not finish`);
+    log(`\n${index.length - failures.length - beyond.length - uncompiled.length} ok, ${failures.length} refused by Tint, ${beyond.length} beyond this adapter's limits, ${uncompiled.length} not built by it`);
     window.__pie_result = failures;
     return failures.length ? 1 : 0;
   }
