@@ -28,21 +28,6 @@ pub const DEFAULT_STATIC_YIELD_RATIO: f32 = 0.5;
 /// Default lease duration if a directive specifies `lease_ms == 0`.
 pub const DEFAULT_LEASE_MS: u64 = 15_000;
 
-/// Scope matching a cluster `memory-budgets` directive.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum BudgetScope {
-    All,
-    Shard(u32),
-    Node(String),
-}
-
-/// Target `(worker, scope)` of one directive row.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BudgetTarget {
-    pub worker: String,
-    pub scope: BudgetScope,
-}
-
 /// One cluster `memory-budgets` directive installed from the controller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetDirective {
@@ -85,7 +70,7 @@ struct LeasedRow {
 
 struct Table {
     version: u64,
-    rows: HashMap<BudgetTarget, LeasedRow>,
+    rows: HashMap<String, LeasedRow>,
     default: Option<LeasedRow>,
 }
 
@@ -96,7 +81,6 @@ static STATIC_FLOOR: RwLock<StaticFloor> = RwLock::new(StaticFloor {
 
 static CURRENT: RwLock<Option<Table>> = RwLock::new(None);
 static WORKER_TAG: RwLock<Option<String>> = RwLock::new(None);
-static NODE_TAG: RwLock<Option<String>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Monotonic nanosecond deadline (relative to `BASE_INSTANT`) of the earliest
 /// unexpired lease in `CURRENT`, or `0` when no lease is active.
@@ -132,11 +116,6 @@ pub fn worker_tag() -> String {
         .unwrap_or_else(|| "rt:0".to_string())
 }
 
-/// Returns this worker's node identifier, if configured.
-pub fn node_tag() -> Option<String> {
-    NODE_TAG.read().clone()
-}
-
 /// Fast-path lock-free check used by `VmTracker::flush_before_fire`:
 /// returns `true` only when a floor/lease update occurred or an active lease TTL
 /// has reached its expiry deadline (`now >= NEXT_EXPIRY_NS`).
@@ -163,13 +142,11 @@ fn recompute_next_expiry(table: Option<&Table>, now: Instant) -> u64 {
         .unwrap_or(0)
 }
 
-/// Evaluates whether the effective budget for `(worker_tag, shard, node)` changed
+/// Evaluates whether the effective budget for `worker_tag` changed
 /// since `(last_gen, last_applied)` — including fail-closed reversion upon TTL expiry.
 pub fn poll_change_at(
     last_gen: &mut u64,
     last_applied: &mut Option<(Option<u64>, f32)>,
-    shard: Option<u32>,
-    node: Option<&str>,
     now: Instant,
 ) -> Option<EffectiveBudget> {
     let cur_gen = GENERATION.load(Ordering::Acquire);
@@ -179,15 +156,7 @@ pub fn poll_change_at(
     }
     *last_gen = cur_gen;
     let tag = worker_tag();
-    let owned_node;
-    let node_ref = match node {
-        Some(n) => Some(n),
-        None => {
-            owned_node = node_tag();
-            owned_node.as_deref()
-        }
-    };
-    let eff = effective_at(&tag, shard, node_ref, now);
+    let eff = effective_at(&tag, now);
     if next_exp != 0 && instant_to_ns(now) >= next_exp {
         let next = recompute_next_expiry(CURRENT.read().as_ref(), now);
         NEXT_EXPIRY_NS.store(next, Ordering::Release);
@@ -200,12 +169,12 @@ pub fn poll_change_at(
     Some(eff)
 }
 
-/// Convenience wrapper for [`poll_change_at`] using `Instant::now()` and configured `node_tag`.
+/// Convenience wrapper for [`poll_change_at`] using `Instant::now()`.
 pub fn poll_change(
     last_gen: &mut u64,
     last_applied: &mut Option<(Option<u64>, f32)>,
 ) -> Option<EffectiveBudget> {
-    poll_change_at(last_gen, last_applied, None, None, Instant::now())
+    poll_change_at(last_gen, last_applied, Instant::now())
 }
 
 /// Configures this worker's static CLI floor (`--budget-device` / `--yield`).
@@ -238,7 +207,7 @@ fn make_leased_row(directive: BudgetDirective, now: Instant) -> LeasedRow {
 /// Installs a versioned snapshot of cluster `memory-budgets` directives at `now`.
 pub fn install_at(
     version: u64,
-    rows: Vec<(BudgetTarget, BudgetDirective)>,
+    rows: Vec<(String, BudgetDirective)>,
     default: Option<BudgetDirective>,
     now: Instant,
 ) {
@@ -266,7 +235,7 @@ pub fn install_at(
 /// Installs a versioned snapshot of cluster `memory-budgets` directives at `Instant::now()`.
 pub fn install(
     version: u64,
-    rows: Vec<(BudgetTarget, BudgetDirective)>,
+    rows: Vec<(String, BudgetDirective)>,
     default: Option<BudgetDirective>,
 ) {
     install_at(version, rows, default, Instant::now());
@@ -282,18 +251,13 @@ pub fn withdraw() {
     }
 }
 
-/// Resolves the effective budget for `(worker, shard, node)` at `now`.
+/// Resolves the effective budget for `worker` at `now`.
 ///
-/// Precedence: `Shard(shard)` > `Node(node)` > `All` > `default` > `StaticFloor`.
+/// Precedence: its row > `default` > `StaticFloor`.
 /// Fails closed to `StaticFloor` when no table is installed, when the matched
 /// lease has expired (`now >= expires_at`), or if a directive attempts to set
 /// `device_bytes == Some(0)`.
-pub fn effective_at(
-    worker: &str,
-    shard: Option<u32>,
-    node: Option<&str>,
-    now: Instant,
-) -> EffectiveBudget {
+pub fn effective_at(worker: &str, now: Instant) -> EffectiveBudget {
     let floor = *STATIC_FLOOR.read();
     let fallback = EffectiveBudget {
         device_bytes: floor.device_bytes,
@@ -306,28 +270,7 @@ pub fn effective_at(
         return fallback;
     };
 
-    let matched = shard
-        .and_then(|s| {
-            table.rows.get(&BudgetTarget {
-                worker: worker.to_string(),
-                scope: BudgetScope::Shard(s),
-            })
-        })
-        .or_else(|| {
-            node.and_then(|n| {
-                table.rows.get(&BudgetTarget {
-                    worker: worker.to_string(),
-                    scope: BudgetScope::Node(n.to_string()),
-                })
-            })
-        })
-        .or_else(|| {
-            table.rows.get(&BudgetTarget {
-                worker: worker.to_string(),
-                scope: BudgetScope::All,
-            })
-        })
-        .or(table.default.as_ref());
+    let matched = table.rows.get(worker).or(table.default.as_ref());
 
     let Some(row) = matched else {
         return fallback;
@@ -355,8 +298,8 @@ pub fn effective_at(
 }
 
 /// Resolves the effective budget at `Instant::now()`.
-pub fn effective(worker: &str, shard: Option<u32>, node: Option<&str>) -> EffectiveBudget {
-    effective_at(worker, shard, node, Instant::now())
+pub fn effective(worker: &str) -> EffectiveBudget {
+    effective_at(worker, Instant::now())
 }
 
 #[cfg(test)]
@@ -375,86 +318,52 @@ mod tests {
 
         let t0 = Instant::now();
         // No lease installed -> reverts fail-closed to static CLI floor.
-        let eff = effective_at("rt:1", Some(0), Some("node-a"), t0);
+        let eff = effective_at("rt:1", t0);
         assert_eq!(eff.device_bytes, Some(floor_bytes));
         assert!((eff.yield_ratio - 0.5).abs() < 1e-6);
         assert!(!eff.leased);
 
-        // Install Shard(0), All, and Default rows with distinct leases.
+        // Two workers' rows and a default, with leases of their own.
+        let directive = |gib: u64, yield_ratio, lease_ms| BudgetDirective {
+            device_bytes: Some(gib << 30),
+            yield_ratio,
+            lease_ms,
+        };
         install_at(
             1,
             vec![
-                (
-                    BudgetTarget {
-                        worker: "rt:1".into(),
-                        scope: BudgetScope::All,
-                    },
-                    BudgetDirective {
-                        device_bytes: Some(12 << 30),
-                        yield_ratio: 0.25,
-                        lease_ms: 5_000,
-                    },
-                ),
-                (
-                    BudgetTarget {
-                        worker: "rt:1".into(),
-                        scope: BudgetScope::Shard(0),
-                    },
-                    BudgetDirective {
-                        device_bytes: Some(16 << 30),
-                        yield_ratio: 0.10,
-                        lease_ms: 2_000,
-                    },
-                ),
-                (
-                    BudgetTarget {
-                        worker: "rt:2".into(),
-                        scope: BudgetScope::All,
-                    },
-                    BudgetDirective {
-                        device_bytes: Some(0), // zero-capacity attack guarded!
-                        yield_ratio: 0.8,
-                        lease_ms: 5_000,
-                    },
-                ),
+                ("rt:1".into(), directive(12, 0.25, 2_000)),
+                ("rt:2".into(), directive(0, 0.8, 5_000)),
             ],
-            Some(BudgetDirective {
-                device_bytes: Some(6 << 30),
-                yield_ratio: 0.6,
-                lease_ms: 5_000,
-            }),
+            Some(directive(6, 0.6, 5_000)),
             t0,
         );
+        let soon = t0 + Duration::from_millis(500);
 
-        // Shard(0) takes precedence over All.
-        let s0 = effective_at("rt:1", Some(0), None, t0 + Duration::from_millis(500));
-        assert!(s0.leased);
-        assert_eq!(s0.device_bytes, Some(16 << 30));
-        assert!((s0.yield_ratio - 0.10).abs() < 1e-6);
+        // A worker's own row comes before the default.
+        let own = effective_at("rt:1", soon);
+        assert!(own.leased);
+        assert_eq!(own.device_bytes, Some(12 << 30));
+        assert!((own.yield_ratio - 0.25).abs() < 1e-6);
 
-        // Shard(1) falls back to All row for rt:1.
-        let s1 = effective_at("rt:1", Some(1), None, t0 + Duration::from_millis(500));
-        assert!(s1.leased);
-        assert_eq!(s1.device_bytes, Some(12 << 30));
-
-        // Unknown worker uses default row.
-        let other = effective_at("rt:99", None, None, t0 + Duration::from_millis(500));
+        // One without a row uses the default.
+        let other = effective_at("rt:99", soon);
         assert!(other.leased);
         assert_eq!(other.device_bytes, Some(6 << 30));
 
-        // Zero-capacity directive never collapses capacity to 0 (falls back to static floor bytes).
-        let guarded = effective_at("rt:2", None, None, t0 + Duration::from_millis(500));
+        // A directive of no bytes never collapses capacity to 0.
+        let guarded = effective_at("rt:2", soon);
         assert_eq!(guarded.device_bytes, Some(floor_bytes));
 
-        // After Shard(0)'s 2000ms lease expires, fails closed cleanly to static CLI floor.
-        let expired = effective_at("rt:1", Some(0), None, t0 + Duration::from_millis(2_001));
+        // Its lease over, the worker's row fails closed to the static CLI floor.
+        let expired = effective_at("rt:1", t0 + Duration::from_millis(2_001));
         assert!(!expired.leased);
         assert_eq!(expired.device_bytes, Some(floor_bytes));
         assert!((expired.yield_ratio - 0.5).abs() < 1e-6);
 
         // Gateway link drop / policy unload -> withdraw() fails closed immediately.
         withdraw();
-        let after_withdraw = effective_at("rt:1", Some(1), None, t0 + Duration::from_millis(500));
+        let after_withdraw = effective_at("rt:1", t0 + Duration::from_millis(500));
         assert!(!after_withdraw.leased);
         assert_eq!(after_withdraw.device_bytes, Some(floor_bytes));
 

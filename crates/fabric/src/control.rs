@@ -339,22 +339,6 @@ pub struct ShareGrants {
     pub default: Option<(Vec<String>, u64)>,
 }
 
-/// Scope of a Tier-1 cluster PLEX `memory-budgets` directive (Rev 7 §4.2).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum BudgetScope {
-    All,
-    Shard(u32),
-    Node(String),
-}
-
-/// Target of a Tier-1 cluster PLEX `memory-budgets` row.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct BudgetTarget {
-    /// Typed prefixed worker id (`"rt:<id>"` or `"pool:<id>"`).
-    pub worker: String,
-    pub scope: BudgetScope,
-}
-
 /// Memory budget directive enacted by Tier-1 cluster PLEX (`memory-budgets`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BudgetDirective {
@@ -369,7 +353,8 @@ pub struct BudgetDirective {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BudgetDirectives {
     pub version: u64,
-    pub rows: Vec<(BudgetTarget, BudgetDirective)>,
+    /// By typed worker id (`"rt:<id>"` or `"pool:<id>"`).
+    pub rows: Vec<(String, BudgetDirective)>,
     pub default: Option<BudgetDirective>,
 }
 

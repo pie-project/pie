@@ -314,13 +314,6 @@ impl WorkerControl for WorkerControlServer {
         _: tarpc::context::Context,
         directives: fabric::control::BudgetDirectives,
     ) {
-        let to_scope = |s: fabric::control::BudgetScope| match s {
-            fabric::control::BudgetScope::All => runtime::policy::budgets::BudgetScope::All,
-            fabric::control::BudgetScope::Shard(id) => {
-                runtime::policy::budgets::BudgetScope::Shard(id)
-            }
-            fabric::control::BudgetScope::Node(n) => runtime::policy::budgets::BudgetScope::Node(n),
-        };
         let to_dir =
             |d: fabric::control::BudgetDirective| runtime::policy::budgets::BudgetDirective {
                 device_bytes: d.device_bytes,
@@ -330,15 +323,7 @@ impl WorkerControl for WorkerControlServer {
         let rows = directives
             .rows
             .into_iter()
-            .map(|(t, d)| {
-                (
-                    runtime::policy::budgets::BudgetTarget {
-                        worker: t.worker,
-                        scope: to_scope(t.scope),
-                    },
-                    to_dir(d),
-                )
-            })
+            .map(|(worker, d)| (worker, to_dir(d)))
             .collect();
         runtime::policy::budgets::install(directives.version, rows, directives.default.map(to_dir));
     }

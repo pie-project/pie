@@ -456,43 +456,6 @@ impl pie::policy::share_groups::Host for Ctx {
     }
 }
 
-fn from_wit_budget_scope(s: pie::policy::memory_budgets::BudgetScope) -> tables::BudgetScope {
-    match s {
-        pie::policy::memory_budgets::BudgetScope::All => tables::BudgetScope::All,
-        pie::policy::memory_budgets::BudgetScope::Shard(id) => tables::BudgetScope::Shard(id),
-        pie::policy::memory_budgets::BudgetScope::Node(name) => tables::BudgetScope::Node(name),
-    }
-}
-
-fn to_wit_budget_scope(s: &tables::BudgetScope) -> pie::policy::memory_budgets::BudgetScope {
-    match s {
-        tables::BudgetScope::All => pie::policy::memory_budgets::BudgetScope::All,
-        tables::BudgetScope::Shard(id) => pie::policy::memory_budgets::BudgetScope::Shard(*id),
-        tables::BudgetScope::Node(name) => {
-            pie::policy::memory_budgets::BudgetScope::Node(name.clone())
-        }
-    }
-}
-
-fn from_wit_budget_target(
-    t: pie::policy::memory_budgets::BudgetTarget,
-) -> Option<tables::BudgetTarget> {
-    if t.worker.trim().is_empty() {
-        return None;
-    }
-    Some(tables::BudgetTarget {
-        worker: t.worker,
-        scope: from_wit_budget_scope(t.scope),
-    })
-}
-
-fn to_wit_budget_target(t: &tables::BudgetTarget) -> pie::policy::memory_budgets::BudgetTarget {
-    pie::policy::memory_budgets::BudgetTarget {
-        worker: t.worker.clone(),
-        scope: to_wit_budget_scope(&t.scope),
-    }
-}
-
 fn from_wit_budget_directive(
     d: pie::policy::memory_budgets::BudgetDirective,
 ) -> Option<tables::BudgetDirective> {
@@ -517,38 +480,33 @@ fn to_wit_budget_directive(
 }
 
 impl pie::policy::memory_budgets::Host for Ctx {
-    fn get(
-        &mut self,
-        target: pie::policy::memory_budgets::BudgetTarget,
-    ) -> Option<pie::policy::memory_budgets::BudgetDirective> {
-        let target = from_wit_budget_target(target)?;
+    fn get(&mut self, worker: String) -> Option<pie::policy::memory_budgets::BudgetDirective> {
         let call = self.call();
         let tables = call.tables.lock().unwrap();
         call.staged
             .memory_budgets
-            .get(&tables.memory_budgets, &target)
+            .get(&tables.memory_budgets, &worker)
             .map(to_wit_budget_directive)
     }
 
     fn set(
         &mut self,
-        target: pie::policy::memory_budgets::BudgetTarget,
+        worker: String,
         value: pie::policy::memory_budgets::BudgetDirective,
     ) -> Result<(), wit::ErrorCode> {
-        self.set_list(vec![(target, value)])
+        self.set_list(vec![(worker, value)])
     }
 
     fn set_list(
         &mut self,
-        entries: Vec<(
-            pie::policy::memory_budgets::BudgetTarget,
-            pie::policy::memory_budgets::BudgetDirective,
-        )>,
+        entries: Vec<(String, pie::policy::memory_budgets::BudgetDirective)>,
     ) -> Result<(), wit::ErrorCode> {
         let call = self.call();
-        let rows: Vec<(tables::BudgetTarget, tables::BudgetDirective)> = entries
+        let rows: Vec<(String, tables::BudgetDirective)> = entries
             .into_iter()
-            .map(|(t, d)| Some((from_wit_budget_target(t)?, from_wit_budget_directive(d)?)))
+            .map(|(worker, d)| {
+                (!worker.trim().is_empty()).then_some((worker, from_wit_budget_directive(d)?))
+            })
             .collect::<Option<_>>()
             .ok_or(wit::ErrorCode::InvalidArgument)?;
         let committed = call.tables.lock().unwrap();
@@ -556,16 +514,14 @@ impl pie::policy::memory_budgets::Host for Ctx {
             return Err(wit::ErrorCode::LimitExceeded);
         }
         drop(committed);
-        for (target, directive) in rows {
-            call.staged.memory_budgets.set(target, directive);
+        for (worker, directive) in rows {
+            call.staged.memory_budgets.set(worker, directive);
         }
         Ok(())
     }
 
-    fn delete(&mut self, target: pie::policy::memory_budgets::BudgetTarget) {
-        if let Some(target) = from_wit_budget_target(target) {
-            self.call().staged.memory_budgets.delete(target);
-        }
+    fn delete(&mut self, worker: String) {
+        self.call().staged.memory_budgets.delete(worker);
     }
 
     fn set_default(
@@ -581,14 +537,14 @@ impl pie::policy::memory_budgets::Host for Ctx {
         self.call().staged.memory_budgets.clear();
     }
 
-    fn get_refused(&mut self) -> Vec<(pie::policy::memory_budgets::BudgetTarget, wit::ErrorCode)> {
+    fn get_refused(&mut self) -> Vec<(String, wit::ErrorCode)> {
         let call = self.call();
         let tables = call.tables.lock().unwrap();
         tables
             .memory_budgets
             .refused
             .iter()
-            .map(|(k, r)| (to_wit_budget_target(k), error(*r)))
+            .map(|(k, r)| (k.clone(), error(*r)))
             .collect()
     }
 }

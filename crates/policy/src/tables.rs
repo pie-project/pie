@@ -223,21 +223,6 @@ pub enum Value {
     Text(String),
 }
 
-/// Scope of a `pie:policy/memory-budgets` directive.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum BudgetScope {
-    All,
-    Shard(u32),
-    Node(String),
-}
-
-/// Row key of `pie:policy/memory-budgets`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BudgetTarget {
-    pub worker: String,
-    pub scope: BudgetScope,
-}
-
 /// Row value of `pie:policy/memory-budgets`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BudgetDirective {
@@ -282,7 +267,7 @@ pub struct Tables {
     /// Group -> tenants, sorted (`pie:policy/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
     /// `(worker, scope)` -> budget directive (`pie:policy/memory-budgets`).
-    pub memory_budgets: Column<BudgetTarget, BudgetDirective>,
+    pub memory_budgets: Column<String, BudgetDirective>,
     /// Notes, by subject, then by (writer, name).
     pub notes: HashMap<Subject, HashMap<(String, String), Value>>,
     /// Processes to end, and why, until the port takes them.
@@ -302,7 +287,7 @@ pub struct Staged {
     pub placement_workers: Stage<String, Vec<String>>,
     pub placement_helpers: Stage<String, Vec<String>>,
     pub share_groups: Stage<String, Vec<String>>,
-    pub memory_budgets: Stage<BudgetTarget, BudgetDirective>,
+    pub memory_budgets: Stage<String, BudgetDirective>,
     /// A note set (some) or deleted (none), in order.
     pub notes: Vec<(Subject, String, Option<Value>)>,
     pub terminate: Vec<(String, String)>,
@@ -385,7 +370,7 @@ impl Tables {
     /// Reaps all notes and `memory-budgets` rows targeting a departed worker.
     pub fn reap_worker(&mut self, id: &str) -> bool {
         self.notes.remove(&Subject::Worker(id.to_string()));
-        self.memory_budgets.reap(|k| k.worker == id)
+        self.memory_budgets.reap(|worker| worker == id)
     }
 }
 
@@ -397,18 +382,7 @@ mod tests {
     fn memory_budgets_commit_reap_worker_and_withdraw_fail_closed() {
         let mut tables = Tables::default();
         let mut staged = Staged::default();
-        let t1_all = BudgetTarget {
-            worker: "rt:1".into(),
-            scope: BudgetScope::All,
-        };
-        let t1_shard = BudgetTarget {
-            worker: "rt:1".into(),
-            scope: BudgetScope::Shard(0),
-        };
-        let t2_all = BudgetTarget {
-            worker: "rt:2".into(),
-            scope: BudgetScope::All,
-        };
+        let (one, two) = ("rt:1".to_string(), "rt:2".to_string());
         let d1 = BudgetDirective {
             device_bytes: Some(12 << 30),
             yield_ratio: 0.25,
@@ -419,9 +393,8 @@ mod tests {
             yield_ratio: 0.5,
             lease_ms: 5_000,
         };
-        staged.memory_budgets.set(t1_all.clone(), d1);
-        staged.memory_budgets.set(t1_shard.clone(), d1);
-        staged.memory_budgets.set(t2_all.clone(), d2);
+        staged.memory_budgets.set(one.clone(), d1);
+        staged.memory_budgets.set(two.clone(), d2);
         staged.memory_budgets.set_default(d2);
         staged.notes.push((
             Subject::Worker("rt:1".into()),
@@ -430,18 +403,16 @@ mod tests {
         ));
 
         assert!(tables.commit("gov", staged));
-        assert_eq!(tables.memory_budgets.rows.len(), 3);
+        assert_eq!(tables.memory_budgets.rows.len(), 2);
         assert_eq!(tables.memory_budgets.default, Some(d2));
         tables.memory_budgets.changed.clear();
         tables.memory_budgets.default_changed = false;
 
-        // Reaping departed worker rt:1 removes all its scopes and notes, leaving rt:2 intact.
+        // Reaping departed worker rt:1 removes its row and notes, leaving rt:2 intact.
         assert!(tables.reap_worker("rt:1"));
-        assert!(!tables.memory_budgets.rows.contains_key(&t1_all));
-        assert!(!tables.memory_budgets.rows.contains_key(&t1_shard));
-        assert!(tables.memory_budgets.rows.contains_key(&t2_all));
-        assert_eq!(tables.memory_budgets.changed.get(&t1_all), Some(&None));
-        assert_eq!(tables.memory_budgets.changed.get(&t1_shard), Some(&None));
+        assert!(!tables.memory_budgets.rows.contains_key(&one));
+        assert!(tables.memory_budgets.rows.contains_key(&two));
+        assert_eq!(tables.memory_budgets.changed.get(&one), Some(&None));
         assert!(!tables.notes.contains_key(&Subject::Worker("rt:1".into())));
 
         // Withdrawing MEMORY_BUDGETS (lease exhaustion / policy unload) clears remaining rows & default.
@@ -449,6 +420,6 @@ mod tests {
         assert!(tables.memory_budgets.rows.is_empty());
         assert_eq!(tables.memory_budgets.default, None);
         assert!(tables.memory_budgets.default_changed);
-        assert_eq!(tables.memory_budgets.changed.get(&t2_all), Some(&None));
+        assert_eq!(tables.memory_budgets.changed.get(&two), Some(&None));
     }
 }

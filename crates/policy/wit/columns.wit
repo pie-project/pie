@@ -80,18 +80,7 @@ interface share-groups {
 }
 
 interface memory-budgets {
-    use types.{error-code};
-
-    variant budget-scope {
-        all,
-        shard(u32),
-        node(string),
-    }
-
-    record budget-target {
-        worker: string,
-        scope: budget-scope,
-    }
+    use types.{worker-id, error-code};
 
     record budget-directive {
         device-bytes: option<u64>,
@@ -99,11 +88,11 @@ interface memory-budgets {
         lease-ms: u64,
     }
 
-    get: func(target: budget-target) -> option<budget-directive>;
-    set: func(target: budget-target, value: budget-directive) -> result<_, error-code>;
-    set-list: func(entries: list<tuple<budget-target, budget-directive>>) -> result<_, error-code>;
-    delete: func(target: budget-target);
+    get: func(worker: worker-id) -> option<budget-directive>;
+    set: func(worker: worker-id, value: budget-directive) -> result<_, error-code>;
+    set-list: func(entries: list<tuple<worker-id, budget-directive>>) -> result<_, error-code>;
+    delete: func(worker: worker-id);
     set-default: func(value: budget-directive) -> result<_, error-code>;
     clear: func();
-    get-refused: func() -> list<tuple<budget-target, error-code>>;
+    get-refused: func() -> list<tuple<worker-id, error-code>>;
 }

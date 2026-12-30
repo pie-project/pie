@@ -25,8 +25,8 @@ use ::policy::runtime::wit::Tier;
 use ::policy::tables::{self, Refusal, Subject, Value};
 use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
-    BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
-    Health, PlacementView, ProcessEvent, Role, RoutingTable, ShareGrants,
+    BudgetDirective, BudgetDirectives, DirectoryView, GatewayDecisions, Health, PlacementView,
+    ProcessEvent, Role, RoutingTable, ShareGrants,
 };
 use ids::{GatewayId, WorkerId};
 use tokio::sync::watch;
@@ -130,7 +130,7 @@ struct Tables {
     /// it was made at, so a revoke or a re-grant is a new id everywhere.
     share_version: u64,
     /// `pie:policy/memory-budgets` rows and default, versioned.
-    budgets: BTreeMap<BudgetTarget, BudgetDirective>,
+    budgets: BTreeMap<String, BudgetDirective>,
     budgets_default: Option<BudgetDirective>,
     budgets_version: u64,
 }
@@ -386,7 +386,7 @@ fn decisions_of(shared: &Shared, gateway: GatewayId) -> GatewayDecisions {
         rows: tables
             .budgets
             .iter()
-            .map(|(target, directive)| (target.clone(), *directive))
+            .map(|(worker, directive)| (worker.clone(), *directive))
             .collect(),
         default: tables.budgets_default,
     };
@@ -854,28 +854,19 @@ impl Port {
             let id = tables.share_version;
             tables.share_default = default.map(|tenants| (tenants, id));
         }
-        let to_wire_target = |t: tables::BudgetTarget| BudgetTarget {
-            worker: t.worker,
-            scope: match t.scope {
-                tables::BudgetScope::All => BudgetScope::All,
-                tables::BudgetScope::Shard(s) => BudgetScope::Shard(s),
-                tables::BudgetScope::Node(n) => BudgetScope::Node(n),
-            },
-        };
         let to_wire_directive = |d: tables::BudgetDirective| BudgetDirective {
             device_bytes: d.device_bytes,
             yield_ratio: d.yield_ratio,
             lease_ms: d.lease_ms,
         };
-        for (target, row) in delta.memory_budgets.rows {
+        for (worker, row) in delta.memory_budgets.rows {
             tables.budgets_version += 1;
-            let target = to_wire_target(target);
             match row {
                 Some(directive) => {
-                    tables.budgets.insert(target, to_wire_directive(directive));
+                    tables.budgets.insert(worker, to_wire_directive(directive));
                 }
                 None => {
-                    tables.budgets.remove(&target);
+                    tables.budgets.remove(&worker);
                 }
             }
         }

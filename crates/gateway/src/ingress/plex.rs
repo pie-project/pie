@@ -8,23 +8,23 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use client::Props;
-use fabric::control::{BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget};
+use fabric::control::{BudgetDirective, BudgetDirectives};
 use serde::Deserialize;
 use serde_json::json;
 
 static LOCAL_BUDGET_VERSION: AtomicU64 = AtomicU64::new(1_000_000);
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalBudgetRequest {
     pub worker: Option<String>,
-    pub shard: Option<u32>,
     pub device_bytes: Option<u64>,
     pub yield_ratio: f32,
     #[serde(default)]
     pub lease_ms: u64,
 }
 
-/// Applies a live local/node memory budget override to every
+/// Applies a live memory budget override to every
 /// worker linked to this gateway via `WorkerControl::memory_budgets`.
 pub async fn memory_budget(
     State(state): State<GatewayState>,
@@ -43,28 +43,9 @@ pub async fn memory_budget(
             req.lease_ms
         },
     };
-    let (rows, default) = match (req.worker, req.shard) {
-        (Some(worker), Some(shard)) => (
-            vec![(
-                BudgetTarget {
-                    worker,
-                    scope: BudgetScope::Shard(shard),
-                },
-                directive,
-            )],
-            None,
-        ),
-        (Some(worker), None) => (
-            vec![(
-                BudgetTarget {
-                    worker,
-                    scope: BudgetScope::All,
-                },
-                directive,
-            )],
-            None,
-        ),
-        (None, _) => (Vec::new(), Some(directive)),
+    let (rows, default) = match req.worker {
+        Some(worker) => (vec![(worker, directive)], None),
+        None => (Vec::new(), Some(directive)),
     };
     let directives = BudgetDirectives {
         version,

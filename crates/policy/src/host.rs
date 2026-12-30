@@ -108,7 +108,7 @@ pub struct Delta {
     /// pie's extension: group -> tenants, sorted.
     pub share_groups: ColumnDelta<String, Vec<String>>,
     /// pie's extension: Tier-1 cluster memory governance directives.
-    pub memory_budgets: ColumnDelta<tables::BudgetTarget, tables::BudgetDirective>,
+    pub memory_budgets: ColumnDelta<String, tables::BudgetDirective>,
     /// Processes to end, and why.
     pub terminate: Vec<(String, String)>,
     /// Notes written for the other scope: (writer, subject, name, value).
