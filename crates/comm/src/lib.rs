@@ -99,8 +99,6 @@ pub enum CommGroupKind {
 /// Transport backing a communicator channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommTransportKind {
-    /// Deterministic in-process channel (used by `backend-cpu` and loopback tests).
-    InProcess,
     /// NVIDIA NCCL / NVLink / InfiniBand.
     Nccl,
     /// Same-node CUDA IPC (`cudaIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
@@ -111,9 +109,6 @@ pub enum CommTransportKind {
     /// Same-node AMD HIP IPC (`hipIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
     /// for zero-host-sync GPU-to-GPU collectives/P2P across OS processes.
     HipIpc,
-    /// Same-node Vulkan external-memory/semaphore FD IPC (`VK_KHR_external_memory_fd` +
-    /// `VK_KHR_external_semaphore_fd` over UDS `SCM_RIGHTS`) for D2D collectives/P2P.
-    VkIpc,
     /// Same-node Apple Silicon Metal collective: one POSIX shared-memory slab
     /// every rank's GPU maps, ordered by `MTLSharedEvent`s
     /// (`backend_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
@@ -416,7 +411,7 @@ mod tests {
             channels: vec![CommChannelConfig {
                 id: CommId(0),
                 kind: CommGroupKind::Tp,
-                transport: CommTransportKind::InProcess,
+                transport: CommTransportKind::Tcp,
                 world_size: 2,
                 local_rank: 2,
                 peers: Vec::new(),
@@ -436,7 +431,7 @@ mod tests {
                 CommChannelConfig {
                     id: CommId(5),
                     kind: CommGroupKind::Tp,
-                    transport: CommTransportKind::InProcess,
+                    transport: CommTransportKind::Tcp,
                     world_size: 1,
                     local_rank: 0,
                     peers: Vec::new(),
@@ -447,7 +442,7 @@ mod tests {
                 CommChannelConfig {
                     id: CommId(5),
                     kind: CommGroupKind::OverlayFeedback,
-                    transport: CommTransportKind::InProcess,
+                    transport: CommTransportKind::Tcp,
                     world_size: 1,
                     local_rank: 0,
                     peers: Vec::new(),
