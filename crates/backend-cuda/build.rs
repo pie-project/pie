@@ -336,6 +336,11 @@ fn build_fa3(manifest: &Path, out: &Path) {
     .chain([
         format!("-I{}", vendor.join("hopper").display()),
         format!("-I{}", vendor.join("cutlass/include").display()),
+        // (an assertion of theirs names its file: by the crate, not by where it lay)
+        format!(
+            "-Xcompiler=-ffile-prefix-map={}=backend-cuda",
+            manifest.display()
+        ),
     ])
     .collect();
 
