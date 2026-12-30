@@ -60,6 +60,23 @@ runs:
           *)     tar xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/slang"; echo "PIE_SLANGC=${RUNNER_TEMP}/slang/bin/slangc" >> "$GITHUB_ENV" ;;
         esac
 
+    # nvcc builds backend-cuda's Hopper prefill, which a build without one
+    # leaves out: named here, it has to be there. The CUDA container brings it.
+    - if: runner.os == 'Linux' && contains(inputs.features, 'cuda')
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -x /usr/local/cuda/bin/nvcc ]; then
+          arch=x86_64; [ "$(uname -m)" = aarch64 ] && arch=sbsa
+          curl -fsSL --retry 6 --retry-all-errors -o "${RUNNER_TEMP}/cuda-keyring.deb" \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${arch}/cuda-keyring_1.1-1_all.deb"
+          sudo dpkg -i "${RUNNER_TEMP}/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-0
+        fi
+        /usr/local/cuda/bin/nvcc --version
+        echo "PIE_NVCC=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
+
     # The toolkit must match the CUDA 13 ABI backend-cuda's cudarc line pins.
     - if: runner.os == 'Windows' && contains(inputs.features, 'cuda')
       uses: Jimver/cuda-toolkit@v0.2.35
