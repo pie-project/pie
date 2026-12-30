@@ -745,6 +745,11 @@ pub trait PoolPort: Send + Sync + 'static {
     fn pack_kv(&self) -> u32 {
         0
     }
+    /// Whether [`Self::pack_kv`] may lay the pages held together now, so that
+    /// room freed among them comes to whole chunks.
+    fn packs_kv(&self) -> bool {
+        true
+    }
     /// The longest run of adjacent chunks any arrangement of the pool lays
     /// for state ([`crate::store::slots::SlotPool::longest_run_most`]);
     /// `u32::MAX` where the pool keeps no chunks.
@@ -1245,6 +1250,12 @@ impl PoolPort for RegistryPool {
 
     fn pack_kv(&self) -> u32 {
         self.with_kv_take("planner-pack", |kv| kv.pack_room())
+    }
+
+    fn packs_kv(&self) -> bool {
+        crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .is_none_or(|shared| shared.lock().unwrap().packs_now())
     }
 
     fn longest_run_most(&self) -> u32 {

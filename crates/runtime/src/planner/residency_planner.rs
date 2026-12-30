@@ -79,6 +79,9 @@ pub struct ResidencyPlanner {
     /// [`retention::idle_cache_count`]: crate::policy::retention::idle_cache_count
     pub(super) idle_cache_seen: std::sync::atomic::AtomicU64,
     idle_reclaim_exhausted: std::sync::atomic::AtomicBool,
+    /// How often idle cache was let go and pages packed for the head they
+    /// name, short of whole chunks ([`Self::note_made`]).
+    pub(super) made: parking_lot::Mutex<(Option<EntryKey>, [u32; 2])>,
     /// One reclaim at a time: one under way on another thread is not idle
     /// cache found out.
     idle_reclaim: parking_lot::Mutex<()>,
@@ -153,6 +156,7 @@ impl ResidencyPlanner {
                 crate::policy::retention::idle_cache_count(),
             ),
             idle_reclaim_exhausted: std::sync::atomic::AtomicBool::new(false),
+            made: parking_lot::Mutex::default(),
             idle_reclaim: parking_lot::Mutex::new(()),
             repacked_at: AtomicU64::new(u64::MAX),
             swap_bound: AtomicBool::new(false),
@@ -816,7 +820,12 @@ impl ResidencyPlanner {
         if reclaim.returning > 0 {
             return IdleOutcome::Returning;
         }
-        self.idle_reclaim_exhausted.store(true, Ordering::Release);
+        // Asked for whole idle chunks alone, it says nothing of the pages: they
+        // are asked for once things are quiet ([`Self::idle_for_chunks`]), and
+        // nothing need land or be freed before that.
+        if short.kv_pages > 0 || short.chunks == 0 || !self.port.packs_kv() {
+            self.idle_reclaim_exhausted.store(true, Ordering::Release);
+        }
         IdleOutcome::Nothing
     }
 

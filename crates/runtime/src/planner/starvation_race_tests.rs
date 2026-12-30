@@ -654,16 +654,13 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             matches!(
                 error,
                 PlannerError::Starved {
-                    cause: StarveCause::CannotFreeRoom,
+                    cause: StarveCause::AloneNoRoom,
                     ..
                 }
             ),
             "{error}"
         );
-        assert!(
-            error.to_string().contains("There wasn't enough memory"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("no other chat"), "{error}");
         assert_eq!(error.code(), Some(super::STARVED));
     });
     assert_eq!(

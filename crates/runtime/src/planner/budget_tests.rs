@@ -328,7 +328,12 @@ async fn a_lane_s_scattered_pages_leave_the_room_they_take_packed() {
         }
         let ended = ended.unwrap_or_else(|| panic!("no end; {}", head_end(&planner)));
         match (packs, &ended) {
-            (true, Ok(Acquired::Granted(_))) | (false, Err(PlannerError::Starved { .. })) => {}
+            (true, Ok(Acquired::Granted(_))) => {}
+            // (none to wait for: it is told so)
+            (false, Err(error @ PlannerError::Starved { .. })) => {
+                assert_eq!(error.code(), Some("starved"));
+                assert!(!error.to_string().contains("other chats"), "{error}");
+            }
             _ => panic!("packs: {packs}; ended {}", said(&ended)),
         }
         drop(ended);

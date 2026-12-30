@@ -8,6 +8,8 @@ pub enum StarveCause {
     /// The victim alone holds what the pool holds, and nothing of it runs.
     SoleHolder,
     CannotFreeRoom,
+    /// As [`StarveCause::CannotFreeRoom`], no other process here to wait for.
+    AloneNoRoom,
 }
 
 impl StarveCause {
@@ -29,6 +31,10 @@ impl StarveCause {
             StarveCause::CannotFreeRoom => {
                 "There wasn't enough memory to answer. Try a shorter message or wait \
                  for other chats to finish and try again."
+            }
+            StarveCause::AloneNoRoom => {
+                "There wasn't enough memory on this server to answer, with no other chat \
+                 running. Try a shorter message."
             }
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \
@@ -267,7 +273,7 @@ impl std::fmt::Display for PlannerError {
                 let_go(*refused)
             ),
             PlannerError::Starved {
-                cause: cause @ StarveCause::CannotFreeRoom,
+                cause: cause @ (StarveCause::CannotFreeRoom | StarveCause::AloneNoRoom),
                 ..
             } => write!(f, "[{STARVED}] {}", cause.describe()),
             PlannerError::Starved {

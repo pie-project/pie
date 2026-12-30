@@ -232,6 +232,37 @@ impl ResidencyPlanner {
         true
     }
 
+    /// The pages of idle cache to let go for a head short of `chunks` whole
+    /// chunks, `in_runs` of its ask in runs, past the chunks that hold nothing
+    /// else. `None`: no cache goes for it at all.
+    ///
+    /// Where the pool packs what is held, as many as the chunks hold, for
+    /// the pack between the reclaims makes chunks of them; none where all cache
+    /// gone and what stays laid together would leave too few, for it would go
+    /// for nothing, and a resident is moved first; and none for a restore while
+    /// something in flight may yet free its room.
+    ///
+    /// Where it does not pack, the runs' pages: a resident's pages and cache
+    /// share their chunks there, and neither frees one before the other goes.
+    pub(super) fn idle_for_chunks(&self, chunks: u32, in_runs: u32, restore: bool) -> Option<u32> {
+        if !self.port.packs_kv() {
+            return Some(self.port.chunks_as_pages(in_runs));
+        }
+        let per_chunk = self.port.chunks_as_pages(1).max(1);
+        let held = (self.port.device_out()).saturating_sub(self.port.idle_room());
+        let most =
+            (self.port.device_stats().1 / per_chunk).saturating_sub(held.div_ceil(per_chunk));
+        if self.port.free_chunks().saturating_add(chunks) > most {
+            return None;
+        }
+        let waits = restore && !self.with_inner(|inner| inner.nothing_in_flight());
+        Some(if waits {
+            0
+        } else {
+            self.port.chunks_as_pages(chunks)
+        })
+    }
+
     pub(super) fn plan_eviction(self: &Arc<Self>) {
         let Some(victims) = self.victim_set() else {
             return;

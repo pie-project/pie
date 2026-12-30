@@ -747,14 +747,25 @@ impl ResidencyPlanner {
                     .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
             })
             .unwrap_or_default();
-        let cause = super::StarveCause::CannotFreeRoom;
-        let error = super::PlannerError::Starved {
+        // Others to wait for are named only where there are any, or where
+        // another program may let go of the device's memory.
+        let alone = self.with_inner(|inner| {
+            (inner.procs.iter()).all(|(&other, proc)| other == pid || proc.holder)
+        });
+        let cause = if alone && !self.port.device_refuses() {
+            super::StarveCause::AloneNoRoom
+        } else {
+            super::StarveCause::CannotFreeRoom
+        };
+        let starved = super::PlannerError::Starved {
             need,
             free,
             total,
             cause,
             state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
         };
+        // Told that it never fits only where it is past all the pool holds.
+        let error = self.never_fits(key).unwrap_or(starved);
         if self.port.room_changes() != room_changes {
             self.poke();
             return;
@@ -773,6 +784,41 @@ impl ResidencyPlanner {
             "planner: the head waited past the stall limit with nothing in flight and no \
              step: it fails by name, never left waiting"
         );
+    }
+
+    /// Cache let go (0) or pages packed (1) once for head `key`, short of whole
+    /// chunks: counted until it is served, in this pass or a later one.
+    fn note_made(&self, key: EntryKey, what: usize) {
+        let mut made = self.made.lock();
+        if made.0 != Some(key) {
+            *made = (Some(key), [0; 2]);
+        }
+        made.1[what] += 1;
+    }
+
+    /// Says that head `key` has its whole chunks by cache let go and pages
+    /// packed for it.
+    fn say_made_room(&self, key: EntryKey) {
+        let [dropped, packed] = {
+            let mut made = self.made.lock();
+            if made.0 != Some(key) {
+                return;
+            }
+            std::mem::take(&mut *made).1
+        };
+        let waiter = self.with_inner(|inner| {
+            let waiter = inner.queue.get(&key)?;
+            Some((waiter.pid, waiter.kind_name()))
+        });
+        if let Some((pid, kind)) = waiter {
+            tracing::info!(
+                %pid,
+                kind,
+                dropped,
+                packed,
+                "planner: whole chunks made for a waiting head: idle cache let go, pages packed"
+            );
+        }
     }
 
     /// The whole chunks an ask of `chunks` is short of: one at least, where
@@ -998,6 +1044,7 @@ impl ResidencyPlanner {
                                 run.saturating_mul(pieces).saturating_add(singles),
                             ))
                     {
+                        self.say_made_room(key);
                         self.serve_bind_room(key);
                         continue;
                     }
@@ -1008,14 +1055,26 @@ impl ResidencyPlanner {
                     // it is funded whether or not the fleet has stalled (a
                     // fleet that keeps decoding never stalls, and the bind
                     // waited behind it for good).
-                    let short = IdleShort {
-                        kv_pages: self.port.chunks_as_pages(run.saturating_mul(pieces)),
-                        rs: true,
-                        chunks: self
-                            .chunks_short(run.saturating_mul(pieces).saturating_add(singles)),
-                    };
-                    match self.reclaim_idle_once(short) {
+                    // A page held in each of many chunks keeps them all from
+                    // it, however much cache goes from beside: laid together
+                    // first, where the shard packs, as for state.
+                    if self.port.pack_kv() > 0 {
+                        self.note_made(key, 1);
+                        continue;
+                    }
+                    let chunks =
+                        self.chunks_short(run.saturating_mul(pieces).saturating_add(singles));
+                    let asks = self.idle_for_chunks(chunks, run.saturating_mul(pieces), false);
+                    let reclaimed = asks.map_or(IdleOutcome::Nothing, |kv_pages| {
+                        self.reclaim_idle_once(IdleShort {
+                            kv_pages,
+                            rs: true,
+                            chunks,
+                        })
+                    });
+                    match reclaimed {
                         IdleOutcome::Freed => {
+                            self.note_made(key, 0);
                             continue;
                         }
                         IdleOutcome::Returning => {
@@ -1056,23 +1115,35 @@ impl ResidencyPlanner {
                             .is_some_and(|placement| placement.stands())
                             || self.take_send_regardless(pid)
                     }) {
+                        self.say_made_room(key);
                         self.plan_stopped("bind-suspended restore sent: its placement stands");
                         room_stood = Some(key);
                         continue;
                     }
-                    let short = IdleShort {
-                        kv_pages: self
-                            .port
-                            .chunks_as_pages(need.run.saturating_mul(need.pieces)),
-                        rs: true,
-                        chunks: self.chunks_short(
-                            need.run
-                                .saturating_mul(need.pieces)
-                                .saturating_add(need.singles),
-                        ),
-                    };
-                    match self.reclaim_idle_once(short) {
+                    // A page held in each of many chunks keeps them all from
+                    // it, however much cache goes from beside: laid together
+                    // first, where the shard packs, as for state.
+                    if self.port.pack_kv() > 0 {
+                        self.note_made(key, 1);
+                        continue;
+                    }
+                    let chunks = self.chunks_short(
+                        need.run
+                            .saturating_mul(need.pieces)
+                            .saturating_add(need.singles),
+                    );
+                    let asks =
+                        self.idle_for_chunks(chunks, need.run.saturating_mul(need.pieces), true);
+                    let reclaimed = asks.map_or(IdleOutcome::Nothing, |kv_pages| {
+                        self.reclaim_idle_once(IdleShort {
+                            kv_pages,
+                            rs: true,
+                            chunks,
+                        })
+                    });
+                    match reclaimed {
                         IdleOutcome::Freed => {
+                            self.note_made(key, 0);
                             continue;
                         }
                         IdleOutcome::Returning => {

@@ -832,12 +832,19 @@ impl SharedPool {
         self.pool.release(STORE, unused);
     }
 
+    /// Whether what is held may be packed now ([`Self::pack_plan`]): the shard
+    /// does, and no guest's geometry lies on the device by slot.
+    #[must_use]
+    pub fn packs_now(&self) -> bool {
+        self.shard_packs && self.laid_on_device.is_empty()
+    }
+
     /// The chunks of `shape` its other chunks' free slots take the slots of,
     /// emptiest first, and a slot there for each: what is held in those
     /// chunks moves to these ([`Self::packed`]). `None` where no chunk
     /// comes free so, or no shard packs (or it may not now).
     pub fn pack_plan(&mut self, shape: ShapeId) -> Option<(BTreeSet<u32>, Vec<Slot>)> {
-        if !self.shard_packs || !self.laid_on_device.is_empty() {
+        if !self.packs_now() {
             return None;
         }
         let (spc, mut chunks) = self.single_chunks(shape);
