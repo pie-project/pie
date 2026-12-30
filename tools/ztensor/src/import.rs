@@ -1237,7 +1237,9 @@ fn stage_overlay(head: &Source, out_file: &Path) -> Result<Overlay> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    let path = out_file.with_extension("aux.zt");
+    // Absolute, as the release's own path: a release of several files is read
+    // from its folder, where a relative one is looked for.
+    let path = std::path::absolute(out_file)?.with_extension("aux.zt");
     let mut writer = Writer::create(&path, &BTreeMap::new())
         .map_err(|err| anyhow!("cannot stage the overlay at {}: {err}", path.display()))?;
     let groups = checkpoint::file::read::parse_groups(&head.path)
