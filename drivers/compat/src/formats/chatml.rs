@@ -1133,15 +1133,17 @@ mod tests {
 
     #[test]
     fn separately_supplied_reasoning_never_splits_the_answer() {
-        let t = Template::new(encode, find(marked::ADDED).unwrap(), qwen35()).unwrap();
-        let thought = "Consider `</think>`.";
-        let answer = "Print `<think>` and `</think>` literally.";
+        let variant =
+            Variant::stated(&serde_json::json!({"format": "qwen3"}), &Value::Null).unwrap();
+        let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+        let thought = "\n\n Consider `</think>`. \n\n";
+        let answer = "\n\n Print `<think>` and `</think>` literally. \n";
         let got = spelled(&t, |p| {
             t.assistant_parts(p, thought, answer, &[], true, None)
         });
         assert_eq!(
             got,
-            "[<|im_start|>]assistant\n[<think>]\nConsider `</think>`.\n[</think>]\n\nPrint `<think>` and `</think>` literally.[<|im_end|>]\n"
+            "[<|im_start|>]assistant\n[<think>]\n Consider `</think>`. \n[</think>]\n\n Print `<think>` and `</think>` literally. \n[<|im_end|>]\n"
         );
     }
 
@@ -1202,6 +1204,7 @@ mod tests {
         let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null}}"#;
         for (format, yes, no, nothing) in [
             ("qwen35_python", "True", "False", "None"),
+            ("qwen35_small", "True", "False", "None"),
             ("qwen35", "true", "false", "null"),
         ] {
             let model = serde_json::json!({"format": format});

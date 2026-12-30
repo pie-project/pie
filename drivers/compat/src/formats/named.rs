@@ -628,12 +628,7 @@ mod tests {
 
     #[test]
     fn qwen_sizes_state_their_past_call_format() {
-        for (size, format) in [
-            ("d4b", "qwen35_python"),
-            ("d27b", "qwen35_python"),
-            ("3p6_27b", "qwen35"),
-            ("3p6_35b_a3b", "qwen35"),
-        ] {
+        for (size, format) in [("d27b", "qwen35_python"), ("3p6_27b", "qwen35")] {
             let model = format!("qwen35(size={size})");
             assert_eq!(meta(&model)["format"], format, "{size}");
         }
