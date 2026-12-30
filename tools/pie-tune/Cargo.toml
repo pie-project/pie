@@ -21,7 +21,6 @@ metal = ["tune/metal"]
 vulkan = ["tune/vulkan"]
 wgpu = ["tune/wgpu"]
 xla = ["tune/xla"]
-cerebras = ["tune/cerebras"]
 
 [dependencies]
 anyhow = "1.0"

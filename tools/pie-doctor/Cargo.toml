@@ -21,7 +21,7 @@ metal = ["server/metal", "tune/metal"]
 vulkan = ["server/vulkan", "tune/vulkan"]
 wgpu = ["server/wgpu", "tune/wgpu"]
 xla = ["server/xla", "tune/xla"]
-cerebras = ["server/cerebras", "tune/cerebras"]
+cerebras = ["server/cerebras"]
 
 [dependencies]
 anyhow = "1.0"
