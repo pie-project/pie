@@ -773,6 +773,11 @@ pub enum ShardMutation {
     BackMore {
         chunks: u32,
     },
+    /// The shard reads the system's pressure and its host's room and moves
+    /// its budget to them, as it does ahead of a fire: what an idle runtime
+    /// sends, so memory is given back, and room taken up again, with no fire
+    /// to do it. A move is told as [`ShardEvent::CapacityChanged`].
+    TickBudget,
     /// The bytes of pool chunks the shard lends the engine's own weight
     /// caches (`WeightShape::lendable`), cut to at most `cap` where given
     /// (the loan split again within it): answers the bytes lent after, as

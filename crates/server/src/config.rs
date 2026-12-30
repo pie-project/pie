@@ -1084,7 +1084,13 @@ pub struct MemoryConfig {
     /// be read is refused by name. The floor is what the load promised: one
     /// lane at the full `max_context`, the reserved chunks, the activation
     /// span and the dense weights, so a long `max_context` raises the floor
-    /// and with it lowers how far yield can press. Once pressure goes, the
+    /// and with it lowers how far yield can press. Nothing else that moves
+    /// the budget (the room the host has, a policy's budget) goes below it
+    /// either, for there no request is served; where the device refuses the
+    /// pool even that, a request that finds no room is refused by name until
+    /// the memory is let go.
+    /// The pressure is read each second while nothing runs too, so an idle
+    /// server gives back what it holds unused. Once pressure goes, the
     /// pool grows back only on demand, up to the target: nothing is
     /// allocated for nobody. At `1` the pool trims under moderate pressure
     /// too, by design; `0` never trims. Omitted, it is `0`: the pool holds

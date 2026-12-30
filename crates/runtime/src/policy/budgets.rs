@@ -89,6 +89,35 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_EXPIRY_NS: AtomicU64 = AtomicU64::new(0);
 static BASE_INSTANT: OnceLock<Instant> = OnceLock::new();
 
+/// Woken at each [`moved`].
+static MOVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// What [`effective`] answers may have changed.
+fn moved() {
+    GENERATION.fetch_add(1, Ordering::Release);
+    MOVED.notify_waiters();
+}
+
+/// Waits until a tracker that last polled at `last_gen` has a budget to poll
+/// ([`needs_poll`]): a directive or a floor came or went, or a lease lapsed.
+pub async fn until_poll(last_gen: u64) {
+    loop {
+        let mut woken = std::pin::pin!(MOVED.notified());
+        // Enrolled before it looks, so a move between the two wakes it.
+        woken.as_mut().enable();
+        if needs_poll(last_gen) {
+            return;
+        }
+        match NEXT_EXPIRY_NS.load(Ordering::Acquire) {
+            0 => woken.await,
+            at => {
+                let left = at.saturating_sub(instant_to_ns(Instant::now()));
+                let _ = crate::rt::time::timeout(Duration::from_nanos(left), woken).await;
+            }
+        }
+    }
+}
+
 #[inline]
 fn base_instant() -> Instant {
     *BASE_INSTANT.get_or_init(Instant::now)
@@ -105,7 +134,7 @@ fn instant_to_ns(t: Instant) -> u64 {
 /// Records this worker's typed PLEX worker tag (`"rt:<id>"` or `"pool:<id>"`).
 pub fn set_worker_tag(tag: String) {
     *WORKER_TAG.write() = Some(tag);
-    GENERATION.fetch_add(1, Ordering::Release);
+    moved();
 }
 
 /// Returns this worker's typed PLEX worker tag (defaults to `"rt:0"` in standalone mode).
@@ -160,6 +189,8 @@ pub fn poll_change_at(
     if next_exp != 0 && instant_to_ns(now) >= next_exp {
         let next = recompute_next_expiry(CURRENT.read().as_ref(), now);
         NEXT_EXPIRY_NS.store(next, Ordering::Release);
+        // The other engines' trackers have the lapsed lease still to see.
+        moved();
     }
     let next = (eff.device_bytes, eff.yield_ratio);
     if *last_applied == Some(next) {
@@ -189,7 +220,7 @@ pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
         device_bytes,
         yield_ratio,
     };
-    GENERATION.fetch_add(1, Ordering::Release);
+    moved();
 }
 
 fn make_leased_row(directive: BudgetDirective, now: Instant) -> LeasedRow {
@@ -228,7 +259,7 @@ pub fn install_at(
     let next_exp = recompute_next_expiry(Some(&table), now);
     *current = Some(table);
     NEXT_EXPIRY_NS.store(next_exp, Ordering::Release);
-    GENERATION.fetch_add(1, Ordering::Release);
+    moved();
     tracing::debug!(version, "memory-budgets directives installed");
 }
 
@@ -246,7 +277,7 @@ pub fn install(
 pub fn withdraw() {
     NEXT_EXPIRY_NS.store(0, Ordering::Release);
     if CURRENT.write().take().is_some() {
-        GENERATION.fetch_add(1, Ordering::Release);
+        moved();
         tracing::info!("memory-budgets withdrawn: failing closed to static CLI floor");
     }
 }

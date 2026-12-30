@@ -453,6 +453,10 @@ pub struct VmTracker {
     unpin_preserve_ops: AtomicU64,
     budget_ops: AtomicU64,
     last_budget_gen: AtomicU64,
+    /// The shard said what room its host has: its budget moves with it.
+    host_room_stated: AtomicBool,
+    /// A fire went to the shard since [`Self::idle`] was last asked.
+    fired: AtomicBool,
     state: Mutex<VmState>,
     /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
@@ -496,6 +500,8 @@ impl VmTracker {
             unpin_preserve_ops: AtomicU64::new(0),
             budget_ops: AtomicU64::new(0),
             last_budget_gen: AtomicU64::new(0),
+            host_room_stated: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
             guest_open: AtomicU32::new(0),
@@ -964,6 +970,9 @@ impl VmTracker {
         let stated =
             u64::from(update.target_capacity_pages) | (u64::from(update.guest_chunks) << 32);
         self.guest_open.store(update.guest_open, Ordering::Release);
+        if update.host_room.is_some() {
+            self.host_room_stated.store(true, Ordering::Release);
+        }
         self.ask_again.lock().unwrap().stated(update.refused_at);
         let before = self.stated.swap(stated, Ordering::AcqRel);
         self.pinned_pages
@@ -1014,6 +1023,7 @@ impl VmTracker {
         if !engine.supports_vm_memory() {
             return Ok(());
         }
+        self.fired.store(true, Ordering::Relaxed);
 
         let max_step_rows = submission
             .steps
@@ -1323,6 +1333,54 @@ impl VmTracker {
         Ok(())
     }
 
+    /// Whether the shard's budget moves with something no fire tells it: a
+    /// yield to the system's pressure, or its host's room. Where it does
+    /// not, an idle shard is left asleep.
+    fn budget_moves_alone(&self) -> bool {
+        let yields = (self.state.lock().unwrap().last_applied_budget)
+            .is_some_and(|(_, yield_ratio)| yield_ratio > 0.0);
+        yields || self.host_room_stated.load(Ordering::Acquire)
+    }
+
+    /// Whether no fire went since this was last asked: each looks at the
+    /// budget itself.
+    fn idle(&self) -> bool {
+        !self.fired.swap(false, Ordering::Relaxed)
+    }
+
+    /// What a fire does for the budget, with none to do it: the queued
+    /// unpins reach the shard (what a finished request left is idle there
+    /// only then), a budget a policy moved or a lapsed lease left is applied,
+    /// and the shard ticks ([`ShardMutation::TickBudget`]).
+    pub fn look_at_budget(&self, engine: &mut ShardGroup) -> Result<()> {
+        if !engine.supports_vm_memory() {
+            return Ok(());
+        }
+        // A need refused room here waits for its own fire; the budget is
+        // looked at all the same.
+        let flushed = self.flush_pending_ops(engine, &HashSet::new());
+        let mut ops = Vec::with_capacity(2);
+        let mut seen = self.last_budget_gen.load(Ordering::Acquire);
+        if crate::policy::budgets::needs_poll(seen) {
+            let mut s = self.state.lock().unwrap();
+            if let Some(eff) =
+                crate::policy::budgets::poll_change(&mut seen, &mut s.last_applied_budget)
+            {
+                ops.push(ShardMutation::UpdateBudget {
+                    device_bytes: eff.device_bytes,
+                    yield_ratio: eff.yield_ratio,
+                });
+                self.budget_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            self.last_budget_gen.store(seen, Ordering::Release);
+        }
+        ops.push(ShardMutation::TickBudget);
+        // A budget the shard could not come down to stands there, and its
+        // ticks try again.
+        engine.apply_vm_batch(ops)?;
+        flushed.map(|_| ())
+    }
+
     /// Queues `ops` ahead of what was queued since they were taken.
     fn put_back(&self, mut ops: Vec<ShardMutation>) {
         if ops.is_empty() {
@@ -1555,6 +1613,66 @@ pub fn apply_vm_pins(
     t.apply_vm_pins(engine, ops)
 }
 
+/// Whether an engine's pool ends short of what it was stated because its
+/// device refused it a segment ([`engine::CapacityUpdate::refused_at`]).
+pub(crate) fn device_refuses() -> bool {
+    (trackers().read().unwrap().values())
+        .any(|tracker| tracker.ask_again.lock().unwrap().refused_at.is_some())
+}
+
+pub fn look_at_budget(engine_idx: usize, engine: &mut ShardGroup) -> Result<()> {
+    let Some(t) = tracker(engine_idx) else {
+        return Ok(());
+    };
+    t.look_at_budget(engine)
+}
+
+/// Has `engine_idx`'s shards look at their budget while no fire does: each
+/// [`IDLE_LOOK`] where it moves by itself, else once a policy or a lease
+/// moves it. Ends with the load.
+pub(crate) fn watch_budget(engine_idx: usize) {
+    let Some(watched) = tracker(engine_idx).map(|t| Arc::downgrade(&t)) else {
+        return;
+    };
+    crate::rt::spawn(async move {
+        loop {
+            let current = || {
+                let t = watched.upgrade()?;
+                tracker(engine_idx)
+                    .is_some_and(|now| Arc::ptr_eq(&now, &t))
+                    .then_some(t)
+            };
+            let Some(t) = current() else { return };
+            let (seen, alone) = (
+                t.last_budget_gen.load(Ordering::Acquire),
+                t.budget_moves_alone(),
+            );
+            drop(t);
+            let moved = crate::policy::budgets::until_poll(seen);
+            if alone {
+                let _ = crate::rt::time::timeout(IDLE_LOOK, moved).await;
+            } else {
+                moved.await;
+            }
+            let Some(t) = current() else { return };
+            let idle = t.idle();
+            drop(t);
+            if !idle {
+                // The fires look; a move they have yet to see is theirs.
+                crate::rt::time::sleep(IDLE_LOOK).await;
+                continue;
+            }
+            if let Err(error) = crate::scheduler::look_at_budget(engine_idx).await {
+                tracing::warn!(engine = engine_idx, %error, "an idle engine could not look at its memory budget");
+                crate::rt::time::sleep(IDLE_LOOK).await;
+            }
+        }
+    });
+}
+
+/// How long an idle engine whose budget moves by itself leaves it unread.
+const IDLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) fn reset() {
     trackers().write().unwrap().clear();
 }
@@ -1782,6 +1900,47 @@ pub(crate) mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    /// With no fire, a look hands the shard what a finished request left
+    /// idle and then ticks its budget; a floor or a lease moved since is
+    /// applied first, once. An engine whose budget moves with nothing is not
+    /// looked at by the clock, and one that fires is left to its fires.
+    #[test]
+    fn an_idle_shard_looks_at_its_budget_with_no_fire() {
+        let _lock = crate::policy::budgets::TEST_LOCK.lock();
+        crate::policy::budgets::set_static_floor(None, 0.0);
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        tracker.note_alloc(PageKind::Kv, &[1, 2]);
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[1, 2]))
+            .unwrap();
+        assert!(!tracker.idle(), "it fired");
+        assert!(tracker.idle() && !tracker.budget_moves_alone());
+
+        crate::policy::budgets::set_static_floor(None, 1.0);
+        tracker.note_unpin(PageKind::Kv, &[1, 2], UnpinMode::Droppable);
+        for budgets in [1, 0] {
+            seen.lock().unwrap().clear();
+            tracker.look_at_budget(&mut engine).unwrap();
+            let seen = seen.lock().unwrap();
+            let at = |of: fn(&ShardMutation) -> bool| seen.iter().filter(|op| of(op)).count();
+            assert_eq!(
+                at(|op| matches!(op, ShardMutation::UnpinPages { .. })),
+                budgets
+            );
+            assert_eq!(
+                at(|op| matches!(op, ShardMutation::UpdateBudget { .. })),
+                budgets
+            );
+            assert!(matches!(seen.last(), Some(ShardMutation::TickBudget)));
+        }
+        assert!(tracker.budget_moves_alone() && tracker.idle());
+        crate::policy::budgets::set_static_floor(
+            None,
+            crate::policy::budgets::DEFAULT_STATIC_YIELD_RATIO,
+        );
     }
 
     /// While a need is short of a segment the device refused, it is asked at

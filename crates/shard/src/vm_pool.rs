@@ -391,6 +391,8 @@ pub struct VmPool {
     run_chunks: u32,
     budget_chunks: u32,
     base_device_bytes: Option<u64>,
+    /// [`Self::promise_context`].
+    promised_context: u32,
     yield_ratio: f32,
     #[cfg(not(target_arch = "wasm32"))]
     pressure_source: Option<engine::pressure::Source>,
@@ -531,6 +533,7 @@ impl VmPool {
             budget_chunks: 0,
             base_device_bytes: None,
             yield_ratio: 0.0,
+            promised_context: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pressure_source: None,
             last_pressure: 0.0,
@@ -936,7 +939,15 @@ impl VmPool {
         self.program_facts_cache.clear();
         self.guest_state_cache.clear();
         self.reported_kv_target = None;
+        self.promised_context = 0;
         self.initialized = true;
+    }
+
+    /// The longest context one lane is served at, which no pressure takes
+    /// from the pool ([`Self::promised_chunks`]). 0, as [`Self::init`]
+    /// leaves it: none is promised.
+    pub fn promise_context(&mut self, tokens: u32) {
+        self.promised_context = tokens;
     }
 
     /// Reserves physical pool chunks for streamable/MAPPED weight shapes
@@ -4477,26 +4488,63 @@ impl VmPool {
         first.max(self.facts.act_span_chunks.unwrap_or(0))
     }
 
-    /// The least a budget leaves the pool: its reserved chunks, the narrowest
-    /// rung's and one of state.
+    /// The least a pool runs at, the device refusing it more or no context
+    /// promised: its reserved chunks, the narrowest rung's and one of state.
     fn floor_chunks(&self) -> u32 {
         (self.reserved_chunks.len() as u32 + self.least_top_chunks() + 1)
             .min(self.facts.total_chunks)
     }
 
+    /// The least any budget leaves the pool, whoever sets it (a yield to the
+    /// system's pressure, the host's room, a policy, a lease that lapsed):
+    /// what the load promised, one lane at the full `max_context` (its kv, its
+    /// record and the one a copy lands in, a page of each buffer) beside the
+    /// reserved chunks, the widest rung's, the guests' and one more of each of
+    /// theirs, and what is kept of the kv for slack. Under it no request is
+    /// served, and with nothing to run nothing would raise the budget again.
+    ///
+    /// The host may have less than this: the pool asks for it all the same,
+    /// and only a segment the device refuses ends it sooner
+    /// ([`Self::hard_budget_chunks`]).
+    fn promised_chunks(&self) -> u32 {
+        let bare = self.floor_chunks();
+        let (Some(kv), 1..) = (self.kv_shape, self.promised_context) else {
+            return bare;
+        };
+        let pages = self
+            .promised_context
+            .div_ceil(self.facts.page_tokens().max(1));
+        let kv = pages.div_ceil(kv.slots_per_chunk);
+        let records: u32 = (self.record_shapes.iter())
+            .map(|m| m.pieces.saturating_mul(2).div_ceil(m.slots_per_chunk))
+            .sum();
+        let one = |shape: Option<ShapeMeta>| u32::from(shape.is_some());
+        [
+            self.reserved_chunks.len() as u32,
+            self.max_reserved_top_chunks(),
+            kv,
+            self.headroom_of(u32::MAX),
+            records,
+            one(self.rs_buf_shape) + one(self.win_buf_shape),
+            self.guest_chunks_used(),
+            one(self.instance_shape) + one(self.channel_shape) + one(self.adapter_shape),
+        ]
+        .into_iter()
+        .fold(0, u32::saturating_add)
+        .clamp(bare, self.facts.total_chunks.max(bare))
+    }
+
     /// [`Self::hard_budget_chunks`] of a device that refuses no segment.
     fn stated_budget_chunks(&self) -> u32 {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
-        let min_floor = self.floor_chunks();
+        let bare = self.floor_chunks();
+        let held = u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0);
+        let whole = max_chunks.saturating_sub(held).clamp(bare, max_chunks);
         match self.base_device_bytes {
             Some(bytes) => u32::try_from(bytes / chunk_bytes)
                 .unwrap_or(max_chunks)
-                .clamp(min_floor, max_chunks),
-            None => max_chunks
-                .saturating_sub(
-                    u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0),
-                )
-                .clamp(min_floor, max_chunks),
+                .clamp(self.promised_chunks().min(whole), max_chunks),
+            None => whole,
         }
     }
 
@@ -4522,8 +4570,8 @@ impl VmPool {
         pressure: f64,
     ) -> (u32, Option<i64>) {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
-        let min_floor = self.floor_chunks();
         let hard_chunks = self.hard_budget_chunks();
+        let min_floor = self.promised_chunks().min(hard_chunks);
         let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
         let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
         let mut target_bytes = engine::memory::target(
@@ -4638,7 +4686,8 @@ impl VmPool {
 
     /// Unthrottled OS-pressure evaluation (for tests and explicit budget ticks).
     /// The budget moves by a step ([`Self::budget_step`]) or more, or at
-    /// once where the device's memory is past what the host can give it.
+    /// once where the device's memory is past what the host can give it, or
+    /// the budget under what the load promised ([`Self::promised_chunks`]).
     pub fn tick_pressure_now(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -4649,7 +4698,8 @@ impl VmPool {
         }
         let pressure = self.sample_pressure(engine, false);
         let (target_chunks, host_room) = self.compute_effective_budget_chunks(engine, pressure);
-        let over = host_room.is_some_and(|room| room < 0);
+        let over = host_room.is_some_and(|room| room < 0)
+            || self.budget_chunks < self.promised_chunks().min(self.hard_budget_chunks());
         let due = self.reclaim_due.as_mut().map(Again::tick);
         // A refused reclaim is not tried before its time; a budget that
         // grows moves nothing.
@@ -6837,6 +6887,8 @@ mod tests {
         backs: u32,
         /// The bytes it holds back, answered to a residency.
         held_bytes: u64,
+        /// What its host can still give, where it states that.
+        host_room: Option<i64>,
         /// Copies to the host land when told, their tokens kept here.
         lands_later: bool,
         landing: Vec<u64>,
@@ -6857,6 +6909,7 @@ mod tests {
                 contents: HashMap::new(),
                 backs: u32::MAX,
                 held_bytes: 0,
+                host_room: None,
                 lands_later: false,
                 landing: Vec::new(),
                 sink: None,
@@ -6867,6 +6920,10 @@ mod tests {
     impl DeviceDriver for MockPoolEngine {
         fn kind(&self) -> &'static str {
             "mock"
+        }
+        fn host_room(&self) -> Option<engine::HostRoom> {
+            let room = self.host_room?;
+            Some(std::sync::Arc::new(move || Ok(room)))
         }
         fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> Result<bool> {
             self.copy_slots(copy)?;
@@ -7661,6 +7718,85 @@ mod tests {
         pool.back_more(&mut eng, u32::MAX, &mut events).unwrap();
         fill(&mut pool, &mut eng);
         assert!(pool.committed_segments > 9);
+    }
+
+    /// Whatever cuts the budget to its least (all of it yielded at full
+    /// pressure, a host with no room, a policy's budget), a tick or the
+    /// budget itself gives back idle pages and segments with no fire, and
+    /// one lane at the longest context the load promised, its record and a
+    /// bind are served there. The cause gone, a tick states the whole pool
+    /// again, and every page of it is placed.
+    #[test]
+    fn the_least_budget_serves_a_lane_and_goes_with_no_fire() {
+        let read = std::env::temp_dir().join(format!("pie-pressure-{}", std::process::id()));
+        for cause in ["pressure", "host", "policy"] {
+            std::fs::write(&read, "0").unwrap();
+            let (mut pool, mut eng) = init_pool(96, 0, 0, true);
+            pool.supports_pool = true;
+            pool.facts.segments.growth = Growth::Bottom;
+            (pool.segment_chunks, pool.max_segments) = (1, 96);
+            pool.committed_segments = 96;
+            pool.facts.act_chunks = vec![(64, 1), (256, 6)];
+            // 20 pages of 16 tokens.
+            pool.promise_context(320);
+            pool.pressure_source = Some(engine::pressure::Source::File(read.clone()));
+            let yields = if cause == "pressure" { 1.0 } else { 0.0 };
+            let mut events = Vec::new();
+            pool.update_budget(&mut eng, None, yields, &mut events)
+                .unwrap();
+            let whole = pool.target_kv_capacity_pages();
+            let place = |pool: &mut VmPool, eng: &mut MockPoolEngine, pages: &[u32]| {
+                pool.alloc_pages(eng, PageKind::Kv, pages, &mut Vec::new())
+                    .unwrap_or_else(|why| panic!("{cause}, {} pages: {why}", pages.len()));
+            };
+            let idle: Vec<u32> = (1..=whole).collect();
+            place(&mut pool, &mut eng, &idle);
+            let mode = UnpinMode::Droppable;
+            pool.unpin_pages(&mut eng, PageKind::Kv, &idle, mode, &mut events)
+                .unwrap();
+
+            match cause {
+                "pressure" => std::fs::write(&read, "1").unwrap(),
+                "host" => eng.host_room = Some(-(1 << 40)),
+                _ => pool
+                    .update_budget(&mut eng, Some(1), yields, &mut events)
+                    .unwrap(),
+            }
+            pool.tick_pressure_now(&mut eng, &mut events).unwrap();
+            assert!(pool.committed_segments < 48, "{cause}: segments stay");
+            let least = pool.target_kv_capacity_pages();
+            assert!((20..whole).contains(&least), "{cause}: {least} of {whole}");
+            let lane: Vec<u32> = (1000..1020).collect();
+            place(&mut pool, &mut eng, &lane);
+            for record in [1, 2] {
+                pool.alloc_record(&mut eng, record, &mut events).unwrap();
+            }
+            let table = pool.instance_shape.unwrap();
+            let bound = pool
+                .alloc_contiguous_chunk_run(&mut eng, table, 1, &mut events)
+                .unwrap();
+            pool.free_chunk_run(bound, 1);
+            pool.free_records(&[1, 2]).unwrap();
+            pool.free_pages(PageKind::Kv, &lane).unwrap();
+
+            events.clear();
+            match cause {
+                "pressure" => std::fs::write(&read, "0").unwrap(),
+                "host" => eng.host_room = Some(1 << 40),
+                _ => pool
+                    .update_budget(&mut eng, None, yields, &mut events)
+                    .unwrap(),
+            }
+            pool.tick_pressure_now(&mut eng, &mut events).unwrap();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                ShardEvent::CapacityChanged { target_capacity_pages, .. }
+                    if *target_capacity_pages == whole
+            )));
+            let pages: Vec<u32> = (2000..2000 + whole).collect();
+            place(&mut pool, &mut eng, &pages);
+        }
+        std::fs::remove_file(&read).unwrap();
     }
 
     /// A budget lowered under held state moves it below. Where the engine

@@ -1065,6 +1065,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
 
     let scheduler_shutdown = crate::scheduler::spawn(&engines, kv_page_size as u32).await?;
+    for &engine in &engines {
+        crate::store::vm::watch_budget(engine);
+    }
     let builtins = match builtins_ready.await {
         Ok(prepared) => prepared,
         Err(_) => Err(anyhow::anyhow!(

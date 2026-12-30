@@ -286,6 +286,12 @@ pub(crate) async fn flush_vm(engine_id: usize) -> Result<()> {
     pool(engine_id, worker::PoolOp::FlushVm).await
 }
 
+/// Has `engine_id`'s shards look at their memory budget, behind the fires
+/// queued before it.
+pub(crate) async fn look_at_budget(engine_id: usize) -> Result<()> {
+    pool(engine_id, worker::PoolOp::LookAtBudget).await
+}
+
 pub(crate) async fn pin_vm(
     engine_id: usize,
     ops: Vec<::engine::wire::ShardMutation>,

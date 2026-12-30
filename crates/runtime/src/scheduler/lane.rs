@@ -1939,6 +1939,9 @@ impl Lane {
                         PoolOp::PinVm(ops) => {
                             crate::store::vm::apply_vm_pins(engine_idx, engine.as_mut(), ops)
                         }
+                        PoolOp::LookAtBudget => {
+                            crate::store::vm::look_at_budget(engine_idx, engine.as_mut())
+                        }
                     }
                     .map_err(anyhow::Error::from)
                 });

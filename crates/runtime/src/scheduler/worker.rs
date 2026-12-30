@@ -399,6 +399,9 @@ pub(crate) enum PoolOp {
     /// Flush queued VM mutations and apply explicit `PinPages`/`PinRecords` ops
     /// for VM-native residency restore without polluting the pending queue on error.
     PinVm(Vec<::engine::wire::ShardMutation>),
+    /// The shards look at their memory budget
+    /// (`VmTracker::look_at_budget`), no fire doing so.
+    LookAtBudget,
 }
 
 impl PoolOp {
@@ -408,6 +411,7 @@ impl PoolOp {
             Self::ReadMemory(_) => "read memory",
             Self::FlushVm => "flush vm ops",
             Self::PinVm(_) => "pin vm pages",
+            Self::LookAtBudget => "look at the memory budget",
         }
     }
 }

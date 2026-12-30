@@ -1093,6 +1093,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.back_more(d, chunks, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::TickBudget => {
+                self.tick_pressure();
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::CapWeightLoan(cap) => Ok(ApplyResult::U64(
                 self.run_vm(|vm, d, _| vm.cap_weight_loan(d, cap))?,
             )),
@@ -1542,6 +1546,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 device_domain,
                 info.initial_chunk_table.take(),
             );
+            self.vm_pool
+                .promise_context(info.loaded.caps.limits.max_context);
             if info.supports_pool {
                 commit_boot_activation_span(
                     &mut self.driver,
