@@ -40,26 +40,6 @@ static PATTERNS_CEREBRAS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
 static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
 });
-/// The retired fusion patterns the compiler's tests still fold by
-/// (`fixtures/retired_patterns.poem`), read and evaluated against the
-/// checkout's `models/lib` on first use. No backend ships them.
-#[cfg(all(feature = "star", any(test, feature = "test-support")))]
-static PATTERNS_RETIRED: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/retired_patterns.poem"
-    );
-    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    let library = crate::catalog::read_library(crate::catalog::models_dir())
-        .unwrap_or_else(|e| panic!("{e}"));
-    let libs: Vec<(&str, &str)> = library
-        .iter()
-        .map(|(name, text)| (name.as_str(), text.as_str()))
-        .collect();
-    poem::star::pattern::eval_pattern_source("fixtures/retired_patterns.poem", &src, &libs)
-        .unwrap_or_else(|e| panic!("evaluate {path}: {e:#}"))
-});
-
 static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_CUDA_BYTES).expect("cuda specs")
 });
@@ -160,22 +140,6 @@ pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
     }
 }
 
-/// Union of every backend's [`builtin_patterns`], deduplicated by
-/// `(symbol, form)`.
-#[must_use]
-pub fn all_builtin_patterns() -> Vec<PatternSpec> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
-        for p in builtin_patterns(target) {
-            if seen.insert((p.symbol.clone(), p.form.clone())) {
-                out.push(p.clone());
-            }
-        }
-    }
-    out
-}
-
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
 /// `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
@@ -262,25 +226,26 @@ pub fn load_catalog_with_overlay(
     }
 }
 
-/// Builds a [`CompiledCatalog`] covering every built-in pattern and the
-/// retired ones the compiler's tests fold by.
+/// Builds a [`CompiledCatalog`] covering every built-in pattern.
 #[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn all_catalog() -> CompiledCatalog {
-    let mut all_pats = all_builtin_patterns();
-    for p in PATTERNS_RETIRED.iter() {
-        if !all_pats
-            .iter()
-            .any(|q| q.symbol == p.symbol && q.form == p.form)
-        {
-            all_pats.push(p.clone());
-        }
-    }
+    const TARGETS: [&str; 7] = ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
+    let mut seen = std::collections::BTreeSet::new();
+    let all_pats: Vec<PatternSpec> = (TARGETS.iter().flat_map(|target| builtin_patterns(target)))
+        .filter(|p| seen.insert((p.symbol.clone(), p.form.clone())))
+        .cloned()
+        .collect();
+    let unconditional: std::collections::BTreeSet<&str> =
+        (TARGETS.iter().flat_map(|target| builtin_specs(target)))
+            .filter(|spec| spec.unconditional)
+            .map(|spec| spec.symbol.as_str())
+            .collect();
     let mut specs = Vec::with_capacity(all_pats.len());
     for pat in &all_pats {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
         spec.priority = pat.priority;
-        spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
+        spec.unconditional = unconditional.contains(pat.symbol.as_str());
         spec.may_decline = !spec.unconditional;
         spec.forbids_aliasing = matches!(
             pat.symbol.as_str(),
@@ -291,7 +256,7 @@ pub fn all_catalog() -> CompiledCatalog {
         );
         if matches!(
             pat.symbol.as_str(),
-            "fused.residual_add" | "fused.residual_add_rmsnorm" | "fused.rmsnorm_residual_add"
+            "fused.residual_add" | "fused.residual_add_rmsnorm"
         ) {
             spec.inplace.push(("y_out".into(), "y".into()));
         }
@@ -574,6 +539,18 @@ pub fn try_overlay_user_dir(
                 };
                 format!("{}: {e:#}{none}", path.display())
             })?;
+        let named =
+            (user_pats.iter().map(|p| &p.symbol)).chain(user_specs.iter().map(|s| &s.symbol));
+        if let Some(gone) = named
+            .into_iter()
+            .find(|name| UNBOUND.contains(&name.as_str()))
+        {
+            return Err(format!(
+                "{}: `{gone}` is no kernel the engine binds any more: give the pattern and its \
+                 kernel a name of their own, and their slots are bound as the pattern declares them",
+                path.display()
+            ));
+        }
         for p in user_pats {
             let key = (p.symbol.clone(), p.form.clone());
             if let Some(&idx) = pat_idx.get(&key) {
@@ -610,6 +587,19 @@ pub fn try_overlay_user_dir(
         found => Err(found.join("; ")),
     }
 }
+
+/// Fused kernels the engine once bound by slots of its own choosing. A pack
+/// written for one would be bound by its pattern's slots instead, another
+/// order and other attributes, so its name is refused.
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+const UNBOUND: &[&str] = &[
+    "fused.rmsnorm_residual_add",
+    "fused.matmul_split_rows",
+    "fused.hc_norm_project",
+    "fused.pool_compress",
+    "fused.index_topk_rope",
+    "fused.mla_prefill_expanded",
+];
 
 /// What a kernel source's name ends in, as the build script finds them.
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
@@ -3111,6 +3101,25 @@ kernel(
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_pack_naming_a_kernel_no_longer_bound_is_refused_by_that_name() {
+        for name in UNBOUND {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("cuda")).unwrap();
+            std::fs::write(
+                dir.path().join("cuda/own.poem"),
+                format!("kernel(\"{name}\", target = \"cuda\")\n"),
+            )
+            .unwrap();
+            let mut patterns = builtin_patterns("cuda").to_vec();
+            let mut specs = builtin_specs("cuda").to_vec();
+            let why = try_overlay_user_dir(dir.path(), "cuda", &mut patterns, &mut specs)
+                .expect_err("a kernel no longer bound");
+            assert!(why.contains(name), "{why}");
+        }
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]

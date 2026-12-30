@@ -20,54 +20,6 @@ use super::anchor;
 use super::chain::{self, Serves};
 use super::search::{self, Uses};
 
-/// Built-in single-op / pure-math lowering covers that never dynamically
-/// decline at runtime, allowing [`poem_ir::cover::elided_values`] to elide
-/// their internal F32 math intermediates to 0 Arena bytes.
-#[must_use]
-pub fn is_unconditional_pack_rule(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "fused.rmsnorm"
-            | "fused.rmsnorm_gated"
-            | "fused.layernorm"
-            | "fused.norm_gate"
-            | "fused.res_blend"
-            | "fused.residual_add"
-            | "fused.layer_scale_add"
-            | "fused.residual_add_rmsnorm"
-            | "fused.rmsnorm_residual_add"
-            | "fused.glu"
-            | "fused.add_bias"
-            | "fused.gdn_gates"
-            | "fused.modulate"
-            | "fused.moe_bias_sum"
-            | "fused.moe_sigmoid_gate_add"
-            | "fused.relu2"
-            | "fused.softcap"
-            | "fused.mul_scalar"
-            | "fused.mul_rounded"
-            | "fused.scale_rounded"
-            | "fused.add_scaled_rounded"
-            | "fused.silu_scaled"
-            | "fused.clamp"
-            | "fused.standardize"
-            | "fused.snake"
-            | "fused.ple_gate"
-            | "fused.hadamard"
-            | "fused.gate_sigmoid_mul"
-            | "fused.hc_rmsnorm_f32"
-            | "fused.hc_gates"
-            | "fused.hc_collapse"
-            | "fused.hc_fold"
-            | "fused.hc_mix"
-            | "fused.hc_inject"
-            | "fused.hc_pre"
-            | "fused.hc_fold_pre"
-            | "fused.hc_gates_norm"
-            | "fused.hc_prenorm_project"
-    )
-}
-
 /// Topologically clusters `matched` into a strictly contiguous `Range<u32>` in
 /// `trace.nodes` and attaches `realization` into `trace.covers` while preserving
 /// strict laminar nesting and keeping all primitive ops intact.
