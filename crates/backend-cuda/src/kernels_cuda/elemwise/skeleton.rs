@@ -1,9 +1,8 @@
 //! The row skeleton (`elemwise/skeleton.cuh`): one row a block (or, narrower than
 //! a warp's vectors, a run of a warp's lanes a row), held whole in
-//! registers, around a body that computes it in hooks over the skeleton. The
-//! body here is written by hand (`elemwise/skeleton.cu`), the skeleton's own
-//! reference; generated ones ([`crate::kernels_cuda::synth`]) fire through the same
-//! launch.
+//! registers, around a body that computes it in hooks over the skeleton, a
+//! generated one ([`crate::kernels_cuda::synth`]). `elemwise/skeleton.cu` holds
+//! two written by hand, which a test lowers.
 
 use super::BLOCK;
 use crate::kernels_cuda::error::Error;

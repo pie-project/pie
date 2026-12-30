@@ -1,9 +1,8 @@
 //! The row skeleton (`elemwise/skeleton.hip`), kernels-cuda's over AMD's
 //! wavefronts: one row a block (or, narrower than a block's vectors, a run
 //! of its lanes a row), held whole in registers, around a body that
-//! computes it in hooks over the skeleton. The body here is written by hand
-//! (`elemwise/skeleton_body.hip`), the skeleton's own reference; generated
-//! ones ([`crate::kernels_cuda::synth`]) fire through the same launch.
+//! computes it in hooks over the skeleton, a generated one
+//! ([`crate::kernels_cuda::synth`]).
 
 use super::{BLOCK, WARP};
 use crate::kernels_cuda::error::Error;

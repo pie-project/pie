@@ -5198,7 +5198,6 @@ fn populate_tuning_snapshot(
             ("ssm_gdn_step_blocks", t.ssm_gdn_step_blocks),
             ("gemv_splitk_max_n", t.gemv_splitk_max_n),
             ("gemm_skinny_rows", t.gemm_skinny_rows),
-            ("gemm_narrow_n", t.gemm_narrow_n),
             ("gemm_bf16_split_from", t.gemm_bf16_split_from),
             ("gemm_tc5_raster", t.gemm_tc5_raster),
             ("gemm_fp8_gemv_until", t.gemm_fp8_gemv_until),
@@ -5253,7 +5252,6 @@ fn populate_tuning_snapshot(
     {
         for (k, v) in [
             ("moe_grouped", t.moe_grouped),
-            ("moe_lt_grouped", t.moe_lt_grouped),
             ("mxfp4_grouped", t.mxfp4_grouped),
             ("mxfp4_wmma", t.mxfp4_wmma),
             ("affine_grouped", t.affine_grouped),
@@ -5279,8 +5277,6 @@ fn populate_tuning_snapshot(
             ("gemm_turn_until", t.gemm_turn_until),
             ("gemm_turn_wide_until", t.gemm_turn_wide_until),
             ("moe_group_at", t.moe_group_at),
-            ("moe_lt_mlp_from", t.moe_lt_mlp_from),
-            ("moe_ordered_from", t.moe_ordered_from),
             ("mxfp4_grouped_reuse", t.mxfp4_grouped_reuse),
             ("affine_grouped_reuse", t.affine_grouped_reuse),
             ("moe_batch_from", t.moe_batch_from),

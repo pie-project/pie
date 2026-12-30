@@ -21,7 +21,6 @@ gemm.fp8_gemv_until = 2
 gemm.skinny_rows = 0
 gemv.bf16 = "narrow"
 gemv.splitk_max_n = 1048576
-gemm.narrow_n = 8
 gemm.fp8_shadow = true
 gemm.grouped_gemv = true
 gemm.affine_mma = true
@@ -73,7 +72,6 @@ measured = [
   "kernel.gemm.skinny_rows",
   "kernel.gemv.bf16",
   "kernel.gemv.splitk_max_n",
-  "kernel.gemm.narrow_n",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
   "kernel.gemm.affine_mma",

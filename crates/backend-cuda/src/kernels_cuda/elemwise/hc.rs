@@ -1,5 +1,5 @@
-//! Host-only: fallback launcher and SM100 seam helper for `kernels/cuda/elemwise/hc.cu`
-//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+//! Host-only: launcher for `kernels/cuda/elemwise/hc.cu`'s stream expansion; the rest is
+//! launched by `kernels/cuda/elemwise/elemwise.poem`.
 
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

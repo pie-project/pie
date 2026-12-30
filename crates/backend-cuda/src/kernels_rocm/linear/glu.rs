@@ -90,35 +90,6 @@ pub fn swiglu(
     )
 }
 
-pub fn swiglu_clamp(
-    ctx: &Ctx,
-    packed: Tensor,
-    intermediate: u32,
-    fan: u32,
-    limit: f32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "linear.glu";
-    let t = dtype_dispatch!(OP, packed.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let (launch, width) = packed_halves(OP, packed, intermediate, fan, y)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            FILE,
-            &format!("::pie::linear::mlp_swiglu_clamp<{t}>"),
-        ))
-        .apply(launch),
-        &[
-            packed.arg(),
-            y.arg(),
-            width.arg(),
-            limit.arg(),
-            stated(OP, fan)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
 /// A flat sweep over the activation's elements, a thread each.
 fn flat_sweep(op: &'static str, y: &Tensor) -> Result<Sweep, Error> {
     let n = crate::kernels_cuda::elemwise::element_count(op, "the activation's element count", y)?;

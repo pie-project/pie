@@ -99,14 +99,6 @@ pub struct KernelPdl;
 #[decision(id = "kernel.gemm.tc5_raster", constant(range(1..=64)), default = 8, tune = search)]
 pub struct GemmTc5Raster(pub u32);
 
-/// The fewest tokens a W4A4 routed MLP keeps its rows by expert from the
-/// gate-up select to the weighted sum with (its GLU landing the down leg's
-/// NVFP4 operand from the gate-up epilogue); never (65 536 past any fire)
-/// but where a chip's profile says (B200's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.w4a4_fused_from", constant(range(1..=65_536)), default = 65_536, tune = search)]
-pub struct MoeW4a4FusedFrom(pub u32);
-
 /// The fewest waves of units a swapped grouped tcgen05 GEMM (a decode's
 /// routed experts) spans before it deals them over the fewest CTAs that keep
 /// its waves, the same count each, rather than a CTA an SM with the last
@@ -131,28 +123,12 @@ pub struct MoeRoutesSized;
 #[decision(id = "kernel.moe.select_bf16_tma", flag, default = true, tune = search)]
 pub struct MoeSelectBf16Tma;
 
-/// The most tokens a routed MLP's normed gather (Muse Spark's routes, each
-/// normed under its scale before the weighted sum) takes with eight routes in
-/// flight a round rather than two: a decode's few row blocks leave the
-/// multiprocessors idle, so a deeper batch pays fewer rounds of load and
-/// block sum (the same bits: each route's sum is its own, the routes added
-/// in order). 0, never, but where a chip's profile says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.gather_ahead_until", constant(range(0..=65_536)), default = 0, tune = search)]
-pub struct MoeGatherAheadUntil(pub u32);
-
 /// The fewest rows the fused qkv norm, rotation and KV write takes a block a
 /// row (a warp a head below): 64 but where a chip's profile says (B200's,
 /// where 64 decode rows' blocks leave most SMs idle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.attn.qkv_rows_from", constant(range(1..=65_536)), default = 64, tune = search)]
 pub struct AttnQkvRowsFrom(pub u32);
-
-/// Whether a narrow W4A4 routed MLP lays its routes out and quantizes their
-/// rows in one launch. Off but where a chip's profile turns it on (B200's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.w4a4_fused_layout", flag, default = false, tune = search)]
-pub struct MoeW4a4FusedLayout;
 
 /// Whether a KDA decode step reads its packed rows itself (a block a row,
 /// head and slice of the state's value rows normalizing its query and key
@@ -174,15 +150,6 @@ pub struct MoeMegaUntil(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.moe.mega_bf16_from", constant(range(0..=2048)), default = 0, tune = search)]
 pub struct MoeMegaBf16From(pub u32);
-
-/// The fewest tokens a W4A8 routed MLP (MXFP4 banks against e4m3
-/// activations) keeps its rows by expert from the gate-up select to the
-/// weighted sum with (its GLU landing the down leg's e4m3 operand from the
-/// gate-up epilogue); never (65 536 past any fire) but where a chip's
-/// profile says (B200's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.w4a8_fused_from", constant(range(1..=65_536)), default = 65_536, tune = search)]
-pub struct MoeW4a8FusedFrom(pub u32);
 
 /// The prefill rows from which a latent attention's prefill runs expanded
 /// (its latent rows through `kv_b` into a key and value head a query head,
@@ -265,14 +232,6 @@ pub struct MoeMxfp4RunUntil(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.moe.mxfp4_cvt", flag, default = false, tune = search)]
 pub struct MoeMxfp4Cvt;
-
-/// Whether a W4A16 MXFP4 routed MLP on the tcgen05 grouped GEMM multiplies
-/// in fp16: its activations land as fp16, its e2m1 weights dequantize to fp16
-/// by one convert a pair (bf16 takes byte permutes), the same products where
-/// the values sit in fp16's range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.mxfp4_f16", flag, default = false, tune = search)]
-pub struct MoeMxfp4F16;
 
 /// The most routes an e2m1-convert select (`kernel.moe.mxfp4_cvt`) splits
 /// each work item's K across a cluster of two CTAs for, their sums met in
@@ -572,13 +531,6 @@ pub struct SdpaIndexFp4Tc5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.sdpa.index_split_until", constant(range(0..=65_536)), default = 256, tune = search)]
 pub struct SdpaIndexSplitUntil(pub u32);
-
-/// The widest dense bf16 product (in columns) the GEMM tuner may also time
-/// on the narrow kernel (a block a row, every column's sum in registers);
-/// 0 never offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.gemm.narrow_n", constant(range(0..=8)), default = 0, tune = search)]
-pub struct GemmNarrowN(pub u32);
 
 /// How a bf16 GEMV (one activation row) is laid out: `wide` (an 8-warp
 /// split-K block up to `kernel.gemv.splitk_max_n` columns, 4 rows x 4 warps
@@ -943,7 +895,6 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeMxfp4MmaPerFrom>()
         .add::<MoeMxfp4RunUntil>()
         .add::<MoeMxfp4Cvt>()
-        .add::<MoeMxfp4F16>()
         .add::<MoeMxfp4CvtKsplitUntil>()
         .add::<MoeMxfp4StagedNarrowUntil>()
         .add::<MoeMxfp4StagedFrom>()
@@ -968,8 +919,6 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeNvfp4WideFrom>()
         .add::<MoeMxfp4W4a8Tma>()
         .add::<MoeMxfp4W4a8Ws>()
-        .add::<MoeW4a4FusedFrom>()
-        .add::<MoeW4a8FusedFrom>()
         .add::<MoeMegaUntil>()
         .add::<MoeMegaBf16From>()
         .add::<MlaExpandedFrom>()
@@ -979,11 +928,9 @@ pub fn register(registry: &mut Registry) {
         .add::<GemmFp8Mx>()
         .add::<GemmFp8MmaGemvUntil>()
         .add::<GemmFp8MmaKUntil>()
-        .add::<MoeW4a4FusedLayout>()
         .add::<MoeEvenWavesFrom>()
         .add::<MoeRoutesSized>()
         .add::<MoeSelectBf16Tma>()
-        .add::<MoeGatherAheadUntil>()
         .add::<AttnQkvRowsFrom>()
         .add::<SsmKdaStepFused>()
         .add::<GemmTc5Raster>()
@@ -1022,8 +969,7 @@ pub fn register(registry: &mut Registry) {
         .add::<SdpaMlaSparse>()
         .add::<SdpaMlaWgmma>()
         .add::<SdpaMlaWgmmaRows>()
-        .add::<SdpaMlaDenseShort>()
-        .add::<GemmNarrowN>();
+        .add::<SdpaMlaDenseShort>();
 }
 
 /// [`Tuning`]'s fields, each with its registry default and its read off a
@@ -1245,7 +1191,6 @@ tuning! {
     mxfp4_mma_per_from: u32 = 0, get MoeMxfp4MmaPerFrom;
     mxfp4_run_until: u32 = 16, get MoeMxfp4RunUntil;
     mxfp4_cvt: bool = false, on MoeMxfp4Cvt;
-    moe_mxfp4_f16: bool = false, on MoeMxfp4F16;
     mxfp4_cvt_ksplit_until: u32 = 0, get MoeMxfp4CvtKsplitUntil;
     mxfp4_staged_narrow_until: u32 = 0, get MoeMxfp4StagedNarrowUntil;
     mxfp4_staged_from: u32 = 16, get MoeMxfp4StagedFrom;
@@ -1270,8 +1215,6 @@ tuning! {
     nvfp4_wide_from: u32 = 0, get MoeNvfp4WideFrom;
     mxfp4_w4a8_tma: bool = false, on MoeMxfp4W4a8Tma;
     mxfp4_w4a8_ws: bool = false, on MoeMxfp4W4a8Ws;
-    moe_w4a4_fused_from: u32 = 65_536, get MoeW4a4FusedFrom;
-    moe_w4a8_fused_from: u32 = 65_536, get MoeW4a8FusedFrom;
     moe_mega_until: u32 = 0, get MoeMegaUntil;
     moe_mega_bf16_from: u32 = 0, get MoeMegaBf16From;
     mla_expanded_from: u32 = 65_536, get MlaExpandedFrom;
@@ -1281,11 +1224,9 @@ tuning! {
     gemm_fp8_mx: bool = false, on GemmFp8Mx;
     gemm_fp8_mma_gemv_until: u32 = 0, get GemmFp8MmaGemvUntil;
     gemm_fp8_mma_k_until: u32 = 0, get GemmFp8MmaKUntil;
-    moe_w4a4_fused_layout: bool = false, on MoeW4a4FusedLayout;
     moe_even_waves_from: u32 = 0, get MoeEvenWavesFrom;
     moe_routes_sized: bool = false, on MoeRoutesSized;
     moe_select_bf16_tma: bool = true, on MoeSelectBf16Tma;
-    moe_gather_ahead_until: u32 = 0, get MoeGatherAheadUntil;
     qkv_rows_from: u32 = 64, get AttnQkvRowsFrom;
     ssm_kda_step_fused: bool = false, on SsmKdaStepFused;
     gemm_tc5_raster: u32 = 8, get GemmTc5Raster;
@@ -1325,7 +1266,6 @@ tuning! {
     mla_wgmma: bool = false, on SdpaMlaWgmma;
     mla_wgmma_rows: u32 = 1, get SdpaMlaWgmmaRows;
     mla_dense_short: bool = false, on SdpaMlaDenseShort;
-    gemm_narrow_n: u32 = 0, get GemmNarrowN;
 }
 
 #[cfg(test)]
