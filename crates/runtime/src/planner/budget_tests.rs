@@ -1479,3 +1479,110 @@ async fn fires_held_for_memory_that_stays_away_give_way_until_the_rest_run() {
         crate::store::vm::unregister_tracker(engine);
     }
 }
+
+/// Pages gathered for a head lie alone in two chunks, half of each, when the
+/// budget falls under what is held (a guest's state opened, the system's
+/// pressure). Laid together they would fill one of them, and the budget lets
+/// none be opened: they stay as they are.
+#[test]
+fn gathered_pages_stay_where_a_cut_budget_opens_no_chunk() {
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    tracker.on_capacity(stated(4));
+    let stores = get(model, 0);
+    crate::store::registry::with_kv_lock(&stores.kv, "test-gathered", |kv| {
+        kv_set_in(kv, u64::from(2 * LIST));
+        let mut gathered = kv.reserve_device_pages(2 * LIST as usize).unwrap();
+        let mut at = 0;
+        let (kept, let_go) = std::mem::take(&mut gathered).into_iter().partition(|_| {
+            at += 1;
+            at % 2 == 0
+        });
+        kv.release_device_reservation(let_go);
+        gathered = kept;
+        tracker.on_capacity(stated(2));
+        let mut before = gathered.clone();
+        let mut after = kv.repack_reserved(gathered);
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(after, before);
+        kv.release_device_reservation(after);
+    });
+}
+
+/// Pages gathered for a chat that comes back lie strewn over every chunk, and
+/// as they are laid together the budget is cut under them, between the look
+/// and the take. They are free then, none lost and none counted twice; the
+/// budget back, the chat gathers them again and is served.
+#[tokio::test(flavor = "current_thread")]
+async fn a_budget_cut_while_pages_are_laid_together_costs_no_page() {
+    use super::proc::{PendingBind, Residency};
+    use super::wait::WaitKind;
+    const CHUNKS: u32 = 24;
+    const GATHERS: u32 = 40;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    tracker.on_capacity(stated(CHUNKS));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    let (pid, _residency) = process(&planner);
+    let stores = get(model, 0);
+    let let_go = |sets: Vec<_>| {
+        crate::store::registry::with_kv_lock(&stores.kv, "test-gone", |kv| {
+            for ws in sets {
+                kv.release_working_set(ws, kv.retired_through());
+            }
+        });
+    };
+    let out = || crate::store::registry::with_kv_lock(&stores.kv, "test-out", |kv| kv.pages_out());
+    let gathered = || planner.with_inner(|inner| inner.accum.len() as u32);
+    let (mut most, mut holes) = (Vec::new(), Vec::new());
+    for _ in 0..CHUNKS {
+        most.push(kv_set(model, 0, u64::from(LIST - 2)));
+        holes.push(kv_set(model, 0, 2));
+    }
+    let_go(holes);
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&pid).unwrap();
+        proc.state = Residency::Evicted;
+        proc.bind_room = Some(PendingBind {
+            singles: 0,
+            run: 1,
+            pieces: 12,
+            pages: 12 * LIST,
+        });
+        inner.enqueue(
+            pid,
+            WaitKind::Restore {
+                demand: pages(GATHERS),
+            },
+        );
+    });
+    planner.plan();
+    assert_eq!(gathered(), GATHERS, "two to a chunk");
+    let_go(most);
+    let cut = Arc::clone(&tracker);
+    crate::store::kv::REPACK_GAP.set(Some(Box::new(move || cut.on_capacity(stated(1)))));
+    planner.pages_freed();
+    planner.plan();
+    assert!(crate::store::kv::REPACK_GAP.take().is_none(), "it was cut");
+    assert_eq!(out(), gathered(), "what is out is what is gathered");
+    assert!(out() <= LIST, "within the budget");
+    tracker.on_capacity(stated(CHUNKS));
+    for _ in 0..4 * PASSES {
+        if planner
+            .stats
+            .restores
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            return;
+        }
+        assert_eq!(out(), gathered());
+        planner.tick();
+        tokio::task::yield_now().await;
+    }
+    panic!("served once the budget is back; {}", head_end(&planner));
+}

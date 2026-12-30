@@ -97,6 +97,14 @@ impl KvResidencyTxn {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once between [`KvStore::repack_reserved`]'s giving back and its
+    /// taking again: what another thread may do there.
+    pub(crate) static REPACK_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct KvStore {
     /// Told as a fire that folds a set by a count placed when it settles is
     /// done with it.
@@ -2963,7 +2971,9 @@ impl KvStore {
     /// Reserved device pages no fire has touched, given back and taken
     /// again at once: the fullest partly filled list chunks first, so the
     /// chunks only they held stand free whole, with no copy. As many come
-    /// back as went. Only where that frees more chunks than the take opens
+    /// back as went, or none: the budget is another thread's to cut, and a
+    /// record may open what was given back, between the look and the take. None
+    /// back, they are free, and whoever gathered them gathers again. Only where that frees more chunks than the take opens
     /// again: else they stay as they are (taken again, they would free and
     /// fill the same room on every ask).
     pub fn repack_reserved(&mut self, pages: Vec<PhysicalKvPageId>) -> Vec<PhysicalKvPageId> {
@@ -2972,9 +2982,11 @@ impl KvStore {
             return pages;
         }
         self.pool.release_reserved(pages);
-        self.pool
-            .try_alloc_n(n)
-            .expect("the slots just given back stand free")
+        #[cfg(test)]
+        if let Some(meanwhile) = REPACK_GAP.take() {
+            meanwhile();
+        }
+        self.pool.try_alloc_n(n).unwrap_or_default()
     }
 
     /// The chunks [`Self::repack_reserved`] would free past those its take
@@ -3006,7 +3018,11 @@ impl KvStore {
         let opened = (pages.len() as u64)
             .saturating_sub(room)
             .div_ceil(u64::from(spc));
-        emptied.saturating_sub(u32::try_from(opened).unwrap_or(u32::MAX))
+        let opened = u32::try_from(opened).unwrap_or(u32::MAX);
+        if !shared.lock().unwrap().pool().opens_after(emptied, opened) {
+            return 0;
+        }
+        emptied.saturating_sub(opened)
     }
 
     fn unpin_move(&mut self, txn: &KvResidencyTxn) -> Vec<KvPageBacking> {

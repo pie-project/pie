@@ -193,7 +193,8 @@ impl ResidencyPlanner {
 
     /// The pages the planner gathered for its heads, unwritten, taken again,
     /// the fullest chunks first (no copy: the chunks only they held stand
-    /// free at once). True where a chunk came free.
+    /// free at once). True where a chunk came free, or where they could not
+    /// be had again: the head is planned on what stands now.
     pub(super) fn repack_gathered(self: &Arc<Self>, head: ProcessId) -> bool {
         // Packed once with nothing landed since, the head would gather its
         // pages again from the chunks the packing freed and pack them again,
@@ -207,8 +208,16 @@ impl ResidencyPlanner {
         if gathered.is_empty() {
             return false;
         }
+        let count = gathered.len();
         let packed = self.port.repack_device(gathered);
+        let taken = packed.len() == count;
         self.with_inner(|inner| inner.accum.lend().extend(packed));
+        if !taken {
+            // Given back and not had again: the head gathers them anew, and
+            // may pack them then though nothing has landed.
+            self.returns.given();
+            return true;
+        }
         let freed = self.port.free_chunks().saturating_sub(before);
         if freed == 0 {
             return false;

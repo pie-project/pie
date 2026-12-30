@@ -106,6 +106,15 @@ impl SlotPool {
         self.open.count.min(self.headroom())
     }
 
+    /// Whether the budget lets `opened` chunks be opened once `closed` of
+    /// those held are free: never while more is held than it then allows.
+    #[must_use]
+    pub fn opens_after(&self, closed: u32, opened: u32) -> bool {
+        let held = self.held.saturating_sub(closed).saturating_add(opened);
+        opened == 0
+            || (self.budget.as_ref().and_then(StateBudget::chunks)).is_none_or(|most| held <= most)
+    }
+
     /// Free slots `shape` could take now without breaking the budget.
     /// Free slots of `shape` in its partly filled chunks: what a take of
     /// its slots fills before it opens a chunk.
