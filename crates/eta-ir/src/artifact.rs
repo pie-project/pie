@@ -4,7 +4,6 @@
 //! Hosted in the leaf `eta-ir` crate so `crates/engine` carries the full
 //! guest-program wire contract without depending on `crates/eta-compiler`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -520,46 +519,7 @@ pub struct LaunchPackage {
     pub fault_classes: Vec<FaultClass>,
 }
 
-/// The words an engine with no `bf16` guest dtype refuses a program by.
-pub const NO_BF16: &str = "this engine has no bf16 guest dtype";
-
 impl LaunchPackage {
-    /// Whether the program takes the bf16 guest work.
-    #[must_use]
-    pub fn stores_bf16(&self) -> bool {
-        self.plans
-            .iter()
-            .flat_map(|plan| &plan.ops)
-            .any(|op| op.tag == tags::GUMBEL_ARGMAX)
-            || self.values.iter().any(|value| value.dtype == Dtype::Bf16)
-            || self
-                .plans
-                .iter()
-                .flat_map(|plan| &plan.value_types)
-                .any(|value| value.dtype == Dtype::Bf16)
-            || self
-                .channels
-                .iter()
-                .any(|channel| channel.dtype == ChanDType::Concrete(Dtype::Bf16))
-            || self
-                .ports
-                .iter()
-                .any(|port| port.const_dtype == Dtype::Bf16)
-    }
-
-    /// The refusal of an engine with no `bf16` guest dtype.
-    pub fn refuse_bf16(&self) -> Result<(), String> {
-        if self.stores_bf16() {
-            Err(format!(
-                "{NO_BF16}: the program stores a bf16 value or draws with gumbel_argmax \
-                 (vocab-sized guest intermediates are bf16 by default), and this engine runs \
-                 it once its guest runtime has both"
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
     #[must_use]
     pub fn plan_local(&self, global: u32) -> Option<(usize, Option<u32>)> {
         let mut base = 0u32;
