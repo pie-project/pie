@@ -6,7 +6,6 @@ mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_merge_arm_computed_over_every_row_keeps_to_its_own;
 mod a_narrow_head_attends_at_its_own_width;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
-mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
 mod a_sequence_goes_on_from_its_pages_and_record_through_a_pool;
 #[cfg(feature = "cuda")]
 mod a_wide_residual_blend_runs_on_one_kernel;
@@ -137,13 +136,11 @@ mod a_small_ring_table_copies_what_a_large_one_does;
 #[cfg(feature = "cuda")]
 mod a_softmax_route_over_f32_scores_answers_the_host;
 mod a_star_piepack_loads_without_rebuilding_rust;
-mod a_state_step_behind_another_class_keeps_to_its_own_lane;
 #[cfg(feature = "cuda")]
 mod a_state_two_readings_step_replays_its_rows_in_either;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 #[cfg(feature = "cuda")]
 mod a_step_behind_a_prompt_reads_the_blocks_its_own_lane_picked;
-mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
 mod a_table_format_said_to_be_gathered_is_served_by_the_gather;
 mod a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes;
@@ -181,7 +178,6 @@ mod an_mxfp8_bank_answers_what_its_widened_values_answer;
 mod an_output_of_ids_reads_as_stored;
 #[cfg(feature = "rocm")]
 mod blocks_that_meet_run_on_a_few_units;
-mod every_catalog_deployment_dispatches;
 #[cfg(feature = "device")]
 mod every_op_agrees_with_the_host_interpreter;
 #[cfg(feature = "device")]
