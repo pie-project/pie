@@ -150,7 +150,7 @@ impl Default for Budgets {
 pub enum Checkpoint {
     Path(PathBuf),
     /// Remote shard weight resolution: uses `local_path` zero-copy when present
-    /// locally, otherwise streams only this rank's projected `TensorRecipe` slices
+    /// locally, otherwise streams only this rank's projected weight slices
     /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/blobs/`.
     Remote {
         local_path: PathBuf,

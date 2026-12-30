@@ -1,11 +1,11 @@
-//! Remote `.zt` `TensorRecipe` slice streaming from Head to cold remote shards
+//! Remote `.zt` weight slice streaming from Head to cold remote shards
 //! into `<cache_dir>/blobs/<xxh3>.zt` (Rev 7 §2.3).
 //!
 //! - When a shard already has the canonical `.zt` locally, it reads via zero-copy
 //!   local `mmap` (`0` extra disk bytes, `0` network bytes).
 //! - When a remote shard does not have the canonical `.zt` locally, Head opens a
 //!   [`SliceStreamServer`] over its canonical `.zt` and streams only that rank's
-//!   projected `TensorRecipe` slices (with per-tensor `xxh3` integrity checks) into
+//!   projected weight slices (with per-tensor `xxh3` integrity checks) into
 //!   the remote shard's LRU-bounded [`BlobCache`] (`<cache_dir>/blobs/`).
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -558,7 +558,7 @@ fn handle_client(stream: &mut TcpStream, zt_path: &Path, auth_token: Option<&str
     let _ = stream.flush();
 }
 
-/// Head-side TCP server streaming rank-specific `TensorRecipe` slices directly
+/// Head-side TCP server streaming rank-specific weight slices directly
 /// from a canonical `.zt` file with zero extra disk writes on Head.
 pub struct SliceStreamServer {
     addr: SocketAddr,
@@ -677,7 +677,7 @@ fn request_index_key(req: &RankSliceRequest) -> String {
     format!("idx-{:016x}.key", h.digest())
 }
 
-/// Fetches a remote rank's projected `TensorRecipe` slices from `head_addr`,
+/// Fetches a remote rank's projected weight slices from `head_addr`,
 /// verifies every tensor's `xxh3` checksum, and materializes the minimal rank `.zt`
 /// into `cache_dir` (`<cache_dir>/blobs/<xxh3>.zt`) under LRU cap `max_cache_bytes`.
 pub fn fetch_rank_slices_to_cache(
