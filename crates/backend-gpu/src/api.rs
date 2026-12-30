@@ -274,9 +274,6 @@ pub struct Gpu<B: Host> {
     /// The rows of the loaded model's widest token table: a token id a
     /// guest resolves at or past it is out of bounds.
     vocab: Option<u32>,
-    /// What the work behind serving was last said to be doing
-    /// ([`Gpu::behind_state`]).
-    said_behind: Option<&'static str>,
     /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
     #[cfg(not(target_arch = "wasm32"))]
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
@@ -295,28 +292,6 @@ pub struct Gpu<B: Host> {
 }
 
 impl<B: Host> Gpu<B> {
-    /// The pending frame's numbers, each step's rows read back from its
-    /// readout seats where not read yet ([`Engine::settle_frame`] takes
-    /// them from here): what frees the seats on an idle turn.
-    fn take_pending_rows(&mut self) -> EngineResult<()> {
-        let (Some((_, pending)), Some(shell)) = (self.pending.as_mut(), self.shell.as_mut()) else {
-            return Ok(());
-        };
-        for step in pending.iter_mut().filter(|step| step.rows.is_none()) {
-            step.rows = Some(shell.rows_of(&step.landed).map_err(fault)?);
-        }
-        Ok(())
-    }
-
-    /// What the work left behind serving is doing now, said once each time
-    /// it changes: running, or why it does not run.
-    fn behind_state(&mut self, state: &'static str) {
-        if self.said_behind != Some(state) {
-            self.said_behind = Some(state);
-            tracing::info!(state, "behind serving: {state}");
-        }
-    }
-
     /// The lanes of `step` that land in a class the kernels refuse, each
     /// told so ([`crate::naming::Unservable::told`]): a pass that reads
     /// nothing out binds no program its bind could refuse.
@@ -477,7 +452,6 @@ impl<B: Host> Gpu<B> {
             guest_built: 0,
             warned_in_fire: false,
             vocab: None,
-            said_behind: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_comm: None,
             overlay_root: 0,
@@ -1342,9 +1316,7 @@ where
             .map_err(fault)?;
         // The dense kernel at each rung as a stored or committed settle of
         // the load's key decided it, else the nearest settle's or the
-        // curves': nothing fires before ready; what no settle decided is
-        // weighed behind serving (`Engine::measure_behind`) and stored for
-        // the next load. What a newly taken kernel binds is built by a
+        // curves'. What a newly taken kernel binds is built by a
         // second bind walk, and what it walked is the load's; where the
         // settle changed no pick, every shape binds what the first walk
         // built, and there is none.
@@ -1355,11 +1327,6 @@ where
         let settling = crate::Instant::now();
         let picks = shell.dense_picks().clone();
         shell.settle_dense().map_err(fault)?;
-        tracing::info!(
-            engine = B::KIND,
-            "after load phases: the behind probe is laid"
-        );
-        shell.lay_behind_probe().map_err(fault)?;
         tracing::info!(
             settle_ms = settling.elapsed().as_millis() as u64,
             "load phases: the dense settle's picks (nothing fires before ready)"
