@@ -1,5 +1,5 @@
-//! `pie-tune kernel`: inspect built-in static kernel catalogs, build offline recipes, and
-//! verify drop-in packs in an isolated worker process.
+//! `pie-tune kernel`: inspect built-in static kernel catalogs, and verify drop-in
+//! packs in an isolated worker process.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,9 +25,6 @@ pub enum KernelCmd {
     /// Validate a `.poem` pattern or kernel manifest (`pattern_def` / `optim` / `kernel`).
     Check(CheckArgs),
 
-    /// Run an offline kernel recipe build (`build.sh` or `Makefile`) in a pack folder.
-    Build(BuildArgs),
-
     /// Verify a drop-in kernel folder out-of-process (`.poem`, binary/ABI, safety gates).
     Test(TestArgs),
 
@@ -47,12 +44,6 @@ pub struct ListArgs {
 pub struct CheckArgs {
     /// Path to a `.poem` pattern or kernel manifest.
     pub file: PathBuf,
-}
-
-#[derive(Args, Debug)]
-pub struct BuildArgs {
-    /// Drop-in kernel pack folder containing `build.sh` or `Makefile`.
-    pub dir: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -163,13 +154,6 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
                 ),
             }))
         }
-        KernelCmd::Build(args) => {
-            let tool = run_offline_recipe_build(&args.dir)?;
-            Ok(Answer::report(SimpleReport {
-                action: "build".into(),
-                detail: format!("built recipe in {} via {tool}", args.dir.display()),
-            }))
-        }
         KernelCmd::Test(args) => {
             ensure!(
                 args.dir.is_dir(),
@@ -225,37 +209,6 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
             }))
         }
     }
-}
-
-/// Runs an offline build recipe (`build.sh` or `Makefile`) inside `dir`.
-pub fn run_offline_recipe_build(dir: &Path) -> Result<&'static str> {
-    let script = dir.join("build.sh");
-    if script.is_file() {
-        let status = Command::new("sh")
-            .arg(&script)
-            .current_dir(dir)
-            .status()
-            .with_context(|| format!("execute {}", script.display()))?;
-        if !status.success() {
-            bail!("`build.sh` in {} failed with {status}", dir.display());
-        }
-        return Ok("build.sh");
-    }
-    let makefile = dir.join("Makefile");
-    if makefile.is_file() {
-        let status = Command::new("make")
-            .current_dir(dir)
-            .status()
-            .with_context(|| format!("execute `make` in {}", dir.display()))?;
-        if !status.success() {
-            bail!("`make` in {} failed with {status}", dir.display());
-        }
-        return Ok("Makefile");
-    }
-    bail!(
-        "no offline build recipe (`build.sh` or `Makefile`) found in {}",
-        dir.display()
-    )
 }
 
 fn has_manifest_files(dir: &Path) -> bool {
