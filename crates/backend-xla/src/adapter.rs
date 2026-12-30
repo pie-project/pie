@@ -179,9 +179,8 @@ fn f32_at(wire: &[u8], at: usize) -> f32 {
 
 /// The adapters landed in the pool's `Adapter` slots, each named by its
 /// first slot ref (what its lanes route by) and held by the instances that
-/// bound it: the runtime keys an adapter by its content,
-/// so instances that carry the same adapter bind
-/// the same slots and it lands once.
+/// bound it: the shard gives one set of slots to the instances bound to the
+/// same adapter channels, so what those carry lands once.
 #[derive(Debug, Default)]
 pub struct Landings {
     held: BTreeMap<u32, Landing>,

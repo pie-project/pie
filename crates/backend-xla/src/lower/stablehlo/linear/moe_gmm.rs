@@ -130,8 +130,6 @@ pub struct Pooled {
     pub offset: i64,
 }
 
-impl Pooled {}
-
 /// How the weights are cut into blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {

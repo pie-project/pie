@@ -1035,8 +1035,8 @@ impl engine::Programs for Xla {
     /// the host. No `Instance` slots: the bind-time tables stay host-side.
     fn facts(&self, program: ProgramId) -> EngineResult<engine::program::ProgramFacts> {
         // The adapter its `lora` sink lands: one plane a bank row, an
-        // `Adapter` slot each, taken once a content key and shared by
-        // every holder.
+        // `Adapter` slot each, taken once for the instances bound to the
+        // same adapter channels.
         let sink = match self.programs.package(program) {
             Some(package) => crate::adapter::sink_of(package).map_err(fault)?,
             None => None,

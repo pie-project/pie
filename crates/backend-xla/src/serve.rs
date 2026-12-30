@@ -1684,6 +1684,18 @@ impl Shell {
         self.pools.layout().ring().is_some()
     }
 
+    /// The weights streamed through the pool, and where each atom lies.
+    #[must_use]
+    pub fn streamed(&self) -> &crate::store::streamed::Streamed {
+        &self.streamed
+    }
+
+    /// What the last fire staged read the streamed weights through.
+    #[must_use]
+    pub fn fire_streamed(&self) -> Option<&crate::store::streamed::Fire> {
+        self.fire_streamed.as_deref()
+    }
+
     /// The device, shared: what a registration's compile, off the engine
     /// thread, holds.
     #[must_use]
@@ -2089,7 +2101,7 @@ impl Shell {
     /// Lands the adapter `instance` carries: `planes` (bank, bytes), in
     /// [`crate::adapter::plane_banks`] order, one an `Adapter` slot of
     /// `slots`. Where the runtime handed slots another instance landed (the
-    /// same content key) it joins that landing. Its id, what its lanes route
+    /// same adapter channels) it joins that landing. Its id, what its lanes route
     /// by: the first slot.
     pub fn land_adapter(
         &mut self,

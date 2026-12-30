@@ -698,6 +698,76 @@ fn ragged_answers_every_mask_form() {
     }
 }
 
+/// A wide lane's causal windowed layer (a non-bidirectional DFlash head's)
+/// stays causal: the lane stages no mask, so its rows carry flag 0 and a
+/// row reads no key past its own position. Its twin, the pool with one
+/// later key changed, leaves every row before that key as it was, bit for
+/// bit, and moves the row that reads it.
+#[test]
+fn a_wide_lanes_causal_windowed_rows_read_no_later_key() {
+    let mut rng = Rng(41);
+    let (qh, kvh, d, ps) = (4usize, 2usize, 128usize, 16usize);
+    let lanes: Vec<Vec<i32>> = vec![(0..8).collect(), (8..12).collect()];
+    let pool = Pool::new(&mut rng, ps, kvh, d, 13, lanes, 8);
+    let runs = [(0, 0, 100), (1, 0, 40)];
+    let mut fire = Fire::plain(&prefill_rows(&runs, 12));
+    fire.kv_len = runs.iter().map(|r| r.2).collect();
+    let rows = fire.positions.len();
+    let later = 70usize;
+    let w = kvh * d;
+    let mut twin = Pool {
+        keys: pool.keys.clone(),
+        values: pool.values.clone(),
+        lanes: pool.lanes.clone(),
+        ..pool
+    };
+    let slot = pool.slot(0, later);
+    for x in &mut twin.keys[slot * w..(slot + 1) * w] {
+        *x = -*x + 0.5;
+    }
+    let q = rng.bf16s(rows * qh * d, 1.0);
+    let mut b = Bench::new();
+    let (kv, kv_twin) = (pool.bind(&mut b), twin.bind(&mut b));
+    let plan = fire.prefill(&mut b);
+    let qt = b.bf16(rows as u32, (qh * d) as u32, &q);
+    let qr = ragged(&mut b, &runs, qt);
+    let wq = (qh * d) as u32;
+    let outs = [(); 2].map(|()| b.zeros(Dtype::Bf16, rows as u32, wq));
+    if !b
+        .run(|ctx| {
+            for (o, pool) in [(outs[0], kv), (outs[1], kv_twin)] {
+                let call =
+                    arbiter::prefill(qr, &plan, &pool, Some(64), d as u32, kvh as u32, 0.1, o, 1)?;
+                low::attend(ctx, call, pool)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let width = qh * d;
+    let (now, now_twin) = (b.read_f32(outs[0]), b.read_f32(outs[1]));
+    // Lane 0's rows before the changed key.
+    let early = |r: usize| fire.req[r] == 0 && (fire.positions[r] as usize) < later;
+    let same = |a: &[f32], b: &[f32], r: usize| {
+        a[r * width..(r + 1) * width]
+            .iter()
+            .zip(&b[r * width..(r + 1) * width])
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    assert!(
+        (0..rows)
+            .filter(|&r| early(r))
+            .all(|r| same(&now, &now_twin, r)),
+        "a causal windowed row of a wide lane read a key past its own position"
+    );
+    assert!(
+        !same(&now, &now_twin, later),
+        "the row at the changed key reads it"
+    );
+}
+
 /// A kv row of six 64-wide heads (768 bytes of bf16) lies padded to 1024
 /// bytes (`kv_pitch`), its padding NaN here: a decode reads each row's
 /// content alone (a read of the padding would poison its answer), and an

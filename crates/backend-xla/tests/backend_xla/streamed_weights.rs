@@ -6,6 +6,8 @@
 //! with a load that streams nothing (the base build's programs) whose pool
 //! is grown by the chunks the weights took. Skipped without a PJRT plugin.
 
+use backend_xla::Shell;
+use backend_xla::store::streamed::NOT_HELD;
 use engine::chunk::{ResidentWeight, WeightAtom, WeightKind, WeightResidency, WeightShape};
 
 use crate::common_llm::{Model, scenario};
@@ -63,6 +65,44 @@ fn residency(weights: &[WeightShape], held: Held) -> WeightResidency {
     out
 }
 
+/// Every atom lies where `held` names it, the rest in no slot, and the last
+/// fire read the weights through those places.
+fn lies_as(name: &str, held: Held, weights: &[WeightShape], shell: &Shell) {
+    let shapes = &shell.streamed().shapes;
+    let named = residency(weights, held);
+    let (mut resident, mut host) = (0, 0);
+    for shape in shapes {
+        for (atom, &slot) in (0..).zip(&shape.slots) {
+            let want = (named.resident.iter())
+                .find(|r| r.atom.shape == shape.id && r.atom.atom == atom)
+                .map_or(NOT_HELD, |r| r.slot);
+            assert_eq!(
+                slot, want,
+                "{name}: {held:?}: atom {atom} of `{}` lies elsewhere than named",
+                shape.name
+            );
+            if slot == NOT_HELD {
+                host += 1;
+            } else {
+                resident += 1;
+            }
+        }
+    }
+    match held {
+        Held::None => assert_eq!(resident, 0, "{name}: none resident"),
+        Held::Half => assert!(resident > 0 && host > 0, "{name}: half resident"),
+        _ => assert!(
+            resident > 0 && host == 0,
+            "{name}: {held:?}: every atom resident"
+        ),
+    }
+    let fire = shell.fire_streamed().expect("a fire was staged");
+    assert!(
+        !fire.rows.is_empty() || !fire.banks.is_empty(),
+        "{name}: {held:?}: the fires read weights"
+    );
+}
+
 fn encode(readouts: &[Vec<u32>]) -> Vec<u8> {
     let mut out = Vec::new();
     for r in readouts {
@@ -104,6 +144,12 @@ fn served(
     eprintln!(
         "{name}: {held:?}: the scenario took {:?}",
         started.elapsed()
+    );
+    lies_as(
+        name,
+        held,
+        &facts.weights,
+        model.engine.shell().expect("loaded"),
     );
     if held == Held::Whole {
         // The host copy is gone: a residency that moves an atom is refused.
