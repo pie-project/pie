@@ -715,50 +715,11 @@ impl LoadedPacks {
         packs
     }
 
-    /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
-    /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
-    /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
-    /// step-plan buffers, runs Phase-1 `plan()` and the
-    /// `cudaStreamCaptureModeThreadLocal` capture-policing gate!
-    pub fn load(
-        device: &Context,
-        trace: &Trace,
-        patterns: &[PatternSpec],
-        specs: &[KernelSpec],
-    ) -> Result<Self> {
-        Self::load_with_rates(device, trace, patterns, specs, None, None)
-    }
-
-    /// [`Self::load`] with the device profile's measured launch overhead
-    /// (ns) and cached read rate (GB/s), which `configure(call, dev)` reads
-    /// as `dev.launch_ns` / `dev.cached_gbps` (`None` where unmeasured).
-    /// The measured rates this load handed `configure(call, dev)`.
-    #[must_use]
-    pub fn device_rates(&self) -> (Option<u32>, Option<f64>) {
-        (self.device.launch_ns, self.device.cached_gbps)
-    }
-
-    pub fn load_with_rates(
-        device: &Context,
-        trace: &Trace,
-        patterns: &[PatternSpec],
-        specs: &[KernelSpec],
-        launch_ns: Option<u32>,
-        cached_gbps: Option<f64>,
-    ) -> Result<Self> {
-        Self::load_with_rates_and_overlays(
-            device,
-            trace,
-            patterns,
-            specs,
-            launch_ns,
-            cached_gbps,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_with_rates_and_overlays(
+    /// Loads the packs `trace`'s covers and primitives take, their sources
+    /// compiled and their buffers laid once. `launch_ns` and `cached_gbps`
+    /// are the device profile's measured launch overhead and cached read
+    /// rate, which `configure(call, dev)` reads (`None` where unmeasured).
+    pub(crate) fn load(
         device: &Context,
         trace: &Trace,
         patterns: &[PatternSpec],

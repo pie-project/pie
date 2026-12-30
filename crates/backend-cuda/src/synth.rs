@@ -384,9 +384,8 @@ impl Regions {
         self.len() == 0
     }
 
-    /// Deterministic content fingerprint of the loaded synthesized row kernels
-    /// and anchored epilogues, used by step-boundary hot-swap (`ReloadPiepack`)
-    /// to detect schedule changes even when `.piepack` is unchanged.
+    /// A digest of the loaded row kernels and anchored epilogues, a part of
+    /// the load's schedule (`poem_exec::reload`).
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;

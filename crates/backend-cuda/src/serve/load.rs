@@ -762,7 +762,7 @@ pub(super) fn bake(
         }
     }
     let rates = chip.rates();
-    let packs = crate::plugins::LoadedPacks::load_with_rates_and_overlays(
+    let packs = crate::plugins::LoadedPacks::load(
         &device,
         &boot.trace,
         &catalog.patterns,
