@@ -1006,6 +1006,31 @@ async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
     }
 }
 
+/// What never fits an engine never fits it while another engine's device
+/// refuses its pool memory; its own device refusing, it may yet.
+#[tokio::test(flavor = "current_thread")]
+async fn another_engines_refused_segment_is_no_reason_to_ask_again() {
+    const OTHER: usize = 40;
+    let other = Arc::new(VmTracker::new(64));
+    other.on_capacity(::engine::CapacityUpdate {
+        refused_at: Some(3),
+        ..stated(64)
+    });
+    crate::store::vm::register_tracker(OTHER, other);
+    refused_alone(3).await;
+    let port = |engine| RegistryPool::new(0, engine, true);
+    assert!(port(OTHER).device_refuses() && !port(OTHER + 1).device_refuses());
+    crate::store::vm::unregister_tracker(OTHER);
+    let alone = |refused| PlannerError::Hog {
+        need: 2,
+        held: 1,
+        total: 2,
+        refused,
+    };
+    assert_eq!(alone(true).code(), Some("tiers_full"));
+    assert_eq!(alone(false).code(), Some("never_fits"));
+}
+
 /// An engine of its own whose shard placed `held` chunks for one process, the
 /// rest of its `state` free.
 struct Alone {

@@ -56,6 +56,9 @@ pub enum PlannerError {
         need: u32,
         held: u32,
         total: u32,
+        /// Its engine's device refuses the pool memory another program
+        /// holds: asked again once that is let go, the need may fit.
+        refused: bool,
     },
     Starved {
         need: u32,
@@ -71,6 +74,8 @@ pub enum PlannerError {
         need: RsUnits,
         held: RsUnits,
         total: RsUnits,
+        /// As [`PlannerError::Hog`]'s.
+        refused: bool,
     },
     /// A waiter whose need could never fit the device pool, even with
     /// nothing else resident: its kv pages and the pages that free the runs
@@ -138,11 +143,7 @@ impl PlannerError {
             PlannerError::AdmissionRefused { .. } => Some(ADMISSION_REFUSED),
             PlannerError::TiersFull { .. } => Some(TIERS_FULL),
             PlannerError::Starved { .. } => Some(STARVED),
-            // Another program holds memory the pool was stated: asked again
-            // once it lets go, the need may fit.
-            PlannerError::Hog { .. } | PlannerError::RsHog { .. }
-                if crate::store::vm::device_refuses() =>
-            {
+            PlannerError::Hog { refused: true, .. } | PlannerError::RsHog { refused: true, .. } => {
                 Some(TIERS_FULL)
             }
             PlannerError::Impossible { .. }
@@ -233,6 +234,15 @@ pub fn told(text: String) -> String {
     }
 }
 
+/// What an ask refused while its device refuses the pool memory is told.
+fn let_go(refused: bool) -> &'static str {
+    if refused {
+        "; the device refuses the pool memory another program holds: try again once that is let go"
+    } else {
+        ""
+    }
+}
+
 impl std::fmt::Display for PlannerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -245,16 +255,16 @@ impl std::fmt::Display for PlannerError {
                 "allocation of {need} kv pages can never fit: {}",
                 room.describe(*need)
             ),
-            PlannerError::Hog { need, held, total } => write!(
+            PlannerError::Hog {
+                need,
+                held,
+                total,
+                refused,
+            } => write!(
                 f,
                 "KV pool exhausted by this process alone: it holds {held} pages and asks \
                  {need} more of a {total}-page pool — no eviction of others can cover it{}",
-                if crate::store::vm::device_refuses() {
-                    "; the device refuses the pool memory another program holds: try again once \
-                     that is let go"
-                } else {
-                    ""
-                }
+                let_go(*refused)
             ),
             PlannerError::Starved {
                 cause: cause @ StarveCause::CannotFreeRoom,
@@ -281,10 +291,16 @@ impl std::fmt::Display for PlannerError {
                     cause.describe(),
                 ),
             },
-            PlannerError::RsHog { need, held, total } => write!(
+            PlannerError::RsHog {
+                need,
+                held,
+                total,
+                refused,
+            } => write!(
                 f,
                 "recurrent pools exhausted by this process alone: it holds {held} and asks \
-                 {need} more of {total}, and no move of others can cover it"
+                 {need} more of {total}, and no move of others can cover it{}",
+                let_go(*refused)
             ),
             PlannerError::RunPastPool { run, longest } => write!(
                 f,

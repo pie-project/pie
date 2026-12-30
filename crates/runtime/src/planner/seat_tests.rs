@@ -173,7 +173,7 @@ async fn a_fork_the_pool_can_never_copy_is_refused_by_name() {
         assert!(
             matches!(
                 error,
-                PlannerError::RsHog { need, held, total }
+                PlannerError::RsHog { need, held, total, .. }
                     if need.slots == 1 && held.slots == 1 && total.slots == 1
             ),
             "{error}"

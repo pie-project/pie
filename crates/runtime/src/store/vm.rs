@@ -950,6 +950,12 @@ impl VmTracker {
         self.ask_again.lock().unwrap().out = false;
     }
 
+    /// Whether the pool ends short of what it was stated because the device
+    /// refused it a segment ([`engine::CapacityUpdate::refused_at`]).
+    pub fn device_refuses(&self) -> bool {
+        self.ask_again.lock().unwrap().refused_at.is_some()
+    }
+
     /// Whether the device was asked and has not answered.
     pub fn asking(&self) -> bool {
         self.ask_again.lock().unwrap().out
@@ -1611,13 +1617,6 @@ pub fn apply_vm_pins(
         return Ok(());
     };
     t.apply_vm_pins(engine, ops)
-}
-
-/// Whether an engine's pool ends short of what it was stated because its
-/// device refused it a segment ([`engine::CapacityUpdate::refused_at`]).
-pub(crate) fn device_refuses() -> bool {
-    (trackers().read().unwrap().values())
-        .any(|tracker| tracker.ask_again.lock().unwrap().refused_at.is_some())
 }
 
 pub fn look_at_budget(engine_idx: usize, engine: &mut ShardGroup) -> Result<()> {

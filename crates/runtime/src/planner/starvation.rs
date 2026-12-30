@@ -178,7 +178,13 @@ impl ResidencyPlanner {
         }
         let held = self.device_pages_held(pid);
         let total = held.saturating_add(free);
-        let hog = PlannerError::Hog { need, held, total };
+        let refused = self.port.device_refuses();
+        let hog = PlannerError::Hog {
+            need,
+            held,
+            total,
+            refused,
+        };
         if !self.end_process(pid, hog, None) {
             return false;
         }
@@ -474,7 +480,12 @@ impl ResidencyPlanner {
             if outcome.is_some() {
                 return None;
             }
-            *outcome = Some(Err(PlannerError::RsHog { need, held, total }));
+            *outcome = Some(Err(PlannerError::RsHog {
+                need,
+                held,
+                total,
+                refused: self.port.device_refuses(),
+            }));
             Some(notify.clone())
         });
         if let Some(notify) = notify {
@@ -791,7 +802,12 @@ impl ResidencyPlanner {
                 return None;
             }
             *outcome = Some(Err(if hog {
-                PlannerError::Hog { need, held, total }
+                PlannerError::Hog {
+                    need,
+                    held,
+                    total,
+                    refused: self.port.device_refuses(),
+                }
             } else {
                 PlannerError::PastDevice {
                     need: total.saturating_add(past),

@@ -776,6 +776,11 @@ pub trait PoolPort: Send + Sync + 'static {
     fn asking(&self) -> bool {
         false
     }
+    /// Whether the pool ends short of what it was stated because this
+    /// engine's device refused it a segment.
+    fn device_refuses(&self) -> bool {
+        false
+    }
     /// Asks it for the room of a need short of `room` whole chunks, `kv`
     /// pages and `rs`, and calls `then` once it answered.
     fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
@@ -1275,6 +1280,10 @@ impl PoolPort for RegistryPool {
 
     fn asking(&self) -> bool {
         crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.asking())
+    }
+
+    fn device_refuses(&self) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.device_refuses())
     }
 
     fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
