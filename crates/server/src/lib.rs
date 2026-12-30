@@ -99,6 +99,7 @@ pub mod weights;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::device_ended;
+pub use engine::starting::EMBEDDED_LOG;
 pub use shard::group::DRAIN_GRACE;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shard::group::{FatalFaultGuard, on_fatal_shard_fault};

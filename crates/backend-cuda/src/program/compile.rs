@@ -1133,6 +1133,14 @@ impl Cache {
         let missing: Vec<usize> = (0..wanted.len())
             .filter(|&at| cubins[at].is_none())
             .collect();
+        if !missing.is_empty() {
+            tracing::info!(
+                target: engine::starting::TARGET,
+                "compiling {} regions of the standard samplers for this device: a first start \
+                 takes a minute or more over them, later ones read them back",
+                missing.len()
+            );
+        }
         let compiled = ahead(&wanted, &missing, &architecture)?;
         for (at, cubin) in missing.into_iter().zip(compiled) {
             let (key, _, region_index) = &wanted[at];

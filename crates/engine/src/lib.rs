@@ -39,6 +39,7 @@ pub mod rs;
 pub mod runahead;
 pub mod shapes;
 pub mod silence;
+pub mod starting;
 pub mod transfer;
 pub mod wire;
 pub mod writes;

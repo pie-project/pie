@@ -55,6 +55,7 @@ pub(crate) fn load(root: &Root, instantiation: &str, ordinal: i32) -> Result<Res
     let (image, mangled, compiled) = match read_disk(key) {
         Some(hit) => (hit.0, hit.1, false),
         None => {
+            engine::starting::compiling(arch);
             let built = hiprtc::compile_text(&hiprtc::Job {
                 name: root.name,
                 source: root.text.to_owned(),
@@ -63,7 +64,7 @@ pub(crate) fn load(root: &Root, instantiation: &str, ordinal: i32) -> Result<Res
                 wanted: std::slice::from_ref(&instantiation.to_owned()),
             })?;
             if !built.log.trim().is_empty() {
-                tracing::warn!(
+                tracing::info!(
                     root = root.name,
                     instantiation,
                     arch,

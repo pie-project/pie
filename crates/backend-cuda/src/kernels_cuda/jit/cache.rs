@@ -72,6 +72,7 @@ pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> 
     let (cubin, mangled, compiled) = match read_disk(key) {
         Some(hit) => (hit.0, hit.1, false),
         None => {
+            engine::starting::compiling(arch);
             let built = nvrtc::compile_text(&nvrtc::Job {
                 name: root.name,
                 source: root.text.to_owned(),
@@ -82,7 +83,7 @@ pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> 
                 wanted: std::slice::from_ref(&instantiation.to_owned()),
             })?;
             if !built.log.trim().is_empty() {
-                tracing::warn!(
+                tracing::info!(
                     root = root.name,
                     instantiation,
                     arch,
@@ -227,6 +228,7 @@ pub(crate) fn prepare_family(
     }
 
     if !misses.is_empty() {
+        engine::starting::compiling(arch);
         let wanted: Vec<String> = misses
             .iter()
             .map(|(_, inst, _)| (*inst).to_owned())
@@ -241,7 +243,7 @@ pub(crate) fn prepare_family(
             wanted: &wanted,
         })?;
         if !built.log.trim().is_empty() {
-            tracing::warn!(
+            tracing::info!(
                 root = root.name,
                 count = wanted.len(),
                 arch,
