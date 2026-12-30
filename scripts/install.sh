@@ -141,25 +141,6 @@ fi
 # runtime by NVRTC, so one CUDA build per architecture (glibc 2.28 floor)
 # serves every compute capability.
 asset_for() {
-  if [[ "$PIE_VERSION" =~ ^0\.3\. ]]; then
-    case "$os/$arch/$1" in
-      linux/x86_64/portable)            echo "pie-x86_64-manylinux_2_28.tar.gz" ;;
-      linux/aarch64/portable)           echo "pie-aarch64-manylinux_2_28.tar.gz" ;;
-      darwin/aarch64/portable)          echo "pie-aarch64-darwin.tar.gz" ;;
-      linux/x86_64/cuda12.6 \
-      | linux/x86_64/cuda12.8 \
-      | linux/x86_64/cuda13.0 \
-      | linux/x86_64/portable-cuda12.6 \
-      | linux/x86_64/portable-cuda12.8 \
-      | linux/x86_64/portable-cuda13.0)
-        echo "pie-x86_64-linux-${1}.tar.gz" ;;
-      linux/aarch64/cuda*)
-        echo "pie-aarch64-manylinux_2_28.tar.gz" ;;
-      *) return 1 ;;
-    esac
-    return 0
-  fi
-
   case "$os/$arch/$1" in
     darwin/aarch64/metal)             echo "pie-aarch64-macos-metal.tar.gz" ;;
     darwin/aarch64/wgpu)              echo "pie-aarch64-macos-wgpu.tar.gz" ;;
