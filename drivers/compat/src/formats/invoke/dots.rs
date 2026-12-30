@@ -4,7 +4,8 @@
 use crate::{ChatRequest, Message, Part, Role, Thinking};
 use inferlet::pieces::{Pieces, Span};
 
-use super::calls::{Shape, arguments, definition, spelled};
+use super::calls::{Shape, definition, spelled};
+use crate::tools::schema::arguments;
 
 pub const CALLS: &str = "<dots_function_call>";
 pub const SHAPE: Shape = Shape {

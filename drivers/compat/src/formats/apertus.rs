@@ -5,7 +5,7 @@
 //! differ in the tokens' names and in little else ([`Variant`]).
 
 use crate::args::Args;
-use crate::tools::xml::tojson;
+use crate::tools::schema::{tojson, truthy};
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -246,18 +246,6 @@ fn calls(text: &str) -> Option<CallList> {
             (call.next().is_none() && arguments.is_object()).then(|| (name, arguments.to_string()))
         })
         .collect()
-}
-
-/// What Jinja takes for true, of a schema's fields.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
 }
 
 /// A value as Python's `str` puts it into the template's text.

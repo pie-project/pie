@@ -5,6 +5,7 @@
 //! kept. Cascade 3 keeps it all, and has the results in a turn of their own.
 
 use crate::args::Args;
+use crate::tools::schema::{admits, arguments, tojson};
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
 use inferlet::pieces::{Mark, Pieces, answer};
 use serde_json::{Map, Value};
@@ -297,19 +298,6 @@ tool-name ::= {names}"#
     }
 }
 
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from between its `<tool_call>` tokens, each
 /// value the text the model wrote ([`typed`] reads it); none where it is no
 /// call.
@@ -359,20 +347,6 @@ fn read(text: &str, schema: &Value) -> Option<Value> {
         "None" | "null" if admits(schema, "null") => Some(Value::Null),
         _ if admits(schema, "string") => None,
         _ => serde_json::from_str(text).ok(),
-    }
-}
-
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
     }
 }
 
@@ -455,25 +429,6 @@ fn string(value: &Value) -> String {
                 .collect();
             format!("{{{}}}", fields.join(", "))
         }
-    }
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
     }
 }
 

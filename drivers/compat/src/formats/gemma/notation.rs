@@ -6,6 +6,7 @@ use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
 use super::QUOTE;
+use crate::tools::schema::truthy;
 
 /// `tool` (an OpenAI function, as JSON) as the system turn declares it.
 pub fn declaration(p: &mut Pieces, tool: &str) -> Result<(), String> {
@@ -296,18 +297,6 @@ fn sorted(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut items: Vec<_> = map.iter().collect();
     items.sort_by_key(|(key, _)| key.to_lowercase());
     items
-}
-
-/// Whether Python takes it for true.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
 }
 
 /// `v` printed in capitals, nothing where there is none.

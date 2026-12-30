@@ -6,6 +6,7 @@
 //! lines and results one after another in one turn.
 
 use crate::args::Args;
+use crate::tools::schema::{admits, arguments, tojson};
 use crate::formats::chatml::{coder_tool, coder_value};
 use crate::{ChatRequest, Role, Thinking};
 use inferlet::pieces::Pieces;
@@ -209,19 +210,6 @@ tool-name ::= {names}"#
     }
 }
 
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from between its `<tool_call>` tokens, each
 /// value the text the model wrote ([`typed`] reads it); none where it is no
 /// call.
@@ -263,43 +251,10 @@ pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
     Value::Object(arguments).to_string()
 }
 
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
 /// Whether `text` is a string to its schema: one that allows strings, and
 /// not the `null` of one that allows that too.
 fn is_string(text: &str, schema: &Value) -> bool {
     admits(schema, "string") && !(text == "null" && admits(schema, "null"))
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
 }
 
 impl crate::tagged::Family for Variant {

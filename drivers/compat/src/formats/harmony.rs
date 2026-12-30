@@ -7,6 +7,7 @@
 pub mod demux;
 pub mod forced;
 
+use crate::tools::schema::{tojson, truthy};
 use crate::{ChatRequest, Effort, Message, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
@@ -347,40 +348,9 @@ fn filled(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     value.as_object().filter(|map| !map.is_empty())
 }
 
-/// What Jinja takes for true.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
 /// A string as it is, and any other value as JSON.
 fn plain_text(value: &Value) -> String {
     value.as_str().map_or_else(|| tojson(value), str::to_string)
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
 }
 
 #[cfg(test)]

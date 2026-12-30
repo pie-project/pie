@@ -5,6 +5,7 @@
 //! JSON between two control tokens, and each result a turn of its own in the
 //! order of the calls.
 
+use crate::tools::schema::arguments;
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
@@ -189,19 +190,6 @@ fn declared(tools: &[String]) -> Result<String, String> {
         }}));
     }
     Ok(Value::Array(definitions).to_string())
-}
-
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
 }
 
 /// How an answer's calls are read: the first of them ends its content.

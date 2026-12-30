@@ -8,7 +8,7 @@
 pub mod demux;
 
 use crate::args::Args;
-use crate::formats::deepseek::tojson;
+use crate::tools::schema::tojson;
 use crate::{ChatRequest, Effort, Message, Role};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value, json};
