@@ -263,7 +263,6 @@ fn lower_plan(stage: &CompiledStage) -> LaunchStagePlan {
             .collect(),
         channel_bindings: normalized.channel_bindings.clone(),
         names: normalized.names.clone(),
-        singleton: lower_partition(stage, &stage.singleton),
         fused: lower_partition(stage, &stage.fused),
         used_extents: grouped.used_extents,
         channel_rules: grouped.channel_rules,

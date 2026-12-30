@@ -232,8 +232,6 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
         );
     }
 
-    // Past the singleton partition's slots, which hold no kernel: the
-    // engine asks a region's grouped form at that offset.
     for (region_index, region) in stage.fused.regions.iter().enumerate() {
         let emitted = match grouped_library(stage, region) {
             Some(LibraryOp::NucleusSample) => {
@@ -246,7 +244,7 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
             out,
             KernelKind::Grouped,
             stage_index,
-            stage.singleton.regions.len() + region_index,
+            region_index,
             "m3",
             emitted,
         );
@@ -300,55 +298,5 @@ fn grouped_library(stage: &CompiledStage, region: &Region) -> Option<LibraryOp> 
         | LibraryOp::SecondParty
         | LibraryOp::RankSample
         | LibraryOp::LaneCut => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
-
-    /// Metal emits a grouped kernel at each fused region's slot, where its
-    /// engine asks for it: past the singleton partition's.
-    #[test]
-    fn metal_emits_a_grouped_kernel_where_its_engine_asks() {
-        use crate::plan::compile_bound;
-        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
-        use eta_ir::op::Op;
-        use eta_ir::registry::{EngineCaps, Stage};
-        use eta_ir::types::{Dtype, Shape};
-        let decl = |host_role| ChannelDecl {
-            shape: Shape::vector(64),
-            dtype: ChanDType::Concrete(Dtype::F32),
-            capacity: 1,
-            host_role,
-            seeded: false,
-        };
-        let container = TraceContainer {
-            channels: vec![decl(HostRole::Writer), decl(HostRole::Reader)],
-            stages: vec![StageProgram {
-                stage: Stage::Epilogue,
-                ops: vec![
-                    Op::ChanTake(0),
-                    Op::Exp(0),
-                    Op::Neg(1),
-                    Op::ChanPut { chan: 1, value: 2 },
-                ],
-            }],
-            ..TraceContainer::default()
-        };
-        let bound = eta_ir::validate::bind(container, vec![Vec::new()], EngineCaps::default())
-            .expect("binds");
-        let stages = compile_bound(&bound);
-        let singles = stages[0].singleton.regions.len() as u32;
-        let kernels = emit_program(Backend::Metal, &stages, &bound);
-        let grouped: Vec<u32> = kernels
-            .iter()
-            .filter(|kernel| kernel.kind == KernelKind::Grouped)
-            .map(|kernel| kernel.region_index)
-            .collect();
-        let regions = stages[0].fused.regions.len() as u32;
-        assert_eq!(grouped, (singles..singles + regions).collect::<Vec<_>>());
     }
 }

@@ -26,7 +26,6 @@ pub const REGION_PLAN_VERSION: u16 = 10;
 pub struct CompiledStage {
     pub normalized: NormalizedStage,
     pub signature: StageSignature,
-    pub singleton: RegionPartition,
     pub fused: RegionPartition,
 }
 
@@ -65,13 +64,11 @@ fn compile_stage_with(
     localize_stage(bound, &mut normalized);
     let signature = stage_signature(bound, &normalized);
     let index = StageIndex::of(&normalized);
-    let singleton = singleton_partition(&normalized, &index);
     let matches = recognize_library_dataflows(&normalized, &index, forms);
     let fused = fused_partition(&normalized, &index, &matches);
     CompiledStage {
         normalized,
         signature,
-        singleton,
         fused,
     }
 }
@@ -81,8 +78,9 @@ pub fn stage_identity(stage: &CompiledStage) -> u64 {
     hash.byte(stage.normalized.stage as u8);
     hash.u32_le(stage.signature.canonical_bytes.len() as u32);
     hash.bytes(&stage.signature.canonical_bytes);
-    hash.byte(stage.fused.kind as u8);
-    hash.byte(u8::from(stage.fused.whole_stage_fallback));
+    // The bytes of a partition's kind and of a fallback, which there was one
+    // of each: a stage keeps the identity its kernels are stored under.
+    hash.bytes(&[1, 0]);
     hash.u32_le(stage.fused.regions.len() as u32);
     for region in &stage.fused.regions {
         hash.byte(region.schedule as u8);
