@@ -142,6 +142,7 @@ async fn run_chat_turn(
     let mut reply = String::new();
     let mut printed_any = false;
     let mut thinking = false;
+    let mut stopped = false;
     let mut say = |text: &str, reply: Option<&mut String>| {
         if let Some(reply) = reply {
             reply.push_str(text);
@@ -181,7 +182,11 @@ async fn run_chat_turn(
                             continue;
                         };
                         let choices = parsed.get("choices").and_then(serde_json::Value::as_array);
-                        for delta in choices.into_iter().flatten().filter_map(|c| c.get("delta")) {
+                        for choice in choices.into_iter().flatten() {
+                            stopped |= choice["finish_reason"] == "length";
+                            let Some(delta) = choice.get("delta") else {
+                                continue;
+                            };
                             if let Some(text) = delta
                                 .get("reasoning_content")
                                 .and_then(serde_json::Value::as_str)
@@ -207,6 +212,12 @@ async fn run_chat_turn(
             Some(Served::End) if status < 400 => {
                 if printed_any {
                     println!();
+                }
+                if stopped {
+                    eprintln!(
+                        "the answer was cut short: it has {max_tokens} tokens at most \
+                         (--max-tokens), fewer where the model's context is full"
+                    );
                 }
                 return Ok((reply, ExitCode::SUCCESS));
             }
