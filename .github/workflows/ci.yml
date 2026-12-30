@@ -184,10 +184,6 @@ jobs:
           cargo nextest run -p backend-cuda --lib \
             -E 'test(/::(a_limit_raised_at_the_same_count_backs_the_rest|a_pool_stated_past_its_fit_backs_its_first_segment_whole|a_runtimeless_build_opens_no_lanes)$/)'
           cargo check -p backend-cuda --tests
-      # Its ROCm half needs no toolkit and no card either: every program the
-      # repository ships is walked against ROCm's kernels and folds.
-      - name: cargo test (backend-cuda, rocm feature)
-        run: cargo nextest run -p backend-cuda --no-default-features --features rocm --lib --no-fail-fast
       # The kernels' manifests against the modules slangc builds, which the
       # workspace's own build of the crate has none of.
       - name: cargo test (backend-gpu, its shaders built)
@@ -199,6 +195,23 @@ jobs:
           python3 scripts/feature-forward-audit.py
           python3 scripts/workflow-ref-audit.py
           python3 scripts/kernel-lint.py
+
+  # It needs no toolkit and no card: every program the repository ships is
+  # walked against ROCm's kernels and folds.
+  rocm:
+    name: "backend-cuda: library tests for ROCm"
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          cache-key: ${{ runner.os }}-rocm
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run -p backend-cuda --no-default-features --features rocm --lib --no-fail-fast
 
   pie-no-engine:
     name: "pie: no engine (${{ matrix.os }})"
