@@ -109,6 +109,7 @@ mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_shifted_body_admits_the_split_that_moved;
 #[cfg(feature = "cuda")]
 mod a_short_conv_answers_the_host_reference;
+mod a_slot_comes_back_from_the_tiers_as_it_left;
 mod a_slot_written_before_the_first_fire_lies_where_its_ref_says;
 mod a_small_ring_table_copies_what_a_large_one_does;
 mod a_star_piepack_loads_without_rebuilding_rust;

@@ -20,7 +20,7 @@ const STATE_ROW: &str = "state";
 const TAPS: u32 = 4;
 
 /// One attention layer, and a convolution over the rows a lane's state holds.
-struct Micro;
+pub struct Micro;
 
 impl ForwardHybrid for Micro {
     fn states(&self) -> StateRows {
