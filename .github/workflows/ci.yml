@@ -176,12 +176,13 @@ jobs:
           LD_LIBRARY_PATH=target/debug target/pie-c-smoke
       # Both halves of backend-cuda build without a toolkit: cudarc loads the
       # driver at run time and the device tests skip without a card. Without
-      # the feature only the library's own tests differ (the runtimeless
-      # paths); the integration tests are the same, so they only compile.
+      # the feature only the runtimeless paths differ: their three tests run,
+      # and the integration tests only compile.
       - name: cargo test (backend-cuda, with and without the cuda feature)
         run: |
           cargo nextest run -p backend-cuda --features cuda --no-fail-fast
-          cargo nextest run -p backend-cuda --lib
+          cargo nextest run -p backend-cuda --lib \
+            -E 'test(/::(a_limit_raised_at_the_same_count_backs_the_rest|a_pool_stated_past_its_fit_backs_its_first_segment_whole|a_runtimeless_build_opens_no_lanes)$/)'
           cargo check -p backend-cuda --tests
       # The kernels' manifests against the modules slangc builds, which the
       # workspace's own build of the crate has none of.
@@ -562,6 +563,8 @@ jobs:
     # `pie` run optimized, as the workspace's do.
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      # The card is there: a test that finds none fails, it does not skip.
+      PIE_REQUIRE_GATES: "1"
     steps:
       - uses: actions/checkout@v7
       - run: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv && df -h /workspace
