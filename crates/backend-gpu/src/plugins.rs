@@ -1654,6 +1654,21 @@ mod tests {
         }
     }
 
+    /// A tab evaluates no `configure`, so a kernel whose cover never declines
+    /// is one `dispatch/custom.rs` fires itself: the values inside such a cover
+    /// have no slot for the ops alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tab_fires_every_kernel_that_never_declines() {
+        let fired = include_str!("dispatch/custom.rs");
+        let unfired: Vec<&str> = (poem_compiler::kernels::builtin_specs("wgpu").iter())
+            .filter(|spec| spec.unconditional && spec.symbol.starts_with("fused."))
+            .map(|spec| spec.symbol.as_str())
+            .filter(|symbol| !fired.contains(&format!("\"{symbol}\"")))
+            .collect();
+        assert!(unfired.is_empty(), "{unfired:?}");
+    }
+
     /// The kernels a catalog declares for their pattern alone, each declining
     /// every call: the op reads a bank the weight cache streams, which a
     /// launch would bind as a plane, so the engine's dispatch fires it through

@@ -147,6 +147,44 @@ pub fn mul_scalar(ctx: &Ctx<'_>, s: f32, x: impl Into<Placed>) -> Result<(), Err
     )
 }
 
+/// `y = x * s`, or where `silu` `y = silu(x * s)`, `s` as stated.
+pub fn stated(
+    ctx: &Ctx<'_>,
+    s: f32,
+    silu: bool,
+    x: impl Into<Placed>,
+    y: impl Into<Placed>,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    let (x, y): (Placed, Placed) = (x.into(), y.into());
+    if x.dtype != y.dtype {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, y.dtype)));
+    }
+    let entry = if silu {
+        dtype_dispatch!(OP, x.dtype, {
+            Bf16 => "elemwise_pointwise_silu_scaled_stated_bf16",
+            F32 => "elemwise_pointwise_silu_scaled_stated_f32",
+        })
+    } else {
+        dtype_dispatch!(OP, x.dtype, {
+            Bf16 => "elemwise_pointwise_mul_scalar_stated_bf16",
+            F32 => "elemwise_pointwise_mul_scalar_stated_f32",
+        })
+    };
+    let (n, grid) = flat(OP, y.of)?;
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            s.arg(),
+            n.arg(),
+            x.at.arg(),
+            y.at.arg(),
+        ],
+    )
+}
+
 /// `x *= s[0]`.
 pub fn scale(ctx: &Ctx<'_>, s: impl Into<Placed>, x: impl Into<Placed>) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
