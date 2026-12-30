@@ -9,7 +9,6 @@ pub mod chunk;
 pub mod compiled;
 pub mod copy;
 pub mod costs;
-pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod frames;

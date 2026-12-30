@@ -452,36 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn pure_cse_deduplicates_redundant_casts() {
-        let mut trace = weight_unpack_trace(false, true);
-        // Duplicate node 0 (same cast of v0 -> v4) and add an output reading v4.
-        trace.values.push(ValueDecl {
-            def: Def::Op(2),
-            ty: Ty::Tensor {
-                shape: vec![Dim::Const(1024), Dim::Const(256)],
-                dtype: Dtype::F32,
-            },
-        });
-        trace.nodes.push(Node {
-            op: Operation::Elemwise(Elemwise::Cast {
-                x: ValueId(0),
-                y: ValueId(4),
-            }),
-            guard: Guard::Always,
-        });
-        trace.outputs.push(poem_ir::Output {
-            name: "dup".into(),
-            value: ValueId(4),
-            grid: None,
-            planes: Vec::new(),
-        });
-        let removed = crate::cse::pure_cse(&mut trace);
-        assert_eq!(removed, 1);
-        assert_eq!(trace.nodes.len(), 2);
-        assert_eq!(trace.outputs[0].value, ValueId(1));
-    }
-
-    #[test]
     fn safety_gates_reject_declinable_critical_covers() {
         let mut trace = weight_unpack_trace(true, false);
         trace.nodes[0].op = Operation::Collective(poem_ir::Collective::AllReduce {
