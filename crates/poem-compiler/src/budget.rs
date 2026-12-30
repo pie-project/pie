@@ -105,6 +105,41 @@ impl PatchLadder {
         }
     }
 
+    /// The ladder `trace` loads at when it reads a patch axis: `max_patches`
+    /// as stated, or as many as `max_tokens` up to 4096, and never fewer than
+    /// the program states a fire's pictures carry. Rungs double from
+    /// [`PATCH_LATTICE_FLOOR`].
+    #[must_use]
+    pub fn of(
+        trace: &poem_ir::Trace,
+        max_patches: Option<u32>,
+        max_images: Option<u32>,
+        max_tokens: u32,
+    ) -> Option<PatchLadder> {
+        const DERIVED_CEILING: u32 = 4096;
+        let reads = trace.values.iter().any(|decl| {
+            matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
+                if shape.first().and_then(|dim| dim.axis()) == Some(crate::RowAxis::Patches))
+        });
+        reads.then(|| {
+            let derived = || {
+                let stated = trace.stated_patches().unwrap_or(0);
+                max_tokens.min(DERIVED_CEILING).max(stated)
+            };
+            let most = max_patches.unwrap_or_else(derived).max(PATCH_LATTICE_FLOOR);
+            let mut buckets: Vec<u32> =
+                std::iter::successors(Some(PATCH_LATTICE_FLOOR), |r| Some(r.saturating_mul(2)))
+                    .take_while(|&rung| rung < most)
+                    .collect();
+            buckets.push(most);
+            PatchLadder {
+                max_patches: most,
+                buckets,
+                max_images: max_images.unwrap_or(most / PATCH_LATTICE_FLOOR).max(1),
+            }
+        })
+    }
+
     #[must_use]
     pub fn ladder(&self) -> Ladder<'_> {
         Ladder {

@@ -27,13 +27,7 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>, (lanes, tokens): (u32
     let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
     // A tower's patches at the ladder a load lays for them, as a load of
     // this budget does: the dry shell sizes every axis the trace declares.
-    let patches = backend_xla::api::patch_ladder(
-        &trace,
-        &engine::load::Budgets {
-            max_tokens: tokens,
-            ..engine::load::Budgets::default()
-        },
-    );
+    let patches = poem_compiler::PatchLadder::of(&trace, None, None, tokens);
     crate::common::dry(
         trace,
         Budget {

@@ -34,7 +34,7 @@ use engine::load::{Budgets as LoadBudgets, Checkpoint, LoadFacts, LoadRequest, L
 use engine::program::{BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
 use engine::transfer::{DeviceReach, KvCopy, MemoryDomain};
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
-use poem_compiler::{Budget, PATCH_LATTICE_FLOOR, PatchLadder};
+use poem_compiler::{Budget, PatchLadder};
 use poem_ir::Trace;
 
 use crate::error::Fault;
@@ -298,39 +298,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
-}
-
-#[must_use]
-pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder> {
-    const DERIVED_PATCH_CEILING: u32 = 4096;
-
-    let declares_patches = trace.values.iter().any(|decl| {
-        matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
-            if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Patches))
-    });
-    if !declares_patches {
-        return None;
-    }
-
-    let max_patches = budgets
-        .max_patches
-        .unwrap_or_else(|| budgets.max_tokens.min(DERIVED_PATCH_CEILING))
-        .max(PATCH_LATTICE_FLOOR);
-    let mut buckets = Vec::new();
-    let mut rung = PATCH_LATTICE_FLOOR;
-    while rung < max_patches {
-        buckets.push(rung);
-        rung = rung.saturating_mul(2);
-    }
-    buckets.push(max_patches);
-    Some(PatchLadder {
-        max_images: budgets
-            .max_images
-            .unwrap_or(max_patches / PATCH_LATTICE_FLOOR)
-            .max(1),
-        max_patches,
-        buckets,
-    })
 }
 
 fn patch_bytes(
@@ -631,7 +598,12 @@ impl Engine for Xla {
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
-        let patches = patch_ladder(&trace, &budgets);
+        let patches = PatchLadder::of(
+            &trace,
+            budgets.max_patches,
+            budgets.max_images,
+            budgets.max_tokens,
+        );
         let voxels = poem_compiler::VoxelLadder::of(
             &trace,
             budgets.max_voxels,
