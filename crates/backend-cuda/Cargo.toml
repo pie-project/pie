@@ -16,7 +16,6 @@ path = "src/lib.rs"
 dtype = { package = "pie-dtype", path = "../dtype" }
 state = { path = "../state" }
 blake3 = "1"
-memmap2 = "0.9"
 toml = "1.1"
 tracing = "0.1"
 libc = "0.2"

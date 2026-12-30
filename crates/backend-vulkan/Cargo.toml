@@ -13,7 +13,6 @@ name = "backend_vulkan"
 path = "src/lib.rs"
 
 [dependencies]
-memmap2 = "0.9"
 
 toml = "1.1"
 
@@ -23,7 +22,6 @@ engine = { path = "../engine" }
 comm = { path = "../comm" }
 backend-gpu = { path = "../backend-gpu" }
 
-poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 profile = { package = "pie-profile", path = "../profile" }
 
@@ -59,6 +57,7 @@ backend-vulkan = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 backend-cpu = { path = "../backend-cpu" }
+poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 shard = { path = "../shard" }
 ztensor = { workspace = true }
 

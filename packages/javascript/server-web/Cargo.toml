@@ -30,14 +30,12 @@ wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasmtime-web = { path = "../../../crates/wasmtime-web" }
 wasm-bindgen = "0.2.128"
-wasm-bindgen-futures = "0.4.78"
 js-sys = "0.3.105"
 web-sys = { version = "0.3", features = ["console"] }
 console_error_panic_hook = "0.1"
 getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
-
 
 [features]
 

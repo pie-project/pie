@@ -13,7 +13,6 @@ name = "controller"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-
 [dependencies]
 units = { path = "../units" }
 fabric = { path = "../fabric" }
@@ -38,9 +37,6 @@ thiserror = "2.0.19"
 # The PLEX 1.1 policy host the cluster port embeds.
 policy = { path = "../policy", default-features = false, features = ["host"] }
 toml = "1.1"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # The link a gateway watches through, for the tests that count its answers.

@@ -25,9 +25,7 @@ cerebras = ["server/cerebras"]
 
 [dependencies]
 anyhow = "1.0"
-checkpoint = { path = "../../crates/checkpoint" }
 clap = { version = "4.6", features = ["derive"] }
-client = { package = "pie-client", path = "../../crates/client" }
 daemon = { path = "../../crates/daemon" }
 mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }

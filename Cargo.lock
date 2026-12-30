@@ -421,7 +421,6 @@ dependencies = [
  "poem-loop",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "tempfile",
  "toml",
  "tracing",
@@ -435,7 +434,6 @@ dependencies = [
  "checkpoint",
  "comm",
  "engine",
- "eta-compiler",
  "eta-exec",
  "pie-eta-ir",
  "pie-poem",
@@ -444,7 +442,6 @@ dependencies = [
  "pie-poem-ir",
  "poem-loop",
  "rayon",
- "serde_json",
  "shard",
  "state",
  "tracing",
@@ -468,7 +465,6 @@ dependencies = [
  "half",
  "libc",
  "libloading 0.9.0",
- "memmap2",
  "miniz_oxide 0.9.1",
  "pie-dtype",
  "pie-eta-dsl",
@@ -570,7 +566,6 @@ dependencies = [
  "eta-compiler",
  "eta-exec",
  "libc",
- "memmap2",
  "naga",
  "pie-eta-ir",
  "pie-poem",
@@ -1149,7 +1144,6 @@ dependencies = [
  "pie-client",
  "policy",
  "policy-testing",
- "rustix",
  "serde",
  "serde_json",
  "tarpc",
@@ -2255,7 +2249,6 @@ dependencies = [
  "ids",
  "pie-client",
  "serde",
- "serde_json",
  "state",
  "tarpc",
  "thiserror 2.0.21",
@@ -4378,7 +4371,6 @@ dependencies = [
  "futures",
  "pie-client",
  "rmp-serde",
- "serde",
  "serde_bytes",
  "serde_json",
  "tempfile",
@@ -4394,7 +4386,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "checkpoint",
- "daemon",
  "pie-poem",
  "pie-poem-compiler",
  "serde_json",
@@ -4425,7 +4416,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "wasmtime-web",
  "web-std",
  "web-sys",
@@ -4489,11 +4479,9 @@ name = "pie-doctor"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "checkpoint",
  "clap",
  "daemon",
  "mimalloc",
- "pie-client",
  "pie-poem-compiler",
  "pie-profile",
  "runtime",
@@ -4621,7 +4609,6 @@ dependencies = [
  "pie-dtype",
  "pie-poem-ir-macros",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4640,11 +4627,9 @@ dependencies = [
  "anyhow",
  "clap",
  "daemon",
- "ids",
  "mimalloc",
  "pool",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4700,7 +4685,6 @@ version = "0.7.0"
 dependencies = [
  "pyo3",
  "server",
- "toml",
  "tracing-subscriber",
 ]
 
@@ -4729,14 +4713,11 @@ dependencies = [
  "backend-cerebras",
  "backend-cpu",
  "checkpoint",
- "engine",
- "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]
@@ -4753,7 +4734,6 @@ dependencies = [
  "engine",
  "fabric",
  "gateway",
- "libc",
  "mimalloc",
  "pie-client",
  "pie-poem",
@@ -6243,7 +6223,6 @@ dependencies = [
  "ring",
  "rmp-serde",
  "rustls",
- "rustls-pki-types",
  "serde",
  "state",
  "tokio",
@@ -7051,7 +7030,6 @@ dependencies = [
  "spm_precompiled",
  "tokenizers",
  "unicode-normalization",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -7466,7 +7444,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tune"
 version = "0.7.0"
 dependencies = [
- "backend-cerebras",
  "backend-cuda",
  "backend-metal",
  "backend-vulkan",

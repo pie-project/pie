@@ -25,10 +25,6 @@ ztensor = { workspace = true }
 # An adapter's folder is read as PEFT writes it: the safetensors reader alone.
 ztensor-compat = { path = "../ztensor-compat", default-features = false, features = ["safetensors"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Finds what `share/pie` holds (`paths::share_dirs`).
-daemon = { path = "../daemon", default-features = false }
-
 [dev-dependencies]
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }

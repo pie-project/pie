@@ -3056,7 +3056,6 @@ dependencies = [
  "smallvec",
  "spm_precompiled",
  "unicode-normalization",
- "unicode-segmentation",
 ]
 
 [[package]]

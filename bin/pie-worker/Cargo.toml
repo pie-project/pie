@@ -59,8 +59,5 @@ tokenizer = { path = "../../crates/tokenizer" }
 transport = { path = "../../crates/transport", features = ["tcp"] }
 ztensor = { workspace = true }
 
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
-
 [lints]
 workspace = true
