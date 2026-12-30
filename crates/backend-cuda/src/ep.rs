@@ -630,16 +630,11 @@ pub fn wire_ipc_bootstrap(
     ))
 }
 
-pub mod rebalance;
-
 /// One MoE layer's placement on a rank's device: the table its dispatches
 /// read, and where in the rank's loads they add each local slot's rows.
 struct Layer {
     place: crate::kernels_cuda::collective::Placement,
     table: crate::device::Buffer,
-    /// The byte offset of the layer's `slots` u32 counters in
-    /// [`EpRank::loads`].
-    at: usize,
 }
 
 /// One plane of a routed bank on a rank: its `slots` slots, slot `s` the
@@ -662,10 +657,8 @@ pub struct EpRank {
     pub wires: Vec<Wire>,
     pub rank: u32,
     layers: std::collections::BTreeMap<u32, Layer>,
-    /// Every layer's loads, one span, so a rebalance reads them in one copy
-    /// into `mirror` and zeroes them in one memset.
-    loads: crate::device::Buffer,
-    mirror: crate::device::Pinned,
+    /// Every layer's loads, one span, which its dispatches add to.
+    _loads: crate::device::Buffer,
     banks: Banks,
     seats: Seats,
     seats_forked: Seats,
@@ -676,7 +669,7 @@ pub struct EpRank {
 
 impl EpRank {
     /// The uniform placement of each `(layer, experts, slots)` the trace
-    /// dispatches, its table sized for any later rebalance.
+    /// dispatches.
     pub fn new(wires: Vec<Wire>, rank: u32, layers: &[(u32, u32, u32)]) -> Result<EpRank> {
         let ranks = wires.len() as u32;
         let mut spans = std::collections::BTreeMap::new();
@@ -685,7 +678,6 @@ impl EpRank {
         }
         let bytes = spans.values().sum::<usize>();
         let loads = crate::device::Buffer::zeroed(bytes)?;
-        let mirror = crate::device::Pinned::mapped(bytes)?;
         let mut held = std::collections::BTreeMap::new();
         let mut at = 0;
         for &(layer, experts, slots) in layers {
@@ -707,15 +699,14 @@ impl EpRank {
                 slots,
                 loads: loads.ptr() + at as u64,
             };
-            held.insert(layer, Layer { place, table, at });
+            held.insert(layer, Layer { place, table });
             at += slots as usize * 4;
         }
         Ok(EpRank {
             wires,
             rank,
             layers: held,
-            loads,
-            mirror,
+            _loads: loads,
             banks: Banks::new(),
             seats: Seats::default(),
             seats_forked: Seats::default(),
@@ -748,7 +739,7 @@ impl EpRank {
         self.wire().quiet.meet()
     }
 
-    /// The routed banks this rank holds, by layer: what a rebalance copies.
+    /// The routed banks this rank holds, by layer.
     pub fn hold_banks(&mut self, banks: Banks) {
         self.banks = banks;
     }
@@ -772,31 +763,6 @@ impl EpRank {
                 layer.place.stride,
             )
         })
-    }
-
-    /// Enqueues on `stream` (of this rank's device) the copy of every
-    /// layer's loads into the host mirror, then their zeroing. The rank's
-    /// dispatches must have finished; [`EpRank::taken_loads`] reads the
-    /// mirror once `stream` has.
-    pub fn take_loads(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
-        let bytes = self.loads.bytes();
-        crate::device::alloc::copy_any(stream, self.mirror.host() as u64, self.loads.ptr(), bytes)?;
-        self.loads.zero_span_on(stream, 0, bytes)
-    }
-
-    /// Each layer's rows per local slot as the last [`EpRank::take_loads`]
-    /// left them in the mirror.
-    #[must_use]
-    pub fn taken_loads(&self) -> std::collections::BTreeMap<u32, Vec<u32>> {
-        (self.layers.iter())
-            .map(|(&l, layer)| {
-                let bytes = self.mirror.read(layer.at, layer.place.slots as usize * 4);
-                let loads = (bytes.as_chunks::<4>().0.iter())
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
-                (l, loads)
-            })
-            .collect()
     }
 
     /// Exports movable per-layer expert weight planes for [`comm::GpuExpertExchanger`].

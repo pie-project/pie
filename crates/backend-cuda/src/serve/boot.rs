@@ -113,16 +113,6 @@ pub struct Knobs {
     /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// its roofline rates and its decode products' kernels.
     pub measuring: engine::rates::Measuring,
-    /// An expert-parallel group's rebalance: every this many steps (none,
-    /// the engine's default, which is never; 0, never), over the loads of
-    /// the last `expert_load_window` steps (none: as many as it waits),
-    /// each rewriting at most `expert_rebalance_moves` slots a layer and
-    /// only for a peak lowered by `expert_rebalance_gain` of the mean (none:
-    /// [`engine::placement::Limits::DEFAULT`]'s).
-    pub expert_rebalance_steps: Option<u32>,
-    pub expert_load_window: Option<u32>,
-    pub expert_rebalance_moves: Option<u32>,
-    pub expert_rebalance_gain: Option<f64>,
     /// The bytes of local memory a kernel thread may spill, reserved for
     /// every thread the device holds at once before the load reads the
     /// card's room (`[engine] spill_per_thread`); none, only what the

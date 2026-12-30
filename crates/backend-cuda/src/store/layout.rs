@@ -709,8 +709,8 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
     let mut inputs = Vec::new();
     'params: for (at, param) in trace.params.iter().enumerate() {
         // An expert-parallel rank holds its own slot-major shard in device
-        // memory (`EpRank` / `Rebalancer` copy slots in place), never streamed
-        // through the single-rank host-tier expert cache.
+        // memory (`EpRank`), never streamed through the single-rank
+        // host-tier expert cache.
         if !matches!(classes[at], Residency::Expert(_))
             || param.shape.len() < 2
             || param.experts.is_some()

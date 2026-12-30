@@ -162,10 +162,6 @@ fn device_boot(
             .parse::<Diagnostics>()
             .map_err(|error| anyhow!("[engine] diagnostics: {error}"))?;
     }
-    knobs.expert_rebalance_steps = opts.expert_rebalance_steps;
-    knobs.expert_load_window = opts.expert_load_window;
-    knobs.expert_rebalance_moves = opts.expert_rebalance_moves;
-    knobs.expert_rebalance_gain = opts.expert_rebalance_gain;
     knobs.spill_per_thread = opts.spill_per_thread;
     // The count CUDA read once, at its first call, from the environment the
     // binary started it with: the shell reads no environment of its own.
