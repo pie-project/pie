@@ -539,18 +539,6 @@ pub fn try_overlay_user_dir(
                 };
                 format!("{}: {e:#}{none}", path.display())
             })?;
-        let named =
-            (user_pats.iter().map(|p| &p.symbol)).chain(user_specs.iter().map(|s| &s.symbol));
-        if let Some(gone) = named
-            .into_iter()
-            .find(|name| UNBOUND.contains(&name.as_str()))
-        {
-            return Err(format!(
-                "{}: `{gone}` is no kernel the engine binds any more: give the pattern and its \
-                 kernel a name of their own, and their slots are bound as the pattern declares them",
-                path.display()
-            ));
-        }
         for p in user_pats {
             let key = (p.symbol.clone(), p.form.clone());
             if let Some(&idx) = pat_idx.get(&key) {
@@ -587,19 +575,6 @@ pub fn try_overlay_user_dir(
         found => Err(found.join("; ")),
     }
 }
-
-/// Fused kernels the engine once bound by slots of its own choosing. A pack
-/// written for one would be bound by its pattern's slots instead, another
-/// order and other attributes, so its name is refused.
-#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-const UNBOUND: &[&str] = &[
-    "fused.rmsnorm_residual_add",
-    "fused.matmul_split_rows",
-    "fused.hc_norm_project",
-    "fused.pool_compress",
-    "fused.index_topk_rope",
-    "fused.mla_prefill_expanded",
-];
 
 /// What a kernel source's name ends in, as the build script finds them.
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
@@ -3052,25 +3027,6 @@ kernel(
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-    #[test]
-    fn a_pack_naming_a_kernel_no_longer_bound_is_refused_by_that_name() {
-        for name in UNBOUND {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(dir.path().join("cuda")).unwrap();
-            std::fs::write(
-                dir.path().join("cuda/own.poem"),
-                format!("kernel(\"{name}\", target = \"cuda\")\n"),
-            )
-            .unwrap();
-            let mut patterns = builtin_patterns("cuda").to_vec();
-            let mut specs = builtin_specs("cuda").to_vec();
-            let why = try_overlay_user_dir(dir.path(), "cuda", &mut patterns, &mut specs)
-                .expect_err("a kernel no longer bound");
-            assert!(why.contains(name), "{why}");
-        }
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
