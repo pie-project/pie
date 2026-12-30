@@ -1,60 +1,41 @@
-//! Layer-1 (`GenericLaunchSpec`: `.ptx`/`.cubin`/`.fatbin`) and Layer-2
-//! (`PieKernelVtable`: `.so` / static `rlib`) drop-in kernel runner for CUDA.
+//! The kernel packs a load serves: `.poem` manifests' `configure(call, dev)`
+//! plans, their sources compiled at load, launched on CUDA and ROCm.
 //!
-//! Architectural invariants enforced here:
-//! - Zero post-load allocations: all `CUmodule`s, `ZeroedSlab`s, and
-//!   deduplicated `shared_plan_key` step-plan slabs are allocated once at
-//!   `load()` inside [`LoadedPacks::load`].
-//! - Zero bidirectional coupling: kernels borrow engine handles (`stream`,
-//!   `cublaslt_handle`, `comm_view`, device metadata) strictly via [`PieBackendHandles`].
-//! - Capture-policing gate: `CaptureSafe` Layer-2 `.so` plugins are verified
-//!   at `load()` under `cudaStreamCaptureModeThreadLocal`, rejecting any
-//!   plugin that calls `cudaMalloc` or host-blocking ops inside `enqueue()`.
-//! - Internal CUDA Graph node patching: Layer-1 kernels using `offset_ptr` or
-//!   `live_rows` stay `CaptureSafe`; their `CUgraphNode` handles are recorded
-//!   during `Graph::capture` and patched via `cuGraphExecKernelNodeSetParams_v2`
-//!   before `cudaGraphLaunch`.
+//! - Nothing is compiled or allocated after the load: every module, zeroed
+//!   slab and step plan's slab is laid inside [`LoadedPacks::load`] and the
+//!   size-only walk after it.
+//! - A pass of a captured graph whose pointers or rows move with the fire has
+//!   its `CUgraphNode` recorded during `Graph::capture` and patched via
+//!   `cuGraphExecKernelNodeSetParams_v2` before each launch.
 
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+#[cfg(feature = "device")]
+use std::ffi::CString;
+use std::ffi::c_void;
+#[cfg(feature = "device")]
 use std::path::Path;
 
-use pie_kernel_abi::loader::{KernelPlugin, PluginRegistry};
-use pie_kernel_abi::{
-    PIE_TENSOR_FLAG_CONTIGUOUS, PIE_TENSOR_FLAG_MUTABLE, PieAttr, PieBackendHandles,
-    PieBackendKind, PieCommView, PieDtype, PieEnqueueCtx, PiePlanRequest, PiePlanResult,
-    PiePrepareCtx, PieStatus, PieTensorView,
-};
 use poem_exec::KernelError;
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+use poem_ir::Dtype;
 #[cfg(feature = "device")]
 use poem_ir::kernel::BlasGemmKind;
 use poem_ir::{
-    Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, CoverId, Dtype, ExecCapability,
-    GenericLaunchSpec, KernelImpl, KernelSpec, PatternSpec, PoemConfigureSpec, Realization, Trace,
+    Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, CoverId, KernelImpl, KernelSpec,
+    PatternSpec, PoemConfigureSpec, Realization, Trace,
 };
 #[cfg(feature = "device")]
 use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
-/// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
-fn blas_handle(ctx: &crate::kernels_cuda::Ctx, op: &'static str) -> *mut c_void {
-    #[cfg(not(feature = "rocm"))]
-    {
-        ctx.cublas(op).unwrap_or(core::ptr::null_mut())
-    }
-    #[cfg(feature = "rocm")]
-    {
-        ctx.blas(op).unwrap_or(core::ptr::null_mut())
-    }
-}
-
 use crate::device::Context;
-use crate::device::alloc::{Buffer, Pinned};
+#[cfg(feature = "device")]
+use crate::device::alloc::Buffer;
 use crate::error::{Fault, Result};
 use crate::run::Run;
 
-/// Static device metadata copied once at `load()` into [`PieBackendHandles`]
+/// Static device metadata copied once at `load()`
 /// and `DevSnapshot` for `configure(call, dev)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeviceMeta {
@@ -95,7 +76,7 @@ const fn cuda_max_cluster(sm_major: u32, sm_count: u32, tcgen05: bool) -> u32 {
     }
 }
 
-/// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
+/// Slot name tables for one symbol pattern so `LaunchArg`s resolve by
 /// name into positional `BoundCall` indices.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
@@ -216,7 +197,7 @@ impl LoadedFunc {
     }
 }
 
-/// Loaded CUDA driver module + resolved `CUfunction` handles for one Layer-1 binary.
+/// A loaded driver module and its resolved `CUfunction` handles.
 #[cfg(feature = "device")]
 struct LoadedModule {
     module: crate::device::dr::CUmodule,
@@ -238,32 +219,6 @@ impl Drop for LoadedModule {
             unsafe {
                 let _ = crate::device::dr::cuModuleUnload(self.module);
             }
-        }
-    }
-}
-
-/// Deduplicated per-step plan slab (`shared_plan_key`) allocated once at `load()`.
-struct StepPlanSlab {
-    plugin_key: String,
-    host: Option<Pinned>,
-    device: Option<Buffer>,
-    host_bytes: usize,
-    device_bytes: usize,
-}
-
-/// Opaque plan state returned by `PieKernelVtable::plan()` for one cover.
-struct PlanState {
-    ptr: *mut c_void,
-    destroy: Option<pie_kernel_abi::PieDestroyFn>,
-}
-
-impl Drop for PlanState {
-    fn drop(&mut self) {
-        if !self.ptr.is_null()
-            && let Some(destroy) = self.destroy
-        {
-            // SAFETY: `ptr` was returned by `plan()` and is freed once here.
-            unsafe { destroy(self.ptr) };
         }
     }
 }
@@ -461,14 +416,14 @@ struct StepPlanPoolState {
     written: HashMap<(u64, usize), (String, PreparedStepWriter)>,
 }
 
-/// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
-/// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
+/// The kernel packs one [`crate::serve::Shell`] loaded: their specs, compiled
+/// modules, plans and slabs.
+#[derive(Default)]
 pub struct LoadedPacks {
     specs: Vec<KernelSpec>,
     /// Index into `self.specs` for every non-`fused.*` primitive `PoemConfigure` spec.
     primitive_specs: HashMap<String, usize>,
     slots: HashMap<String, SlotNames>,
-    registry: PluginRegistry,
     #[cfg(feature = "device")]
     modules: HashMap<String, LoadedModule>,
     /// Template/variant NVRTC/HIPRTC modules compiled on demand during pre-serving
@@ -555,83 +510,33 @@ pub struct LoadedPacks {
     #[cfg(feature = "device")]
     stated_scratches: std::sync::Mutex<HashMap<(usize, String), StatedScratch>>,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
+    #[cfg(feature = "device")]
     zeroed_slabs: HashMap<usize, Buffer>,
-    /// Deduplicated per-step host/device plan slabs keyed by `shared_plan_key`.
-    step_plans: HashMap<String, StepPlanSlab>,
-    /// Per-cover plan state returned by Layer-2 `plan()`, keyed by `CoverId.0`.
-    plan_states: HashMap<u32, PlanState>,
+    /// Each step plan's slab, by its key.
+    #[cfg(feature = "device")]
+    step_plans: HashMap<String, Buffer>,
     #[cfg(feature = "device")]
     allow_overlays: bool,
     #[cfg(feature = "device")]
     tuning: crate::kernels_cuda::tuning::Tuning,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     device: DeviceMeta,
 }
 
+/// The decisions a chip no profile speaks of runs under.
+#[cfg(feature = "device")]
+impl Default for crate::kernels_cuda::tuning::Tuning {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 // SAFETY: `LoadedPacks` is owned by a single `Shell` (bound to one CUDA device thread)
-// and all driver handles / plugin pointers are freed on `Drop`.
+// and all driver handles are freed on `Drop`.
 unsafe impl Send for LoadedPacks {}
 // SAFETY: shared references to `LoadedPacks` only read immutable lookup tables and
 // pass raw device handles to the stream-serialized engine dispatch path.
 unsafe impl Sync for LoadedPacks {}
-
-impl Default for LoadedPacks {
-    fn default() -> Self {
-        Self {
-            specs: Vec::new(),
-            primitive_specs: HashMap::new(),
-            slots: HashMap::new(),
-            registry: PluginRegistry::new(),
-            #[cfg(feature = "device")]
-            modules: HashMap::new(),
-            #[cfg(feature = "device")]
-            dynamic_modules: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            deferring: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "device")]
-            deferred: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
-            #[cfg(feature = "device")]
-            declined_serving: std::sync::Mutex::new(std::collections::HashSet::new()),
-            #[cfg(feature = "device")]
-            unit_entries: HashMap::new(),
-            #[cfg(feature = "device")]
-            configured_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            step_plan_stride: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "device")]
-            step_plan_pool_state: std::sync::Mutex::new(StepPlanPoolState::default()),
-            #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            dynamic_zeroed: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            retired_slabs: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            seq_kv_meta_streams: std::sync::Mutex::new(Vec::new()),
-            #[cfg(feature = "device")]
-            primitive_plans: std::sync::RwLock::new(HashMap::new()),
-            #[cfg(feature = "device")]
-            stated_scratches: std::sync::Mutex::new(HashMap::new()),
-            zeroed_slabs: HashMap::new(),
-            step_plans: HashMap::new(),
-            plan_states: HashMap::new(),
-            #[cfg(feature = "device")]
-            allow_overlays: true,
-            #[cfg(feature = "device")]
-            tuning: crate::kernels_cuda::tuning::Tuning::DEFAULT,
-            device: DeviceMeta::default(),
-        }
-    }
-}
 
 impl LoadedPacks {
     /// Each pattern's and spec's slot names, and the spec each primitive
@@ -771,21 +676,19 @@ impl LoadedPacks {
         };
         packs.index_specs(patterns);
 
-        // Collect all unique spec indices referenced by covers in `trace`.
-        let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();
-        for cover in &trace.covers {
-            for cand in &cover.candidates {
-                if let Binding::Pack(bid) = cand.binding {
-                    referenced_specs.insert(bid.0 as usize);
-                }
+        for cand in trace.covers.iter().flat_map(|cover| &cover.candidates) {
+            if let Binding::Pack(bid) = cand.binding
+                && let Some(spec) = specs.get(bid.0 as usize)
+                && !matches!(
+                    spec.impl_,
+                    KernelImpl::Builtin | KernelImpl::PoemConfigure(_)
+                )
+            {
+                return Err(Fault::Unsupported(format!(
+                    "the kernel `{}` states no `configure`, the one form this engine launches",
+                    spec.symbol
+                )));
             }
-        }
-
-        for spec_idx in referenced_specs {
-            let Some(spec) = specs.get(spec_idx) else {
-                continue;
-            };
-            packs.prepare_impl_at_load(spec_idx, spec, &spec.impl_)?;
         }
 
         #[cfg(feature = "device")]
@@ -793,24 +696,15 @@ impl LoadedPacks {
             packs.unit_entries = packs.poem_unit_entries(trace, specs);
         }
 
-        // Phase-1 `plan()` + Capture-Policing Gate for Layer-2 `.so` plugins,
-        // and load-time `configure(call, dev)` + NVRTC JIT for v6 `.poem` specs.
-        for (ci, cover) in trace.covers.iter().enumerate() {
-            for cand in &cover.candidates {
-                let Binding::Pack(bid) = cand.binding else {
-                    continue;
-                };
-                let Some(spec) = specs.get(bid.0 as usize) else {
-                    continue;
-                };
-                let Some(call) = cand.call.as_ref() else {
-                    continue;
-                };
-                packs.plan_cover_so_plugins(device, ci as u32, cand, spec, call, &spec.impl_)?;
-                #[cfg(feature = "device")]
-                if let KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
-                    packs.preload_poem_configure_cover(trace, bid.0 as usize, call, cfg)?;
-                }
+        // Every cover's `configure(call, dev)` asked at the load, and what it
+        // launches compiled.
+        #[cfg(feature = "device")]
+        for cand in trace.covers.iter().flat_map(|cover| &cover.candidates) {
+            if let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref())
+                && let Some(KernelImpl::PoemConfigure(cfg)) =
+                    specs.get(bid.0 as usize).map(|spec| &spec.impl_)
+            {
+                packs.preload_poem_configure_cover(trace, bid.0 as usize, call, cfg)?;
             }
         }
 
@@ -890,195 +784,7 @@ impl LoadedPacks {
         Ok(packs)
     }
 
-    /// Registers a statically linked `rlib` kernel plugin (for single-binary /
-    /// consolidated `pie-kernels-cuda` builds in N6.2).
-    pub fn register_static(
-        &mut self,
-        entry: pie_kernel_abi::loader::StaticPackEntry,
-    ) -> Result<()> {
-        self.registry
-            .register_static(entry)
-            .map_err(|e| Fault::Unsupported(format!("static kernel plugin error: {e}")))
-    }
-
-    /// Returns whether any non-builtin Layer-1 or Layer-2 kernel is loaded.
-    #[must_use]
-    pub fn has_external_kernels(&self) -> bool {
-        !self.registry.is_empty()
-            || self
-                .specs
-                .iter()
-                .any(|s| !matches!(s.impl_, KernelImpl::Builtin))
-    }
-
-    fn prepare_impl_at_load(
-        &mut self,
-        spec_idx: usize,
-        spec: &KernelSpec,
-        kimpl: &KernelImpl,
-    ) -> Result<()> {
-        match kimpl {
-            KernelImpl::Builtin | KernelImpl::PoemConfigure(_) | KernelImpl::Launch(_) => Ok(()),
-            KernelImpl::ByBucketRows(arms) => {
-                for arm in arms {
-                    self.prepare_impl_at_load(spec_idx, spec, &arm.impl_)?;
-                }
-                Ok(())
-            }
-            KernelImpl::CudaLaunch(g) => {
-                self.load_cuda_module(g)?;
-                self.ensure_zeroed_slab(
-                    spec_idx,
-                    g.scratch.zeroed_bytes.max(spec.scratch.zeroed_bytes),
-                )?;
-                Ok(())
-            }
-            KernelImpl::SoPlugin {
-                library,
-                entry,
-                scratch,
-            } => {
-                if self.registry.get(entry).is_none() {
-                    self.registry
-                        .load_and_register(entry.as_str(), Path::new(library), entry)
-                        .map_err(|e| {
-                            Fault::Unsupported(format!(
-                                "failed to load Layer-2 kernel plugin `{library}` (`{entry}`): {e}"
-                            ))
-                        })?;
-                }
-                let zeroed = scratch.zeroed_bytes.max(spec.scratch.zeroed_bytes);
-                self.ensure_zeroed_slab(spec_idx, zeroed)?;
-                let key = scratch
-                    .shared_plan_key
-                    .as_deref()
-                    .or(spec.scratch.shared_plan_key.as_deref());
-                let host_b = scratch
-                    .step_plan_host_bytes
-                    .max(spec.scratch.step_plan_host_bytes);
-                let dev_b = scratch
-                    .step_plan_device_bytes
-                    .max(spec.scratch.step_plan_device_bytes);
-                if let Some(k) = key
-                    && (host_b > 0 || dev_b > 0)
-                {
-                    self.ensure_step_plan_slab(k, entry, host_b as usize, dev_b as usize)?;
-                }
-                Ok(())
-            }
-            KernelImpl::RocmLaunch(_)
-            | KernelImpl::MetalLaunch(_)
-            | KernelImpl::GpuLaunch(_)
-            | KernelImpl::MosaicCall(_) => Ok(()),
-        }
-    }
-
-    fn load_cuda_module(&mut self, g: &GenericLaunchSpec) -> Result<()> {
-        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-        {
-            use crate::device::dr;
-            if self.modules.contains_key(&g.binary) {
-                return Ok(());
-            }
-            if g.binary_bytes.is_empty() {
-                return Err(Fault::Unsupported(format!(
-                    "Layer-1 CUDA kernel `{}` has empty binary payload",
-                    g.binary
-                )));
-            }
-            let mut image = g.binary_bytes.clone();
-            if image.last().copied() != Some(0) {
-                image.push(0);
-            }
-            let mut module: dr::CUmodule = core::ptr::null_mut();
-            // SAFETY: `image` is valid for the duration of `cuModuleLoadData` and
-            // this thread owns the bound CUDA context.
-            let code = unsafe { dr::cuModuleLoadData(&raw mut module, image.as_ptr().cast()) };
-            if code != dr::CUresult::CUDA_SUCCESS {
-                return Err(Fault::Device {
-                    call: "cuModuleLoadData",
-                    code: code as i32,
-                });
-            }
-            let mut funcs = HashMap::new();
-            for pass in &g.passes {
-                if funcs.contains_key(&pass.entry) {
-                    continue;
-                }
-                let c_entry = CString::new(pass.entry.as_str()).map_err(|_| {
-                    Fault::Unsupported(format!("invalid kernel entry name `{}`", pass.entry))
-                })?;
-                let mut func: dr::CUfunction = core::ptr::null_mut();
-                // SAFETY: `module` is live and `c_entry` is NUL-terminated.
-                let fcode =
-                    unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
-                if fcode != dr::CUresult::CUDA_SUCCESS {
-                    // SAFETY: unloading the module we just loaded on failure before returning.
-                    unsafe {
-                        let _ = dr::cuModuleUnload(module);
-                    }
-                    return Err(Fault::Device {
-                        call: "cuModuleGetFunction",
-                        code: fcode as i32,
-                    });
-                }
-                // SAFETY: `func` was just resolved from `module`; eager load avoids
-                // lazy-load failures inside CUDA Graph capture.
-                let lcode = unsafe { dr::cuFuncLoad(func) };
-                if lcode != dr::CUresult::CUDA_SUCCESS {
-                    // SAFETY: unloading the module we just loaded on failure before returning.
-                    unsafe {
-                        let _ = dr::cuModuleUnload(module);
-                    }
-                    return Err(Fault::Device {
-                        call: "cuFuncLoad",
-                        code: lcode as i32,
-                    });
-                }
-                if let Err(fault) = crate::program::compile::function_spill(&pass.entry, func) {
-                    // SAFETY: unloading the module we just loaded on failure before returning.
-                    unsafe {
-                        let _ = dr::cuModuleUnload(module);
-                    }
-                    return Err(fault);
-                }
-                let smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
-                if smem > 48 * 1024 {
-                    // SAFETY: `func` is a live CUfunction handle.
-                    let acode = unsafe {
-                        dr::cuFuncSetAttribute(
-                            func,
-                            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                            smem as i32,
-                        )
-                    };
-                    if acode != dr::CUresult::CUDA_SUCCESS {
-                        // SAFETY: unloading the module we just loaded on failure before returning.
-                        unsafe {
-                            let _ = dr::cuModuleUnload(module);
-                        }
-                        return Err(Fault::Device {
-                            call: "cuFuncSetAttribute",
-                            code: acode as i32,
-                        });
-                    }
-                }
-                funcs.insert(
-                    pass.entry.clone(),
-                    LoadedFunc::new(func, if smem > 48 * 1024 { smem } else { 0 }, false),
-                );
-            }
-            self.modules
-                .insert(g.binary.clone(), LoadedModule { module, funcs });
-            Ok(())
-        }
-        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
-        {
-            let _ = g;
-            Ok(())
-        }
-    }
-
+    #[cfg(feature = "device")]
     fn ensure_zeroed_slab(&mut self, spec_idx: usize, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -1094,178 +800,24 @@ impl LoadedPacks {
         Ok(())
     }
 
-    fn ensure_step_plan_slab(
-        &mut self,
-        key: &str,
-        plugin_key: &str,
-        host_bytes: usize,
-        device_bytes: usize,
-    ) -> Result<()> {
-        if let Some(existing) = self.step_plans.get(key)
-            && existing.host_bytes >= host_bytes
-            && existing.device_bytes >= device_bytes
+    #[cfg(feature = "device")]
+    fn ensure_step_plan_slab(&mut self, key: &str, bytes: usize) -> Result<()> {
+        if self
+            .step_plans
+            .get(key)
+            .is_none_or(|held| held.bytes() < bytes)
         {
-            return Ok(());
+            self.step_plans
+                .insert(key.to_owned(), Buffer::zeroed(bytes)?);
         }
-        let host = if host_bytes > 0 {
-            Some(Pinned::mapped(host_bytes)?)
-        } else {
-            None
-        };
-        let device = if device_bytes > 0 {
-            Some(Buffer::zeroed(device_bytes)?)
-        } else {
-            None
-        };
-        self.step_plans.insert(
-            key.to_owned(),
-            StepPlanSlab {
-                plugin_key: plugin_key.to_owned(),
-                host,
-                device,
-                host_bytes,
-                device_bytes,
-            },
-        );
         Ok(())
     }
 
-    fn plan_cover_so_plugins(
-        &mut self,
-        device: &Context,
-        cover_id: u32,
-        cand: &Realization,
-        spec: &KernelSpec,
-        call: &BoundCall,
-        kimpl: &KernelImpl,
-    ) -> Result<()> {
-        match kimpl {
-            KernelImpl::ByBucketRows(arms) => {
-                for arm in arms {
-                    self.plan_cover_so_plugins(device, cover_id, cand, spec, call, &arm.impl_)?;
-                }
-                Ok(())
-            }
-            KernelImpl::SoPlugin { entry, scratch, .. } => {
-                let mut res = PiePlanResult::default();
-                let mut destroy_fn = None;
-                let mut ran_plan = false;
-                if !self.plan_states.contains_key(&cover_id)
-                    && let Some(plugin) = self.registry.get(entry)
-                {
-                    let c_sym = CString::new(call.symbol.as_str()).unwrap_or_default();
-                    let attrs = encode_attrs(&call.attrs);
-                    let comm = PieCommView {
-                        nccl_comm: device
-                            .ctx()
-                            .comm("plugin.plan")
-                            .unwrap_or(core::ptr::null_mut()),
-                        ..PieCommView::default()
-                    };
-                    let handles = self.build_handles(
-                        device.stream(),
-                        blas_handle(device.ctx(), "plugin.plan"),
-                        &raw const comm,
-                    );
-                    let req = PiePlanRequest {
-                        symbol: c_sym.as_ptr(),
-                        alt: call.alt,
-                        _pad: [0; 3],
-                        n_ins: call.ins.len() as u32,
-                        ins: core::ptr::null(),
-                        n_outs: call.outs.len() as u32,
-                        outs: core::ptr::null(),
-                        n_attrs: attrs.len() as u32,
-                        attrs: attrs.as_ptr(),
-                        max_bucket_rows: 1,
-                        handles: &raw const handles,
-                    };
-                    // SAFETY: `req` points to valid locals for the duration of `plan()`.
-                    match unsafe { plugin.plan(&req) } {
-                        Ok(planned) => {
-                            res = planned;
-                        }
-                        Err(PieStatus::Declined) => {}
-                        Err(status) => {
-                            return Err(Fault::Unsupported(format!(
-                                "Layer-2 plugin `{entry}` plan() failed with {status:?}"
-                            )));
-                        }
-                    }
-                    destroy_fn = plugin.vtable().destroy;
-                    ran_plan = true;
-                }
-                if ran_plan {
-                    if !res.user_handle.is_null() {
-                        self.plan_states.insert(
-                            cover_id,
-                            PlanState {
-                                ptr: res.user_handle,
-                                destroy: destroy_fn,
-                            },
-                        );
-                    }
-                    if res.zeroed_scratch_bytes > 0 {
-                        let bid = match cand.binding {
-                            Binding::Pack(b) => b.0 as usize,
-                            _ => 0,
-                        };
-                        self.ensure_zeroed_slab(bid, res.zeroed_scratch_bytes)?;
-                    }
-                    if res.step_plan_host_bytes > 0 || res.step_plan_device_bytes > 0 {
-                        let key = scratch
-                            .shared_plan_key
-                            .as_deref()
-                            .or(spec.scratch.shared_plan_key.as_deref())
-                            .unwrap_or(entry.as_str());
-                        self.ensure_step_plan_slab(
-                            key,
-                            entry,
-                            res.step_plan_host_bytes as usize,
-                            res.step_plan_device_bytes as usize,
-                        )?;
-                    }
-                }
-                // Capture-Policing Gate: for `CaptureSafe` plugins, run a dry
-                // warmup probe under `cudaStreamCaptureModeThreadLocal` so any
-                // plugin calling `cudaMalloc` or illegal host sync inside
-                // `enqueue()` is rejected immediately at `load()`.
-                if cand.mode == ExecCapability::CaptureSafe
-                    && let Some(plugin) = self.registry.get(entry)
-                {
-                    let user_handle = self
-                        .plan_states
-                        .get(&cover_id)
-                        .map_or(core::ptr::null_mut(), |p| p.ptr);
-                    verify_plugin_capture_safety(device, &self.device, plugin, user_handle, call)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn build_handles(
-        &self,
-        stream: *mut c_void,
-        cublaslt_handle: *mut c_void,
-        comm_view: *const PieCommView,
-    ) -> PieBackendHandles {
-        PieBackendHandles {
-            backend_kind: PieBackendKind::Cuda as u32,
-            device_ordinal: self.device.ordinal,
-            sm_arch: self.device.sm_arch,
-            num_sms: self.device.sm_count,
-            stream,
-            cublaslt_handle,
-            device_props: core::ptr::null(),
-            comm_view,
-        }
-    }
-
-    /// Invokes `prepare()` once per unique `shared_plan_key` at step-begin and
-    /// copies any host plan slab asynchronously to device memory on `stream`.
-    pub fn prepare_step(&self, live_rows: u32, lanes: u32, stream: *mut c_void) -> Result<()> {
+    /// Begins a step: forgets the plans the last one wrote and stages the
+    /// fire-wide `PieSeqKvMeta` descriptors (stream-ordered H2D outside graph
+    /// capture), so eager and replayed attention launches read fresh KV
+    /// metadata at constant device addresses.
+    pub fn prepare_step(&self, run: &Run<'_>, stream: *mut c_void) -> Result<()> {
         #[cfg(feature = "device")]
         if let Ok(mut keys) = self.prepared_step_keys.lock() {
             keys.clear();
@@ -1274,65 +826,6 @@ impl LoadedPacks {
         if let Ok(mut st) = self.step_plan_pool_state.lock() {
             st.written.clear();
         }
-        for slab in self.step_plans.values() {
-            let Some(plugin) = self.registry.get(&slab.plugin_key) else {
-                continue;
-            };
-            let host_ptr = slab
-                .host
-                .as_ref()
-                .map_or(core::ptr::null_mut(), |h| h.host().cast());
-            let comm = PieCommView::default();
-            let handles = self.build_handles(stream, core::ptr::null_mut(), &raw const comm);
-            let ctx = PiePrepareCtx {
-                user_handle: core::ptr::null_mut(),
-                live_rows,
-                row_offset: 0,
-                lanes,
-                lane_offset: 0,
-                pinned_staging: host_ptr,
-                pinned_bytes: slab.host_bytes as u64,
-                handles: &raw const handles,
-            };
-            // SAFETY: `ctx` points to live pinned staging and handles for the call.
-            let status = unsafe { plugin.prepare(&ctx) };
-            if status != PieStatus::Ok {
-                return Err(Fault::Unsupported(format!(
-                    "Layer-2 plugin `{}` prepare() failed with {status:?}",
-                    slab.plugin_key
-                )));
-            }
-            #[cfg(feature = "device")]
-            if let (Some(h), Some(d)) = (slab.host.as_ref(), slab.device.as_ref()) {
-                let n = slab.host_bytes.min(slab.device_bytes);
-                if n > 0 {
-                    // The next step's `prepare` writes the slab again with
-                    // this copy maybe still queued, so the copy reads bytes
-                    // of its own: from pinned memory it would read whatever
-                    // stands there as the stream reaches it.
-                    // SAFETY: `h` holds `host_bytes`, which `prepare` has
-                    // written and nothing else writes meanwhile.
-                    let own =
-                        unsafe { core::slice::from_raw_parts(h.host().cast_const(), n) }.to_vec();
-                    crate::device::stage_raw(stream, d.ptr(), &own)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Runs per-step plugin preparation and stages fire-wide `PieSeqKvMeta`
-    /// descriptors (stream-ordered H2D outside graph capture) so both eager
-    /// and CUDA Graph-replayed `attn.paged` / `attn.mla` launches read fresh
-    /// KV metadata at constant device addresses.
-    pub fn prepare_step_with_run(
-        &self,
-        run: &Run<'_>,
-        live_rows: u32,
-        lanes: u32,
-        stream: *mut c_void,
-    ) -> Result<()> {
-        self.prepare_step(live_rows, lanes, stream)?;
         #[cfg(feature = "device")]
         {
             if crate::sizing::active() {
@@ -1396,7 +889,7 @@ impl LoadedPacks {
         }
         #[cfg(not(feature = "device"))]
         {
-            let _ = run;
+            let _ = (run, stream);
         }
         Ok(())
     }
@@ -1543,7 +1036,7 @@ impl LoadedPacks {
         }
         // Resolve `SEQ_KV_META` device pointer:
         // - Armed fire-base graph (`stage_ptr != 0`, i.e. `whole || plane`):
-        //   use fire-wide slot updated by `prepare_step_with_run` (constant
+        //   use fire-wide slot updated by `prepare_step` (constant
         //   pointer, zero H2D in capture; `step_prepare` slices the window
         //   via `stage_ptr`).
         // - Non-armed captured window (`stage_ptr == 0 && capturing`, e.g.
@@ -1841,7 +1334,7 @@ impl LoadedPacks {
                 0
             };
 
-            self.dispatch_concrete_plan_with_meta(
+            self.dispatch_concrete_plan(
                 run,
                 CoverId(u32::MAX),
                 spec_idx,
@@ -1892,13 +1385,12 @@ impl LoadedPacks {
         )
     }
 
-    /// Dispatches a `Binding::Pack(bid)` realization if its [`KernelSpec::impl_`]
-    /// is a non-builtin Layer-1 launch, a Layer-2 `.so` plugin, or a consolidated
-    /// static `pie-kernels-*` [`PieKernelVtable`] entry.
+    /// Dispatches a `Binding::Pack(bid)` realization through its spec's
+    /// `configure`.
     ///
-    /// Returns `Ok(None)` when no plugin handles it (so the caller proceeds to
-    /// built-in dispatch), `Ok(Some(true))` when executed, and `Ok(Some(false))`
-    /// when a non-builtin realization did not match or declined.
+    /// Returns `Ok(None)` where the spec has none (the caller proceeds to
+    /// built-in dispatch), `Ok(Some(true))` when executed, and
+    /// `Ok(Some(false))` when it did not match or declined.
     pub fn try_dispatch(
         &self,
         run: &mut Run<'_>,
@@ -1915,111 +1407,11 @@ impl LoadedPacks {
         if !cand.guard.matches_rows(rows) {
             return Ok(Some(false));
         }
-        let kimpl = select_arm(&spec.impl_, rows);
-        let Some(call) = cand.call.as_ref() else {
+        let (Some(call), KernelImpl::PoemConfigure(cfg)) = (cand.call.as_ref(), &spec.impl_) else {
             return Ok(None);
         };
-        match kimpl {
-            KernelImpl::Builtin => {
-                // Route symbols shipped in the consolidated `pie-kernels-cuda`
-                // pack through `PieKernelVtable` + borrowed `PieBackendHandles`!
-                // If the pack declines (e.g. out-of-place alias or lane-shaped
-                // readout), return `Ok(None)` so `backend-cuda` falls back cleanly.
-                if self.registry.get(call.symbol.as_str()).is_some()
-                    && !call
-                        .outs
-                        .iter()
-                        .flatten()
-                        .any(|&v| run.unwindowed_shaped(v))
-                {
-                    let scratch = poem_ir::ScratchSpec::default();
-                    if self.dispatch_so_plugin(
-                        run,
-                        cover_id,
-                        bid.0 as usize,
-                        spec,
-                        call,
-                        call.symbol.as_str(),
-                        &scratch,
-                        rows,
-                    )? {
-                        return Ok(Some(true));
-                    }
-                }
-                Ok(None)
-            }
-            KernelImpl::PoemConfigure(cfg) => self
-                .dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
-                .map(Some),
-            KernelImpl::Launch(plan) => {
-                let lane_shaped = call
-                    .outs
-                    .iter()
-                    .flatten()
-                    .any(|&v| run.unwindowed_shaped(v));
-                let first_out_rows = call
-                    .outs
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|&v| run.tensor(v).rows);
-                let stage_ptr = if lane_shaped {
-                    0
-                } else {
-                    match run.ctx().stage() {
-                        crate::kernels_cuda::ArgValue::Ptr(p) => p,
-                        _ => 0,
-                    }
-                };
-                let span = run.window().span();
-                let live_rows = if lane_shaped {
-                    first_out_rows.unwrap_or(rows).max(1)
-                } else if span.rows > 0 {
-                    span.rows
-                } else {
-                    rows.max(1)
-                };
-                let bucket_rows = if lane_shaped {
-                    live_rows
-                } else if stage_ptr != 0 {
-                    first_out_rows
-                        .unwrap_or(run.ctx().pad().bucket)
-                        .max(live_rows)
-                } else {
-                    run.ctx().pad().bucket.max(live_rows)
-                };
-                self.dispatch_concrete_plan(
-                    run,
-                    cover_id,
-                    bid.0 as usize,
-                    spec,
-                    call,
-                    "",
-                    plan,
-                    lane_shaped,
-                    stage_ptr,
-                    live_rows,
-                    bucket_rows,
-                )
-                .map(Some)
-            }
-            KernelImpl::CudaLaunch(g) => self
-                .dispatch_cuda_launch(run, cover_id, bid.0 as usize, spec, call, g, rows)
-                .map(Some),
-            KernelImpl::SoPlugin { entry, scratch, .. } => self
-                .dispatch_so_plugin(
-                    run,
-                    cover_id,
-                    bid.0 as usize,
-                    spec,
-                    call,
-                    entry,
-                    scratch,
-                    rows,
-                )
-                .map(Some),
-            _ => Ok(Some(false)),
-        }
+        self.dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
+            .map(Some)
     }
 
     /// The entries the load below asks each `.poem` source unit for: every
@@ -2133,7 +1525,7 @@ impl LoadedPacks {
         }
         for (key, dev_bytes) in step_preps {
             if dev_bytes > 0 {
-                self.ensure_step_plan_slab(&key, "", 0, dev_bytes as usize)?;
+                self.ensure_step_plan_slab(&key, dev_bytes as usize)?;
             }
         }
         for ((rel_path, arch_accelerated), entries) in by_unit {
@@ -3233,7 +2625,7 @@ impl LoadedPacks {
                 extra_ptr,
                 ..Default::default()
             };
-            self.dispatch_concrete_plan_with_meta(
+            self.dispatch_concrete_plan(
                 run,
                 cover_id,
                 spec_idx,
@@ -3259,43 +2651,9 @@ impl LoadedPacks {
         }
     }
 
+    #[cfg(feature = "device")]
     #[allow(clippy::too_many_arguments)]
     fn dispatch_concrete_plan(
-        &self,
-        run: &mut Run<'_>,
-        cover_id: CoverId,
-        spec_idx: usize,
-        spec: &KernelSpec,
-        call: &BoundCall,
-        base_dir: &str,
-        plan: &ConcreteLaunchPlan,
-        lane_shaped: bool,
-        stage_ptr: u64,
-        live_rows: u32,
-        bucket_rows: u32,
-    ) -> std::result::Result<bool, KernelError> {
-        self.dispatch_concrete_plan_with_meta(
-            run,
-            cover_id,
-            spec_idx,
-            spec,
-            call,
-            base_dir,
-            plan,
-            lane_shaped,
-            stage_ptr,
-            live_rows,
-            bucket_rows,
-            0,
-            None,
-            0,
-            0,
-            PrimitiveMeta::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_concrete_plan_with_meta(
         &self,
         run: &mut Run<'_>,
         cover_id: CoverId,
@@ -3314,230 +2672,248 @@ impl LoadedPacks {
         zeroed_override_ptr: u64,
         meta: PrimitiveMeta,
     ) -> std::result::Result<bool, KernelError> {
-        #[cfg(feature = "device")]
-        {
-            #[cfg(feature = "rocm")]
-            if plan_requires_cuda_only(plan) {
+        #[cfg(feature = "rocm")]
+        if plan_requires_cuda_only(plan) {
+            return Ok(false);
+        }
+        // A plan that writes a recurrent pool's rows (`RS_WRITE`)
+        // declines a fire whose rows it cannot take, as `configure`
+        // returning None would: the cover falls through to its children.
+        if plan_writes_rs(plan) && !rs_write_takes(run, call) {
+            return Ok(false);
+        }
+        // Pre-validate every pass's TMA base pointers, MemsetZero bounds,
+        // and capture-patch compatibility BEFORE Pass 0 touches the stream,
+        // so any misaligned/unresolvable operand declines cleanly to fallback.
+        if !crate::sizing::active() {
+            let slots = self.slots.get(&call.symbol);
+            let capturing = crate::device::alloc::is_capturing(run.ctx().stream());
+            let (cover_scratch_ptr, cover_scratch_bytes) = run.cover_scratch(cover_id);
+            let eff_scratch_ptr = if scratch_override_ptr != 0 {
+                scratch_override_ptr
+            } else {
+                cover_scratch_ptr
+            };
+            let eff_scratch_cap = if scratch_override_ptr != 0 {
+                plan.scratch_bytes
+            } else {
+                cover_scratch_bytes
+            };
+            let eff_zeroed_ptr = if zeroed_override_ptr != 0 {
+                zeroed_override_ptr
+            } else {
+                self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
+            };
+            let eff_zeroed_cap = if zeroed_override_ptr != 0 {
+                plan.zeroed_bytes
+            } else {
+                self.zeroed_slabs
+                    .get(&spec_idx)
+                    .map_or(0, |b| b.bytes() as u64)
+            };
+            let validate_launch = |pass: &LaunchPass| -> bool {
+                let uses_device_window = stage_ptr != 0
+                    && pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::DeviceWindowPtr));
+                let has_struct_arg = pass.args.iter().any(|a| {
+                    matches!(
+                        a,
+                        LaunchArg::StateRows { .. } | LaunchArg::TmaMap { .. } | LaunchArg::TmaNull
+                    )
+                });
+                let patches_struct = capturing
+                    && !lane_shaped
+                    && !uses_device_window
+                    && has_struct_arg
+                    && pass.args.iter().any(LaunchArg::needs_graph_patch);
+                // Every TMA map's target resolves (only a CUDA build lays one).
+                #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+                let maps_resolve = pass.args.iter().all(|arg| match arg {
+                    LaunchArg::TmaMap {
+                        slot,
+                        plane,
+                        dims,
+                        strides,
+                        byte_offset,
+                        from_expert_window,
+                        ..
+                    } => resolve_tma_map_target(
+                        run,
+                        call,
+                        slots,
+                        slot,
+                        *plane,
+                        *dims,
+                        *strides,
+                        *byte_offset,
+                        *from_expert_window,
+                        eff_scratch_ptr,
+                        eff_zeroed_ptr,
+                        meta,
+                    )
+                    .is_some(),
+                    _ => true,
+                });
+                #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+                let maps_resolve = true;
+                // A native pass: its entry linked, and no pointer a captured
+                // graph would patch per replay (its launches keep their own).
+                let native_ok = pass.native.as_deref().is_none_or(|name| {
+                    native_entry_linked(name)
+                        && !(capturing
+                            && !lane_shaped
+                            && !uses_device_window
+                            && pass.args.iter().any(LaunchArg::needs_graph_patch))
+                });
+                !patches_struct && maps_resolve && native_ok
+            };
+            if let Some(prep) = &plan.step_prepare
+                && !validate_launch(&prep.pass)
+            {
                 return Ok(false);
             }
-            // A plan that writes a recurrent pool's rows (`RS_WRITE`)
-            // declines a fire whose rows it cannot take, as `configure`
-            // returning None would: the cover falls through to its children.
-            if plan_writes_rs(plan) && !rs_write_takes(run, call) {
-                return Ok(false);
-            }
-            // Pre-validate every pass's TMA base pointers, MemsetZero bounds,
-            // and capture-patch compatibility BEFORE Pass 0 touches the stream,
-            // so any misaligned/unresolvable operand declines cleanly to fallback.
-            if !crate::sizing::active() {
-                let slots = self.slots.get(&call.symbol);
-                let capturing = crate::device::alloc::is_capturing(run.ctx().stream());
-                let (cover_scratch_ptr, cover_scratch_bytes) = run.cover_scratch(cover_id);
-                let eff_scratch_ptr = if scratch_override_ptr != 0 {
-                    scratch_override_ptr
-                } else {
-                    cover_scratch_ptr
-                };
-                let eff_scratch_cap = if scratch_override_ptr != 0 {
-                    plan.scratch_bytes
-                } else {
-                    cover_scratch_bytes
-                };
-                let eff_zeroed_ptr = if zeroed_override_ptr != 0 {
-                    zeroed_override_ptr
-                } else {
-                    self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
-                };
-                let eff_zeroed_cap = if zeroed_override_ptr != 0 {
-                    plan.zeroed_bytes
-                } else {
-                    self.zeroed_slabs
-                        .get(&spec_idx)
-                        .map_or(0, |b| b.bytes() as u64)
-                };
-                let validate_launch = |pass: &LaunchPass| -> bool {
-                    let uses_device_window = stage_ptr != 0
-                        && pass
-                            .args
-                            .iter()
-                            .any(|a| matches!(a, LaunchArg::DeviceWindowPtr));
-                    let has_struct_arg = pass.args.iter().any(|a| {
-                        matches!(
-                            a,
-                            LaunchArg::StateRows { .. }
-                                | LaunchArg::TmaMap { .. }
-                                | LaunchArg::TmaNull
-                        )
-                    });
-                    let patches_struct = capturing
-                        && !lane_shaped
-                        && !uses_device_window
-                        && has_struct_arg
-                        && pass.args.iter().any(LaunchArg::needs_graph_patch);
-                    // Every TMA map's target resolves (only a CUDA build lays one).
-                    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-                    let maps_resolve = pass.args.iter().all(|arg| match arg {
-                        LaunchArg::TmaMap {
-                            slot,
-                            plane,
-                            dims,
-                            strides,
-                            byte_offset,
-                            from_expert_window,
-                            ..
-                        } => resolve_tma_map_target(
-                            run,
-                            call,
-                            slots,
-                            slot,
-                            *plane,
-                            *dims,
-                            *strides,
-                            *byte_offset,
-                            *from_expert_window,
-                            eff_scratch_ptr,
-                            eff_zeroed_ptr,
-                            meta,
-                        )
-                        .is_some(),
-                        _ => true,
-                    });
-                    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
-                    let maps_resolve = true;
-                    // A native pass: its entry linked, and no pointer a captured
-                    // graph would patch per replay (its launches keep their own).
-                    let native_ok = pass.native.as_deref().is_none_or(|name| {
-                        native_entry_linked(name)
-                            && !(capturing
-                                && !lane_shaped
-                                && !uses_device_window
-                                && pass.args.iter().any(LaunchArg::needs_graph_patch))
-                    });
-                    !patches_struct && maps_resolve && native_ok
-                };
-                if let Some(prep) = &plan.step_prepare
-                    && !validate_launch(&prep.pass)
-                {
-                    return Ok(false);
-                }
-                for op in &plan.passes {
-                    match op {
-                        PassOp::Launch(pass) => {
-                            if !validate_launch(pass) {
-                                return Ok(false);
-                            }
+            for op in &plan.passes {
+                match op {
+                    PassOp::Launch(pass) => {
+                        if !validate_launch(pass) {
+                            return Ok(false);
                         }
-                        PassOp::MemsetZero(mz) if mz.bytes > 0 => {
-                            let (base_ptr, cap) = if mz.slot == "SCRATCH" {
-                                (eff_scratch_ptr, eff_scratch_cap)
-                            } else if mz.slot == "ZEROED_SCRATCH" {
-                                (eff_zeroed_ptr, eff_zeroed_cap)
-                            } else {
-                                find_out_slot(call, slots, &mz.slot)
-                                    .or_else(|| find_in_slot(call, slots, &mz.slot))
-                                    .filter(|&v| run.resolvable(v))
-                                    .map_or((0, 0), |v| {
-                                        let t = run.tensor(v);
-                                        let bpe =
-                                            poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(1);
-                                        (
-                                            t.ptr,
-                                            u64::from(t.rows)
-                                                .saturating_mul(u64::from(t.width))
-                                                .saturating_mul(bpe),
-                                        )
-                                    })
-                            };
-                            if base_ptr == 0
-                                || mz.offset.checked_add(mz.bytes).is_none_or(|end| end > cap)
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        PassOp::MemsetZero(_) | PassOp::BlasGemm(_) => {}
                     }
+                    PassOp::MemsetZero(mz) if mz.bytes > 0 => {
+                        let (base_ptr, cap) = if mz.slot == "SCRATCH" {
+                            (eff_scratch_ptr, eff_scratch_cap)
+                        } else if mz.slot == "ZEROED_SCRATCH" {
+                            (eff_zeroed_ptr, eff_zeroed_cap)
+                        } else {
+                            find_out_slot(call, slots, &mz.slot)
+                                .or_else(|| find_in_slot(call, slots, &mz.slot))
+                                .filter(|&v| run.resolvable(v))
+                                .map_or((0, 0), |v| {
+                                    let t = run.tensor(v);
+                                    let bpe =
+                                        poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(1);
+                                    (
+                                        t.ptr,
+                                        u64::from(t.rows)
+                                            .saturating_mul(u64::from(t.width))
+                                            .saturating_mul(bpe),
+                                    )
+                                })
+                        };
+                        if base_ptr == 0
+                            || mz.offset.checked_add(mz.bytes).is_none_or(|end| end > cap)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    PassOp::MemsetZero(_) | PassOp::BlasGemm(_) => {}
                 }
             }
-            let span = run.window().span();
-            let gathered = run.window().gathered.is_some();
-            let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
-                let ptr = if let Some((override_ptr, _)) = step_plan_override {
-                    override_ptr
-                } else {
-                    self.dynamic_step_plans
-                        .lock()
-                        .ok()
-                        .and_then(|m| {
-                            m.get(&(prep.key.clone(), run.ctx().stream() as u64))
-                                .map(Buffer::ptr)
-                        })
-                        .or_else(|| {
-                            self.step_plans
-                                .get(&prep.key)
-                                .and_then(|s| s.device.as_ref())
-                                .map(Buffer::ptr)
-                        })
-                        .unwrap_or(0)
-                };
-                // Track the exact last writer `(stage_key, lane_offset, lanes,
-                // gathered, capture_epoch, stream)` of `prep.key`'s shared slab.
-                // On a whole-fire armed body (`run.is_whole_fire()`), the regions of one
-                // class set hold the identical whole-fire window in every fire, so naming
-                // it by the slot they share (`window::Seats`) lets all layers share a
-                // single `step_prepare` launch. Regions of two class sets do not: a body
-                // recorded where both are the whole fire is replayed under a mix the first
-                // has no row of, and its plan would be read as the other's. On
-                // moving-window / mixed-fire bodies (`!run.is_whole_fire()`), keep the
-                // full `stage_ptr` so distinct window segments never collide and skip
-                // `step_prepare`.
-                let capture_epoch = crate::device::graph::active_capture_epoch();
-                let stage_key = if stage_ptr != 0 && run.is_whole_fire() {
-                    u64::from(run.window().slot) + 1
-                } else {
-                    stage_ptr
-                };
-                let kv_table_key = meta
-                    .kv_cache
-                    .and_then(|vid| run.kv_table_and_pool(vid))
-                    .map_or(0u32, |(t, _)| t + 1);
-                let stream_id = run.ctx().stream() as u64;
-                let writer = (
-                    stage_key,
-                    span.lane_offset,
-                    span.lanes,
-                    gathered,
-                    capture_epoch,
-                    stream_id,
-                    kv_table_key,
-                );
-                let should_run = if let Some((_, slot)) = step_plan_override {
-                    self.step_plan_pool_state
-                        .lock()
-                        .map(|mut st| {
-                            let same = st
-                                .written
-                                .get(&(stream_id, slot))
-                                .is_some_and(|(k, w)| k == &prep.key && *w == writer);
-                            if !same {
-                                st.written
-                                    .insert((stream_id, slot), (prep.key.clone(), writer));
-                            }
-                            !same
-                        })
-                        .unwrap_or(true)
-                } else {
-                    self.prepared_step_keys
-                        .lock()
-                        .map(|mut keys| {
-                            let same = keys.get(&prep.key).copied() == Some(writer);
-                            if !same {
-                                keys.insert(prep.key.clone(), writer);
-                            }
-                            !same
-                        })
-                        .unwrap_or(true)
-                };
-                if should_run {
+        }
+        let span = run.window().span();
+        let gathered = run.window().gathered.is_some();
+        let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
+            let ptr = if let Some((override_ptr, _)) = step_plan_override {
+                override_ptr
+            } else {
+                self.dynamic_step_plans
+                    .lock()
+                    .ok()
+                    .and_then(|m| {
+                        m.get(&(prep.key.clone(), run.ctx().stream() as u64))
+                            .map(Buffer::ptr)
+                    })
+                    .or_else(|| self.step_plans.get(&prep.key).map(Buffer::ptr))
+                    .unwrap_or(0)
+            };
+            // Track the exact last writer `(stage_key, lane_offset, lanes,
+            // gathered, capture_epoch, stream)` of `prep.key`'s shared slab.
+            // On a whole-fire armed body (`run.is_whole_fire()`), the regions of one
+            // class set hold the identical whole-fire window in every fire, so naming
+            // it by the slot they share (`window::Seats`) lets all layers share a
+            // single `step_prepare` launch. Regions of two class sets do not: a body
+            // recorded where both are the whole fire is replayed under a mix the first
+            // has no row of, and its plan would be read as the other's. On
+            // moving-window / mixed-fire bodies (`!run.is_whole_fire()`), keep the
+            // full `stage_ptr` so distinct window segments never collide and skip
+            // `step_prepare`.
+            let capture_epoch = crate::device::graph::active_capture_epoch();
+            let stage_key = if stage_ptr != 0 && run.is_whole_fire() {
+                u64::from(run.window().slot) + 1
+            } else {
+                stage_ptr
+            };
+            let kv_table_key = meta
+                .kv_cache
+                .and_then(|vid| run.kv_table_and_pool(vid))
+                .map_or(0u32, |(t, _)| t + 1);
+            let stream_id = run.ctx().stream() as u64;
+            let writer = (
+                stage_key,
+                span.lane_offset,
+                span.lanes,
+                gathered,
+                capture_epoch,
+                stream_id,
+                kv_table_key,
+            );
+            let should_run = if let Some((_, slot)) = step_plan_override {
+                self.step_plan_pool_state
+                    .lock()
+                    .map(|mut st| {
+                        let same = st
+                            .written
+                            .get(&(stream_id, slot))
+                            .is_some_and(|(k, w)| k == &prep.key && *w == writer);
+                        if !same {
+                            st.written
+                                .insert((stream_id, slot), (prep.key.clone(), writer));
+                        }
+                        !same
+                    })
+                    .unwrap_or(true)
+            } else {
+                self.prepared_step_keys
+                    .lock()
+                    .map(|mut keys| {
+                        let same = keys.get(&prep.key).copied() == Some(writer);
+                        if !same {
+                            keys.insert(prep.key.clone(), writer);
+                        }
+                        !same
+                    })
+                    .unwrap_or(true)
+            };
+            if should_run {
+                self.launch_one_pass(
+                    run,
+                    cover_id,
+                    spec_idx,
+                    spec,
+                    call,
+                    base_dir,
+                    &prep.pass,
+                    lane_shaped,
+                    stage_ptr,
+                    live_rows,
+                    bucket_rows,
+                    ptr,
+                    seq_kv_meta_ptr,
+                    scratch_override_ptr,
+                    zeroed_override_ptr,
+                    meta,
+                )?;
+            }
+            ptr
+        } else {
+            0
+        };
+
+        for op in &plan.passes {
+            match op {
+                PassOp::Launch(pass) => {
                     self.launch_one_pass(
                         run,
                         cover_id,
@@ -3545,427 +2921,370 @@ impl LoadedPacks {
                         spec,
                         call,
                         base_dir,
-                        &prep.pass,
+                        pass,
                         lane_shaped,
                         stage_ptr,
                         live_rows,
                         bucket_rows,
-                        ptr,
+                        step_plan_ptr,
                         seq_kv_meta_ptr,
                         scratch_override_ptr,
                         zeroed_override_ptr,
                         meta,
                     )?;
                 }
-                ptr
-            } else {
-                0
-            };
-
-            for op in &plan.passes {
-                match op {
-                    PassOp::Launch(pass) => {
-                        self.launch_one_pass(
-                            run,
-                            cover_id,
-                            spec_idx,
-                            spec,
-                            call,
-                            base_dir,
-                            pass,
-                            lane_shaped,
-                            stage_ptr,
-                            live_rows,
-                            bucket_rows,
-                            step_plan_ptr,
-                            seq_kv_meta_ptr,
-                            scratch_override_ptr,
-                            zeroed_override_ptr,
-                            meta,
-                        )?;
+                PassOp::BlasGemm(bg) => {
+                    // No CUDA product lands a gated unit in place of its
+                    // `[gate | up]` plane (`BlasGemmKind::Glu`).
+                    if matches!(bg.kind, BlasGemmKind::Glu) {
+                        return Ok(false);
                     }
-                    PassOp::BlasGemm(bg) => {
-                        // No CUDA product lands a gated unit in place of its
-                        // `[gate | up]` plane (`BlasGemmKind::Glu`).
-                        if matches!(bg.kind, BlasGemmKind::Glu) {
-                            return Ok(false);
-                        }
-                        let is_strided = matches!(bg.kind, BlasGemmKind::StridedBatched { .. });
-                        if !is_strided && !bg.trans_b {
-                            return Ok(false);
-                        }
-                        let slots = self.slots.get(&call.symbol);
-                        let b_vid = if bg.b == "SCRATCH" {
-                            None
-                        } else {
-                            find_in_slot(call, slots, &bg.b)
-                        };
-                        let is_dense_kind = matches!(
-                            bg.kind,
-                            BlasGemmKind::Bf16
-                                | BlasGemmKind::F32Out
-                                | BlasGemmKind::LmHead
-                                | BlasGemmKind::StridedBatched { .. }
-                        );
-                        if is_dense_kind && b_vid.is_some_and(|v| !run.is_dense_weight(v)) {
-                            return Ok(false);
-                        }
-                        let (scratch_ptr, scratch_bytes) = if scratch_override_ptr != 0 {
-                            (scratch_override_ptr, plan.scratch_bytes)
-                        } else {
-                            run.cover_scratch(cover_id)
-                        };
-                        let resolve_tensor =
-                            |name: &str,
-                             is_out: bool,
-                             rows: u32,
-                             cols: u32,
-                             fallback_dt: dtype::Dtype|
-                             -> Option<crate::kernels_cuda::Tensor> {
-                                if name == "SCRATCH" {
-                                    let row_b =
-                                        fallback_dt.row_bytes(cols).unwrap_or(cols as u64 * 2);
-                                    let need = rows as u64 * row_b;
-                                    if scratch_ptr == 0 || scratch_bytes < need {
-                                        return None;
-                                    }
-                                    return Some(crate::kernels_cuda::Tensor::new(
-                                        scratch_ptr,
-                                        rows,
-                                        cols,
-                                        fallback_dt,
-                                    ));
-                                }
-                                let vid = if is_out {
-                                    find_out_slot(call, slots, name)
-                                } else {
-                                    find_in_slot(call, slots, name)
-                                }?;
-                                if !run.resolvable(vid) {
+                    let is_strided = matches!(bg.kind, BlasGemmKind::StridedBatched { .. });
+                    if !is_strided && !bg.trans_b {
+                        return Ok(false);
+                    }
+                    let slots = self.slots.get(&call.symbol);
+                    let b_vid = if bg.b == "SCRATCH" {
+                        None
+                    } else {
+                        find_in_slot(call, slots, &bg.b)
+                    };
+                    let is_dense_kind = matches!(
+                        bg.kind,
+                        BlasGemmKind::Bf16
+                            | BlasGemmKind::F32Out
+                            | BlasGemmKind::LmHead
+                            | BlasGemmKind::StridedBatched { .. }
+                    );
+                    if is_dense_kind && b_vid.is_some_and(|v| !run.is_dense_weight(v)) {
+                        return Ok(false);
+                    }
+                    let (scratch_ptr, scratch_bytes) = if scratch_override_ptr != 0 {
+                        (scratch_override_ptr, plan.scratch_bytes)
+                    } else {
+                        run.cover_scratch(cover_id)
+                    };
+                    let resolve_tensor =
+                        |name: &str,
+                         is_out: bool,
+                         rows: u32,
+                         cols: u32,
+                         fallback_dt: dtype::Dtype|
+                         -> Option<crate::kernels_cuda::Tensor> {
+                            if name == "SCRATCH" {
+                                let row_b = fallback_dt.row_bytes(cols).unwrap_or(cols as u64 * 2);
+                                let need = rows as u64 * row_b;
+                                if scratch_ptr == 0 || scratch_bytes < need {
                                     return None;
                                 }
-                                Some(run.tensor(vid))
-                            };
-                        let b_rows = match bg.kind {
-                            BlasGemmKind::StridedBatched { batch } => bg.n.saturating_mul(batch),
-                            _ => bg.n,
-                        };
-                        let Some(b_t) =
-                            resolve_tensor(&bg.b, false, b_rows, bg.k, dtype::Dtype::Bf16)
-                        else {
-                            return Ok(false);
-                        };
-                        let Some(a_t) = resolve_tensor(&bg.a, false, bg.m, bg.k, b_t.dtype) else {
-                            return Ok(false);
-                        };
-                        let out_fallback_dt = match bg.kind {
-                            BlasGemmKind::F32Out => dtype::Dtype::F32,
-                            _ => a_t.dtype,
-                        };
-                        let Some(mut out_t) =
-                            resolve_tensor(&bg.out, true, bg.m, bg.n, out_fallback_dt)
-                        else {
-                            return Ok(false);
-                        };
-                        #[cfg(feature = "cuda")]
-                        let fp8_scales_ptr: Option<u64> = match bg.kind {
-                            BlasGemmKind::Fp8Block { gran: 128 } => {
-                                if b_t.dtype != dtype::Dtype::E4m3
-                                    || a_t.dtype != dtype::Dtype::Bf16
-                                    || out_t.dtype != dtype::Dtype::Bf16
-                                {
-                                    return Ok(false);
-                                }
-                                let s_vid = find_in_slot(call, slots, "scales")
-                                    .or_else(|| find_in_slot(call, slots, "block_scales"));
-                                let ptr = s_vid
-                                    .filter(|&v| run.resolvable(v))
-                                    .map(|v| run.tensor(v))
-                                    .filter(|s| {
-                                        s.dtype == dtype::Dtype::U8
-                                            && s.width > 0
-                                            && a_t.width.div_ceil(s.width) == 128
-                                    })
-                                    .map(|s| s.ptr)
-                                    .or_else(|| {
-                                        b_vid.map(|v| run.weight_aux_ptr(v, 0)).filter(|&p| p != 0)
-                                    });
-                                let Some(p) = ptr else {
-                                    return Ok(false);
-                                };
-                                Some(p)
+                                return Some(crate::kernels_cuda::Tensor::new(
+                                    scratch_ptr,
+                                    rows,
+                                    cols,
+                                    fallback_dt,
+                                ));
                             }
-                            BlasGemmKind::Fp8Block { .. } => return Ok(false),
-                            BlasGemmKind::MxFp8 => {
-                                if b_t.dtype != dtype::Dtype::E4m3
-                                    || a_t.dtype != dtype::Dtype::Bf16
-                                    || out_t.dtype != dtype::Dtype::Bf16
-                                {
-                                    return Ok(false);
-                                }
-                                let ptr = b_vid
-                                    .and_then(|v| run.fp8_mx_atoms(v))
-                                    .map(|t| t.ptr)
-                                    .or_else(|| {
-                                        find_in_slot(call, slots, "scales")
-                                            .or_else(|| find_in_slot(call, slots, "block_scales"))
-                                            .filter(|&v| run.resolvable(v))
-                                            .map(|v| run.tensor(v))
-                                            .filter(|s| {
-                                                s.dtype == dtype::Dtype::U8
-                                                    && s.width > 0
-                                                    && a_t.width == s.width.saturating_mul(32)
-                                            })
-                                            .map(|s| s.ptr)
-                                    });
-                                let Some(p) = ptr else {
-                                    return Ok(false);
-                                };
-                                Some(p)
-                            }
-                            _ => None,
-                        };
-                        #[cfg(not(feature = "cuda"))]
-                        if matches!(
-                            bg.kind,
-                            BlasGemmKind::StridedBatched { .. }
-                                | BlasGemmKind::Fp8Block { .. }
-                                | BlasGemmKind::MxFp8
-                        ) {
-                            return Ok(false);
-                        }
-                        if matches!(bg.kind, BlasGemmKind::StridedBatched { batch: 0 }) {
-                            return Ok(false);
-                        }
-                        // A size-only walk runs a plain product's own path, which
-                        // plans it and launches nothing (`hip/lt.rs`, `hip/blas.rs`,
-                        // `cublas.rs` under `sizing::active()`), so the slabs it takes
-                        // (`linear.lt_workspace`) are sized under the key the built-in
-                        // arm takes them by. Skipped, the walk laid the workspace at
-                        // 0 bytes and the first served fire refused the product.
-                        if crate::sizing::active()
-                            && !matches!(
-                                bg.kind,
-                                BlasGemmKind::Bf16 | BlasGemmKind::F32Out | BlasGemmKind::LmHead
-                            )
-                        {
-                            continue;
-                        }
-                        let mut run_gemm = || match bg.kind {
-                            BlasGemmKind::Bf16 => Some(
-                                crate::kernels_cuda::linear::gemm::matmul(
-                                    run.ctx(),
-                                    a_t,
-                                    b_t,
-                                    &mut out_t,
-                                )
-                                .map(|()| true),
-                            ),
-                            BlasGemmKind::F32Out => Some(
-                                crate::kernels_cuda::linear::gemm::matmul_f32(
-                                    run.ctx(),
-                                    a_t,
-                                    b_t,
-                                    &mut out_t,
-                                )
-                                .map(|()| true),
-                            ),
-                            BlasGemmKind::LmHead => Some(
-                                crate::kernels_cuda::linear::gemm::lm_head(
-                                    run.ctx(),
-                                    a_t,
-                                    b_t,
-                                    &mut out_t,
-                                )
-                                .map(|()| true),
-                            ),
-                            BlasGemmKind::StridedBatched { batch } => {
-                                #[cfg(feature = "cuda")]
-                                {
-                                    if a_t.dtype != dtype::Dtype::Bf16
-                                        || b_t.dtype != dtype::Dtype::Bf16
-                                        || out_t.dtype != dtype::Dtype::Bf16
-                                    {
-                                        None
-                                    } else if bg.trans_b
-                                        && (bg.m == 1 || out_t.rows == 1)
-                                        && a_t.width == batch.saturating_mul(bg.k)
-                                        && out_t.width == batch.saturating_mul(bg.n)
-                                        && u64::from(b_t.rows) * u64::from(b_t.width)
-                                            == u64::from(batch) * u64::from(bg.n) * u64::from(bg.k)
-                                    {
-                                        Some(
-                                            crate::kernels_cuda::linear::moe::matmul_grouped_strided(
-                                                run.ctx(),
-                                                a_t,
-                                                b_t,
-                                                &mut out_t,
-                                                batch,
-                                            )
-                                            .map(|()| true),
-                                        )
-                                    } else {
-                                        Some(
-                                            crate::kernels_cuda::attn::mla::batched_matmul(
-                                                run.ctx(),
-                                                a_t,
-                                                b_t,
-                                                batch,
-                                                bg.k,
-                                                bg.n,
-                                                bg.trans_b,
-                                                &mut out_t,
-                                            )
-                                            .map(|()| true),
-                                        )
-                                    }
-                                }
-                                #[cfg(not(feature = "cuda"))]
-                                {
-                                    let _ = batch;
-                                    None
-                                }
-                            }
-                            BlasGemmKind::Fp8Block { gran: 128 } => {
-                                #[cfg(feature = "cuda")]
-                                {
-                                    let atoms_ptr = fp8_scales_ptr?;
-                                    Some(crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul(
-                                        run.ctx(),
-                                        "blas_gemm",
-                                        a_t,
-                                        b_t.ptr,
-                                        atoms_ptr,
-                                        &mut out_t,
-                                    ))
-                                }
-                                #[cfg(not(feature = "cuda"))]
-                                {
-                                    None
-                                }
-                            }
-                            BlasGemmKind::Fp8Block { .. } | BlasGemmKind::Glu => None,
-                            BlasGemmKind::MxFp8 => {
-                                #[cfg(feature = "cuda")]
-                                {
-                                    let atoms_ptr = fp8_scales_ptr?;
-                                    Some(
-                                        crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul_mx(
-                                            run.ctx(),
-                                            "blas_gemm",
-                                            a_t,
-                                            b_t.ptr,
-                                            atoms_ptr,
-                                            &mut out_t,
-                                        ),
-                                    )
-                                }
-                                #[cfg(not(feature = "cuda"))]
-                                {
-                                    None
-                                }
-                            }
-                        };
-                        let res = if lane_shaped {
-                            run.unseated(run_gemm)
-                        } else {
-                            run_gemm()
-                        };
-                        let Some(res) = res else {
-                            return Ok(false);
-                        };
-                        match res {
-                            Ok(true) => {}
-                            Ok(false) => return Ok(false),
-                            Err(e) => {
-                                return Err(KernelError::Backend {
-                                    op: "blas_gemm",
-                                    detail: format!(
-                                        "cuBLAS matmul failed for `{}`: {e}",
-                                        spec.symbol
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    PassOp::MemsetZero(mz) => {
-                        if mz.bytes > 0 {
-                            let slots = self.slots.get(&call.symbol);
-                            let base_ptr = if mz.slot == "SCRATCH" {
-                                if scratch_override_ptr != 0 {
-                                    scratch_override_ptr
-                                } else {
-                                    run.cover_scratch(cover_id).0
-                                }
-                            } else if mz.slot == "ZEROED_SCRATCH" {
-                                if zeroed_override_ptr != 0 {
-                                    zeroed_override_ptr
-                                } else {
-                                    self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
-                                }
+                            let vid = if is_out {
+                                find_out_slot(call, slots, name)
                             } else {
-                                find_out_slot(call, slots, &mz.slot)
-                                    .or_else(|| find_in_slot(call, slots, &mz.slot))
-                                    .filter(|&v| run.resolvable(v))
-                                    .map_or(0, |v| run.tensor(v).ptr)
-                            };
-                            if base_ptr == 0 {
+                                find_in_slot(call, slots, name)
+                            }?;
+                            if !run.resolvable(vid) {
+                                return None;
+                            }
+                            Some(run.tensor(vid))
+                        };
+                    let b_rows = match bg.kind {
+                        BlasGemmKind::StridedBatched { batch } => bg.n.saturating_mul(batch),
+                        _ => bg.n,
+                    };
+                    let Some(b_t) = resolve_tensor(&bg.b, false, b_rows, bg.k, dtype::Dtype::Bf16)
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(a_t) = resolve_tensor(&bg.a, false, bg.m, bg.k, b_t.dtype) else {
+                        return Ok(false);
+                    };
+                    let out_fallback_dt = match bg.kind {
+                        BlasGemmKind::F32Out => dtype::Dtype::F32,
+                        _ => a_t.dtype,
+                    };
+                    let Some(mut out_t) =
+                        resolve_tensor(&bg.out, true, bg.m, bg.n, out_fallback_dt)
+                    else {
+                        return Ok(false);
+                    };
+                    #[cfg(feature = "cuda")]
+                    let fp8_scales_ptr: Option<u64> = match bg.kind {
+                        BlasGemmKind::Fp8Block { gran: 128 } => {
+                            if b_t.dtype != dtype::Dtype::E4m3
+                                || a_t.dtype != dtype::Dtype::Bf16
+                                || out_t.dtype != dtype::Dtype::Bf16
+                            {
                                 return Ok(false);
                             }
-                            if crate::sizing::active() {
-                                crate::kernels_cuda::sizing::counted();
-                            } else {
-                                let dst = base_ptr.wrapping_add(mz.offset) as *mut c_void;
-                                let stream = run.ctx().stream();
-                                // SAFETY: `dst..dst+mz.bytes` lies inside the resolved device
-                                // scratch/tensor slab and `stream` is the active CUDA/HIP stream.
-                                let res = unsafe {
-                                    crate::device::ctx::check(
-                                        "cudaMemsetAsync(poem)",
-                                        crate::device::rt::cudaMemsetAsync(
-                                            dst,
-                                            0,
-                                            mz.bytes as usize,
-                                            stream.cast(),
-                                        ),
-                                    )
-                                };
-                                res.map_err(|e| KernelError::Backend {
-                                    op: "poem_memset_zero",
-                                    detail: format!(
-                                        "memset_zero failed for `{}` ({}+{}, {}B): {e}",
-                                        spec.symbol, mz.slot, mz.offset, mz.bytes
-                                    ),
-                                })?;
+                            let s_vid = find_in_slot(call, slots, "scales")
+                                .or_else(|| find_in_slot(call, slots, "block_scales"));
+                            let ptr = s_vid
+                                .filter(|&v| run.resolvable(v))
+                                .map(|v| run.tensor(v))
+                                .filter(|s| {
+                                    s.dtype == dtype::Dtype::U8
+                                        && s.width > 0
+                                        && a_t.width.div_ceil(s.width) == 128
+                                })
+                                .map(|s| s.ptr)
+                                .or_else(|| {
+                                    b_vid.map(|v| run.weight_aux_ptr(v, 0)).filter(|&p| p != 0)
+                                });
+                            let Some(p) = ptr else {
+                                return Ok(false);
+                            };
+                            Some(p)
+                        }
+                        BlasGemmKind::Fp8Block { .. } => return Ok(false),
+                        BlasGemmKind::MxFp8 => {
+                            if b_t.dtype != dtype::Dtype::E4m3
+                                || a_t.dtype != dtype::Dtype::Bf16
+                                || out_t.dtype != dtype::Dtype::Bf16
+                            {
+                                return Ok(false);
                             }
+                            let ptr = b_vid
+                                .and_then(|v| run.fp8_mx_atoms(v))
+                                .map(|t| t.ptr)
+                                .or_else(|| {
+                                    find_in_slot(call, slots, "scales")
+                                        .or_else(|| find_in_slot(call, slots, "block_scales"))
+                                        .filter(|&v| run.resolvable(v))
+                                        .map(|v| run.tensor(v))
+                                        .filter(|s| {
+                                            s.dtype == dtype::Dtype::U8
+                                                && s.width > 0
+                                                && a_t.width == s.width.saturating_mul(32)
+                                        })
+                                        .map(|s| s.ptr)
+                                });
+                            let Some(p) = ptr else {
+                                return Ok(false);
+                            };
+                            Some(p)
+                        }
+                        _ => None,
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    if matches!(
+                        bg.kind,
+                        BlasGemmKind::StridedBatched { .. }
+                            | BlasGemmKind::Fp8Block { .. }
+                            | BlasGemmKind::MxFp8
+                    ) {
+                        return Ok(false);
+                    }
+                    if matches!(bg.kind, BlasGemmKind::StridedBatched { batch: 0 }) {
+                        return Ok(false);
+                    }
+                    // A size-only walk runs a plain product's own path, which
+                    // plans it and launches nothing (`hip/lt.rs`, `hip/blas.rs`,
+                    // `cublas.rs` under `sizing::active()`), so the slabs it takes
+                    // (`linear.lt_workspace`) are sized under the key the built-in
+                    // arm takes them by. Skipped, the walk laid the workspace at
+                    // 0 bytes and the first served fire refused the product.
+                    if crate::sizing::active()
+                        && !matches!(
+                            bg.kind,
+                            BlasGemmKind::Bf16 | BlasGemmKind::F32Out | BlasGemmKind::LmHead
+                        )
+                    {
+                        continue;
+                    }
+                    let mut run_gemm = || match bg.kind {
+                        BlasGemmKind::Bf16 => Some(
+                            crate::kernels_cuda::linear::gemm::matmul(
+                                run.ctx(),
+                                a_t,
+                                b_t,
+                                &mut out_t,
+                            )
+                            .map(|()| true),
+                        ),
+                        BlasGemmKind::F32Out => Some(
+                            crate::kernels_cuda::linear::gemm::matmul_f32(
+                                run.ctx(),
+                                a_t,
+                                b_t,
+                                &mut out_t,
+                            )
+                            .map(|()| true),
+                        ),
+                        BlasGemmKind::LmHead => Some(
+                            crate::kernels_cuda::linear::gemm::lm_head(
+                                run.ctx(),
+                                a_t,
+                                b_t,
+                                &mut out_t,
+                            )
+                            .map(|()| true),
+                        ),
+                        BlasGemmKind::StridedBatched { batch } => {
+                            #[cfg(feature = "cuda")]
+                            {
+                                if a_t.dtype != dtype::Dtype::Bf16
+                                    || b_t.dtype != dtype::Dtype::Bf16
+                                    || out_t.dtype != dtype::Dtype::Bf16
+                                {
+                                    None
+                                } else if bg.trans_b
+                                    && (bg.m == 1 || out_t.rows == 1)
+                                    && a_t.width == batch.saturating_mul(bg.k)
+                                    && out_t.width == batch.saturating_mul(bg.n)
+                                    && u64::from(b_t.rows) * u64::from(b_t.width)
+                                        == u64::from(batch) * u64::from(bg.n) * u64::from(bg.k)
+                                {
+                                    Some(
+                                        crate::kernels_cuda::linear::moe::matmul_grouped_strided(
+                                            run.ctx(),
+                                            a_t,
+                                            b_t,
+                                            &mut out_t,
+                                            batch,
+                                        )
+                                        .map(|()| true),
+                                    )
+                                } else {
+                                    Some(
+                                        crate::kernels_cuda::attn::mla::batched_matmul(
+                                            run.ctx(),
+                                            a_t,
+                                            b_t,
+                                            batch,
+                                            bg.k,
+                                            bg.n,
+                                            bg.trans_b,
+                                            &mut out_t,
+                                        )
+                                        .map(|()| true),
+                                    )
+                                }
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            {
+                                let _ = batch;
+                                None
+                            }
+                        }
+                        BlasGemmKind::Fp8Block { gran: 128 } => {
+                            #[cfg(feature = "cuda")]
+                            {
+                                let atoms_ptr = fp8_scales_ptr?;
+                                Some(crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul(
+                                    run.ctx(),
+                                    "blas_gemm",
+                                    a_t,
+                                    b_t.ptr,
+                                    atoms_ptr,
+                                    &mut out_t,
+                                ))
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            {
+                                None
+                            }
+                        }
+                        BlasGemmKind::Fp8Block { .. } | BlasGemmKind::Glu => None,
+                        BlasGemmKind::MxFp8 => {
+                            #[cfg(feature = "cuda")]
+                            {
+                                let atoms_ptr = fp8_scales_ptr?;
+                                Some(crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul_mx(
+                                    run.ctx(),
+                                    "blas_gemm",
+                                    a_t,
+                                    b_t.ptr,
+                                    atoms_ptr,
+                                    &mut out_t,
+                                ))
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            {
+                                None
+                            }
+                        }
+                    };
+                    let res = if lane_shaped {
+                        run.unseated(run_gemm)
+                    } else {
+                        run_gemm()
+                    };
+                    let Some(res) = res else {
+                        return Ok(false);
+                    };
+                    match res {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(false),
+                        Err(e) => {
+                            return Err(KernelError::Backend {
+                                op: "blas_gemm",
+                                detail: format!("cuBLAS matmul failed for `{}`: {e}", spec.symbol),
+                            });
+                        }
+                    }
+                }
+                PassOp::MemsetZero(mz) => {
+                    if mz.bytes > 0 {
+                        let slots = self.slots.get(&call.symbol);
+                        let base_ptr = if mz.slot == "SCRATCH" {
+                            if scratch_override_ptr != 0 {
+                                scratch_override_ptr
+                            } else {
+                                run.cover_scratch(cover_id).0
+                            }
+                        } else if mz.slot == "ZEROED_SCRATCH" {
+                            if zeroed_override_ptr != 0 {
+                                zeroed_override_ptr
+                            } else {
+                                self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
+                            }
+                        } else {
+                            find_out_slot(call, slots, &mz.slot)
+                                .or_else(|| find_in_slot(call, slots, &mz.slot))
+                                .filter(|&v| run.resolvable(v))
+                                .map_or(0, |v| run.tensor(v).ptr)
+                        };
+                        if base_ptr == 0 {
+                            return Ok(false);
+                        }
+                        if crate::sizing::active() {
+                            crate::kernels_cuda::sizing::counted();
+                        } else {
+                            let dst = base_ptr.wrapping_add(mz.offset) as *mut c_void;
+                            let stream = run.ctx().stream();
+                            // SAFETY: `dst..dst+mz.bytes` lies inside the resolved device
+                            // scratch/tensor slab and `stream` is the active CUDA/HIP stream.
+                            let res = unsafe {
+                                crate::device::ctx::check(
+                                    "cudaMemsetAsync(poem)",
+                                    crate::device::rt::cudaMemsetAsync(
+                                        dst,
+                                        0,
+                                        mz.bytes as usize,
+                                        stream.cast(),
+                                    ),
+                                )
+                            };
+                            res.map_err(|e| KernelError::Backend {
+                                op: "poem_memset_zero",
+                                detail: format!(
+                                    "memset_zero failed for `{}` ({}+{}, {}B): {e}",
+                                    spec.symbol, mz.slot, mz.offset, mz.bytes
+                                ),
+                            })?;
                         }
                     }
                 }
             }
-            Ok(true)
         }
-        #[cfg(not(feature = "device"))]
-        {
-            let _ = (
-                run,
-                cover_id,
-                spec_idx,
-                spec,
-                call,
-                base_dir,
-                plan,
-                lane_shaped,
-                stage_ptr,
-                live_rows,
-                bucket_rows,
-                seq_kv_meta_ptr,
-                step_plan_override,
-                scratch_override_ptr,
-                zeroed_override_ptr,
-                meta,
-            );
-            Ok(false)
-        }
+        Ok(true)
     }
 
     #[cfg(feature = "device")]
@@ -4290,576 +3609,6 @@ impl LoadedPacks {
         let _ = (before_nodes, patch_params);
         Ok(())
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_cuda_launch(
-        &self,
-        run: &mut Run<'_>,
-        cover_id: CoverId,
-        spec_idx: usize,
-        spec: &KernelSpec,
-        call: &BoundCall,
-        g: &GenericLaunchSpec,
-        rows: u32,
-    ) -> std::result::Result<bool, KernelError> {
-        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-        {
-            use crate::device::dr;
-            use crate::device::graph::{PatchParam, PatchableKernelNode};
-
-            let Some(loaded) = self.modules.get(&g.binary) else {
-                return Err(KernelError::Backend {
-                    op: "cuda_launch",
-                    detail: format!("CUDA module `{}` was not loaded at load()", g.binary),
-                });
-            };
-            if crate::sizing::active() {
-                return Ok(true);
-            }
-            let slots = self.slots.get(&call.symbol);
-            let stream = run.ctx().stream();
-            let capturing = crate::device::alloc::is_capturing(stream);
-            let lane_shaped = call
-                .outs
-                .iter()
-                .flatten()
-                .any(|&v| run.unwindowed_shaped(v));
-            let stage_ptr = if lane_shaped {
-                0
-            } else {
-                match run.ctx().stage() {
-                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
-                    _ => 0,
-                }
-            };
-            let span = run.window().span();
-            let offset_rows = if lane_shaped { 0 } else { span.row_offset };
-            let live_rows = if span.rows > 0 { span.rows } else { rows };
-            let bucket_rows = run.ctx().pad().bucket.max(live_rows);
-            let (scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
-            let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
-
-            for pass in &g.passes {
-                let Some(lf) = loaded.funcs.get(&pass.entry) else {
-                    return Err(KernelError::Backend {
-                        op: "cuda_launch",
-                        detail: format!(
-                            "entry `{}` not found in module `{}`",
-                            pass.entry, g.binary
-                        ),
-                    });
-                };
-                let func = lf.func;
-
-                let grid = pass.grid;
-                let block = pass.block;
-                let has_struct_arg = pass.args.iter().any(|a| {
-                    matches!(
-                        a,
-                        LaunchArg::StateRows { .. } | LaunchArg::TmaMap { .. } | LaunchArg::TmaNull
-                    )
-                });
-                let needs_patch = capturing
-                    && !has_struct_arg
-                    && pass.args.iter().any(LaunchArg::needs_graph_patch);
-
-                let mut pack = ParamPack::with_capacity(pass.args.len());
-                let mut patch_params: Vec<PatchParam> = if needs_patch {
-                    Vec::with_capacity(pass.args.len())
-                } else {
-                    Vec::new()
-                };
-
-                for arg in &pass.args {
-                    let pparam = eval_launch_arg(
-                        arg,
-                        &mut pack,
-                        run,
-                        call,
-                        slots,
-                        lane_shaped,
-                        stage_ptr,
-                        offset_rows,
-                        live_rows,
-                        bucket_rows,
-                        scratch_ptr,
-                        zeroed_ptr,
-                        0,
-                        0,
-                        PrimitiveMeta::default(),
-                    )?;
-                    if needs_patch {
-                        patch_params.push(pparam);
-                    }
-                }
-
-                let mut ptrs = pack.as_ptrs();
-
-                let before_nodes = if needs_patch {
-                    crate::device::graph::capture_graph_nodes(stream).map(|(_, n)| n)
-                } else {
-                    None
-                };
-
-                let config = dr::CUlaunchConfig {
-                    gridDimX: grid[0].max(1),
-                    gridDimY: grid[1].max(1),
-                    gridDimZ: grid[2].max(1),
-                    blockDimX: block[0].max(1),
-                    blockDimY: block[1].max(1),
-                    blockDimZ: block[2].max(1),
-                    sharedMemBytes: pass.shared_mem_bytes,
-                    hStream: stream.cast(),
-                    attrs: core::ptr::null_mut(),
-                    numAttrs: 0,
-                };
-                // SAFETY: `func` is owned by `self.modules` for the entire Shell
-                // lifetime; `arg_words` & `ptrs` outlive `cuLaunchKernelEx`.
-                let code = unsafe {
-                    dr::cuLaunchKernelEx(
-                        &raw const config,
-                        func,
-                        ptrs.as_mut_ptr(),
-                        core::ptr::null_mut(),
-                    )
-                };
-                if code != dr::CUresult::CUDA_SUCCESS {
-                    return Err(KernelError::Backend {
-                        op: "cuda_launch",
-                        detail: format!(
-                            "cuLaunchKernelEx(`{}` for `{}`) failed with CUresult {:?}",
-                            pass.entry, spec.symbol, code
-                        ),
-                    });
-                }
-
-                // Internal CUDA Graph Node Patching: capture the newly added
-                // `CUgraphNode` handle so `GraphExec::patch_live` patches it
-                // via `cuGraphExecKernelNodeSetParams_v2` before replay!
-                if let Some(prev) = before_nodes
-                    && let Some((_, after)) = crate::device::graph::capture_graph_nodes(stream)
-                {
-                    for node in after {
-                        if !prev.contains(&node) {
-                            let mut nty = dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
-                            // SAFETY: `node` was returned by `cuGraphGetNodes` on the active capture graph.
-                            let ok_ty = unsafe { dr::cuGraphNodeGetType(node, &raw mut nty) }
-                                == dr::CUresult::CUDA_SUCCESS
-                                && nty == dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL;
-                            if !ok_ty {
-                                continue;
-                            }
-                            crate::device::graph::record_patchable_kernel_node(
-                                PatchableKernelNode {
-                                    node: node.cast(),
-                                    func: func.cast(),
-                                    grid_live_div: [0, 0, 0],
-                                    grid_fixed: grid,
-                                    block,
-                                    shared_mem_bytes: pass.shared_mem_bytes,
-                                    params: patch_params.clone(),
-                                },
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(true)
-        }
-        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
-        {
-            let _ = (run, cover_id, spec_idx, spec, call, g, rows);
-            Ok(false)
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_so_plugin(
-        &self,
-        run: &mut Run<'_>,
-        cover_id: CoverId,
-        spec_idx: usize,
-        spec: &KernelSpec,
-        call: &BoundCall,
-        entry: &str,
-        scratch: &poem_ir::ScratchSpec,
-        rows: u32,
-    ) -> std::result::Result<bool, KernelError> {
-        let Some(plugin) = self.registry.get(entry) else {
-            return Err(KernelError::Backend {
-                op: "so_plugin",
-                detail: format!("Layer-2 plugin `{entry}` is not registered"),
-            });
-        };
-        let span = run.window().span();
-        // `run.tensor(*vid)` below already slices every row-shaped tensor to
-        // `span.row_offset..span.row_offset + span.rows` (while leaving weights
-        // and lane-shaped tensors unshifted). Pass `row_offset = 0` so plugins
-        // do not apply the window offset a second time!
-        let row_offset = 0;
-        let live_rows = if span.rows > 0 { span.rows } else { rows };
-        let bucket_rows = run.ctx().pad().bucket.max(live_rows);
-
-        let ins: Vec<PieTensorView> = call
-            .ins
-            .iter()
-            .map(|slot| match slot {
-                Some(vid) => tensor_to_view(run.tensor(*vid), false),
-                None => PieTensorView::absent(),
-            })
-            .collect();
-        let outs: Vec<PieTensorView> = call
-            .outs
-            .iter()
-            .map(|slot| match slot {
-                Some(vid) => tensor_to_view(run.tensor(*vid), true),
-                None => PieTensorView::absent(),
-            })
-            .collect();
-        let attrs = encode_attrs(&call.attrs);
-
-        let (ephemeral_scratch_ptr, ephemeral_scratch_bytes) = run.cover_scratch(cover_id);
-        let (zeroed_scratch_ptr, zeroed_scratch_bytes) = self
-            .zeroed_slabs
-            .get(&spec_idx)
-            .map_or((0, 0), |b| (b.ptr(), b.bytes() as u64));
-
-        let plan_key = scratch
-            .shared_plan_key
-            .as_deref()
-            .or(spec.scratch.shared_plan_key.as_deref())
-            .unwrap_or(entry);
-        let (device_plan_ptr, device_plan_bytes) =
-            self.step_plans.get(plan_key).map_or((0, 0), |s| {
-                (
-                    s.device.as_ref().map_or(0, Buffer::ptr),
-                    s.device_bytes as u64,
-                )
-            });
-        let user_handle = self
-            .plan_states
-            .get(&cover_id.0)
-            .map_or(core::ptr::null_mut(), |p| p.ptr);
-
-        let comm = PieCommView {
-            nccl_comm: run.ctx().comm("so_plugin").unwrap_or(core::ptr::null_mut()),
-            ..PieCommView::default()
-        };
-        let mut handles = self.build_handles(
-            run.ctx().stream(),
-            blas_handle(run.ctx(), "so_plugin"),
-            &raw const comm,
-        );
-        // Borrow the live `crate::kernels_cuda::Ctx` (carrying `tuning`, `stage`, `pad`,
-        // `cublas`, and device props) for the duration of this synchronous
-        // `enqueue()` call so consolidated CUDA packs honor every profile knob
-        // (e.g. `elemwise.rows_vec`, `pdl`) and staged CUDA Graph window.
-        handles.device_props = core::ptr::from_ref(run.ctx()).cast();
-        let device_window_ptr = if call
-            .outs
-            .iter()
-            .flatten()
-            .any(|&v| run.unwindowed_shaped(v))
-        {
-            0
-        } else {
-            match run.ctx().stage() {
-                crate::kernels_cuda::ArgValue::Ptr(ptr) => ptr,
-                _ => 0,
-            }
-        };
-        let ctx = PieEnqueueCtx {
-            user_handle,
-            ins: ins.as_ptr(),
-            n_ins: ins.len() as u32,
-            n_outs: outs.len() as u32,
-            outs: outs.as_ptr(),
-            attrs: attrs.as_ptr(),
-            n_attrs: attrs.len() as u32,
-            bucket_rows,
-            live_rows,
-            row_offset,
-            device_window_ptr,
-            ephemeral_scratch_ptr,
-            ephemeral_scratch_bytes,
-            zeroed_scratch_ptr,
-            zeroed_scratch_bytes,
-            device_plan_ptr,
-            device_plan_bytes,
-            handles: &raw const handles,
-        };
-
-        // SAFETY: `ctx` points to live device tensor views, attrs, and engine handles.
-        match unsafe { plugin.enqueue(&ctx) } {
-            PieStatus::Ok => Ok(true),
-            PieStatus::Declined => Ok(false),
-            other => Err(KernelError::Backend {
-                op: "so_plugin",
-                detail: format!(
-                    "Layer-2 plugin `{entry}` (`{}`) returned {other:?}",
-                    spec.symbol
-                ),
-            }),
-        }
-    }
-}
-
-/// Capture-policing gate run at `load()` for `CaptureSafe` Layer-2 `.so`
-/// plugins: captures one dry warmup call (`live_rows = 0`) under
-/// `cudaStreamCaptureModeThreadLocal`. If the plugin calls `cudaMalloc`,
-/// `cudaStreamSynchronize`, or any capture-illegal API inside `enqueue()`,
-/// CUDA aborts the capture and `load()` refuses the plugin immediately.
-///
-/// Thread-local, not global: `enqueue()` runs on this thread, so its calls
-/// are policed all the same, while a global capture would refuse every
-/// other thread's synchronize for its length (`cudaErrorStreamCaptureUnsupported`,
-/// 900), another model's load or fire on the device among them.
-fn verify_plugin_capture_safety(
-    device: &Context,
-    meta: &DeviceMeta,
-    plugin: &KernelPlugin,
-    user_handle: *mut c_void,
-    call: &BoundCall,
-) -> Result<()> {
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    {
-        use crate::device::rt;
-        let stream = device.stream();
-        // SAFETY: `stream` is bound to this thread's context; capture is
-        // begun and ended unconditionally within this function.
-        unsafe {
-            crate::device::ctx::check(
-                "cudaStreamBeginCapture(CapturePolice)",
-                rt::cudaStreamBeginCapture(
-                    stream.cast(),
-                    rt::cudaStreamCaptureMode::cudaStreamCaptureModeThreadLocal,
-                ),
-            )?;
-        }
-
-        let ins = vec![PieTensorView::absent(); call.ins.len()];
-        let outs = vec![PieTensorView::absent(); call.outs.len()];
-        let attrs = encode_attrs(&call.attrs);
-        let comm = PieCommView::default();
-        let handles = PieBackendHandles {
-            backend_kind: PieBackendKind::Cuda as u32,
-            device_ordinal: meta.ordinal,
-            sm_arch: meta.sm_arch,
-            num_sms: meta.sm_count,
-            stream,
-            cublaslt_handle: device
-                .ctx()
-                .cublas("capture_police")
-                .unwrap_or(core::ptr::null_mut()),
-            device_props: core::ptr::null(),
-            comm_view: &raw const comm,
-        };
-        let ctx = PieEnqueueCtx {
-            user_handle,
-            ins: ins.as_ptr(),
-            n_ins: ins.len() as u32,
-            n_outs: outs.len() as u32,
-            outs: outs.as_ptr(),
-            attrs: attrs.as_ptr(),
-            n_attrs: attrs.len() as u32,
-            bucket_rows: 0,
-            live_rows: 0,
-            row_offset: 0,
-            device_window_ptr: 0,
-            ephemeral_scratch_ptr: 0,
-            ephemeral_scratch_bytes: 0,
-            zeroed_scratch_ptr: 0,
-            zeroed_scratch_bytes: 0,
-            device_plan_ptr: 0,
-            device_plan_bytes: 0,
-            handles: &raw const handles,
-        };
-        // SAFETY: dry capture-policing warmup on the bound stream.
-        let status = unsafe { plugin.enqueue(&ctx) };
-
-        let mut graph: rt::cudaGraph_t = core::ptr::null_mut();
-        // SAFETY: ends the capture started above and destroys any resulting graph.
-        let end_code = unsafe { rt::cudaStreamEndCapture(stream.cast(), &raw mut graph) };
-        if !graph.is_null() {
-            // SAFETY: `graph` is a non-null graph returned by `cudaStreamEndCapture`.
-            unsafe {
-                let _ = rt::cudaGraphDestroy(graph);
-            }
-        }
-        if end_code != rt::cudaError::cudaSuccess {
-            return Err(Fault::Unsupported(format!(
-                "capture-policing gate REJECTED plugin `{}`: illegal stream-capture operation \
-                 (e.g. cudaMalloc or host sync) inside enqueue() (cudaStreamEndCapture={end_code:?})",
-                plugin.name()
-            )));
-        }
-        if matches!(
-            status,
-            PieStatus::Panic | PieStatus::InvalidArg | PieStatus::DeviceError
-        ) {
-            return Err(Fault::Unsupported(format!(
-                "capture-policing gate REJECTED plugin `{}`: warmup returned {status:?}",
-                plugin.name()
-            )));
-        }
-        Ok(())
-    }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
-    {
-        let _ = (device, meta, plugin, user_handle, call);
-        Ok(())
-    }
-}
-
-/// Public entry point to Poem's load-time Layer-2 plugin capture-policing gate
-/// (`verify_plugin_capture_safety`, `cudaStreamCaptureModeThreadLocal`) using a real
-/// statically linked `PieKernelVtable`.
-pub fn audit_plugin_capture_safety(
-    device: &Context,
-    vtable: pie_kernel_abi::PieKernelVtable,
-) -> Result<()> {
-    let plugin = KernelPlugin::from_static(vtable)
-        .map_err(|e| Fault::Unsupported(format!("plugin ABI validation rejected vtable: {e}")))?;
-    let dev_props = device.device();
-    let sm_major = dev_props.cc_major;
-    let sm_minor = 0u32;
-    let meta = DeviceMeta {
-        ordinal: device.ordinal(),
-        sm_count: dev_props.num_sm,
-        sm_arch: sm_major * 10 + sm_minor,
-        sm_major,
-        sm_minor,
-        max_smem: dev_props.max_smem_per_sm,
-        max_smem_optin: dev_props.max_smem_per_block_optin,
-        launch_ns: None,
-        cached_gbps: None,
-        rows_vec: true,
-        tcgen05: false,
-        warp_block_scale: false,
-        max_cluster: 1,
-    };
-    let call = BoundCall {
-        symbol: plugin.name().to_owned(),
-        alt: 0,
-        ins: Box::new([None]),
-        outs: Box::new([None]),
-        attrs: Box::new([]),
-    };
-    verify_plugin_capture_safety(device, &meta, &plugin, core::ptr::null_mut(), &call)
-}
-
-/// Runs a `PieKernelVtable`'s `enqueue` callback once OUTSIDE CUDA Graph capture
-/// on a dry context (measuring whether a naive non-captured unit test passes).
-pub fn audit_plugin_non_captured_enqueue(
-    device: &Context,
-    vtable: pie_kernel_abi::PieKernelVtable,
-) -> Result<bool> {
-    let plugin = KernelPlugin::from_static(vtable)
-        .map_err(|e| Fault::Unsupported(format!("plugin ABI validation rejected vtable: {e}")))?;
-    let comm = PieCommView::default();
-    let dev_props = device.device();
-    let handles = PieBackendHandles {
-        backend_kind: PieBackendKind::Cuda as u32,
-        device_ordinal: device.ordinal(),
-        sm_arch: dev_props.cc_major * 10,
-        num_sms: dev_props.num_sm,
-        stream: device.stream(),
-        cublaslt_handle: core::ptr::null_mut(),
-        device_props: core::ptr::null(),
-        comm_view: &raw const comm,
-    };
-    let ctx = PieEnqueueCtx {
-        user_handle: core::ptr::null_mut(),
-        ins: core::ptr::null(),
-        n_ins: 0,
-        n_outs: 0,
-        outs: core::ptr::null(),
-        attrs: core::ptr::null(),
-        n_attrs: 0,
-        bucket_rows: 16,
-        live_rows: 16,
-        row_offset: 0,
-        device_window_ptr: 0,
-        ephemeral_scratch_ptr: 0,
-        ephemeral_scratch_bytes: 0,
-        zeroed_scratch_ptr: 0,
-        zeroed_scratch_bytes: 0,
-        device_plan_ptr: 0,
-        device_plan_bytes: 0,
-        handles: &raw const handles,
-    };
-    // SAFETY: `ctx`, `ins`, `outs`, `attrs`, and `handles` remain valid on the
-    // stack for the duration of the synchronous `enqueue` vtable call.
-    let rc = unsafe { (plugin.vtable().enqueue)(&ctx) };
-    let _ = device.synchronize();
-    Ok(rc == PieStatus::Ok as i32)
-}
-
-fn select_arm(kimpl: &KernelImpl, rows: u32) -> &KernelImpl {
-    match kimpl {
-        KernelImpl::ByBucketRows(arms) => {
-            for arm in arms {
-                match arm.max_rows {
-                    Some(hi) if rows <= hi => return select_arm(&arm.impl_, rows),
-                    None => return select_arm(&arm.impl_, rows),
-                    _ => {}
-                }
-            }
-            &KernelImpl::Builtin
-        }
-        other => other,
-    }
-}
-
-fn map_dtype(dt: Dtype) -> PieDtype {
-    match dt {
-        Dtype::Bf16 => PieDtype::Bf16,
-        Dtype::F16 => PieDtype::F16,
-        Dtype::F32 => PieDtype::F32,
-        Dtype::I32 => PieDtype::I32,
-        Dtype::U32 => PieDtype::U32,
-        Dtype::I64 | Dtype::U64 => PieDtype::I64,
-        Dtype::U8 | Dtype::I8 => PieDtype::U8,
-        Dtype::E4m3 => PieDtype::Fp8E4m3,
-        Dtype::E5m2 => PieDtype::Fp8E5m2,
-        Dtype::U4g64 => PieDtype::U4g64,
-        Dtype::Mxfp4 | Dtype::E2m1 => PieDtype::Mxfp4,
-        Dtype::Nvfp4 => PieDtype::Nvfp4,
-        Dtype::Bool => PieDtype::Bool,
-        _ => PieDtype::Unknown,
-    }
-}
-
-fn tensor_to_view(t: crate::kernels_cuda::Tensor, mutable: bool) -> PieTensorView {
-    let mut flags = PIE_TENSOR_FLAG_CONTIGUOUS;
-    if mutable {
-        flags |= PIE_TENSOR_FLAG_MUTABLE;
-    }
-    PieTensorView {
-        ptr: t.ptr,
-        aux_ptr: 0,
-        aux2_ptr: 0,
-        rows: t.rows,
-        cols: t.width,
-        stride_rows: u64::from(t.width),
-        dtype: map_dtype(t.dtype) as u32,
-        flags,
-    }
-}
-
-fn encode_attrs(attrs: &[BoundAttr]) -> Vec<PieAttr> {
-    attrs
-        .iter()
-        .map(|a| match a {
-            BoundAttr::None => PieAttr::none(),
-            BoundAttr::Bool(b) => PieAttr::from_bool(*b),
-            BoundAttr::U32(v) => PieAttr::from_u32(*v),
-            BoundAttr::I32(v) => PieAttr::from_i32(*v),
-            BoundAttr::F32(v) => PieAttr::from_f32(*v),
-            BoundAttr::Str(s) => PieAttr::from_str_parts(s.as_ptr().cast(), s.len() as u32),
-        })
-        .collect()
 }
 
 /// The kernel library's headers, for a `.poem` CUDA source that includes
@@ -6804,6 +5553,8 @@ fn decodes_a_plane(plan: &ConcreteLaunchPlan) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use poem_ir::Dtype;
+
     use super::*;
 
     /// A wide table in each coded form, a prompt's rows by it: the plan decodes

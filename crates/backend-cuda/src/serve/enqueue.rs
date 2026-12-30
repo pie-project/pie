@@ -1136,12 +1136,7 @@ impl FireCtx<'_> {
         .with_host_comm(self.host_comm)
         .with_gpu_comm(self.gpu_comm)
         .with_overlay_root(self.overlay_root);
-        self.packs.prepare_step_with_run(
-            &run,
-            p.descriptor.rows,
-            p.descriptor.bucket,
-            self.device.stream(),
-        )?;
+        self.packs.prepare_step(&run, self.device.stream())?;
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }

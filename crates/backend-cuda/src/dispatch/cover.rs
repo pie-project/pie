@@ -4,8 +4,8 @@
 //! - `Binding::SynthRegion(key)` -> synthesized row kernel (`Run::region`)
 //! - `Binding::SynthAnchored(key)` -> contraction + epilogue (`Run::anchored`)
 //! - `Binding::SynthEpilogue(key)` -> landed-product epilogue (`Run::epilogue`)
-//! - `Binding::Pack(_)` -> Tier-1 `.poem` `configure(call, dev)` + NVRTC/HIPRTC
-//!   JIT plan or Tier-2 `.so` escape hatch via [`crate::plugins::LoadedPacks`].
+//! - `Binding::Pack(_)` -> its `.poem` manifest's `configure(call, dev)` plan,
+//!   compiled by NVRTC or hiprtc ([`crate::plugins::LoadedPacks`]).
 //!
 //! Returning `Ok(false)` lets
 //! `poem_exec::fire::walk` automatically descend the laminar `Cover` tree to

@@ -773,7 +773,7 @@ pub struct Run<'c> {
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
-    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins for this Shell.
+    /// The kernel packs this Shell loaded.
     packs: Option<&'c crate::plugins::LoadedPacks>,
     /// Sizing-only mode: bypass Tier-1 `.poem` primitives (and covers whose
     /// interior nodes all hold arena slots) so built-in fallback arms resolve
@@ -909,6 +909,7 @@ impl<'c> Run<'c> {
         self.packs
     }
 
+    #[cfg(feature = "device")]
     pub(crate) fn cover_scratch(&self, id: poem_ir::CoverId) -> (u64, u64) {
         self.arena.cover_scratch(id)
     }

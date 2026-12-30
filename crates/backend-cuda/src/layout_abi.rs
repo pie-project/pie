@@ -188,12 +188,5 @@ mod tests {
                 assert!(text.contains(sym), "{rel} missing `{sym}`");
             }
         }
-        let kernel_h =
-            std::fs::read_to_string(root.join("crates/kernel-abi/include/pie_kernel_abi.h"))
-                .expect("missing crates/kernel-abi/include/pie_kernel_abi.h");
-        assert!(kernel_h.contains(&format!(
-            "#define PIE_KERNEL_ABI_VERSION {}u",
-            pie_kernel_abi::PIE_KERNEL_ABI_VERSION
-        )));
     }
 }

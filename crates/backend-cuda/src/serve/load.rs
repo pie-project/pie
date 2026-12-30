@@ -5290,7 +5290,7 @@ pub(super) struct Baked {
     pub(super) programs: ProgramPlane,
     /// The active [`poem_ir::KernelSpec`] table on this shard.
     pub(super) specs: Vec<poem_ir::KernelSpec>,
-    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins.
+    /// The kernel packs, loaded.
     pub(super) packs: crate::plugins::LoadedPacks,
     /// The budget asked before the card cut its tokens at the asked lanes.
     /// What this load's stored measurements are keyed by.

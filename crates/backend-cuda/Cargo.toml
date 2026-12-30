@@ -20,7 +20,6 @@ toml = "1.1"
 tracing = "0.1"
 libc = "0.2"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-pie-kernel-abi = { path = "../kernel-abi" }
 poem-loop = { path = "../poem-loop" }
 
 engine = { path = "../engine" }

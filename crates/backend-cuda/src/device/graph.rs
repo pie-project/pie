@@ -9,7 +9,7 @@ static NEXT_CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 use crate::error::{Fault, Result};
 
-/// One parameter slot inside a captured Layer-1 kernel node that can be
+/// One parameter slot inside a captured kernel node that can be
 /// re-patched before `cudaGraphLaunch` via `cuGraphExecKernelNodeSetParams`.
 #[derive(Debug, Clone)]
 pub enum PatchParam {
@@ -23,7 +23,7 @@ pub enum PatchParam {
     OffsetPtr { base: u64, row_stride_bytes: u64 },
 }
 
-/// Recorded Layer-1 kernel node captured inside a [`Graph`] whose params/grid
+/// Recorded kernel node captured inside a [`Graph`] whose params/grid
 /// depend on per-fire `live_rows` or `offset_rows`.
 #[derive(Debug, Clone)]
 pub struct PatchableKernelNode {
@@ -55,7 +55,7 @@ pub fn active_capture_epoch() -> u64 {
     ACTIVE_CAPTURE_EPOCH.with(Cell::get)
 }
 
-/// Records a captured Layer-1 kernel node into the active `Graph::capture`, if any.
+/// Records a captured kernel node into the active `Graph::capture`, if any.
 pub fn record_patchable_kernel_node(entry: PatchableKernelNode) {
     CAPTURE_PATCHES.with(|slot| {
         if let Some(list) = slot.borrow_mut().as_mut() {
@@ -352,7 +352,7 @@ impl GraphExec {
         }
     }
 
-    /// Patches every recorded Layer-1 kernel node in this [`GraphExec`] with
+    /// Patches every recorded kernel node in this [`GraphExec`] with
     /// fresh `(live_rows, offset_rows)` via `cuGraphExecKernelNodeSetParams`
     /// before launching the graph!
     pub fn patch_live(&self, live_rows: u32, offset_rows: u32) -> Result<()> {
