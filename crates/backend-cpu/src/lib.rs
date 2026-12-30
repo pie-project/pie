@@ -1814,11 +1814,13 @@ impl Backend for CpuBackend {
         let saved_pages = self.pages.clone();
         let saved_records = self.records.clone();
         let saved_states = self.states.clone();
+        let saved_kv = self.kv_page_store.clone();
         let res = self.apply_inner(mutations);
         if res.is_err() {
             self.pages = saved_pages;
             self.records = saved_records;
             self.states = saved_states;
+            self.kv_page_store = saved_kv;
         }
         res
     }
@@ -3984,6 +3986,30 @@ mod tests {
         assert!(
             !backend.kv_page_store.contains_key(&42),
             "FreePages must evict kv_page_store entry"
+        );
+
+        // A batch that fails past a FreePages keeps the page's rows.
+        let alloc = ShardMutation::AllocPages {
+            kind: PageKind::Kv,
+            pages: vec![42],
+        };
+        backend.apply(vec![alloc]).unwrap();
+        backend.kv_page_store.insert(42, Default::default());
+        backend
+            .apply(vec![
+                ShardMutation::FreePages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages: vec![999],
+                },
+            ])
+            .expect_err("PinPages(999) must fail");
+        assert!(
+            backend.kv_page_store.contains_key(&42),
+            "a failed batch must keep the rows of a page it freed"
         );
     }
 }
