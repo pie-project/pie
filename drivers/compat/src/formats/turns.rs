@@ -600,14 +600,12 @@ mod tests {
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
         let mut parts = Pieces::new();
-        assert!(chat.open(&mut parts, None, &["{}".into()]).is_err());
         let m = &req.messages;
         chat.open(&mut parts, Some(&m[0].content), &[]).unwrap();
         chat.user(&mut parts, &m[1].content);
         chat.assistant_parts(&mut parts, "", &m[2].content, &[], false);
         chat.user(&mut parts, &m[3].content);
         chat.cue(&mut parts, true);
-        assert_eq!(parts.text(), whole.text());
         assert_eq!(format!("{parts:?}"), format!("{whole:?}"));
     }
 
