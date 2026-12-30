@@ -61,6 +61,14 @@ jobs:
       # The server an app embeds: no gateway or controller links.
       - name: cargo clippy (server, embedded only)
         run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
+      # NIXL is linked, not looked at, while linting: `NIXL_PREFIX` may name
+      # nothing. bindgen reads its header through libclang.
+      - name: cargo clippy (transport, pool and servers, nixl feature)
+        env:
+          NIXL_PREFIX: ${{ runner.temp }}/no-nixl
+        run: |
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+          cargo clippy --no-deps --all-targets -p transport -p pool -p pie-pool -p server -p pie-server -p pie-worker --features transport/tcp,transport/nixl,pool/nixl,pie-pool/nixl,server/nixl,pie-server/nixl,pie-worker/nixl -- -D warnings
 
   apple:
     name: "apple: backend-metal clippy + libpie for iOS + Swift package"
