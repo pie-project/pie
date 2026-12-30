@@ -6,8 +6,8 @@
 //! built before the device holds a byte of the model.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use crate::backend::{Buffer, Context, Frame, GpuApi, Memory, OnDone, Pending};
 use crate::books::{Books, Owner};
@@ -89,7 +89,7 @@ struct Played {
     /// it does ([`Facts::and_again`]): those laid so far.
     lost: u64,
     again: bool,
-    laid: Mutex<(bool, u64)>,
+    laid: std::sync::Mutex<(bool, u64)>,
 }
 
 impl Facts {

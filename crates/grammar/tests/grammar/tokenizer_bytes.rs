@@ -1,3 +1,5 @@
+// (the tokenizer's own tests use the rest)
+#[allow(dead_code)]
 #[path = "../../../tokenizer/tests/tokenizer/common/mod.rs"]
 mod tokenizer_fixtures;
 
