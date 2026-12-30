@@ -4,7 +4,7 @@
 pub use super::simt::{
     emitted_order, folded_reductions, fused, is_matmul_region, is_order_region, is_scan_region,
     matmul, order, region_analysis, rows, runtime, sampler, scan, second_party_region_supported,
-    singleton, spent_values, validate, validate_generated_region,
+    spent_values, validate, validate_generated_region,
 };
 
 use super::simt::{self, Dialect};
@@ -53,46 +53,6 @@ pub fn emit_region(
         region,
         &simt::rows::Rows::of(stage),
     )
-}
-
-pub fn emit_fused_region(
-    entry_name: &str,
-    stage: &CompiledStage,
-    region: &Region,
-) -> Result<String, EmitError> {
-    simt::emit_fused_region(
-        DIALECT,
-        entry_name,
-        stage,
-        region,
-        &simt::rows::Rows::of(stage),
-    )
-}
-
-pub fn emit_order_region(
-    entry_name: &str,
-    stage: &CompiledStage,
-    region: &Region,
-) -> Result<String, EmitError> {
-    simt::emit_order_region(
-        DIALECT,
-        entry_name,
-        stage,
-        region,
-        &simt::rows::Rows::of(stage),
-    )
-}
-
-pub fn emit_scan_region(
-    entry_name: &str,
-    stage: &CompiledStage,
-    region: &Region,
-) -> Result<String, EmitError> {
-    simt::emit_scan_region(DIALECT, entry_name, stage, region)
-}
-
-pub fn emit_singleton_region(entry_name: &str, op_tag: u8) -> Result<String, EmitError> {
-    simt::emit_singleton_region(DIALECT, entry_name, op_tag)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::codegen::error::{EmitError, RegionForm, ValueLayoutSite};
+use crate::codegen::error::{EmitError, RegionForm};
 use crate::codegen::wellformed::{ops_valid, region_ranges_valid, value_types_valid};
 
 use crate::plan::{CompiledStage, LibraryOp, Region, RegionKind, library_op_for_tag};
@@ -65,7 +65,7 @@ pub fn validate_generated_region(stage: &CompiledStage, region: &Region) -> Resu
         }
     }
     value_types_valid(stage)?;
-    ops_valid(stage, ValueLayoutSite::CudaFusedStage)?;
+    ops_valid(stage)?;
     region_ranges_valid(stage, region, RegionForm::Fused)?;
     for &node in &region.nodes {
         let op = &stage.normalized.ops[node.index()];

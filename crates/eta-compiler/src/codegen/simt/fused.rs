@@ -1,4 +1,4 @@
-use crate::codegen::error::{EmitError, EmitterKind, ValueLayoutSite};
+use crate::codegen::error::{EmitError, EmitterKind};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -13,7 +13,7 @@ use crate::codegen::op_view::{OpView, output_slot, reads_readout_plane, result_b
 use crate::codegen::slots::Slots;
 
 use super::runtime::{Dialect, runtime_source};
-use super::singleton::valid_identifier;
+use super::valid_identifier;
 use super::validate::validate_generated_region;
 
 pub(super) const PROLOGUE: &str = include_str!("../../../runtime/cuda/fused_block0.cuh");
@@ -704,9 +704,7 @@ pub fn emit_fused_region(
     let bases = result_bases(&ops);
     let next_value: u32 = ops.iter().map(|op| op.results).sum();
     if next_value as usize != stage.normalized.value_types.len() {
-        return Err(EmitError::NormalizedValueLayoutMismatch(
-            ValueLayoutSite::CudaFusedStage,
-        ));
+        return Err(EmitError::NormalizedValueLayoutMismatch);
     }
 
     let mut aliases = crate::codegen::alias::AliasTable::new();

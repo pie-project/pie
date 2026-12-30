@@ -30,7 +30,6 @@ pub use streamed::{
 pub use streamed_bindings::{STREAMED_BINDINGS_BUFFER, split_streamed_bindings};
 pub use streamed_topk::{TOPK_ROW_BYTES, emit_streamed_topk, streamed_topk_temporary_need};
 pub use topk::{emit_grouped_topk, grouped_topk_temporary_need};
-pub use validate::validate_singleton_plan;
 
 /// The library forms Metal's emitters serve: the nucleus sampler over f32
 /// rows, its rank cut, an f32 lane cut. The temperature-scaled Gumbel draw
@@ -54,11 +53,4 @@ pub struct M1ChannelEffect {
     pub take: bool,
     pub put: bool,
     pub capacity: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct M1OpMeta {
-    pub node: u32,
-    pub result_base: u32,
-    pub op: OpView,
 }

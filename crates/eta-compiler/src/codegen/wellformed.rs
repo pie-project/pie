@@ -1,4 +1,4 @@
-use crate::codegen::error::{EmitError, RegionForm, ValueLayoutSite};
+use crate::codegen::error::{EmitError, RegionForm};
 use crate::codegen::op_view::OpView;
 
 use crate::plan::{CompiledStage, Dimension, Region, SymbolicType};
@@ -69,27 +69,19 @@ pub fn region_ranges_valid(
     Ok(())
 }
 
-pub fn ops_valid(stage: &CompiledStage, site: ValueLayoutSite) -> Result<(), EmitError> {
+pub fn ops_valid(stage: &CompiledStage) -> Result<(), EmitError> {
     let mut result_base: u32 = 0;
     for op in &OpView::of_all(&stage.normalized.ops) {
         op_valid(op, result_base, stage)?;
         result_base += op.results;
     }
-    value_layout_valid(result_base, stage, site)
-}
-
-pub fn value_layout_valid(
-    defined: u32,
-    stage: &CompiledStage,
-    site: ValueLayoutSite,
-) -> Result<(), EmitError> {
-    if defined as usize != stage.normalized.value_types.len() {
-        return Err(EmitError::NormalizedValueLayoutMismatch(site));
+    if result_base as usize != stage.normalized.value_types.len() {
+        return Err(EmitError::NormalizedValueLayoutMismatch);
     }
     Ok(())
 }
 
-pub fn op_valid(op: &OpView, result_base: u32, stage: &CompiledStage) -> Result<(), EmitError> {
+fn op_valid(op: &OpView, result_base: u32, stage: &CompiledStage) -> Result<(), EmitError> {
     let value_types = &stage.normalized.value_types;
     let spec = OP_TABLE
         .iter()

@@ -1,4 +1,4 @@
-use crate::codegen::error::{EmitError, EmitterKind, RegionForm, ValueLayoutSite};
+use crate::codegen::error::{EmitError, EmitterKind, RegionForm};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -10,7 +10,7 @@ use crate::plan::{CompiledStage, LANE_TABLE_ABI_VERSION, LibraryOp, Region, Regi
 
 use super::fused::{PREAMBLE, PROLOGUE, SIGNATURE};
 use super::runtime::{Dialect, runtime_source};
-use super::singleton::valid_identifier;
+use super::valid_identifier;
 
 const BODY: &str = r#"
   (void)channels;
@@ -87,7 +87,7 @@ pub fn emit_scan_region(
         return Err(EmitError::LibraryRegionAbiInvalid(RegionForm::CudaScan));
     }
     value_types_valid(stage)?;
-    ops_valid(stage, ValueLayoutSite::CudaFusedStage)?;
+    ops_valid(stage)?;
     region_ranges_valid(stage, region, RegionForm::CudaScan)?;
 
     let ops: Vec<OpView> = OpView::of_all(&stage.normalized.ops);

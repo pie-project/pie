@@ -1,4 +1,4 @@
-use crate::codegen::error::{EmitError, EmitterKind, RegionForm, ValueLayoutSite};
+use crate::codegen::error::{EmitError, EmitterKind, RegionForm};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -10,7 +10,7 @@ use crate::plan::{CompiledStage, LANE_TABLE_ABI_VERSION, LibraryOp, Region, Regi
 
 use super::fused::{PREAMBLE, PROLOGUE, SIGNATURE};
 use super::runtime::{Dialect, runtime_source};
-use super::singleton::valid_identifier;
+use super::valid_identifier;
 
 const ORDER_WORKER_CAP: u32 = 256;
 
@@ -837,7 +837,7 @@ pub fn emit_order_region(
         return Err(EmitError::LibraryRegionAbiInvalid(RegionForm::CudaOrder));
     }
     value_types_valid(stage)?;
-    ops_valid(stage, ValueLayoutSite::CudaFusedStage)?;
+    ops_valid(stage)?;
     region_ranges_valid(stage, region, RegionForm::CudaOrder)?;
 
     let ops: Vec<OpView> = OpView::of_all(&stage.normalized.ops);
