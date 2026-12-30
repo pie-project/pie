@@ -78,12 +78,11 @@ policy::export!(Deadline);
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown
-wasm-tools component new target/wasm32-unknown-unknown/release/deadline.wasm -o deadline.wasm
 ```
 
 ```toml
 [runtime]
-worker_policy = "/path/to/deadline.wasm"
+worker_policy = "<deadline>/target/wasm32-unknown-unknown/release/deadline.wasm"
 ```
 
 SIGHUP reloads the policy the config names.

@@ -1,6 +1,4 @@
-//! **CAPTIONING THROUGH THE MEDIA DOOR** — `.wiki/alto/media-door.md` §1's
-//! guest surface, written exactly as it spells it, and the gate M-1(b) closes
-//! on.
+//! **CAPTIONING THROUGH THE MEDIA DOOR**: a picture, laid into the prompt.
 //!
 //! ```text
 //! let (span, img) = vision.picture(&bytes.into())?; // laid out, cut, spelled
