@@ -505,6 +505,7 @@ fn sched_channel() -> (SchedTx, SchedRx) {
 #[derive(Default)]
 struct LaneReplies {
     next_control_id: u64,
+    next_launch_id: u64,
     waits: FuturesUnordered<ReplyWait>,
 }
 
@@ -513,8 +514,14 @@ impl LaneReplies {
         self.waits.is_empty()
     }
 
-    fn post_launch(&mut self, reply: LaunchReplyRx) {
-        self.waits.push(ReplyWait::Launch(reply));
+    /// Waits for a launch's answer: the id it comes with, its batch's
+    /// ([`PendingLaunchBatch::id`]). Two that stand at once are read in any
+    /// order.
+    fn post_launch(&mut self, reply: LaunchReplyRx) -> u64 {
+        self.next_launch_id += 1;
+        let id = self.next_launch_id;
+        self.waits.push(ReplyWait::Launch { id, reply });
+        id
     }
 
     fn next_control_id(&mut self) -> u64 {
@@ -532,12 +539,12 @@ impl LaneReplies {
 }
 
 enum ReplyWait {
-    Launch(LaunchReplyRx),
+    Launch { id: u64, reply: LaunchReplyRx },
     Control { id: u64, reply: ControlReplyRx },
 }
 
 enum LaneReply {
-    Launch(LaunchResult),
+    Launch { id: u64, result: LaunchResult },
     Control { id: u64, commit: LaneCommit },
 }
 
@@ -549,13 +556,18 @@ impl std::future::Future for ReplyWait {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<LaneReply> {
         match self.get_mut() {
-            ReplyWait::Launch(reply) => std::pin::Pin::new(reply).poll(cx).map(|answer| {
-                LaneReply::Launch(answer.unwrap_or_else(|_| {
-                    Err("the engine lane dropped this launch unanswered"
-                        .to_string()
-                        .into())
-                }))
-            }),
+            ReplyWait::Launch { id, reply } => {
+                std::pin::Pin::new(reply)
+                    .poll(cx)
+                    .map(|answer| LaneReply::Launch {
+                        id: *id,
+                        result: answer.unwrap_or_else(|_| {
+                            Err("the engine lane dropped this launch unanswered"
+                                .to_string()
+                                .into())
+                        }),
+                    })
+            }
             ReplyWait::Control { id, reply } => {
                 std::pin::Pin::new(reply)
                     .poll(cx)
@@ -691,6 +703,8 @@ enum LaunchState {
 }
 
 struct PendingLaunchBatch {
+    /// What its answer comes with ([`LaneReplies::post_launch`]).
+    id: u64,
     state: LaunchState,
     #[allow(
         clippy::vec_box,

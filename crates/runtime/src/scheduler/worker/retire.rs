@@ -877,12 +877,19 @@ impl BatchScheduler {
         rollback_tx: &SchedTx,
     ) {
         match reply {
-            LaneReply::Launch(result) => {
-                let batch = in_flight_launches
-                    .iter_mut()
-                    .find(|batch| matches!(batch.state, LaunchState::Posted))
-                    .expect("a launch answer arrives only while its batch is posted");
-                Self::accept_launch_reply(batch, instances, result);
+            LaneReply::Launch { id, result } => {
+                let posted = |batch: &&mut PendingLaunchBatch| {
+                    batch.id == id && matches!(batch.state, LaunchState::Posted)
+                };
+                match in_flight_launches.iter_mut().find(posted) {
+                    Some(batch) => Self::accept_launch_reply(batch, instances, result),
+                    None => tracing::error!(
+                        id,
+                        accepted = result.is_ok(),
+                        "scheduler: the engine lane answered a launch no batch waits for (a \
+                         runtime bug): it is taken for no other's"
+                    ),
+                }
             }
             LaneReply::Control { id, commit } => Self::apply_control_commit(
                 id,

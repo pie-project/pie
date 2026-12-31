@@ -1491,6 +1491,7 @@ fn refused(
         pipelines: requests.iter().map(|r| r.pipeline_id).collect(),
     };
     let mut flying = VecDeque::from([PendingLaunchBatch {
+        id: 0,
         state: LaunchState::Failed(why.to_string()),
         batch_size: requests.len() as u64,
         total_tokens: requests.len(),
@@ -1633,4 +1634,178 @@ fn fires_cut_and_refused_alone_stay_alone_until_they_land() {
     );
     crate::rt::test_clock::stop();
     crate::planner::set_test_planner(0, engine, None);
+}
+
+/// The engine takes one launch and refuses the next, and both answers stand
+/// before the scheduler looks: whichever is read first, the fires it took are
+/// not failed while it runs them, nor the refused ones waited for. An answer
+/// no batch waits for is nobody's.
+#[test]
+fn answers_that_stand_together_reach_their_own_batches() {
+    let mut replies = LaneReplies::default();
+    let batch = |id| PendingLaunchBatch {
+        id,
+        state: LaunchState::Posted,
+        batch_size: 0,
+        total_tokens: 0,
+        requests: Vec::new(),
+        started: Instant::now(),
+        placement: Vec::new(),
+        unfired: Vec::new(),
+        behind: Vec::new(),
+        wave_slot: ::engine::wire::WaveSlot(0),
+        step_lanes: Vec::new(),
+    };
+    let mut flying = VecDeque::new();
+    let (taken, answer) = tokio::sync::oneshot::channel();
+    flying.push_back(batch(replies.post_launch(answer)));
+    assert!(replies.try_next().is_none());
+    // The second is posted, and both are answered in order, before a look.
+    let (refused, answer) = tokio::sync::oneshot::channel();
+    flying.push_back(batch(replies.post_launch(answer)));
+    assert!(taken.send(Ok(SubmissionCompletion::ready())).is_ok());
+    assert!(refused.send(Err("no room".to_string().into())).is_ok());
+    let (rollback, _items) = sched_channel();
+    let read = |reply, flying: &mut VecDeque<PendingLaunchBatch>| {
+        BatchScheduler::apply_lane_reply(
+            reply,
+            flying,
+            &mut HashMap::new(),
+            &mut InFlightControls::default(),
+            &mut CohortScheduler::new(1, 1, 1, 1),
+            &rollback,
+        );
+    };
+    while let Some(reply) = replies.try_next() {
+        read(reply, &mut flying);
+    }
+    assert!(
+        matches!(flying[0].state, LaunchState::Accepted(_)),
+        "the fires the engine took are failed"
+    );
+    assert!(matches!(&flying[1].state, LaunchState::Failed(why) if why == "no room"));
+
+    flying.push_back(batch(7));
+    let result = Err("another's".to_string().into());
+    read(LaneReply::Launch { id: 6, result }, &mut flying);
+    assert!(matches!(flying[2].state, LaunchState::Posted));
+}
+
+/// A step the card runs keeps its chat's pages, its state's slots and its
+/// result cell until it lands, though the launch after it is refused, both
+/// answers stand before the scheduler looks, and its chat has let go of all.
+#[test]
+fn a_running_step_keeps_its_room_whatever_the_next_one_is_told() {
+    use crate::store::kv::working_set::KvWorkingSet;
+    use crate::store::kv::write::PageCommit;
+    let model = crate::store::registry::register_model(16, &[8], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let kv = |of: &mut dyn FnMut(&mut crate::store::kv::KvStore)| {
+        crate::store::registry::with_kv_lock(&stores.kv, "test", |kv| of(kv));
+    };
+    // A fire that writes three pages of a set and one state record.
+    let mut fire = None;
+    kv(&mut |kv| {
+        let ws = kv.create_working_set();
+        let indexes: Vec<u64> = kv.reserve(ws, 3).unwrap().collect();
+        let mut granted = kv.reserve_device_pages(3).unwrap();
+        let prepared = kv.prepare_write_reserved(ws, &indexes, &mut granted);
+        let commit = || PageCommit {
+            token_hashes: Vec::new(),
+            page_hash: None,
+        };
+        let commits: Vec<PageCommit> = (0..3).map(|_| commit()).collect();
+        let seq = kv.publish_prepared(prepared.unwrap(), &commits).unwrap();
+        fire = Some((ws, [seq, kv.begin_fire()]));
+    });
+    let (ws, seqs) = fire.unwrap();
+    let set = KvWorkingSet::new(model, 0, ws, 16);
+    let lease = set.fire_lease().unwrap();
+    let (state, touch) = {
+        let mut rs = stores.rs.lock().unwrap();
+        let state = rs.create_working_set(crate::store::rs::RsGeometry {
+            state_size: 4096,
+            buffer_page_tokens: 4,
+        });
+        let prepared = rs.prepare_group(state, true, false, None, None, None);
+        (state, rs.publish_prepared(prepared.unwrap()).unwrap())
+    };
+    let (runs, next) = (refused_request(1), refused_request(2));
+    // What its pipeline hangs on its landing, and the step's own hold.
+    let landing = runs.completion.clone();
+    let cell = landing.terminal_cell_ptr();
+    let settles = stores.clone();
+    landing.on_settled(move || {
+        crate::store::registry::with_kv_lock(&settles.kv, "test", |kv| {
+            seqs.into_iter().for_each(|seq| kv.settle(seq));
+        });
+        settles.rs.lock().unwrap().settle(touch);
+        drop(lease);
+    });
+    set.release();
+    stores.rs.lock().unwrap().release_working_set(state);
+
+    let mut replies = LaneReplies::default();
+    let batch = |id, request| PendingLaunchBatch {
+        id,
+        state: LaunchState::Posted,
+        batch_size: 1,
+        total_tokens: 1,
+        requests: vec![request],
+        started: Instant::now(),
+        placement: Vec::new(),
+        unfired: Vec::new(),
+        behind: Vec::new(),
+        wave_slot: ::engine::wire::WaveSlot(0),
+        step_lanes: Vec::new(),
+    };
+    let mut flying = VecDeque::new();
+    let (taken, answer) = tokio::sync::oneshot::channel();
+    flying.push_back(batch(replies.post_launch(answer), runs));
+    assert!(replies.try_next().is_none());
+    let (refused, answer) = tokio::sync::oneshot::channel();
+    flying.push_back(batch(replies.post_launch(answer), next));
+    let broker = crate::engine::CompletionBroker::new();
+    assert!(taken.send(Ok(broker.submission_completion(1))).is_ok());
+    let why = "vm memory flush: kv_pages exhausted: wanted 1, 0 available";
+    assert!(refused.send(Err(why.to_string().into())).is_ok());
+    let (rollback, _items) = sched_channel();
+    let mut held = Vec::new();
+    while let Some(reply) = replies.try_next() {
+        BatchScheduler::apply_lane_reply(
+            reply,
+            &mut flying,
+            &mut HashMap::new(),
+            &mut InFlightControls::default(),
+            &mut CohortScheduler::new(1, 1, 1, 1),
+            &rollback,
+        );
+    }
+    BatchScheduler::retire_ready_launches(
+        &mut flying,
+        &mut HashMap::new(),
+        &Arc::new(SchedulerStats::default()),
+        &mut CohortScheduler::new(1, 1, 1, 1),
+        &mut held,
+        9_978,
+    );
+    let free = || {
+        let mut pages = 0;
+        kv(&mut |kv| pages = kv.available_pages());
+        (pages, stores.rs.lock().unwrap().available().slots)
+    };
+    let others: Vec<_> = (0..64)
+        .map(|_| crate::engine::WorkItemCompletion::new(1, 0))
+        .collect();
+    let cell_had = others
+        .iter()
+        .any(|other| Arc::ptr_eq(&other.terminal_cell_ptr().0, &cell.0));
+    assert_eq!(
+        (free(), cell_had),
+        ((5, 3), false),
+        "(free pages and slots, its cell another's) while the step runs"
+    );
+    drop(flying);
+    landing.reject("it lands, its chat gone");
+    assert_eq!(free(), (8, 4));
 }

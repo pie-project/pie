@@ -539,8 +539,9 @@ impl BatchScheduler {
                 instance.in_flight += 1;
             }
         }
-        replies.post_launch(engine_loop.fire(submission, total_tokens > batch_size as usize));
+        let reply = engine_loop.fire(submission, total_tokens > batch_size as usize);
         in_flight_launches.push_back(PendingLaunchBatch {
+            id: replies.post_launch(reply),
             state: LaunchState::Posted,
             requests,
             started: Instant::now(),
