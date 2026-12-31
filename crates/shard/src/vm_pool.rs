@@ -1336,7 +1336,7 @@ impl VmPool {
         let mut opened = 0;
         if !self.named.is_empty() {
             let limit = self.committed_phys_limit();
-            let packs = !self.record_shapes.iter().any(|m| Some(m.id) == of);
+            let packs = !of.is_some_and(|shape| self.is_record_shape(shape));
             while packs && opened < chunks && self.free_chunk_by_packing_records(engine, limit)? {
                 opened += 1;
             }
@@ -1747,6 +1747,25 @@ impl VmPool {
             Self::push_evicted(events, PageKind::Record, id);
         }
         Ok(())
+    }
+
+    /// Gives up the record unpinned in `mode` that was used longest ago:
+    /// cache moves to the host or is dropped, what is preserved only moves.
+    /// Whether one went.
+    fn give_up_oldest_record(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        mode: UnpinMode,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<bool> {
+        let Some(id) = self.oldest_unpinned_record(mode) else {
+            return Ok(false);
+        };
+        if mode == UnpinMode::Preserve {
+            return self.swap_out_record(engine, id, events);
+        }
+        self.move_or_drop_record(engine, id, events)?;
+        Ok(true)
     }
 
     /// The idle cache on the host used longest ago.
@@ -2188,6 +2207,15 @@ impl VmPool {
             let (guest, slack) = self.open_chunk_tallies(kv.id);
             let netted = guest.max(self.guest_reserve_chunks());
             let capacity = self.safe_state_chunks_capacity().saturating_sub(netted);
+            // Less what it gives as it is asked, the records packed. A record
+            // is not given it ([`Self::alloc_device_slot`]): of one shape it
+            // takes those free slots as they lie, of two a part could need a
+            // chunk that only the other's give.
+            let packs = match self.record_chunks_to_pack(self.committed_phys_limit())[..] {
+                [(_, chunks)] if self.record_shapes.len() == 1 => chunks,
+                _ => 0,
+            };
+            let slack = slack.saturating_sub(packs);
             let chunks = capacity.saturating_sub(slack + self.headroom_of(capacity));
             let pages =
                 u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
@@ -2564,10 +2592,12 @@ impl VmPool {
     /// its group, a program that keeps page lists on the device, and the
     /// steps of the frame being translated.
     fn kv_pages_may_move(&self) -> bool {
-        self.supports_tiers
-            && !self.kv_moves_barred
-            && !self.growing_records
-            && self.device_geometry.is_empty()
+        !self.growing_records && self.kv_pages_may_move_between_frames()
+    }
+
+    /// [`Self::kv_pages_may_move`], but for the frame being translated.
+    fn kv_pages_may_move_between_frames(&self) -> bool {
+        self.supports_tiers && !self.kv_moves_barred && self.device_geometry.is_empty()
     }
 
     /// Empties kv chunk `victim` into free slots of the other kv chunks
@@ -2956,6 +2986,38 @@ impl VmPool {
         Ok(true)
     }
 
+    /// The chunks of `shape` below `limit` that a pack takes part in, with
+    /// the free slots of each.
+    fn packable_chunks(
+        &self,
+        shape: ShapeId,
+        limit: u32,
+    ) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let chunks = self.non_full_chunks.get(&shape).into_iter().flatten();
+        chunks.filter_map(move |&logical| {
+            let below = self.table.physical(logical).is_some_and(|p| p < limit);
+            let chunk = self.open_chunks.get(&logical)?;
+            (below && chunk.pinned_run.is_none()).then_some((chunk.free_indices.len(), logical))
+        })
+    }
+
+    /// The record shapes whose free slots below `limit` add up to whole
+    /// chunks, and to how many: what [`Self::free_chunk_by_packing_records`]
+    /// frees one after another, and so what the stated target counts on
+    /// ([`Self::stated_kv`]). None where nothing may move.
+    fn record_chunks_to_pack(&self, limit: u32) -> Vec<(ShapeId, u32)> {
+        if !self.kv_pages_may_move_between_frames() {
+            return Vec::new();
+        }
+        (self.record_shapes.iter())
+            .filter_map(|meta| {
+                let free: usize = (self.packable_chunks(meta.id, limit)).map(|(n, _)| n).sum();
+                let chunks = free as u32 / meta.slots_per_chunk.max(1);
+                (chunks > 0).then_some((meta.id, chunks))
+            })
+            .collect()
+    }
+
     /// Frees one whole chunk below `limit` where a record shape's free
     /// slots lie scattered over its chunks (a parked record leaves its
     /// slots, not its chunks): the emptiest chunk of that shape is emptied
@@ -2971,19 +3033,11 @@ impl VmPool {
         if !self.kv_pages_may_move() {
             return Ok(false);
         }
-        let shapes: Vec<ShapeId> = self.record_shapes.iter().map(|m| m.id).collect();
-        let mut victims: Vec<(usize, u32)> = shapes
-            .iter()
-            .filter_map(|id| self.non_full_chunks.get(id))
-            .flatten()
-            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
-            .filter_map(|&l| {
-                let chunk = self.open_chunks.get(&l)?;
-                chunk
-                    .pinned_run
-                    .is_none()
-                    .then_some((chunk.free_indices.len(), l))
-            })
+        // (not of a shape that gives none: its chunks, the emptier, were all
+        // that was tried)
+        let shapes = self.record_chunks_to_pack(limit);
+        let mut victims: Vec<(usize, u32)> = (shapes.iter())
+            .flat_map(|&(shape, _)| self.packable_chunks(shape, limit))
             .collect();
         // The emptiest first: the fewest pieces to move.
         victims.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -2993,6 +3047,10 @@ impl VmPool {
             }
         }
         Ok(false)
+    }
+
+    fn is_record_shape(&self, shape: ShapeId) -> bool {
+        self.record_shapes.iter().any(|meta| meta.id == shape)
     }
 
     fn alloc_device_slot(
@@ -3017,10 +3075,10 @@ impl VmPool {
             Err(err) => return Err(err),
         };
         // Records' free slots that add up to a chunk give it first: a pack
-        // loses nothing, where reclaiming moves or drops idle state. A shape
-        // that is not that record shape takes a chunk the records are packed
-        // out of.
-        if !self.record_shapes.iter().any(|m| m.id == meta.id)
+        // loses nothing, where reclaiming moves or drops idle state. Not for a
+        // record: a take for one moves no record, for who takes may hold the
+        // places of others (a return holds those it brings back).
+        if !self.is_record_shape(meta.id)
             && self.free_chunk_by_packing_records(engine, self.committed_phys_limit())?
             && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
         {
@@ -3193,12 +3251,14 @@ impl VmPool {
                 return Ok(true);
             }
         }
-        while let Some(id) = self.oldest_unpinned_record(UnpinMode::Droppable) {
-            if let Some(RecordState::UnpinnedResident { pieces, .. }) = self.records.remove(&id) {
-                self.free_record_device_pieces(pieces);
-                Self::push_evicted(events, PageKind::Record, id);
-            }
-            if satisfied(self) {
+        // Records go one at a time: what one leaves lies scattered over the
+        // chunks of others, and may be a chunk once those are packed (not
+        // for a record, as in [`Self::alloc_device_slot`]).
+        let packs = !prefer_shape.is_some_and(|shape| self.is_record_shape(shape));
+        while self.give_up_oldest_record(engine, UnpinMode::Droppable, events)? {
+            if satisfied(self)
+                || (packs && self.free_chunk_by_packing_records(engine, limit)? && satisfied(self))
+            {
                 return Ok(true);
             }
         }
@@ -3231,9 +3291,10 @@ impl VmPool {
                 return Ok(true);
             }
         }
-        while let Some(id) = self.oldest_unpinned_record(UnpinMode::Movable) {
-            self.move_or_drop_record(engine, id, events)?;
-            if satisfied(self) {
+        while self.give_up_oldest_record(engine, UnpinMode::Movable, events)? {
+            if satisfied(self)
+                || (packs && self.free_chunk_by_packing_records(engine, limit)? && satisfied(self))
+            {
                 return Ok(true);
             }
         }
@@ -3247,11 +3308,10 @@ impl VmPool {
                 return Ok(true);
             }
         }
-        while let Some(id) = self.oldest_unpinned_record(UnpinMode::Preserve) {
-            if !self.swap_out_record(engine, id, events)? {
-                break;
-            }
-            if satisfied(self) {
+        while self.give_up_oldest_record(engine, UnpinMode::Preserve, events)? {
+            if satisfied(self)
+                || (packs && self.free_chunk_by_packing_records(engine, limit)? && satisfied(self))
+            {
                 return Ok(true);
             }
         }
@@ -5151,6 +5211,10 @@ impl VmPool {
             && let Some(l) = self.take_free_logical_below(self.committed_phys_limit())
         {
             l
+        } else if self.free_chunk_by_packing_records(engine, self.committed_phys_limit())?
+            && let Some(l) = self.take_free_logical_below(self.committed_phys_limit())
+        {
+            l
         } else {
             self.reclaim_until(
                 engine,
@@ -5867,6 +5931,10 @@ impl VmPool {
             }
         }
         let limit = self.committed_phys_limit();
+        // Room the target states for records to be packed out of.
+        while self.free_chunks_below_limit() < need.chunks()
+            && self.free_chunk_by_packing_records(engine, limit)?
+        {}
         let free = self.free_chunks_below_limit();
         if free < need.chunks() {
             return Ok(());
@@ -5907,6 +5975,47 @@ impl VmPool {
             ),
         }
         Ok(())
+    }
+
+    /// Gives up one idle record, cache first, where fewer than `run` chunks
+    /// are free and packs would make up for it with every idle record gone:
+    /// what waits for room asks again and again. Whether one went.
+    fn give_up_record_to_pack(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        run: u32,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<bool> {
+        let free = self.free_chunks_below_limit();
+        if free >= run || !self.kv_pages_may_move() {
+            return Ok(false);
+        }
+        let limit = self.committed_phys_limit();
+        let gives = |meta: &ShapeMeta| {
+            let open: usize = self.packable_chunks(meta.id, limit).map(|(n, _)| n).sum();
+            let idle = (self.records.values())
+                .filter_map(|state| match state {
+                    RecordState::UnpinnedResident { pieces, .. } => Some(pieces),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|(shape, _)| *shape == meta.id);
+            let idle: usize = idle.map(|(_, slots)| slots.len()).sum();
+            (open + idle) as u32 / meta.slots_per_chunk.max(1)
+        };
+        if free + self.record_shapes.iter().map(gives).sum::<u32>() < run {
+            return Ok(false);
+        }
+        for mode in [
+            UnpinMode::Droppable,
+            UnpinMode::Movable,
+            UnpinMode::Preserve,
+        ] {
+            if self.give_up_oldest_record(engine, mode, events)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn alloc_contiguous_chunk_run(
@@ -5975,6 +6084,8 @@ impl VmPool {
                     None if self.open_run_by_moving(engine, run, limit)? => self
                         .find_chunk_run(run, limit, &HashMap::new())
                         .ok_or_else(|| exhausted(self))?,
+                    None if self.free_chunk_by_packing_records(engine, limit)? => continue,
+                    None if self.give_up_record_to_pack(engine, run, events)? => continue,
                     None => return Err(exhausted(self)),
                 };
                 break window;
@@ -8935,6 +9046,304 @@ mod tests {
                 .is_err()
         );
         assert_eq!(pool.record_chunks_relocated(), 1, "nothing moved back");
+    }
+
+    /// Room records are packed out of is stated, records in use among them,
+    /// and is there for a flush's pages and for a bind's run or part of a
+    /// chunk: withheld, a chat it was enough for waited, alone on the device.
+    /// Where the pool may not pack it is not stated.
+    #[test]
+    fn room_the_records_are_packed_out_of_is_stated_and_given() {
+        for takes in ["pages", "a run", "slots of one chunk"] {
+            let (mut pool, mut eng, _) = pool_with_scattered_records();
+            let mut ev = Vec::new();
+            if takes == "a run" {
+                // Kv lets a chunk go: with the records' one, a run of two.
+                let pages: Vec<u32> = (0..64)
+                    .filter(|&page| pool.page_get(PageKind::Kv, page).is_some())
+                    .collect();
+                pool.free_pages(PageKind::Kv, &pages[..2]).unwrap();
+            }
+            let stated = pool.target_kv_capacity_pages();
+            pool.note_device_geometry(InstanceId(1));
+            assert_eq!(
+                pool.target_kv_capacity_pages(),
+                stated - 2,
+                "a chunk of two"
+            );
+            pool.device_geometry.clear();
+            let meta = pool.shapes_by_id[&ShapeId(3)];
+            if takes == "slots of one chunk" {
+                pool.alloc_contiguous_slots(&mut eng, meta, 2, &mut ev)
+                    .expect("two slots side by side");
+            } else if takes == "a run" {
+                let mut need = GuestNeed::default();
+                need.run(2, 1);
+                pool.make_room_for(&mut eng, &need).unwrap();
+                pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
+                    .expect("a run of two chunks");
+            } else {
+                pool.alloc_pages(&mut eng, PageKind::Kv, &[100, 101], &mut ev)
+                    .expect("two pages");
+                assert_eq!(pool.target_kv_capacity_pages(), stated);
+            }
+            assert_eq!(pool.record_chunks_relocated(), 1);
+            assert!(record_slots(&pool, 1).len() == 3 && record_slots(&pool, 3).len() == 3);
+        }
+    }
+
+    /// An idle record's slots are stated as room, and lie scattered like any
+    /// record's. Given up it leaves no chunk free, but slots enough for a
+    /// pack, and the same take gets the chunk: a page's, slots of one chunk,
+    /// or a run. Of two idle records one is enough, and the newer one stays.
+    #[test]
+    fn a_take_packs_the_room_one_idle_record_leaves() {
+        for mode in [
+            UnpinMode::Droppable,
+            UnpinMode::Movable,
+            UnpinMode::Preserve,
+        ] {
+            for takes in ["a page", "slots of one chunk", "a run"] {
+                // Five records of 3 slots in four chunks, one slot free. Kv
+                // holds the one chunk left.
+                let (mut pool, mut eng) = record_pool(3, 4, 6);
+                let mut ev = Vec::new();
+                // (what is set aside only moves to the host)
+                let facts = ChunkFacts {
+                    host_chunks: 4,
+                    ..pool.facts.clone()
+                };
+                pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+                for id in 1..=5 {
+                    pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+                }
+                pool.alloc_pages(&mut eng, PageKind::Kv, &[0, 1], &mut ev)
+                    .unwrap();
+                assert!(pool.free_logical.is_empty(), "no chunk free");
+                pool.unpin_records(&mut eng, &[2], mode, &mut ev).unwrap();
+                pool.unpin_records(&mut eng, &[4], mode, &mut ev).unwrap();
+                assert!(pool.record_chunks_to_pack(u32::MAX).is_empty());
+                let meta = pool.shapes_by_id[&ShapeId(3)];
+                if takes == "a page" {
+                    pool.alloc_pages(&mut eng, PageKind::Kv, &[2], &mut ev)
+                        .expect(takes);
+                } else if takes == "slots of one chunk" {
+                    pool.alloc_contiguous_slots(&mut eng, meta, 2, &mut ev)
+                        .expect(takes);
+                } else {
+                    // Kv's chunk and the records' one.
+                    pool.free_pages(PageKind::Kv, &[0, 1]).unwrap();
+                    pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
+                        .expect(takes);
+                }
+                assert_eq!(pool.record_chunks_relocated(), 1);
+                let there = |id: u32| {
+                    matches!(
+                        pool.records.get(&id),
+                        Some(RecordState::UnpinnedResident { .. })
+                    )
+                };
+                assert_eq!((there(2), there(4)), (false, true), "{mode:?}, {takes}");
+            }
+        }
+    }
+
+    /// A run that all the idle records gone would not make room for takes
+    /// none of them: a program that waits asks again and again.
+    #[test]
+    fn a_run_no_idle_record_makes_room_for_leaves_them() {
+        let (mut pool, mut eng) = record_pool(3, 4, 6);
+        let mut ev = Vec::new();
+        for id in 1..=5 {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        let ids = [2, 4];
+        pool.unpin_records(&mut eng, &ids, UnpinMode::Droppable, &mut ev)
+            .unwrap();
+        // One chunk is free, and the seven slots of 2 and 4 and between make
+        // one more.
+        let meta = pool.shapes_by_id[&ShapeId(3)];
+        let run = pool.alloc_contiguous_chunk_run(&mut eng, meta, 3, &mut ev);
+        assert!(matches!(run, Err(Error::Exhausted { .. })), "{run:?}");
+        let idle = |id| matches!(pool.records[id], RecordState::UnpinnedResident { .. });
+        assert!(ids.iter().all(idle));
+        pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
+            .expect("a run of two");
+    }
+
+    /// Free slots short of a chunk are neither stated nor withheld, and the
+    /// buffered rows' are withheld as before, for no pack frees theirs.
+    #[test]
+    fn room_no_pack_frees_stays_withheld() {
+        let (mut pool, mut eng, _) = pool_with_scattered_records();
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[100, 101], &mut ev)
+            .unwrap();
+        let stated = pool.target_kv_capacity_pages();
+        assert!(pool.record_chunks_to_pack(u32::MAX).is_empty());
+        let refused = pool.alloc_pages(&mut eng, PageKind::Kv, &[102], &mut ev);
+        assert!(matches!(refused, Err(Error::Exhausted { .. })));
+        // Two chunks of rows, a page of each let go.
+        pool.free_pages(PageKind::Kv, &[100, 101]).unwrap();
+        let kv: Vec<u32> = (0..64)
+            .filter(|&page| pool.page_get(PageKind::Kv, page).is_some())
+            .collect();
+        pool.free_pages(PageKind::Kv, &kv[..2]).unwrap();
+        pool.alloc_pages(&mut eng, PageKind::RsBuffer, &[1, 2, 3, 4], &mut ev)
+            .unwrap();
+        assert_eq!(pool.target_kv_capacity_pages(), stated);
+        pool.free_pages(PageKind::RsBuffer, &[1, 3]).unwrap();
+        assert!(pool.packs_records());
+        assert_eq!(pool.target_kv_capacity_pages(), stated - 2);
+    }
+
+    /// Records of two shapes in four chunks each, no chunk free. The first
+    /// shape's chunks are the emptier (3 free slots of 16) and give no
+    /// chunk; the second's (2 of 8) give one.
+    fn pool_with_two_record_shapes() -> (VmPool, MockPoolEngine) {
+        let (mut pool, eng) = record_pool(1, 16, 9);
+        let other = ShapeMeta {
+            id: ShapeId(4),
+            slots_per_chunk: 8,
+            slot_bytes: 256,
+            pieces: 1,
+        };
+        pool.shapes_by_id.insert(other.id, other);
+        pool.record_shapes.push(other);
+        for id in 0..8 {
+            let (shape, spc, live) = [(ShapeId(2), 16, 13), (other.id, 8, 6)][id as usize % 2];
+            let logical = pool.free_logical.pop_first().expect("a free chunk");
+            let mut chunk = OpenChunk::new(shape, spc);
+            let slots = (0..live).map(|_| chunk.alloc_one(logical).unwrap());
+            let pieces = vec![(shape, slots.collect())];
+            pool.open_chunks.insert(logical, chunk);
+            pool.non_full_chunks
+                .entry(shape)
+                .or_default()
+                .insert(logical);
+            pool.records.insert(id, RecordState::Pinned { pieces });
+        }
+        (pool, eng)
+    }
+
+    /// Of two record shapes the one with the emptier chunks has not a chunk's
+    /// worth of free slots, the other has: it is stated, and packed.
+    #[test]
+    fn a_shape_that_gives_no_chunk_hides_none_that_does() {
+        let (mut pool, mut eng) = pool_with_two_record_shapes();
+        assert_eq!(pool.record_chunks_to_pack(u32::MAX), [(ShapeId(4), 1)]);
+        assert!(
+            pool.free_chunk_by_packing_records(&mut eng, u32::MAX)
+                .unwrap()
+        );
+        assert!(pool.record_chunks_to_pack(u32::MAX).is_empty());
+    }
+
+    /// Records of two pieces: one in a chunk of its own, one of four to a
+    /// chunk. 1 and 4 lie in one chunk of the second shape, 5 alone in
+    /// another, 6 and 7 on the host, and kv holds what else there is: the
+    /// second shape's five free slots would give a chunk.
+    fn pool_with_a_record_alone_in_its_chunk() -> (VmPool, MockPoolEngine) {
+        let (mut pool, mut eng) = record_pool(1, 1, 10);
+        let facts = ChunkFacts {
+            host_chunks: 8,
+            ..pool.facts.clone()
+        };
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        let other = ShapeMeta {
+            id: ShapeId(4),
+            slots_per_chunk: 4,
+            slot_bytes: 512,
+            pieces: 1,
+        };
+        pool.shapes_by_id.insert(other.id, other);
+        pool.record_shapes.push(other);
+        let mut ev = Vec::new();
+        for id in 1..=7 {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        pool.unpin_records(&mut eng, &[6, 7], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        for id in [6, 7] {
+            assert!(pool.swap_out_record(&mut eng, id, &mut ev).unwrap());
+        }
+        pool.free_records(&[2, 3]).unwrap();
+        let mut page = 0;
+        while !pool.free_logical.is_empty() {
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[page, page + 1], &mut ev)
+                .unwrap();
+            page += 2;
+        }
+        assert_eq!(pool.record_chunks_to_pack(u32::MAX), [(ShapeId(4), 1)]);
+        (pool, eng)
+    }
+
+    fn record_pieces(pool: &VmPool, id: u32) -> RecordPieces {
+        match &pool.records[&id] {
+            RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. } => {
+                pieces.clone()
+            }
+            RecordState::Swapped { .. } => panic!("record {id} lies on the device"),
+        }
+    }
+
+    /// Every record on the device lies in slots that are its own.
+    fn records_lie_apart(pool: &VmPool) {
+        let mut seen = BTreeSet::new();
+        for (&id, state) in &pool.records {
+            if matches!(state, RecordState::Swapped { .. }) {
+                continue;
+            }
+            for (shape, slots) in record_pieces(pool, id) {
+                let spc = pool.shapes_by_id[&shape].slots_per_chunk;
+                for slot in slots {
+                    let chunk = pool.open_chunks.get(&(slot / spc));
+                    assert!(
+                        chunk.is_some_and(|chunk| chunk.shape == shape
+                            && !chunk.free_indices.contains(&(slot % spc))),
+                        "record {id} lies in slot {slot} of {shape:?}, which is no record's"
+                    );
+                    assert!(seen.insert((shape, slot)), "two records in slot {slot}");
+                }
+            }
+        }
+    }
+
+    /// Records come back together, one idle on the device among them, and
+    /// there is no room for all: that one is idle again, in its own slots.
+    /// (A take for a record moves none: whoever takes for one may hold the
+    /// places of others, as this return does.)
+    #[test]
+    fn a_return_refused_leaves_every_record_its_slots() {
+        let (mut pool, mut eng) = pool_with_a_record_alone_in_its_chunk();
+        let mut ev = Vec::new();
+        pool.unpin_records(&mut eng, &[5], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        let back = pool.pin_records(&mut eng, &[5, 6, 7], &mut ev);
+        assert!(matches!(back, Err(Error::Exhausted { .. })), "{back:?}");
+        records_lie_apart(&pool);
+        assert_eq!(pool.record_chunks_relocated(), 0);
+    }
+
+    /// Of a record of two shapes one part could need a chunk that only a pack
+    /// of the other gives, and a record's take packs none: beside two shapes
+    /// such room is not stated. With one a record takes the free slots as
+    /// they lie, and the figure is the same while a frame is translated.
+    #[test]
+    fn room_a_record_could_not_be_given_is_withheld() {
+        for (mut pool, stated) in [
+            (pool_with_two_record_shapes().0, false),
+            (pool_with_scattered_records().0, true),
+        ] {
+            assert_eq!(pool.record_chunks_to_pack(u32::MAX).len(), 1);
+            let figure = pool.target_kv_capacity_pages();
+            pool.growing_records = true;
+            assert_eq!(pool.target_kv_capacity_pages(), figure);
+            pool.growing_records = false;
+            pool.note_device_geometry(InstanceId(1));
+            let bare = pool.target_kv_capacity_pages();
+            assert_eq!(figure, bare + if stated { 2 } else { 0 });
+        }
     }
 
     /// Buffered rows take the chunk the records are packed out of, as the
