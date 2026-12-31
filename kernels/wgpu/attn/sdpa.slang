@@ -708,8 +708,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // The lane's ring lies in its record's one chunk, so in one segment:
     // found once, its rows' words then past its first.
     uint ring_k_seg = 0u, ring_k_at = 0u, ring_v_seg = 0u, ring_v_at = 0u;
-    pie_pool_at(SDPA_KV_SCALE * ring.ring_k, ring_k_seg, ring_k_at);
-    pie_pool_at(SDPA_KV_SCALE * ring.ring_v, ring_v_seg, ring_v_at);
+    pie_pool_find(SDPA_KV_SCALE * ring.ring_k, ring_k_seg, ring_k_at);
+    pie_pool_find(SDPA_KV_SCALE * ring.ring_v, ring_v_seg, ring_v_at);
 #endif
     for (int kp = first_key; kp <= last; kp++) {
         bool take = live && keeps(row, origin, kp, end, start);
@@ -746,8 +746,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                 k_page = SDPA_KV_SCALE * params.k_origin + phys * params.page_stride;
                 v_page = SDPA_KV_SCALE * params.v_origin + phys * params.page_stride;
 #else
-                pie_pool_at(SDPA_KV_SCALE * params.k_origin + phys * params.page_stride, k_seg, k_page);
-                pie_pool_at(SDPA_KV_SCALE * params.v_origin + phys * params.page_stride, v_seg, v_page);
+                pie_pool_find(SDPA_KV_SCALE * params.k_origin + phys * params.page_stride, k_seg, k_page);
+                pie_pool_find(SDPA_KV_SCALE * params.v_origin + phys * params.page_stride, v_seg, v_page);
 #endif
                 page_at = page;
             }
@@ -781,10 +781,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             SDPA_TILE_KV(pie_seg0)
 #else
             if (k_seg == v_seg) {
-                PIE_POOL_ON(k_seg, SDPA_TILE_KV)
+                PIE_POOL_BRANCH(k_seg, SDPA_TILE_KV)
             } else {
-                PIE_POOL_ON(k_seg, SDPA_TILE_K)
-                PIE_POOL_ON(v_seg, SDPA_TILE_V)
+                PIE_POOL_BRANCH(k_seg, SDPA_TILE_K)
+                PIE_POOL_BRANCH(v_seg, SDPA_TILE_V)
             }
 #endif
             [ForceUnroll] for (uint i = 0u; i < PAIRS_PER_LANE; i++) {

@@ -51,20 +51,10 @@
 #if PIE_POOL_SEG_COUNT == 1
 #define PIE_POOL_READ(type_, seg_) \
     type_ pie_pool_get(uint v) { return PIE_POOL_LOAD(pie_seg0[v]); } \
-    void pie_pool_at(uint v, out uint seg, out uint local) { \
-        seg = 0u; \
-        local = v; \
-    } \
     void pie_pool_find(uint v, out uint seg, out uint local) { \
         seg = 0u; \
         local = v; \
-    } \
-    struct pie_pool_chain_ro { \
-        __subscript(uint i)->type_ { \
-            get { return pie_pool_get(i); } \
-        } \
-    }; \
-    static pie_pool_chain_ro pie_pool_chain;
+    }
 #else
 #define PIE_POOL_READ(type_, seg_) \
     type_ pie_pool_get(uint v) { \
@@ -78,28 +68,6 @@
     } \
     /* The segment virtual element `v` lies in, and its index there: what */ \
     /* `pie_pool_get` reads, found once for a span inside one segment. */ \
-    void pie_pool_at(uint v, out uint seg, out uint local) { \
-        uint s = (seg_); \
-        seg = 0u; \
-        if (PIE_POOL_CHAINED) { \
-            local = v; \
-            return; \
-        } \
-        if (v >= s) { \
-            v -= s; \
-            seg = 1u; \
-            if (v >= s) { \
-                v -= s; \
-                seg = 2u; \
-                if (v >= s) { \
-                    v -= s; \
-                    seg = 3u; \
-                } \
-            } \
-        } \
-        local = v; \
-    } \
-    /* `pie_pool_at` on every target, WGSL too: for `PIE_POOL_BRANCH`. */ \
     void pie_pool_find(uint v, out uint seg, out uint local) { \
         uint s = (seg_); \
         seg = 0u; \
@@ -116,38 +84,14 @@
             } \
         } \
         local = v; \
-    } \
-    struct pie_pool_chain_ro { \
-        __subscript(uint i)->type_ { \
-            get { return pie_pool_get(i); } \
-        } \
-    }; \
-    static pie_pool_chain_ro pie_pool_chain;
+    }
 #endif
 
 // `body_(buffer)` with the segment `seg_` names as `buffer`: a span that
 // lies in one segment (a page never straddles a chunk, nor a chunk two
-// segments) reads it with no comparison chain an element. WGSL reads the
-// four bindings slower through a branch than through the chain an element,
-// so there `pie_pool_at` keeps the virtual index and the body reads the
-// chain (`PIE_POOL_ON_RW` for a body that writes too).
-#if defined(PIE_WGSL)
-#define PIE_POOL_CHAINED true
-#define PIE_POOL_ON(seg_, body_) { body_(pie_pool_chain) }
-#define PIE_POOL_ON_RW(seg_, body_) { body_(pie_pool_chain_rw) }
-#else
-#define PIE_POOL_CHAINED false
-#define PIE_POOL_ON(seg_, body_) \
-    if ((seg_) == 0u) { body_(pie_seg0) } \
-    else if ((seg_) == 1u) { body_(pie_seg1) } \
-    else if ((seg_) == 2u) { body_(pie_seg2) } \
-    else { body_(pie_seg3) }
-#define PIE_POOL_ON_RW(seg_, body_) PIE_POOL_ON(seg_, body_)
-#endif
-
-// `PIE_POOL_ON` by a branch on every target, its segment from
-// `pie_pool_find`: a decode row, a few elements a lane, reads faster so on
-// WGSL too (the comparisons once a row, not an element).
+// segments: `store/pool.rs`) finds it once (`pie_pool_find`) and reads its
+// elements behind one branch. A comparison an element took a WGSL prefill
+// attention 2.4 times as long on an RTX PRO 4500.
 #if PIE_POOL_SEG_COUNT == 1
 #define PIE_POOL_BRANCH(seg_, body_) { body_(pie_seg0) }
 #else
@@ -159,10 +103,10 @@
 #endif
 
 #if PIE_POOL_SEG_COUNT == 1
-#define PIE_POOL_SET(type_, seg_) \
+#define PIE_POOL_WRITE(type_, seg_) \
     void pie_pool_set(uint v, type_ x) { PIE_POOL_STORE(pie_seg0[v], x); }
 #else
-#define PIE_POOL_SET(type_, seg_) \
+#define PIE_POOL_WRITE(type_, seg_) \
     void pie_pool_set(uint v, type_ x) { \
         uint s = (seg_); \
         if (v < s) { PIE_POOL_STORE(pie_seg0[v], x); return; } \
@@ -173,16 +117,6 @@
         PIE_POOL_STORE(pie_seg3[v - s], x); \
     }
 #endif
-
-#define PIE_POOL_WRITE(type_, seg_) \
-    PIE_POOL_SET(type_, seg_) \
-    struct pie_pool_chain_rw_t { \
-        __subscript(uint i)->type_ { \
-            get { return pie_pool_get(i); } \
-            set { pie_pool_set(i, newValue); } \
-        } \
-    }; \
-    static pie_pool_chain_rw_t pie_pool_chain_rw;
 
 // A record cut into pieces (SPEC 4: a fixed row larger than a slot is cut on
 // its atom axis into equal pieces, each in a slot of its own at one common
