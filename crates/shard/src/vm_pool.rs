@@ -1768,6 +1768,62 @@ impl VmPool {
         None
     }
 
+    /// Of `ids`, on their way back up, those that wait below as idle cache,
+    /// which wait there no more: a take of the same pin may send something
+    /// down, and what is idle makes room for it ([`Self::oldest_below`]), its
+    /// bytes gone before they were read. A pin that fails gives them back
+    /// ([`Self::wait_below`]).
+    fn no_idle_below(&mut self, kind: PageKind, ids: &[u32]) -> Vec<u32> {
+        let idle = |id: &u32| match kind {
+            PageKind::Record => matches!(
+                self.records.get(id),
+                Some(RecordState::Swapped { mode, .. }) if *mode == UnpinMode::Movable
+            ),
+            _ => matches!(
+                self.page_get(kind, *id),
+                Some(PageState::Swapped { mode, .. }) if mode == UnpinMode::Movable
+            ),
+        };
+        let idle: Vec<u32> = ids.iter().copied().filter(idle).collect();
+        self.wait_below(kind, &idle, UnpinMode::Preserve);
+        idle
+    }
+
+    /// `ids`, which lie below the device, wait there as `mode` says.
+    fn wait_below(&mut self, kind: PageKind, ids: &[u32], as_mode: UnpinMode) {
+        for &id in ids {
+            let tick = if kind == PageKind::Record {
+                let Some(RecordState::Swapped { mode, tick, .. }) = self.records.get_mut(&id)
+                else {
+                    continue;
+                };
+                *mode = as_mode;
+                *tick
+            } else {
+                let Some(PageState::Swapped {
+                    domain,
+                    tier_slot,
+                    tick,
+                    ..
+                }) = self.page_get(kind, id)
+                else {
+                    continue;
+                };
+                let state = PageState::Swapped {
+                    domain,
+                    tier_slot,
+                    mode: as_mode,
+                    tick,
+                };
+                let _ = self.page_put(kind, id, state);
+                tick
+            };
+            if as_mode == UnpinMode::Movable {
+                self.idle_below.insert((tick, kind, id));
+            }
+        }
+    }
+
     /// Drops the idle cache on the host used longest ago, where that was
     /// before `before`; whether any was.
     fn drop_oldest_below(&mut self, before: u64, events: &mut Vec<ShardEvent>) -> bool {
@@ -3669,10 +3725,12 @@ impl VmPool {
             }
         }
 
+        let idle = self.no_idle_below(kind, pages);
         let mut allocated = Vec::with_capacity(swapped.len());
         let rollback = |this: &mut Self,
                         allocated: Vec<(u32, MemoryDomain, u32, u64, u32)>,
                         flipped: Vec<(u32, PageState)>| {
+            this.wait_below(kind, &idle, UnpinMode::Movable);
             for (_, _, _, _, dev) in allocated {
                 this.free_device_slot(shape, dev);
             }
@@ -4325,11 +4383,13 @@ impl VmPool {
             return Ok(());
         }
 
+        let idle = self.no_idle_below(PageKind::Record, records);
         let mut allocated: Vec<(u32, MemoryDomain, RecordPieces, RecordPieces)> =
             Vec::with_capacity(swapped.len());
         let rollback = |this: &mut Self,
                         allocated: Vec<(u32, MemoryDomain, RecordPieces, RecordPieces)>,
                         flipped: Vec<(u32, RecordState)>| {
+            this.wait_below(PageKind::Record, &idle, UnpinMode::Movable);
             for (_, _, _, dst) in allocated {
                 this.free_record_device_pieces(dst);
             }
@@ -9168,6 +9228,105 @@ mod tests {
                 .map(|&slot| eng.contents[&at(slot)])
                 .collect();
             assert_eq!(back, [7, 8], "{tier:?}");
+        }
+    }
+
+    /// Idle cache comes back up from a full host to a full device: what was set
+    /// aside there makes the room, and wants the host's in turn, which is taken
+    /// from the idle that waited longest: what is on its way up, were it not
+    /// spared. It holds what it held, or it is refused; never what took its
+    /// place. So does what went down for it.
+    #[test]
+    fn idle_cache_on_its_way_up_is_not_given_up_for_what_goes_down() {
+        // (pages, or a record of two pieces; what is asked back at once)
+        // (and whether something else idle there can go instead)
+        for (kind, asked, another) in [
+            (PageKind::Kv, &[1][..], true),
+            (PageKind::Kv, &[1, 2], false),
+            (PageKind::Record, &[1], false),
+        ] {
+            let record = kind == PageKind::Record;
+            let (mut pool, mut eng) = init_pool(2, 1, 0, true);
+            let mut ev = Vec::new();
+            let shape = ShapeId(if record { 2 } else { 0 });
+            let slots = |pool: &VmPool, id: u32| match (record, pool.page_get(kind, id)) {
+                (true, _) => record_slots(pool, id),
+                (_, Some(PageState::Pinned { device_slot })) => vec![device_slot],
+                (_, other) => panic!("page {id} is {other:?}"),
+            };
+            let (idle, aside): (&[u32], &[u32]) = match record {
+                true => (&[1], &[3]),
+                false => (&[1, 2], &[3, 4]),
+            };
+            let hold = |id: u32, at: usize| u64::from(10 * id) + at as u64;
+            for (ids, mode) in [(idle, UnpinMode::Movable), (aside, UnpinMode::Preserve)] {
+                for &id in ids {
+                    match record {
+                        true => pool.alloc_record(&mut eng, id, &mut ev).unwrap(),
+                        false => pool.alloc_pages(&mut eng, kind, &[id], &mut ev).unwrap(),
+                    }
+                    for (at, slot) in slots(&pool, id).into_iter().enumerate() {
+                        (eng.contents).insert((dev_domain(), shape, slot), hold(id, at));
+                    }
+                }
+                match record {
+                    true => pool.unpin_records(&mut eng, ids, mode, &mut ev).unwrap(),
+                    false => (pool.unpin_pages(&mut eng, kind, ids, mode, &mut ev)).unwrap(),
+                }
+                if mode == UnpinMode::Movable {
+                    match record {
+                        true => pool.move_or_drop_record(&mut eng, 1, &mut ev).unwrap(),
+                        false => assert!(
+                            pool.move_oldest_idle(&mut eng, None, None, &mut ev)
+                                .unwrap()
+                        ),
+                    }
+                }
+            }
+            let held = |pool: &VmPool, eng: &MockPoolEngine, id: u32| -> Vec<u64> {
+                (slots(pool, id).into_iter())
+                    .map(|slot| eng.contents[&(dev_domain(), shape, slot)])
+                    .collect()
+            };
+            let meant = |id: u32| -> Vec<u64> {
+                (0..1 + usize::from(record))
+                    .map(|at| hold(id, at))
+                    .collect()
+            };
+            let mut pin = |pool: &mut VmPool, eng: &mut MockPoolEngine, ids: &[u32]| match record {
+                true => pool.pin_records(eng, ids, &mut ev),
+                false => pool.pin_pages(eng, kind, ids, &mut ev),
+            };
+            let up = pin(&mut pool, &mut eng, asked);
+            assert_eq!(up.is_ok(), another, "{kind:?} {asked:?}: {up:?}");
+            if another {
+                for &id in asked {
+                    assert_eq!(held(&pool, &eng, id), meant(id), "{kind:?} {asked:?}: {id}");
+                }
+                match record {
+                    true => pool.free_records(asked).unwrap(),
+                    false => pool.free_pages(kind, asked).unwrap(),
+                }
+            } else {
+                // Refused, it waits below as it did: idle, the oldest first.
+                for &id in asked {
+                    let mut gone = Vec::new();
+                    assert!(pool.drop_oldest_below(u64::MAX, &mut gone));
+                    assert!(matches!(
+                        &gone[..],
+                        [ShardEvent::EvictedDroppable { kind: of, pages }]
+                            if (*of, &pages[..]) == (kind, &[id][..])
+                    ));
+                }
+            }
+            for &id in aside {
+                pin(&mut pool, &mut eng, &[id]).expect("set aside, it comes back");
+                assert_eq!(held(&pool, &eng, id), meant(id), "{kind:?} {asked:?}: {id}");
+                match record {
+                    true => pool.free_records(&[id]).unwrap(),
+                    false => pool.free_pages(kind, &[id]).unwrap(),
+                }
+            }
         }
     }
 
