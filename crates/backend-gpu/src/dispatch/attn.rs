@@ -1193,7 +1193,7 @@ impl<B: GpuApi> Run<'_, B> {
                             Some(*write_offset),
                         ],
                         vec![],
-                        vec![poem_ir::BoundAttr::Bool(tk == tv)],
+                        vec![poem_ir::BoundAttr::Bool(k == v || tk == tv)],
                     )?
                 {
                     return Ok(());

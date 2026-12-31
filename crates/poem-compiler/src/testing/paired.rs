@@ -415,6 +415,20 @@ pub const CASES: &[Case] = &[
         },
         ..TOKENS
     },
+    // One value at several operands: a browser refuses to bind it twice.
+    Case {
+        name: "binary and select, a value beside itself",
+        body: |c| {
+            let x = elemwise::cast(&c.row("x", W), Dtype::F32);
+            vec![
+                elemwise::mul(&x, &x),
+                elemwise::max(&x, &x),
+                elemwise::select(&x, &x, &elemwise::fill(&x, 2.0)),
+                elemwise::select(&elemwise::fill(&x, 1.0), &x, &x),
+            ]
+        },
+        ..TOKENS
+    },
     Case {
         name: "unary, cast, reduce, select, fill, iota, peer",
         body: |c| {

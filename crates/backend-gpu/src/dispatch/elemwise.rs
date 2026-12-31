@@ -244,7 +244,9 @@ impl<B: GpuApi> Run<'_, B> {
                     poem_ir::BinaryOp::Lt => ("lt", 12),
                     poem_ir::BinaryOp::Le => ("le", 13),
                 };
-                let same = xt == yt && xr == yr && xw == yw && x_is_w == y_is_w;
+                // (by its id: a value's window is a handle of its own each time
+                // it is cut)
+                let same = x == y || (xt == yt && xr == yr && xw == yw && x_is_w == y_is_w);
                 if self.try_elemwise_primitive(
                     "elemwise.binary",
                     vec![Some(*x), Some(*y)],
@@ -347,9 +349,10 @@ impl<B: GpuApi> Run<'_, B> {
                 let ct = self.tensor(*cond);
                 let at = self.tensor(*a);
                 let bt = self.tensor(*b);
-                let a_eq_c = at == ct;
-                let b_eq_c = bt == ct;
-                let b_eq_a = !b_eq_c && bt == at;
+                // (by their ids first, as `Elemwise::Binary`'s)
+                let a_eq_c = a == cond || at == ct;
+                let b_eq_c = b == cond || bt == ct;
+                let b_eq_a = !b_eq_c && (b == a || bt == at);
                 if self.try_elemwise_primitive(
                     "elemwise.select",
                     vec![Some(*cond), Some(*a), Some(*b)],
