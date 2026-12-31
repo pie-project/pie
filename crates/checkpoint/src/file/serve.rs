@@ -408,6 +408,12 @@ struct Work<'a> {
 impl Work<'_> {
     fn check(&self) -> Result<(), Error> {
         let table = &self.table;
+        if let (Some(at), Some(span)) = (table.at, table.span(self.first)) {
+            // The run in one read, not a fault at a time. Advice: a refusal
+            // costs time alone, and the bytes are hashed either way.
+            let store = table.artifact.source.store(ztensor::StoreId(0));
+            let _ = store.prefetch(at + span.start, self.bytes.len() as u64);
+        }
         (table.artifact.read).fetch_add(self.bytes.len() as u64, Ordering::Relaxed);
         for (which, bytes) in
             (self.first..).zip(self.bytes.chunks(table.block_bytes().min(1 << 40) as usize))
@@ -806,6 +812,8 @@ pub struct Blocks<'a> {
     algorithm: DigestAlgorithm,
     blocks: &'a ztensor::Blocks,
     size: u64,
+    /// Where its bytes lie in the file, as they are.
+    at: Option<u64>,
 }
 
 impl<'a> Blocks<'a> {
@@ -829,6 +837,8 @@ impl<'a> Blocks<'a> {
             algorithm,
             blocks,
             size: object.blob.decoded_size(),
+            at: (object.blob.encoding.is_none() && object.blob.shard.is_none())
+                .then_some(object.blob.offset),
         })
     }
 
