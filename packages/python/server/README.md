@@ -6,6 +6,10 @@ Runs Pie inside a Python process.
 pip install pie-server
 ```
 
+On Linux and Windows, `cuda` needs NVIDIA driver 580 or newer and the CUDA 13
+toolkit's libraries (`libcudart`, `libnvrtc`, `libcublas`, `libcublasLt`);
+`vulkan` needs the driver only.
+
 ```python
 import asyncio
 from pie.config import Config, EngineConfig, ModelConfig, Route

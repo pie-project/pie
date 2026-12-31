@@ -284,6 +284,31 @@ case ":${PATH}:" in
     ;;
 esac
 
+# The CUDA build loads these from the system; the driver alone lacks them.
+if [ "$os" = linux ]; then
+  case "$PIE_FLAVOR" in
+    cuda*)
+      known="$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null || true)"
+      missing=
+      for lib in libcudart.so.13 libnvrtc.so.13 libcublas.so.13 libcublasLt.so.13; do
+        found=
+        case "$known" in *"$lib "*) found=1 ;; esac
+        IFS=: read -ra dirs <<< "${LD_LIBRARY_PATH:-}"
+        for dir in ${dirs[@]+"${dirs[@]}"}; do
+          [ -z "$dir" ] || [ ! -e "$dir/$lib" ] || found=1
+        done
+        [ -n "$found" ] || missing="$missing $lib"
+      done
+      if [ -n "$missing" ]; then
+        warn "pie-server will not start on CUDA yet: the loader does not find$missing"
+        detail "Install the CUDA 13 toolkit (https://developer.nvidia.com/cuda-downloads),"
+        detail "or add its lib directory to LD_LIBRARY_PATH if it is installed already,"
+        detail "or install the Vulkan build, which needs the driver only: PIE_FLAVOR=vulkan"
+      fi
+      ;;
+  esac
+fi
+
 heading "Next steps"
 detail "pie --version && pie-server --version"
 detail "pie-doctor"

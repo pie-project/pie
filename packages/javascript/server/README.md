@@ -6,6 +6,10 @@ Runs Pie inside Node.js (native GPU backends) or a browser (WebGPU, through a bu
 npm install @pie-project/server
 ```
 
+On Linux and Windows, `cuda` needs NVIDIA driver 580 or newer and the CUDA 13
+toolkit's libraries (`libcudart`, `libnvrtc`, `libcublas`, `libcublasLt`);
+`vulkan` needs the driver only.
+
 ```js
 import { Server } from '@pie-project/server';
 
