@@ -276,7 +276,7 @@ fn a_suspend_past_host_swap_spills_to_disk_and_restores_whole() {
 
 fn seal(store: &mut KvStore, ws: WorkingSetId, start: u64, tokens: &[u32]) -> u32 {
     match store.slot_hashes(ws, start, tokens, 16).unwrap() {
-        Some(slots) => store.seal_rows(ws, start, &slots, 16).unwrap(),
+        Some(slots) => store.seal_rows(ws, start, &slots, 16, &[]).unwrap(),
         None => 0,
     }
 }

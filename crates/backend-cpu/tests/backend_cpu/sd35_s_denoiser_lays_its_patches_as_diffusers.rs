@@ -26,6 +26,7 @@ const DIM: usize = 128;
 const POS_MAX: usize = 16;
 const CONTEXT: usize = 128;
 const POOLED: usize = 128;
+const BLOCKS: usize = 3;
 const EPS: f32 = 1e-6;
 
 fn units(salt: u64, count: usize) -> Vec<f32> {
@@ -128,6 +129,16 @@ fn served(trace: &Trace, d: &Drawn) -> Vec<f32> {
             _ => vec![0.0; count],
         }
     };
+    velocity(trace, &plane, [0.0; BLOCKS])
+}
+
+/// The velocity of one denoise step over the weights `plane` holds, its
+/// lanes leaving out the blocks `skips` marks.
+fn velocity(
+    trace: &Trace,
+    plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    skips: [f32; BLOCKS],
+) -> Vec<f32> {
     let word = |stream: &str| {
         let r = Request::new(TEXT as u32, false)
             .switched("reading", "denoise")
@@ -150,13 +161,14 @@ fn served(trace: &Trace, d: &Drawn) -> Vec<f32> {
         ],
         inputs: vec![
             ("timestep", vec![500.0; 2]),
-            ("pooled", vec![0.0; 2 * POOLED]),
-            ("context", vec![0.0; (TEXT + image_rows) * CONTEXT]),
-            ("latents", vec![0.0; H * W * CHANNELS]),
+            ("pooled", units(4, POOLED).repeat(2)),
+            ("context", units(5, (TEXT + image_rows) * CONTEXT)),
+            ("latents", units(6, H * W * CHANNELS)),
+            ("skips", [skips; 2].concat()),
         ],
         tokens: Vec::new(),
     };
-    let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35_mini loads");
+    let mut forward = Forward::new(trace.clone(), None, plane).expect("sd35_mini loads");
     let outs = forward.stream(&step).expect("the denoise step runs");
     match outs.iter().find(|o| o.name == "velocity") {
         Some(Output {
@@ -180,4 +192,34 @@ fn sd35_s_denoiser_lays_its_patches_as_diffusers() {
     let diff: Vec<f32> = got.iter().zip(&want).map(|(a, b)| a - b).collect();
     let rel = (dot(&diff, &diff) / dot(&want, &want)).sqrt();
     assert!(rel <= 1e-2, "relative L2 {rel} from diffusers' velocity");
+}
+
+/// A block a lane skips leaves the text's rows and the picture's as it read
+/// them: what the same block does whose weights are all zero, its gates shut.
+#[test]
+fn a_skipped_block_is_one_that_adds_nothing() {
+    let trace = trace();
+    let drawn = |zeroed: &str, skips: [f32; BLOCKS]| {
+        let plane = |name: &str, count: usize| -> Vec<f32> {
+            if !zeroed.is_empty() && name.starts_with(zeroed) {
+                return vec![0.0; count];
+            }
+            let salt = (name.bytes()).fold(7, |h: u64, b| h.wrapping_mul(31) + u64::from(b));
+            units(salt, count).iter().map(|u| bf16(u / 4.0)).collect()
+        };
+        velocity(&trace, &plane, skips)
+    };
+    let whole = drawn("", [0.0; BLOCKS]);
+    assert!(whole.iter().all(|x| x.is_finite()));
+    for block in 0..BLOCKS {
+        let mut skips = [0.0; BLOCKS];
+        skips[block] = 1.0;
+        let skipped = drawn("", skips);
+        assert_eq!(
+            skipped,
+            drawn(&format!("dit.blocks.{block}."), [0.0; BLOCKS]),
+            "block {block}"
+        );
+        assert_ne!(skipped, whole, "block {block}");
+    }
 }

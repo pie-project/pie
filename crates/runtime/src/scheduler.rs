@@ -367,7 +367,7 @@ pub(crate) async fn drop_slots(engine_id: usize, space: String, snapshot: String
         .map(drop)
 }
 
-/// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie-pool`
+/// Exports resident KV pages directly from the shard(s) to a TCP `pie-pool`
 /// without routing raw KV bytes through the Runtime process.
 pub(crate) async fn export_kv_to_pool(
     engine_id: usize,
@@ -385,7 +385,7 @@ pub(crate) async fn export_kv_to_pool(
     Ok(serde_json::from_slice(&answer)?)
 }
 
-/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into the
+/// Imports and reshards KV pages directly from a TCP `pie-pool` into the
 /// shard(s) without routing raw KV bytes through the Runtime process.
 pub(crate) async fn import_kv_from_pool(
     engine_id: usize,
@@ -782,36 +782,23 @@ pub(crate) fn nudge(engine_idx: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
+pub(crate) fn submit_prebuilt_tracked_async_on(
     handle: &worker::SchedulerHandle,
     request: crate::engine::FireRequest,
     instance_id: ::engine::InstanceId,
     process_id: ProcessId,
     pipeline_id: ProcessId,
     completion: crate::engine::WorkItemCompletion,
-    copy_src: Vec<u32>,
-    copy_dst: Vec<u32>,
-    rs_copy: Option<::engine::StateCopy>,
     frame: Option<FrameStamp>,
     lora_program: bool,
     give_back: Option<Arc<FireGiveBack>>,
 ) -> Result<()> {
-    let prelaunch_copy = (!copy_src.is_empty()).then_some(::engine::KvCopy {
-        src: handle.device_domain(),
-        dst: handle.device_domain(),
-        src_page_ids: copy_src,
-        dst_page_ids: copy_dst,
-        moves: Vec::new(),
-        windowed: Vec::new(),
-    });
-    handle.submit_prebuilt_tracked_with_copy(
+    handle.submit_prebuilt_tracked(
         request,
         instance_id,
         completion,
         process_id,
         pipeline_id,
-        prelaunch_copy,
-        rs_copy,
         frame,
         lora_program,
         give_back,

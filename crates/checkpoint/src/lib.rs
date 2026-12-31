@@ -19,6 +19,8 @@ pub mod stream;
 /// The block a serving artifact's digests each cover: small enough that a
 /// load reading an expert, or a row of a table, checks the blocks it lies in.
 pub const BLOCK_BYTES: u64 = 1 << 20;
+/// Bytes per block of a plane read a few rows here and there: a page.
+pub const ROW_BLOCK_BYTES: u64 = 4096;
 mod term;
 
 pub use term::{gguf_name, spec_of_term, term_of};

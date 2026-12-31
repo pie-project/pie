@@ -12,6 +12,7 @@ pub use compat::formats::kimi::segments;
 use compat::turn::Opened;
 
 use compat::guide::Format;
+use compat::vision::Vision;
 use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
@@ -40,6 +41,8 @@ struct Model {
     vocabulary: Vocabulary,
     /// The special tokens of a tag, as a grammar writes them.
     stand_ins: StandIns,
+    /// How it reads a picture, where its meta says it takes any.
+    vision: Option<Vision>,
 }
 
 impl Model {
@@ -76,6 +79,7 @@ impl Model {
                 controls: literals,
             },
             stand_ins: StandIns::of_model(&[controls.open, controls.close, controls.sep])?,
+            vision: Vision::of_model()?,
         })
     }
 }
@@ -144,12 +148,13 @@ impl Model {
         // ahead of one; a chat by the template.
         let v = &self.vocabulary;
         let text = |raw: &str| compat::prompt::after_bos(raw, None, v.encode);
-        let prompt = compat::prompt::build_encoded(req, text, |_| {
-            let encoded = template::write(req)?.encode(v)?;
+        let prompt = compat::prompt::build_encoded(req, text, |images| {
+            let spans = compat::prompt::pictures(self.vision.as_ref(), req, images)?;
+            let encoded = template::write(req, &spans)?.encode(v)?;
             Ok(inferlet::pieces::Encoded {
                 tokens: encoded.tokens,
                 ends: encoded.ends,
-                media: Vec::new(),
+                media: encoded.media,
             })
         })
         .map_err(|e| protocol.invalid(e))?;
@@ -157,7 +162,7 @@ impl Model {
         let guide =
             guide(req, self, (!raw).then_some(thinking)).map_err(|e| protocol.invalid(e))?;
         let mut demux = Demux::new(
-            |token| inferlet::model::token_bytes(&[token]).concat(),
+            inferlet::tokenizer::said,
             self.controls,
             thinking,
             host.short_id.clone(),

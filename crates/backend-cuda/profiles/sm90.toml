@@ -13,8 +13,6 @@ pdl = true
 ssm.gdn_fused_scan = true
 ssm.gdn_out_bf16 = true
 ssm.conv_vec4 = true
-# KDA's prefill chunked on the tensor cores (GLM-5.3-Flash, Kimi-K3).
-ssm.kda_chunked = true
 # Row kernels 16 bytes a lane; hyper-connection kernels tiled and on mma.sync.
 elemwise.rows_vec = true
 elemwise.hc_tile = true

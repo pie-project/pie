@@ -104,10 +104,15 @@ pub struct PixelsSeat {
 #[derive(Debug, Default)]
 pub struct Staged {
     pub bindings: DitBindings,
+    /// The fire's clips' boxes, as its grid states them.
+    pub clip_boxes: Vec<i32>,
     /// Each record piece's table of the clips' slots.
     pub clip_slots: Vec<Tensor>,
     pub lands: Vec<Land>,
     pub pixels: Option<PixelsSeat>,
+    /// Where a lane states a mask over its group, the lane that asks for the
+    /// most of the fire's, the bytes of its own group's, and of them all.
+    pub masked: Option<(u32, u64, u64)>,
     /// What of this staging the program text depends on.
     pub key: String,
 }
@@ -268,6 +273,7 @@ impl Dit {
         if composition.voxel_rows() > 0 {
             let (tables, pixels) = self.stage_voxels(composition, feeds)?;
             staged.bindings.grid = Some(inputs.i32s(handles, &tables.grid, 4));
+            staged.clip_boxes = tables.grid;
             if !tables.token_grid.is_empty() {
                 staged.bindings.token_grid = Some(inputs.i32s(handles, &tables.token_grid, 4));
             }
@@ -427,6 +433,11 @@ impl Dit {
         }
 
         // ---- attention-group packings
+        (self.feeds)
+            .check_group_masks(lanes, |lane| {
+                (feeds.get(lane as usize)).is_some_and(|feed| feed.mask.is_some())
+            })
+            .map_err(poem_exec::Error::Fire)?;
         if !self.feeds.selections.is_empty() {
             let facts: Vec<LaneFacts> = (0..lanes
                 .iter()
@@ -477,7 +488,17 @@ impl Dit {
                 packings.push(packed);
             }
             key.push_str(&format!("pk{};", self.feeds.selections.len()));
-            for (q, kv, mask) in self.group_masks_of(lanes, &groups, &packings, feeds)? {
+            let masks = self.group_masks_of(lanes, &groups, &packings, feeds)?;
+            let states =
+                |row: &LaneRow| (feeds.get(row.source as usize)).is_some_and(|f| f.mask.is_some());
+            let bits = masks.iter().map(|(_, _, mask)| mask);
+            let bytes = bits.clone().map(|mask| mask.bits.len() as u64).sum();
+            staged.masked = poem_exec::fire::widest_masked(lanes, &groups, bits.clone(), states)
+                .map(|lane| {
+                    let own = poem_exec::fire::masked_bytes(lanes, &groups, bits, lane);
+                    (lane, own, bytes)
+                });
+            for (q, kv, mask) in masks {
                 let len = u32::try_from(mask.bits.len().max(1)).unwrap_or(u32::MAX);
                 // A byte offset a segment, as the packings' tables are laid: the
                 // padding lanes' segments are empty, from the mask's end.
@@ -494,14 +515,6 @@ impl Dit {
                     indptr: inputs.i32s(handles, &mask_indptr, 1),
                 });
             }
-        } else if feeds.iter().any(|feed| feed.mask.is_some()) {
-            return Err(Fault::Program {
-                at: "serve::mask",
-                why: "a kv-less lane states an attention mask and this model packs no \
-                      attention group; the mask applies to group-packed `attention.ragged` \
-                      only"
-                    .to_string(),
-            });
         }
 
         staged.key = key;

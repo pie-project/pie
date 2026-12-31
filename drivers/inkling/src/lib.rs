@@ -208,14 +208,15 @@ impl Model {
         let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self).map_err(invalid)?;
         let vision = self.format.vision.as_ref();
-        let prompt = compat::prompt::build(req, compat::prompt::as_is, |images| {
+        let prompt = compat::prompt::build_heard(req, compat::prompt::as_is, |images, clips| {
             let spans = compat::prompt::pictures(vision, req, images)?;
-            self.format.write(req, &spans)
+            let sounds = compat::prompt::clips(req, clips)?;
+            self.format.write(req, &spans, &sounds)
         })
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
-        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
+        let bytes = inferlet::tokenizer::said;
         let demux = Demux::new(self.marks, bytes, self.format.cue(req), callable, raw);
         Ok(Opened {
             prompt,

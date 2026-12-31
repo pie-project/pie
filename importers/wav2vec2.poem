@@ -2,8 +2,7 @@
 # `models/wav2vec2.poem` makes: Transformers' safetensors, the model under its
 # base model's name or at the root.
 
-load("../models/wav2vec2.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_wb", "told")
+load("./lib/codec.poem", "read_expr", "read_from", "read_wb")
 
 def prefix():
     """Where a checkpoint keeps the model: under its base model's name, or at
@@ -33,14 +32,15 @@ def push_weight_norm(b, v, g, name, shape, want):
     if want != F32:
         b.push(tensor(name, out(w32).cast(want), want, shape = shape, internal = True))
 
-def read_hf(b, s, c):
+def read_hf(b, s, c, p):
+    """The model of dimensions `c` from the tensors under `p`."""
+
     def conv1d(cv, stem, with_bias):
         name = stem + ".weight"
         read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
         if with_bias:
             b.read(cv.bias, stem + ".bias")
 
-    p = prefix()
     fe = s.frontend
     for i, cv in enumerate(fe.convs):
         cp = "{}feature_extractor.conv_layers.{}.".format(p, i)
@@ -58,8 +58,7 @@ def read_hf(b, s, c):
     # release's weight norm left it, its direction `v` and magnitude `g`
     # (`weight_v`/`weight_g`, or torch's parametrization `original1`/
     # `original0`), the kernel `g * v / ‖v‖` with the norm over each tap's
-    # out x in (torch's `weight_norm(dim = 2)`); while probed, each name it
-    # may be read from.
+    # out x in (torch's `weight_norm(dim = 2)`).
     pos_stem = p + "encoder.pos_conv_embed.conv"
     pairs = [
         (pos_stem + ".weight", None),
@@ -68,21 +67,24 @@ def read_hf(b, s, c):
     ]
     held = [pair for pair in pairs if has(pair[0])]
     pos_v, pos_g = held[0] if held else pairs[-1]
-    names = [n for pair in pairs for n in pair if n != None] if not b.reads_weights else [n for n in [pos_v, pos_g] if n != None]
     pos_b = pos_stem + ".bias"
     g_ch = c.hidden // c.conv_pos_groups
-    normed = pos_g != None and b.reads_weights
-    if normed:
+    convs = fe.pos_conv.convs
+
+    def normed():
         # The kernel computed whole, then each group's rows landed as its
         # convolution's weight.
         kernel = "wav2vec2.pos_conv.kernel"
-        want = encoding(fe.pos_conv.convs[0].w.dtype)
+        want = encoding(convs[0].w.dtype)
         push_weight_norm(b, pos_v, pos_g, kernel, [c.hidden, g_ch, c.conv_pos_kernel], want)
-    for i, cv in enumerate(fe.pos_conv.convs):
-        if normed:
+        for i, cv in enumerate(convs):
             b.push(tensor(cv.w.name, out(kernel).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, want), want, shape = cv.w.shape))
-        else:
-            read_expr(b, cv.w, names, lambda: src(pos_v).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_v)))
+
+    if pos_g != None:
+        read_from(b, [(cv.w, [pos_v, pos_g]) for cv in convs], normed)
+    for i, cv in enumerate(convs):
+        if pos_g == None:
+            read_expr(b, cv.w, pos_v, lambda: src(pos_v).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_v)))
         read_expr(b, cv.bias, pos_b, lambda: src(pos_b).slice(0, i * g_ch, g_ch))
 
     enc = s.encoder
@@ -104,16 +106,16 @@ def read_hf(b, s, c):
             proj = lp + "attention.gru_rel_pos_linear"
             for i, (w, bias) in enumerate([(layer.gate.a, layer.gate.a_bias), (layer.gate.b, layer.gate.b_bias)]):
                 for to, name in [(w, proj + ".weight"), (bias, proj + ".bias")]:
-                    if not b.reads_weights:
-                        read_expr(b, to, name, None)
-                        continue
-                    half, at = src(name).slice(0, 4 * i, 4).sum([0]), stored(name)
-                    if to == w:
-                        # A sum is a tensor of its own, its axis kept.
-                        summed = "%s.%d" % (name, i)
-                        b.push(tensor(summed, half, at, shape = [1] + to.shape, internal = True))
-                        half = out(summed).transmute(to.shape, at)
-                    b.push(tensor(to.name, half, at, shape = to.shape))
+                    def half():
+                        half, at = src(name).slice(0, 4 * i, 4).sum([0]), stored(name)
+                        if to == w:
+                            # A sum is a tensor of its own, its axis kept.
+                            summed = "%s.%d" % (name, i)
+                            b.push(tensor(summed, half, at, shape = [1] + to.shape, internal = True))
+                            half = out(summed).transmute(to.shape, at)
+                        b.push(tensor(to.name, half, at, shape = to.shape))
+
+                    read_from(b, [(to, name)], half)
             const = lp + "attention.gru_rel_pos_const"
             read_expr(b, layer.gate.scale, const, lambda: src(const).transmute(layer.gate.scale.shape, stored(const)))
     if enc.ctc_head != None:
@@ -127,16 +129,18 @@ def recognizes(c):
     has_rel = has(p + "encoder.layers.0.attention.rel_attn_embed.weight")
     return has_core and (has("lm_head.weight") == c.has_ctc_head) and (has_rel == (c.rel_buckets > 0))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     states = {"layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: recognizes(c),
-            extra = lambda b, s: read_hf(b, s, c),
+            extra = lambda b, s: read_hf(b, s, c, prefix()),
         ),
     ]
+
+# The file that answers for it.
+serves = "asr.wasm"

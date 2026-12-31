@@ -16,13 +16,16 @@ pub const AXES: &[&str] = &["rows"];
 
 /// The kernel a dense affine-quantised matmul runs: the first rung whose
 /// shape it fits that can run. `fill` is how full the device is: eighths of
-/// a wave of 32x64 output tiles over its cores, as on Vulkan.
+/// what it holds at once that the output takes at 32x64 a tile, a part-filled
+/// tile by its part. The tile runs from three eighths on: a smaller launch
+/// leaves the device idle, and took up to 5 times the vector kernel's time on
+/// an L40S.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(
     id = "kernel.qmm",
     shape(rows, fill: derived; n, k, bits, group),
     default = r#"[
-        { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
+        { when = "rows >= 24 and fill >= 3", use = "tiled", crossover_tg = 32 },
         "qmv",
     ]"#,
     fits = Qmm::fits_shape,
@@ -32,8 +35,9 @@ pub enum Qmm {
     /// The tiled kernel, through workgroup memory.
     #[partial]
     Tiled {
-        /// Workgroups a tiling must fill before a 32-wide column tile pays.
-        #[constant(range(1..=1_000_000), default = 160)]
+        /// Workgroups a tiling must fill before a 32-wide column tile pays;
+        /// 0: as the device holds at once ([`Tuning::crossover`]).
+        #[constant(range(0..=1_000_000), default = 0)]
         crossover_tg: u32,
     },
     /// The vector kernel.
@@ -121,15 +125,27 @@ impl Tuning {
     /// load or read from a profile.
     #[must_use]
     pub fn with_profile(&self, profile: Profile) -> Tuning {
+        let stated = Tuning::new(profile);
         Tuning {
+            resident: stated.resident.or(self.resident),
             splits: self.splits.clone(),
             workgroup_bytes: self.workgroup_bytes,
-            ..Tuning::new(profile)
+            ..stated
         }
     }
 
-    /// The workgroups the device holds at once, as its profile states them;
-    /// `None` before the load's rates step has measured them.
+    /// This tuning on a device that holds `resident` workgroups at once, as a
+    /// load that measures nothing else timed them, no layer stating them.
+    #[must_use]
+    pub fn with_resident(self, resident: u32) -> Tuning {
+        Tuning {
+            resident: Some(resident),
+            ..self
+        }
+    }
+
+    /// The workgroups the device holds at once, as its profile states them or
+    /// the load timed them; `None` before its rates step has.
     #[must_use]
     pub fn resident(&self) -> Option<u32> {
         self.resident
@@ -141,6 +157,20 @@ impl Tuning {
     /// (a load's tuning states them, [`crate::rates::at_load`]).
     fn sized(&self) -> u32 {
         self.resident.unwrap_or(1)
+    }
+
+    /// The invocations a decode workgroup walks a row's keys with: 256, or
+    /// 128 where 256 would pass the workgroup memory the adapter states. A
+    /// walker of 32 lanes shares its sum of a head, its maximum, its total
+    /// and its lanes' partials; the workgroup two words more, 16 bytes each
+    /// as WebGPU counts them.
+    fn sdpa_decode_threads(&self, head_dim: u32) -> u32 {
+        let need = |threads: u32| (threads / 32) * (4 * head_dim + 8 + 4 * 32) + 2 * 16;
+        if need(256) > self.workgroup_bytes {
+            128
+        } else {
+            256
+        }
     }
 
     /// With the workgroup memory the adapter states.
@@ -226,10 +256,11 @@ impl Tuning {
 
     #[must_use]
     pub fn qmm_at(&self, rows: u32, n: u32, k: u32, bits: u32, group: u32) -> QmmAt {
-        let tiles = u64::from(rows.div_ceil(32)) * u64::from(n.div_ceil(64));
+        let outputs = u64::from(rows) * u64::from(n);
         QmmAt {
             rows: i64::from(rows),
-            fill: i64::try_from(tiles * 8 / u64::from(self.sized())).unwrap_or(i64::MAX),
+            fill: i64::try_from(outputs / (32 * 64 / 8) / u64::from(self.sized()))
+                .unwrap_or(i64::MAX),
             n: i64::from(n),
             k: i64::from(k),
             bits: i64::from(bits),
@@ -291,11 +322,37 @@ const KQUANT: backend_gpu::kernels_slang::linear::kquant::Tactic =
 /// its adapter from wgpu, so every tab pays for them, about 3% of a prefill.
 const TAB_PREFILL_WORK: u64 = 1 << 19;
 
-fn qmm_rung(rung: Qmm) -> backend_gpu::kernels_slang::linear::qmm::Qmm {
-    use backend_gpu::kernels_slang::linear::qmm::Qmm as Rung;
-    match rung {
-        Qmm::Tiled { crossover_tg } => Rung::Tiled { crossover_tg },
-        Qmm::Qmv => Rung::Qmv { vecs: 2 },
+/// The crossover where nothing states what the device holds.
+const CROSSOVER_UNHELD: u32 = 160;
+
+impl Tuning {
+    /// The workgroups a tiling must fill before a 32-wide column tile pays
+    /// where the profile leaves it to the device: three fifths of what it
+    /// holds at once. Fewer, wider tiles share more of a row's codes, and pay
+    /// once they still keep the device busy: an M5 of 8 cores (some 25 held)
+    /// reads a prompt 23% faster at 128 rows a fire than under a card's 160,
+    /// and loses at no row count; a card holding 265 keeps that 160.
+    fn crossover(&self) -> u32 {
+        self.resident.map_or(CROSSOVER_UNHELD, |held| {
+            u32::try_from(u64::from(held) * 3 / 5)
+                .unwrap_or(u32::MAX)
+                .max(1)
+        })
+    }
+
+    /// `rung` for a batch of `rows`: the vector kernel reads as many rows a
+    /// workgroup as the batch brings, to its eight.
+    fn qmm_rung(&self, rung: Qmm, rows: u32) -> backend_gpu::kernels_slang::linear::qmm::Qmm {
+        use backend_gpu::kernels_slang::linear::qmm::Qmm as Rung;
+        match rung {
+            Qmm::Tiled { crossover_tg: 0 } => Rung::Tiled {
+                crossover_tg: self.crossover(),
+            },
+            Qmm::Tiled { crossover_tg } => Rung::Tiled { crossover_tg },
+            Qmm::Qmv => Rung::Qmv {
+                vecs: rows.clamp(1, 8).next_power_of_two(),
+            },
+        }
     }
 }
 
@@ -305,9 +362,7 @@ impl backend_gpu::backend::Tactics for Tuning {
     }
 
     /// The device's `kernel.qmm` ladder at this shape, as kernels-slang's
-    /// rungs: the vector rung reads two activation rows a workgroup, which
-    /// on the 4090 beat the old hand-written WGSL one-row kernel at every row
-    /// count from 1 to 11 where four rows lost at two (kernels-slang.md §17).
+    /// rungs.
     fn qmm_ladder(
         &self,
         rows: u32,
@@ -316,7 +371,10 @@ impl backend_gpu::backend::Tactics for Tuning {
         bank: backend_gpu::kernels_slang::Bank,
     ) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
         let at = self.qmm_at(rows, columns, contraction, bank.bits, bank.group);
-        self.qmm(&at).into_iter().map(qmm_rung).collect()
+        self.qmm(&at)
+            .into_iter()
+            .map(|rung| self.qmm_rung(rung, rows))
+            .collect()
     }
 
     fn qmm_rungs(
@@ -327,10 +385,16 @@ impl backend_gpu::backend::Tactics for Tuning {
         bank: backend_gpu::kernels_slang::Bank,
     ) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
         let at = |rows| self.qmm_at(rows, columns, contraction, bank.bits, bank.group);
-        self.qmm_between(&at(1), &at(capacity.max(1)))
-            .into_iter()
-            .map(qmm_rung)
-            .collect()
+        let mut rungs = Vec::new();
+        for rung in self.qmm_between(&at(1), &at(capacity.max(1))) {
+            for rows in [1, 2, 4, 8].map(|rows| capacity.min(rows)) {
+                let rung = self.qmm_rung(rung, rows);
+                if !rungs.contains(&rung) {
+                    rungs.push(rung);
+                }
+            }
+        }
+        rungs
     }
 
     fn kquant(&self) -> backend_gpu::kernels_slang::linear::kquant::Tactic {
@@ -389,19 +453,20 @@ impl backend_gpu::backend::Tactics for Tuning {
     }
 
     /// The adapter's tier (its subgroup prefill tile where every subgroup
-    /// is 32 lanes), a decode workgroup of 256 invocations (128 measured
-    /// 26-61% slower through wgpu on an RTX 4090) and prefill tiles of 16
+    /// is 32 lanes), a decode workgroup of 256 invocations where its memory
+    /// fits (128 measured 26-61% slower through wgpu on an RTX 4090) and
+    /// prefill tiles of 16
     /// rows of 16 lanes, the 256 invocations WebGPU's default workgroup
     /// holds.
     fn sdpa(
         &self,
         tier: backend_gpu::kernels_slang::Tier,
-        _head_dim: u32,
+        head_dim: u32,
     ) -> backend_gpu::kernels_slang::attn::sdpa::Tactic {
         backend_gpu::kernels_slang::attn::sdpa::Tactic {
             tier,
             narrow: false,
-            decode_threads: 256,
+            decode_threads: self.sdpa_decode_threads(head_dim),
             tile_rows: 16,
             tile_lanes: 16,
             split_groups: self.sdpa_split_groups(),
@@ -457,6 +522,92 @@ mod tests {
         Tuning::new(profile)
     }
 
+    /// A decode walks with 256 invocations wherever the adapter's workgroup
+    /// memory holds them: at WebGPU's 16 KiB every width but 512, whose
+    /// widest form takes 17,504 bytes.
+    #[test]
+    fn a_decode_takes_the_invocations_the_workgroup_memory_holds() {
+        let threads = |bytes: u32, head_dim: u32| {
+            (tuning().with_workgroup_bytes(bytes))
+                .sdpa(backend_gpu::kernels_slang::Tier::Baseline, head_dim)
+                .decode_threads
+        };
+        for head_dim in [32, 64, 80, 128, 256] {
+            assert_eq!(threads(WORKGROUP_BYTES_FLOOR, head_dim), 256, "{head_dim}");
+        }
+        assert_eq!(threads(WORKGROUP_BYTES_FLOOR, 512), 128);
+        assert_eq!(threads(17_503, 512), 128);
+        assert_eq!(threads(17_504, 512), 256);
+    }
+
+    /// The wide column tile pays at a share of the workgroups the device
+    /// holds, unless the profile states where.
+    #[test]
+    fn the_wide_column_tile_pays_by_what_the_device_holds() {
+        let crossover = |held: Option<u32>, rung| {
+            let held = Tuning {
+                resident: held,
+                ..tuning()
+            };
+            held.qmm_rung(rung, 512)
+        };
+        use backend_gpu::kernels_slang::linear::qmm::Qmm::Tiled;
+        let device = Qmm::Tiled { crossover_tg: 0 };
+        for (held, crossover_tg) in [(Some(265), 159), (Some(25), 15), (Some(1), 1), (None, 160)] {
+            assert_eq!(crossover(held, device), Tiled { crossover_tg }, "{held:?}");
+        }
+        let stated = Qmm::Tiled { crossover_tg: 96 };
+        assert_eq!(crossover(Some(25), stated), Tiled { crossover_tg: 96 });
+    }
+
+    /// The vector rung reads the rows a batch brings, and a naming walk is told
+    /// of every one a batch up to its capacity reads.
+    #[test]
+    fn the_vector_rung_reads_the_rows_a_batch_brings() {
+        use backend_gpu::backend::Tactics as _;
+        use backend_gpu::kernels_slang::linear::qmm::Qmm::Qmv;
+        let t = tuning();
+        let vecs = |rows| t.qmm_rung(Qmm::Qmv, rows);
+        for (rows, want) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (8, 8), (23, 8)] {
+            assert_eq!(vecs(rows), Qmv { vecs: want }, "{rows} rows");
+        }
+        let plane = backend_gpu::kernels_slang::Tensor::new(0, 1, 1, poem_ir::Dtype::U32);
+        let bank = backend_gpu::kernels_slang::Bank {
+            codes: plane,
+            scales: plane,
+            biases: None,
+            group: 64,
+            bits: 4,
+        };
+        for capacity in 1..=70 {
+            let named = t.qmm_rungs(capacity, 1_024, 1_024, bank);
+            for rows in 1..=capacity {
+                for rung in t.qmm_ladder(rows, 1_024, 1_024, bank) {
+                    assert!(named.contains(&rung), "{rows} of {capacity} rows: {rung:?}");
+                }
+            }
+        }
+    }
+
+    /// The tile takes a launch that fills three eighths of what the device
+    /// holds, and the vector kernel a smaller one, however many rows it has.
+    #[test]
+    fn a_product_s_tile_runs_where_it_fills_the_device() {
+        let t = tuning().with_resident(480);
+        for (rows, n, tiled) in [
+            (23, 16_384, false),
+            (24, 16_384, true),
+            (59, 6_144, false),
+            (60, 6_144, true),
+            (128, 3_072, true),
+            (359, 1_024, false),
+            (360, 1_024, true),
+        ] {
+            let first = t.qmm(&t.qmm_at(rows, n, 1_024, 4, 64))[0];
+            assert_eq!(first != Qmm::Qmv, tiled, "{rows} rows of {n} columns");
+        }
+    }
+
     /// The rungs between one row and a capacity hold the rungs of every
     /// row count up to it.
     #[test]
@@ -464,7 +615,7 @@ mod tests {
         let t = tuning();
         for (n, k) in [(4096, 4096), (1024, 4100), (64, 64)] {
             let at = |rows| t.qmm_at(rows, n, k, 4, 64);
-            for capacity in [1, 11, 12, 64, 300] {
+            for capacity in [1, 23, 24, 64, 300] {
                 let between = t.qmm_between(&at(1), &at(capacity));
                 for rows in 1..=capacity {
                     for rung in t.qmm(&at(rows)) {
@@ -502,20 +653,19 @@ mod tests {
         }
     }
 
-    /// An adapter binding a stage 10 storage buffers (Chrome on macOS,
-    /// SwiftShader) takes the decode's one-segment form: 8 buffers of its
-    /// own and one segment bind, the split walk's 10 and one do not. At 8
-    /// (WebGPU's default) not even that binds: the load is refused by the
-    /// kernel, its counts and the limit.
+    /// An adapter binding a stage 8 storage buffers (WebGPU's default) takes
+    /// the decode's one-segment form: 6 buffers of its own and one segment
+    /// bind, the split walk's 8 and one do not. At 6 not even that binds: the
+    /// load is refused by the kernel, its counts and the limit.
     #[test]
-    fn an_adapter_of_10_storage_buffers_takes_the_one_segment_decode() {
+    fn an_adapter_of_8_storage_buffers_takes_the_one_segment_decode() {
         let mut tuning = tuning();
         tuning
             .hold_decodes(
                 backend_gpu::kernels_slang::Tier::Baseline,
                 &[(64, false)],
                 &[],
-                10,
+                8,
             )
             .unwrap();
         assert!(!tuning.binds_split(64, false));
@@ -524,21 +674,22 @@ mod tests {
                 backend_gpu::kernels_slang::Tier::Baseline,
                 &[(64, false)],
                 &[],
-                8,
+                6,
             )
             .unwrap_err();
         assert_eq!(
             refused.to_string(),
-            "`attn_sdpa_decode_bf16_d_64` binds 9 storage buffers in its shader stage (8 of \
-             its own and 1 pool segments) and this adapter binds a stage 8 \
+            "`attn_sdpa_decode_bf16_d_64` binds 7 storage buffers in its shader stage (6 of \
+             its own and 1 pool segments) and this adapter binds a stage 6 \
              (`maxStorageBuffersPerShaderStage`)"
         );
     }
 
     /// At 16 (every pool kernel's own and four segments) the load is taken
     /// with four segments and every decode splits; below it the forms bind
-    /// one segment, so the split walk (10 own, its LSE form 11) splits down
-    /// to 12, and at 10 the decode is walked whole.
+    /// one segment, so the split walk (8 own, its LSE form 9) splits down to
+    /// 10 (Chrome's), at 9 (Firefox's) but for the LSE, and at 8 the decode
+    /// is walked whole.
     #[test]
     fn an_adapter_splits_by_the_forms_it_takes() {
         let decodes = [(64, false), (64, true)];
@@ -554,7 +705,7 @@ mod tests {
         assert!(tuning.binds_split(64, false) && tuning.binds_split(64, true));
         // A decode the load did not hold is not split.
         assert!(!tuning.binds_split(128, false));
-        for limit in [14, 13, 12] {
+        for limit in [14, 12, 10] {
             tuning
                 .hold_decodes(
                     backend_gpu::kernels_slang::Tier::Baseline,
@@ -569,33 +720,23 @@ mod tests {
             );
         }
         tuning
-            .hold_decodes(
-                backend_gpu::kernels_slang::Tier::Baseline,
-                &decodes,
-                &[],
-                11,
-            )
+            .hold_decodes(backend_gpu::kernels_slang::Tier::Baseline, &decodes, &[], 9)
             .unwrap();
         assert!(tuning.binds_split(64, false) && !tuning.binds_split(64, true));
         tuning
-            .hold_decodes(
-                backend_gpu::kernels_slang::Tier::Baseline,
-                &decodes,
-                &[],
-                10,
-            )
+            .hold_decodes(backend_gpu::kernels_slang::Tier::Baseline, &decodes, &[], 8)
             .unwrap();
         assert!(!tuning.binds_split(64, false) && !tuning.binds_split(64, true));
     }
 
     /// A windowed decode's ring form binds one table more than the plain
-    /// form: with one segment its split binds from 12, so the decode splits
-    /// there; at 10 both whole walks bind and neither split does.
+    /// form: with one segment its split binds from 10, so the decode splits
+    /// there; at 8 both whole walks bind and neither split does.
     #[test]
     fn a_windowed_decode_splits_where_its_ring_form_binds() {
         let decodes = [(64, false)];
         let mut tuning = tuning();
-        for limit in [12, 14, 15] {
+        for limit in [10, 12, 15] {
             tuning
                 .hold_decodes(
                     backend_gpu::kernels_slang::Tier::Baseline,
@@ -611,7 +752,7 @@ mod tests {
                 backend_gpu::kernels_slang::Tier::Baseline,
                 &decodes,
                 &decodes,
-                11,
+                9,
             )
             .unwrap();
         assert!(!tuning.binds_split(64, false));
@@ -620,7 +761,7 @@ mod tests {
                 backend_gpu::kernels_slang::Tier::Baseline,
                 &decodes,
                 &decodes,
-                10,
+                8,
             )
             .unwrap();
         assert!(!tuning.binds_split(64, false));

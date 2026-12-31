@@ -105,17 +105,29 @@ pub(crate) fn copied(
     }
 }
 
+/// The bytes a row of `ty` is; a value of one axis is a column of its rows (a
+/// token's id).
+fn stated_row(ty: &Ty) -> u64 {
+    let Ty::Tensor { dtype, shape } = ty else {
+        return 0;
+    };
+    let width = match shape[..] {
+        [_] => 1,
+        _ => ty.row_shape().map_or(0, |(_, width)| width),
+    };
+    width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0)
+}
+
 /// The most a copied window of `region` lays of [`SLAB`] at `tokens`: each
 /// value [`copied`] names once, its rows at `tokens` a token, at its width
 /// and dtype, each 16-aligned. A walk keys the values it moves by their
 /// slots, so two values one slot holds are laid once there and twice here.
-#[cfg_attr(not(feature = "device"), allow(dead_code))]
-pub(crate) fn stated_copy(
+fn stated_copy(
     trace: &poem_ir::Trace,
     region: &Region,
     slotted: &dyn Fn(ValueId) -> bool,
     tokens: u32,
-) -> (&'static str, u64) {
+) -> u64 {
     let mut seen = std::collections::BTreeSet::new();
     let mut at = 0u64;
     copied(
@@ -127,18 +139,37 @@ pub(crate) fn stated_copy(
             if !seen.insert(id) {
                 return;
             }
-            let Ty::Tensor { dtype, .. } = &trace.values[id.0 as usize].ty else {
-                return;
-            };
-            let width = trace.values[id.0 as usize]
-                .ty
-                .row_shape()
-                .map_or(0, |(_, width)| width);
-            let row = width * poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0);
+            let row = stated_row(&trace.values[id.0 as usize].ty);
             at = align(at) + u64::from(tokens) * u64::from(times) * row;
         },
     );
-    (SLAB, at)
+    at
+}
+
+/// Each region a fire of `compiled` may run over its runs copied together,
+/// and the most of [`SLAB`] a copy of it lays at `tokens`: the load lays it
+/// so, as the compositions it walks may lay no region's classes apart.
+pub(crate) fn slabs(
+    trace: &poem_ir::Trace,
+    compiled: &poem_compiler::CompiledModel,
+    tokens: u64,
+) -> Vec<(u32, u64)> {
+    let slotted = |id: ValueId| {
+        !matches!(
+            compiled.arena.placements.get(id.0 as usize),
+            None | Some(poem_compiler::arena::Placement::Elided)
+        )
+    };
+    let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+    let copied = poem_exec::fire::fallback::ever_copied(compiled);
+    (0u32..)
+        .zip(compiled.template())
+        .filter(|&(at, region)| {
+            let axis = compiled.axis_of(at as usize);
+            copied.contains(&(axis, &region.mask)) && crate::window::copyable(trace, region)
+        })
+        .map(|(at, region)| (at, stated_copy(trace, region, &slotted, tokens)))
+        .collect()
 }
 
 impl Run<'_> {
@@ -201,7 +232,7 @@ impl Run<'_> {
             if out {
                 gather::scatter_rows(self.ctx(), tight, index, &mut wide)?;
             } else {
-                gather::gather_rows(self.ctx(), wide, index, &mut tight)?;
+                self.unseated(|| gather::gather_rows(self.ctx(), wide, index, 1, &mut tight))?;
             }
         }
         self.set_copy(plan);
@@ -235,5 +266,24 @@ impl Serve for Run<'_> {
 
     fn scatter(&mut self, region: &Region) -> Result<(), KernelError> {
         self.move_rows(region, true).map_err(crate::error::kernel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stated_row;
+    use poem_ir::{Dim, Dtype, Ty};
+
+    /// A region that copies a column of token ids alone lays them: counted at
+    /// no width, its fires past the widest the load walked were refused the
+    /// slab.
+    #[test]
+    fn a_copied_column_is_counted_at_its_width() {
+        let ids = |shape| Ty::Tensor {
+            shape,
+            dtype: Dtype::I32,
+        };
+        assert_eq!(stated_row(&ids(vec![Dim::Tokens])), 4);
+        assert_eq!(stated_row(&ids(vec![Dim::Tokens, Dim::Const(3)])), 12);
     }
 }

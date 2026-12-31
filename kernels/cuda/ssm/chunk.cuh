@@ -10,7 +10,6 @@ constexpr int GDN_CH = 64;
 struct GdnLane {
     int t0;
     int T;
-    int rl;
     // The lane's first chunk id: negative where it holds no state.
     int slot;
 };
@@ -20,23 +19,21 @@ __device__ __forceinline__ GdnLane gdn_lane(
     const u32* __restrict__ qo_indptr,
     const StateRows& rows,
     const int* __restrict__ commit_len,
-    const int* __restrict__ begin_at,
-    const u32* __restrict__ win)
+    const int* __restrict__ begin_at)
 {
     GdnLane lane;
-    lane.rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     lane.t0 = static_cast<int>(qo_indptr[r]);
     lane.T = static_cast<int>(qo_indptr[r + 1]) - lane.t0;
     if (begin_at != nullptr) {
-        int b = begin_at[lane.rl];
+        int b = begin_at[r];
         if (b > lane.T) b = lane.T;
         if (b > 0) { lane.t0 += b; lane.T -= b; }
     }
     if (commit_len != nullptr) {
-        const int c = commit_len[lane.rl];
+        const int c = commit_len[r];
         if (c < lane.T) lane.T = c;
     }
-    lane.slot = lane.T > 0 ? rows.first(lane.rl) : -1;
+    lane.slot = lane.T > 0 ? rows.first(r) : -1;
     return lane;
 }
 
@@ -44,14 +41,12 @@ template <int CH = GDN_CH>
 __device__ __forceinline__ int gdn_chunk_base(
     int r,
     const u32* __restrict__ qo_indptr,
-    const int* __restrict__ begin_at,
-    const u32* __restrict__ win)
+    const int* __restrict__ begin_at)
 {
     int t0 = static_cast<int>(qo_indptr[r]);
     if (begin_at != nullptr) {
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
         const int T = static_cast<int>(qo_indptr[r + 1]) - t0;
-        int b = begin_at[rl];
+        int b = begin_at[r];
         if (b > T) b = T;
         if (b > 0) t0 += b;
     }
@@ -62,44 +57,40 @@ template <int CH = GDN_CH>
 __device__ __forceinline__ int gdn_slot_lane(
     int s, int lanes,
     const u32* __restrict__ qo_indptr,
-    const int* __restrict__ begin_at,
-    const u32* __restrict__ win)
+    const int* __restrict__ begin_at)
 {
     int lo = 0, hi = lanes - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (gdn_chunk_base<CH>(mid, qo_indptr, begin_at, win) <= s) lo = mid; else hi = mid - 1;
+        if (gdn_chunk_base<CH>(mid, qo_indptr, begin_at) <= s) lo = mid; else hi = mid - 1;
     }
     return lo;
 }
 
 // A snapshot row is a chunk boundary: the rows between two are chunked from
 // the first, as a pass cut there would chunk them, so a request takes at most
-// one more chunk slot a snapshot (`snap[rl]` of them before lane `rl`'s).
+// one more chunk slot a snapshot (`snap[r]` of them before lane `r`'s).
 __device__ __forceinline__ int gdn_chunk_base_snap(
     int r,
     const u32* __restrict__ qo_indptr,
     const int* __restrict__ begin_at,
-    const int* __restrict__ snap,
-    const u32* __restrict__ win)
+    const int* __restrict__ snap)
 {
-    const int base = gdn_chunk_base(r, qo_indptr, begin_at, win);
+    const int base = gdn_chunk_base(r, qo_indptr, begin_at);
     if (snap == nullptr) return base;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    return base + snap[rl];
+    return base + snap[r];
 }
 
 __device__ __forceinline__ int gdn_slot_lane_snap(
     int s, int lanes,
     const u32* __restrict__ qo_indptr,
     const int* __restrict__ begin_at,
-    const int* __restrict__ snap,
-    const u32* __restrict__ win)
+    const int* __restrict__ snap)
 {
     int lo = 0, hi = lanes - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (gdn_chunk_base_snap(mid, qo_indptr, begin_at, snap, win) <= s) lo = mid; else hi = mid - 1;
+        if (gdn_chunk_base_snap(mid, qo_indptr, begin_at, snap) <= s) lo = mid; else hi = mid - 1;
     }
     return lo;
 }

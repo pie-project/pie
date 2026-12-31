@@ -144,15 +144,15 @@ fn a_selector_walk_answers_the_reference() {
                 gpu.run_windowed(|c| {
                     selector_walk(
                         c,
-                        cand,
+                        cand.into(),
                         csr,
-                        unary,
-                        with_hp.then_some(hp),
-                        tokens,
+                        unary.into(),
+                        with_hp.then_some(hp.into()),
+                        tokens.into(),
                         book(pred),
                         book(succ),
                         first as u32,
-                        plane(picks, 1, Dtype::I32),
+                        plane(picks, 1, Dtype::I32).into(),
                     )
                 });
                 assert_eq!(

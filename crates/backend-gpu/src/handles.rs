@@ -23,6 +23,10 @@ pub struct Binding<B: GpuApi> {
     /// Whether a fire of other lanes binds it from past its value's first
     /// row ([`Handles::late`]).
     late: bool,
+
+    /// The weight this binding only names, where the device holds none of
+    /// its bytes here ([`Handles::name`]).
+    names: Option<std::sync::Arc<str>>,
 }
 
 impl<B: GpuApi> Clone for Binding<B> {
@@ -34,6 +38,7 @@ impl<B: GpuApi> Clone for Binding<B> {
             origin: self.origin,
             end: self.end,
             late: self.late,
+            names: self.names.clone(),
         }
     }
 }
@@ -142,6 +147,23 @@ impl<B: GpuApi> Handles<B> {
     }
 
     pub fn bind(&self, buffer: &B::Buffer, offset: u64, len: u64) -> Result<u32> {
+        self.push(buffer, offset, len, None)
+    }
+
+    /// A handle that names weight `weight`, whose bytes the host holds: it
+    /// tells the weight from the others, and no kernel reads it
+    /// ([`Handles::bound`]).
+    pub fn name(&self, buffer: &B::Buffer, offset: u64, len: u64, weight: &str) -> Result<u32> {
+        self.push(buffer, offset, len, Some(weight.into()))
+    }
+
+    fn push(
+        &self,
+        buffer: &B::Buffer,
+        offset: u64,
+        len: u64,
+        names: Option<std::sync::Arc<str>>,
+    ) -> Result<u32> {
         buffer.span(offset, len)?;
         let mut rows = self.rows.borrow_mut();
         let at = rows.len();
@@ -159,15 +181,13 @@ impl<B: GpuApi> Handles<B> {
             origin: offset,
             end: offset + len,
             late: false,
+            names,
         });
         Ok(at as u32)
     }
 
     pub fn read(&self, handle: u32, len: u64) -> Result<Vec<u8>> {
-        let binding = self.get(handle).ok_or_else(|| Fault::Unbound {
-            what: format!("handle {handle}, which no row answers"),
-        })?;
-        binding.read(len)
+        self.bound(handle)?.read(len)
     }
 
     /// `len` bytes of `handle` from byte `skip`: a value of its own.
@@ -198,7 +218,7 @@ impl<B: GpuApi> Handles<B> {
     }
 
     fn cut_of(&self, handle: u32, skip: u64, len: u64, window: bool) -> Result<u32> {
-        let (buffer, offset, origin, end, late) = {
+        let (buffer, offset, origin, end, late, names) = {
             let rows = self.rows.borrow();
             let row = rows.get(handle as usize).ok_or_else(|| Fault::Unbound {
                 what: format!("handle {handle}, which this load minted no row for"),
@@ -209,6 +229,7 @@ impl<B: GpuApi> Handles<B> {
                 row.origin,
                 row.end,
                 row.late,
+                row.names.clone(),
             )
         };
         let at_offset = offset.checked_add(skip).ok_or(Fault::Ceiling {
@@ -243,6 +264,7 @@ impl<B: GpuApi> Handles<B> {
             origin: if window { origin } else { at_offset },
             end: if window { end } else { at_offset + len },
             late: window && late,
+            names,
         });
         Ok(at as u32)
     }
@@ -274,6 +296,24 @@ impl<B: GpuApi> Handles<B> {
         Some(Ref::map(rows, |rows| &rows[handle as usize]))
     }
 
+    /// What `handle` binds, for a kernel or the host to read or write. One
+    /// that only names a weight the host holds is refused by that weight: its
+    /// bytes here are none of the weight's.
+    pub fn bound(&self, handle: u32) -> Result<Ref<'_, Binding<B>>> {
+        let binding = self.get(handle).ok_or_else(|| Fault::Unbound {
+            what: format!("handle {handle}, which no row answers"),
+        })?;
+        if let Some(weight) = &binding.names {
+            return Err(Fault::Unbound {
+                what: format!(
+                    "weight `{weight}`, which is streamed from the host: it is read through its \
+                     cache's table, never as a plane"
+                ),
+            });
+        }
+        Ok(binding)
+    }
+
     pub fn seal(&self) {
         if self.sealed.get() == 0 {
             self.sealed.set(self.rows.borrow().len());
@@ -302,5 +342,56 @@ impl<B: GpuApi> Handles<B> {
     #[must_use]
     pub fn sealed(&self) -> usize {
         self.sealed.get()
+    }
+}
+
+/// Whether argument `at` may start at byte `offset`: at a multiple of what the
+/// device asks of a storage view (`minStorageBufferOffsetAlignment`), and of
+/// the kernel's `element` bytes (0 where its binding is no array).
+///
+/// # Errors
+///
+/// Where it may not: the argument, the byte and what both ask.
+pub fn view_start(
+    at: usize,
+    offset: u64,
+    device: u64,
+    element: u32,
+) -> std::result::Result<(), String> {
+    let element = u64::from(element);
+    if offset.is_multiple_of(device.max(1)) && (element == 0 || offset.is_multiple_of(element)) {
+        return Ok(());
+    }
+    Err(format!(
+        "argument {at} binds a view from byte {offset}: this device starts one at a \
+         multiple of {device} bytes, and the kernel's elements there are {element} bytes"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::view_start;
+
+    /// A view starts at a multiple of the device's own alignment and of the
+    /// kernel's elements, whichever asks more, and the refusal names the
+    /// argument, the byte and both.
+    #[test]
+    fn a_view_starts_where_the_device_and_the_kernel_s_elements_ask() {
+        for (offset, device, element) in [(0, 256, 16), (256, 256, 2), (48, 16, 16), (8, 4, 0)] {
+            assert_eq!(view_start(0, offset, device, element), Ok(()));
+        }
+        // (a row of 8 bytes on a device of 16, of 16 on one of 64, and a
+        // 4 byte start under elements of 16 on a device that asks no more)
+        for (offset, device, element) in [(8, 16, 2), (16, 64, 16), (4, 4, 16)] {
+            let refused = view_start(3, offset, device, element).expect_err("off its start");
+            for named in [
+                "argument 3".to_string(),
+                format!("byte {offset}:"),
+                format!("multiple of {device} bytes"),
+                format!("are {element} bytes"),
+            ] {
+                assert!(refused.contains(&named), "{refused}");
+            }
+        }
     }
 }

@@ -310,8 +310,8 @@ pub async fn serve(
 /// What a request states that a task's places cannot answer, by name.
 fn unread(req: &ChatRequest, task: &Task) -> Option<String> {
     let name = &task.name;
-    if req.messages.iter().any(|m| !m.clips.is_empty()) {
-        return Some(format!("`{name}` reads one picture, and no audio"));
+    if (req.messages.iter()).any(|m| !m.clips.is_empty() || !m.videos.is_empty()) {
+        return Some(format!("`{name}` reads one picture, and no audio or video"));
     }
     if req.options.n > 1 {
         return Some(format!(
@@ -356,7 +356,7 @@ fn prompt(
     let last = (req.messages.iter().rev())
         .find(|m| m.role == Role::User)
         .ok_or_else(missing)?;
-    let [bytes] = &last.images[..] else {
+    let [still] = &last.images[..] else {
         return Err(missing());
     };
     let vision = template
@@ -368,13 +368,11 @@ fn prompt(
         .as_ref()
         .map(|c| c.open.as_str())
         .filter(|o| !o.is_empty());
-    let bare = compat::vision::Vision {
-        suffix: "",
-        ..vision.clone()
-    };
+    let mut bare = vision.clone();
+    bare.span[2].clear();
     let mut opening = open;
-    let mut stills = bare.stills(bytes, &mut opening)?;
-    let (_, (height, width)) = bare.frames(bytes)?;
+    let mut stills = bare.stills(still, &mut opening)?;
+    let (_, (height, width)) = bare.frames(still.bytes()?)?;
     let (span, picture) = match stills.len() {
         1 => stills.remove(0),
         n => return Err(format!("a place's picture is one run, and this one is {n}")),

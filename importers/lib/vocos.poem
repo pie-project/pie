@@ -2,6 +2,10 @@
 # `backbone.*`, `head.out.*`) is read onto the module
 # `models/lib/vocos.poem` makes, its names under `prefix`.
 
+# Its state's file: the makers publish a pickle, others the same tensors in
+# safetensors, which is read where both lie there.
+FILES = ["model.safetensors", "pytorch_model.bin"]
+
 def has_vocos(prefix = ""):
     """Whether the checkpoint holds a Vocos under `prefix`."""
     return has(prefix + "backbone.embed.weight") and has(prefix + "head.out.weight")

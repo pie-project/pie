@@ -61,8 +61,7 @@ impl<B: GpuApi> Store<B> {
                 start + held,
                 "the spans are packed from zero, in order"
             );
-            // A plane past one binding takes a buffer of its own, which its
-            // readers bind a run of rows at a time.
+            // (a plane past one binding comes as a span a run of its rows)
             if held > 0 && held + reserved > ceiling {
                 chunks.push(Chunk {
                     start,
@@ -110,28 +109,63 @@ impl<B: GpuApi> Store<B> {
         handles.bind(&self.chunks[at].buffer, local, len)
     }
 
-    pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        let (at, local) = self.locate(offset, bytes.len() as u64)?;
-        self.chunks[at].buffer.write(local, bytes)
+    /// The bytes from `offset` as the chunks hold them, `(chunk, its byte,
+    /// how many)` in order: a plane cut by its rows lies in several.
+    fn runs(&self, offset: u64, len: u64) -> Result<Vec<(usize, u64, u64)>> {
+        let mut runs = Vec::new();
+        let mut done = 0u64;
+        loop {
+            let (at, local) = self.locate(offset + done, 0)?;
+            let here = (self.chunks[at].buffer.bytes() - local).min(len - done);
+            if here == 0 && done < len {
+                return Err(Fault::Ceiling {
+                    what: "bytes of the weight store",
+                    need: offset + len,
+                    have: self.bytes,
+                });
+            }
+            runs.push((at, local, here));
+            done += here;
+            if done == len {
+                return Ok(runs);
+            }
+        }
+    }
+
+    pub fn write(&mut self, offset: u64, mut bytes: &[u8]) -> Result<()> {
+        for (at, local, len) in self.runs(offset, bytes.len() as u64)? {
+            let (here, rest) = bytes.split_at(len as usize);
+            self.chunks[at].buffer.write(local, here)?;
+            bytes = rest;
+        }
+        Ok(())
     }
 
     pub fn zero_span(&mut self, offset: u64, len: u64) -> Result<()> {
-        let (at, local) = self.locate(offset, len)?;
-        self.chunks[at].buffer.zero_span(local, len)
+        for (at, local, len) in self.runs(offset, len)? {
+            self.chunks[at].buffer.zero_span(local, len)?;
+        }
+        Ok(())
     }
 
-    pub fn read(&self, offset: u64, into: &mut [u8]) -> Result<()> {
-        let (at, local) = self.locate(offset, into.len() as u64)?;
-        self.chunks[at].buffer.read(local, into)
+    pub fn read(&self, offset: u64, mut into: &mut [u8]) -> Result<()> {
+        for (at, local, len) in self.runs(offset, into.len() as u64)? {
+            let (here, rest) = into.split_at_mut(len as usize);
+            self.chunks[at].buffer.read(local, here)?;
+            into = rest;
+        }
+        Ok(())
     }
 
     fn group(&self, jobs: &[Job]) -> Result<Vec<ChunkJobs>> {
         let mut groups: Vec<ChunkJobs> = Vec::new();
-        for &(into, from, len) in jobs {
-            let (at, local) = self.locate(into, len)?;
-            match groups.iter_mut().find(|(chunk, _)| *chunk == at) {
-                Some((_, list)) => list.push((local, from, len)),
-                None => groups.push((at, vec![(local, from, len)])),
+        for &(into, mut from, len) in jobs {
+            for (at, local, len) in self.runs(into, len)? {
+                match groups.iter_mut().find(|(chunk, _)| *chunk == at) {
+                    Some((_, list)) => list.push((local, from, len)),
+                    None => groups.push((at, vec![(local, from, len)])),
+                }
+                from += len;
             }
         }
         Ok(groups)

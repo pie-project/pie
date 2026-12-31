@@ -57,9 +57,9 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     crate::kernels_slang::sampling::argmax::argmax(
                         self.ctx,
-                        self.tensor(*x),
+                        self.placed(*x),
                         col,
-                        self.tensor(*y),
+                        self.placed(*y),
                     )?;
                 }
                 Ok(())
@@ -71,10 +71,10 @@ impl<B: GpuApi> Run<'_, B> {
                 indices,
             } => topk::top_k(
                 self.ctx,
-                self.halves(*x, self.tensor(*x)),
+                self.placed(*x),
                 *k,
-                self.tensor(*values),
-                self.tensor(*indices),
+                self.placed(*values),
+                self.placed(*indices),
             ),
             Sampling::MarkovWalk {
                 logits,
@@ -88,15 +88,15 @@ impl<B: GpuApi> Run<'_, B> {
                 picks,
             } => markov_walk::markov_walk(
                 self.ctx,
-                self.halves(*logits, self.tensor(*logits)),
-                self.tensor(*tokens),
-                self.tensor(*positions),
-                self.tensor(*ends),
+                self.placed(*logits),
+                self.placed(*tokens),
+                self.placed(*positions),
+                self.placed(*ends),
                 self.tensor(*embed),
                 self.tensor(*head),
                 *block,
-                self.halves(*biased, self.tensor(*biased)),
-                self.tensor(*picks),
+                self.placed(*biased),
+                self.placed(*picks),
             ),
             Sampling::SelectorWalk {
                 cand,
@@ -109,15 +109,15 @@ impl<B: GpuApi> Run<'_, B> {
                 picks,
             } => selector_walk::selector_walk(
                 self.ctx,
-                self.tensor(*cand),
+                self.placed(*cand),
                 self.csr(),
-                self.tensor(*unary),
-                hp.map(|hp| self.halves(hp, self.tensor(hp))),
-                self.tensor(*tokens),
+                self.placed(*unary),
+                hp.map(|hp| self.placed(hp)),
+                self.placed(*tokens),
                 self.tensor(*pred),
                 self.tensor(*succ),
                 *first,
-                self.tensor(*picks),
+                self.placed(*picks),
             ),
         }
     }

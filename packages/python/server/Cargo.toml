@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Python bindings for the pie engine: what `pie serve` boots, inside a Python process."
+description = "Python bindings for the pie engine: what `pie-server` boots, inside a Python process."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 

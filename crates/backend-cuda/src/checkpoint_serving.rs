@@ -175,10 +175,12 @@ impl Serving {
                             object: located.object.clone(),
                             at: located.at,
                             algorithm: blocks.algorithm(),
-                            blocks: blocks
-                                .iter()
-                                .map(|(span, digest)| (span, digest.to_vec()))
-                                .collect(),
+                            blocks: (blocks.iter())
+                                .map(|block| {
+                                    block.map(|(span, digest)| (span, digest.into_owned()))
+                                })
+                                .collect::<Result<_, _>>()
+                                .map_err(|why| why.to_string())?,
                             planes: Vec::new(),
                         },
                     );
@@ -435,10 +437,9 @@ mod tests {
             drafter: None,
             inputs: Vec::new(),
             covers: Vec::new(),
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }
@@ -469,7 +470,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &leaves(&planes),
             |o, p, _| panic!("{o}/{p} is not streamed"),
@@ -495,7 +496,7 @@ mod tests {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &[Object {
                 name: "w",

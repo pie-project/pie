@@ -15,8 +15,11 @@
 //! `memory.attend` reads what is kept into the next frame's in place of its
 //! `embeddings`.
 
+use std::cell::RefCell;
+
 use inferlet::eta::prelude::*;
-use inferlet::frames::{Frames, ImageFormat};
+use inferlet::frames::{Clip, Frames, ImageFormat};
+use inferlet::lane::{Brings, Lane, Unheld, unheld};
 use inferlet::media::Filter;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +31,8 @@ const SIDE: u32 = 1024;
 /// The cells a side of the model's features: 16 pixels each.
 const CELLS: usize = SIDE as usize / 16;
 
+/// The frames of a clip decoded together.
+const RUN: u32 = 16;
 /// The frames a frame of a clip reads the memories of, the prompted one
 /// beside them, and the most it reads the object pointers of (the release's
 /// `num_maskmem` less one, and its `max_object_pointers_in_encoder`).
@@ -202,7 +207,7 @@ impl Drawn {
     /// The best of the three masks of an ambiguous prompt.
     fn best(&self) -> usize {
         (1..self.iou.len())
-            .max_by(|&a, &b| self.iou[a].total_cmp(&self.iou[b]))
+            .reduce(|a, b| if self.iou[b] > self.iou[a] { b } else { a })
             .unwrap_or(0)
     }
 
@@ -221,6 +226,54 @@ struct Memory {
     cells: Vec<f32>,
     pointer: Vec<f32>,
     absent: bool,
+}
+
+/// Whether the frame after `now` others reads the cells of the one `age`
+/// before it, and its pointer, of a clip whose frames read `most` pointers
+/// back; the prompted frame, the oldest, is always read.
+fn reads(now: usize, age: usize, most: usize) -> (bool, bool) {
+    (age == now || age <= MEMORIES, age == now || age <= most)
+}
+
+/// The most rows of memory a frame of a clip of `count` frames reads beside its
+/// own cells, a pointer `quarters` rows; 0 of one frame.
+fn widest_recall(count: usize, quarters: usize) -> usize {
+    let most = count.min(POINTERS) - 1;
+    let rows = |now: usize| {
+        let read = (1..=now).map(|age| reads(now, age, most));
+        read.map(|(cells, pointer)| {
+            usize::from(cells) * CELLS * CELLS + usize::from(pointer) * quarters
+        })
+        .sum::<usize>()
+    };
+    (1..count).map(rows).max().unwrap_or(0)
+}
+
+/// Refuses a clip of `count` frames one of whose passes the deployment does
+/// not hold: `short` says why a frame beside so many rows of memory is not.
+fn followed(
+    count: usize,
+    quarters: usize,
+    short: impl Fn(usize) -> Result<Option<Unheld>>,
+) -> Result<()> {
+    let Some(why) = short(widest_recall(count, quarters))? else {
+        return Ok(());
+    };
+    let mut held = None;
+    for n in (2..count).rev() {
+        if short(widest_recall(n, quarters))?.is_none() {
+            held = Some(n);
+            break;
+        }
+    }
+    let instead = match held {
+        Some(n) => format!("send a clip of at most {n} frames"),
+        None => "send its frames as pictures, one a request".into(),
+    };
+    Err(format!(
+        "following an object through {count} frames, each read beside the memory of those before \
+         it, takes {why}: {instead}"
+    ))
 }
 
 /// The model's readings, and the widths of what they read out.
@@ -303,7 +356,7 @@ impl Model {
                 let prompts = Channel::from_shaped([rows, 3], table);
                 let image = Channel::from_shaped([cells, self.features], image);
                 pass.input(0, "prompts", &prompts)?;
-                pass.input(1, "image", &image)?;
+                pass.input(1, "embeddings", &image)?;
                 let readout = Channel::from((0..output_tokens).collect::<Vec<u32>>());
                 pass.readout(&readout)?;
                 Ok(vec![prompts, image, readout])
@@ -316,14 +369,15 @@ impl Model {
         .await?;
         let (heads, tokens) = (&decoded[0], &decoded[1]);
 
-        let packed = beside(tokens, self.features, high_res, self.high_res);
         let (side, up) = (CELLS as u32, CELLS as u32 * 4);
         let features = fire(
             |pass| {
                 pass.switch(0, "reading", "mask.upscale")?;
-                let ch = Channel::from_shaped([side, side, self.features + self.high_res], packed);
-                pass.input(0, "features", &ch)?;
-                Ok(vec![ch])
+                let tokens = Channel::from_shaped([side, side, self.features], &tokens[..]);
+                let high_res = Channel::from_shaped([side, side, self.high_res], high_res);
+                pass.input(0, "image_tokens", &tokens)?;
+                pass.input(0, "high_res", &high_res)?;
+                Ok(vec![tokens, high_res])
             },
             &[(0, "mask_features", up * up, self.mask_features)],
         )
@@ -370,14 +424,15 @@ impl Model {
                 cells.extend(row.iter().map(|&v| mask(v) * 20.0 - 10.0));
             }
         }
-        let packed = beside(&cells, 256, features, self.features);
         let side = CELLS as u32;
         let mut read = fire(
             |pass| {
                 pass.switch(0, "reading", "memory.encode")?;
-                let ch = Channel::from_shaped([side, side, 256 + self.features], packed);
-                pass.input(0, "mask_and_feat", &ch)?;
-                Ok(vec![ch])
+                let mask = Channel::from_shaped([side, side, 256], cells);
+                let features = Channel::from_shaped([side, side, self.features], features);
+                pass.input(0, "mask", &mask)?;
+                pass.input(0, "features", &features)?;
+                Ok(vec![mask, features])
             },
             &[(0, "memory", side * side, self.memory)],
         )
@@ -392,13 +447,14 @@ impl Model {
         let (mut rows, mut at) = (Vec::new(), Vec::new());
         for (i, m) in kept.iter().enumerate() {
             let (age, absent) = (now - i, f32::from(u8::from(m.absent)));
-            if i == 0 || age <= MEMORIES {
+            let most = count.min(POINTERS) - 1;
+            let (cells, pointer) = reads(now, age, most);
+            if cells {
                 rows.extend_from_slice(&m.cells);
                 let age = if i == 0 { 0.0 } else { age as f32 };
                 at.extend((0..CELLS * CELLS).flat_map(|cell| [age, cell as f32, absent]));
             }
-            let most = count.min(POINTERS) - 1;
-            if i == 0 || age <= most {
+            if pointer {
                 rows.extend_from_slice(&m.pointer);
                 let age = age as f32 / most as f32;
                 let quarters = m.pointer.len() / self.memory as usize;
@@ -432,14 +488,6 @@ impl Model {
     }
 }
 
-/// The rows of `a` (`aw` wide), each beside its row of `b`.
-fn beside(a: &[f32], aw: u32, b: &[f32], bw: u32) -> Vec<f32> {
-    a.chunks_exact(aw as usize)
-        .zip(b.chunks_exact(bw as usize))
-        .flat_map(|(a, b)| a.iter().chain(b).copied())
-        .collect()
-}
-
 /// Sends the mask of `logits` (a value a pixel, `w x h`) as `file`.
 fn send(logits: &[f32], w: u32, h: u32, file: String, iou: f32, object_score: f32) -> Result<Mask> {
     let rgb: Vec<u8> = logits
@@ -466,16 +514,26 @@ async fn main(input: Input) -> Result<Output> {
             input.image, input.image
         )
     })?;
-    let clip = Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
+    let clip = Clip::open(&blob).map_err(|e| format!("image: {e}"))?;
     let (pw, ph, count) = (clip.width(), clip.height(), clip.count());
     if count > 1 && input.multimask {
         return Err("an object is followed through a clip by one mask, not `--multimask`".into());
     }
     let size = SIDE;
+    // A run of the clip's frames is decoded at a time, and one run held.
+    let held: RefCell<Option<(u32, Frames)>> = RefCell::new(None);
+    let frame = |i: u32| {
+        let (run, at) = (i / RUN, i % RUN);
+        let mut held = held.borrow_mut();
+        if held.as_ref().is_none_or(|(of, _)| *of != run) {
+            let run_of: Vec<u32> = (run * RUN..count.min((run + 1) * RUN)).collect();
+            *held = Some((run, clip.frames(&run_of, size, size, Filter::Bilinear)?));
+        }
+        held.as_ref()
+            .map_or(Err("no frame".into()), |(_, frames)| frames.frame(at))
+    };
     let pixels = |i: u32| -> Result<Vec<f32>> {
-        let rgb = clip
-            .frame(i)
-            .and_then(|f| f.resize(size, size, Filter::Bilinear))
+        let rgb = frame(i)
             .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
             .map_err(|e| format!("image: {e}"))?
             .bytes();
@@ -530,6 +588,19 @@ async fn main(input: Input) -> Result<Output> {
     }
 
     let model = Model::bound()?;
+    // (asked before the first frame, not found at the third)
+    let quarters = (model.features / model.memory.max(1)) as usize;
+    let [image, memory] = ["image", "memory"].map(|on| Lane::on("memory.attend", Some(on)));
+    let (image, memory) = (image?, memory?);
+    let brings = |lane, rows: usize| Brings {
+        lane,
+        rows: rows as u32,
+        voxels: 0,
+    };
+    followed(count as usize, quarters, |kept| match kept {
+        0 => Ok(None),
+        kept => unheld(&[brings(&image, CELLS * CELLS), brings(&memory, kept)]),
+    })?;
     let seen = model.see(pixels(0)?).await?;
     let drawn = model
         .draw(seen.embeddings, &seen.high_res, &prompts)
@@ -615,4 +686,39 @@ async fn main(input: Input) -> Result<Output> {
         height: ph,
         masks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beside a frame each memory's 4,096 cells and its pointer's 4 rows: the
+    /// prompted frame's and six more, and 15 more pointers.
+    #[test]
+    fn a_clip_no_pass_holds_is_refused_before_its_first_frame() {
+        assert_eq!(widest_recall(1, 4), 0);
+        assert_eq!(widest_recall(2, 4), 4100);
+        assert_eq!(widest_recall(3, 4), 8200);
+        assert_eq!(widest_recall(100, 4), 7 * 4096 + 16 * 4);
+        let holding = |holds: u32| {
+            move |kept: usize| {
+                let takes = (CELLS * CELLS + kept) as u64;
+                let short = kept > 0 && takes > u64::from(holds);
+                Ok(short.then_some(Unheld {
+                    takes,
+                    holds,
+                    of: "rows",
+                }))
+            }
+        };
+        for count in [1, 2] {
+            assert_eq!(followed(count, 4, holding(10_240)), Ok(()));
+        }
+        let why = followed(3, 4, holding(10_240)).expect_err("a third frame");
+        assert!(why.contains("a pass of 12296 rows, and this deployment holds 10240"));
+        assert!(why.ends_with("send a clip of at most 2 frames"), "{why}");
+        let why = followed(2, 4, holding(4096)).expect_err("one frame at most");
+        assert!(why.contains("as pictures"));
+        assert_eq!(followed(100, 4, holding(u32::MAX)), Ok(()));
+    }
 }

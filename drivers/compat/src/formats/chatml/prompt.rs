@@ -3,9 +3,10 @@
 //! user turn's pictures stand where the client put them among its texts, each
 //! as the span its family spells.
 
+use crate::request::Still;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
-use inferlet::pieces::{Pieces, Span};
+use inferlet::pieces::{Mark, Pieces, Span};
 
 use crate::hear::{Clip, Ear};
 
@@ -73,7 +74,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
 pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
-    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    see: impl Fn(&Still) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     write(req, t, see, |_| Err("no clip is heard here".into()))
 }
@@ -87,7 +88,7 @@ enum Held<P> {
 fn write<P>(
     req: &ChatRequest,
     t: &Template,
-    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    see: impl Fn(&Still) -> Result<(Span, P), String>,
     listen: impl Fn(&[u8]) -> Result<(Span, Clip), String>,
 ) -> Result<Prompt<P>, String> {
     let mut p = Pieces::new();
@@ -148,6 +149,9 @@ fn write<P>(
                             Run::Text(said) => {
                                 p.data(&said);
                             }
+                            Run::Said(mark, said) => {
+                                p.push(mark, said);
+                            }
                             Run::Picture(bytes) => {
                                 let (span, image) = see(bytes)?;
                                 p.span(span);
@@ -204,11 +208,13 @@ fn write<P>(
     })
 }
 
-/// What a user turn holds, in order: a picture's or a clip's bytes, or the
-/// text between two of them, joined as the template joins it.
+/// What a user turn holds, in order: a picture's or a clip's bytes, the
+/// text between two of them, joined as the template joins it, or what the
+/// release writes about a video's frames.
 enum Run<'a> {
     Text(String),
-    Picture(&'a [u8]),
+    Said(Mark, &'a str),
+    Picture(&'a Still),
     Clip(&'a [u8]),
 }
 
@@ -221,6 +227,8 @@ fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
             (Part::Text(text), Some(Run::Text(run))) => run.push_str(text),
             (Part::Text(text), _) => runs.push(Run::Text(text.clone())),
             (Part::Image(i), _) => runs.push(Run::Picture(&m.images[*i])),
+            (Part::Said(mark, text), _) => runs.push(Run::Said(*mark, text)),
+            (Part::Video(_), _) => {}
             (Part::Audio(i), _) => runs.push(Run::Clip(&m.clips[*i])),
         }
     }
@@ -317,6 +325,21 @@ mod tests {
         assert_eq!(ours.len(), plain.len() + 2);
     }
 
+    /// A release may write a clip's times between tokens of its own; the
+    /// same words typed by the user stay words.
+    #[test]
+    fn what_a_release_says_of_a_video_holds_its_tokens() {
+        let starts = |part| {
+            let mut m = Message::text(Role::User, "hi");
+            m.parts = vec![part, Part::Text(" hi".into())];
+            let tokens = build(&ChatRequest::new(vec![m]), &of("qwen3_vl")).unwrap();
+            tokens.tokens.iter().filter(|t| **t == 1000).count()
+        };
+        let marker = "<|im_start|>".to_string();
+        let typed = starts(Part::Text(marker.clone()));
+        assert_eq!(starts(Part::Said(Mark::Control, marker)), typed + 1);
+    }
+
     #[test]
     fn a_template_that_always_thinks_refuses_a_request_not_to() {
         let t = of("qwen38_max");
@@ -324,12 +347,6 @@ mod tests {
         assert!(build(&req, &t).is_ok());
         req.thinking = Thinking::Disabled;
         assert!(build(&req, &t).is_err());
-        req.thinking = Thinking::ModelDefault;
-        req.messages[0].push_image(vec![7]);
-        assert_eq!(
-            build(&req, &t).err().unwrap(),
-            "this model reads no pictures"
-        );
     }
 
     /// Messages that say nothing of thinking are answered without by a model
@@ -391,7 +408,10 @@ mod tests {
         m.push_text(" b");
         m.push_image(vec![8]);
         let req = ChatRequest::new(vec![m]);
-        let see = |bytes: &[u8]| Ok((Span::from(vec![9000 + u32::from(bytes[0])]), bytes[0]));
+        let see = |still: &Still| {
+            let first = still.bytes()?[0];
+            Ok((Span::from(vec![9000 + u32::from(first)]), first))
+        };
         let prompt = build_with(&req, &t, see).unwrap();
         assert_eq!(prompt.images, [7, 8]);
         let text = spelled(&prompt.tokens);

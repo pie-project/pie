@@ -124,10 +124,7 @@ pub fn emit_slang_for(
             ),
         ));
     }
-    let has_peer = region
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Peer(..) | Op::CodebookLut { .. }));
+    let has_peer = region.ops.iter().any(|op| matches!(op, Op::Peer(..)));
     if has_peer && region.width > 4096 {
         return Err(refuse(
             OP,
@@ -147,12 +144,10 @@ pub fn emit_slang_for(
             ),
         ));
     }
-    let needs_row_buf = region.ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..) | Op::CodebookLut { .. }
-        )
-    });
+    let needs_row_buf = region
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..)));
 
     let entry = format!("pie_synth_{:016x}", stem.stem_hash);
     let mut s = String::with_capacity(2048);
@@ -335,7 +330,7 @@ pub fn emit_slang_for(
                     s.push_str("    }\n");
                     s.push_str("    GroupMemoryBarrierWithGroupSync();\n");
                 }
-                Op::Peer(src, _) | Op::CodebookLut { table: src, .. } => {
+                Op::Peer(src, _) => {
                     s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
                     emit_param_loads(&mut s, ins, "        ");
                     for &(pv, pop) in &row_ops {
@@ -525,49 +520,7 @@ fn emit_op_slang(
             Elem::U32 => format!("uint(v{a})"),
             Elem::Bool => format!("(v{a} != 0)"),
         },
-        Op::Peer(_, at) | Op::CodebookLut { index: at, .. } => format!("peer_row[v{at}]"),
-        Op::BitUnpack {
-            word,
-            lane,
-            bits,
-            signed,
-        } => {
-            let mask = (1u32 << bits) - 1;
-            if signed {
-                let sh = 32 - u32::from(bits);
-                format!(
-                    "float(int(((v{word} >> ((v{lane} * {bits}u) & 31u)) & {mask}u) << {sh}u) >> {sh}u)"
-                )
-            } else {
-                format!("float(((v{word} >> ((v{lane} * {bits}u) & 31u)) & {mask}u))")
-            }
-        }
-        Op::MinifloatCast { value, fmt, to_f32 } => match (fmt, to_f32) {
-            (poem_loop::MinifloatFmt::E8m0, true) => {
-                format!(
-                    "(((v{value} & 0xFFu) == 0u) ? asfloat(0x00400000u) : asfloat((v{value} & 0xFFu) << 23u))"
-                )
-            }
-            (poem_loop::MinifloatFmt::E8m0, false) => {
-                format!("((asuint(v{value}) >> 23u) & 0xFFu)")
-            }
-            (poem_loop::MinifloatFmt::E2m1, true) => {
-                format!(
-                    "((((v{value} & 8u) != 0u) ? -1.0f : 1.0f) * (((v{value} & 7u) == 0u) ? 0.0f : (((v{value} & 7u) == 1u) ? 0.5f : (((v{value} & 7u) == 2u) ? 1.0f : (((v{value} & 7u) == 3u) ? 1.5f : (((v{value} & 7u) == 4u) ? 2.0f : (((v{value} & 7u) == 5u) ? 3.0f : (((v{value} & 7u) == 6u) ? 4.0f : 6.0f))))))))"
-                )
-            }
-            (poem_loop::MinifloatFmt::E4m3, true) => {
-                format!(
-                    "((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 3u) & 0xFu) == 0u) ? (float(v{value} & 7u) * 0.001953125f) : ((1.0f + float(v{value} & 7u) * 0.125f) * asfloat((((v{value} >> 3u) & 0xFu) + 120u) << 23u))))"
-                )
-            }
-            (poem_loop::MinifloatFmt::E5m2, true) => {
-                format!(
-                    "((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 2u) & 0x1Fu) == 0u) ? (float(v{value} & 3u) * 0.000015258789f) : ((1.0f + float(v{value} & 3u) * 0.25f) * asfloat((((v{value} >> 2u) & 0x1Fu) + 112u) << 23u))))"
-                )
-            }
-            (_, false) => format!("asuint(v{value})"),
-        },
+        Op::Peer(_, at) => format!("peer_row[v{at}]"),
         Op::Reduce(..) | Op::ReduceHeads(..) => unreachable!("handled in multi-pass emitter"),
     };
     let expr = if !region.results.contains(&vid) && region.rounding(vid) == Some(Dtype::Bf16) {

@@ -460,6 +460,32 @@ impl<I: PoolId> ShapePool<I> {
         I::from_index(self.base.saturating_add(lid))
     }
 
+    /// Counts the room of the ids out as a shard that packs them lays them:
+    /// in as few chunks as hold them. Only what each is charged to moves; its
+    /// name and its bytes are the shard's. How many chunks that frees.
+    pub fn pack(&mut self) -> u32 {
+        let (Backing::Shape(shared, shape), Some(vm_ids)) = (&self.slots, &mut self.vm_ids) else {
+            return 0;
+        };
+        let mut shared = shared.lock().unwrap();
+        let before = shared.pool().free_chunks();
+        let Some((emptied, fresh)) = shared.pack_plan(*shape) else {
+            return 0;
+        };
+        let mut held: Vec<(u32, &mut u32)> = (vm_ids.live.iter_mut())
+            .filter_map(|(&lid, credit)| Some((lid, credit.as_mut()?)))
+            .filter(|(_, credit)| emptied.contains(&shared.slot(*shape, **credit).chunk))
+            .collect();
+        held.sort_unstable_by_key(|&(lid, _)| lid);
+        let mut fresh = fresh.into_iter().map(|slot| shared.pool().slot_ref(slot));
+        let mut left: Vec<u32> = (held.into_iter().zip(&mut fresh))
+            .map(|((_, credit), to)| std::mem::replace(credit, to))
+            .collect();
+        left.extend(fresh);
+        shared.give_refs(*shape, &left);
+        shared.pool().free_chunks().saturating_sub(before)
+    }
+
     /// Marks `ids` as `UnpinMode::Droppable` on the attached VM tracker (idle cache).
     pub fn vm_unpin_droppable(&self, ids: &[I]) {
         if ids.is_empty() {
@@ -947,7 +973,10 @@ impl<I: PoolId> ShapePool<I> {
 /// Where a lane's state rides when the runtime binds none of its own: a
 /// fixed slot of the seat shape, which takes no memory, held by the lane's
 /// working set. A working set holds one for each lane it fires at once;
-/// lane `i` of its group rides its `i`th.
+/// lane `i` of its group rides its `i`th. A seat keeps nothing between
+/// fires: a set with none on its way lets its seats go to a fire short of
+/// them, so a program that opens more sets than there are seats waits only
+/// for fires on their way, which settle whatever it does.
 #[derive(Debug)]
 pub struct Seats {
     slots: SlotPool,
@@ -956,9 +985,41 @@ pub struct Seats {
     /// The seats are the model's state slots, not the fixed count a model
     /// without any gets.
     of_state_slots: bool,
-    held: HashMap<WorkingSetId, Vec<Slot>>,
-    /// A working set let its seats go: a fire short of seats looks again.
+    held: HashMap<WorkingSetId, HeldSeats>,
+    /// Counts the fires seated: which set's seats were used last.
+    clock: u64,
+    /// A working set let its seats go, or a fire that rode some is done: a
+    /// fire short of seats looks again.
     freed: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Default)]
+struct HeldSeats {
+    slots: Vec<Slot>,
+    /// Shared with each fire on its way that rides them ([`SeatUse`]).
+    used: Arc<()>,
+    last: u64,
+}
+
+impl HeldSeats {
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.used) == 1
+    }
+}
+
+/// The seats of one fire's sets, theirs from its staging until it settles:
+/// until the last handle drops.
+#[derive(Debug)]
+pub struct SeatUse {
+    used: Vec<Arc<()>>,
+    freed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SeatUse {
+    fn drop(&mut self) {
+        self.used.clear();
+        self.freed.notify_waiters();
+    }
 }
 
 /// The seats a model without state slots holds at once at most.
@@ -968,6 +1029,8 @@ const SEATS_UNBOUNDED: u32 = 1 << 16;
 pub struct SeatsShort {
     pub need: u32,
     pub have: u32,
+    /// The seats the fire rides in all.
+    pub asked: u32,
     /// The seats there are in all.
     pub capacity: u32,
     /// The seats are the model's state slots; `false` for a model with
@@ -1025,52 +1088,104 @@ impl Seats {
             capacity,
             of_state_slots: state_slots != 0,
             held: HashMap::new(),
+            clock: 0,
             freed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// The seats of `ws`'s first `lanes` lanes, taking what it lacks.
-    pub fn seats(&mut self, ws: WorkingSetId, lanes: usize) -> Result<Vec<u32>, SeatsShort> {
-        let lanes = u32::try_from(lanes).unwrap_or(u32::MAX);
-        let have = self.held.get(&ws).map_or(0, |held| held.len() as u32);
-        if have < lanes {
-            let need = lanes - have;
-            let fresh = self
-                .slots
-                .acquire(Holder::WorkingSet(ws.to_bits()), 0, u64::from(need))
-                .map_err(|_| SeatsShort {
+    /// The seats of a fire of `lanes` lanes on each of `sets`, a list a
+    /// set, and the hold on them the fire keeps until it settles. What its
+    /// sets lack is taken for all of them at once or not at all (fires each
+    /// holding a part of what they need would wait on one another), from
+    /// what is free and then from the sets with no fire on its way, the
+    /// longest unused first.
+    pub fn seats(
+        &mut self,
+        sets: &[(WorkingSetId, usize)],
+    ) -> Result<(Vec<Vec<u32>>, SeatUse), SeatsShort> {
+        let lacks: Vec<u32> = sets
+            .iter()
+            .map(|(ws, lanes)| {
+                let have = self.held.get(ws).map_or(0, |held| held.slots.len());
+                u32::try_from(lanes.saturating_sub(have)).unwrap_or(u32::MAX)
+            })
+            .collect();
+        let need = lacks
+            .iter()
+            .fold(0, |sum: u32, &lack| sum.saturating_add(lack));
+        let mut have = u32::try_from(self.slots.available(0)).unwrap_or(u32::MAX);
+        if have < need {
+            let mut idle: Vec<_> = (self.held.iter())
+                .filter(|(ws, held)| held.idle() && sets.iter().all(|(own, _)| own != *ws))
+                .map(|(&ws, held)| (held.last, ws, held.slots.len() as u32))
+                .collect();
+            idle.sort_unstable_by_key(|&(last, ..)| last);
+            let mut yields = Vec::new();
+            for (_, ws, seats) in idle {
+                if have >= need {
+                    break;
+                }
+                have = have.saturating_add(seats);
+                yields.push(ws);
+            }
+            if have < need {
+                return Err(SeatsShort {
                     need,
-                    have: self.slots.available(0) as u32,
+                    have,
+                    asked: sets.iter().fold(0, |sum: u32, &(_, lanes)| {
+                        sum.saturating_add(u32::try_from(lanes).unwrap_or(u32::MAX))
+                    }),
                     capacity: self.capacity,
                     of_state_slots: self.of_state_slots,
-                })?;
-            self.held.entry(ws).or_default().extend(fresh);
+                });
+            }
+            for ws in yields {
+                self.let_go(ws);
+            }
         }
-        Ok(self.held.get(&ws).map_or_else(Vec::new, |held| {
-            held[..lanes as usize]
-                .iter()
-                .map(|slot| slot.chunk)
-                .collect()
-        }))
+        self.clock += 1;
+        let mut used = Vec::with_capacity(sets.len());
+        let mut seats = Vec::with_capacity(sets.len());
+        for (&(ws, lanes), lack) in sets.iter().zip(lacks) {
+            let fresh = self
+                .slots
+                .acquire(Holder::WorkingSet(ws.to_bits()), 0, u64::from(lack))
+                .expect("counted free above");
+            let held = self.held.entry(ws).or_default();
+            held.slots.extend(fresh);
+            held.last = self.clock;
+            used.push(Arc::clone(&held.used));
+            seats.push(held.slots[..lanes].iter().map(|slot| slot.chunk).collect());
+        }
+        let freed = Arc::clone(&self.freed);
+        Ok((seats, SeatUse { used, freed }))
     }
 
     /// `ws` lets its seats go.
     pub fn release(&mut self, ws: WorkingSetId) {
-        if let Some(held) = self.held.remove(&ws) {
-            self.slots
-                .release(Holder::WorkingSet(ws.to_bits()), &held, 0);
+        if self.let_go(ws) {
             self.freed.notify_waiters();
         }
     }
 
-    /// Fires once a working set lets its seats go.
+    fn let_go(&mut self, ws: WorkingSetId) -> bool {
+        let Some(held) = self.held.remove(&ws) else {
+            return false;
+        };
+        self.slots
+            .release(Holder::WorkingSet(ws.to_bits()), &held.slots, 0);
+        true
+    }
+
+    /// Fires once a working set lets its seats go, or a fire that rode
+    /// some is done.
     pub fn freed(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.freed)
     }
 
-    /// Whether `need` seats could ever stand free at once.
-    pub fn could_seat(&self, need: u32) -> bool {
-        need <= self.slots.total_chunks()
+    /// Whether a fire of `asked` lanes could ever be seated.
+    pub fn could_seat(&self, asked: u32) -> bool {
+        asked <= self.slots.total_chunks()
     }
 
     #[cfg(test)]

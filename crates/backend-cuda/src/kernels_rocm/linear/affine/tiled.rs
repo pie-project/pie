@@ -413,6 +413,50 @@ pub fn gemv_with(
     )
 }
 
+/// The row-major bf16 `[n, k]` a tiled plane codes, in the scratch every
+/// decoded weight takes.
+pub fn decoded_plane(
+    ctx: &Ctx,
+    op: &'static str,
+    (codes, scales, biases): (Tensor, Tensor, Tensor),
+    n: u32,
+    k: u32,
+) -> Result<Tensor, Error> {
+    let Tiled { group, n_pad } = tiled(op, codes, scales, biases, n, k)?;
+    if codes.rows != n_pad {
+        return Err(refuse(
+            op,
+            format!(
+                "a {n}-row weight is tiled in {n_pad} rows, not {}",
+                codes.rows
+            ),
+        ));
+    }
+    let cells = n
+        .checked_mul(k)
+        .ok_or_else(|| refuse(op, "the weight's elements pass a launch"))?;
+    let name = crate::kernels_cuda::linear::dequant::DECODED_WEIGHT;
+    let plane = ctx.scratch_stream(op, name, cells as usize * 2)? as usize as u64;
+    let plane = Tensor::new(plane, n, k, Dtype::Bf16);
+    ctx.fire(
+        op,
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::linear::dequant_affine_tiled<::pie::i32({group})>"),
+        ))
+        .apply(Launch::flat(cells, BLOCK)),
+        &[
+            codes.arg(),
+            scales.arg(),
+            biases.arg(),
+            plane.arg(),
+            stated(op, n)?.arg(),
+            stated(op, k)?.arg(),
+        ],
+    )?;
+    Ok(plane)
+}
+
 pub fn repack(
     ctx: &Ctx,
     codes: Tensor,

@@ -1,4 +1,4 @@
-//! Unified Pie policy contract (`pie:policy@0.2.0`):
+//! Unified Pie policy contract (`pie:policy@0.7.0`):
 //! - Guest SDK (default `guest` feature, `no_std`-compatible for `wasm32-unknown-unknown` policy components).
 //! - Wasmtime host runtime (`host` feature, for `runtime` and `controller`).
 

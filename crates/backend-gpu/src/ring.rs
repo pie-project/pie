@@ -8,7 +8,8 @@
 //! its record, keys from there to its first row of the fire from its
 //! window-buffer slots (entry `i` rows `[base + i T, base + (i + 1) T)`),
 //! and its own rows from the fire's slots: scratch laid as buffer slots,
-//! the lane's first row of the fire at row 0 of its first. Every row of
+//! the lanes' rows one after the other, so a slot holds several lanes' where
+//! they bring few and a lane's first may start inside one. Every row of
 //! the fire lands in its fire slot (`kv_append`), so the fire's reads of
 //! its own rows never touch a buffer slot. The fold, after the layer's last
 //! read, moves rows `[folded, folded')` (the last `R` of them) into the
@@ -26,7 +27,7 @@ use crate::error::{Fault, Result};
 
 /// The ints a lane takes in the kernels' lane table before its record's
 /// units (`crate::kernels_slang::Ring::lanes`).
-pub const LANE_INTS: usize = 6;
+pub const LANE_INTS: usize = 7;
 
 /// One lane of a fire as the ring kernels see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +46,10 @@ pub struct Lane<'a> {
     /// The buffered rows `[folded, first)` the lane's lineage holds, in
     /// order (all of them for a lane alone on its set).
     pub reads: &'a [Range<u32>],
-    /// The fire's slots of the lane's rows, as kernel units.
+    /// The fire's slots of the lane's rows, as kernel units, and the row of
+    /// the first its first row lies at.
     pub fire: &'a [u32],
+    pub fire_row: u32,
     /// Which lane of the fire's record table the lane's ring is, and its
     /// record's units.
     pub record: u32,
@@ -72,9 +75,10 @@ pub struct Seat {
 }
 
 impl Seat {
-    /// The lane with its fire slots and its record's units.
+    /// The lane with its fire slots, from row `fire_row` of the first, and
+    /// its record's units.
     #[must_use]
-    pub fn with<'a>(&'a self, fire: &'a [u32], units: &'a [i32]) -> Lane<'a> {
+    pub fn with<'a>(&'a self, fire: &'a [u32], fire_row: u32, units: &'a [i32]) -> Lane<'a> {
         Lane {
             folded: self.folded,
             fold: self.fold,
@@ -84,6 +88,7 @@ impl Seat {
             buffer: &self.buffer,
             reads: &self.reads,
             fire,
+            fire_row,
             record: self.record,
             units,
             keeps: self.keeps,
@@ -97,7 +102,8 @@ pub struct Staged {
     /// [`LANE_INTS`] `+ pieces` ints a lane: folded, base, first, folded
     /// after the fire, the buffered rows it does not read (its lineage's
     /// shift from the set's slots), the first slot of its one run of
-    /// buffered rows, its record's units (`Ring::lanes`).
+    /// buffered rows, its first row's place in its page table, counted in
+    /// rows, its record's units (`Ring::lanes`).
     pub lanes: Vec<i32>,
     /// The page table: a lane's buffer slots of its rows below its first,
     /// then its fire slots.
@@ -111,11 +117,23 @@ pub struct Staged {
     pub jobs: Vec<i32>,
 }
 
-/// The fire's slots its lanes' rows take, `tokens` rows a slot: a lane's
-/// rows from row 0 of a slot of its own.
-#[must_use]
-pub fn fire_slots(rows: &[u32], tokens: u32) -> u32 {
-    rows.iter().map(|&r| r.div_ceil(tokens.max(1))).sum()
+/// Where each lane's rows lie in the fire's slots, `tokens` rows a slot: one
+/// lane's after the other, each the slots it touches and its first row's
+/// place in the first. So a fire of `n` rows takes the slots `n` rows fill,
+/// however many lanes bring them.
+pub fn fire_places(rows: &[u32], tokens: u32) -> Vec<(Range<usize>, u32)> {
+    let tokens = tokens.max(1);
+    let mut from = 0u32;
+    rows.iter()
+        .map(|&rows| {
+            let to = from.saturating_add(rows);
+            let slots = (from / tokens) as usize..to.div_ceil(tokens) as usize;
+            let row = from % tokens;
+            from = to;
+            // (a lane of no rows touches none)
+            if rows == 0 { (0..0, 0) } else { (slots, row) }
+        })
+        .collect()
 }
 
 /// The most fold jobs a fire of `rows` rows (summed over its lanes, its
@@ -218,14 +236,15 @@ pub fn stage(lanes: &[Lane<'_>], tokens: u32, ring_rows: u32, windows: &[u32]) -
             })
         };
         let fire = |row: u32| -> Result<(u32, u32)> {
-            let i = (row - lane.first) / tokens;
+            let place = row - lane.first + lane.fire_row;
+            let i = place / tokens;
             let unit = lane.fire.get(i as usize).copied().ok_or_else(|| {
                 bad(format!(
                     "lane {at}'s row {row} is in fire slot {i}, past its {}",
                     lane.fire.len()
                 ))
             })?;
-            Ok((unit, (row - lane.first) % tokens))
+            Ok((unit, place % tokens))
         };
         out.lanes.extend([
             lane.folded as i32,
@@ -238,6 +257,7 @@ pub fn stage(lanes: &[Lane<'_>], tokens: u32, ring_rows: u32, windows: &[u32]) -
             },
             shift as i32,
             run_at as i32,
+            (buffered * tokens + lane.fire_row) as i32,
         ]);
         out.lanes.extend_from_slice(lane.units);
         for i in 0..buffered {
@@ -245,7 +265,7 @@ pub fn stage(lanes: &[Lane<'_>], tokens: u32, ring_rows: u32, windows: &[u32]) -
         }
         for row in lane.first..lane.first + lane.rows {
             let (unit, offset) = fire(row)?;
-            if (row - lane.first) % tokens == 0 {
+            if row == lane.first || offset == 0 {
                 out.indices.push(unit as i32);
             }
             out.write_page.push(unit as i32);
@@ -332,12 +352,13 @@ mod tests {
             )]
             reads: &[50..55],
             fire: &[30],
+            fire_row: 0,
             record: 0,
             units: &[4],
             keeps: true,
         };
         let s = stage(&[lane], 16, 40, &[32]).unwrap();
-        assert_eq!(s.lanes, [50, 48, 55, 56, 0, 50, 4]);
+        assert_eq!(s.lanes, [50, 48, 55, 56, 0, 50, 16, 4]);
         assert_eq!(s.indices, [7, 30]);
         assert_eq!(s.indptr, [0, 2]);
         assert_eq!((s.write_page, s.write_offset), (vec![30], vec![0]));
@@ -345,6 +366,58 @@ mod tests {
         assert_eq!(s.jobs[0], 6);
         assert_eq!(&s.jobs[1..5], &[7, 2, -1, 50]);
         assert_eq!(&s.jobs[21..25], &[30, 0, -1, 55]);
+    }
+
+    /// Lanes share the fire's slots, their rows one after the other: a slot
+    /// holds the rows of two, and a lane's cross into the next, each read and
+    /// folded where it lies.
+    #[test]
+    fn lanes_share_a_fire_s_slots() {
+        assert_eq!(
+            fire_places(&[1, 1, 0, 20, 1], 16),
+            [(0..1, 0), (0..1, 1), (0..0, 0), (0..2, 2), (1..2, 6)]
+        );
+        let lane = |rows: u32, fire: &'static [u32], fire_row: u32, record: u32| Lane {
+            folded: 0,
+            fold: rows,
+            base: 0,
+            first: 0,
+            rows,
+            buffer: &[],
+            reads: &[],
+            fire,
+            fire_row,
+            record,
+            units: &[4],
+            keeps: true,
+        };
+        let s = stage(
+            &[
+                lane(2, &[30], 0, 0),
+                lane(16, &[30, 34], 2, 1),
+                lane(1, &[34], 2, 2),
+            ],
+            16,
+            40,
+            &[32],
+        )
+        .unwrap();
+        assert_eq!(s.indptr, [0, 1, 3, 4]);
+        assert_eq!(s.indices, [30, 30, 34, 34]);
+        // each lane's first row's place in its table
+        let places: Vec<i32> = s.lanes.chunks(LANE_INTS + 1).map(|lane| lane[6]).collect();
+        assert_eq!(places, [0, 2, 2]);
+        let written: Vec<(i32, i32)> = (s
+            .write_page
+            .iter()
+            .copied()
+            .zip(s.write_offset.iter().copied()))
+        .collect();
+        let all: std::collections::HashSet<_> = written.iter().collect();
+        assert_eq!(all.len(), 19, "every row at a place of its own");
+        assert_eq!(written[15..19], [(30, 15), (34, 0), (34, 1), (34, 2)]);
+        let jobs: Vec<(i32, i32)> = s.jobs[1..].chunks(4).map(|job| (job[0], job[1])).collect();
+        assert_eq!(jobs, written, "each folded from where it was written");
     }
 
     #[test]

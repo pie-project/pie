@@ -9,9 +9,10 @@
 // position (interleaved pairs). `PIE_Q_ROPE`: each index query head's
 // rotated prefix turned. Without either, the top-k: each query row scores
 // every `ratio`-th cached key of its request, `sum_h w_h relu(q_h . k)`, into
-// an f32 slab, then selects the `topk` best by bisecting a threshold over
-// the scores (40 halvings) and lands their indices, earliest first, -1
-// past the end; or, `tokens`, the `ratio` rows each stands for, then the
+// an f32 slab, then selects the `topk` best (the k-th largest found
+// exactly, bit by bit of an ordered key; every score above it, then the
+// earliest of those equal to it until `topk` are taken) and lands their
+// indices, earliest first, -1 past the end; or, `tokens`, the `ratio` rows each stands for, then the
 // row's own open block's. `PIE_BLOCK_MAX`: each head ranks the blocks of `ratio` keys
 // its row sees by the best `q_h . k` among them, the row's own block always
 // taken, and lands its `topk` ascending, -1 past the end. Reductions run
@@ -25,6 +26,18 @@ uint rope_word(uint word, int i, int rope_dim, int pos, float theta) {
     float a = bf16_to_f32(word & 0xffffu);
     float b = bf16_to_f32(word >> 16);
     return pack_bf16(a * c - b * s, b * c + a * s);
+}
+
+// A score's key, ordered as the scores are: its sign bit flipped where it
+// is not negative, every bit where it is (both zeros one key: they are
+// equal). An unordered score (NaN) keys 0, below every other, and is never
+// taken.
+uint ordered(float s) {
+    if (isnan(s)) {
+        return 0u;
+    }
+    uint b = s == 0.0 ? 0u : asuint(s);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
 }
 
 float2 word_pair(uint w) {
@@ -43,8 +56,10 @@ struct Params {
     int rope_dim;
     float theta;
     float eps;
+    uint k_from;
+    uint positions_from;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 // One workgroup a key row.
 [shader("compute")]
@@ -53,7 +68,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint n = group.x;
     uint tid = local.x;
     uint head_dim = uint(params.head_dim);
-    uint base = n * head_dim;
+    uint base = PIE_FIRE(k_from) + n * head_dim;
     uint span = 2u * uint(PIE_GROUP_X);
 
     float s = 0.0;
@@ -77,7 +92,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // by other lanes.
     pie_storage_barrier();
 
-    int pos = positions[n];
+    int pos = positions[PIE_FIRE(positions_from) + n];
     for (int i = int(tid); i < params.rope_dim / 2; i += PIE_GROUP_X) {
         uint at = (base >> 1) + uint(i);
         idx_k[at] = rope_word(idx_k[at], i, params.rope_dim, pos, params.theta);
@@ -94,8 +109,10 @@ struct Params {
     int head_dim;
     int rope_dim;
     float theta;
+    uint q_from;
+    uint positions_from;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 // A head a lane; the grid is (heads, rows).
 [shader("compute")]
@@ -106,8 +123,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint n = gid.y;
-    uint base = ((n * uint(params.n_heads) + uint(h)) * uint(params.head_dim)) >> 1;
-    int pos = positions[n];
+    uint base = (PIE_FIRE(q_from) + (n * uint(params.n_heads) + uint(h)) * uint(params.head_dim)) >> 1;
+    int pos = positions[PIE_FIRE(positions_from) + n];
     for (int i = 0; i < params.rope_dim / 2; i++) {
         uint at = base + uint(i);
         idx_q[at] = rope_word(idx_q[at], i, params.rope_dim, pos, params.theta);
@@ -139,8 +156,13 @@ struct Params {
     int score_stride;
     int topk;
     int ratio;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
+    // The window's first row in the fire's positions and requests, bound whole: a token's
+    // row, where the other planes may hold a row a readout.
+    uint tables;
 };
-PIE_PARAMS(11, Params, params);
+PIE_PARAMS_FIRED(11, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_VIEW_RO(key_pages, uint, params.k_origin)
 
@@ -159,11 +181,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint t = group.x;
     uint h = group.y;
     int tid = int(local.x);
-    uint run = t * uint(params.heads) + h;
+    uint own_row = PIE_FIRE(first) + t;
+    uint table_row = PIE_FIRE(tables) + t;
+    uint run = own_row * uint(params.heads) + h;
     uint srow = run * uint(params.topk);
-    uint frow = run * uint(params.score_stride);
+    uint frow = (t * uint(params.heads) + h) * uint(params.score_stride);
     int topk = params.topk;
-    int last = positions[t];
+    int last = positions[table_row];
     if (tid == 0) {
         block_total = last < 0 ? 0 : min(last / params.ratio + 1, params.score_stride);
     }
@@ -177,7 +201,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         return;
     }
 
-    uint pages_first = kv_page_indptr[uint(req_of_token[t])];
+    uint pages_first = kv_page_indptr[uint(req_of_token[table_row])];
     uint hd = uint(params.head_dim);
     uint qh = run * hd;
     int own = blocks - 1;
@@ -274,8 +298,13 @@ struct Params {
     int has_weights;
     int tokens;
     int pack;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
+    // The window's first row in the fire's positions and requests, bound whole: a token's
+    // row, where the other planes may hold a row a readout.
+    uint tables;
 };
-PIE_PARAMS(12, Params, params);
+PIE_PARAMS_FIRED(12, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_VIEW_RO(key_pages, uint, params.k_origin)
 
@@ -302,12 +331,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int tid = int(local.x);
     int topk = params.topk;
     int width = params.tokens != 0 ? topk * params.ratio + params.ratio - 1 : topk;
-    uint srow = t * uint(width);
-    uint pages_first = kv_page_indptr[uint(req_of_token[t])];
+    uint own_row = PIE_FIRE(first) + t;
+    uint table_row = PIE_FIRE(tables) + t;
+    uint srow = own_row * uint(width);
+    uint pages_first = kv_page_indptr[uint(req_of_token[table_row])];
     int stride = params.ratio > 0 ? params.ratio : 1;
 
     if (tid == 0) {
-        key_total = positions[t] + 1;
+        key_total = positions[table_row] + 1;
     }
     GroupMemoryBarrierWithGroupSync();
     // Read uniformly: it bounds the loops of barriers below.
@@ -323,8 +354,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint frow = t * uint(params.score_stride);
     uint heads = uint(params.heads);
     uint hd = uint(params.head_dim);
-    uint qi = t * heads * hd;
-    uint wi = t * heads;
+    uint qi = own_row * heads * hd;
+    uint wi = own_row * heads;
     int slot = tid / LANES_PER_KEY;
     int hh = tid % LANES_PER_KEY;
     for (int j0 = 0; j0 < nkeys; j0 += KEYS_PER_PASS) {
@@ -365,36 +396,40 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         return;
     }
 
-    float lo_l = 3.0e38;
-    float hi_l = -3.0e38;
-    for (int j = tid; j < nkeys; j += PIE_GROUP_X) {
-        float s = scores[frow + uint(j)];
-        lo_l = min(lo_l, s);
-        hi_l = max(hi_l, s);
-    }
-    float lo = -pie_workgroup_max(-lo_l, uint(tid));
-    float hi = pie_workgroup_max(hi_l, uint(tid));
-    float thr = hi;
-    for (int it = 0; it < 40; it++) {
-        float mid = 0.5 * (lo + hi);
+    // The k-th largest score's key: the widest whose count at or above it
+    // is still `topk` or more, set bit by bit.
+    uint kth = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+        uint cand = kth | (1u << uint(bit));
         float c = 0.0;
         for (int j = tid; j < nkeys; j += PIE_GROUP_X) {
-            if (scores[frow + uint(j)] >= mid) {
+            if (ordered(scores[frow + uint(j)]) >= cand) {
                 c += 1.0;
             }
         }
-        if (int(pie_workgroup_sum(c, uint(tid))) > topk) {
-            lo = mid;
-        } else {
-            hi = mid;
+        if (int(pie_workgroup_sum(c, uint(tid))) >= topk) {
+            kth = cand;
         }
-        thr = hi;
     }
 
+    // Every key above it, and the earliest of its equals until `topk` are
+    // taken (a tie at the cut is broken by index, as every engine does).
+    float a = 0.0;
+    for (int j = tid; j < nkeys; j += PIE_GROUP_X) {
+        if (ordered(scores[frow + uint(j)]) > kth) {
+            a += 1.0;
+        }
+    }
+    int above = int(pie_workgroup_sum(a, uint(tid)));
     if (tid == 0) {
+        int ties = topk - above;
         int n = 0;
         for (int j = 0; j < nkeys && n < topk; j++) {
-            if (scores[frow + uint(j)] >= thr) {
+            uint key = ordered(scores[frow + uint(j)]);
+            if (key != 0u && (key > kth || (key == kth && ties > 0))) {
+                if (key == kth) {
+                    ties--;
+                }
                 land(srow, n, j);
                 n++;
             }

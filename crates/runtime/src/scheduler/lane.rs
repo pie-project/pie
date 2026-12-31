@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod fork_tests;
 
 use crate::rt::Instant;
 use std::collections::HashMap;
@@ -19,7 +21,7 @@ use crate::store::registry::with_kv_lock;
 use crate::store::roles::Pump;
 use crate::store::vm::GuestItem;
 
-use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
+use super::worker::{BindRespond, HostKvOp, PoolCopy, PoolOp, QueuedItem};
 
 /// How a refusal reads where the VM flush found the device short of room
 /// before the frame's first step: its steps came back with it.
@@ -820,10 +822,19 @@ static LANE_NOW: std::sync::Mutex<
     std::collections::BTreeMap<usize, (std::borrow::Cow<'static, str>, Instant)>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The call engine `engine`'s lane is in, said.
+/// The call engine `engine`'s lane is in, and for how long.
+pub(super) fn lane_call(
+    engine: usize,
+) -> Option<(std::borrow::Cow<'static, str>, std::time::Duration)> {
+    let now = LANE_NOW.lock().unwrap();
+    now.get(&engine)
+        .map(|(what, since)| (what.clone(), since.elapsed()))
+}
+
+/// [`lane_call`], said.
 pub(super) fn lane_now(engine: usize) -> String {
-    match LANE_NOW.lock().unwrap().get(&engine) {
-        Some((what, since)) => format!("lane: in {what} for {:?}", since.elapsed()),
+    match lane_call(engine) {
+        Some((what, held)) => format!("lane: in {what} for {held:?}"),
         None => "lane: waiting for work".to_string(),
     }
 }
@@ -843,18 +854,34 @@ impl InCall {
 
 impl Drop for InCall {
     fn drop(&mut self) {
-        LANE_NOW.lock().unwrap().remove(&self.0);
+        let left = LANE_NOW.lock().unwrap().remove(&self.0);
+        if let Some((what, since)) = left
+            && since.elapsed() >= std::time::Duration::from_secs(10)
+        {
+            tracing::debug!(
+                engine_id = self.0,
+                "the lane was in {what} for {:?}, every other request of its engine behind it",
+                since.elapsed()
+            );
+        }
     }
 }
 
 /// A control item's call, said.
 fn control_call(item: &QueuedItem) -> std::borrow::Cow<'static, str> {
     match item {
-        QueuedItem::CopyTracked { plan, .. } | QueuedItem::PreLaunchCopy { plan, .. } => {
+        QueuedItem::CopyTracked { plan, .. } => {
             format!("{} ({})", plan.label(), plan.describe()).into()
         }
         QueuedItem::Pool { op, .. } => format!("a pool op {}", op.name()).into(),
-        _ => "a control".into(),
+        QueuedItem::HostKv { .. } => "a read or write of host kv".into(),
+        QueuedItem::PrepareProgram { .. } => "a guest program's build".into(),
+        QueuedItem::FinishProgram { .. } => "a guest program's registration".into(),
+        QueuedItem::RegisterChannelsBind { .. } => "an instance's bind".into(),
+        QueuedItem::CloseInstance { .. } | QueuedItem::CloseChannels { .. } => {
+            "an instance's close".into()
+        }
+        QueuedItem::Launch(_) | QueuedItem::FireFacts { .. } => "a control".into(),
     }
 }
 
@@ -868,14 +895,8 @@ fn fail_request(request: LaneRequest, why: &str) {
             let _ = reply.send(Err(why.to_string().into()));
         }
         LaneRequest::Control { item, reply } => {
-            match &*item {
-                QueuedItem::PreLaunchCopy {
-                    logical_completion, ..
-                } => logical_completion.reject_unsubmitted(why),
-                QueuedItem::CopyTracked { completion, .. } => {
-                    completion.resolve(&Err(anyhow!("{why}")));
-                }
-                _ => {}
+            if let QueuedItem::CopyTracked { completion, .. } = &*item {
+                completion.resolve(&Err(anyhow!("{why}")));
             }
             let commit = Lane::commit_on_failure(&item, why);
             match *item {
@@ -1045,7 +1066,7 @@ pub(crate) fn open_behind() {
     // A lane that has shut down drops out.
     let mut lanes = LANES.lock().unwrap();
     lanes.retain(|lane| lane.send(LaneRequest::Behind).is_ok());
-    tracing::info!(
+    tracing::debug!(
         lanes = lanes.len(),
         "behind serving: ready; each engine lane turned once to take up its behind work"
     );
@@ -1419,6 +1440,7 @@ impl Lane {
         // again it is acting on them.
         let mut settled_at: Option<u64> = None;
         loop {
+            let _drained = ::engine::memory::drained();
             let request = match stash.take() {
                 Some(stashed) => {
                     lane_turn.took_launch();
@@ -1442,8 +1464,11 @@ impl Lane {
                     // next fire's submit.
                     let behind = || {
                         if let Some(engine) = engine.as_mut()
-                            && let Err(error) =
-                                crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                            && let Err(error) = crate::store::vm::flush_pending_ops(
+                                engine_idx,
+                                engine.as_mut(),
+                                &std::collections::HashSet::new(),
+                            )
                         {
                             tracing::debug!(%error, "vm flush while idle; the next fire flushes");
                         }
@@ -1660,11 +1685,9 @@ impl Lane {
                 pipeline_id: *pipeline_id,
                 waits: false,
             },
-            QueuedItem::PreLaunchCopy { .. } | QueuedItem::CopyTracked { .. } => {
-                LaneCommit::AsyncControl {
-                    result: Err(why.to_string()),
-                }
-            }
+            QueuedItem::CopyTracked { .. } => LaneCommit::AsyncControl {
+                result: Err(why.to_string()),
+            },
             QueuedItem::CloseInstance { .. }
             | QueuedItem::CloseChannels { .. }
             | QueuedItem::HostKv { .. }
@@ -1745,7 +1768,10 @@ impl Lane {
         // kept: landed once they are.
         let mut held: Vec<Landing> = Vec::new();
         while !pending.is_empty() {
-            let submitted = ::engine::FrameSubmission { steps: pending };
+            let submitted = ::engine::FrameSubmission {
+                steps: pending,
+                cleared: u32::try_from(frame.cleared).unwrap_or(::engine::fire::TOP_RUNG),
+            };
             // What each step's attachments name (their instances, and the
             // pair, channels and adapter each shares) is read until the step
             // lands: let go meanwhile (a last close, a park), it waits for
@@ -1854,7 +1880,10 @@ impl Lane {
                             fire.submission = step;
                         }
                     }
-                    return Err(format!("{error}"));
+                    return Err(match ::engine::LostBy::of(&error) {
+                        ::engine::LostBy::Request => error.to_string(),
+                        _ => ::engine::device_lost(&error.to_string()),
+                    });
                 }
             };
             let fired = ticket.as_ref().map_or(0, |ticket| ticket.steps.len());
@@ -2104,43 +2133,6 @@ impl Lane {
     ) -> LaneCommit {
         match item {
             QueuedItem::Launch(_) => unreachable!(),
-            QueuedItem::PreLaunchCopy {
-                plan: _,
-                logical_completion,
-                ..
-            } if logical_completion.is_settled() => {
-                LaneCommit::refused("pre-launch copy already settled")
-            }
-            QueuedItem::PreLaunchCopy {
-                plan: _,
-                logical_completion,
-                ..
-            } if logical_completion.cancel_requested() => {
-                logical_completion
-                    .reject_unsubmitted("logical fire cancelled before pre-launch copy");
-                LaneCommit::refused("logical fire cancelled before pre-launch copy")
-            }
-            QueuedItem::PreLaunchCopy {
-                plan,
-                logical_completion,
-                ..
-            } => {
-                let operation = plan.label();
-                let submitted = backend(engine).and_then(|engine| {
-                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
-                    copy_settled_on_landing(engine, broker, plan)
-                });
-                match submitted {
-                    Ok(completion) => LaneCommit::AsyncControl {
-                        result: Ok(completion),
-                    },
-                    Err(error) => {
-                        let message = format!("pre-launch {operation} rejected: {error:#}");
-                        logical_completion.reject_unsubmitted(message.clone());
-                        LaneCommit::refused(message)
-                    }
-                }
-            }
             QueuedItem::PrepareProgram { program, response } => {
                 // Its host codegen ran off this thread before it was sent.
                 let prepared =
@@ -2330,6 +2322,11 @@ impl Lane {
                                 },
                             );
                             pool.standing_stated(standing);
+                            if bind.binding.geometry
+                                == eta_ir::registry::GeometryClass::DeviceGeometry
+                            {
+                                pool.geometry_on_device(bound.instance_id);
+                            }
                         }
                         if let Some(tracker) = &tracker {
                             let rings = registered.iter().map(|channel| channel.binding.channel_id);
@@ -2373,7 +2370,11 @@ impl Lane {
             }
             QueuedItem::CopyTracked { plan, completion } => {
                 match backend(engine).and_then(|engine| {
-                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
+                    crate::store::vm::flush_pending_ops(
+                        engine_idx,
+                        engine.as_mut(),
+                        &plan.records(),
+                    )?;
                     copy_settled_on_landing(engine, broker, plan)
                 }) {
                     Ok(native_completion) => LaneCommit::AsyncControl {
@@ -2421,10 +2422,12 @@ impl Lane {
                             let _ = answer.send(device_busy);
                             Ok(())
                         }
-                        PoolOp::FlushVm => {
-                            crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
-                                .map(|_| ())
-                        }
+                        PoolOp::FlushVm => crate::store::vm::flush_pending_ops(
+                            engine_idx,
+                            engine.as_mut(),
+                            &std::collections::HashSet::new(),
+                        )
+                        .map(|_| ()),
                         PoolOp::PinVm(ops) => {
                             crate::store::vm::apply_vm_pins(engine_idx, engine.as_mut(), ops)
                         }
@@ -2467,8 +2470,10 @@ impl Lane {
                         pool_addr,
                         logical_keys,
                         pages,
+                        // (a pass whose sets keep a record is not sent away:
+                        // `offload::prefill`)
                     } => engine
-                        .export_kv_to_pool(&pool_addr, &logical_keys, &pages)
+                        .export_kv_to_pool(&pool_addr, &logical_keys, &pages, None)
                         .map(|meta| serde_json::to_vec(&meta).unwrap_or_default())
                         .map_err(Into::into),
                     HostKvOp::ImportKvFromPool {
@@ -2477,7 +2482,13 @@ impl Lane {
                         logical_keys,
                         local_pages,
                     } => engine
-                        .import_kv_from_pool(&pool_addr, &src_layouts, &logical_keys, &local_pages)
+                        .import_kv_from_pool(
+                            &pool_addr,
+                            &src_layouts,
+                            &logical_keys,
+                            &local_pages,
+                            None,
+                        )
                         .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
                         .map_err(Into::into),
                     HostKvOp::Layout => Ok(Vec::new()),
@@ -2488,7 +2499,7 @@ impl Lane {
                         space,
                         snapshot,
                         slots,
-                    } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                    } => flush_for_slots(engine_idx, engine, &slots)
                         .and_then(|_| engine.save_slots(job, &space, &snapshot, &slots))
                         .map(|saved| serde_json::to_vec(&saved).unwrap_or_default())
                         .map_err(Into::into),
@@ -2498,7 +2509,7 @@ impl Lane {
                         snapshot,
                         slots,
                         digests,
-                    } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                    } => flush_for_slots(engine_idx, engine, &slots)
                         .and_then(|_| engine.load_slots(job, &space, &snapshot, &slots, &digests))
                         .map(|turn| serde_json::to_vec(&turn).unwrap_or_default())
                         .map_err(Into::into),
@@ -2722,13 +2733,24 @@ impl Lane {
 /// its sources, so what waits on it gives them back only then, not while the
 /// copy may still read slots another owner now writes
 /// ([`::engine::Tiers::copy_landing`]).
+/// Flushes the queued VM mutations ahead of a snapshot's turn over `slots`.
+fn flush_for_slots(
+    engine_idx: usize,
+    engine: &mut EngineBox,
+    slots: &[(::engine::wire::PageKind, Vec<u32>)],
+) -> ::engine::Result<usize> {
+    let units = slots.iter().map(|(kind, ids)| (*kind, &ids[..]));
+    let named = crate::store::vm::records_among(units);
+    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut(), &named)
+}
+
 fn copy_settled_on_landing(
     engine: &mut EngineBox,
     _broker: &crate::engine::CompletionBroker,
-    plan: PreLaunchCopy,
+    plan: PoolCopy,
 ) -> anyhow::Result<SubmissionCompletion> {
     match plan {
-        PreLaunchCopy::Kv(plan) => {
+        PoolCopy::Kv(plan) => {
             if matches!(plan.src, ::engine::transfer::MemoryDomain::Device { .. })
                 && plan.src == plan.dst
                 && plan.moves.is_empty()
@@ -2749,17 +2771,14 @@ fn copy_settled_on_landing(
                 "copy_kv",
             )))
         }
-        PreLaunchCopy::ClonePages { kind, pairs } => {
+        PoolCopy::ClonePages { kind, pairs } => {
             crate::engine::verbs::settled(if engine.supports_vm_memory() {
                 engine.clone_pages(kind, &pairs)
             } else {
                 Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
             })
         }
-        PreLaunchCopy::State(_) => crate::engine::verbs::settled(Err(
-            ::engine::Error::unsupported(engine.kind(), "copy_state"),
-        )),
-        PreLaunchCopy::Slots(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
+        PoolCopy::Slots(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
             engine.kind(),
             "copy_slots",
         ))),

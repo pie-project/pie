@@ -1,23 +1,20 @@
-# Qwen3-VL (`Qwen/Qwen3-VL-{2B,4B,8B,30B-A3B}-Instruct`) as a family:
-# `def model(size, ...)` is the program its arguments name (`-a size=2b`),
+# Qwen3-VL (`Qwen/Qwen3-VL-{2B,4B,8B,30B-A3B}-Instruct`) as a family: `def
+# model(size, ...)` is the program its arguments name (`-a size=2b`),
 # `qwen3_vl(c)` the model of dimensions `c`. A ViT with 2D RoPE, bilinear
 # position embeddings, a spatial 2x2 patch merger and post-shuffle DeepStack
 # mergers (the part `vision`) feeds an M-RoPE Qwen3 trunk (dense or, where
 # `c.routed`, routed experts, with per-head Q/K RMSNorm), which adds each
 # DeepStack merger's rows to the stills' rows after the layer of its index;
-# read from Hugging Face or mlx_vlm safetensors. A deployment quantizes the
-# activations of the groups `proj` (the trunk's projections) and `experts`
-# (the routed banks) by its `act` knob, and imports its weights to the dtype
-# its `weights` knob states, the router and the tower at the compute dtype,
-# the table and the head there too unless the target is the 4-bit codes. Its
-# kv rows are kept at the `kv_dtype` it is given, else at the deployment's
-# kv dtype. A release is read onto it by `importers/qwen3_vl.poem`.
+# read from Hugging Face or mlx_vlm safetensors. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is read
+# onto it by `importers/qwen3_vl.poem`.
 
 load("./lib/attn.poem", "attend")
+load("./lib/clips.poem", "QWEN3_VIDEO", "paired")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/peft.poem", "residual_lora")
+load("./lib/pictures.poem", "QWEN3_PICTURE")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
@@ -38,19 +35,29 @@ IMAGE = media.image(
     std = STD,
 )
 
+# The same, of a chat's: a patch row holds two frames of a clip.
+CHAT_IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    frames = TEMPORAL,
+    mrope = True,
+    mean = MEAN,
+    std = STD,
+)
+
 def vision_block(th, ti, heads, eps):
     head_dim = th // heads
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(th, eps = eps),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         norm2 = layernorm(th, eps = eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
-    def forward(s, y, grid, segments):
+    def forward(s, y, grid):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
         q, k = ops.elemwise.rope(
             q,
@@ -60,7 +67,7 @@ def vision_block(th, ti, heads, eps):
             rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
             k = k,
         )
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        o = ops.attention(q, k, v, head_dim, sm_scale)
         y = residual_add(s.proj(o), y)
         return residual_add(s.fc2(gelu_tanh(s.fc1(s.norm2(y)))), y)
 
@@ -70,8 +77,8 @@ def vision_merger(th, out, eps, postshuffle = False):
     merged = MERGE * MERGE * th
     s = struct(
         norm = layernorm(merged if postshuffle else th, eps = eps),
-        fc1 = linear(merged, merged, bias = True, group = "tower"),
-        fc2 = linear(merged, out, bias = True, group = "tower"),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
     )
 
     # Its activation is the exact GELU, as Transformers' merger computes it.
@@ -81,14 +88,15 @@ def vision_merger(th, out, eps, postshuffle = False):
 
     return module(s, forward)
 
-def vision_tower(v, out, rows = None):
+def vision_tower(v, out, rows = None, clips = False):
     """The tower of dimensions `v`, its merged rows `out` wide; `rows`, the
-    most patches one fire's stills carry where the program states them."""
+    most patches one fire's stills carry where the program states them;
+    `clips`, where a patch row holds two frames of a clip (`CHAT_IMAGE`)."""
     th = v.hidden
     patch_width = 3 * TEMPORAL * PATCH * PATCH
     positions = v.grid_side * v.grid_side
     s = struct(
-        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        patch_embed = linear(patch_width, th, bias = True),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         deepstack = [vision_merger(th, out, v.eps, postshuffle = True) for _ in range(len(v.deepstack))],
@@ -99,43 +107,44 @@ def vision_tower(v, out, rows = None):
     # of the blocks they follow: the trunk adds the i-th to the stills' rows
     # after its i-th layer.
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH, rows = rows), MEAN, STD, "chw", TEMPORAL)
-        segments = inputs.patch_segments()
+        if clips:
+            x = paired(inputs.pixels(patch_width, rows = rows), PATCH, MEAN, STD)
+        else:
+            x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH, rows = rows), MEAN, STD, "chw", TEMPORAL)
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
+        ids, weights = ops.gather.grid_taps(grid, "corners", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
         stacked = []
         for idx, b in enumerate(s.blocks):
-            y = b(y, grid, segments)
+            y = b(y, grid)
             if idx in v.deepstack:
                 stacked.append(s.deepstack[v.deepstack.index(idx)](y))
         return (s.merger(y), stacked)
 
     return module(s, forward)
 
-def seated(rows, inputs, y, arm = None):
+def seated(rows, y, arm = None):
     """`y`, the stills' rows of it `rows`, the tower's; within `arm`, where
     the trunk is one reading of a program of several."""
-    routes = inputs.patch_routes()
     if arm == None:
-        return ops.gather.scatter_live_rows(rows, routes, y.on(fact.media)).everywhere()
+        return y.on(fact.media).place(rows).everywhere()
     stills = arm & fact.media
-    return ops.gather.scatter_live_rows(rows.on(stills), routes.on(stills), y.on(stills)).everywhere().on(arm)
+    return y.on(stills).place(rows.on(stills)).everywhere().on(arm)
 
-def seated_over(rows, inputs, y, arm = None):
+def seated_over(rows, y, arm = None):
     """`y`, `rows` of a DeepStack merger added to the stills' rows of it,
     every other row left as it is (`arm` as `seated` takes it)."""
-    return residual_add(seated(rows, inputs, ops.elemwise.scale(0.0, y), arm), y)
+    return residual_add(seated(rows, ops.elemwise.scale(0.0, y), arm), y)
 
 def qwen3_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        q_proj = linear(c.hidden, c.q_heads * hd, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o_proj = linear(c.q_heads * hd, c.hidden, dtype = c.dtype),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
@@ -143,11 +152,10 @@ def qwen3_attention(c):
 
     def forward(s, x, inputs, positions, vision):
         mode = rotary.mrope(c.mrope_sections, "interleaved", hd) if vision else rotary.full()
-        pages = inputs.kv(s.kv)
         q, k, v = s.q_norm(s.q_proj(x)), s.k_norm(s.k_proj(x)), s.v_proj(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, mode, k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, mask = True)
         return s.o_proj(o)
 
     return module(s, forward)
@@ -158,16 +166,15 @@ def decoder_layer(c, experts):
         attn = qwen3_attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = (
-            moe(c.hidden, c.inter, experts, min(c.top_k, experts), None, group = "experts", router_group = "router")
+            moe(c.hidden, c.inter, experts, min(c.top_k, experts),  dtype = c.dtype )
             if c.routed
-            else swiglu(c.hidden, c.inter, group = "proj")
+            else swiglu(c.hidden, c.inter, dtype = c.dtype)
         ),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, vision):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions, vision))
+        o = s.attn(x, inputs, positions, vision)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -178,11 +185,11 @@ def qwen3_vl(c, experts = None):
     its experts (`c.experts` if none), its vision tower the part `vision`."""
     experts = (experts or c.experts) if c.routed else 0
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = None if c.tied else linear(c.hidden, c.vocab),
         layers = [decoder_layer(c, experts) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tower = vision_tower(c.vision, c.hidden),
+        tower = vision_tower(c.vision, c.hidden, clips = True),
         tokenizer = QWEN3_TOKENIZER,
     )
 
@@ -191,41 +198,23 @@ def qwen3_vl(c, experts = None):
         towered, stacked = s.tower(inputs) if vision else (None, [])
         y = s.embed(inputs.tokens())
         if towered != None:
-            y = seated(towered, inputs, y)
+            y = seated(towered, y)
         positions = inputs.mrope_positions() if vision else inputs.positions()
         for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions, vision)
             # DeepStack: the i-th merger's rows are added to the stills'
             # rows after the i-th layer.
             if l < len(stacked):
-                y = seated_over(stacked[l], inputs, y)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+                y = seated_over(stacked[l], y)
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
-
-    # Imported to `target`: the trunk's projections and the experts at the
-    # target; the router and the tower at the compute dtype. The table and the
-    # head take the 4-bit codes, as mlx_lm stores (and reads) them: widened to
-    # bf16 they would be the largest read of a decode step. A block FP8
-    # release keeps them bf16.
-    def precisions(target):
-        table = target if target == dtype.u4g64 else compute(target)
-        held = {"table": table, "tower": compute(target)}
-        if not c.tied:
-            held["head"] = table
-        if c.routed:
-            held["router"] = compute(target)
-        return held
 
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
-        media = {"vision": IMAGE},
-        precisions = precisions,
-        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
-        # config states (`activation_scheme: dynamic`).
-        acts = [dtype.e4m3tile128a8],
-        meta = published(c),
+        media = {"vision": CHAT_IMAGE},
+        meta = published(c, {"picture": QWEN3_PICTURE, "video": QWEN3_VIDEO}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -343,17 +332,17 @@ for _size in THINKING:
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
 THINKING_SAMPLING = {_size: {"temperature": 1.0 if _size in ["2b_thinking", "4b_thinking", "8b_thinking"] else 0.8, "top_p": 0.95, "top_k": 20} for _size in THINKING}
 
-def config(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "2b", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = THINKING_SAMPLING.get(size, SAMPLING), format = "qwen3_vl_thinking" if size in THINKING else "qwen3_vl")
+    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = THINKING_SAMPLING.get(size, SAMPLING), format = "qwen3_vl_thinking" if size in THINKING else "qwen3_vl", context = 262144)
     if experts != None and not c.routed:
         fail("Qwen3-VL `{}` routes no experts: `experts` is a routed size's".format(size))
     return c
 
-def model(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "2b", layers = None, experts = None, kv_dtype = None, dtype = None, **overrides):
     """Qwen3-VL of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
     given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return qwen3_vl(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), experts = experts)
+    return qwen3_vl(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, dtype = dtype, **overrides), experts = experts)

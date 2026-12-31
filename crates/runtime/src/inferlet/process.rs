@@ -36,8 +36,8 @@ use self::ordered::{OrderedPermit, OrderedSemaphore};
 use super::linker;
 use super::program::Program;
 
-const RUN_INTERFACE: &str = "pie:inferlet/run@0.3.0";
-const HANDLER_INTERFACE: &str = "pie:inferlet/handler@0.3.0";
+const RUN_INTERFACE: &str = "pie:inferlet/run@0.7.0";
+const HANDLER_INTERFACE: &str = "pie:inferlet/handler@0.7.0";
 
 /// The failure `call_err` is, as a process's result says it: a planner
 /// error in its chain leads the text with its code, found by type.
@@ -485,24 +485,9 @@ pub(crate) fn blocks_on_planner(stage: &str) -> bool {
             | "enqueue: the activation rung"
             | "bind: its pair's move"
             | "seat the lanes"
+            | "submit: the rows before it, counted"
             | "plan: pages another pass computes"
     )
-}
-
-/// Awaits `wait`, input from outside the runtime that `pid`'s guest
-/// blocks on: a session receive, a timer, an HTTP response. Ready at once,
-/// it parks nothing. Pending, the process's lanes are parked first: no
-/// frame waits on a guest that waits on the outside, and each lane rejoins
-/// with its own next submit. A guest that computes, or waits on its own
-/// fires and channels, never comes here and stays awaited.
-pub(crate) async fn away_while<F: std::future::Future>(pid: ProcessId, wait: F) -> F::Output {
-    let mut wait = std::pin::pin!(wait);
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx))).await;
-    if let std::task::Poll::Ready(output) = first {
-        return output;
-    }
-    crate::scheduler::worker::notify_owner_away(pid);
-    wait.await
 }
 
 /// Awaits `step`, saying once [`STEP_SAYS_AFTER`] has passed that process
@@ -1388,6 +1373,7 @@ impl Process {
                     Some(session) => crate::policy::share::SessionId::Named(session.clone()),
                     None => crate::policy::share::SessionId::Process(process_id),
                 },
+                adapter: None,
             }),
         };
         crate::policy::report(crate::policy::Event::Arrived(process_id, arrival));
@@ -1439,7 +1425,8 @@ impl Process {
             store.data_mut().set_files(files);
             if let Some(lease) = lease {
                 let mut lease = lease;
-                lease.prepare()?;
+                let who = store.data().reads_as();
+                lease.prepare(who).await?;
                 lease.claim().await?;
                 let (bag, bound) = lease.bind(store.data_mut());
                 store.data_mut().set_handles(bag);

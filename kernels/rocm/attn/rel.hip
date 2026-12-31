@@ -7,6 +7,7 @@
 // each lane accumulates its columns with the key's weight broadcast.
 
 #include "prim/device.hip"
+#include "include/window.h"
 #include "attn/kv.hip"
 #include "attn/mla.hip"
 
@@ -16,20 +17,20 @@ constexpr int kRelWaves = 4;
 constexpr int kRelMaxDim = 256;
 
 template <bool HND>
-__global__ __launch_bounds__(kRelWaves* kWave) void paged_rel(
-    const bf16* __restrict__ queries, const bf16* __restrict__ k_pages, const bf16* __restrict__ v_pages,
-    const i32* __restrict__ qo_indptr, const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
+__device__ __forceinline__ void paged_rel_rows(
+    Live live, const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+    const bf16* __restrict__ v_pages, const i32* __restrict__ qo_indptr,
+    const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
     const i32* __restrict__ last_page_lens, const float* __restrict__ bias, bf16* __restrict__ o,
-    float* __restrict__ lse, i32 requests,
-    i32 H, i32 KVH, i32 D, i32 page_size, float sm_scale, i32 window_left, i32 extent, i32 log_floor,
-    float log_alpha, long long k_stride, long long v_stride, const u32* __restrict__ win) {
+    float* __restrict__ lse, i32 requests, i32 H, i32 KVH, i32 D, i32 page_size, float sm_scale,
+    i32 window_left, i32 extent, i32 log_floor, float log_alpha, long long k_stride,
+    long long v_stride) {
     constexpr int PER = kRelMaxDim / kWave;
     __shared__ float qs[kRelWaves][kRelMaxDim];
-    const Window window{win};
     const int t = static_cast<int>(blockIdx.x);
-    if (!window.live(t)) return;
-    const long long t_row = window.plane(t);
-    requests = window.lanes(requests);
+    if (live.past<long long>(t)) return;
+    const long long t_row = t;
+    requests = live.lanes(requests);
     const int wv = static_cast<int>(threadIdx.x) / kWave, l = lane();
     const int h = static_cast<int>(blockIdx.y) * kRelWaves + wv;
     if (h >= H) return;
@@ -109,6 +110,22 @@ __global__ __launch_bounds__(kRelWaves* kWave) void paged_rel(
         const int d = l + kWave * i;
         if (d < D) orow[d] = from_f32<bf16>(acc[i] * inv);
     }
+}
+
+template <bool HND>
+__global__ __launch_bounds__(kRelWaves* kWave) void paged_rel(
+        const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+        const bf16* __restrict__ v_pages, const i32* __restrict__ qo_indptr,
+        const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
+        const i32* __restrict__ last_page_lens, const float* __restrict__ bias,
+        bf16* __restrict__ o, float* __restrict__ lse, i32 requests, i32 H, i32 KVH, i32 D,
+        i32 page_size, float sm_scale, i32 window_left, i32 extent, i32 log_floor, float log_alpha,
+        long long k_stride, long long v_stride, FireWindow win) {
+    windowed<&paged_rel_rows<HND>>(
+        win, by_rows(queries, 1ull * H * D), k_pages, v_pages, qo_indptr, page_indices, page_indptr,
+        last_page_lens, by_rows(bias, 1ull * H * extent), by_rows(o, 1ull * H * D), by_rows(lse, H),
+        requests, H, KVH, D, page_size, sm_scale, window_left, extent, log_floor, log_alpha,
+        k_stride, v_stride);
 }
 
 }  // namespace pie::attn

@@ -1,0 +1,201 @@
+# MOVA as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`), a clip and its sound drawn together from a picture. Wan 2.2
+# A14B's two video experts, an audio DiT as MOSS-SoundEffect v2's, and at each
+# of its layers a bridge by which either attends the other; UMT5-XXL, Wan
+# 2.1's video VAE and a DAC sound VAE. Its readings: `text`, `denoise` and
+# `denoise_2` (the experts), `vae.decode`, `vae.encode`, `sound.decode` and
+# `schedule`. `importers/mova.poem` reads a release onto it.
+
+load("./lib/nn.poem", "layernorm", "rmsnorm")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "amended", "default_size", "published", "sized")
+load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
+load("./moss_sound2.poem", "dac_decoder", "frames_of", "sound_tower")
+load("./wan2.poem", "PATCH", "clip_reads", "opened", "prompt_rows", "read_head", "text_encoder", "told", "tower", "vae")
+
+def crossing(dim, kv_dim, head_dim):
+    """One stream's rows attending the other's, each turned by the time it is
+    at: Hugging Face's half-split rotary, where the towers' own turns pairs."""
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    turn = [head_dim, 0, 0, 0]
+    thetas = [10000.0] * 4
+    s = struct(
+        norm = layernorm(kv_dim, eps = 1e-6),
+        q = linear(dim, dim, bias = True),
+        k = linear(kv_dim, dim, bias = True),
+        v = linear(kv_dim, dim, bias = True),
+        norm_q = rmsnorm(dim, eps = 1e-6),
+        norm_k = rmsnorm(dim, eps = 1e-6),
+        out = linear(dim, dim, bias = True),
+    )
+
+    def forward(s, x, y, x_at, y_at):
+        y = s.norm(y)
+        q = ops.elemwise.rope_axes(s.norm_q(s.q(x)), x_at, turn, thetas, "neox", head_dim, head_dim)
+        k = ops.elemwise.rope_axes(s.norm_k(s.k(y)), y_at, turn, thetas, "neox", head_dim, head_dim)
+        return s.out(ops.attention(q, k, s.v(y), head_dim, sm_scale))
+
+    return module(s, forward)
+
+def default_clip(c):
+    """The latents a lane reads at the size and length a release is drawn at
+    (`c.sampling`): its code takes sides of 16 and 4n + 1 frames, and bounds
+    neither."""
+    return default_size(c, c.spatial_compression, lambda n: (n - 1) // 4 + 1)
+
+def mova(c):
+    """The MOVA model of dimensions `c`."""
+    a = c.audio
+    # The latents of the sound beside that clip, a row begun a row.
+    heard = -(-c.sampling["frames"] * a.sample_rate // (c.fps * a.hop))
+    patch_dims = [1, PATCH, PATCH]
+    patch = c.channels * PATCH * PATCH
+    video = lambda: tower(c, clip_reads(c, True), patch)
+    s = struct(
+        tokenizer = UMT5_TOKENIZER,
+        dit = video(),
+        dit2 = video(),
+        audio = sound_tower(a),
+        bridge = [
+            struct(to_video = crossing(c.dim, a.dim, c.head_dim), to_audio = crossing(a.dim, c.dim, c.head_dim))
+            for _ in range(a.dit_layers)
+        ],
+        te = text_encoder(c.te_layers),
+        vae = vae(c),
+        snd = dac_decoder(a, made_for([heard, 1, 1]), named = "audio"),
+    )
+
+    def denoise(s, dit, arm):
+        stream = lambda name: arm.on(fact.switch("stream", name))
+        ctx, vid, aud = stream("context"), stream("latents"), stream("audio")
+        text = prompt_rows(c, ctx)
+        by, heard = told(dit, c, vid, lambda: text), told(s.audio, a, aud, lambda: text)
+
+        grid, tgrid = vid.grid(), vid.token_grid(patch_dims)
+        at = ops.gather.split_cols(ops.conv.cells(tgrid, vid.positions(), 0), 3)[0]
+        frame = ops.gather.split_cols(at, 1)[0]
+        latents = ops.conv.patchify(vid.input("latents", "voxel", c.channels, default = default_clip(c)), grid, patch_dims, tgrid)
+        x = dit.patch_embed(opened(c, vid, latents, frame, default_clip(c)))
+        y = s.audio.patch_embed(aud.input("audio", "row", a.channels))
+        y_at = frames_of(aud)
+        # A clip's latent frame in the sound's: 50 a second against `fps / 4`.
+        x_at = frame * f32(a.sample_rate / a.hop / (c.fps / 4.0))
+
+        for l, block in enumerate(dit.blocks):
+            if l < len(s.bridge):
+                between = s.bridge[l]
+                heard_x, seen_y = between.to_video(x, y, x_at, y_at), between.to_audio(y, x, y_at, x_at)
+                x, y = residual_add(heard_x, x), residual_add(seen_y, y)
+            x = block(x, by.ctx, by.proj, struct(positions = at))
+            if l < len(s.bridge):
+                y = s.audio.blocks[l](y, heard.ctx, heard.proj, struct(positions = y_at))
+        output("velocity", ops.conv.unpatchify(read_head(dit, x, by.head), tgrid, patch_dims, grid))
+        output("audio.velocity", read_head(s.audio, y, heard.head))
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "denoise_2", "vae.decode", "vae.encode", "sound.decode", "schedule"])
+        switch("stream", ["latents", "audio", "context"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        sigmas = shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
+        experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
+        s.te(reading("text"))
+        denoise(s, s.dit, reading("denoise"))
+        denoise(s, s.dit2, reading("denoise_2"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+        wave, grid = s.snd(reading("sound.decode").on(fact.switch("stream", "audio")))
+        output("wave", wave, grid = grid)
+
+    return program(
+        s,
+        forward,
+        meta = published(c, {
+            # As Wan's (OpenMOSS/MOVA mova/diffusion/pipelines/pipeline_mova.py,
+            # `_get_t5_prompt_embeds`).
+            "text": {
+                "reading": "text",
+                "clean": ["ftfy", "unescape", "spaces", "strip"],
+                "max_tokens": 512,
+                "cut": "end",
+                "pad": "none",
+            },
+            "largest": {"pixels": c.largest, "frames": c.sampling["frames"], "source": c.largest_source, "enforced": False},
+            "latent": {
+                "channels": c.channels,
+                "spatial_compression": c.spatial_compression,
+                "size_multiple": c.spatial_compression * PATCH,
+                "temporal_compression": 4,
+                "first_frames": 1,
+                "guidance": "cfg",
+                "fps": c.fps,
+                # (its bridge lays the two in time by it)
+                "fps_rates": [c.fps],
+                # The picture covers the clip, cut about its centre (its
+                # `crop_and_resize`).
+                "opening": {"input": "opening", "fit": "cover"},
+                "stream_rates": {"audio": a.sample_rate / a.hop},
+                # (its sound's rows as its pipeline counts them, a row begun
+                # a row: pipeline_mova.py:272, :349, 403 for 193 frames)
+                "stream_round": "up",
+                "sound": {"stream": "audio", "reading": "sound.decode", "output": "wave", "rate": a.sample_rate, "channels": 1},
+            },
+            "sampling": c.sampling | {"negative_prompt": NEGATIVE_PROMPT, "solver": "euler"},
+        }),
+    )
+
+# What its script guides a clip away from (scripts/inference_single.py).
+NEGATIVE_PROMPT = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指"
+
+def _size(width, height):
+    return struct(
+        # Its script's (scripts/inference_single.py), at the size its README
+        # draws it.
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": width, "height": height}, "frames": 193, "least_frames": 17},
+        largest = width * height,
+        largest_source = "OpenMOSS/MOVA README.md, scripts/inference_single.py: the size each release is drawn at; its code bounds none",
+        fps = 24,
+        dim = 5120,
+        heads = 40,
+        head_dim = 128,
+        ffn = 13824,
+        dit_layers = 40,
+        channels = 16,
+        text_dim = 4096,
+        te_layers = 24,
+        freq_dim = 256,
+        shift = 5.0,
+        boundary = 0.9,
+        spatial_compression = 8,
+        audio = struct(
+            dim = 1536,
+            heads = 12,
+            head_dim = 128,
+            ffn = 8960,
+            dit_layers = 30,
+            channels = 128,
+            text_dim = 4096,
+            freq_dim = 256,
+            vae_top = 2048,
+            vae_rates = [2, 3, 4, 5, 8],
+            hop = 960,
+            sample_rate = 48000,
+        ),
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions: two
+# releases of one shape, by the frames each was trained on.
+SIZES = {"360p": _size(640, 352), "720p": _size(1280, 720)}
+
+def config(size = "360p", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`dit_layers = 2`: of either
+    tower, the sound's no deeper)."""
+    c = sized("MOVA", SIZES, size, overrides = overrides, format = "plain")
+    if c.dit_layers < c.audio.dit_layers:
+        c = amended(c, audio = amended(c.audio, dit_layers = c.dit_layers))
+    return c
+
+def model(size = "360p", **overrides):
+    """MOVA of the size `size` names (`SIZES`)."""
+    return mova(config(size = size, **overrides))

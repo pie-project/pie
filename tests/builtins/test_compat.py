@@ -1,6 +1,6 @@
 """Acceptance tests for the OpenAI, Anthropic and Gemini HTTP APIs the drivers serve.
 
-These run against a live `pie serve` and speak to it the way real clients
+These run against a live `pie-server` and speak to it the way real clients
 do: the official `openai`, `anthropic` and `google-genai` packages when they
 are installed, and plain HTTP always. If the official client parses the
 answer, the server is compatible; that is the whole definition.

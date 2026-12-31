@@ -20,19 +20,17 @@ def read_routed(b, x, n, hidden, cut = False):
     fused = n("experts.gate_up_proj")
     fused_quantized = n("experts.gate_up_proj.weight")
     modelopt = has(n("experts.0.gate_proj.weight_scale"))
-    # While probed, every spelling: the checkpoint holds one.
-    probing = not b.reads_weights
-    if probing or modelopt:
+    if modelopt:
         e = lambda i, leg: n("experts.{}.{}_proj.weight".format(i, leg))
         for w, leg in [(x.gate, "gate"), (x.up, "up"), (x.down, "down")]:
             read_bank(b, w, [[e(i, leg)] for i in range(count)])
-    if probing or (not modelopt and has(fused)):
+    elif has(fused):
         read_fused(b, [x.gate, x.up], fused, axis = 1, cut = cut)
         first(x.down, n("experts.down_proj"))
-    if probing or (not modelopt and not has(fused) and has(fused_quantized)):
+    elif has(fused_quantized):
         read_fused(b, [x.gate, x.up], fused_quantized, axis = 1)
         read(x.down, n("experts.down_proj.weight"))
-    if probing or (not modelopt and not has(fused) and not has(fused_quantized)):
+    else:
         read(x.gate, n("experts.switch_glu.gate_proj.weight"))
         read(x.up, n("experts.switch_glu.up_proj.weight"))
         read(x.down, n("experts.switch_glu.down_proj.weight"))

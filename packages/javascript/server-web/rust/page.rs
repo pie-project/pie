@@ -43,10 +43,16 @@ pub fn pie_init(log_filter: Option<String>) {
     tracing::info!("pie web host initialised");
 }
 
+/// Runs what is ready. The milliseconds until the next tick is due; -1, none
+/// is; -2, one is as soon as the page had its turn: a task gave up its own,
+/// waiting for what the page brings (a buffer mapped).
 #[unsafe(no_mangle)]
 pub extern "C" fn pie_tick() -> f64 {
     wasmtime_web::fire_due_timers();
     let next = web_std::tick(100_000);
+    if web_std::executor::gave_up_a_turn() {
+        return -2.0;
+    }
     // Read after the tick: a guest the tick ran may have set a timer (a WASI
     // clock wait), which the page must wake for; read before it, that timer
     // went unseen and the page slept with no tick to come.
@@ -95,7 +101,7 @@ where
 mod lazy {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::task::{Poll, Waker};
+    use std::task::{Context, Poll, Waker};
 
     use wasm_bindgen::prelude::*;
 
@@ -105,6 +111,10 @@ mod lazy {
         fn fetch_range(offset: f64, len: f64, request: u32);
         #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchDriver)]
         fn fetch_driver(name: &str, request: u32);
+        #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchShared)]
+        fn fetch_shared(driver: &str, name: &str, request: u32);
+        #[wasm_bindgen(js_namespace = __pieHost, js_name = hasShared)]
+        fn has_shared(driver: &str, name: &str) -> bool;
     }
 
     struct Slot {
@@ -150,9 +160,28 @@ mod lazy {
         Ok(asked(|request| fetch_driver(name, request))?.to_vec())
     }
 
+    /// The file `name` the bundle ships beside the driver `driver`, fetched by
+    /// the page: none where it ships none of that name.
+    pub fn shared(driver: String, name: String) -> runtime::inferlet::shared::Fetching {
+        Box::pin(async move {
+            if !has_shared(&driver, &name) {
+                return Ok(None);
+            }
+            let request = sent(|request| fetch_shared(&driver, &name, request));
+            std::future::poll_fn(|cx| answered(request, cx).map_ok(|bytes| Some(bytes.to_vec())))
+                .await
+        })
+    }
+
     /// What the page answers the request `ask` sends under the id it is given,
     /// waited for on this green thread.
     fn asked(ask: impl FnOnce(u32)) -> Result<js_sys::Uint8Array, String> {
+        let request = sent(ask);
+        web_std::block_on_poll(|cx| answered(request, cx))
+    }
+
+    /// The id of the request `ask` sends.
+    fn sent(ask: impl FnOnce(u32)) -> u32 {
         let request = NEXT.with(|next| {
             let id = next.get();
             next.set(id.wrapping_add(1).max(1));
@@ -168,23 +197,27 @@ mod lazy {
             )
         });
         ask(request);
-        let answer = web_std::block_on_poll(|cx| {
-            RANGES.with(|ranges| {
-                let mut ranges = ranges.borrow_mut();
-                let slot = ranges
-                    .get_mut(&request)
-                    .expect("a parked request keeps its slot");
-                match slot.result.take() {
-                    Some(answer) => Poll::Ready(answer),
-                    None => {
-                        slot.waker = Some(cx.waker().clone());
-                        Poll::Pending
-                    }
+        request
+    }
+
+    /// What the page answered `request`, once it has.
+    fn answered(request: u32, cx: &mut Context<'_>) -> Poll<Result<js_sys::Uint8Array, String>> {
+        RANGES.with(|ranges| {
+            let mut ranges = ranges.borrow_mut();
+            let slot = ranges
+                .get_mut(&request)
+                .expect("a parked request keeps its slot");
+            match slot.result.take() {
+                Some(answer) => {
+                    ranges.remove(&request);
+                    Poll::Ready(answer)
                 }
-            })
-        });
-        RANGES.with(|ranges| ranges.borrow_mut().remove(&request));
-        answer
+                None => {
+                    slot.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
     }
 
     pub fn answer(request: u32, result: Result<js_sys::Uint8Array, String>) {
@@ -217,7 +250,18 @@ pub fn pie_range_failed(request: u32, error: String) {
     lazy::answer(request, Err(error));
 }
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = __pieHost, js_name = keepFile)]
+    fn keep_file(path: &str, text: &str);
+}
+
+#[wasm_bindgen]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the page's script hands each by itself"
+)]
 pub fn pie_boot_lazy(
     config_toml: String,
     model_name: String,
@@ -225,16 +269,30 @@ pub fn pie_boot_lazy(
     models_json: String,
     packages_json: String,
     drivers_json: String,
+    profile_path: String,
+    profile_text: Option<String>,
 ) -> js_sys::Promise {
     promise(async move {
         type Files = std::collections::BTreeMap<String, String>;
         runtime::catalog::ship(serde_json::from_str::<Files>(&models_json)?)?;
-        server::translate::ship_drivers(serde_json::from_str(&drivers_json)?, lazy::driver);
+        server::translate::ship_drivers(
+            serde_json::from_str(&drivers_json)?,
+            lazy::driver,
+            lazy::shared,
+        );
         let packages: Files = serde_json::from_str(&packages_json)?;
         if !packages.is_empty() {
             runtime::catalog::overlay(packages)?;
         }
-        let (config, doc) = crate::engine::parse_config(&config_toml)?;
+        // What a visit before measured of this device, and the page told to
+        // keep what this one does.
+        #[cfg(target_arch = "wasm32")]
+        profile::files::seed(profile_path.as_ref(), profile_text, |path, text| {
+            keep_file(&path.display().to_string(), text);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = profile_text;
+        let (config, doc) = crate::engine::parse_config(&config_toml, &profile_path)?;
         let device = if config.engine {
             Some(crate::engine::request(doc).await?)
         } else {

@@ -17,7 +17,8 @@ struct Marked;
 impl ForwardHybrid for Marked {
     fn states(&self) -> StateRows {
         let mut states = StateRows::new();
-        states.state("mark", [1], Dtype::I32);
+        // (a floor is an i32: no kernel keeps this one)
+        states.state("mark", [1], Dtype::F32);
         states
     }
 
@@ -100,7 +101,7 @@ fn a_class_no_request_asks_for_is_not_told_of() {
             voxels: Vec::new(),
             shape: None,
         };
-        let mut ticket = engine.submit(&FrameSubmission::of(step))?;
+        let mut ticket = engine.submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))?;
         engine.settle_frame(&mut ticket)
     };
     // No walk of the load fired it, and no request's fire does: beside a lane

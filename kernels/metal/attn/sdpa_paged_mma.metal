@@ -95,11 +95,12 @@ inline void sdpa_paged_mma_body(
   }
 
   const int q_pos    = live ? position_ids[my_row] : 0;
-  const int my_start = (window > 0 && q_pos >= window) ? (q_pos - window + 1) : 0;
+  const int extent   = pie_window_extent(window);
+  const int my_start = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
 
   const int mask_word = live ? int((attention_mask_enabled[my_row] & 3u)) : 0;
   const bool masked  = mask_word != 0;
-  const bool wide    = mask_word == 2;
+  const bool wide    = window < 0 || mask_word == 2;
 
   float Ov[DF * 2];
   for (int i = 0; i < DF * 2; i++) Ov[i] = 0.0f;
@@ -115,17 +116,22 @@ inline void sdpa_paged_mma_body(
 
     int kp_hi = 0;
     int kp_lo = 0x7fffffff;
-    bool wide_here = false;
+    bool wide_here = window < 0;
     for (int i = sub; i < sub_hi; i++) {
       const int p = position_ids[row_lo + i];
       kp_hi = max(kp_hi, p);
-      kp_lo = min(kp_lo, (window > 0 && p >= window) ? (p - window + 1) : 0);
+      kp_lo = min(kp_lo, (extent > 0 && p >= extent) ? (p - extent + 1) : 0);
       wide_here = wide_here || (attention_mask_enabled[row_lo + i] & 3u) == 2;
     }
     const int page_base = int(kv_page_indptr[r]);
 
     if (wide_here) {
-      kp_hi = int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1;
+      // (the run's last position bounds every row's keys)
+      kp_hi = pie_window_last(window, kp_hi, int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1);
+    }
+    if (window < 0) {
+      kp_hi = pie_last_admitted(attention_mask, attention_mask_stride, attention_mask_enabled,
+                                row_lo + sub, row_lo + sub_hi, kp_hi);
     }
 
     // Only this run's rows: a request's rows may come back in a later run of
@@ -174,7 +180,7 @@ inline void sdpa_paged_mma_body(
           bool keep = mine && kk < cnt;
           if (keep) {
             const int kp = base + kk;
-            keep = (wide || kp <= q_pos) && kp >= my_start;
+            keep = kp <= (wide ? pie_window_last(window, q_pos, kp) : q_pos) && kp >= my_start;
             if (keep && masked) {
               keep = pie_mask_admits(attention_mask, attention_mask_stride,
                                      attention_mask_enabled[my_row] >> 2, uint(my_row),
@@ -218,6 +224,8 @@ inline void sdpa_paged_mma_body(
         }
       }
 
+      // (a row takes its own run's sums alone)
+      if (!mine) continue;
       for (int n = 0; n < DF; n++) {
         thread auto& e = PV[n].thread_elements();
         Ov[n * 2 + 0] += float(e[0]);
@@ -508,11 +516,12 @@ inline void sdpa_paged_mma_wide_body(
   }
 
   const int q_pos    = live ? position_ids[my_row] : 0;
-  const int my_start = (window > 0 && q_pos >= window) ? (q_pos - window + 1) : 0;
+  const int extent   = pie_window_extent(window);
+  const int my_start = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
 
   const int mask_word = live ? int((attention_mask_enabled[my_row] & 3u)) : 0;
   const bool masked  = mask_word != 0;
-  const bool wide    = mask_word == 2;
+  const bool wide    = window < 0 || mask_word == 2;
 
   float rel_tau = 1.0f;
   const device float* rel_row = rel_bias;
@@ -525,12 +534,6 @@ inline void sdpa_paged_mma_wide_body(
               (size_t(live ? my_row : 0) * size_t(n_q_heads) + size_t(q_head)) * size_t(rel_extent);
   }
 
-  simdgroup_matrix<float, 8, 8> Of[SF];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < SF; i++) Of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  float max_score = NEG_INF;
-  float sum_exp = 0.0f;
-
   threadgroup float* sx = reinterpret_cast<threadgroup float*>(kv);
 
   int sub = 0;
@@ -542,21 +545,34 @@ inline void sdpa_paged_mma_wide_body(
 
     int kp_hi = 0;
     int kp_lo = 0x7fffffff;
-    bool wide_here = false;
+    bool wide_here = window < 0;
     for (int i = sub; i < sub_hi; i++) {
       const int p = position_ids[row_lo + i];
       kp_hi = max(kp_hi, p);
-      kp_lo = min(kp_lo, (window > 0 && p >= window) ? (p - window + 1) : 0);
+      kp_lo = min(kp_lo, (extent > 0 && p >= extent) ? (p - extent + 1) : 0);
       wide_here = wide_here || (attention_mask_enabled[row_lo + i] & 3u) == 2;
     }
     const int page_base = int(kv_page_indptr[r]);
     if (wide_here) {
-      kp_hi = int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1;
+      // (the run's last position bounds every row's keys)
+      kp_hi = pie_window_last(window, kp_hi, int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1);
+    }
+    if (window < 0) {
+      kp_hi = pie_last_admitted(attention_mask, attention_mask_stride, attention_mask_enabled,
+                                row_lo + sub, row_lo + sub_hi, kp_hi);
     }
     // Only this run's rows: a request's rows may come back in a later run of
     // the tile, which reads its keys again.
     const int local = my_row - row_lo;
     const bool mine = live && local >= sub && local < sub_hi;
+
+    // Each run sums from zero and lands its own rows, so a row's
+    // answer is its own run's alone.
+    simdgroup_matrix<float, 8, 8> Of[SF];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < SF; i++) Of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float max_score = NEG_INF;
+    float sum_exp = 0.0f;
 
     constexpr int NL = sdpa_wide_loads<D, KT, NT>();
 
@@ -637,7 +653,7 @@ inline void sdpa_paged_mma_wide_body(
           bool keep = mine && kk < cnt;
           if (keep) {
             const int kp = base + kk;
-            keep = (wide || kp <= q_pos) && kp >= my_start;
+            keep = kp <= (wide ? pie_window_last(window, q_pos, kp) : q_pos) && kp >= my_start;
             if (keep && masked) {
               keep = pie_mask_admits(attention_mask, attention_mask_stride,
                                      attention_mask_enabled[my_row] >> 2, uint(my_row),
@@ -705,25 +721,24 @@ inline void sdpa_paged_mma_wide_body(
       }
     }
     sub = sub_hi;
-  }
+    if (!mine) continue;
 
-  if (!live) return;
-
-  if constexpr (WITH_LSE) {
-    if (part == 0 && fn == 0) {
-      lse[size_t(my_row) * size_t(n_q_heads) + size_t(q_head)] =
-          sdpa_lse_base2(max_score, sum_exp);
+    if constexpr (WITH_LSE) {
+      if (part == 0 && fn == 0) {
+        lse[size_t(my_row) * size_t(n_q_heads) + size_t(q_head)] =
+            sdpa_lse_base2(max_score, sum_exp);
+      }
     }
-  }
 
-  device T* op = out + (size_t(my_row) * n_q_heads + q_head) * D + part * DS;
-  _Pragma("clang loop unroll(full)")
-  for (int n = 0; n < SF; n++) {
-    thread auto& e = Of[n].thread_elements();
+    device T* op = out + (size_t(my_row) * n_q_heads + q_head) * D + part * DS;
     _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < 2; j++) {
-      const float x = e[j];
-      op[n * 8 + int(fn) + j] = static_cast<T>(sum_exp == 0.0f ? x : x / sum_exp);
+    for (int n = 0; n < SF; n++) {
+      thread auto& e = Of[n].thread_elements();
+      _Pragma("clang loop unroll(full)")
+      for (int j = 0; j < 2; j++) {
+        const float x = e[j];
+        op[n * 8 + int(fn) + j] = static_cast<T>(sum_exp == 0.0f ? x : x / sum_exp);
+      }
     }
   }
 }

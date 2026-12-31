@@ -25,6 +25,47 @@ fn routed_experts_stream_every_case() {
     a_plan_opens_no_tier_at_all();
     a_plan_whose_cache_takes_the_banks_seats_no_expert();
     a_bank_the_cache_does_not_take_stays_whole_on_the_device();
+    #[cfg(feature = "cuda")]
+    layers_of_unlike_expert_counts_answer_alike_held_and_streamed();
+}
+
+/// Two layers of one expert size, four experts and six: the cache lays both
+/// in one shape, and a load that streams them answers what one that holds
+/// them does.
+#[cfg(feature = "cuda")]
+fn layers_of_unlike_expert_counts_answer_alike_held_and_streamed() {
+    let entry = r#"
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        routes, _ = ops.linear.moe_route(l.router(x), l.experts, 1, routing.softmax())
+        x = ops.linear.indexed_matmul(x, l.bank, routes, 1)
+    output("logits", x.read())
+
+def layer(experts):
+    return struct(experts = experts, router = linear(64, experts), bank = weight([experts, 64, 64], dtype.bf16))
+
+def model():
+    return program(struct(embed = embed(64, 64), layers = [layer(4), layer(6)]), forward)
+"#;
+    let source = poem::star::Source::files([("unlike.poem", entry.to_string())]).unwrap();
+    let trace = poem::star::Program::open(&source, "unlike.poem")
+        .and_then(|program| program.trace("unlike", Platform::Cuda, &Default::default()))
+        .unwrap_or_else(|why| panic!("{why:#}"));
+    let cached = backend_cuda::store::layout::streamed_experts(&trace);
+    assert_eq!(cached.len(), 2, "both layers' banks stream");
+    let tokens: Vec<u32> = (0..48).map(|at| (at * 7 + 3) % 64).collect();
+    let [held, streamed] = [true, false].map(|held| {
+        let knobs = backend_cuda::Knobs {
+            weights_held: held,
+            ..Default::default()
+        };
+        let tag = format!("unlike-experts-{held}");
+        let (mut shell, _scratch) = crate::common::miniature::load_with(&trace, &tag, 1, knobs);
+        shell.open(0).expect("the slot opens");
+        crate::common::miniature::fire(&mut shell, &trace, &[(0, &tokens)])
+    });
+    assert!(held == streamed, "{held:?} held, {streamed:?} streamed");
 }
 
 /// The dense routed banks of the micro text, and their bytes.

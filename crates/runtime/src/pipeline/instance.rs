@@ -100,6 +100,10 @@ impl InputBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaneFacts {
     pub switches: Vec<(String, String)>,
+    /// Its reading keeps nothing in a record.
+    pub recordless: bool,
+    /// Its reading reads no row of the kv list: its rows take no pages.
+    pub pageless: bool,
     pub group: Option<u32>,
     pub inputs: Vec<::engine::fire::InputFeed>,
     /// The clips its voxel inputs carry.
@@ -107,10 +111,13 @@ pub struct LaneFacts {
     /// The patch its reading's token grid reads, where it reads one: what
     /// links its token rows to its clips.
     pub patch: Option<[u32; 3]>,
+    /// The adapter it is computed with, where it binds no working set, whose
+    /// own is taken.
+    pub adapter: Option<u32>,
 }
 
 impl LaneFacts {
-    /// Stamps each lane's group, inputs and clips on `req`, whatever else
+    /// Stamps each lane's group, inputs, clips and adapter on `req`, whatever else
     /// its rows are: one rule for every pass. A lane may embed tokens (or
     /// read kv) and carry clips at once. Where its reading reads a token
     /// grid, that grid lays a patch of its clips on each of its first token
@@ -126,6 +133,11 @@ impl LaneFacts {
         for (at, (lane, facts)) in req.lanes.iter_mut().zip(lanes).enumerate() {
             lane.group = facts.group;
             lane.inputs = facts.inputs.clone();
+            lane.adapter = facts.adapter;
+            if facts.pageless && !lane.kv_less {
+                lane.pageless = true;
+                lane.pages.clear();
+            }
             if facts.clips.is_empty() {
                 continue;
             }

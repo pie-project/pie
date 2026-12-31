@@ -144,6 +144,10 @@ pub fn register_taken<T>(
 /// channel's. Short of room a budget holds, the bind is
 /// answered [`RolesError::BindShort`] and waits for it with nothing to
 /// roll back. `None` where no roles are kept.
+///
+/// The planner's simulation and tests bind through this alone: a served bind
+/// is placed by the shard (`VmPool::prepare_instance`), and nothing tested
+/// here is shown of it.
 pub fn take_bind(
     roles: Option<&RolesHandle>,
     engine: &mut dyn Engine,
@@ -266,6 +270,23 @@ pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// `error` led by its code ([`crate::planner::NEVER_FITS`]) where the engine
+/// refuses the bind whatever else it serves ([`::engine::Error::Impossible`]: a
+/// program's step past what the device gives one): the request's to shrink. Any
+/// other error as it is.
+fn never_binds(error: anyhow::Error) -> anyhow::Error {
+    let never = error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<::engine::Error>() {
+            Some(::engine::Error::Impossible(why)) => Some(why.clone()),
+            _ => None,
+        });
+    match never {
+        Some(why) => anyhow::anyhow!(crate::planner::lead_code(crate::planner::NEVER_FITS, why)),
+        None => error,
+    }
+}
+
 /// Runs `bind`, a register+bind of process `pid`'s, until it lands or is
 /// refused by name. Refused because a channel it binds is parked with
 /// `pid` (suspended, its rings with it), it waits by `resident`, the wait a
@@ -306,7 +327,8 @@ pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
 /// The engine's own takes for the bind's guest state refused short of
 /// room ([`engine_short`]) are short of room the same way: the bind waits
 /// for the room they take, in the shape they lay it, and is never failed
-/// for it.
+/// for it. What the engine never binds is refused by its code
+/// ([`never_binds`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_when_resident<T, E, B, W, G, I, P, S>(
     pid: Holder,
@@ -368,7 +390,7 @@ where
         waiting(false);
         let error = match bind().await {
             Ok(bound) => return Ok(bound),
-            Err(error) => engine_short(error),
+            Err(error) => never_binds(engine_short(error)),
         };
         // Every way on from here waits, but a refusal: what the process
         // has in flight lands and gives its leases back first.

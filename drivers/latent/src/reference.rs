@@ -32,6 +32,10 @@
 //! latent `[1, h, w, channels]` its lane binds, in `[-1, 1]` as the frames
 //! seam puts it: past what one fire of it seats, a tile at a time where the
 //! model's meta states its release's tiled encode ([`encode`]).
+//!
+//! A picture taken at its own size up to a most is read smaller where this
+//! deployment does not hold it so ([`settled`]), its reply saying from what
+//! to what ([`ReadSmaller`]); one its release brings to a size is not.
 
 use compat::ApiError;
 use compat::formats::latent::{Seen, seen};
@@ -42,10 +46,14 @@ use inferlet::media::{Filter, Frames, Image, MirrorEdge};
 use inferlet::pieces::{Encoded, Mark, Pieces, Span};
 use serde_json::Value;
 
-use crate::{Failed, MORE_MEMORY, lane, on, tile, video};
+use crate::{Failed, MORE_MEMORY, lane, most_below, on, tile, video};
 
 /// The stream a picture is read in, and the input its place is bound as.
 pub const STREAM: &str = "reference";
+
+/// The least pixels along its longer side a picture is read smaller at: under
+/// it a model sees too little of one to edit it.
+const FLOOR: u32 = 256;
 
 /// How a picture is laid out before the model reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +179,46 @@ pub enum Place {
     /// Set at `(left, top)` of a `width` x `height` canvas, mirrored past
     /// its edges by the edge stated.
     Mirrored(u32, u32, u32, u32, MirrorEdge),
+}
+
+impl Fitted {
+    /// The size the model reads.
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        match self.place {
+            Place::Cut(_, _, w, h) | Place::Mirrored(_, _, w, h, _) => (w, h),
+        }
+    }
+
+    /// The longer side of [`Fitted::size`].
+    fn long(&self) -> u32 {
+        self.size().0.max(self.size().1)
+    }
+
+    /// The window `(left, top, width, height)` a picture of `sent` stands in
+    /// of a canvas larger than it.
+    #[must_use]
+    pub fn window(&self, sent: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let (w, h) = self.resize.unwrap_or(sent);
+        match self.place {
+            Place::Mirrored(left, top, cw, ch, _) if (cw, ch) != (w, h) => Some((left, top, w, h)),
+            _ => None,
+        }
+    }
+
+    /// `picture` where it goes.
+    pub fn placed(&self, mut picture: Frames) -> std::result::Result<Frames, String> {
+        if let Some((w, h)) = self.resize {
+            picture = picture.resize(w, h, Filter::Lanczos)?;
+        }
+        if self.size() == (picture.width(), picture.height()) {
+            return Ok(picture);
+        }
+        match self.place {
+            Place::Cut(left, top, w, h) => picture.crop(left as i32, top as i32, w, h, (0, 0, 0)),
+            Place::Mirrored(left, top, w, h, edge) => picture.mirror(left, top, w, h, edge),
+        }
+    }
 }
 
 impl Layout {
@@ -338,15 +386,130 @@ impl Layout {
             scale *= 0.995;
         }
     }
+
+    /// Whether a picture (`lone`: the edit's only one) is taken at its own
+    /// size up to a most the model states. One brought to a size is what its
+    /// release reads, and is never read smaller.
+    fn takes_up_to_a_most(&self, lone: bool) -> bool {
+        self.about.is_none()
+            && self.within.is_none()
+            && self.short_edge.is_none()
+            && (self.max_pixels.is_some() || (lone && self.alone.is_some()))
+    }
+
+    /// Where an edit's pictures (`sent`, at most as `laid` out) go at the
+    /// least they are read at; `None` where they are never read smaller.
+    pub fn least(&self, sent: &[(u32, u32)], laid: &[Fitted]) -> Option<Vec<Fitted>> {
+        (self.takes_up_to_a_most(sent.len() == 1)).then(|| self.by(sent, laid, (0, 1)))
+    }
+
+    /// Where an edit's pictures (`sent`) go, each `n / d` of the longer side
+    /// it is `laid` out at, in whole multiples: no shorter than [`FLOOR`],
+    /// and one laid out shorter as it is.
+    fn by(&self, sent: &[(u32, u32)], laid: &[Fitted], (n, d): (u32, u32)) -> Vec<Fitted> {
+        let m = self.multiple;
+        let lone = sent.len() == 1;
+        (sent.iter().zip(laid))
+            .map(|(&sent, fitted)| {
+                let long = fitted.long() / m;
+                let side = (u64::from(long) * u64::from(n) / u64::from(d.max(1))) as u32;
+                let side = side.max(FLOOR.div_ceil(m));
+                if side < long {
+                    self.shrunk(sent, lone, side * m)
+                } else {
+                    *fitted
+                }
+            })
+            .collect()
+    }
+
+    /// Where a `width` x `height` picture goes, shrunk from its own size to
+    /// `side` pixels, a whole multiple, along its longer side: its shape
+    /// kept, its shorter side a multiple at least.
+    fn shrunk(&self, (width, height): (u32, u32), lone: bool, side: u32) -> Fitted {
+        if let Some(alone) = self.alone.filter(|_| lone) {
+            let max_side = side.clamp(alone.min_side, alone.max_side);
+            return self.fit_alone(&Alone { max_side, ..alone }, width, height);
+        }
+        let m = self.multiple;
+        let (long, short) = (width.max(height), width.min(height));
+        let (to, of) = if u64::from(side) * u64::from(short) < u64::from(m) * u64::from(long) {
+            (m, short)
+        } else {
+            (side, long)
+        };
+        let scaled = |v: u32| (u64::from(v) * u64::from(to) / u64::from(of)) as u32;
+        let (w, h) = (scaled(width), scaled(height));
+        let (cw, ch) = (w / m * m, h / m * m);
+        Fitted {
+            resize: ((w, h) != (width, height)).then_some((w, h)),
+            place: Place::Cut((w - cw) / 2, (h - ch) / 2, cw, ch),
+        }
+    }
 }
 
-/// The pictures an edit reads, laid out, and for a lone picture set on a
-/// canvas, its window `(left, top, width, height)` of the canvas; and, for a
-/// model whose text encoder reads them, each as it does.
+/// Where an edit's pictures (`sent`, their own sizes) go: as `laid` out
+/// where nothing `refused` that; else each shrunk by one factor, the least
+/// that `fits`, found by bisecting the longest side in multiples, none under
+/// [`FLOOR`]; else, where none does or `layout` lets none be read smaller, the
+/// refusal.
+pub fn settled(
+    layout: Option<&Layout>,
+    sent: &[(u32, u32)],
+    laid: Vec<Fitted>,
+    refused: Option<ApiError>,
+    mut fits: impl FnMut(&[Fitted]) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<std::result::Result<Vec<Fitted>, ApiError>, Failed> {
+    let Some(refused) = refused else {
+        return Ok(Ok(laid));
+    };
+    let Some(layout) = layout.filter(|layout| layout.takes_up_to_a_most(sent.len() == 1)) else {
+        return Ok(Err(refused));
+    };
+    let longest = (laid.iter().map(Fitted::long).max()).unwrap_or(0) / layout.multiple;
+    // (`k + 1` multiples along the longest)
+    let at = |k: u32| layout.by(sent, &laid, (k + 1, longest));
+    let most = most_below(longest.saturating_sub(1), |k| fits(&at(k)))?;
+    Ok(most.map(at).ok_or(refused))
+}
+
+/// The header an edit's reply says a [`ReadSmaller`] in, beside the field
+/// `reference_smaller` of its JSON.
+pub const READ_SMALLER: &str = "x-reference-smaller";
+
+/// An edit's pictures, the size each was sent and read at, where this
+/// deployment does not hold them at the sizes their model reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadSmaller(pub Vec<[(u32, u32); 2]>);
+
+impl ReadSmaller {
+    /// `sent=2048x2048 used=1136x1136`, a pair a picture.
+    #[must_use]
+    pub fn header(&self) -> (String, String) {
+        let pairs: Vec<String> = (self.0.iter())
+            .map(|[(w, h), (uw, uh)]| format!("sent={w}x{h} used={uw}x{uh}"))
+            .collect();
+        (READ_SMALLER.to_string(), pairs.join(", "))
+    }
+
+    /// The same, as the field of a JSON reply.
+    #[must_use]
+    pub fn field(&self) -> Value {
+        (self.0.iter())
+            .map(|[(w, h), (uw, uh)]| {
+                serde_json::json!({"sent": format!("{w}x{h}"), "used": format!("{uw}x{uh}")})
+            })
+            .collect()
+    }
+}
+
+/// The pictures an edit reads, as sent, and where each goes: resized once,
+/// when the size it is read at is known; and, for a model whose text encoder
+/// reads them, each as it does.
 #[derive(Default)]
 pub struct Pictures {
-    pub frames: Vec<Frames>,
-    pub window: Option<(u32, u32, u32, u32)>,
+    pub sent: Vec<Frames>,
+    pub laid: Vec<Fitted>,
     pub seen: Option<Sights>,
     /// The one whose size an edit naming none is drawn at: the first, or the
     /// last where the model states it (`canvas` `"last"`).
@@ -441,8 +604,8 @@ const TOWERLESS: &str = "this deployment edits no pictures: it serves the model 
                          without the tower (import the release again), or its `parts` leave \
                          `vision` out";
 
-/// The request's pictures, decoded (a clip's first frame) and laid out as
-/// the model reads them; `body` is the request's, which a form's files are
+/// The request's pictures, decoded (a clip's first frame), and where each
+/// goes as the model reads them; `body` is the request's, which a form's files are
 /// slices of.
 pub async fn pictures(
     req: &ImageRequest,
@@ -485,8 +648,8 @@ pub async fn pictures(
         |i: usize, why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
     let alone = layout.alone.filter(|_| req.references.len() == 1);
     let mut out = Pictures {
-        frames: Vec::with_capacity(req.references.len()),
-        window: None,
+        sent: Vec::with_capacity(req.references.len()),
+        laid: Vec::with_capacity(req.references.len()),
         canvas: match stated.and_then(|m| m.get("canvas")).and_then(Value::as_str) {
             Some("last") => req.references.len().saturating_sub(1),
             _ => 0,
@@ -497,7 +660,7 @@ pub async fn pictures(
         }),
     };
     for (i, reference) in req.references.iter().enumerate() {
-        let mut frames = picture(i, reference, body).await?;
+        let frames = picture(i, reference, body).await?;
         if let (Some((read_at, multiple, _)), Some(sights)) = (sight, &mut out.seen) {
             let (w, h) = (frames.width(), frames.height());
             let at = match read_at {
@@ -525,28 +688,8 @@ pub async fn pictures(
                 .fit(frames.width(), frames.height(), i == 0 && !req.sized)
                 .map_err(|why| refused(i, why))?,
         };
-        if let Some((w, h)) = fitted.resize {
-            frames = frames
-                .resize(w, h, Filter::Lanczos)
-                .map_err(|e| refused(i, e))?;
-        }
-        let (w, h) = (frames.width(), frames.height());
-        match fitted.place {
-            Place::Cut(_, _, cw, ch) if (cw, ch) == (w, h) => {}
-            Place::Cut(left, top, cw, ch) => {
-                frames = frames
-                    .crop(left as i32, top as i32, cw, ch, (0, 0, 0))
-                    .map_err(|e| refused(i, e))?;
-            }
-            Place::Mirrored(_, _, cw, ch, _) if (cw, ch) == (w, h) => {}
-            Place::Mirrored(left, top, cw, ch, edge) => {
-                frames = frames
-                    .mirror(left, top, cw, ch, edge)
-                    .map_err(|e| refused(i, e))?;
-                out.window = Some((left, top, w, h));
-            }
-        }
-        out.frames.push(frames);
+        out.laid.push(fitted);
+        out.sent.push(frames);
     }
     Ok(out)
 }
@@ -597,8 +740,8 @@ pub async fn fetched(
 }
 
 /// What one fire of the model's encode (`vae`) seats of a picture's pixels
-/// (its program's `pixels` input's most), and the tiling its meta states
-/// past it, in latents of `sc` pixels.
+/// (its program's `pixels` input's most), and the tiling the driver's `args`
+/// state past it, in latents of `sc` pixels.
 pub fn encode_seat(
     vae: &model::LaneDecl,
     sc: u32,
@@ -606,20 +749,26 @@ pub fn encode_seat(
     let one_fire = (vae.inputs.iter())
         .filter(|i| i.name == "pixels")
         .find_map(|i| i.rows.and_then(model::RowCount::most));
-    let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
+    let tiling = tile::Tiling::encoding(&tile::args(), sc)?;
     Ok((one_fire, tiling))
 }
 
 /// Why an encode seating `seat` pixels a fire reads a picture of `pixels`
 /// neither whole nor a tile (`tiling`, `sc` pixels a latent) a fire; `None`
-/// where it reads it either way, or nothing bounds it.
+/// where it reads it either way, or nothing bounds it. An encode in tiles is
+/// another latent, so one no `args` tile is never tiled for want of room.
 pub fn unseated(
     seat: Option<u32>,
     tiling: Option<tile::Tiling>,
     sc: u32,
     pixels: u32,
 ) -> Option<String> {
-    let (tiling, most) = tiling.zip(seat)?;
+    let most = seat?;
+    let Some(tiling) = tiling else {
+        return (pixels > most).then(|| {
+            format!("this deployment encodes a picture of {most} pixels at most, and this one has {pixels}")
+        });
+    };
     (!tiling.seats(most, pixels, sc * sc)).then(|| {
         format!(
             "this deployment seats {most} pixels an encode, less than a tile of {}",
@@ -628,14 +777,16 @@ pub fn unseated(
     })
 }
 
-/// The refusal of the request's `i`th picture (as laid out), where this
+/// The refusal of the request's `i`th picture, read at `width` x `height`, where this
 /// deployment's encode reads it neither whole nor a tile a fire: no size
 /// would, more memory would. Asked before anything is encoded or denoised.
-pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiError>, Failed> {
+pub fn refusal(
+    i: usize,
+    (width, height): (u32, u32),
+) -> std::result::Result<Option<ApiError>, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let sc = space.spatial_compression.max(1);
     let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
-    let (width, height) = (picture.width(), picture.height());
     Ok(unseated(one_fire, tiling, sc, width * height).map(|why| {
         video::invalid(
             format!(
@@ -647,9 +798,24 @@ pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiErro
     }))
 }
 
+/// The latents of one picture the model's `reference` lane reads at most
+/// (its `latents` input's), where the load bounds them.
+pub fn read_most() -> std::result::Result<Option<u32>, Failed> {
+    Ok((lane_of_model()?.inputs.iter())
+        .find(|i| i.name == "latents")
+        .and_then(|i| i.rows.and_then(model::RowCount::most)))
+}
+
+/// The refusal of a picture of `width` x `height` past the `most` latents of
+/// `sc` pixels a side its lane reads.
+pub fn unread(most: Option<u32>, sc: u32, (width, height): (u32, u32)) -> Option<ApiError> {
+    let latents = (width / sc) * (height / sc);
+    compat::images::voxels_fit("denoise", latents, most?, None).err()
+}
+
 /// A picture's latent, `[1, h, w, channels]`, filled by a `vae.encode`
-/// pass on `pipe`; past what one fire of it seats, where the model's meta
-/// states its release's tiled encode (`latent.encode_tile`), a tile a fire
+/// pass on `pipe`; past what one fire of it seats, where the driver's
+/// `args` state its release's tiled encode (`encode`), a tile a fire
 /// ([`tile`]).
 pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
     let (width, height) = (picture.width(), picture.height());
@@ -939,5 +1105,152 @@ mod tests {
             let why = Layout::of(Some(&serde_json::json!({ "alone": alone })), 8).unwrap_err();
             assert!(why.contains(named), "{alone}: {why}");
         }
+    }
+
+    /// A 2048x2048 picture edited where the encode seats `encode` pixels and
+    /// a pass `rows` tokens of 16 pixels a side, the prompt's 80 among them,
+    /// was a 400: it is read at the largest size both hold, the drawing with
+    /// it where no size is named. The figures are Vulkan's and WebGPU's.
+    #[test]
+    fn a_reference_past_the_load_is_read_at_the_largest_size_it_holds() {
+        let own_size = serde_json::json!({
+            "max_pixels": 1048576, "multiple": 16,
+            "alone": {"max_pixels": 4194304, "min_side": 64, "max_side": 4096, "mirror": "reflect"},
+        });
+        let edit =
+            |stated: &Value, sent: &[(u32, u32)], named: Option<(u32, u32)>, encode, rows| {
+                let layout = Layout::of(Some(stated), 8).unwrap();
+                let laid: Vec<Fitted> = (sent.iter())
+                    .map(|&(w, h)| match layout.alone.filter(|_| sent.len() == 1) {
+                        Some(alone) => layout.fit_alone(&alone, w, h),
+                        None => layout.fit(w, h, false).unwrap(),
+                    })
+                    .collect();
+                let refusal = |laid: &[Fitted]| {
+                    let tokens = |(w, h): (u32, u32)| (w / 16) * (h / 16);
+                    let drawn = named.unwrap_or(laid[0].size());
+                    let read: u32 = laid.iter().map(|p| tokens(p.size())).sum();
+                    let total = read + tokens(drawn) + 80;
+                    (laid.iter())
+                        .find_map(|p| unseated(Some(encode), None, 8, p.size().0 * p.size().1))
+                        .map(|why| ApiError::openai(why, Some("image")))
+                        .or(laid.iter().find_map(|p| unread(Some(40_960), 8, p.size())))
+                        .or(compat::images::rows_fit(total, total, rows, 0).err())
+                };
+                let refused = refusal(&laid);
+                let settled = settled(Some(&layout), sent, laid, refused, |laid| {
+                    Ok(refusal(laid).is_none())
+                });
+                (settled.ok().expect("checked"))
+                    .map(|laid| laid.iter().map(Fitted::size).collect::<Vec<_>>())
+                    .map_err(|refused| refused.status)
+            };
+        let (vulkan, webgpu) = ((2_962_521, 10_240), (1_377_369, 8_192));
+        let square = [(2048, 2048)];
+        for ((encode, rows), sent, named, side) in [
+            // the pass bounds it, beside a drawing of its size or one named
+            (vulkan, 2048, None, 1136),
+            (webgpu, 2048, None, 1008),
+            (vulkan, 2048, Some((1024, 1024)), 1232),
+            (webgpu, 2048, Some((1024, 1024)), 1008),
+            // the encode does, beside a small one
+            (webgpu, 2048, Some((512, 512)), 1168),
+            // its lane reads fewer latents than the encode makes
+            ((2_962_521, 16_384), 2048, Some((512, 512)), 1616),
+            // the encode holds it, the pass does not
+            (webgpu, 1168, None, 1008),
+            // both hold it
+            (webgpu, 1008, None, 1008),
+        ] {
+            let read = edit(&own_size, &[(sent, sent)], named, encode, rows);
+            assert_eq!(read, Ok(vec![(side, side)]), "{encode} {rows} {named:?}");
+        }
+        // its shape is kept, and so are several that fit; else each gives way
+        let wide = edit(&own_size, &[(3000, 2000)], None, webgpu.0, webgpu.1);
+        assert_eq!(wide, Ok(vec![(1248, 832)]));
+        let two = [(1024, 1024), (512, 512)];
+        let several = |rows| edit(&own_size, &two, Some((1024, 1024)), vulkan.0, rows);
+        assert_eq!(several(10_240), Ok(two.to_vec()));
+        assert_eq!(several(8_192), Ok(vec![(896, 896), (448, 448)]));
+        // no size of it fits beside the drawing named: refused as before
+        let none = edit(&own_size, &square, Some((2048, 2048)), vulkan.0, vulkan.1);
+        assert_eq!(none, Err(400));
+        // one its release brings to a size is never read smaller
+        let fixed = serde_json::json!({"pixels": 1048576, "multiple": 16});
+        let fixed = edit(&fixed, &square, Some((512, 512)), 956_886, vulkan.1);
+        assert_eq!(fixed, Err(400));
+    }
+
+    /// A reference is read smaller down to 256 pixels along its longer side,
+    /// each of several, and refused under them; one laid out shorter is read
+    /// as it is, never resized for it.
+    #[test]
+    fn a_reference_is_read_no_smaller_than_the_floor() {
+        let stated = serde_json::json!({
+            "max_pixels": 1048576, "multiple": 16,
+            "alone": {"max_pixels": 4194304, "min_side": 64, "max_side": 4096, "mirror": "reflect"},
+        });
+        let layout = Layout::of(Some(&stated), 8).unwrap();
+        let read = |sent: &[(u32, u32)], rows: u32| {
+            let laid: Vec<Fitted> = (sent.iter())
+                .map(|&(w, h)| match layout.alone.filter(|_| sent.len() == 1) {
+                    Some(alone) => layout.fit_alone(&alone, w, h),
+                    None => layout.fit(w, h, false).unwrap(),
+                })
+                .collect();
+            let refused = Some(ApiError::openai("too large", Some("image")));
+            let settled = settled(Some(&layout), sent, laid.clone(), refused, |laid| {
+                let rows_of = |fitted: &Fitted| fitted.size().0 * fitted.size().1 / 256;
+                Ok(laid.iter().map(rows_of).sum::<u32>() <= rows)
+            });
+            (laid, settled.ok().expect("checked"))
+        };
+        let sizes = |sent: &[(u32, u32)], rows: u32| {
+            let sized = |laid: Vec<Fitted>| laid.iter().map(Fitted::size).collect::<Vec<_>>();
+            read(sent, rows)
+                .1
+                .map(sized)
+                .map_err(|refused| refused.status)
+        };
+        let floor = (256, 256);
+        // (a row 16 pixels square, 256 of them the floor's)
+        assert_eq!(sizes(&[(2048, 2048)], 289), Ok(vec![(272, 272)]));
+        assert_eq!(sizes(&[(2048, 2048)], 256), Ok(vec![floor]));
+        assert_eq!(sizes(&[(2048, 2048)], 255), Err(400));
+        let two = [(2048, 2048), (1024, 1024)];
+        assert_eq!(sizes(&two, 512), Ok(vec![floor, floor]));
+        assert_eq!(sizes(&two, 511), Err(400));
+        // a small one beside a large one: 192x112 of its 200x120, as laid out
+        let small = [(2048, 2048), (200, 120)];
+        let (laid, settled) = read(&small, 256 + 12 * 7);
+        let settled = settled.expect("the large one gives way");
+        assert_eq!(settled[0].size(), floor);
+        assert_eq!((settled[1], settled[1].resize), (laid[1], None));
+        assert_eq!(sizes(&small, 256 + 12 * 7 - 1), Err(400));
+    }
+
+    /// The largest that fits is found, a multiple more does not; a picture
+    /// is resized once, from the size it was sent at.
+    #[test]
+    fn a_reference_shrunk_is_the_largest_that_fits_resized_once() {
+        let layout = Layout::of(Some(&serde_json::json!({"max_pixels": 1048576})), 16).unwrap();
+        let sent = [(3000, 2000)];
+        let laid = vec![layout.fit(3000, 2000, true).unwrap()];
+        let fits = |laid: &[Fitted]| Ok(laid[0].size().0 * laid[0].size().1 <= 640_000);
+        let refused = || Some(ApiError::openai("too large", Some("image")));
+        let read = settled(Some(&layout), &sent, laid.clone(), refused(), fits);
+        let Ok(Ok(read)) = read else {
+            panic!("refused")
+        };
+        assert_eq!(read[0].resize, Some((976, 650)));
+        assert_eq!(read[0].place, Place::Cut(0, 5, 976, 640));
+        let more = layout.shrunk(sent[0], true, 992);
+        assert!(!fits(&[more]).ok().unwrap(), "{more:?}");
+        // (nothing refused: as laid out)
+        let kept = settled(Some(&layout), &sent, laid.clone(), None, fits);
+        assert!(matches!(kept, Ok(Ok(kept)) if kept == laid));
+        let said = ReadSmaller(vec![[(3000, 2000), read[0].size()]]);
+        assert_eq!(said.header().1, "sent=3000x2000 used=976x640");
+        assert_eq!(said.field()[0]["used"], "976x640");
     }
 }

@@ -173,25 +173,11 @@ impl Copied {
         // SAFETY: the word is the ring's own, aligned, and lives as long as
         // the tier (the ring drops after the landing thread is joined).
         let word = unsafe { &*(self.word as *const AtomicU32) };
-        let mut nap = COPY_NAP;
-        while word.load(Ordering::Acquire) != self.stamp {
-            if let Some(code) = crate::device::health::faulted(device) {
-                return Err(Fault::Device {
-                    call: "cuStreamWriteValue32_v2",
-                    code,
-                });
-            }
-            std::thread::sleep(nap);
-            nap = (nap * 2).min(COPY_NAP_MOST);
-        }
-        Ok(())
+        crate::device::silence::until(device, "cuStreamWriteValue32_v2", || {
+            Ok(word.load(Ordering::Acquire) == self.stamp)
+        })
     }
 }
-
-/// The landing thread's sleeps between looks at a copy's word: the first,
-/// and the longest they grow to.
-const COPY_NAP: std::time::Duration = std::time::Duration::from_micros(10);
-const COPY_NAP_MOST: std::time::Duration = std::time::Duration::from_micros(160);
 
 /// One piece for the landing thread: once the copy `after` follows has
 /// landed (if any), each `(ring address, tier address, bytes)` moved into
@@ -237,7 +223,8 @@ struct Shared {
 }
 
 impl Shared {
-    /// Waits until job `id` is done, or the landing thread is gone.
+    /// Waits until job `id` is done: the landing thread finishes every job
+    /// handed to it ([`land`]).
     fn wait(&self, id: u64) -> std::sync::MutexGuard<'_, Landed> {
         let mut landed = self.landed.lock().expect("the landing state");
         while landed.done < id {
@@ -700,45 +687,45 @@ impl Drop for HostTier {
 
 /// The landing thread: each job, once the copy it follows landed, moved
 /// between the ring and the tier, in order. It calls nothing of the driver's
-/// (see the module's head).
+/// (see the module's head). Every job is finished, a panic in it its fault:
+/// the swap stream and the engine wait on its number with no deadline.
 fn land(jobs: &Receiver<Job>, shared: &Shared, device: i32) {
     while let Ok(job) = jobs.recv() {
-        if let Some((base, mv)) = job.disk {
-            // A slot file that faults fails this move alone, told by name:
-            // the tier and the other moves go on.
-            let moved = disk_io(base, &mv);
-            if let Some(told) = mv.told {
-                told(match moved {
-                    Ok(()) => Landing::Landed,
-                    Err(why) => Landing::Failed(format!(
-                        "a move between the host tier and the slot file failed: {why}"
-                    )),
-                });
-            } else if let Err(why) = moved {
-                shared.finish(
-                    job.id,
-                    Some(format!(
-                        "a move between the host tier and the slot file failed: {why}"
-                    )),
-                );
-                continue;
-            }
-            shared.finish(job.id, None);
-            continue;
-        }
-        let settled = job
-            .after
-            .as_ref()
-            .map_or(Ok(()), |after| after.settle(device));
-        let fault = match settled {
-            Err(why) => Some(format!("a host tier move did not land: {why}")),
-            Ok(()) => {
-                land_moves(&job.moves, job.to_tier);
+        let id = job.id;
+        let fault =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| land_job(job, device)))
+                .unwrap_or_else(|_| Some("a host tier move's landing panicked".to_string()));
+        shared.finish(id, fault);
+    }
+}
+
+/// One job done, or the fault it met.
+fn land_job(job: Job, device: i32) -> Option<String> {
+    if let Some((base, mv)) = job.disk {
+        // A slot file that faults fails this move alone, told by name:
+        // the tier and the other moves go on.
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| disk_io(base, &mv)))
+            .unwrap_or_else(|_| Err(std::io::Error::other("its I/O panicked")));
+        let failed = moved
+            .err()
+            .map(|why| format!("a move between the host tier and the slot file failed: {why}"));
+        return match mv.told {
+            Some(told) => {
+                told(failed.map_or(Landing::Landed, Landing::Failed));
                 None
             }
+            None => failed,
         };
-        shared.finish(job.id, fault);
     }
+    let settled = job
+        .after
+        .as_ref()
+        .map_or(Ok(()), |after| after.settle(device));
+    if let Err(why) = settled {
+        return Some(format!("a host tier move did not land: {why}"));
+    }
+    land_moves(&job.moves, job.to_tier);
+    None
 }
 
 /// Debug and tests: a delay before each host<->disk move's I/O, in
@@ -788,20 +775,13 @@ fn disk_io(base: usize, mv: &DiskMove) -> std::io::Result<()> {
 }
 
 /// The threads that fault the ring's pages in before it is locked.
-#[cfg(target_os = "linux")]
 const RING_FAULTERS: usize = 8;
 
 /// The staging ring, page-locked: faulted in first, in huge pages where the
 /// kernel has them, so the driver only pins what is there (a fraction of
 /// `cudaHostAlloc`'s time under its lock, and of its unpinning at exit).
 fn pin_ring(bytes: usize) -> Result<Pinned> {
-    #[cfg(target_os = "linux")]
-    if let Some(faulted) = crate::device::Pinning::faulted(bytes, RING_FAULTERS)
-        && let Ok(ring) = faulted.lock()
-    {
-        return Ok(ring);
-    }
-    Pinned::mapped_uninit(bytes)
+    Pinned::faulted_or(bytes, RING_FAULTERS, Pinned::mapped_uninit)
 }
 
 /// The threads one piece's moves are split over: copying into fresh pages

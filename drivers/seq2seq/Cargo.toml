@@ -1,6 +1,6 @@
 [package]
 name = "seq2seq"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The seq2seq driver: a text encoder-decoder (T5, BART) over the OpenAI chat and completions APIs, its text encoded once and its answer decoded over the encoder's rows."
 

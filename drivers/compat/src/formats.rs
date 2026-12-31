@@ -4,6 +4,7 @@
 //! [`inferlet::pieces`], so a guest that is no driver writes a release's
 //! prompt as its driver does.
 
+pub mod apertus;
 pub mod chatml;
 pub mod deepseek;
 pub mod ergo;

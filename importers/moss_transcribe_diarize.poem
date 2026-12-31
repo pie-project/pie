@@ -1,0 +1,42 @@
+# How a release of the MOSS-Transcribe-Diarize family is read onto the program
+# `models/moss_transcribe_diarize.poem` makes: Transformers' safetensors, the
+# encoder under `model.whisper_encoder.`, its adaptor under
+# `model.vq_adaptor.`, the language model under `model.language_model.`, its
+# head its token table.
+
+load("./lib/codec.poem", "read_wb")
+load("./lib/speech.poem", "read_thinker", "read_whisper_encoder")
+
+TOWER = "model.whisper_encoder."
+ADAPTOR = "model.vq_adaptor.layers."
+
+def read_hf(b, s):
+    read_whisper_encoder(b, s.audio.conv, s.audio.encoder, TOWER)
+    inlet = s.text.inlet
+    for w, at in [(inlet.fc1, "0"), (inlet.fc2, "2"), (inlet.norm, "3")]:
+        read_wb(b, w, ADAPTOR + at)
+    read_thinker(b, s.text, "model.language_model.")
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            states = {"text_config.rope_theta": c.theta, "text_config.rms_norm_eps": c.eps},
+            recognizes = lambda ckpt: has(TOWER + "conv1.weight") and has(ADAPTOR + "0.weight"),
+            extra = read_hf,
+        ),
+    ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "audio.**": compute(target),
+        "text.**": target,
+        "text.inlet.**": compute(target),
+    }
+
+# The file that answers for it.
+serves = "asr.wasm"

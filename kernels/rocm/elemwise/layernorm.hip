@@ -7,6 +7,7 @@
 // moves in 16-byte packs.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
 
@@ -26,13 +27,12 @@ __device__ __forceinline__ void each_of_row(const T* __restrict__ x, int n, bool
 
 // y = (x - mean) · rsqrt(var + eps) [· w + b].
 template <class T, int BLOCK, bool AFFINE>
-__device__ __forceinline__ void layernorm_row(const T* __restrict__ x, const T* __restrict__ w,
-                                              const T* __restrict__ b, T* __restrict__ y,
-                                              int hidden, float eps, const u32* __restrict__ win) {
+__device__ __forceinline__ void layernorm_row(Live live, const T* __restrict__ x,
+                                              const T* __restrict__ w, const T* __restrict__ b,
+                                              T* __restrict__ y, int hidden, float eps) {
     __shared__ float smem[BLOCK / kWave];
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x) * hidden;
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = static_cast<long long>(blockIdx.x) * hidden;
     const T* xr = x + row;
     T* yr = y + row;
     const bool packed = hidden % 8 == 0 && aligned16(xr) && aligned16(yr) &&
@@ -71,16 +71,19 @@ template <class T, int BLOCK>
 __global__ __launch_bounds__(BLOCK) void layernorm_no_scale(const T* __restrict__ x,
                                                             T* __restrict__ y, int hidden,
                                                             float eps,
-                                                            const u32* __restrict__ win) {
-    layernorm_row<T, BLOCK, false>(x, nullptr, nullptr, y, hidden, eps, win);
+                                                            FireWindow win) {
+    const T* none = nullptr;
+    windowed<&layernorm_row<T, BLOCK, false>>(win, by_rows(x, hidden), none, none, by_rows(y, hidden),
+                                              hidden, eps);
 }
 
 template <class T, int BLOCK>
 __global__ __launch_bounds__(BLOCK) void layernorm(const T* __restrict__ x, const T* __restrict__ w,
                                                    const T* __restrict__ b, T* __restrict__ y,
                                                    int hidden, float eps,
-                                                   const u32* __restrict__ win) {
-    layernorm_row<T, BLOCK, true>(x, w, b, y, hidden, eps, win);
+                                                   FireWindow win) {
+    windowed<&layernorm_row<T, BLOCK, true>>(win, by_rows(x, hidden), w, b, by_rows(y, hidden), hidden,
+                                             eps);
 }
 
 }  // namespace pie::elemwise

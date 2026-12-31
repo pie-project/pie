@@ -7,7 +7,8 @@ use crate::lower::stablehlo::check::expect;
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Func, Val};
 use crate::lower::stablehlo::lanes::{
-    clamp_i, cmp_i, count_le, csr_lanes, flat_i32, iota, land_rows, ragged_lanes, take,
+    clamp_i, cmp_i, count_le, csr_lanes, flat_i32, iota, land_slots, live, ragged_lanes, slot_rows,
+    take, take_slots,
 };
 use crate::lower::stablehlo::tensor::{Landing, Operand, RaggedTensor};
 
@@ -29,9 +30,7 @@ pub fn floor(
     expect(OP, floors, &[Dtype::I32])?;
     expect(OP, state, &[Dtype::I32])?;
     csr_lanes(OP, positions.indptr)?;
-    if state.width != 1 {
-        return Err(refuse(OP, "a lane's replay state is one i32"));
-    }
+    let per = slot_rows(OP, "replay state", state, 1)?;
     let n = i64::from(floors.rows);
     if positions.data.elements() < floors.rows.into() || slots.elements() == 0 {
         return Err(refuse(OP, "the positions and slots ride the fire's rows"));
@@ -56,12 +55,13 @@ pub fn floor(
         let fl = f.add(p, one)?;
         let write = f.and(lanes.write, held)?;
         let rows = f.reshape(fl, &[l, 1])?;
-        let slab = land_rows(f, state.val, lanes.slot, write, rows)?;
+        let slab = land_slots(f, state.val, lanes.slot, write, rows, per)?;
         (fl, Some(slab))
     } else {
-        let col = flat_i32(f, state)?;
         let at = clamp_i(f, lanes.slot, 0, s - 1)?;
-        let got = take(f, col, at)?;
+        let got = take_slots(f, state.val, at, per)?;
+        let got = live(f, got, 1)?;
+        let got = f.reshape(got, &[l])?;
         let zero = f.like_i(got, 0);
         (f.select(held, got, zero)?, None)
     };
@@ -157,13 +157,15 @@ mod tests {
         Landing { rows, width, dtype }
     }
 
+    /// A lane's state is one i32, alone in its row or at the front of one
+    /// padded to a whole pool row, as the store lays it.
     #[test]
     fn a_floor_builds_marked_or_read() {
-        for mark in [true, false] {
+        for (mark, width) in [(true, 1), (false, 1), (true, 128), (false, 128)] {
             let mut f = Func::new("main");
             let data = arg(&mut f, Dtype::I32, 7, 1);
             let indptr = arg(&mut f, Dtype::I32, 4, 1);
-            let state = arg(&mut f, Dtype::I32, 5, 1);
+            let state = arg(&mut f, Dtype::I32, 5, width);
             let slots = arg(&mut f, Dtype::I32, 7, 1);
             let (fl, next) = floor(
                 &mut f,
@@ -177,30 +179,12 @@ mod tests {
             assert_eq!(f.dims(fl), &[7]);
             assert_eq!(next.is_some(), mark);
             if let Some(next) = next {
-                assert_eq!(f.dims(next), &[5, 1]);
+                assert_eq!(f.dims(next), &[5, i64::from(width)]);
             }
             let mut out = vec![fl];
             out.extend(next);
             assert!(f.module("m", &out).contains("stablehlo"));
         }
-    }
-
-    #[test]
-    fn a_floor_refuses_a_wide_state() {
-        let mut f = Func::new("main");
-        let data = arg(&mut f, Dtype::I32, 3, 1);
-        let indptr = arg(&mut f, Dtype::I32, 2, 1);
-        let state = arg(&mut f, Dtype::I32, 4, 2);
-        let slots = arg(&mut f, Dtype::I32, 3, 1);
-        let got = floor(
-            &mut f,
-            RaggedTensor { data, indptr },
-            state,
-            slots,
-            false,
-            landing(3, 1, Dtype::I32),
-        );
-        assert!(got.is_err());
     }
 
     #[test]

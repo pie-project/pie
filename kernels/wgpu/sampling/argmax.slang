@@ -6,7 +6,8 @@
 // at column `column` of a `depth`-wide plane: the first index of the
 // largest value, NaNs skipped by their bits (a row of NaNs lands 0). The reduction runs
 // through workgroup memory, no subgroup operation. Rows are bf16 two a
-// word, or f32 with `PIE_F32`.
+// word, or f32 with `PIE_F32`. Both planes are bound whole, the launch's
+// rows from element `x_from` and `y_from` on.
 
 #ifdef PIE_F32
 [[vk::binding(0)]] StructuredBuffer<float> x;
@@ -27,8 +28,10 @@ struct Params {
     int width;
     int depth;
     int column;
+    uint x_from;
+    uint y_from;
 };
-PIE_PARAMS(2, Params, params);
+PIE_PARAMS_FIRED(2, Params, params);
 
 #define NONE 0xffffffffu
 
@@ -50,7 +53,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     float bv = -3.402823466e38;
     uint bi = NONE;
     for (uint c = lid; c < width; c += uint(PIE_GROUP_X)) {
-        float v = x_at(row * width + c);
+        float v = x_at(PIE_FIRE(x_from) + row * width + c);
         if (!ieee_is_nan(v) && beats(v, c, bv, bi)) {
             bv = v;
             bi = c;
@@ -68,7 +71,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     if (lid == 0u) {
         uint top = best_i[0];
-        y[row * uint(max(params.depth, 1)) + uint(max(params.column, 0))] = int(top == NONE ? 0u : top);
+        y[PIE_FIRE(y_from) + row * uint(max(params.depth, 1)) + uint(max(params.column, 0))] = int(top == NONE ? 0u : top);
     }
 }
 

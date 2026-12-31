@@ -33,7 +33,7 @@ pub fn build_with<P>(
     t: &Template,
     bos: Option<u32>,
     encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
-    see: impl Fn(&[u8], &mut Option<&str>) -> Result<Vec<(Span, P)>, String>,
+    see: impl Fn(&compat::Still, &mut Option<&str>) -> Result<Vec<(Span, P)>, String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
     let opened = match (&req.prompt_tokens, &req.raw_prompt) {

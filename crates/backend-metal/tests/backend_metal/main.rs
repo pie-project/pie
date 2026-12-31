@@ -27,13 +27,16 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_block_fp8_bank_ending_within_a_tile_answers_the_host;
 mod a_block_fp8_bank_s_routed_rows_answer_their_dots;
+mod a_blocked_rope_turns_each_section_at_its_own_ladder;
 mod a_carried_convolution_answers_the_whole_clips;
 mod a_catalog_load_times_no_dense_curve;
 mod a_channel_attention_answers_its_host_reference;
 mod a_clip_too_small_to_mirror_is_refused;
 mod a_convolution_answers_its_host_reference;
 mod a_damaged_weight_read_where_it_lies_is_refused;
+mod a_fire_behind_a_failed_copy_is_lost_with_it;
 mod a_fire_of_several_lanes_meets_only_built_kernels;
 mod a_grid_tap_answers_the_host_reference;
 mod a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host;
@@ -48,19 +51,24 @@ mod a_q4_0_bank_s_routed_rows_answer_their_dots;
 mod a_refused_lane_is_refused_alone;
 mod a_relative_position_attention_answers_its_host_reference;
 mod a_remainder_answers_the_host_s;
+mod a_request_s_attention_reads_no_other_s_values;
 mod a_resampled_plane_answers_its_host_reference;
 mod a_row_reads_from_its_floor_to_its_ceiling;
 mod a_row_reads_its_position_in_a_fire_of_no_clips;
+mod a_rows_open_block_follows_its_picked_ones;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_segment_pool_answers_the_host_reference;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
 mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
+mod a_served_adapter_answers_its_own_lanes;
 mod a_split_a_cover_holds_reads_the_whole_product;
 mod a_stated_group_mask_hides_its_own_lane_s_rows;
 mod a_streamed_table_lands_its_rows_side_by_side;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
 mod a_tiled_rope_turns_each_channel_at_its_own_angle;
 mod a_transpose_answers_the_host_reference;
+mod a_voxel_attends_the_box_around_it;
+mod a_weight_in_block_codes_multiplies_as_stored;
 mod an_airborne_pass_samples_its_own_row;
 mod an_arctangent_answers_the_host_s;
 mod an_attention_over_spans_answers_its_host_reference;
@@ -71,6 +79,7 @@ mod an_operator_declared_adapter_is_refused;
 mod buffered_rows_go_through_the_page_table;
 mod common;
 mod each_stream_s_clips_lie_in_their_own_boxes;
+mod every_op_behind_another_classs_rows_answers_as_alone;
 mod every_unit_compiles;
 mod kda_replays_its_buffered_rows;
 mod mamba2_replays_its_buffered_rows;
@@ -92,6 +101,7 @@ mod the_short_conv_answers_a_running_reference;
 mod the_softmax_router_picks_the_host_top_k;
 mod the_split_product_lands_its_halves;
 mod the_tower_reads_pixels_as_the_host_cut_them;
+mod tied_keys_fill_the_index_budget_by_index;
 
 /// The guest state places the runtime takes for instance `nth` of
 /// `program` at `extents` (`engine::Engine::guest_state`), as a test lays
@@ -151,3 +161,15 @@ pub(crate) fn guest_places(
         .expect("the guest state's segments commit");
     places
 }
+#[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
+#[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/forks.rs"]
+mod forks;
+#[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/pageless.rs"]
+mod pageless;
+#[cfg(target_vendor = "apple")]
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;

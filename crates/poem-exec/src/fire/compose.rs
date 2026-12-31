@@ -71,52 +71,6 @@ pub struct ClassWindow {
 
 pub type MaskSpan = ClassWindow;
 
-pub fn pass_spans(spans: &mut Vec<MaskSpan>, cap: u32, max_passes: u32) -> u32 {
-    if cap == 0 || max_passes <= 1 {
-        return 1;
-    }
-    let widest = spans.iter().map(|span| span.rows).max().unwrap_or(0);
-    let pieces = widest.div_ceil(cap);
-    if pieces <= 1 {
-        return 1;
-    }
-    let passes = (2 * pieces).clamp(1, max_passes);
-    if passes <= 1 {
-        return 1;
-    }
-    let whole = std::mem::take(spans);
-    for span in whole {
-        for _ in 0..passes {
-            spans.push(span);
-        }
-    }
-    passes
-}
-
-pub fn chunk_spans(spans: &mut Vec<MaskSpan>, cap: u32) {
-    if cap == 0 || spans.iter().all(|span| span.rows <= cap) {
-        return;
-    }
-    let whole = std::mem::take(spans);
-    for span in whole {
-        if span.rows <= cap {
-            spans.push(span);
-            continue;
-        }
-        let mut done = 0;
-        while done < span.rows {
-            let take = (span.rows - done).min(cap);
-            spans.push(MaskSpan {
-                row_offset: span.row_offset + done,
-                rows: take,
-                lane_offset: span.lane_offset,
-                lanes: span.lanes,
-            });
-            done += take;
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WindowTable {
     classes: Vec<ClassWindow>,

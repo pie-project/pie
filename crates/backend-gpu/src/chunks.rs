@@ -21,6 +21,7 @@ use crate::serve::{Serve, Shell};
 pub fn profile(page_size: u32, context: u32, binding: u64, target: Option<u64>) -> ChunkProfile {
     ChunkProfile {
         target_chunk_bytes: target.unwrap_or(crate::store::layout::TARGET_CHUNK),
+        least_chunk_bytes: 0,
         segment_bytes: binding,
         segment_grain: 256,
         max_binding_bytes: binding,
@@ -34,7 +35,6 @@ pub fn profile(page_size: u32, context: u32, binding: u64, target: Option<u64>) 
         layer_floor: false,
         tma_rows: false,
         state_f32: true,
-        rs_mamba2: false,
         // A gated-delta decode step reads its carried rows as a linear
         // attention over their keys and corrected values
         // (`kernels/ssm/gdn_carried.slang`).

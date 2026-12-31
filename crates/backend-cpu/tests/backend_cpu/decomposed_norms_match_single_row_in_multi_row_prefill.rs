@@ -18,7 +18,7 @@ s = struct(
 )
 
 def forward(w, inputs):
-    x = inputs.input("x", dtype.bf16, "row", 64)
+    x = inputs.input("x", "row", 64, dtype.bf16)
     a = rmsnorm(x, w.w_row, 1e-6)
     b = rmsnorm_plus_one(a, w.w_row, 1e-6)
     c = rmsnorm_per_head(b, w.w_head, 16, 1e-6)

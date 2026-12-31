@@ -69,22 +69,12 @@ fn states(trace: &Trace, axis: RowAxis) -> bool {
 
 /// The budgets a serving shell derives for `trace` (the tests' `budgets_of`).
 fn budgets_of(trace: &Trace) -> Budgets {
-    let max_adapters = if trace
-        .banks
-        .iter()
-        .any(|b| b.kind == poem_ir::BankKind::Adapter)
-    {
-        8
-    } else {
-        0
-    };
     let budget = Budget {
         max_lanes: 256,
         max_tokens: 8192,
         buckets: vec![
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
         ],
-        max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };

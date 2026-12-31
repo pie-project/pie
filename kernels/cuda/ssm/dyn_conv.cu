@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
@@ -6,22 +7,13 @@ template <class T>
 using Elem = ::pie::Elem<T>;
 
 template <class T>
-__global__ void dyn_conv(
-    const T* __restrict__ x,
-    const i32* __restrict__ indptr,
-    const T* __restrict__ coeff,
-    const T* __restrict__ base,
-    T* __restrict__ y,
-    int channels,
-    int side,
-    int taps,
-    int group,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void dyn_conv_rows(
+    Live live, const T* __restrict__ x, const i32* __restrict__ indptr, const T* __restrict__ coeff,
+    const T* __restrict__ base, T* __restrict__ y, int channels, int side, int taps, int group) {
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int r = static_cast<int>(blockIdx.y);
     if (c >= channels) return;
-    if (win != nullptr && blockIdx.y >= win[2]) return;
+    if (live.past_lane(blockIdx.y)) return;
     const int begin = indptr[r];
     const int end = indptr[r + 1];
     if (end <= begin) return;
@@ -49,6 +41,21 @@ __global__ void dyn_conv(
         }
         y[row * chans + static_cast<size_t>(c)] = Elem<T>::from_f32(acc);
     }
+}
+
+template <class T>
+__global__ void dyn_conv(
+    const T* __restrict__ x,
+    const i32* __restrict__ indptr,
+    const T* __restrict__ coeff,
+    const T* __restrict__ base,
+    T* __restrict__ y,
+    int channels,
+    int side,
+    int taps,
+    int group,
+    FireWindow win) {
+    windowed<&dyn_conv_rows<T>>(win, x, indptr, coeff, base, y, channels, side, taps, group);
 }
 
 }

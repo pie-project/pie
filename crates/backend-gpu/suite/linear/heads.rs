@@ -4,6 +4,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::linear::heads::{batched_matmul, mix_heads};
+use backend_gpu::kernels_slang::tensor::Placed;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, noise};
@@ -23,16 +24,23 @@ fn answers(gpu: &mut Gpu, mix: bool, [rows, heads, inner, n]: [usize; 4], transp
     let y = gpu.up_u32(&vec![REST; (rows * width).div_ceil(2)]);
     let t =
         |b: u32, rows: usize, width: usize| Tensor::new(b, rows as u32, width as u32, Dtype::Bf16);
-    let (at, wt) = (t(a, rows, heads * inner), t(b, weight / terms, terms));
-    let yt = t(y, rows, width);
+    let wt = t(b, weight / terms, terms);
     let [h, i, o] = [heads as u32, inner as u32, n as u32];
-    gpu.run(|c| {
-        if mix {
-            mix_heads(c, at, wt, h, o, i, transposed, yt)
-        } else {
-            batched_matmul(c, at, wt, h, i, o, transposed, yt)
-        }
-    });
+    // The first rows, then the rest behind them: of an odd width, from the
+    // middle of a word.
+    let cut = rows.div_ceil(2);
+    for (first, held) in [(0, cut), (cut, rows - cut)] {
+        let from =
+            |b: u32, width: usize| -> Placed { (t(b, held, width), (first * width) as u32).into() };
+        let (at, yt) = (from(a, heads * inner), from(y, width));
+        gpu.run(|c| {
+            if mix {
+                mix_heads(c, at, wt, h, o, i, transposed, yt)
+            } else {
+                batched_matmul(c, at, wt, h, i, o, transposed, yt)
+            }
+        });
+    }
     let got = gpu.down_u32(y, (rows * width).div_ceil(2));
     let half = |at: usize| got[at / 2] >> (16 * (at % 2)) & 0xffff;
     for at in 0..rows * width {
@@ -73,7 +81,13 @@ fn products_over_the_heads_answer_the_host() {
         eprintln!("not asked: no device");
         return;
     };
-    for shape in [[1, 3, 5, 7], [3, 3, 5, 7], [33, 16, 128, 32], [2, 8, 24, 1]] {
+    for shape in [
+        [1, 3, 5, 7],
+        [3, 3, 5, 7],
+        [2, 3, 5, 7],
+        [33, 16, 128, 32],
+        [2, 8, 24, 1],
+    ] {
         for transposed in [true, false] {
             for mix in [false, true] {
                 answers(&mut gpu, mix, shape, transposed);

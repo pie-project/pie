@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::attn {
 
@@ -59,25 +60,16 @@ __device__ inline void reduce_page(
 }
 
 template <class T>
-__global__ void update_appended(
-    const T* __restrict__ k_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    bf16* __restrict__ env_min,
-    bf16* __restrict__ env_max,
-    int num_requests,
-    int page_size,
-    int num_kv_heads,
-    int head_dim,
-    long long stride_page,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void update_appended_rows(
+    Live live, const T* __restrict__ k_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, bf16* __restrict__ env_min,
+    bf16* __restrict__ env_max, int num_requests, int page_size, int num_kv_heads, int head_dim,
+    long long stride_page) {
     const int slot = blockIdx.x;
     const int kh = blockIdx.y;
 
-    if (win != nullptr && static_cast<int>(win[2]) < num_requests) num_requests = static_cast<int>(win[2]);
+    num_requests = static_cast<int>(live.lanes(num_requests));
 
     int seen = 0;
     for (int r = 0; r < num_requests; ++r) {
@@ -102,18 +94,30 @@ __global__ void update_appended(
         if (slot < seen + touched) {
             const int page_in_req = first_page + (slot - seen);
             if (page_in_req >= num_pages_r) return;
-            const int live = (page_in_req == last_page)
+            const int lands = (page_in_req == last_page)
                 ? static_cast<int>(kv_last_page_lens[r])
                 : page_size;
-            if (live <= 0) return;
+            if (lands <= 0) return;
             reduce_page(
                 k_pages,
                 static_cast<int>(kv_page_indices[pages_first + page_in_req]),
-                kh, live, page_size, num_kv_heads, head_dim, stride_page, env_min, env_max);
+                kh, lands, page_size, num_kv_heads, head_dim, stride_page, env_min, env_max);
             return;
         }
         seen += touched;
     }
+}
+
+template <class T>
+__global__ void update_appended(
+        const T* __restrict__ k_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        const u32* __restrict__ kv_last_page_lens, bf16* __restrict__ env_min,
+        bf16* __restrict__ env_max, int num_requests, int page_size, int num_kv_heads, int head_dim,
+        long long stride_page, FireWindow win) {
+    windowed<&update_appended_rows<T>>(
+        win, k_pages, qo_indptr, kv_page_indices, kv_page_indptr, kv_last_page_lens, env_min,
+        env_max, num_requests, page_size, num_kv_heads, head_dim, stride_page);
 }
 
 template <int BLOCK>

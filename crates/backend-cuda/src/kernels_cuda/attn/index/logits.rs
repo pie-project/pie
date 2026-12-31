@@ -94,13 +94,7 @@ pub(crate) fn ranked_tc5(
             let dim = stated(OP, t.dim)?;
             let (factor, low, high) = match t.yarn {
                 Some(y) => {
-                    let (low, high) = crate::kernels_cuda::elemwise::rope::ramp_bounds(
-                        dim,
-                        t.theta,
-                        y.beta_fast,
-                        y.beta_slow,
-                        i32::try_from(y.original_max_position).unwrap_or(i32::MAX),
-                    );
+                    let (low, high) = y.ramp(t.dim, t.theta);
                     (y.factor, low, high)
                 }
                 None => (1.0, 0.0, 0.0),
@@ -253,12 +247,11 @@ pub(super) fn select_rows(
 }
 
 fn select(ctx: &Ctx, params: ArgValue<'_>, selection: &mut Tensor) -> Result<(), Error> {
-    let radix = ctx.tuning().index_radix();
     ctx.fire(
         "attn.index_topk",
         Fire::at(kernel(
             LOGITS_SM100,
-            &format!("::pie::attn::index::index_select_rows<{radix}>"),
+            "::pie::attn::index::index_select_rows",
         ))
         .apply(Launch::grid([selection.rows, 1, 1], [K_BLOCK, 1, 1])),
         &[params, selection.arg()],

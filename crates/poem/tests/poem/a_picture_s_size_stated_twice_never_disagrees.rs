@@ -15,7 +15,7 @@ fn traced(axis: &str, stated: &str) -> anyhow::Result<poem::Trace> {
         r#"
 def forward(s, inputs):
     tgrid = inputs.token_grid([1, 4, 4])
-    x = inputs.input("pixels", dtype.f32, "{axis}", 3{stated})
+    x = inputs.input("pixels", "{axis}", 3, dtype.f32{stated})
     output("y", s.proj(x))
 
 def model():
@@ -48,35 +48,13 @@ fn a_picture_s_size_stated_twice_never_disagrees() {
         (Some(RowCount::Exact(4)), Some([8, 8]))
     );
     assert_eq!(
-        stated(&grid(
-            ", rows = patches_plus(1, patches = 4), grid = [8, 8]"
-        )),
-        (
-            Some(RowCount::PatchesPlus {
-                rows: 1,
-                patches: Some(4)
-            }),
-            Some([8, 8])
-        )
-    );
-    assert_eq!(
         stated(&grid(", rows = most(64), grid = [8, 8]")),
         (Some(RowCount::Most(64)), Some([8, 8]))
     );
 
     for (axis, stated, why) in [
         ("voxel", ", rows = 8, grid = [8, 8]", "exactly 8 patches"),
-        (
-            "voxel",
-            ", rows = patches_plus(1, patches = 16), grid = [8, 8]",
-            "exactly 16 patches",
-        ),
         ("voxel", ", rows = most(32), grid = [8, 8]", "at most 32"),
-        (
-            "voxel",
-            ", rows = unbounded(), grid = [8, 8]",
-            "bounds it by none",
-        ),
         ("voxel", ", grid = [0, 8]", "an empty grid"),
         ("row", ", grid = [8, 8]", "reads no clip"),
         ("lane", ", grid = [8, 8]", "reads no clip"),

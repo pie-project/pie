@@ -142,7 +142,8 @@ fn run_sync(parsed: Cli) -> Result<ExitCode> {
     let (raw_config, config_path) = daemon::read_config(&parsed.global)?;
     let cfg = build_config(&raw_config, config_path.as_deref(), &common)?;
     let rt = cli::build_tokio_runtime(cfg.server.worker_threads)?;
-    rt.block_on(run_async(parsed.global, common, cfg))
+    let serve = run_async(parsed.global, common, cfg);
+    daemon::stop::run(&rt, serve, server::device_ended, cli::exit_code)
 }
 
 async fn run_async(
@@ -190,6 +191,8 @@ async fn run_async(
             worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             controller: ctrl_addr.clone(),
             advertise: None,
+            max_upload: cfg.server.max_upload.as_bytes() as usize,
+            beat: gateway::Beat::default(),
         },
         control_link,
     )
@@ -217,6 +220,7 @@ async fn run_async(
         }
     }));
 
+    let drain = Duration::from(cfg.server.drain);
     let worker = match server::run_mesh(cfg, None).await {
         Ok(w) => w,
         Err(err) => {
@@ -260,12 +264,26 @@ async fn run_async(
             fault_rx,
             server::DRAIN_GRACE,
             async move {
-                if let Some((w, g, c)) = h_sig.lock().await.take() {
-                    w.drain(Duration::from_secs(15)).await;
-                    w.shutdown().await;
-                    g.shutdown().await;
-                    c.shutdown().await;
-                }
+                let Some((w, g, c)) = h_sig.lock().await.take() else {
+                    return true;
+                };
+                w.drain(drain).await;
+                let written = w.finish_writes().await;
+                daemon::stop::tear_down(
+                    "server",
+                    daemon::stop::TEARDOWN,
+                    move || server::WorkerHandle::leaving(written),
+                    |stage| async move {
+                        stage.at("the engine and its device");
+                        w.shutdown().await;
+                        stage.at("the gateway's connections");
+                        g.shutdown_within(Duration::from_secs(1)).await;
+                        stage.at("the controller");
+                        c.shutdown().await;
+                    },
+                )
+                .await;
+                written
             },
             async move {
                 if let Some((mut w, g, c)) = h_flt.lock().await.take() {
@@ -344,7 +362,7 @@ mod tests {
         let cfg = build_config("", None, &cli.common_overrides()).expect("valid config");
         assert_eq!(cfg.model.weights, "/tmp/qwen35-0.8b.zt");
         assert_eq!(cfg.model.name, "qwen35");
-        let arch = cfg.model.arch().unwrap();
+        let arch = cfg.model.stated().unwrap();
         assert_eq!(arch.file, "qwen35.poem");
         assert_eq!(arch.args.to_string(), "layers=2 size=d0p8b vision=false");
         assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
@@ -367,7 +385,7 @@ mod tests {
         assert_eq!(cfg.model.weights, "m.zt");
         assert_eq!(cfg.model.name, "mine");
         assert_eq!(
-            cfg.model.arch().unwrap().args.to_string(),
+            cfg.model.stated().unwrap().args.to_string(),
             "kv_dtype=e4m3 size=4b"
         );
         assert_eq!(cfg.routes["/"].driver(), "./mine.wasm");

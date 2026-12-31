@@ -6,7 +6,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const BLEND: &str = "elemwise/blend.slang";
 
@@ -25,14 +25,17 @@ pub const HEAD: u32 = 2;
 /// scratch.
 pub fn scattered(
     ctx: &Ctx<'_>,
-    cands: &[Tensor],
+    cands: &[Placed],
     weight: Tensor,
     eps: f32,
     proj: Tensor,
     run: Tensor,
-    y: Tensor,
+    y: Placed,
 ) -> Result<(), Error> {
-    if let Some(t) = (cands.iter().chain([&weight, &proj, &y])).find(|t| t.dtype != Dtype::Bf16) {
+    if let Some(t) = (cands.iter().map(|cand| &cand.of))
+        .chain([&weight, &proj, &y.of])
+        .find(|t| t.dtype != Dtype::Bf16)
+    {
         return Err(Error::DtypeUnsupported {
             op: OP,
             dtype: t.dtype,
@@ -56,7 +59,7 @@ pub fn scattered(
     }
     let last = cands.len().div_ceil(A_DISPATCH).saturating_sub(1);
     for (at, some) in cands.chunks(A_DISPATCH).enumerate() {
-        let mut args = Vec::with_capacity(13);
+        let mut args = Vec::with_capacity(18);
         for slot in 0..A_DISPATCH {
             args.push(match some.get(slot) {
                 Some(cand) => cand.arg(),
@@ -74,6 +77,8 @@ pub fn scattered(
             i32::from(at == 0).arg(),
             i32::from(at == last).arg(),
         ]);
+        args.extend((0..A_DISPATCH).map(|slot| some.get(slot).map_or(0, |cand| cand.at).arg()));
+        args.push(y.at.arg());
         ctx.fire(
             Fire::at(BLEND, "elemwise_blend_run_bf16")
                 .apply(Grid::of([rows * GROUP, 1, 1], [GROUP, 1, 1])),

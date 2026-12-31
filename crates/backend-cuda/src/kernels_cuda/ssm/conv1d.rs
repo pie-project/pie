@@ -63,13 +63,19 @@ impl ConvOut {
 }
 
 impl ConvOut {
-    const fn args(self) -> &'static str {
+    /// The kernels' template arguments over rows of `elem`.
+    fn args(self, elem: &str) -> String {
         match self {
-            ConvOut::Silu => "<::pie::bf16>",
-            ConvOut::Residual => "<::pie::bf16, false, true>",
-            ConvOut::Plain => "<::pie::bf16, false, false>",
+            ConvOut::Silu => format!("<{elem}>"),
+            ConvOut::Residual => format!("<{elem}, false, true>"),
+            ConvOut::Plain => format!("<{elem}, false, false>"),
         }
     }
+}
+
+/// The element a conv's rows, taps and window are read at.
+pub(super) fn element(op: &'static str, dtype: Dtype) -> Result<&'static str, Error> {
+    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F32 => "float" }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,7 +164,7 @@ pub fn short_conv_own(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    let elem = element(OP, x.dtype)?;
     let (channels, c, k) = conv_extents(OP, x, y, conv_width)?;
     let groups = own_taps(OP, coeff, x, conv_width)?;
     let n = nonzero(OP, "rows", x.rows)?;
@@ -168,7 +174,7 @@ pub fn short_conv_own(
         OP,
         Fire::at(kernel(
             CONV1D,
-            &format!("::pie::ssm::short_conv_own_update<::pie::bf16, {adds_input}>"),
+            &format!("::pie::ssm::short_conv_own_update<{elem}, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [channels.div_ceil(BLOCK), n, 1],
@@ -207,7 +213,7 @@ pub fn short_conv_own_chunked(
     const OP: &str = "ssm.short_conv_chunked";
     const TILE_BLOCK: u32 = 128;
     const CONV_TT: u32 = 32;
-    dtype_dispatch!(OP, x.data.dtype, { Bf16 => () });
+    let elem = element(OP, x.data.dtype)?;
     let (channels, c, k) = conv_extents(OP, x.data, y, conv_width)?;
     let groups = own_taps(OP, coeff, x.data, conv_width)?;
     let lanes = requests(OP, x)?;
@@ -217,7 +223,7 @@ pub fn short_conv_own_chunked(
         OP,
         Fire::at(kernel(
             CONV1D,
-            &format!("::pie::ssm::short_conv_own_row_tile<::pie::bf16, {adds_input}>"),
+            &format!("::pie::ssm::short_conv_own_row_tile<{elem}, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [
@@ -251,7 +257,7 @@ pub fn short_conv_own_chunked(
         OP,
         Fire::at(kernel(
             CONV1D,
-            "::pie::ssm::conv1d_state_commit<::pie::bf16>",
+            &format!("::pie::ssm::conv1d_state_commit<{elem}>"),
         ))
         .apply(Launch::grid(
             [channels.div_ceil(TILE_BLOCK), lanes, 1],
@@ -289,13 +295,15 @@ fn conv1d_update(
     y: &mut Tensor,
     out: ConvOut,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, x.dtype, { Bf16 => () });
+    let elem = element(op, x.dtype)?;
     let (channels, c, k) = conv_extents(op, x, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let n = nonzero(op, "rows", x.rows)?;
     seated(op, state, "conv1d_update", true, false, false)?;
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
-    let vectors = channels % CONV_VEC == 0
+    // (eight 2-byte elements a 16-byte load)
+    let vectors = x.dtype == Dtype::Bf16
+        && channels % CONV_VEC == 0
         && conv_width <= CONV_K_MAX
         && dilation == 1
         && rows.keeps(i64::from(CONV_VEC))
@@ -317,7 +325,7 @@ fn conv1d_update(
     ];
     let (entrypoint, launch) = if vectors {
         (
-            format!("::pie::ssm::conv1d_update_vec8{}", out.args()),
+            format!("::pie::ssm::conv1d_update_vec8{}", out.args(elem)),
             Launch::grid(
                 [(channels / CONV_VEC).div_ceil(CONV_BLOCK), n, 1],
                 [CONV_BLOCK, 1, 1],
@@ -327,7 +335,7 @@ fn conv1d_update(
     } else {
         args.push(dil.arg());
         (
-            format!("::pie::ssm::conv1d_update{}", out.args()),
+            format!("::pie::ssm::conv1d_update{}", out.args(elem)),
             Launch::grid([channels.div_ceil(BLOCK), n, 1], [BLOCK, 1, 1]),
         )
     };
@@ -414,7 +422,7 @@ fn conv1d_chunked(
 
     const PER_CHANNEL_BLOCK: u32 = 64;
 
-    dtype_dispatch!(op, x.data.dtype, { Bf16 => () });
+    let elem = element(op, x.data.dtype)?;
     let (channels, c, k) = conv_extents(op, x.data, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let lanes = requests(op, x)?;
@@ -422,7 +430,8 @@ fn conv1d_chunked(
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
     let reach = (conv_width.saturating_sub(1)).saturating_mul(dilation);
     let row_tiled = reach <= CONV_TT;
-    let vec8 = conv_width == 4
+    let vec8 = x.data.dtype == Dtype::Bf16
+        && conv_width == 4
         && dilation == 1
         && channels.is_multiple_of(8)
         && rows.keeps(8)
@@ -432,7 +441,7 @@ fn conv1d_chunked(
             .all(|&at| aligned16(at));
     let (entrypoint, launch) = if vec8 && ctx.tuning().ssm_conv_vec4() {
         (
-            format!("::pie::ssm::conv1d_chunked_row_tile_vec4{}", out.args()),
+            format!("::pie::ssm::conv1d_chunked_row_tile_vec4{}", out.args(elem)),
             Launch::grid(
                 [
                     (channels / 4).div_ceil(TILE_BLOCK),
@@ -444,7 +453,7 @@ fn conv1d_chunked(
         )
     } else if vec8 {
         (
-            format!("::pie::ssm::conv1d_chunked_row_tile_vec8{}", out.args()),
+            format!("::pie::ssm::conv1d_chunked_row_tile_vec8{}", out.args(elem)),
             Launch::grid(
                 [
                     (channels / 8).div_ceil(TILE_BLOCK),
@@ -456,7 +465,7 @@ fn conv1d_chunked(
         )
     } else if row_tiled {
         (
-            format!("::pie::ssm::conv1d_chunked_row_tile{}", out.args()),
+            format!("::pie::ssm::conv1d_chunked_row_tile{}", out.args(elem)),
             Launch::grid(
                 [
                     channels.div_ceil(TILE_BLOCK),
@@ -468,7 +477,7 @@ fn conv1d_chunked(
         )
     } else if lanes >= CHANNEL_TILE_FROM {
         (
-            format!("::pie::ssm::conv1d_chunked_channel_tile{}", out.args()),
+            format!("::pie::ssm::conv1d_chunked_channel_tile{}", out.args(elem)),
             Launch::grid(
                 [channels.div_ceil(TILE_BLOCK), lanes, 1],
                 [TILE_BLOCK, 1, 1],
@@ -476,7 +485,7 @@ fn conv1d_chunked(
         )
     } else {
         (
-            format!("::pie::ssm::conv1d_chunked{}", out.args()),
+            format!("::pie::ssm::conv1d_chunked{}", out.args(elem)),
             Launch::grid([channels, lanes, 1], [PER_CHANNEL_BLOCK, 1, 1]),
         )
     };
@@ -518,7 +527,7 @@ fn conv1d_chunked(
         op,
         Fire::at(kernel(
             CONV1D,
-            "::pie::ssm::conv1d_state_commit<::pie::bf16>",
+            &format!("::pie::ssm::conv1d_state_commit<{elem}>"),
         ))
         .apply(Launch::grid(
             [channels.div_ceil(TILE_BLOCK), lanes, 1],
@@ -596,7 +605,7 @@ fn conv1d_carried(
     carry: &Carry,
     keys: Option<(u32, u32)>,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, x.dtype, { Bf16 => () });
+    let elem = element(op, x.dtype)?;
     let (channels, c, k) = conv_extents(op, x, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let n = nonzero(op, "rows", x.rows)?;
@@ -608,7 +617,9 @@ fn conv1d_carried(
     }
     seated(op, state, "conv1d_carried", true, false, false)?;
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
-    let vectors = channels % CONV_VEC == 0
+    // (eight 2-byte elements a 16-byte load)
+    let vectors = x.dtype == Dtype::Bf16
+        && channels % CONV_VEC == 0
         && dilation == 1
         && conv_width == 4
         && rows.keeps(i64::from(CONV_VEC))
@@ -636,7 +647,7 @@ fn conv1d_carried(
     ];
     let (entrypoint, launch) = if vectors {
         (
-            format!("::pie::ssm::conv1d_carried_vec8{}", out.args()),
+            format!("::pie::ssm::conv1d_carried_vec8{}", out.args(elem)),
             Launch::grid(
                 [(channels / CONV_VEC).div_ceil(CONV_BLOCK), n, 1],
                 [CONV_BLOCK, 1, 1],
@@ -646,7 +657,7 @@ fn conv1d_carried(
     } else {
         args.push(dil.arg());
         (
-            format!("::pie::ssm::conv1d_carried{}", out.args()),
+            format!("::pie::ssm::conv1d_carried{}", out.args(elem)),
             Launch::grid([channels.div_ceil(BLOCK), n, 1], [BLOCK, 1, 1]),
         )
     };
@@ -696,7 +707,7 @@ pub fn conv1d_fold(
     let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
     ctx.fire(
         OP,
-        Fire::at(fold_kernel()).apply(Launch::grid(
+        Fire::at(fold_kernel(element(OP, state.conv_slab.dtype)?)).apply(Launch::grid(
             [channels.div_ceil(BLOCK), 1, 1],
             [BLOCK, 1, 1],
         )),
@@ -712,6 +723,6 @@ pub fn conv1d_fold(
 }
 
 /// The conv window's group fold kernel ([`conv1d_fold`]).
-pub(super) fn fold_kernel() -> &'static crate::kernels_cuda::jit::Kernel {
-    kernel(CONV1D, "::pie::ssm::conv1d_fold<::pie::bf16>")
+pub(super) fn fold_kernel(elem: &str) -> &'static crate::kernels_cuda::jit::Kernel {
+    kernel(CONV1D, &format!("::pie::ssm::conv1d_fold<{elem}>"))
 }

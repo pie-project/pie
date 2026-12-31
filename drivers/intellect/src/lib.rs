@@ -241,7 +241,7 @@ impl Model {
         let prompt = compat::prompt::build(req, compat::prompt::as_is, |_| template::write(req))
             .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
-        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
+        let bytes = inferlet::tokenizer::said;
         let tools = req.tools.clone();
         let calls: Held = Box::new(move |name, arguments| {
             compat::tagged::one(template::typed, name, &arguments, &tools)

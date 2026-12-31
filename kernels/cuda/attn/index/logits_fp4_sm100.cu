@@ -1,4 +1,5 @@
 #include "attn/index/index.cuh"
+#include "window.cuh"
 #include "prim/mma_sm100.cuh"
 
 // A pooled index's scores over DeepSeek-V4.1's FP4 keys on tcgen05's
@@ -75,7 +76,7 @@ struct Fp4Params {
     const u32* last_page_lens;
     float* scores;            // [rows][score_stride]
     const unsigned char* plane;  // the FP4 key pages
-    const u32* win;
+    FireWindow win;
     int requests;
     int heads;
     int page_size;            // positions a page
@@ -84,6 +85,13 @@ struct Fp4Params {
     int ratio;
     int per_shift;            // keys a page, a power of two
     int rows;
+
+    __device__ __forceinline__ Fp4Params cut(const Cut& at) const {
+        Fp4Params own = *this;
+        own.q = at(by_rows(q, heads * index_fp4::kD));
+        own.w = at(by_rows(w, heads));
+        return own;
+    }
 };
 
 // A pass: rows `t[0..count)` (local) of one request, its pages, the blocks
@@ -178,14 +186,12 @@ __device__ __forceinline__ void walk_tasks(const Fp4Params& p, int live, int R, 
 
 // H heads a row (32 or 64): up to 128 / H rows a pass.
 template <int H>
-__device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
+__device__ __forceinline__ void index_logits_fp4_body(Live live, const Fp4Params& p) {
     using namespace tc5;
     using namespace logits_fp4;
     constexpr int RP = 128 / H;
-    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
-    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
-    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
-                                                                               : p.requests;
+    const int rows = static_cast<int>(live.rows(p.rows));
+    const int R = static_cast<int>(live.lanes(p.requests));
 
     extern __shared__ unsigned char smem_raw[];
     const u32 raw = smem_addr(smem_raw);
@@ -247,7 +253,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
         const bool whole = p.per_shift <= 7;
         const int in_page = (1 << p.per_shift) - 1;
         int J = 0;
-        walk_tasks<RP>(p, live, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
+        walk_tasks<RP>(p, rows, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
             const u32* ids = p.page_indices + s.pages_first;
             const int last = s.num_pages - 1;
             // A lane's run of a whole page's keys; both copies of a wider
@@ -287,7 +293,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
         // exponents to the scale atom (row k % 32, column k / 32).
         const int mt = static_cast<int>(threadIdx.x) - 448;
         int J = 0;
-        walk_tasks<RP>(p, live, R, [&](const Fp4Pass<RP>&, int t0, int t1) {
+        walk_tasks<RP>(p, rows, R, [&](const Fp4Pass<RP>&, int t0, int t1) {
             for (int jt = t0; jt < t1; ++jt, ++J) {
                 const int rs = J % kRaw;
                 const int slot = J % kSlots;
@@ -333,7 +339,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
         });
     } else if (warp == 9) {
         int J = 0, P = 0;
-        walk_tasks<RP>(p, live, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
+        walk_tasks<RP>(p, rows, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
             const int qb = P & 1;
             const u32 idesc = idesc_scaled(kNvE2M1, kNvE2M1, 128, static_cast<u32>(s.count * H), true);
             bar_wait(&q_full[qb], (P >> 1) & 1);
@@ -376,7 +382,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
         // into the atom; then the head weights, a lane each.
         const int qt = static_cast<int>(threadIdx.x) - 320;
         int P = 0;
-        walk_tasks<RP>(p, live, R, [&](const Fp4Pass<RP>& s, int, int) {
+        walk_tasks<RP>(p, rows, R, [&](const Fp4Pass<RP>& s, int, int) {
             const int qb = P & 1;
             bar_wait(&q_empty[qb], ((P >> 1) & 1) ^ 1);
             unsigned char* qd = smem + kOffQ + qb * kTile;
@@ -391,7 +397,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
                     const int h = n % H;
                     if (i < blocks && h < p.heads) {
                         const uint4* src = reinterpret_cast<const uint4*>(
-                            p.q + (static_cast<long long>(base_row + s.t[n / H]) * p.heads + h) * index_fp4::kD +
+                            p.q + (static_cast<long long>(s.t[n / H]) * p.heads + h) * index_fp4::kD +
                             (i % 4) * 32);
 #pragma unroll
                         for (int u = 0; u < 4; ++u) raw4[b][u] = src[u];
@@ -427,7 +433,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
                 const int h = qt % H;
                 float wv = 0.f;
                 if (rr < s.count && h < p.heads) {
-                    const int t_row = base_row + s.t[rr];
+                    const int t_row = s.t[rr];
                     wv = p.w != nullptr
                              ? __uint_as_float(static_cast<u32>(p.w[static_cast<long long>(t_row) * p.heads + h]) << 16)
                              : 1.f;
@@ -446,7 +452,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
         const int wg = static_cast<int>(warp) / 4;
         const u32 lane_base = ((warp % 4) * 32) << 16;
         int J = 0, P = 0;
-        walk_tasks<RP>(p, live, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
+        walk_tasks<RP>(p, rows, R, [&](const Fp4Pass<RP>& s, int t0, int t1) {
             const int qb = P & 1;
             bar_wait(&q_full[qb], (P >> 1) & 1);
             const float4* w4 = reinterpret_cast<const float4*>(wsm + qb * 128);
@@ -497,7 +503,7 @@ __device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
 
 template <int H>
 __global__ __launch_bounds__(logits_fp4::kThreads, 1) void index_logits_fp4(const Fp4Params p) {
-    index_logits_fp4_body<H>(p);
+    windowed<&index_logits_fp4_body<H>>(p.win, p);
 }
 
 template <int H>
@@ -510,7 +516,7 @@ __global__ __launch_bounds__(logits_fp4::kThreads, 1) void pie_index_logits_fp4(
     const u32* __restrict__ last_page_lens,
     float* __restrict__ scores,
     const unsigned char* __restrict__ plane,
-    const u32* __restrict__ win,
+    FireWindow win,
     int requests,
     int heads,
     int page_size,
@@ -537,7 +543,7 @@ __global__ __launch_bounds__(logits_fp4::kThreads, 1) void pie_index_logits_fp4(
     p.ratio = ratio;
     p.per_shift = per_shift;
     p.rows = rows;
-    index_logits_fp4_body<H>(p);
+    windowed<&index_logits_fp4_body<H>>(p.win, p);
 }
 
 }  // namespace pie::attn::index

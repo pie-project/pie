@@ -1,8 +1,12 @@
-//! MiMo-V2.6's chat template as the release writes it: ChatML turns with
-//! nothing between them, the tools in a system turn of their own ahead of the
-//! conversation's, a `<think>` block ahead of every past answer, calls on one
-//! line, each result a `tool` turn.
+//! MiMo's chat templates as the releases write them: ChatML turns with
+//! nothing between them, a `<think>` block ahead of every past answer. V2.6
+//! puts the tools in a system turn of their own ahead of the conversation's,
+//! its calls on one line and each result in a `tool` turn; V2-Flash describes
+//! them in the conversation's system turn as Qwen3-Coder does, its calls over
+//! lines and results one after another in one turn.
 
+use crate::args::Args;
+use crate::formats::chatml::{coder_tool, coder_value};
 use crate::{ChatRequest, Role, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
@@ -19,20 +23,26 @@ pub const STOPS: [&str; 3] = ["<|im_end|>", "<|endoftext|>", "<|mimo_audio_eod|>
 const TURN: &str = "<|im_start|>";
 const TURN_END: &str = "<|im_end|>";
 
-/// The releases share one form: `args` are none.
+/// What V2-Flash is told where a conversation opens on no system turn.
+const V2_SYSTEM: &str = "You are MiMo, a helpful AI assistant engineered by Xiaomi.";
+const V2_TOOLS_HEAD: &str = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou have access to the following functions:\n\n<tools>";
+const V2_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, output the function name and arguments in the following format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- DO NOT use function calls inside <think></think> tags.\n- The value enclosed between parameter tags is preserved exactly as-is, including newlines and spaces.\n</IMPORTANT>";
+
+/// A release's form of the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Variant;
+pub enum Variant {
+    /// MiMo-V2.6's, whose models state no `format`.
+    V26,
+    /// MiMo-V2-Flash's.
+    V2,
+}
 
 impl Variant {
-    pub fn stated(_model: &Value, args: &Value) -> Result<Self, String> {
-        match args {
-            Value::Null => Ok(Self),
-            Value::Object(args) => match args.keys().next() {
-                None => Ok(Self),
-                Some(key) => Err(format!("the MiMo driver reads no `args.{key}`")),
-            },
-            other => Err(format!("the MiMo driver's `args` is a table, not {other}")),
-        }
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let args = Args::of("MiMo", model, args)?;
+        let format = args.stated_format(&[("mimo_v2", Self::V2)])?;
+        args.finish()?;
+        Ok(format.unwrap_or(Self::V26))
     }
 
     /// The cue leaves no thinking block open: the model opens its own.
@@ -44,6 +54,9 @@ impl Variant {
     pub fn write(&self, req: &ChatRequest) -> Result<Pieces, String> {
         if req.messages.iter().any(|m| !m.images.is_empty()) {
             return Err("pictures are not served for this model".into());
+        }
+        if *self == Self::V2 {
+            return self.write_v2(req);
         }
         let mut p = Pieces::new();
         if !req.tools.is_empty() {
@@ -93,6 +106,79 @@ impl Variant {
         Ok(p)
     }
 
+    /// [`Variant::write`] of V2-Flash's template. It thinks only where asked.
+    fn write_v2(&self, req: &ChatRequest) -> Result<Pieces, String> {
+        let mut p = Pieces::new();
+        let (system, turns) = match req.messages.split_first() {
+            Some((first, rest)) if first.role == Role::System => (Some(first), rest),
+            _ => (None, req.messages.as_slice()),
+        };
+        p.control(TURN).control("system\n");
+        match system {
+            Some(system) => p.data(&system.content),
+            None => p.control(V2_SYSTEM),
+        };
+        if !req.tools.is_empty() {
+            p.control(V2_TOOLS_HEAD);
+            for tool in &req.tools {
+                let tool: Value = serde_json::from_str(tool).map_err(|e| format!("a tool: {e}"))?;
+                p.control("\n").data(&coder_tool(&tool, coder_value));
+            }
+            p.control(V2_TOOLS_TAIL);
+        }
+        p.control(TURN_END).close();
+        // The reasoning kept is that of the answer under way.
+        let asked = turns.iter().rposition(|m| m.role == Role::User);
+        for (at, m) in turns.iter().enumerate() {
+            let result = |at: usize| turns.get(at).is_some_and(|m| m.role == Role::Tool);
+            if m.role == Role::Tool {
+                if at == 0 || !result(at - 1) {
+                    p.control(TURN).control("tool\n");
+                }
+                p.control("<tool_response>\n").data(&m.content);
+                p.control("\n</tool_response>\n");
+                if !result(at + 1) {
+                    p.control(TURN_END).close();
+                }
+                continue;
+            }
+            p.control(TURN).control(match m.role {
+                Role::System => "system\n",
+                Role::User => "user\n",
+                Role::Assistant | Role::Tool => "assistant\n",
+            });
+            if m.role == Role::Assistant {
+                p.control(THINK_OPEN);
+                if asked.is_none_or(|asked| at > asked) {
+                    p.data(&m.reasoning);
+                }
+                p.control(THINK_CLOSE);
+                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
+            } else {
+                p.data(&m.content);
+            }
+            for call in &m.tool_calls {
+                p.control("<tool_call>\n<function=").data(&call.name);
+                p.control(">\n");
+                for (key, value) in arguments(&call.name, &call.arguments)? {
+                    let value = match value {
+                        Value::String(text) => text,
+                        other => coder_value(&other),
+                    };
+                    p.control("<parameter=").data(&key).control(">");
+                    p.data(&value).control("</parameter>\n");
+                }
+                p.control("</function>\n</tool_call>");
+            }
+            p.control(TURN_END).close();
+        }
+        p.control(TURN).control("assistant\n");
+        if req.thinking != Thinking::Enabled {
+            p.control("<think></think>");
+        }
+        Ok(p)
+    }
+
     /// The grammar a forced call is held to: calls to the tools named.
     pub fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
         let names: Vec<String> = tools
@@ -110,10 +196,12 @@ impl Variant {
         }
         let names = names.join(" | ");
         let more = if one { "" } else { " call*" };
+        // V2-Flash writes a call over lines.
+        let line = if *self == Self::V2 { "\\n" } else { "" };
         Some(format!(
             r#"root ::= call{more}
-call ::= "<tool_call><function=" tool-name ">" parameter* "</function></tool_call>"
-parameter ::= "<parameter=" key ">" value "</parameter>"
+call ::= "<tool_call>{line}<function=" tool-name ">{line}" parameter* "</function>{line}</tool_call>"
+parameter ::= "<parameter=" key ">" value "</parameter>{line}"
 key ::= [A-Za-z0-9_.-]+
 value ::= ([^<] | "<" [^/])*
 tool-name ::= {names}"#
@@ -218,6 +306,14 @@ impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "MiMo";
     const STOPS: &'static [&'static str] = &STOPS;
 
+    fn stops(&self) -> &'static [&'static str] {
+        match self {
+            Self::V26 => &STOPS,
+            // V2-Flash's vocabulary holds no audio marker.
+            Self::V2 => &STOPS[..2],
+        }
+    }
+
     fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         Variant::stated(model, args)
     }
@@ -252,5 +348,63 @@ impl crate::tagged::Family for Variant {
 
     fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
         crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, ToolCall};
+
+    /// What V2-Flash's own template renders of a conversation under way: two
+    /// calls and their results, an earlier answer's reasoning left out.
+    #[test]
+    fn v2_flash_writes_what_its_template_renders() {
+        let tool = r#"{"type":"function","function":{"name":"look","description":" Looks. ","parameters":{"type":"object","properties":{"at":{"type":"string","description":"Where"},"n":{"type":["integer","null"],"enum":[1,2]}},"required":["at"]}}}"#;
+        let turn = |role, content: &str, reasoning: &str, calls: &[&str]| {
+            let calls = calls.iter().map(|arguments| ToolCall {
+                id: "c".into(),
+                name: "look".into(),
+                arguments: (*arguments).into(),
+            });
+            Message {
+                reasoning: reasoning.into(),
+                tool_calls: calls.collect(),
+                ..Message::text(role, content)
+            }
+        };
+        let mut req = ChatRequest::new(vec![
+            turn(Role::User, "one", "", &[]),
+            turn(Role::Assistant, "A", "old", &[]),
+            turn(Role::User, "two", "", &[]),
+            turn(
+                Role::Assistant,
+                "",
+                "why",
+                &[r#"{"at":"x","n":3}"#, r#"{"at":"y"}"#],
+            ),
+            turn(Role::Tool, "t1", "", &[]),
+            turn(Role::Tool, "t2", "", &[]),
+        ]);
+        req.tools = vec![tool.into()];
+        let model = serde_json::json!({"format": "mimo_v2"});
+        let v2 = Variant::stated(&model, &Value::Null).unwrap();
+        let wrote = |req: &ChatRequest| v2.write(req).unwrap().text();
+        let described = "<function>\n<name>look</name>\n<description>Looks.</description>\n<parameters>\n<parameter>\n<name>at</name>\n<type>string</type>\n<description>Where</description>\n</parameter>\n<parameter>\n<name>n</name>\n<type>['integer', 'null']</type>\n<enum>[1, 2]</enum>\n</parameter>\n<required>[\"at\"]</required>\n</parameters>\n</function>";
+        let turns = "<|im_end|><|im_start|>user\none<|im_end|><|im_start|>assistant\n<think></think>A<|im_end|><|im_start|>user\ntwo<|im_end|><|im_start|>assistant\n<think>why</think><tool_call>\n<function=look>\n<parameter=at>x</parameter>\n<parameter=n>3</parameter>\n</function>\n</tool_call><tool_call>\n<function=look>\n<parameter=at>y</parameter>\n</function>\n</tool_call><|im_end|><|im_start|>tool\n<tool_response>\nt1\n</tool_response>\n<tool_response>\nt2\n</tool_response>\n<|im_end|><|im_start|>assistant\n<think></think>";
+        assert_eq!(
+            wrote(&req),
+            format!(
+                "<|im_start|>system\n{V2_SYSTEM}{V2_TOOLS_HEAD}\n{described}{V2_TOOLS_TAIL}{turns}"
+            )
+        );
+        req.tools.clear();
+        req.messages.truncate(1);
+        req.messages.insert(0, turn(Role::System, "S", "", &[]));
+        req.thinking = Thinking::Enabled;
+        assert_eq!(
+            wrote(&req),
+            "<|im_start|>system\nS<|im_end|><|im_start|>user\none<|im_end|><|im_start|>assistant\n"
+        );
     }
 }

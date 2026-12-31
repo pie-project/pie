@@ -522,6 +522,14 @@ pub fn line_of(
             format!("by the estimate: eff {eff:.3} at a live share of {live_share:.3}")
         }
         TopWhy::OnlyFeasible => "as the one feasible rung".to_string(),
+        TopWhy::Unweighed => {
+            return format!(
+                "top rung {top} as the widest that leaves one working set, no rate weighing the \
+                 rungs; span {} MiB of {:.1} GiB live",
+                span >> 20,
+                live as f64 / f64::from(1u32 << 30)
+            );
+        }
     };
     let gib = live as f64 / f64::from(1u32 << 30);
     match measured_line(tuned) {

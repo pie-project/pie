@@ -3,11 +3,11 @@
 //! go to, the release's own where the request brings none; then the turns, as
 //! 1.5's are framed.
 
-use super::{BOS, EOM, EOT, MESSAGE, START, instructions, tool_name};
+use super::{BOS, EOM, EOT, GLIMMER15, MESSAGE, Media, START, instructions, tool_name};
 use crate::tools::xml::{arguments, tojson};
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
-use inferlet::pieces::{Pieces, Span};
+use inferlet::pieces::Pieces;
 use serde_json::Value;
 
 const SYSTEM: &str = "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
@@ -27,7 +27,7 @@ to=example_tool_name.example_function_name\n\n\
 </atem:invoke>\n</atem:function_calls>";
 
 /// The conversation and the cue, as [`super::write`] writes 1.5's.
-pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces, String> {
+pub fn write(req: &ChatRequest, time: u64, media: &Media) -> Result<Pieces, String> {
     let system = System::of(req)?;
     let mut p = Pieces::new();
     p.control(BOS);
@@ -40,17 +40,16 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
         system.close(&mut p, "");
     }
     for (at, m) in req.messages.iter().enumerate() {
-        let spans = spans.get(at);
         match m.role {
             Role::System => {
-                let text = instructions(&m.content);
+                let text = instructions(GLIMMER15.esc(&m.content));
                 p.control(START).control("system").control(MESSAGE);
                 p.data(&text);
                 system.close(&mut p, &text);
             }
             Role::User => {
                 p.control(START).control("user").control(MESSAGE);
-                content(&mut p, m, spans);
+                content(&mut p, m, media, at);
                 p.control(EOT);
             }
             Role::Tool => {
@@ -58,7 +57,7 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
                 p.control(START).control("tool ").data(&name);
                 p.control(MESSAGE).control("<tool_output name=\"");
                 p.data(&name).control("\">\n");
-                content(&mut p, m, spans);
+                content(&mut p, m, media, at);
                 p.control("\n</tool_output>").control(EOT);
             }
             Role::Assistant => {
@@ -158,16 +157,18 @@ impl System {
     }
 }
 
-fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>) {
+fn content(p: &mut Pieces, m: &Message, media: &Media, at: usize) {
     for part in &m.parts {
         match part {
             Part::Text(text) => {
                 p.data(text);
             }
-            Part::Image(i) => {
-                p.span(spans.and_then(|s| s.get(*i)).cloned().unwrap_or_default());
+            Part::Said(mark, text) => {
+                p.push(*mark, text);
             }
-            Part::Audio(_) => {}
+            part => {
+                p.span(media.span(at, part).unwrap_or_default());
+            }
         }
     }
 }

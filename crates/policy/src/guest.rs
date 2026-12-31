@@ -1,10 +1,10 @@
-//! Pie policy guest SDK (`pie:policy@0.2.0`).
+//! Pie policy guest SDK (`pie:policy@0.7.0`).
 
 #[doc(hidden)]
 pub mod bindings {
     wit_bindgen::generate!({
         path: "wit",
-        world: "pie:policy/all@0.2.0",
+        world: "pie:policy/all@0.7.0",
         pub_export_macro: true,
         export_macro_name: "__export_policy",
         default_bindings_module: "policy::bindings",

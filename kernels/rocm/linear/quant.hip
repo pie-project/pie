@@ -4,6 +4,7 @@
 // load runs, then the MoE expert banks.
 
 #include "linear/affine.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -31,13 +32,14 @@ __device__ __forceinline__ Factor factor_bits(u32 s, u32 off) {
 // y = act · Wᵀ over an affine-quantized W for a decode's few rows,
 // streaming the codes once. The cores multiply raw codes against the
 // activation, Σ x·(c + magic), and a group folds as Σ x·w = s·Σ x·(c +
-// magic) + (o − magic·s)·Σ x. SHAPE 4 (≤ 4 rows) or 16 (≤ 64) picks the
-// core; NT x RS tiles a wavefront, a SPLIT-th of K, R pieces read by hand
+// magic) + (o − magic·s)·Σ x. SHAPE 4 or 16 picks the
+// core (`Decode::plan`); NT x RS tiles a wavefront, a SPLIT-th of K, R pieces read by hand
 // before the first is waited on (a piece past K rereads and counts zero).
 template <class T, class F, int kBits, int kOffset, int kGroup, int SHAPE, int LANE, int NT, int RS, int SPLIT, int R>
-__global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
-    const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
-    const u8* __restrict__ biases, T* __restrict__ out, int m, int n, int k, const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_affine_decode_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int m, int n,
+    int k) {
     using U = Unpack<T, kBits>;
     constexpr int kSlots = kWave / SHAPE;     // lane groups along k
     constexpr int kBytes = LANE * kBits / 8;  // codes a lane reads a piece
@@ -53,7 +55,7 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
                   "a product's codes are whole 4-code steps of one group");
     static_assert(R >= 1 && R <= 4 && R * kReads < 64, "a round's reads fit the count");
 
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+    const int rows = static_cast<int>(live.rows(m));
     const int r0 = blockIdx.y * SHAPE * RS;
     if (r0 >= rows) return;
     const AffinePlanes planes{codes, scales, biases};
@@ -131,13 +133,13 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
     };
 
     auto multiply = [&](Piece& at, int r) {
-        const bool live = r < mine && first(r) < k;
+        const bool lands = r < mine && first(r) < k;
         u32 x[RS][LANE / 2];
 #pragma unroll
         for (int rs = 0; rs < RS; ++rs)
 #pragma unroll
             for (int i = 0; i < LANE / 2; ++i)
-                x[rs][i] = live ? at.x[rs][i / (kXBytes / 4)][i % (kXBytes / 4)] : 0u;
+                x[rs][i] = lands ? at.x[rs][i / (kXBytes / 4)][i % (kXBytes / 4)] : 0u;
         mfma_cd d[NT][RS], sx[RS];
 #pragma unroll
         for (int rs = 0; rs < RS; ++rs) {
@@ -234,6 +236,14 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
     }
 }
 
+template <class T, class F, int kBits, int kOffset, int kGroup, int SHAPE, int LANE, int NT, int RS, int SPLIT, int R>
+__global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, int m, int n, int k, FireWindow win) {
+    windowed<&matmul_affine_decode_rows<T, F, kBits, kOffset, kGroup, SHAPE, LANE, NT, RS, SPLIT, R>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), m, n, k);
+}
+
 // The decode form for up to eight rows on the 4x4x4 core, persistent over
 // tiles of 4·NT weight rows: wavefront w owns pieces w + SPLIT·i, so the
 // block reads whole rows, and holds the activation as `Quads`-order
@@ -242,10 +252,10 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_decode(
 // LDS. K is whole pieces.
 template <class T, class F, int kBits, int kOffset, int kGroup, int LANE, int NT, int RS, int E, int P, int SPLIT,
           int D>
-__global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_stream(
-    const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
-    const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ slices, int m, int n, int k,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_affine_stream_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out,
+    float* __restrict__ slices, int m, int n, int k) {
     using Q = Quads<T, kBits>;
     constexpr int kBytes = LANE * kBits / 8;  // code bytes a lane reads a piece
     constexpr int kWords = kBytes / 4;
@@ -263,7 +273,7 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_stream(
     static_assert(kScaleWords >= 1 && kRows * kScaleWords <= kWave, "a piece's scales are a word a lane");
     static_assert(!kOffsets || (kOffWords >= 1 && kRows * kOffWords <= kWave), "a piece's offsets are a word a lane");
 
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+    const int rows = static_cast<int>(live.rows(m));
     if (rows <= 0) return;
     const AffinePlanes planes{codes, scales, biases};
     const int l = lane(), j = l % 4, b = l / 4;
@@ -505,16 +515,26 @@ __global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_stream(
         if (i + D + d < count) land(ring[d], tile(i + D + d), (i + D + d) & 1);
 }
 
+template <class T, class F, int kBits, int kOffset, int kGroup, int LANE, int NT, int RS, int E, int P, int SPLIT,
+          int D>
+__global__ __launch_bounds__(kWave* SPLIT) void matmul_affine_stream(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ slices, int m,
+        int n, int k, FireWindow win) {
+    windowed<&matmul_affine_stream_rows<T, F, kBits, kOffset, kGroup, LANE, NT, RS, E, P, SPLIT, D>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), slices, m, n, k);
+}
+
 // The affine GEMM, a few rows past a decode to a prefill: four wavefronts
 // land a BM x BN tile, the codes kept packed in LDS until the core takes
 // them raw (as B; a product never mixes two groups), the activation
 // shuffled into `Quads` order, the next stage in flight. A short grid
 // slices K into partials `affine_gemm_finalize` sums in order.
 template <class T, class F, int kBits, int kOffset, int kGroup, int KS, int WM, int RS, int NT, int DEPTH>
-__global__ __launch_bounds__(4 * kWave) void matmul_affine_tile(
-    const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
-    const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ part, int per, int m, int n, int k,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_affine_tile_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out,
+    float* __restrict__ part, int per, int m, int n, int k) {
     using Q = Quads<T, kBits>;
     constexpr int kThreads = 4 * kWave;
     constexpr int WN = 4 / WM;
@@ -550,7 +570,7 @@ __global__ __launch_bounds__(4 * kWave) void matmul_affine_tile(
     __shared__ __align__(16) u8 fo[kOffsets ? BN * kGroups * kOffBytes : 4];
     __shared__ __align__(16) float sxs[kGroups][BM];
 
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+    const int rows = static_cast<int>(live.rows(m));
     const int m0 = blockIdx.x * BM;
     if (m0 >= rows) return;
     const AffinePlanes planes{codes, scales, biases};
@@ -812,6 +832,15 @@ __global__ __launch_bounds__(4 * kWave) void matmul_affine_tile(
         }
 }
 
+template <class T, class F, int kBits, int kOffset, int kGroup, int KS, int WM, int RS, int NT, int DEPTH>
+__global__ __launch_bounds__(4 * kWave) void matmul_affine_tile(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ part, int per,
+        int m, int n, int k, FireWindow win) {
+    windowed<&matmul_affine_tile_rows<T, F, kBits, kOffset, kGroup, KS, WM, RS, NT, DEPTH>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), part, per, m, n, k);
+}
+
 // The prefill arm: a 64-code stage of 128 weight rows, two threads a row,
 // each decoding 32 codes into the tile.
 template <class T, class F, int kBits, int kOffset, int kGroup>
@@ -868,14 +897,23 @@ struct AffineRows {
 // y = act · Wᵀ over an affine-quantized W, BM activation rows a block.
 // K is a whole number of 64-code stages.
 template <class T, class F, int kBits, int kOffset, int kGroup, int BM>
-__global__ __launch_bounds__(kGemmThreads) void matmul_affine_gemm(
-    const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
-    const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ part, int per, int m, int n, int k,
-    const u32* __restrict__ win) {
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+__device__ __forceinline__ void matmul_affine_gemm_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out,
+    float* __restrict__ part, int per, int m, int n, int k) {
+    const int rows = static_cast<int>(live.rows(m));
     if (static_cast<int>(blockIdx.x) * BM >= rows) return;
     AffineRows<T, F, kBits, kOffset, kGroup> stage(AffinePlanes{codes, scales, biases}, n, k);
     affine_gemm<T, BM>(act, out, part, per, rows, n, k, stage);
+}
+
+template <class T, class F, int kBits, int kOffset, int kGroup, int BM>
+__global__ __launch_bounds__(kGemmThreads) void matmul_affine_gemm(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, float* __restrict__ part, int per,
+        int m, int n, int k, FireWindow win) {
+    windowed<&matmul_affine_gemm_rows<T, F, kBits, kOffset, kGroup, BM>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), part, per, m, n, k);
 }
 
 // The plane decoded to bf16, one thread a 32-bit code word, as the dense
@@ -902,9 +940,18 @@ __global__ void dequant_affine(const u8* __restrict__ codes, const u8* __restric
 // --------------------------------------------------------------- casts --
 
 template <class T>
-__global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, usize n) {
+__device__ __forceinline__ void cast_f32_to_rows(Live live, const float* __restrict__ src,
+                                                 T* __restrict__ dst, usize n, int width) {
     const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = from_f32<T>(src[i]);
+    if (i >= n || live.past<usize>(i, width)) return;
+    dst[i] = from_f32<T>(src[i]);
+}
+
+// `width` the elements a stated row takes.
+template <class T>
+__global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, usize n, int width,
+                            FireWindow win) {
+    windowed<&cast_f32_to_rows<T>>(win, by_rows(src, width), by_rows(dst, width), n, width);
 }
 
 template <class Src, class Dst>
@@ -1058,22 +1105,28 @@ __global__ __launch_bounds__(kOrderThreads) void moe_route_order(const i32* __re
 // A prefill's routes bucketed a kOrderSpan span a block (256 threads,
 // dynamic LDS of num_experts + 1 ints): hist[span][e] counts the span's
 // routes of expert e (e = num_experts: no expert's).
-__global__ __launch_bounds__(256) void moe_route_span_count(const i32* __restrict__ routes, i32* __restrict__ hist,
-                                                           int top_k, int route_count, int num_experts,
-                                                           const u32* __restrict__ win) {
+__device__ __forceinline__ void moe_route_span_count_rows(
+    Live live, const i32* __restrict__ routes, i32* __restrict__ hist, int top_k, int route_count,
+    int num_experts) {
     extern __shared__ i32 span_smem[];
     const int tid = threadIdx.x;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]) * top_k, route_count) : route_count;
-    const int base = win != nullptr ? static_cast<int>(win[1]) * top_k : 0;
+    const int lands = static_cast<int>(live.rows(route_count, top_k));
     for (int e = tid; e <= num_experts; e += 256) span_smem[e] = 0;
     __syncthreads();
-    const int end = min(live, static_cast<int>(blockIdx.x + 1) * kOrderSpan);
+    const int end = min(lands, static_cast<int>(blockIdx.x + 1) * kOrderSpan);
     for (int r = blockIdx.x * kOrderSpan + tid; r < end; r += 256) {
-        const int e = routes[base + r];
+        const int e = routes[r];
         atomicAdd(span_smem + (e < 0 || e >= num_experts ? num_experts : e), 1);
     }
     __syncthreads();
     for (int e = tid; e <= num_experts; e += 256) hist[blockIdx.x * (num_experts + 1) + e] = span_smem[e];
+}
+
+__global__ __launch_bounds__(256) void moe_route_span_count(
+        const i32* __restrict__ routes, i32* __restrict__ hist, int top_k, int route_count,
+        int num_experts, FireWindow win) {
+    windowed<&moe_route_span_count_rows>(
+        win, by_rows(routes, top_k), hist, top_k, route_count, num_experts);
 }
 
 // The span's routes to where moe_route_order (over `hist`) started them.
@@ -1098,16 +1151,14 @@ __global__ __launch_bounds__(256) void moe_route_span_scatter(const i32* __restr
 // route a block row (grid (routes, ⌈n / (4·R)⌉), 256 threads). A dead route
 // (expert < 0) lands zeros.
 template <class C, class T, class F>
-__device__ __forceinline__ void select_stream(const T* __restrict__ act, const i32* __restrict__ routes,
+__device__ __forceinline__ void select_stream(Live live, const T* __restrict__ act, const i32* __restrict__ routes,
                                               T* __restrict__ out, int top_k, int act_div, int n, int k,
-                                              int rows_per_wave, const u32* __restrict__ win,
-                                              unsigned int* __restrict__ expert_hits, F&& planes) {
+                                              int rows_per_wave, unsigned int* __restrict__ expert_hits, F&& planes) {
     extern __shared__ __align__(16) unsigned char stream_smem[];
     const int route = blockIdx.x;
-    if (win != nullptr && route >= static_cast<int>(win[0]) * top_k) return;
-    const long long plane_route = win != nullptr ? route + static_cast<long long>(win[1]) * top_k : route;
-    const int expert = routes[plane_route];
-    T* y = out + plane_route * n;
+    if (live.past(route, top_k)) return;
+    const int expert = routes[route];
+    T* y = out + static_cast<long long>(route) * n;
     if (expert < 0) {
         stream_zero(y, n, rows_per_wave);
         return;
@@ -1115,17 +1166,17 @@ __device__ __forceinline__ void select_stream(const T* __restrict__ act, const i
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, 1u);
     const T* bias = nullptr;
     const typename C::Planes p = planes(expert, bias);
-    stream_rows<C, T>(p, act + plane_route / act_div * k, y, bias, n, k, rows_per_wave, stream_smem);
+    stream_rows<C, T>(p, act + static_cast<long long>(route / act_div) * k, y, bias, n, k, rows_per_wave, stream_smem);
 }
 
 template <class T>
-__global__ __launch_bounds__(256) void moe_matmul_select_mxfp4(
-    const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
-    const u8* __restrict__ scales, const T* __restrict__ bias, T* __restrict__ out, int top_k, int act_div, int n,
-    int k, int rows_per_wave, const u32* __restrict__ win, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits) {
+__device__ __forceinline__ void moe_matmul_select_mxfp4_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes,
+    const u8* __restrict__ codes, const u8* __restrict__ scales, const T* __restrict__ bias,
+    T* __restrict__ out, int top_k, int act_div, int n, int k, int rows_per_wave,
+    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
     select_stream<StreamMxfp4<T>, T>(
-        act, routes, out, top_k, act_div, n, k, rows_per_wave, win, expert_hits,
+        live, act, routes, out, top_k, act_div, n, k, rows_per_wave, expert_hits,
         [&](int e, const T*& b) {
             const long long rows = 1LL * n;
             if (bias != nullptr) b = expert_plane(bias, rows, expert_table, 3, 2, e);
@@ -1134,14 +1185,26 @@ __global__ __launch_bounds__(256) void moe_matmul_select_mxfp4(
         });
 }
 
+template <class T>
+__global__ __launch_bounds__(256) void moe_matmul_select_mxfp4(
+        const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+        const u8* __restrict__ scales, const T* __restrict__ bias, T* __restrict__ out, int top_k,
+        int act_div, int n, int k, int rows_per_wave, FireWindow win,
+        const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_matmul_select_mxfp4_rows<T>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales,
+        bias, by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, rows_per_wave, expert_table,
+        expert_hits);
+}
+
 template <class T, int BITS, int GROUP>
-__global__ __launch_bounds__(256) void moe_matmul_select_mlxu4(
-    const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
-    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int top_k, int act_div, int n,
-    int k, int rows_per_wave, const u32* __restrict__ win, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits) {
+__device__ __forceinline__ void moe_matmul_select_mlxu4_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes,
+    const u8* __restrict__ codes, const u8* __restrict__ scales, const u8* __restrict__ biases,
+    T* __restrict__ out, int top_k, int act_div, int n, int k, int rows_per_wave,
+    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
     using C = StreamAffine<T, BITS, GROUP>;
-    select_stream<C, T>(act, routes, out, top_k, act_div, n, k, rows_per_wave, win, expert_hits,
+    select_stream<C, T>(live, act, routes, out, top_k, act_div, n, k, rows_per_wave, expert_hits,
                         [&](int e, const T*&) {
                             const long long rows = 1LL * n;
                             const long long factors = rows * (k / GROUP);
@@ -1151,6 +1214,18 @@ __global__ __launch_bounds__(256) void moe_matmul_select_mlxu4(
                                 expert_plane(reinterpret_cast<const bf16*>(scales), factors, expert_table, 3, 1, e),
                                 expert_plane(reinterpret_cast<const bf16*>(biases), factors, expert_table, 3, 2, e)};
                         });
+}
+
+template <class T, int BITS, int GROUP>
+__global__ __launch_bounds__(256) void moe_matmul_select_mlxu4(
+        const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+        const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out,
+        int top_k, int act_div, int n, int k, int rows_per_wave, FireWindow win,
+        const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_matmul_select_mlxu4_rows<T, BITS, GROUP>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales,
+        biases, by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, rows_per_wave, expert_table,
+        expert_hits);
 }
 
 // The grouped legs on the matrix core (bf16): one work item of up to MT
@@ -1302,6 +1377,127 @@ __device__ __forceinline__ void grouped_simt(const T* __restrict__ act, const i3
     }
 }
 
+// Eight decoded weights at column kk of row `row` of an mxfp4 expert.
+struct Fp4Row {
+    const u32* codes;
+    const u8* scales;
+    int k;
+    __device__ __forceinline__ void operator()(int row, int kk, float* w) const {
+        const float sc = mxfp4_scale(scales[static_cast<long long>(row) * (k / 32) + kk / 32]);
+        const u32 word = codes[static_cast<long long>(row) * (k / 8) + kk / 8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = kFp4Values[(word >> (4 * j)) & 15u] * sc;
+    }
+};
+
+__device__ __forceinline__ Fp4Row fp4_row(const u8* codes, const u8* scales, int n, int k, const u64* table,
+                                          int expert) {
+    const long long rows = 1LL * n;
+    return {reinterpret_cast<const u32*>(expert_plane(codes, rows * (k / 2), table, 3, 0, expert)),
+            expert_plane(scales, rows * (k / 32), table, 3, 1, expert), k};
+}
+
+// The same of an affine expert.
+template <int BITS, int GROUP>
+struct AffineRow {
+    const u32* codes;
+    const bf16* scales;
+    const bf16* biases;
+    int k;
+    __device__ __forceinline__ void operator()(int row, int kk, float* w) const {
+        const long long f = static_cast<long long>(row) * (k / GROUP) + kk / GROUP;
+        const float sv = to_f32(scales[f]), bv = to_f32(biases[f]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const long long bit = (static_cast<long long>(row) * k + kk + j) * BITS;
+            const u32 code = (codes[bit / 32] >> (bit % 32)) & ((1u << BITS) - 1u);
+            w[j] = fmaf(static_cast<float>(code), sv, bv);
+        }
+    }
+};
+
+template <int BITS, int GROUP>
+__device__ __forceinline__ AffineRow<BITS, GROUP> affine_row(const u8* codes, const u8* scales, const u8* biases,
+                                                             int n, int k, const u64* table, int expert) {
+    const long long rows = 1LL * n, factors = rows * (k / GROUP);
+    return {expert_plane(reinterpret_cast<const u32*>(codes), rows * (k * BITS / 32), table, 3, 0, expert),
+            expert_plane(reinterpret_cast<const bf16*>(scales), factors, table, 3, 1, expert),
+            expert_plane(reinterpret_cast<const bf16*>(biases), factors, table, 3, 2, expert), k};
+}
+
+// The decode legs for the f32 rows no matrix core multiplies: a route a
+// block row, a weight row a wave (grid (routes, ⌈n / 4⌉), 256 threads). A
+// dead route lands zeros.
+template <class T, class P>
+__device__ __forceinline__ void select_plain(Live live, const T* __restrict__ act, const i32* __restrict__ routes,
+                                             T* __restrict__ out, int top_k, int act_div, int n, int k,
+                                             unsigned int* __restrict__ expert_hits, P&& planes) {
+    const long long route = blockIdx.x;
+    if (live.past<long long>(route, top_k)) return;
+    const int row = blockIdx.y * (blockDim.x / kWave) + threadIdx.x / kWave, l = lane();
+    if (row >= n) return;
+    const int expert = routes[route];
+    T* y = out + route * n + row;
+    if (expert < 0) {
+        if (l == 0) *y = from_f32<T>(0.f);
+        return;
+    }
+    if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, 1u);
+    const T* bias = nullptr;
+    const auto decode = planes(expert, bias);
+    const T* x = act + route / act_div * k;
+    float acc = 0.f;
+    for (int kk = 8 * l; kk < k; kk += 8 * kWave) {
+        float w[8];
+        decode(row, kk, w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc = fmaf(w[j], to_f32(x[kk + j]), acc);
+    }
+    acc = wave_sum(acc);
+    if (l == 0) *y = from_f32<T>(acc + (bias != nullptr ? to_f32(bias[row]) : 0.f));
+}
+
+template <class T>
+__device__ __forceinline__ void moe_matmul_select_mxfp4_plain_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const T* __restrict__ bias, T* __restrict__ out, int top_k, int act_div, int n,
+    int k, const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    select_plain<T>(live, act, routes, out, top_k, act_div, n, k, expert_hits, [&](int e, const T*& b) {
+        if (bias != nullptr) b = expert_plane(bias, 1LL * n, expert_table, 3, 2, e);
+        return fp4_row(codes, scales, n, k, expert_table, e);
+    });
+}
+
+template <class T>
+__global__ __launch_bounds__(256) void moe_matmul_select_mxfp4_plain(
+    const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const T* __restrict__ bias, T* __restrict__ out, int top_k, int act_div, int n,
+    int k, FireWindow win, const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_matmul_select_mxfp4_plain_rows<T>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales, bias,
+        by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, expert_table, expert_hits);
+}
+
+template <class T, int BITS, int GROUP>
+__device__ __forceinline__ void moe_matmul_select_mlxu4_plain_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int top_k, int act_div, int n,
+    int k, const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    select_plain<T>(live, act, routes, out, top_k, act_div, n, k, expert_hits, [&](int e, const T*&) {
+        return affine_row<BITS, GROUP>(codes, scales, biases, n, k, expert_table, e);
+    });
+}
+
+template <class T, int BITS, int GROUP>
+__global__ __launch_bounds__(256) void moe_matmul_select_mlxu4_plain(
+    const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int top_k, int act_div, int n,
+    int k, FireWindow win, const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_matmul_select_mlxu4_plain_rows<T, BITS, GROUP>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales, biases,
+        by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, expert_table, expert_hits);
+}
+
 template <class T>
 __global__ __launch_bounds__(256) void moe_matmul_select_mxfp4_grouped(
     const T* __restrict__ act, const i32* __restrict__ order, const i32* __restrict__ offsets,
@@ -1313,18 +1509,9 @@ __global__ __launch_bounds__(256) void moe_matmul_select_mxfp4_grouped(
     const int begin = offsets[expert], end = offsets[expert + 1];
     if (begin >= end) return;
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, static_cast<unsigned>(end - begin));
-    const long long rows = 1LL * n;
-    const u32* w32 = reinterpret_cast<const u32*>(expert_plane(codes, rows * (k / 2), expert_table, 3, 0, expert));
-    const u8* s8 = expert_plane(scales, rows * (k / 32), expert_table, 3, 1, expert);
     grouped_simt<T>(act, order, begin, end,
-                    bias != nullptr ? expert_plane(bias, rows, expert_table, 3, 2, expert) : nullptr, out, act_div, n,
-                    k,
-                    [&](int row, int kk, float* w) {
-                        const float sc = mxfp4_scale(s8[static_cast<long long>(row) * (k / 32) + kk / 32]);
-                        const u32 word = w32[static_cast<long long>(row) * (k / 8) + kk / 8];
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) w[j] = kFp4Values[(word >> (4 * j)) & 15u] * sc;
-                    });
+                    bias != nullptr ? expert_plane(bias, 1LL * n, expert_table, 3, 2, expert) : nullptr, out, act_div,
+                    n, k, fp4_row(codes, scales, n, k, expert_table, expert));
 }
 
 template <class T, int BITS, int GROUP>
@@ -1338,22 +1525,8 @@ __global__ __launch_bounds__(256) void moe_matmul_select_mlxu4_grouped(
     const int begin = offsets[expert], end = offsets[expert + 1];
     if (begin >= end) return;
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, static_cast<unsigned>(end - begin));
-    const long long rows = 1LL * n;
-    const long long factors = rows * (k / GROUP);
-    const u32* w32 =
-        expert_plane(reinterpret_cast<const u32*>(codes), rows * (k * BITS / 32), expert_table, 3, 0, expert);
-    const bf16* s16 = expert_plane(reinterpret_cast<const bf16*>(scales), factors, expert_table, 3, 1, expert);
-    const bf16* b16 = expert_plane(reinterpret_cast<const bf16*>(biases), factors, expert_table, 3, 2, expert);
-    grouped_simt<T>(act, order, begin, end, nullptr, out, act_div, n, k, [&](int row, int kk, float* w) {
-        const long long f = static_cast<long long>(row) * (k / GROUP) + kk / GROUP;
-        const float sv = to_f32(s16[f]), bv = to_f32(b16[f]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const long long bit = (static_cast<long long>(row) * k + kk + j) * BITS;
-            const u32 code = (w32[bit / 32] >> (bit % 32)) & ((1u << BITS) - 1u);
-            w[j] = fmaf(static_cast<float>(code), sv, bv);
-        }
-    });
+    grouped_simt<T>(act, order, begin, end, nullptr, out, act_div, n, k,
+                    affine_row<BITS, GROUP>(codes, scales, biases, n, k, expert_table, expert));
 }
 
 }  // namespace pie::linear

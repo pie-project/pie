@@ -19,8 +19,6 @@ pub trait Sink {
 
     fn cond_end(&mut self);
 
-    fn tail(&mut self, _in_tail: bool) {}
-
     fn fork(&mut self, event: EventId);
 
     fn join(&mut self, event: EventId);
@@ -44,7 +42,6 @@ impl Sink for EagerSink {
 pub struct At {
     pub region: Cell<u32>,
     pub run: Cell<u32>,
-    pub tail: Cell<bool>,
 }
 
 impl At {
@@ -82,10 +79,6 @@ impl Sink for Cursor<'_> {
 
     fn run(&mut self, run: u32, _runs: u32) {
         self.place.run.set(run);
-        self.place.tail.set(false);
-    }
-    fn tail(&mut self, in_tail: bool) {
-        self.place.tail.set(in_tail);
     }
     fn cond_begin(&mut self, _lowering: &Lowering) {}
     fn cond_arm(&mut self, _arm: u8) {}

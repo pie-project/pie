@@ -8,6 +8,7 @@ use dtype::Dtype;
 use super::{clips_of, even_row, row_grid};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse};
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::Tensor;
 
 const GROUP_NORM: &str = "conv/group_norm.slang";
@@ -30,7 +31,9 @@ pub fn scratch_floats(clips: u32, groups: u32) -> u64 {
 /// `y` the group norm of `x` (both bf16 `[rows, channels]`) over each clip
 /// of `grid`, by `groups` channel groups, then `weight` and `bias` (f32 a
 /// channel) and, with `silu`, a SiLU. `partials` and `stats` are the
-/// scratch planes `scratch_floats` sizes. `base`: `x`'s row 0 in `grid`'s fire-wide rows.
+/// scratch planes `scratch_floats` sizes. `x`, `y` and `grid` are bound whole:
+/// `window` their rows this norm lands, `clips` the grid's it reads, and
+/// `base` the window's first row in `grid`'s fire-wide rows.
 #[allow(clippy::too_many_arguments)]
 pub fn group_norm(
     ctx: &Ctx<'_>,
@@ -45,6 +48,8 @@ pub fn group_norm(
     stats: Tensor,
     y: Tensor,
     base: u32,
+    window: RowSpan,
+    clips: RowSpan,
 ) -> Result<(), Error> {
     if x.dtype != Dtype::Bf16 || y.dtype != Dtype::Bf16 {
         return Err(Error::DtypeUnsupported {
@@ -52,7 +57,8 @@ pub fn group_norm(
             dtype: x.dtype,
         });
     }
-    let clips = clips_of(OP, grid)?;
+    clips_of(OP, grid)?;
+    let (clip0, clips) = (clips.row0, nonzero(OP, "clips", clips.rows)?);
     let channels = nonzero(OP, "channels", x.width)?;
     even_row(OP, "channel row", channels)?;
     let groups = nonzero(OP, "groups", groups)?;
@@ -83,7 +89,7 @@ pub fn group_norm(
             ),
         ));
     }
-    if x.rows == 0 {
+    if window.rows == 0 {
         return Ok(());
     }
 
@@ -100,6 +106,8 @@ pub fn group_norm(
             groups.arg(),
             SPLITS.arg(),
             base.arg(),
+            window.row0.arg(),
+            clip0.arg(),
         ],
     )?;
     ctx.fire(
@@ -113,7 +121,7 @@ pub fn group_norm(
             eps.arg(),
         ],
     )?;
-    let (apply, span) = row_grid(channels / 2, x.rows, 256);
+    let (apply, span) = row_grid(channels / 2, window.rows, 256);
     ctx.fire(
         Fire::at(GROUP_NORM, "conv_group_norm_apply_bf16").apply(apply),
         &[
@@ -127,9 +135,11 @@ pub fn group_norm(
             groups.arg(),
             clips.arg(),
             u32::from(silu).arg(),
-            x.rows.arg(),
+            window.rows.arg(),
             span.arg(),
             base.arg(),
+            window.row0.arg(),
+            clip0.arg(),
         ],
     )
 }

@@ -39,7 +39,7 @@ impl Taps {
         }
     }
 
-    /// In the prefill's epilogue: its bf16 `logits` `[v]`, and the top `b`
+    /// In the prefill's epilogue: its `logits` `[v]`, and the top `b`
     /// log-probabilities `s` at `i`.
     pub(crate) fn put_prefill(&self, logits: &Tensor, s: &Tensor, i: &Tensor, b: u32) {
         self.greedy.put(reshape(reduce_argmax(logits), [1]));
@@ -51,7 +51,7 @@ impl Taps {
         ));
     }
 
-    /// In a decode fire's epilogue: its bf16 `logits` `[b, v]`, their
+    /// In a decode fire's epilogue: its `logits` `[b, v]`, their
     /// log-softmax `lsm`, the picks `i` (flat over `b * v`) and their
     /// `parent` rows. At `beams == 1` the raw-logit argmax must equal the
     /// pick every step.
@@ -84,8 +84,6 @@ pub(crate) struct Record {
     /// Each lane's own candidates along its ancestry (log-probability,
     /// target logit, largest logit).
     record: [Vec<Vec<f32>>; 3],
-    /// The best score each decode fire took its candidates relative to.
-    bests: Vec<f32>,
     /// Each decode fire's picks (tokens, parents), from which the beam's own
     /// fires are replayed ([`replay_beam`]).
     trail: Vec<(Vec<i32>, Vec<u32>)>,
@@ -111,7 +109,6 @@ impl Record {
             greedy_mismatches: usize::from(first.first() != greedy.first()),
             scored: scores.iter().map(|&s| vec![s]).collect(),
             record,
-            bests: vec![0.0],
             trail: Vec::new(),
         })
     }
@@ -125,7 +122,6 @@ impl Record {
         parents: &[u32],
         scores: &[f32],
     ) -> Result<()> {
-        let carried_best = best_of(self.scored.iter().filter_map(|lane| lane.last().copied()));
         let greedy = taps.greedy.take_host::<Vec<i32>>().await?;
         self.trail.push((picked.to_vec(), parents.to_vec()));
         for (slot, channel) in self
@@ -136,7 +132,6 @@ impl Record {
             let got = channel.take_host::<Vec<f32>>().await?;
             *slot = advance(slot, &got, parents)?;
         }
-        self.bests.push(carried_best);
         self.greedy_mismatches += picked.iter().zip(&greedy).filter(|(p, g)| p != g).count();
         self.scored = advance(&self.scored, scores, parents)?;
         Ok(())
@@ -150,10 +145,6 @@ pub(crate) fn best(scores: &[f32]) -> usize {
         .enumerate()
         .max_by(|(_, a), (_, x)| a.total_cmp(x))
         .map_or(0, |(index, _)| index)
-}
-
-fn best_of(scores: impl Iterator<Item = f32>) -> f32 {
-    scores.fold(f32::NEG_INFINITY, f32::max)
 }
 
 /// The search's finish (BEAM-PAGE-LISTS.md §6.6), checked: the set adopts
@@ -248,7 +239,6 @@ pub(crate) async fn check(
         greedy_mismatches,
         mut scored,
         mut record,
-        bests,
         trail,
     } = record;
     // The beam identity is only an identity at width 1; at B > 1 the top-B
@@ -307,10 +297,9 @@ pub(crate) async fn check(
         let mut bound = 0f32;
         for (at, &after) in scored[lane].iter().enumerate() {
             // Bookkeeping, exact: the step a lane's score took is the
-            // candidate its own fire computed, within that candidate's
-            // own rounding (the score relative to the best, the bf16
-            // candidate, the f32 scores either side). A score, token or
-            // parent cell read from another lane misses it.
+            // candidate its own fire computed, within the f32 scores'
+            // rounding either side. A score, token or parent cell read
+            // from another lane misses it.
             let took = finite(
                 &format!("beam {lane}'s score step at step {at}"),
                 after - before,
@@ -322,15 +311,14 @@ pub(crate) async fn check(
             let rounding = if at == 0 {
                 ulp_f32(after)
             } else {
-                let relative = before - bests[at];
-                ulp_bf16(relative) + ulp_bf16(relative + mine) + ulp_f32(after) + ulp_f32(before)
+                2.0 * (ulp_f32(after) + ulp_f32(before))
             };
             let gap = (took - mine).abs();
             closest_own = closest_own.max(gap / rounding);
             if gap > rounding {
                 return Err(format!(
                     "beam {lane} took {took:.4} at step {at}, and its own fire's candidate \
-                     {mine:.4} there: {gap:.4} apart, past its rounding {rounding:.4}; a \
+                     {mine:.4} there: {gap:.7} apart, past its rounding {rounding:.7}; a \
                      score, token or parent cell read from another lane",
                 ));
             }
@@ -460,7 +448,7 @@ async fn finish_check(
         // The head of the next-token distribution: a set that holds another
         // context moves it, though one token's log-probability may move less
         // than its room.
-        let logits = cast(reshape(intrinsics::output(0, "logits"), [v]), dtype::bf16);
+        let logits = reshape(intrinsics::output(0, "logits"), [v]);
         let (s, i) = top_k(log_softmax(&logits), FINISH_TOKENS);
         out.put(cast(&s, dtype::f32));
         next.put(cast(&i, dtype::i32));
@@ -544,8 +532,7 @@ async fn fresh_last(prompt: &[u32], hypothesis: &[u32], last: &[u32]) -> Result<
     fwd.state(&[&set], StateGeometry::folding())
         .context("bind the fresh prefill")?;
     fwd.epilogue(move || {
-        // The last row, at the sampler's bf16 grain.
-        let logits = cast(reshape(intrinsics::output(0, "logits"), [v]), dtype::bf16);
+        let logits = reshape(intrinsics::output(0, "logits"), [v]);
         let wanted = wanted.take();
         picked.put(cast(gather(&logits, &wanted), dtype::f32));
         largest.put(cast(reshape(reduce_max(&logits), [1]), dtype::f32));
@@ -634,10 +621,9 @@ struct Rescored {
 }
 
 /// The bf16 gaps one honest log-probability may sit from another of the
-/// same token at the same context: each side rounds the target logit, the
-/// log-sum-exp's leading (largest) logit and the log-probability once to
-/// bf16, half a gap each (1.5 a side, 3 for the two), and one gap more for
-/// the logits' own drift between compositions (no batch invariance).
+/// same token at the same context: a model that computes in bf16 rounds
+/// each layer's rows, and rows composed otherwise round otherwise (no batch
+/// invariance), so the logits drift. The scores add nothing: they are f32.
 const STEP_ULPS: f32 = 4.0;
 
 impl Rescored {
@@ -791,7 +777,7 @@ async fn replay(prompt: &[u32], hypothesis: &[u32]) -> Result<Vec<(f32, f32, f32
             .context("bind the replay's step")?;
         }
         fwd.epilogue(move || {
-            let logits = cast(reshape(intrinsics::output(0, "logits"), [v]), dtype::bf16);
+            let logits = reshape(intrinsics::output(0, "logits"), [v]);
             let wanted = wanted.take();
             picked.put(cast(gather(&logits, &wanted), dtype::f32));
             largest.put(cast(reshape(reduce_max(&logits), [1]), dtype::f32));
@@ -875,7 +861,7 @@ async fn replay_beam(
     fwd.state(&[&ws], StateGeometry::folding())
         .context("bind the beam replay's prefill")?;
     fwd.epilogue(move || {
-        let logits = cast(reshape(intrinsics::output(0, "logits"), [v]), dtype::bf16);
+        let logits = reshape(intrinsics::output(0, "logits"), [v]);
         let wanted = wanted.take();
         own.put(cast(gather(log_softmax(&logits), &wanted), dtype::f32));
         picked.put(cast(gather(&logits, &wanted), dtype::f32));
@@ -939,10 +925,7 @@ async fn replay_beam(
         )
         .context("bind the beam replay's fire")?;
         fwd.epilogue(move || {
-            let logits = cast(
-                reshape(intrinsics::output(0, "logits"), [b, v]),
-                dtype::bf16,
-            );
+            let logits = reshape(intrinsics::output(0, "logits"), [b, v]);
             let lsm = log_softmax(&logits);
             let flat = reshape(&logits, [b * v]);
             let wanted = wanted.take();
@@ -1028,16 +1011,13 @@ async fn teacher_forced(
         fwd.state(&bound, geometry)
             .context("bind the rescoring sets")?;
         fwd.epilogue(move || {
-            // The first copy's row, at the sampler's bf16 grain.
-            let logits = cast(
-                reshape(
-                    gather(
-                        reshape(intrinsics::output(0, "logits"), [copies, v]),
-                        iota(1),
-                    ),
-                    [v],
+            // The first copy's row.
+            let logits = reshape(
+                gather(
+                    reshape(intrinsics::output(0, "logits"), [copies, v]),
+                    iota(1),
                 ),
-                dtype::bf16,
+                [v],
             );
             let wanted = wanted.take();
             picked.put(cast(gather(&logits, &wanted), dtype::f32));

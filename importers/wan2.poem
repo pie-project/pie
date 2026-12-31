@@ -3,16 +3,59 @@
 # model's state.
 # Read against, by its config and every tensor's name and shape:
 #   t2v_1p3b  Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a
+#   i2v_a14b  Wan-AI/Wan2.2-I2V-A14B-Diffusers@596658fd
 
-load("./lib/codec.poem", "told")
-load("../models/wan2.poem", "config")
+load("./lib/codec.poem", "shared_table")
 load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "text_encoder")
 
-def checkpoints_of(c):
+# A DiT's tensors as diffusers names them, and as Wan's own code does.
+OWN = {
+    "attn1.to_q": "self_attn.q",
+    "attn1.to_k": "self_attn.k",
+    "attn1.to_v": "self_attn.v",
+    "attn1.to_out.0": "self_attn.o",
+    "attn1.norm_q": "self_attn.norm_q",
+    "attn1.norm_k": "self_attn.norm_k",
+    "attn2.to_q": "cross_attn.q",
+    "attn2.to_k": "cross_attn.k",
+    "attn2.to_v": "cross_attn.v",
+    "attn2.to_out.0": "cross_attn.o",
+    "attn2.norm_q": "cross_attn.norm_q",
+    "attn2.norm_k": "cross_attn.norm_k",
+    "norm2": "norm3",
+    "ffn.net.0.proj": "ffn.0",
+    "ffn.net.2": "ffn.2",
+    "condition_embedder.text_embedder.linear_1": "text_embedding.0",
+    "condition_embedder.text_embedder.linear_2": "text_embedding.2",
+    "condition_embedder.time_embedder.linear_1": "time_embedding.0",
+    "condition_embedder.time_embedder.linear_2": "time_embedding.2",
+    "condition_embedder.time_proj": "time_projection.1",
+    "proj_out": "head.head",
+}
 
-    def read_biased(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def own_name(name):
+    """The tensor diffusers names `name` within a DiT, as Wan's own code does."""
+    if name == "scale_shift_table":
+        return "head.modulation"
+    block, leaf = "", name
+    if name.startswith("blocks."):
+        _, l, leaf = name.split(".", 2)
+        block = "blocks.{}.".format(l)
+    if leaf == "scale_shift_table":
+        return block + "modulation"
+    for kind in [".weight", ".bias"]:
+        stem = leaf[:-len(kind)] if leaf.endswith(kind) else None
+        if stem in OWN:
+            return block + OWN[stem] + kind
+    return name
+
+def reads_of(c):
+    """How each part of a Wan pipeline is read: its `dit`, `te` and `vae`."""
+
+    def read_biased(reads, proj, n, stem):
+        reads.read(proj.w, n(stem + ".weight"))
+        reads.read(proj.bias, n(stem + ".bias"))
 
     def adaln_order(slices):
         return {
@@ -54,64 +97,66 @@ def checkpoints_of(c):
                     rows.append(ch * p * p + pw * p + ph)
         return rows
 
-    def transformer_block(reads, b, stem):
-        n = lambda s: stem + "." + s
+    def transformer_block(reads, b, n):
         table(reads, b.table, n("scale_shift_table"), 6)
 
         a = b.self_attn
-        read_biased(reads, a.q, n("attn1.to_q"))
-        read_biased(reads, a.k, n("attn1.to_k"))
-        read_biased(reads, a.v, n("attn1.to_v"))
+        read_biased(reads, a.q, n, "attn1.to_q")
+        read_biased(reads, a.k, n, "attn1.to_k")
+        read_biased(reads, a.v, n, "attn1.to_v")
         reads.read(a.norm_q.w, n("attn1.norm_q.weight"))
         reads.read(a.norm_k.w, n("attn1.norm_k.weight"))
-        read_biased(reads, a.out, n("attn1.to_out.0"))
+        read_biased(reads, a.out, n, "attn1.to_out.0")
 
         reads.read(b.norm2.w, n("norm2.weight"))
         reads.read(b.norm2.bias, n("norm2.bias"))
 
         cr = b.cross
-        read_biased(reads, cr.q, n("attn2.to_q"))
-        read_biased(reads, cr.k, n("attn2.to_k"))
-        read_biased(reads, cr.v, n("attn2.to_v"))
+        read_biased(reads, cr.q, n, "attn2.to_q")
+        read_biased(reads, cr.k, n, "attn2.to_k")
+        read_biased(reads, cr.v, n, "attn2.to_v")
         reads.read(cr.norm_q.w, n("attn2.norm_q.weight"))
         reads.read(cr.norm_k.w, n("attn2.norm_k.weight"))
-        read_biased(reads, cr.out, n("attn2.to_out.0"))
+        read_biased(reads, cr.out, n, "attn2.to_out.0")
 
-        read_biased(reads, b.ffn.up, n("ffn.net.0.proj"))
-        read_biased(reads, b.ffn.down, n("ffn.net.2"))
+        read_biased(reads, b.ffn.up, n, "ffn.net.0.proj")
+        read_biased(reads, b.ffn.down, n, "ffn.net.2")
 
-    def read_dit(reads, dit, prefix):
-        at = lambda tail: prefix + tail
-        dim = c.dim
+    def read_dit(reads, dit, prefix, clip = True, named = lambda name: name, dim = c.dim):
+        """`clip`: its head makes a clip's patches, not a sound's frames;
+        `named`: what the release calls a tensor."""
+        at = lambda tail: prefix + named(tail)
 
         transmuted(reads, dit.patch_embed.w, at("patch_embedding.weight"))
         reads.read(dit.patch_embed.bias, at("patch_embedding.bias"))
 
-        cond = lambda s: at("condition_embedder." + s)
-        read_biased(reads, dit.text_embed.linear_1, cond("text_embedder.linear_1"))
-        read_biased(reads, dit.text_embed.linear_2, cond("text_embedder.linear_2"))
-        read_biased(reads, dit.time_embed.linear_1, cond("time_embedder.linear_1"))
-        read_biased(reads, dit.time_embed.linear_2, cond("time_embedder.linear_2"))
-        l2 = cond("time_embedder.linear_2")
+        read_biased(reads, dit.text_embed.linear_1, at, "condition_embedder.text_embedder.linear_1")
+        read_biased(reads, dit.text_embed.linear_2, at, "condition_embedder.text_embedder.linear_2")
+        read_biased(reads, dit.time_embed.linear_1, at, "condition_embedder.time_embedder.linear_1")
+        read_biased(reads, dit.time_embed.linear_2, at, "condition_embedder.time_embedder.linear_2")
+        l2 = "condition_embedder.time_embedder.linear_2"
         doubled = lambda e: concat(0, [e, e])
-        reads.read_over(dit.head_proj.w, l2 + ".weight", doubled)
-        reads.read_over(dit.head_proj.bias, l2 + ".bias", doubled)
-        proj = cond("time_proj")
+        reads.read_over(dit.head_proj.w, at(l2 + ".weight"), doubled)
+        reads.read_over(dit.head_proj.bias, at(l2 + ".bias"), doubled)
+        proj = "condition_embedder.time_proj"
         swap = lambda e: reordered(e, adaln_order(6), dim)
-        reads.read_over(dit.time_proj.w, proj + ".weight", swap)
-        reads.read_over(dit.time_proj.bias, proj + ".bias", swap)
+        reads.read_over(dit.time_proj.w, at(proj + ".weight"), swap)
+        reads.read_over(dit.time_proj.bias, at(proj + ".bias"), swap)
 
         for i, b in enumerate(dit.blocks):
-            transformer_block(reads, b, at("blocks.{}".format(i)))
+            transformer_block(reads, b, lambda tail: at("blocks.{}.{}".format(i, tail)))
 
         table(reads, dit.head_table, at("scale_shift_table"), 2)
+        if not clip:
+            read_biased(reads, dit.proj_out, at, "proj_out")
+            return
         rows = head_rows(c.channels)
         reads.read_over(dit.proj_out.w, at("proj_out.weight"), lambda e: e.gather(0, rows))
         reads.read_over(dit.proj_out.bias, at("proj_out.bias"), lambda e: e.gather(0, rows))
 
     def read_text_encoder(reads, te):
         at = lambda tail: "te." + tail
-        reads.read(te.embed, at("shared.weight"))
+        reads.read(te.embed, shared_table("te."))
         for l, w in enumerate(te.layers):
             attn = lambda s: at("encoder.block.{}.layer.0.{}".format(l, s))
             ffn_k = lambda s: at("encoder.block.{}.layer.1.{}".format(l, s))
@@ -218,26 +263,52 @@ def checkpoints_of(c):
         reads.read_over(enc.quant.w, name, lambda x: x.slice(0, 0, z_ch).transmute(enc.quant.w.shape, held))
         reads.read_over(enc.quant.bias, at("quant_conv.bias"), lambda x: x.slice(0, 0, z_ch))
 
+    return struct(dit = read_dit, te = read_text_encoder, vae = read_vae)
+
+def checkpoints_of(c):
+    parts = reads_of(c)
+
     def read(reads, m, prefix):
-        read_dit(reads, m.dit, prefix)
+        parts.dit(reads, m.dit, prefix)
         if m.dit2 != None:
-            read_dit(reads, m.dit2, "dit2.")
-        read_text_encoder(reads, m.te)
-        read_vae(reads, m.vae)
+            parts.dit(reads, m.dit2, "dit2.")
+        parts.te(reads, m.te)
+        parts.vae(reads, m.vae)
 
     # Its condition embedder: any pipeline holds tensors under `dit.`.
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda checkpoint: has("dit.condition_embedder.text_embedder.linear_1.weight"),
             extra = via(lambda reads, m: read(reads, m, "dit.")),
         ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(c)
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    stored = {"te.**": text_encoder(target)}
+    # The 1.3B's denoiser takes no codes: at 4 bits it draws a lawn as woven
+    # cloth. The larger sizes take the target.
+    if c.dim == 1536:
+        stored["dit.**"] = compute(target)
+    return stored
+
+def serves(c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its maker's code decodes a frame whole (Wan-Video/Wan2.1@9737cba9
+    # wan/modules/vae.py, Wan-Video/Wan2.2@1ea34ff4 wan/modules/vae2_2.py). The
+    # tiles are diffusers', which has them where it is asked for them (0.43.0
+    # models/autoencoders/autoencoder_kl_wan.py:1080-1085, :1367-1368, :1400):
+    # 256 pixels a side, 192 apart, each blended over the 64 they overlap into
+    # those above and left of it. Wan 2.2's are blended before its patches of
+    # 2x2 pixels are unfolded (:1356-1367): two pixels a weight.
+    tiles = {"tile": 256, "stride": 192, "blend": 64}
+    if c.spatial_compression == 16:
+        tiles["blend_step"] = 2
+    return ("latent.wasm", {"decode": tiles})

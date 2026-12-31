@@ -1,6 +1,6 @@
 [package]
 name = "mimo"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The MiMo driver: MiMo-V2.6 chat, its <think> reasoning and one-line XML calls, over OpenAI, Anthropic and Gemini."
 

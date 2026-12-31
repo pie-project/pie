@@ -22,7 +22,7 @@ pub fn dyn_conv(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.dyn_conv";
-    let t = dtype_dispatch!(OP, x.data.dtype, { Bf16 => "::pie::bf16" });
+    let t = dtype_dispatch!(OP, x.data.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     if coeff.dtype != x.data.dtype || base.dtype != x.data.dtype || y.dtype != x.data.dtype {
         return Err(refuse(
             OP,

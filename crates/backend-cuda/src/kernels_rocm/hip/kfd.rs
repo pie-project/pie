@@ -196,10 +196,13 @@ pub unsafe fn warm_copies(
                 stream,
             )
         };
-        // SAFETY: as above.
-        let synced = unsafe { super::rt::hipStreamSynchronize(stream) };
-        if code != super::sys::HIP_SUCCESS || synced != super::sys::HIP_SUCCESS {
-            outcome = Err(format!("a stream's first copy answered {code} / {synced}"));
+        let landed = crate::device::silence::stream(stream.cast());
+        if code != super::sys::HIP_SUCCESS {
+            outcome = Err(format!("a stream's first copy answered {code}"));
+            break;
+        }
+        if let Err(why) = landed {
+            outcome = Err(format!("a stream's first copy did not land: {why}"));
             break;
         }
         let mut warmed = warmed_streams();
@@ -210,8 +213,10 @@ pub unsafe fn warm_copies(
                 .max(u32::try_from(warmed.live.len()).unwrap_or(u32::MAX));
         }
     }
-    // SAFETY: allocated above, freed once.
-    unsafe { super::rt::hipHostFree(host) };
+    if !crate::device::silence::standing() {
+        // SAFETY: allocated above, freed once.
+        unsafe { super::rt::hipHostFree(host) };
+    }
     outcome
 }
 

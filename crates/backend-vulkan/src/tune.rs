@@ -1,4 +1,4 @@
-//! `pie tune` on Vulkan: `kernel.qmm` and `kernel.gemm.path` are fitted to
+//! `pie-tune` on Vulkan: `kernel.qmm` and `kernel.gemm.path` are fitted to
 //! kernel benches (`qmm`, `gemm`), then they and the other decisions are
 //! searched end to end on served models.
 
@@ -23,7 +23,7 @@ const SEARCH_SKIPS: &[&str] = &[
 ];
 
 /// The facts a tuned file assumes: what a kernel's requirement reads.
-pub(crate) const ASSUME: &[&str] = &["vendor", "subgroup", "coopmat", "cores"];
+pub(crate) const ASSUME: &[&str] = &["vendor", "subgroup", "coopmat", "coopmat_bf16", "cores"];
 
 /// What a tuned overlay on `base` may assume: its target, and the facts
 /// [`ASSUME`] names as this device reports them.
@@ -108,6 +108,7 @@ fn serve(
         profile: None,
         page_size: 16,
         context: CONTEXT,
+        declared: None,
         slots,
         runahead: engine::runahead::Runahead::F1,
         device: &boot,
@@ -507,7 +508,7 @@ pub fn run(
     let provenance = [
         (
             "source",
-            format!("\"pie tune --{} on this machine\"", depth.word()),
+            format!("\"pie-tune --{} on this machine\"", depth.word()),
         ),
         ("measured", format!("[{}]", tuned_ids.join(", "))),
         ("from", format!("\"{}\"", report.used)),
@@ -551,7 +552,8 @@ mod tests {
                 .word("vendor", "nvidia")
                 .int("subgroup", 32)
                 .int("cores", 142)
-                .flag("coopmat", coopmat);
+                .flag("coopmat", coopmat)
+                .flag("coopmat_bf16", coopmat);
             let (base, _) = crate::chip::resolve_facts("Test GPU", &facts, None);
             let knobs = search::knobs(&base, SEARCH_SKIPS, "");
             let ids: Vec<&str> = knobs.iter().map(|k| k.id).collect();

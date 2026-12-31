@@ -90,6 +90,7 @@ fn the_compressed_pool_answers_the_reference() {
                     i32t(bp, n),
                     i32t(br, n),
                     i32t(bro, n),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(i32t(bro, n)),
                 )
             });
         } else {
@@ -103,6 +104,7 @@ fn the_compressed_pool_answers_the_reference() {
                     i32t(bp, n),
                     i32t(br, n),
                     i32t(bro, n),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(i32t(bro, n)),
                 )
             });
         }
@@ -162,6 +164,7 @@ fn the_compressed_pool_answers_the_reference() {
                     HD as u32,
                     RATIO as u32,
                     state_of(o[0].0),
+                    backend_gpu::kernels_slang::attn::kv_append::Rows::whole(bt(kv, 3, width)),
                 )
             })
         },
@@ -227,6 +230,7 @@ fn the_compressed_pool_answers_the_reference() {
                         state_of(state),
                         apet,
                         bt(o[0].0, 3, HD),
+                        backend_gpu::kernels_slang::ssm::RowSpan::whole(bt(o[0].0, 3, HD)),
                     )
                 })
             },
@@ -267,6 +271,7 @@ fn the_compressed_pool_answers_the_reference() {
                     HD as u32,
                     RATIO as u32,
                     bt(o[0].0, 3, HD),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(bt(o[0].0, 3, HD)),
                 )
             })
         },
@@ -295,6 +300,7 @@ fn the_compressed_pool_answers_the_reference() {
                     &pool_of(o[0].0, HD),
                     u(wp),
                     u(wo),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(bt(ent, 3, HD)),
                 )
             })
         },
@@ -394,6 +400,7 @@ fn the_compressed_pool_answers_the_reference() {
                     scale as f32,
                     ot(o[0].0),
                     lt(o[1].0),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(lt(o[1].0)),
                 )
             })
         },
@@ -420,6 +427,7 @@ fn the_compressed_pool_answers_the_reference() {
                     scale as f32,
                     ot(o[0].0),
                     lt(o[1].0),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(lt(o[1].0)),
                 )
             })
         },
@@ -470,6 +478,7 @@ fn a_packed_pool_answers_as_one_a_row_a_position() {
                 &pool,
                 table,
                 table,
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(t(entries, blocks, HD, bf)),
             )
         });
         gpu.run(|c| {
@@ -485,6 +494,7 @@ fn a_packed_pool_answers_as_one_a_row_a_position() {
                 0.125,
                 t(o, rows, heads * HD, bf),
                 t(lse, rows, heads, Dtype::F32),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(t(lse, rows, heads, Dtype::F32)),
             )
         });
         gpu.run(|c| {
@@ -502,6 +512,7 @@ fn a_packed_pool_answers_as_one_a_row_a_position() {
                 ratio,
                 false,
                 t(picked, rows, 2, int),
+                backend_gpu::kernels_slang::attn::kv_append::Rows::whole(own),
             )
         });
         answers.push([
@@ -539,8 +550,10 @@ fn a_block_closed_over_a_ring_pools_the_rows_of_its_lineage() {
     let plane = pages * PAGE * width;
     let record = 2 * PAGE * width;
     // Folded, base, first, folded after, skipped, the run's first slot, the
-    // record's unit (records lie past both planes).
-    let lanes = [[10i32, 8, 12, 12, 0, 10, 5], [2, 0, 10, 2, 4, 4, 6]];
+    // first row's place in the lane's table, the record's unit (records lie
+    // past both planes). The first lane's own rows start behind another's, a
+    // row into their page.
+    let lanes = [[10i32, 8, 12, 12, 0, 10, 9, 5], [2, 0, 10, 2, 4, 4, 16, 6]];
     // Where each row of a block lies: ring place `r`, or row `r` of page `p`.
     let ring = |lane: usize, r: usize| 2 * plane + lane * record + r * width;
     let paged = |p: usize, r: usize| (p * PAGE + r) * width;
@@ -550,10 +563,10 @@ fn a_block_closed_over_a_ring_pools_the_rows_of_its_lineage() {
             ring(0, 1),
             paged(0, 2),
             paged(0, 3),
-            paged(1, 0),
             paged(1, 1),
             paged(1, 2),
             paged(1, 3),
+            paged(1, 4),
         ],
         [
             ring(1, 0),
@@ -595,7 +608,7 @@ fn a_block_closed_over_a_ring_pools_the_rows_of_its_lineage() {
         page_stride: words(PAGE * width),
         pitch: width as u32,
         ring: Some(backend_gpu::kernels_slang::Ring {
-            lanes: t(gpu.up_i32(&lanes.concat()), 2, 7, Dtype::I32),
+            lanes: t(gpu.up_i32(&lanes.concat()), 2, 8, Dtype::I32),
             rows: PAGE as u32,
             piece: 0,
             values_piece: 0,
@@ -632,6 +645,7 @@ fn a_block_closed_over_a_ring_pools_the_rows_of_its_lineage() {
                     kept,
                     None,
                     t(o[0].0, 2, HD, Dtype::Bf16),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(t(o[0].0, 2, HD, Dtype::Bf16)),
                 )
             })
         },

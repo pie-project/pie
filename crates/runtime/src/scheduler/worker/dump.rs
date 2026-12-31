@@ -3,6 +3,37 @@
 use super::*;
 
 impl BatchScheduler {
+    /// What the lane is in, and the oldest batch in flight: whose fires, how
+    /// wide, and whether the engine has taken it.
+    pub(super) fn at_work(
+        engine_id: usize,
+        in_flight_launches: &VecDeque<PendingLaunchBatch>,
+    ) -> String {
+        let lane = super::super::lane::lane_now(engine_id);
+        let Some(front) = in_flight_launches.front() else {
+            return lane;
+        };
+        let taken = match &front.state {
+            LaunchState::Posted => "not yet taken by the engine",
+            LaunchState::Accepted(_) => "on the device",
+            LaunchState::Failed(_) => "failed",
+        };
+        let fires: Vec<String> = (front.requests.iter())
+            .map(|request| {
+                format!(
+                    "{} of instance {}",
+                    request.logical_fire_id, request.instance_id
+                )
+            })
+            .collect();
+        format!(
+            "{lane}; fire {} ({} tokens), {taken}, posted {:?} ago",
+            fires.join(", "),
+            front.total_tokens,
+            front.started.elapsed(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_debug_dump(
         engine_id: usize,
@@ -16,22 +47,18 @@ impl BatchScheduler {
         let mut out = String::new();
         let describe = |request: &PendingRequest| {
             format!(
-                "fire {} instance {} pipeline {:?} tracked={} settled={} cancelled={}",
+                "fire {} instance {} pipeline {:?} tracked={} settled={}",
                 request.logical_fire_id,
                 request.instance_id,
                 request.pipeline_id,
                 instances.contains_key(&request.instance_id),
                 request.completion.is_settled(),
-                request.completion.cancel_requested(),
             )
         };
         let _ = writeln!(out, "pending ({}):", pending.len());
         for item in pending {
             let line = match item {
                 QueuedItem::Launch(request) => format!("Launch: {}", describe(request)),
-                QueuedItem::PreLaunchCopy {
-                    plan, pipeline_id, ..
-                } => format!("PreLaunchCopy({}) pipeline {pipeline_id:?}", plan.label()),
                 QueuedItem::PrepareProgram { .. } => "PrepareProgram".to_string(),
                 QueuedItem::FinishProgram { .. } => "FinishProgram".to_string(),
                 QueuedItem::FireFacts { key, .. } => format!("FireFacts({key})"),
@@ -80,11 +107,7 @@ impl BatchScheduler {
                     )
                 }
             };
-            let _ = writeln!(
-                out,
-                "in_flight_control: {} ({}) pipeline {:?} {state}",
-                control.operation, control.what, control.pipeline_id,
-            );
+            let _ = writeln!(out, "in_flight_control: {} {state}", control.what,);
         }
         let _ = writeln!(out, "{}", super::super::lane::lane_now(engine_id));
         let _ = write!(out, "{}", frame_policy.debug_summary());

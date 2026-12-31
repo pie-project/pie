@@ -20,8 +20,8 @@ pub(crate) struct LoadedModelEngines {
 }
 
 /// The wafer's token loops answer each lane as far as its guest has posted,
-/// so a cerebras engine serves at the runtime's most `frame_size` (4: `pie
-/// config init` writes it) and, unstated, the engine's `frame_dispatch_depth`
+/// so a cerebras engine serves at the runtime's most `frame_size` (4)
+/// and, unstated, the engine's `frame_dispatch_depth`
 /// (127 with a posted loop): below them fewer lanes ride each loop (the
 /// 8B ring's 12 streams took turns, 6 a launch, at frame_size 2). Advice only;
 /// the configuration stands.
@@ -161,11 +161,13 @@ fn load_engines(
     #[cfg(not(feature = "net"))]
     drop(base_overrides);
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
-    let arch = m.arch()?;
-    let resolved_model = weights::resolve(&m.weights, Some(&arch))
+    let resolved_model = weights::resolve(&m.weights, Some(&m.stated()?))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let (arch, _) = m.arch(resolved_model.path())?;
     served_program(
         m,
+        &user_cfg.adapters,
+        user_cfg.engine.max_context,
         &arch,
         resolved_model.path(),
         platform_of(backend),
@@ -400,7 +402,7 @@ impl Loaded {
     pub async fn start(self) -> Result<Embedded> {
         let runtime = runtime::bootstrap::bootstrap(self.config)
             .await
-            .map_err(|e| anyhow!("runtime::bootstrap::bootstrap: {e}"))?;
+            .context("the runtime does not start")?;
         Ok(Embedded {
             runtime,
             #[cfg(feature = "net")]
@@ -433,6 +435,7 @@ fn load(
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
+    translate::ask_drivers(user_cfg, &routes)?;
     let LoadedModelEngines {
         model,
         caps,
@@ -479,9 +482,9 @@ fn load_without_engine(
     policy: Option<translate::Policy>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
-    let arch = m.arch()?;
-    let resolved = weights::resolve(&m.weights, Some(&arch))
+    let resolved = weights::resolve(&m.weights, Some(&m.stated()?))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    let (arch, _) = m.arch(resolved.path())?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
         .metadata()
@@ -496,6 +499,8 @@ fn load_without_engine(
     };
     let deployment = served_program(
         m,
+        &user_cfg.adapters,
+        user_cfg.engine.max_context,
         &arch,
         &artifact,
         platform_of(backend),
@@ -535,14 +540,19 @@ fn load_without_engine(
 /// backend): its deployment's name.
 fn served_program(
     m: &config::ModelConfig,
+    adapters: &[config::AdapterConfig],
+    max_context: Option<u32>,
     arch: &runtime::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem_ir::Platform>,
-    unread: &[poem_ir::Dtype],
+    unread: &[poem_ir::Unread],
 ) -> Result<String> {
     runtime::catalog::clear_program();
     let served = runtime::catalog::serve_program(arch, checkpoint, platform, unread)
         .map_err(|why| anyhow!("model {:?}: {why}", m.name))?;
+    let platform = platform.unwrap_or(poem_ir::Platform::Cuda);
+    let served = served_within(served, max_context, platform)?;
+    let served = served_adapters(served, adapters, platform)?;
     tracing::info!(
         model = m.name,
         arch = arch.file,
@@ -556,15 +566,83 @@ fn served_program(
     Ok(served.name)
 }
 
+/// `served` where the configuration serves no sequence past `max_context`.
+fn served_within(
+    served: runtime::catalog::Deployment,
+    max_context: Option<u32>,
+    platform: poem_ir::Platform,
+) -> Result<runtime::catalog::Deployment> {
+    let Some(context) = max_context else {
+        return Ok(served);
+    };
+    let within = (served.within(context, platform)).map_err(|why| anyhow!("{why}"))?;
+    if let Some(original) = within.served.knobs.context {
+        tracing::info!(
+            max_context = context,
+            original,
+            "the rope turns by its short factors: no sequence passes the original context"
+        );
+        runtime::catalog::serve(within.clone());
+    }
+    Ok(within)
+}
+
+/// `served` with the adapters the configuration states beside it.
+fn served_adapters(
+    served: runtime::catalog::Deployment,
+    adapters: &[config::AdapterConfig],
+    platform: poem_ir::Platform,
+) -> Result<runtime::catalog::Deployment> {
+    if adapters.is_empty() {
+        runtime::adapters::clear();
+        return Ok(served);
+    }
+    let methods = (adapters.iter())
+        .map(|adapter| match &adapter.method {
+            Some(file) => runtime::adapters::method(file),
+            None => Ok(None),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|why| anyhow!("[[adapters]] {why}"))?;
+    let stated = || adapters.iter().zip(&methods);
+    let folders: Vec<runtime::adapters::Asked<'_>> = stated()
+        .filter_map(|(adapter, method)| {
+            let (name, path) = adapter.served()?;
+            Some(runtime::adapters::Asked {
+                name,
+                path,
+                method: method.as_ref(),
+                rank: adapter.rank,
+            })
+        })
+        .collect();
+    let places: Vec<_> = stated()
+        .filter_map(|(adapter, method)| Some((adapter.place()?, method.as_ref())))
+        .flat_map(|((ends, rank), method)| ends.iter().map(move |end| (end.as_str(), rank, method)))
+        .collect();
+    let adapting = runtime::adapters::serve(&served, &folders, &places, platform)
+        .map_err(|why| anyhow!("[[adapters]] {why}"))?;
+    runtime::catalog::serve(adapting.clone());
+    for asked in folders {
+        let method = asked.method.map_or("lora.poem", |method| method.name());
+        tracing::info!(adapter = asked.name, path = %asked.path.display(), method, "an adapter is served");
+    }
+    Ok(adapting)
+}
+
 /// The stored formats the engine `backend` has no kernel for, though the
 /// platform it lowers for reads them as stored: a PTQ1_0 ternary bank on the
 /// CPU engine (served on CUDA's platform), and what the CUDA engine says of
 /// this build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held
 /// widened.
 #[cfg_attr(not(feature = "backend-cuda"), allow(unused_variables))]
-fn unread_stored(backend: &str, cpu: bool) -> &'static [poem_ir::Dtype] {
+fn unread_stored(backend: &str, cpu: bool) -> &'static [poem_ir::Unread] {
     if cpu {
-        return &[poem_ir::Dtype::Ptq1_0];
+        return &[poem_ir::Unread {
+            dtype: poem_ir::Dtype::Ptq1_0,
+            step: None,
+            dense: false,
+        }];
     }
     #[cfg(feature = "backend-cuda")]
     if backend == "cuda" {
@@ -646,7 +724,10 @@ fn create_engine_group(
         cfg.engine.max_context,
         cfg.engine.max_patches,
         cfg.engine.measure,
-        &m.overrides()?,
+        &runtime::engine::load::Overrides {
+            retraction: cfg.runtime.retraction,
+            ..m.overrides()?
+        },
         opened,
     )
     .with_context(|| format!("creating engine for model {:?} group {group_idx}", m.name,))
@@ -713,7 +794,8 @@ mod a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it {
     /// bank widened; the CUDA engine as its build says, other engines not.
     #[test]
     fn a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it() {
-        assert!(unread_stored("cuda", true).contains(&Dtype::Ptq1_0));
+        let ternary = |unread: &poem_ir::Unread| unread.holds(Dtype::Ptq1_0, &[2, 256]);
+        assert!(unread_stored("cuda", true).iter().any(ternary));
         assert!(unread_stored("metal", false).is_empty());
         #[cfg(feature = "backend-cuda")]
         assert_eq!(unread_stored("cuda", false), backend_cuda::UNREAD_STORED);

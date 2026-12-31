@@ -6,12 +6,11 @@
 
 use dtype::Dtype;
 
-use super::cache::kept_args;
+use super::cache::{Kept, kept_args};
 use super::{clip_pair, row_grid};
 use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, Target, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::ssm::StatePool;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const CONV3D: &str = "conv/conv3d.slang";
 
@@ -89,17 +88,18 @@ impl Conv3d {
 #[allow(clippy::too_many_arguments)]
 pub fn conv3d(
     ctx: &Ctx<'_>,
-    x: Tensor,
-    grid: Tensor,
+    x: impl Into<Placed>,
+    grid: impl Into<Placed>,
     w: Tensor,
     bias: Option<Tensor>,
     conv: Conv3d,
-    o_grid: Tensor,
-    y: Tensor,
+    o_grid: impl Into<Placed>,
+    y: impl Into<Placed>,
     bases: [u32; 2],
-    kept: Option<&StatePool>,
+    kept: Option<&Kept>,
 ) -> Result<(), Error> {
-    for t in [x, w, y] {
+    let [x, grid, o_grid, y]: [Placed; 4] = [x.into(), grid.into(), o_grid.into(), y.into()];
+    for t in [x.of, w, y.of] {
         if t.dtype != Dtype::Bf16 {
             return Err(Error::DtypeUnsupported {
                 op: OP,
@@ -107,7 +107,7 @@ pub fn conv3d(
             });
         }
     }
-    let clips = clip_pair(OP, grid, o_grid)?;
+    let clips = clip_pair(OP, grid.of, o_grid.of)?;
     let c_in = x.width;
     let c_out = y.width;
     if c_in == 0 || c_out == 0 {
@@ -158,7 +158,7 @@ pub fn conv3d(
         ));
     }
     let (frames, frame_scalars) = match kept {
-        Some(state) => kept_args(OP, state, clips, c_in)?,
+        Some(kept) => kept_args(OP, kept, clips, c_in)?,
         None => (Vec::new(), Vec::new()),
     };
     let rows_out = y.rows;
@@ -185,6 +185,7 @@ pub fn conv3d(
         .map(|&d| stated(OP, d).map(Arg::arg))
         .collect::<Result<Vec<_>, _>>()?;
     let bases = [stated(OP, bases[0])?.arg(), stated(OP, bases[1])?.arg()];
+    let firsts = [x, grid, y, o_grid].map(|plane| plane.at.arg());
     if !flat && !conv.depthwise && c_in.is_multiple_of(STEP) {
         // `(entry, channels a tile, channels a lane, rows a lane)`. On SPIR-V,
         // sixty-four channels a tile at eight a lane, or thirty-two at four
@@ -212,6 +213,7 @@ pub fn conv3d(
         }
         args.extend(bases);
         args.extend(dilation);
+        args.extend(firsts);
         args.extend(frame_scalars);
         let entry = match (kept, entry) {
             (None, entry) => entry,
@@ -230,7 +232,9 @@ pub fn conv3d(
         );
     }
     if flat {
-        let groups = (u64::from(rows_out) * u64::from(c_out)).div_ceil(u64::from(STRIPS));
+        // (the first output may be its word's second)
+        let outputs = u64::from(rows_out) * u64::from(c_out) + u64::from(y.at % 2);
+        let groups = outputs.div_ceil(u64::from(STRIPS));
         let groups = u32::try_from(groups).map_err(|_| {
             refuse(
                 OP,
@@ -242,6 +246,7 @@ pub fn conv3d(
         args.extend(bases);
         args.extend(dilation);
         args.push(i32::from(conv.depthwise).arg());
+        args.extend(firsts);
         args.extend(frame_scalars);
         let entry = if kept.is_some() {
             "conv_conv3d_cached_flat_bf16"
@@ -262,6 +267,7 @@ pub fn conv3d(
     args.extend(bases);
     args.extend(dilation);
     args.push(i32::from(conv.depthwise).arg());
+    args.extend(firsts);
     args.extend(frame_scalars);
     let entry = if kept.is_some() {
         "conv_conv3d_cached_bf16"

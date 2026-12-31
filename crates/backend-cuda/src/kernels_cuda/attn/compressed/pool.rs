@@ -9,7 +9,7 @@ use crate::kernels_cuda::attn::index::pool_pitch;
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::jit::stated;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, aligned16, count, dtype_dispatch, kernel, nonzero, refuse,
+    Arg, ArgValue, Ctx, Fire, Launch, aligned16, count, kernel, nonzero, refuse,
 };
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
@@ -159,7 +159,6 @@ pub fn state_write(
     state_stride: i64,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_state_write";
-    dtype_dispatch!(OP, kv.dtype, { Bf16 => () });
     let ratio = pooling_ratio(OP, ratio)?;
     let head_dim = count(OP, "the head width this compressor states", head_dim)?;
     let width = count(OP, "the compressor's row width", kv.width)?;
@@ -184,7 +183,11 @@ pub fn state_write(
         OP,
         Fire::at(kernel(
             POOL,
-            "::pie::attn::compressed::pool_state_write<::pie::bf16>",
+            &format!(
+                "::pie::attn::compressed::pool_state_write<{}, {}>",
+                kv::element(OP, kv.dtype)?,
+                kv::element(OP, state_kv.dtype)?
+            ),
         ))
         .apply(route_rows(kv.rows, width.unsigned_abs())),
         &[
@@ -217,7 +220,13 @@ pub fn gather(
     entries: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_gather";
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
+    let t = kv::element(OP, entries.dtype)?;
+    if state_kv.dtype != entries.dtype {
+        return Err(refuse(
+            OP,
+            "a compressor's state is held in the element of the entry it lands",
+        ));
+    }
     boundary_tables(OP, &boundary_pos, &boundary_req);
     if entries.width != head_dim {
         return Err(refuse(
@@ -247,7 +256,8 @@ pub fn gather(
     let pitch = count(OP, "the state plane's row pitch", state_kv.width)?;
     // One pass over 16-byte runs, the window split across the block.
     let run = head_dim / 8;
-    if ctx.tuning().rows_vec()
+    if entries.dtype == Dtype::Bf16
+        && ctx.tuning().rows_vec()
         && head_dim % 8 == 0
         && run > 0
         && 256 % run == 0
@@ -290,7 +300,7 @@ pub fn gather(
         OP,
         Fire::at(kernel(
             POOL,
-            "::pie::attn::compressed::pool_gather_paged<::pie::bf16>",
+            &format!("::pie::attn::compressed::pool_gather_paged<{t}>"),
         ))
         .apply(route_rows(boundary_pos.rows, head_dim.unsigned_abs())),
         &[
@@ -361,7 +371,6 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_kv_append";
     let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
     boundary_tables(OP, &boundary_pos, &boundary_req);
     let head_dim = count(OP, "the pooled entry's width", entries.width)?;
     let div = packing(OP, pool, i64::from(head_dim))?;
@@ -369,7 +378,11 @@ pub fn kv_append(
         OP,
         Fire::at(kernel(
             POOL,
-            "::pie::attn::compressed::pool_store_entries<::pie::bf16>",
+            &format!(
+                "::pie::attn::compressed::pool_store_entries<{}, {}>",
+                kv::element(OP, entries.dtype)?,
+                kv::element(OP, pool.keys.dtype)?
+            ),
         ))
         .apply(route_rows(entries.rows, entries.width)),
         &[
@@ -480,18 +493,12 @@ pub fn compress(
     };
     let (factor, low_dim, high_dim) = match yarn {
         Some(yn) => {
-            let max_position = nonzero(
+            nonzero(
                 OP,
                 "the position span this layer's YaRN ramp states",
                 yn.original_max_position,
             )?;
-            let (low, high) = crate::kernels_cuda::elemwise::rope::ramp_bounds(
-                i32::try_from(rotary_dim).unwrap_or(i32::MAX),
-                theta,
-                yn.beta_fast,
-                yn.beta_slow,
-                i32::try_from(max_position).unwrap_or(i32::MAX),
-            );
+            let (low, high) = yn.ramp(rotary_dim, theta);
             (yn.factor, low, high)
         }
         None => (1.0, 0.0, 0.0),
@@ -569,7 +576,6 @@ pub fn block_mean(
     entries: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_block_mean";
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
     debug_assert!(
         boundary_pos.dtype == Dtype::I32 && boundary_req.dtype == Dtype::I32,
         "`{OP}` reads the i32 block tables `attn.pool_boundary_*` published"
@@ -588,7 +594,11 @@ pub fn block_mean(
         OP,
         Fire::at(kernel(
             POOL,
-            "::pie::attn::compressed::index_block_mean_paged<::pie::bf16>",
+            &format!(
+                "::pie::attn::compressed::index_block_mean_paged<{}, {}>",
+                kv::element(OP, entries.dtype)?,
+                kv::element(OP, keys.keys.dtype)?
+            ),
         ))
         .apply(Launch::per_row(boundary_pos.rows, POOL_BLOCK)),
         &[

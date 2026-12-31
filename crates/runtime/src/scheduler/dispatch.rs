@@ -10,7 +10,7 @@ use ::engine::{ChannelRegistration, KvCopy, ProgramRegistration};
 
 use crate::engine::{BoundInstance, ChannelEndpoint, ChannelValue, EngineId, InstanceBindingPlan};
 
-use super::worker::PreLaunchCopy;
+use super::worker::PoolCopy;
 use super::{ProcessId, scheduler_handle};
 
 fn seeds_in_declaration_order(
@@ -203,12 +203,10 @@ pub(crate) fn copy_tier_tracked(
         anyhow::bail!("{}: only kv list slots move between tiers", copy.label());
     }
     let plan = match copy.kind {
-        TierKind::KvSlots(_) | TierKind::RsSlots(_) | TierKind::RoleSlots(_) => {
-            PreLaunchCopy::Slots(
-                copy.slot_copy(super::device_domain(engine_idx))
-                    .expect("a slot kind states a slot copy"),
-            )
-        }
+        TierKind::KvSlots(_) | TierKind::RsSlots(_) | TierKind::RoleSlots(_) => PoolCopy::Slots(
+            copy.slot_copy(super::device_domain(engine_idx))
+                .expect("a slot kind states a slot copy"),
+        ),
         TierKind::Kv => {
             let device = super::device_domain(engine_idx);
             let (src, dst, src_page_ids, dst_page_ids) = if copy.out {
@@ -216,7 +214,7 @@ pub(crate) fn copy_tier_tracked(
             } else {
                 (copy.tier, device, &copy.slots, &copy.device)
             };
-            PreLaunchCopy::Kv(KvCopy {
+            PoolCopy::Kv(KvCopy {
                 src,
                 dst,
                 src_page_ids: src_page_ids.clone(),
@@ -234,5 +232,5 @@ pub(crate) fn clone_pages_tracked(
     kind: ::engine::wire::PageKind,
     pairs: Vec<(u32, u32)>,
 ) -> Result<super::ControlCompletion> {
-    scheduler_handle(engine_idx)?.copy_tracked(PreLaunchCopy::ClonePages { kind, pairs })
+    scheduler_handle(engine_idx)?.copy_tracked(PoolCopy::ClonePages { kind, pairs })
 }

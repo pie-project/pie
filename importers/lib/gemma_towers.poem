@@ -1,0 +1,106 @@
+# How the towers of `models/lib/gemma_towers.poem` are read: each weight under
+# its release's name.
+
+load("//lib/codec.poem", "flattened", "read_expr", "read_tensor")
+
+def read_clipped(b, cl, stem, part):
+    """A clipped projection and its four bounds."""
+    read_tensor(b, cl.bank if cl != None else None, stem + ".linear.weight", part = part)
+    if cl != None and cl.clip != None:
+        k = cl.clip
+        for w, bound in [(k.in_lo, "input_min"), (k.in_hi, "input_max"), (k.out_lo, "output_min"), (k.out_hi, "output_max")]:
+            name = stem + "." + bound
+            read_expr(b, w, name, lambda: flattened(name, w.shape, broadcast = True), part = part)
+
+def read_vision(b, t, under, projection):
+    """The picture tower `t`, stored under `under` and its `projection`, as
+    the part `vision`."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    flat = lambda w, name: read_expr(b, w, name, lambda: flattened(name, w.shape, broadcast = True), part = "vision")
+    v = lambda leaf: under + leaf
+    tensor(t.patch_embed if t != None else None, v("patch_embedder.input_proj.weight"))
+    flat(t.pos_embed if t != None else None, v("patch_embedder.position_embedding_table"))
+    tensor(t.projection if t != None else None, projection)
+    if t != None and t.std != None:
+        tensor(t.std.bias, v("std_bias"))
+        tensor(t.std.scale, v("std_scale"))
+    for l, blk in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: v("encoder.layers.{}.{}".format(l, leaf))
+        for w, name in [
+            (blk.attn_norm.w, n("input_layernorm.weight")),
+            (blk.post_attn_norm.w, n("post_attention_layernorm.weight")),
+            (blk.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight")),
+            (blk.post_ffw_norm.w, n("post_feedforward_layernorm.weight")),
+            (blk.q_norm.w, n("self_attn.q_norm.weight")),
+            (blk.k_norm.w, n("self_attn.k_norm.weight")),
+        ]:
+            tensor(w, name)
+        for cl, stem in [
+            (blk.q, n("self_attn.q_proj")),
+            (blk.k, n("self_attn.k_proj")),
+            (blk.v, n("self_attn.v_proj")),
+            (blk.o, n("self_attn.o_proj")),
+            (blk.gate, n("mlp.gate_proj")),
+            (blk.up, n("mlp.up_proj")),
+            (blk.down, n("mlp.down_proj")),
+        ]:
+            read_clipped(b, cl, stem, "vision")
+
+def read_audio(b, t, under, projection):
+    """The sound tower `t`, stored under `under` and its `projection`, as the
+    part `audio`. Its convolutions slide over frames by bands, and the grid
+    is bands by frames, so each is read transposed, and the projection past
+    them takes a band's channels together where the release does."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "audio")
+    v = lambda leaf: under + leaf
+    at = lambda f: f(t) if t != None else None
+    sub = lambda leaf: v("subsample_conv_projection." + leaf)
+
+    def turned(w, name):
+        held = [w.shape[0], w.shape[1] // 9, 3, 3]
+        return src(name).permute(held, [0, 1, 3, 2], stored(name)).transmute(w.shape, stored(name))
+
+    for w, name in [(at(lambda t: t.conv0.w), sub("layer0.conv.weight")), (at(lambda t: t.conv1.w), sub("layer1.conv.weight"))]:
+        read_expr(b, w, name, lambda: turned(w, name), part = "audio")
+    tensor(at(lambda t: t.norm0.w), sub("layer0.norm.weight"))
+    tensor(at(lambda t: t.norm1.w), sub("layer1.norm.weight"))
+    name = sub("input_proj_linear.weight")
+    w_in = at(lambda t: t.proj_in)
+
+    def by_channel():
+        channels = t.norm1.w.shape[0]
+        rows, cols = w_in.shape
+        return src(name).permute([rows, cols // channels, channels], [0, 2, 1], stored(name)).transmute(w_in.shape, stored(name))
+
+    read_expr(b, w_in, name, by_channel, part = "audio")
+    tensor(at(lambda t: t.proj_out.w), v("output_proj.weight"))
+    tensor(at(lambda t: t.proj_out.bias), v("output_proj.bias"))
+    tensor(at(lambda t: t.projection), projection)
+    for l, layer in enumerate(t.layers if t != None else []):
+        n = lambda leaf: v("layers.{}.{}".format(l, leaf))
+        for ff, leaf in [(layer.ff1, "feed_forward1"), (layer.ff2, "feed_forward2")]:
+            tensor(ff.norm.w, n(leaf + ".pre_layer_norm.weight"))
+            tensor(ff.post.w, n(leaf + ".post_layer_norm.weight"))
+            read_clipped(b, ff.up, n(leaf + ".ffw_layer_1"), "audio")
+            read_clipped(b, ff.down, n(leaf + ".ffw_layer_2"), "audio")
+        for w, leaf in [
+            (layer.attn_norm.w, "norm_pre_attn.weight"),
+            (layer.attn_post.w, "norm_post_attn.weight"),
+            (layer.norm_out.w, "norm_out.weight"),
+            (layer.attn.scale, "self_attn.per_dim_scale"),
+            (layer.attn.far, "self_attn.relative_k_proj.weight"),
+            (layer.conv.norm.w, "lconv1d.pre_layer_norm.weight"),
+            (layer.conv.conv_norm.w, "lconv1d.conv_norm.weight"),
+        ]:
+            tensor(w, n(leaf))
+        dw = n("lconv1d.depthwise_conv1d.weight")
+        read_expr(b, layer.conv.dw.w, dw, lambda: flattened(dw, layer.conv.dw.w.shape), part = "audio")
+        for cl, leaf in [
+            (layer.attn.q, "self_attn.q_proj"),
+            (layer.attn.k, "self_attn.k_proj"),
+            (layer.attn.v, "self_attn.v_proj"),
+            (layer.attn.o, "self_attn.post"),
+            (layer.conv.start, "lconv1d.linear_start"),
+            (layer.conv.end, "lconv1d.linear_end"),
+        ]:
+            read_clipped(b, cl, n(leaf), "audio")

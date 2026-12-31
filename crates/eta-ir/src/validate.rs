@@ -52,11 +52,15 @@ pub struct BoundTrace {
 pub struct Budget {
     /// The bytes one instance's state room holds on the device serving the
     /// program: its pool's state chunks less what the engine holds back of
-    /// them. A stage's values are laid in that room on the device, and the
-    /// host's evaluation of a stage (`eta_compiler::eval::pareval`) holds
-    /// every value of it at once: a stage whose values together pass it
-    /// can bind nowhere, and is refused at its registration.
+    /// them. A stage's values are laid in that room on the device, and what
+    /// the host evaluates of one (`eta_compiler::eval::pareval`) is held to
+    /// as many bytes.
     pub room_bytes: u64,
+    /// The device holds every value of a stage whole: a stage whose values
+    /// together pass the room can bind nowhere, and is refused at its
+    /// registration. Not so where the engine states at a bind what the values
+    /// alive together take, which the bind is held to.
+    pub stages_whole: bool,
     /// The device's stated bound on one submission and the rates its load
     /// measured, where it states one: a stage the rates cost past the bound
     /// would run long enough for the driver to fault the submission, and
@@ -487,11 +491,11 @@ pub fn footprints(bound: &BoundTrace) -> Result<Vec<StageFootprint>, ValidateErr
 }
 
 /// Every stage of `bound` within `budget`: its values within an
-/// instance's state room, and where the device states a bound on one
+/// instance's state room where the device holds them whole, and where the device states a bound on one
 /// submission, its cost at the load's measured rates within it.
 pub fn check_budget(bound: &BoundTrace, budget: Budget) -> Result<(), ValidateError> {
     for footprint in footprints(bound)? {
-        if footprint.bytes > budget.room_bytes {
+        if budget.stages_whole && footprint.bytes > budget.room_bytes {
             return Err(ValidateError::StagePastRoom {
                 stage: footprint.stage,
                 bytes: footprint.bytes,

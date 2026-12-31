@@ -10,6 +10,7 @@
 // that walks its rows in order; within a row, 16 lanes score each candidate.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::attn {
 
@@ -17,13 +18,16 @@ constexpr int kWalkThreads = 256;
 constexpr int kWalkLanes = 16;
 constexpr int kWalkMaxK = kWalkThreads / kWalkLanes;
 
-__global__ __launch_bounds__(kWalkThreads) void selector_walk(
+// (a request's rows are as `indptr`, the window's own table, names them)
+template <class T>
+__device__ __forceinline__ void walk_request(
+    const Live live,
     const i32* __restrict__ cand, const i32* __restrict__ indptr, const float* __restrict__ unary,
-    const bf16* __restrict__ hp, const i32* __restrict__ tokens, const bf16* __restrict__ pred,
-    const bf16* __restrict__ succ, i32* __restrict__ picks, int k, int rank, int vocab, int has_hp,
-    int first, const u32* __restrict__ win) {
+    const T* __restrict__ hp, const i32* __restrict__ tokens, const T* __restrict__ pred,
+    const T* __restrict__ succ, i32* __restrict__ picks, int k, int rank, int vocab, int has_hp,
+    int first) {
     const int r = static_cast<int>(blockIdx.x);
-    if (win != nullptr && blockIdx.x >= win[2]) return;
+    if (blockIdx.x >= live.lanes(gridDim.x)) return;
     const int c = static_cast<int>(threadIdx.x) / kWalkLanes;
     const int sub = static_cast<int>(threadIdx.x) % kWalkLanes;
     const int begin = indptr[r];
@@ -46,10 +50,10 @@ __global__ __launch_bounds__(kWalkThreads) void selector_walk(
         if (c < k) {
             const int id = cand[at + c];
             if (prev >= 0 && prev < vocab && id >= 0 && id < vocab) {
-                const bf16* a = pred + static_cast<long long>(prev) * rank;
-                const bf16* b = succ + static_cast<long long>(id) * rank;
+                const T* a = pred + static_cast<long long>(prev) * rank;
+                const T* b = succ + static_cast<long long>(id) * rank;
                 if (has_hp) {
-                    const bf16* h = hp + static_cast<long long>(row) * rank;
+                    const T* h = hp + static_cast<long long>(row) * rank;
                     for (int d = sub; d < rank; d += kWalkLanes) partial += to_f32(a[d]) * to_f32(h[d]) * to_f32(b[d]);
                 } else {
                     for (int d = sub; d < rank; d += kWalkLanes) partial += to_f32(a[d]) * to_f32(b[d]);
@@ -70,6 +74,16 @@ __global__ __launch_bounds__(kWalkThreads) void selector_walk(
         }
         __syncthreads();
     }
+}
+
+template <class T>
+__global__ __launch_bounds__(kWalkThreads) void selector_walk(
+    const i32* __restrict__ cand, const i32* __restrict__ indptr, const float* __restrict__ unary,
+    const T* __restrict__ hp, const i32* __restrict__ tokens, const T* __restrict__ pred,
+    const T* __restrict__ succ, i32* __restrict__ picks, int k, int rank, int vocab, int has_hp,
+    int first, FireWindow win) {
+    windowed<&walk_request<T>>(win, by_rows(cand, k), indptr, by_rows(unary, k), by_rows(hp, rank),
+                            by_rows(tokens, 1), pred, succ, by_rows(picks, 1), k, rank, vocab, has_hp, first);
 }
 
 }  // namespace pie::attn

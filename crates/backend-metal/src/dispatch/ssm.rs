@@ -202,7 +202,6 @@ impl Run<'_> {
             }
             Ssm::GatedDelta {
                 qkv,
-                z: _,
                 gates,
                 state,
                 k_heads,
@@ -563,7 +562,6 @@ impl Run<'_> {
             }
             Ssm::GatedDelta {
                 qkv,
-                z,
                 gates,
                 state,
                 k_heads,
@@ -600,7 +598,6 @@ impl Run<'_> {
                             poem_ir::BoundAttr::Bool(chunked),
                             poem_ir::BoundAttr::U32(lanes),
                             poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::Bool(false),
                             poem_ir::BoundAttr::Bool(true),
                             poem_ir::BoundAttr::Bool(true),
                         ],
@@ -613,7 +610,6 @@ impl Run<'_> {
                         self.ctx(),
                         self.tuning(),
                         self.tensor(*qkv)?,
-                        self.tensor(*z)?,
                         self.tensor(*gates)?,
                         &self.recurrent(*state)?,
                         *k_heads,
@@ -627,7 +623,6 @@ impl Run<'_> {
                         self.ctx(),
                         self.tuning(),
                         self.ragged(*qkv)?,
-                        self.tensor(*z)?,
                         self.tensor(*gates)?,
                         &self.recurrent(*state)?,
                         *k_heads,

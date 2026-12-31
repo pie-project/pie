@@ -4,7 +4,7 @@ import { modelStub } from '../stubs.js';
 export const {
   name,
   outputVocabSize, kvPageSize, frameSize, channelCapacity,
-  rsStateSize,
+  rsStateSize, adapters,
   runAheadWindow, lane,
 } = modelStub;
 // Read through, so a test may state the model's meta and switches.

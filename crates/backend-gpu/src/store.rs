@@ -23,6 +23,56 @@ use crate::store::kv::{Facts, Paging};
 use crate::store::layout::{FIXED, LIST, Layout, RS, Slots, WINDOW, gcd};
 use crate::store::pool::Pool;
 
+/// The weights of a load that stay on the host. It streams through the pool's
+/// weight slots the tables a plain token-id gather alone reads, by their rows,
+/// and every routed bank, an expert at a time.
+#[derive(Debug)]
+pub struct Streams {
+    pub rows: Vec<rows::RowsShape>,
+    pub experts: Vec<experts::ExpertShape>,
+    /// The hashed tables a fire's rows are laid from
+    /// ([`crate::experts::Plan::past_one_binding`]).
+    pub hashed: Vec<usize>,
+}
+
+impl Streams {
+    /// Those of `trace` in the slots of `recipe`, for fires of at most
+    /// `tokens` rows: an expert stage at most `stage` bytes, a plane bound
+    /// whole at most `binding`.
+    pub fn of(
+        trace: &Trace,
+        recipe: &ChunkRecipe,
+        tokens: u32,
+        stage: u64,
+        binding: u64,
+    ) -> Result<Streams> {
+        let rows = rows::RowsShape::of(trace, recipe, &rows::streamed(trace))?;
+        let experts = experts::ExpertShape::of(
+            trace,
+            recipe,
+            &experts::streamed(trace),
+            rows::WEIGHTS + u32::try_from(rows.len()).unwrap_or(u32::MAX),
+            tokens,
+            stage,
+        )?;
+        Ok(Streams {
+            rows,
+            experts,
+            hashed: crate::experts::Plan::past_one_binding(trace, binding)?,
+        })
+    }
+
+    /// Every param of them.
+    #[must_use]
+    pub fn params(&self) -> Vec<usize> {
+        let rows = self.rows.iter().flat_map(|shape| &shape.tables);
+        rows.map(|table| table.param)
+            .chain(self.experts.iter().flat_map(|shape| shape.params()))
+            .chain(self.hashed.iter().copied())
+            .collect()
+    }
+}
+
 /// A layer's recurrent cache as kernels bind it: `state` carries the row's
 /// geometry, `slots` each row's record unit, and the row lies in the pool's
 /// segments at word `origin + unit * slot_stride`.
@@ -223,6 +273,8 @@ pub struct Rows {
     pub tokens: u32,
     pub fixed_bytes: u64,
     pub pieces: u32,
+    /// What the state rows of a record hold ([`poem_compiler::frames`]).
+    state_bytes: u64,
     /// The window buffer, where the load has windowed rows.
     pub buffer: Option<BufferRows>,
     /// The page tables a fire stages, by the list each pages: the kv
@@ -244,6 +296,41 @@ fn disagree(what: String) -> Fault {
 }
 
 impl Rows {
+    /// The chunks one working set of `records` records takes at `context`
+    /// tokens, as the runtime counts it: its pages, its records and a chunk
+    /// of the rs list, beside the null chunk. No recurrent row is laid for
+    /// the context, whatever the model: the rows a lane leaves unfolded, or
+    /// may take back, are slots its fires take of the pool as they stand and
+    /// give back as they fold.
+    #[must_use]
+    pub fn one_set(&self, records: u32, context: u32) -> u32 {
+        let chunk = self.chunk_bytes;
+        let pages = context.div_ceil(self.tokens.max(1)).max(1);
+        let context = pages.saturating_mul(self.tokens.max(1));
+        crate::store::layout::Layout::least_chunks(
+            chunk,
+            [self.list_bytes, self.fixed_bytes],
+            records * self.pieces.max(1),
+            pages,
+        ) + u32::from(self.rs.is_some())
+            + self.buffer.map_or(0, |b| {
+                let per = u32::try_from(chunk / b.bytes.max(1)).unwrap_or(1).max(1);
+                context.div_ceil(b.tokens.max(1)).div_ceil(per)
+            })
+    }
+
+    /// The most tokens of `asked`, in whole pages but for all of them, at
+    /// which one working set ([`Rows::one_set`]) takes at most `chunks`.
+    #[must_use]
+    pub fn longest_set(&self, records: u32, asked: u32, chunks: u64) -> u32 {
+        let page = u64::from(self.tokens.max(1));
+        let tokens = |pages: u64| u32::try_from(pages * page).unwrap_or(u32::MAX).min(asked);
+        let pages = engine::fit::pages_within(u64::from(asked).div_ceil(page), chunks, |pages| {
+            u64::from(self.one_set(records, tokens(pages)))
+        });
+        tokens(pages)
+    }
+
     /// The rows a fire folds into rings: the windowed kv rows and the
     /// compressors' states beside them.
     #[must_use]
@@ -497,7 +584,7 @@ impl Rows {
             }
         }
         let mut compressed = Vec::new();
-        for (row, width) in poem_compiler::chunk::census::pooled(trace) {
+        for (row, width, _) in poem_compiler::chunk::census::pooled(trace) {
             let id = RowId::Pool(row);
             let (paged, run, run_tokens) = if let Some(run) = runs.iter().find(|run| run.row == id)
             {
@@ -552,6 +639,14 @@ impl Rows {
             None => None,
             Some(layout) => Some(rs_rows(recipe, layout)?),
         };
+        let state_bytes = poem_compiler::frames::record_bytes(trace, |row| {
+            let at = state_rows.iter().position(|&held| held as usize == row);
+            let mut states = rows.iter().filter_map(|row| match row {
+                Row::State { stride, dtype, .. } => Some(stride * u64::from(elem_size(*dtype))),
+                Row::Kv { .. } => None,
+            });
+            at.and_then(|at| states.nth(at)).unwrap_or(0)
+        });
         Ok(Rows {
             rows,
             compressed,
@@ -560,6 +655,7 @@ impl Rows {
             tokens,
             fixed_bytes,
             pieces: pieces.max(1),
+            state_bytes,
             buffer,
             // The kv list's table first: the All axis reads it (or the
             // window buffer's, where no row is in the kv list).
@@ -715,6 +811,7 @@ pub struct Pools<B: GpuApi> {
     compressed: Vec<Compressed>,
     pool: Pool<B>,
     layout: Layout,
+    state_bytes: u64,
     /// The cache rows each shape lays out: the kv list's, the record's,
     /// then the window buffer's.
     shape_rows: Vec<Vec<u32>>,
@@ -733,6 +830,8 @@ pub struct Pools<B: GpuApi> {
     /// Where each record's own folds left it ([`frozen`]), carried by
     /// every whole-slot copy of the fixed shape this pool makes.
     frozen: frozen::Frozen,
+    /// The stand-in page holds NaN ([`Pools::stand_in`]).
+    junked: bool,
 }
 
 /// A record's unit as a slot table's entry. Kernels read the entries as i32,
@@ -821,6 +920,7 @@ impl<B: GpuApi> Pools<B> {
             windowed: rows.windowed.clone(),
             tables: rows.tables.clone(),
             rs: rows.rs,
+            state_bytes: rows.state_bytes,
             rows: rows.rows,
             compressed: rows.compressed,
             pool,
@@ -831,6 +931,7 @@ impl<B: GpuApi> Pools<B> {
             watermark: engine::frame::Demand::ZERO,
             act_chunks,
             frozen: frozen::Frozen::default(),
+            junked: false,
         })
     }
 
@@ -869,6 +970,21 @@ impl<B: GpuApi> Pools<B> {
     #[must_use]
     pub fn span_chunks(&self) -> u32 {
         self.pool.span()
+    }
+
+    /// The first of `run` adjacent chunks below the span that lie in one of
+    /// the segments a load backs ([`Self::load_segments`]): right under the
+    /// span where its segment holds them, else the null chunk's next ones.
+    /// `None`: neither segment holds as many.
+    #[must_use]
+    pub fn load_run(&self, run: u32) -> Option<u32> {
+        let segment = self.layout.segment_chunks.max(1);
+        let below = self.layout.total_chunks.checked_sub(self.pool.span())?;
+        let last = (self.pool.segments() - 1) * segment;
+        below
+            .checked_sub(run)
+            .filter(|&first| first >= last.max(1))
+            .or_else(|| (run < segment.min(below)).then_some(1))
     }
 
     fn shape(&self, id: ShapeId) -> Result<&Slots> {
@@ -1069,6 +1185,35 @@ impl<B: GpuApi> Pools<B> {
                 .collect();
         }
         refs.iter().map(|&r| self.units(LIST, r)).collect()
+    }
+
+    /// The page a beam's rows name until the device says theirs
+    /// ([`poem_exec::store::kv::stand_in`]): no lane's, and in a debug build
+    /// NaN, so that one left standing shows.
+    pub fn stand_in(&mut self) -> Result<Option<u32>> {
+        let Some(list) = self.layout.list else {
+            return Ok(None);
+        };
+        let others = (self.layout.shapes())
+            .filter(|shape| shape.id != list.id)
+            .map(|shape| shape.slot_bytes);
+        let Some(slot) = poem_exec::store::kv::stand_in(list.per_chunk, list.slot_bytes, others)
+        else {
+            return Ok(None);
+        };
+        let at = u64::from(self.pool.physical(0)?) * self.layout.chunk_bytes
+            + u64::from(slot) * list.slot_bytes;
+        if cfg!(debug_assertions) && !self.junked {
+            let bytes = usize::try_from(list.slot_bytes).unwrap_or(0);
+            self.pool.write(at, &vec![0xFF; bytes])?;
+            self.junked = true;
+        }
+        let unit = u32::try_from(at / self.unit(LIST)?);
+        unit.map(Some).map_err(|_| Fault::Ceiling {
+            what: "slot units a kernel indexes",
+            need: at,
+            have: u64::from(u32::MAX),
+        })
     }
 
     /// What a lane of a bind-only fire names by ref: `pages` slot refs of
@@ -1336,13 +1481,7 @@ impl<B: GpuApi> Pools<B> {
 
     #[must_use]
     pub fn state_slot_bytes(&self) -> u64 {
-        self.rows
-            .iter()
-            .map(|row| match row {
-                Row::State { stride, dtype, .. } => stride * u64::from(elem_size(*dtype)),
-                Row::Kv { .. } => 0,
-            })
-            .sum()
+        self.state_bytes
     }
 
     /// The state rows of the record at `units` (a piece each), one after

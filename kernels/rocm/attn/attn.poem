@@ -403,9 +403,9 @@ def _rocm_paged_attn(call, dev):
 
     # Scalar fallback (`paged_k1.hip`) for softcap, sinks, a ceiling, a floor, or unsupported geometry.
     max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
-    # (a whole prefill of bounded rows is one split a row: sixteen would lay
-    # sixteen partials a row it never fills)
-    max_splits = 1 if (ceiled or floored) and call.bucket_rows > 16 else 16
+    # (the plan splits no fire of sixteen rows: more would lay sixteen
+    # partials a row it never fills)
+    max_splits = 1 if call.bucket_rows > 16 else 16
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     prep = launch(
@@ -845,6 +845,9 @@ kernel(
 def _cdiv(a, b):
     return (a + b - 1) // b
 
+def _align16(n):
+    return ((n + 15) // 16) * 16
+
 def _rocm_route_block(width):
     b = _cdiv(width, 64) * 64
     if b < 64:
@@ -853,7 +856,235 @@ def _rocm_route_block(width):
         b = 1024
     return b
 
+# attn.channel (attention over channels within each clip)
+def _channel_attn(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    if t == None:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != call.dtype("q"):
+            return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    width = call.cols("q")
+    head_dim = call.attr("head_dim", 0)
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    if head_dim <= 0 or head_dim > 256 or width <= 0 or width % head_dim != 0:
+        return None
+    if q_rows <= 0 or lanes <= 0 or q_rows > 2147483647 // width:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    table_bytes = _align16(lanes * width * head_dim * 4)
+    if table_bytes > 2147483647:
+        return None
+    sizes = [i32_val(lanes), i32_val(q_rows), i32_val(width), i32_val(head_dim), GRID_BASE(0)]
+    p_score = launch(
+        source = "rocm/attn/channel.hip",
+        entry = "::pie::attn::channel::scores<{}>".format(t),
+        grid = [width, lanes, 1],
+        block = [head_dim, 1, 1],
+        args = [IN("q", offset = False), IN("k", offset = False), IN("grid", offset = False), SCRATCH] + sizes,
+    )
+    p_mix = launch(
+        source = "rocm/attn/channel.hip",
+        entry = "::pie::attn::channel::mix<{}>".format(t),
+        grid = [_cdiv(q_rows * width, 256), 1, 1],
+        block = [256, 1, 1],
+        args = [IN("v", offset = False), IN("grid", offset = False), SCRATCH, OUT("o", offset = False)] + sizes,
+    )
+    return plan(passes = [p_score, p_mix], scratch_bytes = table_bytes)
+
+kernel(
+    "attn.channel",
+    target = "rocm",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["head_dim", "q_rows", "lanes"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _channel_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _channel_attn),
+    ],
+)
+
+# attn.window_sink (a drafted block's window, its sinks in)
+def _window_sink(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    kv = {"bf16": "::pie::bf16", "f32": "float"}.get(call.attr("kv_keys_dtype", ""))
+    if t == None or kv == None or call.dtype("o") != call.dtype("q") or call.dtype("positions") != dtype.i32 or call.dtype("request_of_token") != dtype.i32:
+        return None
+    sinks = {dtype.f32: "float", dtype.bf16: "::pie::bf16"}.get(call.dtype("sink"))
+    head_dim = call.attr("head_dim", 0)
+    window = call.attr("window", 0)
+    rows = call.attr("o_rows", 0)
+    page_size = call.attr("kv_page_size", 0)
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    if sinks == None or head_dim <= 0 or call.cols("q") % head_dim != 0 or rows <= 0 or window <= 0:
+        return None
+    if page_size <= 0 or k_stride <= 0 or call.attr("kv_layout_hnd", False):
+        return None
+    # One plane, every head's keys and values.
+    if call.attr("kv_seq_stride", 0) != head_dim:
+        return None
+    heads = call.cols("q") // head_dim
+    return launch(
+        source = "rocm/attn/window_sink.hip",
+        entry = "::pie::attn::window_sink<{}, {}, {}>".format(t, kv, sinks),
+        grid = [rows, heads, 1],
+        block = [128, 1, 1],
+        smem = 4 * (2 * head_dim + 128),
+        args = [
+            IN("q", offset = False),
+            KV_K("cache"),
+            IN_AUX("cache", 4),
+            IN_AUX("cache", 5),
+            u64_val(head_dim),
+            i32_val(page_size),
+            u64_val(k_stride),
+            i32_val(window),
+            IN("positions", offset = False),
+            IN("request_of_token", offset = False),
+            IN("sink", offset = False),
+            OUT("o", offset = False),
+            f32_val(call.attr("sm_scale", 1.0)),
+            i32_val(heads),
+            i32_val(head_dim),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "attn.window_sink",
+    target = "rocm",
+    stage = "pre",
+    ins = ["q", "positions", "request_of_token", "cache", "sink"],
+    outs = ["o"],
+    attrs = ["window", "head_dim", "sm_scale", "o_rows"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _window_sink),
+        variant(when = {"q.dtype": dtype.f32}, configure = _window_sink),
+    ],
+)
+
 # 1. attn.kv_append (`kv.hip` explicit + optional `kv_envelope.hip` update)
+_FLOATS = {dtype.bf16: "::pie::bf16", dtype.f32: "float"}
+
+# The element a plain kernel reads and writes a cache at.
+def _cache_element(call):
+    if call.attr("kv_f32", False):
+        return "float"
+    if call.attr("kv_bf16", False):
+        return "::pie::bf16"
+    return None
+
+# `attn.paged` over f32 rows or an f32 cache: a block a (row, head), every
+# form of the op, with no schedule and no scratch (`paged_plain.hip`).
+def _paged_plain(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    kv = _cache_element(call)
+    if t == None or kv == None or call.dtype("o") != call.dtype("q"):
+        return None
+    head_dim = call.attr("head_dim", 0)
+    kv_heads = call.attr("heads", 0)
+    if head_dim <= 0 or kv_heads <= 0 or call.cols("q") % head_dim != 0:
+        return None
+    heads = call.cols("q") // head_dim
+    if heads % kv_heads != 0:
+        return None
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    v_stride = call.attr("kv_page_stride_v_elems", 0)
+    # The query, the running sum, and a score a thread.
+    threads = 128
+    smem = 4 * (2 * head_dim + threads)
+    if k_stride <= 0 or v_stride <= 0 or smem > 65536 - 256:
+        return None
+    given = lambda slot: IN(slot, offset = False) if call.has(slot) else NULL_PTR
+    return launch(
+        source = "paged_plain.hip",
+        entry = "::pie::attn::paged_plain<{}, {}>".format(t, kv),
+        grid = [call.bucket_rows, heads, 1],
+        block = [threads, 1, 1],
+        smem = smem,
+        args = [
+            IN("q", offset = False),
+            KV_K("cache"),
+            KV_V("cache"),
+            SEQ_KV_META,
+            WINDOW,
+            given("ceiling"),
+            given("floor"),
+            given("selection"),
+            given("bias"),
+            OUT("o", offset = False),
+            OUT("lse", offset = False) if call.has("lse") else NULL_PTR,
+            i32_val(heads),
+            i32_val(kv_heads),
+            i32_val(head_dim),
+            u64_val(k_stride),
+            u64_val(v_stride),
+            f32_val(call.attr("sm_scale", 1.0)),
+        ] + [i32_val(call.attr(at, 0)) for at in ["window", "causal", "ahead", "picks", "ratio", "per_head", "extent", "log_floor"]] + [f32_val(call.attr("log_alpha", 0.0))],
+    )
+
+kernel(
+    "attn.paged_plain",
+    target = "rocm",
+    stage = "pre",
+    ins = ["q", "cache", "ceiling", "floor", "selection", "bias"],
+    outs = ["o", "lse"],
+    attrs = ["head_dim", "heads", "sm_scale", "window", "causal", "ahead", "picks", "ratio", "per_head", "extent", "log_floor", "log_alpha"],
+    variants = [
+        variant(when = {"q.dtype": dtype.f32}, configure = _paged_plain),
+        variant(when = {"q.dtype": dtype.bf16}, configure = _paged_plain),
+    ],
+)
+
+def _kv_append_plain(call, dev):
+    t = _FLOATS.get(call.dtype("k"))
+    kv = _cache_element(call)
+    rows = call.attr("k_rows", 0)
+    width = call.cols("k")
+    if t == None or kv == None or rows <= 0:
+        return None
+    # bf16 rows into a cache of their own element are the fast append's.
+    if call.dtype("k") == dtype.bf16 and not call.attr("kv_f32", False):
+        return None
+    if call.has("v") and (call.dtype("v") != call.dtype("k") or call.cols("v") != width or call.rows("v") != rows):
+        return None
+    hnd = call.attr("kv_layout_hnd", False)
+    head_dim = call.attr("kv_seq_stride", 0) if hnd else call.attr("kv_head_stride", 0)
+    page_size = call.attr("kv_page_size", 0)
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    v_stride = call.attr("kv_page_stride_v_elems", 0)
+    if head_dim <= 0 or width % head_dim != 0 or page_size <= 0 or k_stride <= 0 or v_stride <= 0:
+        return None
+    return launch(
+        source = "paged_plain.hip",
+        entry = "::pie::attn::kv_append_plain<{}, {}>".format(t, kv),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("k", offset = False),
+            IN("v", offset = False) if call.has("v") else IN("k", offset = False),
+            KV_K("cache"),
+            KV_V("cache"),
+            IN("write_page", offset = False),
+            IN("write_offset", offset = False),
+            IN_AUX("cache", 7),
+            i32_val(rows),
+            i32_val(page_size),
+            i32_val(width // head_dim),
+            i32_val(head_dim),
+            u64_val(k_stride),
+            u64_val(v_stride),
+            i32_val(1 if hnd else 0),
+            WINDOW,
+        ],
+    )
+
 def _rocm_kv_append(call, dev):
     k_rows = call.attr("k_rows", 0)
     k_cols = call.cols("k")
@@ -942,12 +1173,15 @@ kernel(
     attrs = ["k_rows", "num_requests"],
     variants = [
         variant(when = {"k.dtype": dtype.bf16}, configure = _rocm_kv_append),
+        variant(when = {"k.dtype": dtype.bf16}, configure = _kv_append_plain),
+        variant(when = {"k.dtype": dtype.f32}, configure = _kv_append_plain),
     ],
 )
 
 # 2. attn.dense (bidirectional segmented dense attention, `dense.hip`)
 def _rocm_dense_bidirectional(call, dev):
-    if call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+    dt = call.dtype("q")
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
     head_dim = call.attr("head_dim", 0)
     if head_dim <= 0 or head_dim > 256:
@@ -975,11 +1209,13 @@ def _rocm_dense_bidirectional(call, dev):
     if q_rows <= 0 or num_segments <= 0:
         return None
     sm_scale = call.attr("sm_scale", 0.0)
+    plain = dt == dtype.f32
     return launch(
         source = "rocm/attn/dense.hip",
-        entry = "::pie::attn::dense_bidirectional<{}, 4>".format(stamp),
-        grid = [_cdiv(q_rows, 64), num_q_heads, 1],
-        block = [256, 1, 1],
+        entry = "::pie::attn::dense_plain<float>" if plain else "::pie::attn::dense_bidirectional<{}, 4>".format(stamp),
+        grid = [q_rows if plain else _cdiv(q_rows, 64), num_q_heads, 1],
+        block = [128 if plain else 256, 1, 1],
+        smem = 4 * (2 * head_dim + 128) if plain else 0,
         args = [
             IN("q", offset = False),
             IN("k", offset = False),
@@ -1005,24 +1241,24 @@ kernel(
     attrs = ["head_dim", "sm_scale", "q_rows", "num_segments"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_dense_bidirectional),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_dense_bidirectional),
     ],
 )
 
 # 3. attn.voxel (voxel / clip segmented dense attention, `dense.hip`)
 def _rocm_voxel_attn(call, dev):
-    if call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+    # q, k, v and o all one element
+    dt = call.dtype("q")
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
-    if not call.attr("aligned16", False):
+    elem = {dtype.bf16: "::pie::bf16", dtype.f16: "::pie::f16", dtype.f32: "float"}.get(dt)
+    if elem == None or not call.attr("aligned16", False):
         return None
+    # A row a wave, each lane its `width / 64` columns in registers.
     width = call.cols("q")
-    if width == 256:
-        qpw = 4
-    elif width == 384 or width == 512:
-        qpw = 2
-    elif width == 640 or width == 1024:
-        qpw = 1
-    else:
+    if width <= 0 or width > 1536 or width % 64 != 0:
         return None
+    qpw = 4 if width <= 256 else (2 if width <= 512 else 1)
     q_rows = call.attr("q_rows", 0)
     lanes = call.attr("lanes", 0)
     # 0 the clip, n > 0 blocks of n frames, -1 frame-causal.
@@ -1038,7 +1274,7 @@ def _rocm_voxel_attn(call, dev):
     blocks = _cdiv(q_rows, 2 * qpw)
     return launch(
         source = "rocm/attn/dense.hip",
-        entry = "::pie::attn::voxel::attention<{}, {}>".format(width, qpw),
+        entry = "::pie::attn::voxel::attention<{}, {}, {}>".format(elem, width, qpw),
         grid = [blocks, 1, 1],
         block = [128, 1, 1],
         args = [
@@ -1064,13 +1300,19 @@ kernel(
     attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_voxel_attn),
+        variant(when = {"q.dtype": dtype.f16}, configure = _rocm_voxel_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_voxel_attn),
     ],
 )
 
 # 3b. attn.rel_pos (Transformer-XL relative-position attention over voxel clips)
 def _rocm_rel_pos_attn(call, dev):
-    for slot in ["q", "k", "v", "rel_k", "o"]:
-        if call.dtype(slot) != dtype.bf16:
+    t = _FLOATS.get(call.dtype("q"))
+    w = _FLOATS.get(call.dtype("rel_k"))
+    if t == None or w == None:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != call.dtype("q"):
             return None
     if call.dtype("bias_u") != dtype.f32 or call.dtype("bias_v") != dtype.f32:
         return None
@@ -1112,14 +1354,14 @@ def _rocm_rel_pos_attn(call, dev):
     )
     p_proj = launch(
         source = "rocm/attn/rel_pos.hip",
-        entry = "::pie::attn::rel_pos::project",
+        entry = "::pie::attn::rel_pos::project<{}>".format(w),
         grid = [_cdiv(span, 64), _cdiv(width, 64), 1],
         block = [256, 1, 1],
         args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
     )
     p_attn = launch(
         source = "rocm/attn/rel_pos.hip",
-        entry = "::pie::attn::rel_pos::attention<{}>".format(head_dim),
+        entry = "::pie::attn::rel_pos::attention<{}, {}>".format(head_dim, t),
         grid = [_cdiv(q_rows, 4), heads, 1],
         block = [256, 1, 1],
         args = [
@@ -1152,6 +1394,78 @@ kernel(
     attrs = ["heads", "sm_scale", "base", "chunk", "left", "q_rows", "lanes"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_rel_pos_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_rel_pos_attn),
+    ],
+)
+
+# 3c. attn.voxel_window (each voxel over the box of voxels around it)
+def _rocm_voxel_window(call, dev):
+    dt = call.dtype("q")
+    if dt != dtype.bf16 and dt != dtype.f32:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    width = call.cols("q")
+    d = call.attr("head_dim", 0)
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    tiles = call.attr("tiles", 0)
+    if d <= 0 or width <= 0 or width % d != 0 or q_rows <= 0 or lanes <= 0 or tiles <= 0:
+        return None
+    # The voxels a block takes, neighbours that share their boxes' keys.
+    tile = [call.attr(at, 1) for at in ["tile_t", "tile_h", "tile_w"]]
+    voxels = tile[0] * tile[1] * tile[2]
+    if tiles > 2147483647:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != dt or call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    heads = width // d
+    sides = [call.attr(at, 1) for at in ["window_t", "window_h", "window_w"]]
+    planes = [IN("q", offset = False), IN("k", offset = False), IN("v", offset = False), IN("grid", offset = False), OUT("o", offset = False)]
+    sm_scale = call.attr("sm_scale", 0.0)
+    if dt == dtype.bf16 and d % 16 == 0 and d <= 128:
+        source = "voxel_window_mfma.hip"
+        block, slices, shape = 4 * voxels, 1, []
+        entry = "::pie::attn::voxel_window::attention_mfma<{}, {}, {}, {}>".format(d, tile[0], tile[1], tile[2])
+        smem = 0
+        scale = sm_scale * 1.4426950408889634
+    else:
+        source = "voxel_window.hip"
+        block, slices, shape = voxels, _cdiv(d, 32), [i32_val(d)]
+        entry = "::pie::attn::voxel_window::attention<{}, {}, {}, {}>".format("::pie::bf16" if dt == dtype.bf16 else "float", tile[0], tile[1], tile[2])
+        smem = 16 * 4 * (32 + d)
+        scale = sm_scale
+    if smem > 65536 - 256:
+        return None
+    # A launch over a run of the tiles, each run some two tera-operations: any
+    # runs land the same bits.
+    keys = (sides[0] + tile[0] - 1) * (sides[1] + tile[1] - 1) * (sides[2] + tile[2] - 1)
+    run = max(2000000000000 // (4 * width * voxels * keys), 1)
+    run = max(run, _cdiv(tiles, 64))
+    passes = []
+    for first in range(0, tiles, run):
+        passes.append(launch(
+            source = source,
+            entry = entry,
+            grid = [min(run, tiles - first), heads, slices],
+            block = [block, 1, 1],
+            smem = smem,
+            args = planes + [i32_val(lanes), i32_val(width)] + shape + [i32_val(first), GRID_BASE(0)]
+                + [i32_val(side) for side in sides] + [f32_val(scale)],
+        ))
+    return plan(passes = passes)
+
+kernel(
+    "attn.voxel_window",
+    target = "rocm",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["window_t", "window_h", "window_w", "head_dim", "sm_scale", "q_rows", "lanes", "tile_t", "tile_h", "tile_w", "tiles"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_voxel_window),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_voxel_window),
     ],
 )
 
@@ -1236,18 +1550,21 @@ def _rocm_mla_kv_append(call, dev):
     k_stride = call.attr("kv_page_stride_k_elems", 0)
     if ckv_rows <= 0 or num_requests <= 0 or page_size <= 0 or k_stride <= 0:
         return None
+    t = _FLOATS.get(call.dtype("kv_c"))
+    kv = _cache_element(call)
+    plain = "::pie::attn::mla_kv_append<false, {}, {}>".format(t, kv)
     kv_c_cols = call.cols("kv_c")
     if kv_c_cols <= 0:
         return None
     v_stride = call.attr("kv_page_stride_v_elems", 0)
     if not call.has("k_pe"):
-        if not call.attr("kv_bf16", False) or call.attr("kv_layout_hnd", False):
+        if t == None or kv == None or call.attr("kv_layout_hnd", False):
             return None
         if call.attr("kv_seq_stride", 0) != kv_c_cols:
             return None
         return launch(
             source = "rocm/attn/mla.hip",
-            entry = "::pie::attn::mla_kv_append<false>",
+            entry = plain,
             grid = [ckv_rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -1275,7 +1592,7 @@ def _rocm_mla_kv_append(call, dev):
     keys_dt = call.attr("kv_keys_dtype", "")
     keys_w = call.attr("kv_keys_width", 0)
 
-    if keys_dt == "u8" and (keys_w == 512 or keys_w == 576):
+    if call.dtype("kv_c") == dtype.bf16 and keys_dt == "u8" and (keys_w == 512 or keys_w == 576):
         rope = keys_w - 512
         if kv_c_cols != 512:
             return None
@@ -1306,13 +1623,13 @@ def _rocm_mla_kv_append(call, dev):
             ],
         )
 
-    if call.attr("kv_values_dtype", "") != "bf16":
+    if t == None or kv == None or call.dtype("k_pe") != call.dtype("kv_c") or call.attr("kv_values_dtype", "") != keys_dt:
         return None
     if v_stride <= 0 or k_pe_rows != ckv_rows:
         return None
     return launch(
         source = "rocm/attn/mla.hip",
-        entry = "::pie::attn::mla_kv_append<false>",
+        entry = plain,
         grid = [ckv_rows, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -1344,6 +1661,7 @@ kernel(
     attrs = ["ckv_rows", "num_requests"],
     variants = [
         variant(when = {"kv_c.dtype": dtype.bf16}, configure = _rocm_mla_kv_append),
+        variant(when = {"kv_c.dtype": dtype.f32}, configure = _rocm_mla_kv_append),
     ],
 )
 
@@ -1366,7 +1684,7 @@ def _rocm_index_block_mean(call, dev):
         return None
     return launch(
         source = "rocm/attn/pool.hip",
-        entry = "::pie::attn::index_block_mean_paged",
+        entry = "::pie::attn::index_block_mean_paged<::pie::bf16, ::pie::bf16>",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -1473,7 +1791,7 @@ def _rocm_pool_kv_append(call, dev):
             return None
     return launch(
         source = "rocm/attn/pool.hip",
-        entry = "::pie::attn::pool_store_entries",
+        entry = "::pie::attn::pool_store_entries<::pie::bf16, ::pie::bf16>",
         grid = [rows, 1, 1],
         block = [_rocm_route_block(head_dim), 1, 1],
         args = [
@@ -1505,7 +1823,9 @@ kernel(
 
 # 11. attn.pool_lse (`pool.hip`; 512-dim latent declines to ROCm MFMA `latent::gather`)
 def _rocm_pool_lse(call, dev):
-    if call.dtype("o") != dtype.bf16 or call.dtype("lse") != dtype.f32:
+    t = _FLOATS.get(call.dtype("q"))
+    kv = "float" if call.attr("kv_f32", False) else "::pie::bf16"
+    if t == None or call.dtype("o") != call.dtype("q") or call.dtype("lse") != dtype.f32:
         return None
     if call.dtype("request_of_token") != dtype.i32:
         return None
@@ -1518,7 +1838,7 @@ def _rocm_pool_lse(call, dev):
     sm_scale = call.attr("sm_scale", 0.0)
     if ratio <= 0 or heads <= 0 or head_dim <= 0 or head_dim > 1024 or o_rows <= 0 or page_size <= 0 or k_stride <= 0:
         return None
-    if head_dim == 512:
+    if head_dim == 512 and t != "float" and kv != "float":
         return None
     hnd = call.attr("kv_layout_hnd", False)
     if hnd:
@@ -1548,7 +1868,7 @@ def _rocm_pool_lse(call, dev):
     smem = (4 * head_dim + 8) * 4
     return launch(
         source = "rocm/attn/pool.hip",
-        entry = "::pie::attn::pool_lse_paged",
+        entry = "::pie::attn::pool_lse_paged<{}, {}>".format(t, kv),
         grid = [o_rows, heads // g, 1],
         block = [256, 1, 1],
         smem = smem,
@@ -1584,6 +1904,7 @@ kernel(
     attrs = ["ratio", "top_k", "heads", "head_dim", "sm_scale", "o_rows"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_pool_lse),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_pool_lse),
     ],
 )
 

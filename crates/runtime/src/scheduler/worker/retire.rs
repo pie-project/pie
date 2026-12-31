@@ -3,18 +3,12 @@
 
 use super::*;
 
-/// A launch with the copies of its pipeline queued just before it: its
-/// pipeline, its fire, and the items, released together.
-type Unit = (Option<ProcessId>, Option<u64>, Vec<QueuedItem>);
-
 impl BatchScheduler {
-    /// Takes out of `pending` what the pipelines of held fires queued behind
-    /// them, launches and the copies that fill what they read, and the
-    /// launches of a kv set a held fire names with a higher id than it
+    /// Takes out of `pending` the launches the pipelines of held fires queued
+    /// behind them, and those of a kv set a held fire names with a higher id than it
     /// (another pipeline's of the set): posted ahead of the held fires,
-    /// they would read what those have not written. A launch taken so takes
-    /// its pipeline's copies queued just before it, and its pipeline's
-    /// later ones follow it. Each launch of a process taken there holds a
+    /// they would read what those have not written. What its pipeline queued
+    /// later follows a launch taken so. Each launch of a process taken there holds a
     /// [`crate::planner::FireBehindHeld`] while it waits.
     pub(super) fn hold_behind(
         held: &mut [HeldForPlacement],
@@ -28,12 +22,6 @@ impl BatchScheduler {
             QueuedItem::Launch(launch) => held
                 .iter()
                 .rposition(|batch| batch.holds_before(&launch.request)),
-            QueuedItem::PreLaunchCopy {
-                pipeline_id: Some(pipeline),
-                ..
-            } => held
-                .iter()
-                .rposition(|batch| batch.holds(*pipeline) || batch.holds_later(*pipeline)),
             _ => None,
         };
         if !pending.iter().any(|item| holder(held, item).is_some()) {
@@ -45,18 +33,6 @@ impl BatchScheduler {
                 Some(at) => {
                     let mut item = item;
                     if let QueuedItem::Launch(launch) = &mut item {
-                        if let Some(pipeline) = launch.pipeline_id {
-                            let mut copies = Vec::new();
-                            while let Some(QueuedItem::PreLaunchCopy {
-                                pipeline_id: Some(theirs),
-                                ..
-                            }) = kept.back()
-                                && *theirs == pipeline
-                            {
-                                copies.push(kept.pop_back().expect("a copy stands last"));
-                            }
-                            held[at].later.extend(copies.into_iter().rev());
-                        }
                         // One that holds its token of room already is
                         // counted by it, unless that goes below.
                         let away = held[at].away;
@@ -92,20 +68,19 @@ impl BatchScheduler {
     /// granted again ([`Self::retake_given_back`]); their leases and touches
     /// are given back and their room tokens dropped before it answers.
     /// Other processes' fires stay where they were. How many launches it
-    /// took: none where none of `pid`'s is held, where one of those it
-    /// would take has nothing to give back with, or while a copy ahead of
-    /// them is on the card; those stay held as they were.
+    /// took: none where none of `pid`'s is held, or where one of
+    /// those it would take has nothing to give back with; those stay held as
+    /// they were.
     pub(super) fn give_back_held(
         held: &mut Vec<HeldForPlacement>,
-        controls: &InFlightControls,
         pid: ProcessId,
         engine_id: EngineId,
     ) -> usize {
         let mine = |request: &PendingRequest| request.process_id == Some(pid);
         // Its pipelines: those of its held fires, and those of its launches
         // waiting behind any (another pipeline of its on a set of a held
-        // fire's waits by set, not by pipeline): each goes with its copies
-        // and whatever follows it in its pipeline.
+        // fire's waits by set, not by pipeline): each goes with
+        // whatever follows it in its pipeline.
         let pipelines: HashSet<ProcessId> = held
             .iter()
             .filter(|batch| !batch.away)
@@ -119,13 +94,11 @@ impl BatchScheduler {
             .filter(|request| mine(request))
             .filter_map(|request| request.pipeline_id)
             .collect();
-        let behind = |item: &QueuedItem| {
-            match item {
-                QueuedItem::Launch(launch) => launch.pipeline_id,
-                QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
-                _ => None,
+        let behind = |item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => {
+                (launch.pipeline_id).is_some_and(|pipeline| pipelines.contains(&pipeline))
             }
-            .is_some_and(|pipeline| pipelines.contains(&pipeline))
+            _ => false,
         };
         let mut any = false;
         let mut givable = true;
@@ -142,17 +115,7 @@ impl BatchScheduler {
                 }
             }
         }
-        // A copy of its pipelines' posted ahead of a fire may still be
-        // writing the pages the fire reads: they are not given up under it.
-        // It settles shortly, and the planner asks again.
-        let copying = controls.settling.iter().any(|control| {
-            control.prelaunch
-                && (control.process_id == Some(pid)
-                    || control
-                        .pipeline_id
-                        .is_some_and(|pipeline| pipelines.contains(&pipeline)))
-        });
-        if !any || !givable || copying {
+        if !any || !givable {
             return 0;
         }
         let (mut requests, mut later) = (Vec::new(), Vec::new());
@@ -306,26 +269,15 @@ impl BatchScheduler {
             batch.later.retain(|item| {
                 let keep = match item {
                     QueuedItem::Launch(launch) => !gone(launch.process_id, launch.pipeline_id),
-                    QueuedItem::PreLaunchCopy {
-                        process_id,
-                        pipeline_id,
-                        ..
-                    } => !gone(*process_id, *pipeline_id),
                     _ => true,
                 };
-                if !keep {
-                    match item {
-                        QueuedItem::Launch(launch) => {
-                            if let Some(back) = &launch.give_back {
-                                back.unpark_to_fail();
-                            }
-                            launch.completion.reject_unsubmitted(WHY);
-                        }
-                        QueuedItem::PreLaunchCopy {
-                            logical_completion, ..
-                        } => logical_completion.reject_unsubmitted(WHY),
-                        _ => {}
+                if let QueuedItem::Launch(launch) = item
+                    && !keep
+                {
+                    if let Some(back) = &launch.give_back {
+                        back.unpark_to_fail();
                     }
+                    launch.completion.reject_unsubmitted(WHY);
                 }
                 keep
             });
@@ -568,16 +520,15 @@ impl BatchScheduler {
         true
     }
 
-    /// What held batches release, in each pipeline's order: no launch or
-    /// copy of a pipeline goes while an earlier fire of it is still held.
+    /// What held batches release, in each pipeline's order: no launch of
+    /// a pipeline goes while an earlier fire of it is still held.
     /// The batches went by when each was held, and a batch carries fires
     /// of several pipelines: one held after another can carry an earlier
     /// fire of a pipeline than the launches the other holds behind it
     /// (fire 5090 of one batch, 5093 queued behind the other's 5088), or
     /// each an earlier fire of the other's pipeline. So the launches are
-    /// put in the order their fires were made, over every pipeline, each
-    /// copy before the launch after it it fills for; and those behind an
-    /// earlier fire of their pipeline or of a kv set of theirs still
+    /// put in the order their fires were made, over every pipeline; and
+    /// those behind an earlier fire of their pipeline or of a kv set of theirs still
     /// waiting go back, behind it, with what follows them in their
     /// pipeline. Ordered by pipeline alone, a fire of a set released in a
     /// batch before another's earlier fire of it would go ahead of it, and
@@ -590,75 +541,30 @@ impl BatchScheduler {
         released: Vec<QueuedItem>,
         waiting: &mut [HeldForPlacement],
     ) -> Vec<QueuedItem> {
-        let pipeline_of = |item: &QueuedItem| match item {
-            QueuedItem::Launch(launch) => launch.pipeline_id,
-            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
-            _ => None,
-        };
         let fire_of = |item: &QueuedItem| match item {
             QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
             _ => None,
         };
-        // Each launch with the copies of its pipeline queued just before
-        // it: one unit, kept together.
-        let mut units: Vec<Unit> = Vec::new();
-        let mut copies: HashMap<ProcessId, Vec<QueuedItem>> = HashMap::new();
-        for item in released {
-            let pipeline = pipeline_of(&item);
-            match (pipeline, fire_of(&item)) {
-                (Some(pipeline), None) => copies.entry(pipeline).or_default().push(item),
-                (pipeline, fire) => {
-                    let mut unit = pipeline
-                        .and_then(|pipeline| copies.remove(&pipeline))
-                        .unwrap_or_default();
-                    unit.push(item);
-                    units.push((pipeline, fire, unit));
-                }
-            }
-        }
-        for (pipeline, rest) in copies {
-            units.push((Some(pipeline), None, rest));
-        }
         // Each launch in the order the fires were made, over every
-        // pipeline: a unit is asked once those of lower ids are placed,
-        // gone or gone back, and only lower ids hold it back, so one pass
-        // places all. Copies of no launch stand last, as they came.
-        units.sort_by_key(|(_, fire, _)| (fire.is_none(), *fire));
+        // pipeline: one is asked once those of lower ids are placed, gone
+        // or gone back, and only lower ids hold it back, so one pass places
+        // all.
+        let mut released = released;
+        released.sort_by_key(|item| (fire_of(item).is_none(), fire_of(item)));
         let mut go = Vec::new();
-        for (pipeline, fire, unit) in units {
-            let request = unit.iter().rev().find_map(|item| match item {
-                QueuedItem::Launch(launch) => Some(&*launch.request),
-                _ => None,
-            });
+        for item in released {
             // The last still waiting that holds an earlier fire of its
             // pipeline or of a set of its.
-            let holder = request.and_then(|request| {
-                waiting
+            let holder = match &item {
+                QueuedItem::Launch(launch) => waiting
                     .iter()
-                    .rposition(|batch| batch.holds_earlier(request))
-            });
-            let holds_pipeline = |batch: &HeldForPlacement, pipeline: ProcessId| {
-                batch.holds(pipeline) || batch.holds_later(pipeline)
+                    .rposition(|batch| batch.holds_earlier(&launch.request)),
+                _ => None,
             };
-            // Copies of no launch go behind what of their pipeline waits.
-            let behind = holder.is_some()
-                || (fire.is_none()
-                    && pipeline.is_some_and(|pipeline| {
-                        waiting.iter().any(|batch| holds_pipeline(batch, pipeline))
-                    }));
-            if !behind {
-                go.extend(unit);
-                continue;
+            match holder {
+                Some(at) => waiting[at].later.push(item),
+                None => go.push(item),
             }
-            let at = holder
-                .or_else(|| {
-                    let pipeline = pipeline?;
-                    waiting
-                        .iter()
-                        .rposition(|batch| holds_pipeline(batch, pipeline))
-                })
-                .expect("a unit held back is held by a batch");
-            waiting[at].later.extend(unit);
         }
         go
     }
@@ -958,10 +864,7 @@ impl BatchScheduler {
         progress
     }
 
-    pub(super) fn retire_ready_control(
-        in_flight_control: &mut InFlightControls,
-        queue: &mut PendingQueue,
-    ) -> bool {
+    pub(super) fn retire_ready_control(in_flight_control: &mut InFlightControls) -> bool {
         let mut retired = false;
         let mut index = 0;
         while index < in_flight_control.settling.len() {
@@ -974,32 +877,13 @@ impl BatchScheduler {
                 continue;
             };
             let pending = in_flight_control.settling.remove(index);
-            let operation = pending.operation;
-            if let Some(tracked) = pending.tracked_completion.as_ref() {
-                tracked.resolve(&result);
-            }
-            if let Err(ref err) = result {
+            pending.completion.resolve(&result);
+            if let Err(err) = &result {
                 tracing::warn!(
                     ?err,
-                    operation,
+                    what = pending.what,
                     "direct control completion closed before callback"
                 );
-                if let Some(logical) = pending.logical_completion.as_ref() {
-                    logical.reject_unsubmitted(format!("pre-launch {operation} failed: {err:#}"));
-                }
-            } else if let Some(logical) = pending.logical_completion.as_ref()
-                && logical.cancel_requested()
-            {
-                queue.retain(|item| match item {
-                    QueuedItem::Launch(launch) => !launch.completion.same_request(logical),
-                    QueuedItem::PreLaunchCopy {
-                        logical_completion, ..
-                    } => !logical_completion.same_request(logical),
-                    _ => true,
-                });
-                if !logical.is_settled() {
-                    logical.reject_unsubmitted("logical fire cancelled during pre-launch copy");
-                }
             }
             retired = true;
         }
@@ -1177,15 +1061,7 @@ impl BatchScheduler {
                     // its items moving for good).
                     Err(error) => {
                         let pending = in_flight_control.settling.remove(index);
-                        if let Some(tracked) = pending.tracked_completion.as_ref() {
-                            tracked.resolve(&Err(anyhow!("{error}")));
-                        }
-                        if let Some(logical) = pending.logical_completion.as_ref() {
-                            logical.reject_unsubmitted(format!(
-                                "pre-launch {} failed: {error}",
-                                pending.operation
-                            ));
-                        }
+                        pending.completion.resolve(&Err(anyhow!("{error}")));
                     }
                 }
             }

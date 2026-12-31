@@ -1,13 +1,12 @@
 #include "ssm/copy.cuh"
 #include "prim/state_rows.cuh"
 #include "ssm/carry.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
-constexpr int gqa_smem_bv = 128;
-
-template <typename StateT, bool KLast>
 __device__ __forceinline__ void gdn_step_impl(
+    Live live,
     const float* __restrict__ q_norm_kh,
     const float* __restrict__ k_norm_kh,
     const float* __restrict__ v,
@@ -17,21 +16,18 @@ __device__ __forceinline__ void gdn_step_impl(
     float*       __restrict__ out,
     int K_h, int V_h, int K_d, int V_d,
     bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
+    const u8* __restrict__ write_state_mask)
 {
     const int r = blockIdx.x;
 
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    if (live.past(r)) return;
 
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
     const int h = blockIdx.y;
     const int repeat = V_h / K_h;
     const int h_k = h / repeat;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
-    const bool fold = folds(write_state, write_state_mask, rl);
+    const bool fold = folds(write_state, write_state_mask, r);
 
     const long long qh = ((long long)r * K_h + h_k) * K_d;
     const long long vh = (long long)r * V_h + h;
@@ -41,8 +37,8 @@ __device__ __forceinline__ void gdn_step_impl(
     const float  g_h = __expf(g_log[vh]);
     const float  beta_h = beta[vh];
 
-    StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
-    float* out_bh = out + ((long long)r_row * V_h + h) * V_d;
+    float* state = rows.atom<float>(rid, h, (long long)K_d * V_d);
+    float* out_bh = out + ((long long)r * V_h + h) * V_d;
 
     extern __shared__ float smem[];
     float* sq = smem;
@@ -55,34 +51,22 @@ __device__ __forceinline__ void gdn_step_impl(
     __syncthreads();
 
     for (int v_idx = threadIdx.x; v_idx < V_d; v_idx += blockDim.x) {
+        float* col = state + v_idx;
         float kv_mem = 0.f;
-        for (int k_idx = 0; k_idx < K_d; ++k_idx) {
-            const long long off =
-                state_offset<KLast>(k_idx, v_idx, K_d, V_d);
-            const float s = state_load(state + off) * g_h;
-            if (fold) state_store(state + off, s);
-            kv_mem += s * sk[k_idx];
-        }
+        for (int k_idx = 0; k_idx < K_d; ++k_idx) kv_mem += col[(long long)k_idx * V_d] * g_h * sk[k_idx];
 
-        const float v_t = v_h[v_idx];
-        const float delta = (v_t - kv_mem) * beta_h;
+        const float delta = (v_h[v_idx] - kv_mem) * beta_h;
 
         float out_v = 0.f;
         for (int k_idx = 0; k_idx < K_d; ++k_idx) {
-            const long long off =
-                state_offset<KLast>(k_idx, v_idx, K_d, V_d);
-            const float decayed = fold
-                ? state_load(state + off)
-                : state_round<StateT>(state_load(state + off) * g_h);
-            const float s = decayed + sk[k_idx] * delta;
-            if (fold) state_store(state + off, s);
+            const float s = g_h * col[(long long)k_idx * V_d] + sk[k_idx] * delta;
+            if (fold) col[(long long)k_idx * V_d] = s;
             out_v += s * sq[k_idx];
         }
         out_bh[v_idx] = out_v;
     }
 }
 
-template <typename StateT, bool KLast>
 __global__ void gdn_step(
     const float* __restrict__ q_norm_kh,
     const float* __restrict__ k_norm_kh,
@@ -94,136 +78,11 @@ __global__ void gdn_step(
     int K_h, int V_h, int K_d, int V_d,
     bool write_state,
     const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_step_impl<StateT, KLast>(
-        q_norm_kh, k_norm_kh, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state, write_state_mask, win);
-}
-
-template <int BV>
-__device__ __forceinline__ void gdn_step_smem_impl(
-    const float* __restrict__ q_norm_kh,
-    const float* __restrict__ k_norm_kh,
-    const float* __restrict__ v,
-    const float* __restrict__ g_log,
-    const float* __restrict__ beta,
-    StateRows rows,
-    float*       __restrict__ out,
-    int K_h, int V_h, int K_d, int V_d,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
-    const int vt = blockIdx.x;
-    const int r  = blockIdx.y;
-
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-    const int h  = blockIdx.z;
-    const int v_idx = vt * BV + threadIdx.x;
-    if (v_idx >= V_d) return;
-    const int repeat = V_h / K_h;
-    const int h_k = h / repeat;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
-    if (rid[0] < 0) return;
-    const bool fold = folds(write_state, write_state_mask, rl);
-
-    const long long qh = ((long long)r * K_h + h_k) * K_d;
-    const long long vh = (long long)r * V_h + h;
-    const float* v_h = v + vh * V_d;
-    const float g_h = __expf(g_log[vh]);
-    const float beta_h = beta[vh];
-
-    __nv_bfloat16* state = rows.atom<__nv_bfloat16>(rid, h, (long long)K_d * V_d);
-    float* out_bh = out + ((long long)r_row * V_h + h) * V_d;
-
-    extern __shared__ __nv_bfloat16 smem_smem_step[];
-    __nv_bfloat16* s_state = smem_smem_step;
-    float* sq = (float*)(smem_smem_step + K_d * BV);
-    float* sk = sq + K_d;
-
-    const bool vec_tile =
-        (BV == V_d) && ((V_d & 7) == 0) &&
-        ((reinterpret_cast<usize>(state) & 15) == 0);
-    const int n_vec = (K_d * V_d) >> 3;
-    if (vec_tile) {
-        const uint4* __restrict__ src = reinterpret_cast<const uint4*>(state);
-        uint4* __restrict__ dst = reinterpret_cast<uint4*>(s_state);
-        for (int i = threadIdx.x; i < n_vec; i += BV) dst[i] = src[i];
-    } else {
-        constexpr int kStageTile = 16;
-        __nv_bfloat16 staged[kStageTile];
-        int k = 0;
-        for (; k + kStageTile <= K_d; k += kStageTile) {
-            #pragma unroll
-            for (int u = 0; u < kStageTile; ++u) {
-                staged[u] = state[(long long)(k + u) * V_d + v_idx];
-            }
-            #pragma unroll
-            for (int u = 0; u < kStageTile; ++u) {
-                s_state[(k + u) * BV + threadIdx.x] = staged[u];
-            }
-        }
-        for (; k < K_d; ++k) {
-            s_state[k * BV + threadIdx.x] =
-                state[(long long)k * V_d + v_idx];
-        }
-    }
-    const float* q_h = q_norm_kh + qh;
-    const float* k_h = k_norm_kh + qh;
-    for (int i = threadIdx.x; i < K_d; i += blockDim.x) {
-        sq[i] = q_h[i];
-        sk[i] = k_h[i];
-    }
-    __syncthreads();
-
-    float kv_mem = 0.f;
-    for (int k = 0; k < K_d; ++k) {
-        float s = __bfloat162float(s_state[k * BV + threadIdx.x]) * g_h;
-        kv_mem += s * sk[k];
-    }
-    const float delta = (v_h[v_idx] - kv_mem) * beta_h;
-
-    float out_v = 0.f;
-    for (int k = 0; k < K_d; ++k) {
-        const float sg = __bfloat162float(__float2bfloat16(
-            __bfloat162float(s_state[k * BV + threadIdx.x]) * g_h));
-        float s = sg + sk[k] * delta;
-        out_v += s * sq[k];
-
-        if (vec_tile) {
-            s_state[k * BV + threadIdx.x] = __float2bfloat16(s);
-        } else if (fold) {
-            state[(long long)k * V_d + v_idx] = __float2bfloat16(s);
-        }
-    }
-    out_bh[v_idx] = out_v;
-    if (vec_tile && fold) {
-        __syncthreads();
-        const uint4* __restrict__ src = reinterpret_cast<const uint4*>(s_state);
-        uint4* __restrict__ dst = reinterpret_cast<uint4*>(state);
-        for (int i = threadIdx.x; i < n_vec; i += BV) dst[i] = src[i];
-    }
-}
-
-template <int BV>
-__global__ void gdn_step_smem(
-    const float* __restrict__ q_norm_kh,
-    const float* __restrict__ k_norm_kh,
-    const float* __restrict__ v,
-    const float* __restrict__ g_log,
-    const float* __restrict__ beta,
-    StateRows rows,
-    float*       __restrict__ out,
-    int K_h, int V_h, int K_d, int V_d,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
-    gdn_step_smem_impl<BV>(
-        q_norm_kh, k_norm_kh, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state, write_state_mask, win);
+    windowed<&gdn_step_impl>(
+        win, q_norm_kh, k_norm_kh, v, g_log, beta, rows, by_rows(out, V_h * V_d), K_h, V_h, K_d,
+        V_d, write_state, by_lanes(write_state_mask));
 }
 
 // One decode step of the gated delta rule, streamed: a warp owns a 16-wide
@@ -232,21 +91,43 @@ __global__ void gdn_step_smem(
 // norms, column sums and update stay in the warp. Persistent warps prefetch
 // the next tile's operands into their other shared stage. The host keeps the
 // planes 16-byte aligned and the key width a multiple of 16 up to 128.
-constexpr int GDN_STREAM_STAGE = 4096 + 512 + 32 + 32;
+// A stage: the state tile (f32), the q and k rows, the value slice, two gates.
+constexpr int GDN_STAGE_QK = 8192;
+constexpr int GDN_STAGE_V = GDN_STAGE_QK + 512;
+constexpr int GDN_STAGE_G = GDN_STAGE_V + 32;
+constexpr int GDN_STREAM_STAGE = GDN_STAGE_G + 32;
+
+// A lane's eight columns of a state row, loaded and stored whole.
+__device__ __forceinline__ void gdn_load8(const void* __restrict__ p, float (&s)[8])
+{
+    const float4 a = reinterpret_cast<const float4*>(p)[0];
+    const float4 b = reinterpret_cast<const float4*>(p)[1];
+    s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w;
+    s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
+}
+
+__device__ __forceinline__ void gdn_store8(float* __restrict__ p, const float (&s)[8])
+{
+    reinterpret_cast<float4*>(p)[0] = make_float4(s[0], s[1], s[2], s[3]);
+    reinterpret_cast<float4*>(p)[1] = make_float4(s[4], s[5], s[6], s[7]);
+}
+
+// The fold of one row into a warp's tile: `S <- g S + k u^T`.
+__device__ __forceinline__ void gdn_fold_row(float (&s)[8][8], float g, const float (&ki)[8],
+                                             const float (&uu)[8])
+{
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) s[m][u] = g * s[m][u] + ki[m] * uu[u];
+    }
+}
 
 template <int W>
-__global__ void __launch_bounds__(W * 32) gdn_step_fused(
-    const bf16* __restrict__ qkv_post,
-    const float* __restrict__ gates,
-    StateRows rows,
-    float* __restrict__ out,
-    int K_h, int V_h, int K_d, int V_d, int conv_dim,
-    float q_scale,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    int tiles,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void gdn_step_fused_rows(
+    Live live, const bf16* __restrict__ qkv_post, const float* __restrict__ gates, StateRows rows,
+    float* __restrict__ out, int K_h, int V_h, int K_d, int V_d, int conv_dim, float q_scale,
+    bool write_state, const u8* __restrict__ write_state_mask, int tiles) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer (`conv1d`) is done; its own dependents (`rmsnorm_gated`) may
     // launch from here.
@@ -262,15 +143,14 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
     const int vts = V_d / 16;
     const int group = V_h / K_h;
     const int K_dim = K_h * K_d;
-    const int live_rows = win != nullptr ? static_cast<int>(win[0]) : 0x7fffffff;
 
     struct Tile {
         bool live;
         bool fold;
-        int r_row;
+        int r;
         int h;
         int j0;
-        __nv_bfloat16* cell;
+        float* cell;
     };
     auto plan = [&](int tile) {
         Tile tl;
@@ -280,15 +160,14 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
         const int rest = tile / vts;
         tl.h = rest % V_h;
         const int r = rest / V_h;
-        if (r >= live_rows) return tl;
-        tl.r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-        const i32* rid = rows.row(rl);
+        if (live.past(r)) return tl;
+        tl.r = r;
+        const i32* rid = rows.row(r);
         if (rid[0] < 0) return tl;
         tl.live = true;
-        tl.fold = folds(write_state, write_state_mask, rl);
+        tl.fold = folds(write_state, write_state_mask, r);
         tl.j0 = vt * 16 + (lane & 1) * VEC;
-        tl.cell = rows.atom<__nv_bfloat16>(rid, tl.h, (long long)K_d * V_d) + tl.j0;
+        tl.cell = rows.atom<float>(rid, tl.h, (long long)K_d * V_d) + tl.j0;
         return tl;
     };
     auto issue = [&](const Tile& tl, int stage) {
@@ -297,19 +176,21 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
         #pragma unroll
         for (int m = 0; m < MR; ++m) {
             if (16 * m < K_d) {
-                gdn_cp16(st + (m * 32 + lane) * 16, tl.cell + (long long)(i0 + 16 * m) * V_d, true);
+                const float* row = tl.cell + (long long)(i0 + 16 * m) * V_d;
+                gdn_cp16(st + (m * 32 + lane) * 32, row, true);
+                gdn_cp16(st + (m * 32 + lane) * 32 + 16, row + 4, true);
             }
         }
-        const bf16* row = qkv_post + (long long)tl.r_row * conv_dim;
+        const bf16* row = qkv_post + (long long)tl.r * conv_dim;
         const int h_k = tl.h / group;
         const int c = lane & 15;
         if (c * 8 < K_d) {
             const bf16* src = row + (lane < 16 ? 0 : K_dim) + (long long)h_k * K_d + c * 8;
-            gdn_cp16(st + 4096 + (lane >> 4) * 256 + c * 16, src, true);
+            gdn_cp16(st + GDN_STAGE_QK + (lane >> 4) * 256 + c * 16, src, true);
         }
         if (lane < 2) {
-            gdn_cp16(st + 4608 + lane * 16, row + 2 * K_dim + (long long)tl.h * V_d + tl.j0, true);
-            gdn_cp4(st + 4640 + lane * 4, gates + (long long)tl.r_row * 2 * V_h + lane * V_h + tl.h, true);
+            gdn_cp16(st + GDN_STAGE_V + lane * 16, row + 2 * K_dim + (long long)tl.h * V_d + tl.j0, true);
+            gdn_cp4(st + GDN_STAGE_G + lane * 4, gates + (long long)tl.r * 2 * V_h + lane * V_h + tl.h, true);
         }
     };
 
@@ -329,19 +210,15 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
             float s[MR][VEC];
             #pragma unroll
             for (int m = 0; m < MR; ++m) {
-                const uint4 raw = 16 * m < K_d
-                    ? *reinterpret_cast<const uint4*>(st + (m * 32 + lane) * 16)
-                    : make_uint4(0u, 0u, 0u, 0u);
-                const unsigned* w32 = reinterpret_cast<const unsigned*>(&raw);
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const float2 f = gdn_unpack(w32[u]);
-                    s[m][2 * u] = f.x;
-                    s[m][2 * u + 1] = f.y;
+                if (16 * m < K_d) {
+                    gdn_load8(st + (m * 32 + lane) * 32, s[m]);
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < VEC; ++u) s[m][u] = 0.f;
                 }
             }
-            const bf16* sq = reinterpret_cast<const bf16*>(st + 4096);
-            const bf16* sk = reinterpret_cast<const bf16*>(st + 4096 + 256);
+            const bf16* sq = reinterpret_cast<const bf16*>(st + GDN_STAGE_QK);
+            const bf16* sk = reinterpret_cast<const bf16*>(st + GDN_STAGE_QK + 256);
             float qi[MR];
             float ki[MR];
             float qs = 0.f;
@@ -356,7 +233,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
             }
             float vv[VEC];
             {
-                const uint4 vraw = *reinterpret_cast<const uint4*>(st + 4608 + (lane & 1) * 16);
+                const uint4 vraw = *reinterpret_cast<const uint4*>(st + GDN_STAGE_V + (lane & 1) * 16);
                 const unsigned* w32 = reinterpret_cast<const unsigned*>(&vraw);
                 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
@@ -365,7 +242,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
                     vv[2 * u + 1] = f.y;
                 }
             }
-            const float* sgate = reinterpret_cast<const float*>(st + 4640);
+            const float* sgate = reinterpret_cast<const float*>(st + GDN_STAGE_G);
             const float g = __expf(sgate[0]);
             const float beta = sgate[1];
 
@@ -394,31 +271,23 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
                 x[u] = (vv[u] - x[u]) * beta;
                 o[u] = 0.f;
             }
+            gdn_fold_row(s, g, ki, x);
             #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 #pragma unroll
-                for (int u = 0; u < VEC; ++u) {
-                    const float sg = __bfloat162float(__float2bfloat16(s[m][u] * g));
-                    const float sn = sg + ki[m] * x[u];
-                    s[m][u] = sn;
-                    o[u] += sn * qi[m];
-                }
+                for (int u = 0; u < VEC; ++u) o[u] += s[m][u] * qi[m];
             }
             if (cur.fold) {
                 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
                     if (16 * m >= K_d) break;
-                    uint4 packed;
-                    unsigned* w32 = reinterpret_cast<unsigned*>(&packed);
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) w32[u] = pack_bf16x2(s[m][2 * u], s[m][2 * u + 1]);
-                    *reinterpret_cast<uint4*>(cur.cell + (long long)(i0 + 16 * m) * V_d) = packed;
+                    gdn_store8(cur.cell + (long long)(i0 + 16 * m) * V_d, s[m]);
                 }
             }
             gdn_rows_sum(o);
             if (lane < 2) {
                 float4* dst = reinterpret_cast<float4*>(
-                    out + ((long long)cur.r_row * V_h + cur.h) * V_d + cur.j0);
+                    out + ((long long)cur.r * V_h + cur.h) * V_d + cur.j0);
                 dst[0] = make_float4(o[0], o[1], o[2], o[3]);
                 dst[1] = make_float4(o[4], o[5], o[6], o[7]);
             }
@@ -427,6 +296,23 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
         cur = nxt;
     }
     gdn_cp_wait_all();
+}
+
+template <int W>
+__global__ void __launch_bounds__(W * 32) gdn_step_fused(
+    const bf16* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    int tiles,
+    FireWindow win) {
+    windowed<&gdn_step_fused_rows<W>>(
+        win, by_rows(qkv_post, conv_dim), by_rows(gates, 2 * V_h), rows, by_rows(out, V_h * V_d),
+        K_h, V_h, K_d, V_d, conv_dim, q_scale, write_state, by_lanes(write_state_mask), tiles);
 }
 
 // The gated delta rule over a lane's buffered rows as a linear attention
@@ -443,13 +329,14 @@ __global__ void __launch_bounds__(W * 32) gdn_step_fused(
 
 // A warp's tile keys from a key row (lane `l` its rows `l / 2 + 16 m`),
 // normalized as the fused step normalizes them, times `scale`.
-__device__ __forceinline__ float gdn_keys(const bf16* __restrict__ row, int i0, int K_d,
+template <class T>
+__device__ __forceinline__ float gdn_keys(const T* __restrict__ row, int i0, int K_d,
                                           float scale, float (&ki)[8])
 {
     float ks = 0.f;
     #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        ki[m] = 16 * m < K_d ? Elem<bf16>::to_f32(row[i0 + 16 * m]) : 0.f;
+        ki[m] = 16 * m < K_d ? Elem<T>::to_f32(row[i0 + 16 * m]) : 0.f;
         ks += ki[m] * ki[m];
     }
     const float nk = rsqrtf(0.5f * warp_sum(ks) + 1e-6f) * scale;
@@ -496,33 +383,14 @@ __device__ __forceinline__ void gdn_row_dots(const bf16* __restrict__ krow,
 
 // A buffered row's log-gate from its `[b | a]`, as `gdn_prep_ba_gates`
 // forms it.
-__device__ __forceinline__ float gdn_log_gate(const bf16* __restrict__ ba, int h, int V_h,
-                                              const bf16* __restrict__ dt_bias,
+template <class T>
+__device__ __forceinline__ float gdn_log_gate(const T* __restrict__ ba, int h, int V_h,
+                                              const T* __restrict__ dt_bias,
                                               const float* __restrict__ a_log)
 {
-    const float z = Elem<bf16>::to_f32(ba[V_h + h]) + Elem<bf16>::to_f32(dt_bias[h]);
+    const float z = Elem<T>::to_f32(ba[V_h + h]) + Elem<T>::to_f32(dt_bias[h]);
     const float sp = (z > 20.f) ? z : log1pf(__expf(z));
     return -__expf(a_log[h]) * sp;
-}
-
-// A warp's columns of a buffered row's `u` (f32, eight from `j0`).
-__device__ __forceinline__ void gdn_u8(const float* __restrict__ u, float (&uu)[8])
-{
-    const float4 a = reinterpret_cast<const float4*>(u)[0];
-    const float4 b = reinterpret_cast<const float4*>(u)[1];
-    uu[0] = a.x; uu[1] = a.y; uu[2] = a.z; uu[3] = a.w;
-    uu[4] = b.x; uu[5] = b.y; uu[6] = b.z; uu[7] = b.w;
-}
-
-// The fold of one row into the warp's tile: `S <- g S + k u^T`.
-__device__ __forceinline__ void gdn_fold_row(float (&s)[8][8], float g, const float (&ki)[8],
-                                             const float (&uu)[8])
-{
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) s[m][u] = g * s[m][u] + ki[m] * uu[u];
-    }
 }
 
 // `gdn_step_fused` over a lane's buffered rows then its own: the warp loads
@@ -530,27 +398,15 @@ __device__ __forceinline__ void gdn_fold_row(float (&s)[8][8], float g, const fl
 // ones (`commit`), reads the rest as a linear attention for its own row's
 // `u` and output, folds the own row where the lane commits it too, and
 // stores the tile once if it folded any. The own row's `[b | a]` and `u`
-// land in its buffer (its keys land with the conv's output). The state is
-// rounded to bf16 only as it is stored. `SPLIT`: the form a splitting
+// land in its buffer (its keys land with the conv's output). `SPLIT`: the form a splitting
 // fire launches (`Carry::split`, below); any other fire's form carries none
 // of the split's code, which its registers would pay for.
 template <int W, bool SPLIT>
-__global__ void __launch_bounds__(W * 32) gdn_step_carried(
-    const bf16* __restrict__ qkv_post,
-    const float* __restrict__ gates,
-    const bf16* __restrict__ ba,
-    const bf16* __restrict__ dt_bias,
-    const float* __restrict__ a_log,
-    StateRows rows,
-    float* __restrict__ out,
-    int K_h, int V_h, int K_d, int V_d, int conv_dim,
-    float q_scale,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    int tiles,
-    Carry carry,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void gdn_step_carried_rows(
+    Live live, const bf16* __restrict__ qkv_post, const float* __restrict__ gates,
+    const bf16* __restrict__ ba, const bf16* __restrict__ dt_bias, const float* __restrict__ a_log,
+    StateRows rows, float* __restrict__ out, int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    float q_scale, bool write_state, const u8* __restrict__ write_state_mask, int tiles, Carry carry) {
     pdl_wait();
     pdl_launch();
     constexpr int MR = 8;
@@ -563,7 +419,6 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
     const int vts = V_d / 16;
     const int group = V_h / K_h;
     const int K_dim = K_h * K_d;
-    const int live_rows = win != nullptr ? static_cast<int>(win[0]) : 0x7fffffff;
     // A tile's buffered rows go in chunks of CH. The block's warps hold one
     // (lane, head)'s value tiles, so they stage a chunk's rows once, a
     // block's stage: each row's keys (the head's), corrected values (the
@@ -578,11 +433,10 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
     struct Tile {
         bool live;
         bool fold;
-        int r_row;
-        int rl;
+        int r;
         int h;
         int j0;
-        __nv_bfloat16* cell;
+        float* cell;
         // The lane's buffered rows, its commit length, its place in the
         // extended run, the state's decay to the own row, and (a lane a row)
         // the page slot of each row of its last chunk: resolved a tile ahead,
@@ -616,18 +470,17 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
         const int rest = tile / vts;
         tl.h = rest % V_h;
         const int r = rest / V_h;
-        if (r >= live_rows) return tl;
-        tl.r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-        tl.rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-        const i32* rid = rows.row(tl.rl);
+        if (live.past(r)) return tl;
+        tl.r = r;
+        const i32* rid = rows.row(tl.r);
         if (rid[0] < 0) return tl;
         tl.live = true;
-        tl.fold = folds(write_state, write_state_mask, tl.rl);
+        tl.fold = folds(write_state, write_state_mask, tl.r);
         tl.j0 = vt * 16 + (lane & 1) * VEC;
-        tl.cell = rows.atom<__nv_bfloat16>(rid, tl.h, (long long)K_d * V_d) + tl.j0;
-        const CarryLane cl = carry.lane(tl.rl);
+        tl.cell = rows.atom<float>(rid, tl.h, (long long)K_d * V_d) + tl.j0;
+        const CarryLane cl = carry.lane(tl.r);
         tl.n = carry.carried(cl);
-        tl.commit = carry.commit(tl.rl, tl.n + 1);
+        tl.commit = carry.commit(tl.r, tl.n + 1);
         tl.own = carry.lanes != nullptr && cl.at != CARRY_NONE;
         if (tl.own) carry.locate(cl, cl.at, tl.own_slot, tl.own_tok);
         const int j = CH * ((tl.n + CH - 1) / CH - 1) + lane;
@@ -640,19 +493,21 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
         #pragma unroll
         for (int m = 0; m < MR; ++m) {
             if (16 * m < K_d) {
-                gdn_cp16(st + (m * 32 + lane) * 16, tl.cell + (long long)(i0 + 16 * m) * V_d, true);
+                const float* row = tl.cell + (long long)(i0 + 16 * m) * V_d;
+                gdn_cp16(st + (m * 32 + lane) * 32, row, true);
+                gdn_cp16(st + (m * 32 + lane) * 32 + 16, row + 4, true);
             }
         }
-        const bf16* row = qkv_post + (long long)tl.r_row * conv_dim;
+        const bf16* row = qkv_post + (long long)tl.r * conv_dim;
         const int h_k = tl.h / group;
         const int c = lane & 15;
         if (c * 8 < K_d) {
             const bf16* src = row + (lane < 16 ? 0 : K_dim) + (long long)h_k * K_d + c * 8;
-            gdn_cp16(st + 4096 + (lane >> 4) * 256 + c * 16, src, true);
+            gdn_cp16(st + GDN_STAGE_QK + (lane >> 4) * 256 + c * 16, src, true);
         }
         if (lane < 2) {
-            gdn_cp16(st + 4608 + lane * 16, row + 2 * K_dim + (long long)tl.h * V_d + tl.j0, true);
-            gdn_cp4(st + 4640 + lane * 4, gates + (long long)tl.r_row * 2 * V_h + lane * V_h + tl.h, true);
+            gdn_cp16(st + GDN_STAGE_V + lane * 16, row + 2 * K_dim + (long long)tl.h * V_d + tl.j0, true);
+            gdn_cp4(st + GDN_STAGE_G + lane * 4, gates + (long long)tl.r * 2 * V_h + lane * V_h + tl.h, true);
         }
     };
     // The last chunk of a tile's lane's buffered rows into block stage
@@ -785,7 +640,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
             tok = 0;
             if (j < n) carry.carried_at(cl, j, slot, tok);
         };
-        const CarryLane cl = carry.lane(cur.live ? cur.rl : 0);
+        const CarryLane cl = carry.lane(cur.live ? cur.r : 0);
         const int n = cur.n;
         const int chunks = (n + CH - 1) / CH;
         asm volatile("cp.async.wait_group 1;\n" ::: "memory");
@@ -795,24 +650,26 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
             float s[MR][VEC];
             #pragma unroll
             for (int m = 0; m < MR; ++m) {
-                const uint4 raw = 16 * m < K_d
-                    ? *reinterpret_cast<const uint4*>(st + (m * 32 + lane) * 16)
-                    : make_uint4(0u, 0u, 0u, 0u);
-                unpack8(raw, s[m]);
+                if (16 * m < K_d) {
+                    gdn_load8(st + (m * 32 + lane) * 32, s[m]);
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < VEC; ++u) s[m][u] = 0.f;
+                }
             }
             const int h_k = cur.h / group;
             const int commit = cur.commit;
             const bool fold = cur.fold && commit > 0;
             // The own row: q (scaled), k, v, its log-gate and beta.
-            const bf16* sq = reinterpret_cast<const bf16*>(st + 4096);
-            const bf16* sk = reinterpret_cast<const bf16*>(st + 4096 + 256);
+            const bf16* sq = reinterpret_cast<const bf16*>(st + GDN_STAGE_QK);
+            const bf16* sk = reinterpret_cast<const bf16*>(st + GDN_STAGE_QK + 256);
             float qi[MR];
             float ki[MR];
             const float nq = gdn_keys(sq, i0, K_d, q_scale, qi);
             const float nk = gdn_keys(sk, i0, K_d, 1.f, ki);
             float vv[VEC];
-            unpack8(*reinterpret_cast<const uint4*>(st + 4608 + (lane & 1) * 16), vv);
-            const float* sgate = reinterpret_cast<const float*>(st + 4640);
+            unpack8(*reinterpret_cast<const uint4*>(st + GDN_STAGE_V + (lane & 1) * 16), vv);
+            const float* sgate = reinterpret_cast<const float*>(st + GDN_STAGE_G);
             const float glog_n = sgate[0];
             const float beta = sgate[1];
             // The buffered rows read as a linear attention from the committed
@@ -1065,7 +922,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
                     float kj[MR];
                     gdn_keys(kst + e * (KROW / 2), i0, K_d, 1.f, kj);
                     float uu[VEC];
-                    gdn_u8(ust + e * (UROW / 4) + cur.j0, uu);
+                    gdn_load8(ust + e * (UROW / 4) + cur.j0, uu);
                     gdn_fold_row(s, g, kj, uu);
                 }
             }
@@ -1084,7 +941,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
                     float kj[MR];
                     gdn_keys(carry.plane_at<const bf16>(se, te, 1) + (long long)h_k * K_d, i0, K_d, 1.f, kj);
                     float uu[VEC];
-                    gdn_u8(carry.plane_at<const float>(se, te, 2) + (long long)cur.h * V_d + cur.j0, uu);
+                    gdn_load8(carry.plane_at<const float>(se, te, 2) + (long long)cur.h * V_d + cur.j0, uu);
                     gdn_fold_row(s, g, kj, uu);
                 }
             }
@@ -1111,16 +968,12 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
                 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
                     if (16 * m >= K_d) break;
-                    uint4 packed;
-                    unsigned* w32 = reinterpret_cast<unsigned*>(&packed);
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) w32[u] = pack_bf16x2(s[m][2 * u], s[m][2 * u + 1]);
-                    *reinterpret_cast<uint4*>(cur.cell + (long long)(i0 + 16 * m) * V_d) = packed;
+                    gdn_store8(cur.cell + (long long)(i0 + 16 * m) * V_d, s[m]);
                 }
             }
             if (lane < 2) {
                 float4* dst = reinterpret_cast<float4*>(
-                    out + ((long long)cur.r_row * V_h + cur.h) * V_d + cur.j0);
+                    out + ((long long)cur.r * V_h + cur.h) * V_d + cur.j0);
                 dst[0] = make_float4(o[0], o[1], o[2], o[3]);
                 dst[1] = make_float4(o[4], o[5], o[6], o[7]);
             }
@@ -1129,7 +982,7 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
                 if (cur.own) {
                     bf16* dst = carry.plane_at<bf16>(cur.own_slot, cur.own_tok, 0);
                     const int at = lane * V_h + cur.h;
-                    dst[at] = ba[(long long)cur.r_row * 2 * V_h + at];
+                    dst[at] = ba[(long long)cur.r * 2 * V_h + at];
                 }
             }
             }
@@ -1147,6 +1000,173 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
     gdn_cp_wait_all();
 }
 
+template <int W, bool SPLIT>
+__global__ void __launch_bounds__(W * 32) gdn_step_carried(
+    const bf16* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    const bf16* __restrict__ ba,
+    const bf16* __restrict__ dt_bias,
+    const float* __restrict__ a_log,
+    StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    int tiles,
+    Carry carry,
+    FireWindow win) {
+    windowed<&gdn_step_carried_rows<W, SPLIT>>(
+        win, by_rows(qkv_post, conv_dim), by_rows(gates, 2 * V_h), by_rows(ba, 2 * V_h), dt_bias,
+        a_log, rows, by_rows(out, V_h * V_d), K_h, V_h, K_d, V_d, conv_dim, q_scale, write_state,
+        by_lanes(write_state_mask), tiles, carry);
+}
+
+// A lane's eight columns of a row's values, widened.
+template <class T>
+__device__ __forceinline__ void gdn_values8(const T* __restrict__ p, float (&v)[8])
+{
+    if constexpr (sizeof(T) == 2) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(p);
+        const T* e = reinterpret_cast<const T*>(&raw);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = Elem<T>::to_f32(e[u]);
+    } else {
+        gdn_load8(p, v);
+    }
+}
+
+// `gdn_step_carried` over rows of any element, which its packed stages do not
+// hold: a warp's tile folds the lane's carried rows in order by their stored
+// keys and corrected values, then steps its own row. The state is stored as
+// it stands at the lane's commit length; the own row's `[b | a]` and
+// corrected value land in its buffer. Grid (value tiles / W, rows).
+template <int W, class T>
+__device__ __forceinline__ void gdn_step_carried_plain_rows(
+    Live live,
+    const T* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    const T* __restrict__ ba,
+    const T* __restrict__ dt_bias,
+    const float* __restrict__ a_log,
+    StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry)
+{
+    constexpr int MR = 8;
+    constexpr int VEC = 8;
+    const int lane = threadIdx.x & 31;
+    const int i0 = lane >> 1;
+    const int vts = V_d / 16;
+    const int group = V_h / K_h;
+    const int K_dim = K_h * K_d;
+    const int r = blockIdx.y;
+    if (live.past(r)) return;
+    const int tile = blockIdx.x * W + (threadIdx.x >> 5);
+    if (tile >= V_h * vts) return;
+    const int vt = tile % vts;
+    const int h = tile / vts;
+    const int h_k = h / group;
+    const int j0 = vt * 16 + (lane & 1) * VEC;
+    const long long at = r;
+    const i32* rid = rows.row(r);
+    if (rid[0] < 0) return;
+    const CarryLane cl = carry.lane(r);
+    const int n = carry.carried(cl);
+    const int commit = folds(write_state, write_state_mask, r) ? carry.commit(r, n + 1) : 0;
+    float* cell = rows.atom<float>(rid, h, (long long)K_d * V_d) + j0;
+    float s[MR][VEC];
+    #pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        if (16 * m < K_d) {
+            gdn_load8(cell + (long long)(i0 + 16 * m) * V_d, s[m]);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < VEC; ++u) s[m][u] = 0.f;
+        }
+    }
+    auto store = [&]() {
+        #pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (16 * m < K_d) gdn_store8(cell + (long long)(i0 + 16 * m) * V_d, s[m]);
+        }
+    };
+    float ki[MR];
+    float uu[VEC];
+    for (int j = 0; j < n; ++j) {
+        gdn_keys(carry.carried_row<T>(cl, j, 1) + (long long)h_k * K_d, i0, K_d, 1.f, ki);
+        gdn_load8(carry.carried_row<float>(cl, j, 2) + (long long)h * V_d + j0, uu);
+        gdn_fold_row(s, __expf(gdn_log_gate(carry.carried_row<T>(cl, j, 0), h, V_h, dt_bias, a_log)), ki, uu);
+        if (j + 1 == commit) store();
+    }
+
+    const T* row = qkv_post + at * conv_dim;
+    const float* gr = gates + at * 2 * V_h;
+    const float g = __expf(gr[h]);
+    const float beta = gr[V_h + h];
+    float qi[MR];
+    float vv[VEC];
+    float xk[VEC];
+    float o[VEC];
+    gdn_keys(row + (long long)h_k * K_d, i0, K_d, q_scale, qi);
+    gdn_keys(row + K_dim + (long long)h_k * K_d, i0, K_d, 1.f, ki);
+    gdn_values8(row + 2 * K_dim + (long long)h * V_d + j0, vv);
+    #pragma unroll
+    for (int u = 0; u < VEC; ++u) xk[u] = o[u] = 0.f;
+    #pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        #pragma unroll
+        for (int u = 0; u < VEC; ++u) xk[u] += s[m][u] * ki[m];
+    }
+    gdn_rows_sum(xk);
+    #pragma unroll
+    for (int u = 0; u < VEC; ++u) uu[u] = beta * (vv[u] - g * xk[u]);
+    gdn_fold_row(s, g, ki, uu);
+    #pragma unroll
+    for (int m = 0; m < MR; ++m) {
+        #pragma unroll
+        for (int u = 0; u < VEC; ++u) o[u] += s[m][u] * qi[m];
+    }
+    gdn_rows_sum(o);
+    if (commit == n + 1) store();
+    if (lane < 2) {
+        gdn_store8(out + (at * V_h + h) * V_d + j0, o);
+        if (float* dst = carry.own_row<float>(cl, 0, 2)) gdn_store8(dst + (long long)h * V_d + j0, uu);
+        // The head's first tile lands the own row's `[b | a]` pair.
+        if (vt == 0) {
+            if (T* dst = carry.own_row<T>(cl, 0, 0)) {
+                dst[lane * V_h + h] = ba[at * 2 * V_h + lane * V_h + h];
+            }
+        }
+    }
+}
+
+template <int W, class T>
+__global__ void __launch_bounds__(W * 32) gdn_step_carried_plain(
+    const T* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    const T* __restrict__ ba,
+    const T* __restrict__ dt_bias,
+    const float* __restrict__ a_log,
+    StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    FireWindow win)
+{
+    windowed<&gdn_step_carried_plain_rows<W, T>>(
+        win, by_rows(qkv_post, conv_dim), by_rows(gates, 2 * V_h), by_rows(ba, 2 * V_h), dt_bias,
+        a_log, rows, by_rows(out, V_h * V_d), K_h, V_h, K_d, V_d, conv_dim, q_scale, write_state,
+        by_lanes(write_state_mask), carry);
+}
+
 // The buffered rows a chunked fire's lanes land past their commit, made
 // ready for a later decode's linear attention: each row's corrected value
 // `u` (plane 2) and its keys (plane 1), from the state as the fire left it
@@ -1157,22 +1177,12 @@ __global__ void __launch_bounds__(W * 32) gdn_step_carried(
 // rows (`qkv_post`) and gates read where the fire lays them: the lane's
 // extended rows (`ext`: row `RsLane::ext + j`) or its own rows
 // (`qo_indptr`, the window's row offset `win[1]`).
-template <int W>
-__global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
-    const bf16* __restrict__ qkv_post,
-    const float* __restrict__ gates,
-    const bf16* __restrict__ dt_bias,
-    const float* __restrict__ a_log,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    bool ext,
-    int K_h, int V_h, int K_d, int V_d, int conv_dim,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    int lanes_stated,
-    Carry carry,
-    const u32* __restrict__ win)
-{
+template <int W, class T>
+__device__ __forceinline__ void gdn_tail_corrected_rows(
+    Live live, const T* __restrict__ qkv_post, const float* __restrict__ gates,
+    const T* __restrict__ dt_bias, const float* __restrict__ a_log, StateRows rows,
+    const u32* __restrict__ qo_indptr, bool ext, int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    bool write_state, const u8* __restrict__ write_state_mask, int lanes_stated, Carry carry) {
     pdl_wait();
     pdl_launch();
     constexpr int MR = 8;
@@ -1183,7 +1193,7 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
     const int vts = V_d / 16;
     const int group = V_h / K_h;
     const int K_dim = K_h * K_d;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     const int r = blockIdx.y;
     if (r >= lanes) return;
     const int tile = blockIdx.x * W + warp;
@@ -1192,30 +1202,21 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
     const int h = tile / vts;
     const int h_k = h / group;
     const int j0 = vt * 16 + (lane & 1) * VEC;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const CarryLane cl = carry.lane(rl);
+    const CarryLane cl = carry.lane(r);
     if (cl.at == CARRY_NONE) return;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int n = carry.carried(cl);
     const int own = static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]);
     const int run = n + own;
-    const int start = folds(write_state, write_state_mask, rl) ? carry.commit(rl, run) : 0;
+    const int start = folds(write_state, write_state_mask, r) ? carry.commit(r, run) : 0;
     if (start >= run) return;
-    const __nv_bfloat16* cell = rows.atom<__nv_bfloat16>(rid, h, (long long)K_d * V_d) + j0;
+    const float* cell = rows.atom<float>(rid, h, (long long)K_d * V_d) + j0;
     float s[MR][VEC];
     #pragma unroll
     for (int m = 0; m < MR; ++m) {
         if (16 * m < K_d) {
-            const uint4 raw = *reinterpret_cast<const uint4*>(cell + (long long)(i0 + 16 * m) * V_d);
-            const unsigned* w32 = reinterpret_cast<const unsigned*>(&raw);
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const float2 f = gdn_unpack(w32[u]);
-                s[m][2 * u] = f.x;
-                s[m][2 * u + 1] = f.y;
-            }
+            gdn_load8(cell + (long long)(i0 + 16 * m) * V_d, s[m]);
         } else {
             #pragma unroll
             for (int u = 0; u < VEC; ++u) s[m][u] = 0.f;
@@ -1226,19 +1227,19 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
         float uu[VEC];
         float g;
         if (j < n) {
-            gdn_keys(carry.carried_row<bf16>(cl, j, 1) + (long long)h_k * K_d, i0, K_d, 1.f, ki);
-            gdn_u8(carry.carried_row<float>(cl, j, 2) + (long long)h * V_d + j0, uu);
-            g = __expf(gdn_log_gate(carry.carried_row<bf16>(cl, j, 0), h, V_h, dt_bias, a_log));
+            gdn_keys(carry.carried_row<T>(cl, j, 1) + (long long)h_k * K_d, i0, K_d, 1.f, ki);
+            gdn_load8(carry.carried_row<float>(cl, j, 2) + (long long)h * V_d + j0, uu);
+            g = __expf(gdn_log_gate(carry.carried_row<T>(cl, j, 0), h, V_h, dt_bias, a_log));
         } else {
             const int e = j - n;
             const long long at = ext ? static_cast<long long>(cl.ext) + j
-                                     : static_cast<long long>(row0) + qo_indptr[r] + e;
-            const bf16* row = qkv_post + at * conv_dim;
-            const bf16* krow = row + K_dim + (long long)h_k * K_d;
+                                     : qo_indptr[r] + e;
+            const T* row = qkv_post + at * conv_dim;
+            const T* krow = row + K_dim + (long long)h_k * K_d;
             gdn_keys(krow, i0, K_d, 1.f, ki);
             // The key head's first tile lands the row's keys.
             if (vt == 0 && h % group == 0 && (lane & 1) == 0) {
-                if (bf16* dst = carry.own_row<bf16>(cl, e, 1)) {
+                if (T* dst = carry.own_row<T>(cl, e, 1)) {
                     #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         if (16 * m < K_d) dst[(long long)h_k * K_d + i0 + 16 * m] = krow[i0 + 16 * m];
@@ -1250,14 +1251,7 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
             const float beta = gr[V_h + h];
             g = __expf(glog);
             float vv[VEC];
-            const uint4 vraw = *reinterpret_cast<const uint4*>(row + 2 * K_dim + (long long)h * V_d + j0);
-            const unsigned* w32 = reinterpret_cast<const unsigned*>(&vraw);
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const float2 f = gdn_unpack(w32[u]);
-                vv[2 * u] = f.x;
-                vv[2 * u + 1] = f.y;
-            }
+            gdn_values8(row + 2 * K_dim + (long long)h * V_d + j0, vv);
             float xk[VEC];
             #pragma unroll
             for (int u = 0; u < VEC; ++u) xk[u] = 0.f;
@@ -1281,16 +1275,38 @@ __global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
     }
 }
 
+template <int W, class T>
+__global__ void __launch_bounds__(W * 32) gdn_tail_corrected(
+    const T* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    const T* __restrict__ dt_bias,
+    const float* __restrict__ a_log,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    bool ext,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    int lanes_stated,
+    Carry carry,
+    FireWindow win) {
+    windowed<&gdn_tail_corrected_rows<W, T>>(
+        win, by_rows(qkv_post, ext ? 0 : conv_dim), by_rows(gates, ext ? 0 : 2 * V_h), dt_bias,
+        a_log, rows, qo_indptr, ext, K_h, V_h, K_d, V_d, conv_dim, write_state,
+        by_lanes(write_state_mask), lanes_stated, carry);
+}
+
 // A beam group's fold of its gated-delta state: its
 // fold rows (gates from `[b | a]`, keys and `u`: planes 0, 1 and 2, through
 // the representative lane's pages) folded in order as a decode step folds a
-// token and stores it, `S <- bf16(bf16(g S) + k^ u^T)`, and the state stored
+// token, `S <- g S + k^ u^T`, and the state stored
 // once. A block a head, folding the groups in turn (the folding ones lead the
 // table; the first of no rows ends it), a warp a value tile (sixteen columns,
 // `gdn_step_fused`'s layout).
+template <class T>
 __global__ void __launch_bounds__(256) gdn_fold(
     StateRows rows,
-    const bf16* __restrict__ dt_bias,
+    const T* __restrict__ dt_bias,
     const float* __restrict__ a_log,
     int K_h, int V_h, int K_d, int V_d,
     Carry carry,
@@ -1318,19 +1334,12 @@ __global__ void __launch_bounds__(256) gdn_fold(
         const CarryLane cl = carry.lane(rl);
         for (int vt = warp; vt < vts; vt += warps) {
             const int j0 = vt * 16 + (lane & 1) * VEC;
-            __nv_bfloat16* cell = rows.atom<__nv_bfloat16>(rid, h, (long long)K_d * V_d) + j0;
+            float* cell = rows.atom<float>(rid, h, (long long)K_d * V_d) + j0;
             float s[MR][VEC];
             #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (16 * m < K_d) {
-                    const uint4 raw = *reinterpret_cast<const uint4*>(cell + (long long)(i0 + 16 * m) * V_d);
-                    const unsigned* w32 = reinterpret_cast<const unsigned*>(&raw);
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        const float2 p2 = gdn_unpack(w32[u]);
-                        s[m][2 * u] = p2.x;
-                        s[m][2 * u + 1] = p2.y;
-                    }
+                    gdn_load8(cell + (long long)(i0 + 16 * m) * V_d, s[m]);
                 } else {
                     #pragma unroll
                     for (int u = 0; u < VEC; ++u) s[m][u] = 0.f;
@@ -1341,27 +1350,16 @@ __global__ void __launch_bounds__(256) gdn_fold(
                 u32 tok;
                 carry.fold_at(cl, f.fold_off, j, slot, tok);
                 float ki[MR];
-                gdn_keys(carry.plane_at<const bf16>(slot, tok, 1) + (long long)h_k * K_d, i0, K_d, 1.f, ki);
-                const float gj = __expf(gdn_log_gate(carry.plane_at<const bf16>(slot, tok, 0), h, V_h, dt_bias, a_log));
+                gdn_keys(carry.plane_at<const T>(slot, tok, 1) + (long long)h_k * K_d, i0, K_d, 1.f, ki);
+                const float gj = __expf(gdn_log_gate(carry.plane_at<const T>(slot, tok, 0), h, V_h, dt_bias, a_log));
                 float uu[VEC];
-                gdn_u8(carry.plane_at<const float>(slot, tok, 2) + (long long)h * V_d + j0, uu);
-                #pragma unroll
-                for (int m = 0; m < MR; ++m) {
-                    #pragma unroll
-                    for (int u = 0; u < VEC; ++u) {
-                        const float sg = __bfloat162float(__float2bfloat16(s[m][u] * gj));
-                        s[m][u] = __bfloat162float(__float2bfloat16(sg + ki[m] * uu[u]));
-                    }
-                }
+                gdn_load8(carry.plane_at<const float>(slot, tok, 2) + (long long)h * V_d + j0, uu);
+                gdn_fold_row(s, gj, ki, uu);
             }
             #pragma unroll
             for (int m = 0; m < MR; ++m) {
                 if (16 * m >= K_d) break;
-                uint4 packed;
-                unsigned* w32 = reinterpret_cast<unsigned*>(&packed);
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) w32[u] = pack_bf16x2(s[m][2 * u], s[m][2 * u + 1]);
-                *reinterpret_cast<uint4*>(cell + (long long)(i0 + 16 * m) * V_d) = packed;
+                gdn_store8(cell + (long long)(i0 + 16 * m) * V_d, s[m]);
             }
         }
     }
@@ -1369,25 +1367,26 @@ __global__ void __launch_bounds__(256) gdn_fold(
 
 // `x`'s `K_d` channels L2-normed (FLA's `use_qk_l2norm_in_kernel`) and
 // scaled into `dst`, by one warp.
+template <class T>
 __device__ __forceinline__ void gdp_norm(
-    const bf16* __restrict__ x, float* __restrict__ dst, int K_d, float scale)
+    const T* __restrict__ x, float* __restrict__ dst, int K_d, float scale)
 {
     float sum = 0.f;
     for (int i = threadIdx.x; i < K_d; i += 32) {
-        const float v = bf16_to_f32(x[i]);
+        const float v = Elem<T>::to_f32(x[i]);
         sum += v * v;
     }
     const float inv = rsqrtf(warp_sum(sum) + 1e-6f) * scale;
-    for (int i = threadIdx.x; i < K_d; i += 32) dst[i] = bf16_to_f32(x[i]) * inv;
+    for (int i = threadIdx.x; i < K_d; i += 32) dst[i] = Elem<T>::to_f32(x[i]) * inv;
 }
 
 // One row of the gated delta product through a warp's state columns `s`
 // (`BK` keys of one value column a lane): its decay, then its `n` updates in
 // order, each key `sk + j K_d` (normed) and `delta = beta (v - s^T k)` its
 // corrected value `u`, which `u_out` (where given) keeps, `n` a lane.
-template <int BK>
+template <int BK, class T>
 __device__ __forceinline__ void gdp_step(float (&s)[BK], float decay, const float* __restrict__ sk,
-                                         int K_d, int n, const bf16* __restrict__ v, long long v_step,
+                                         int K_d, int n, const T* __restrict__ v, long long v_step,
                                          const float* __restrict__ beta, float* __restrict__ u_out)
 {
     #pragma unroll
@@ -1399,7 +1398,7 @@ __device__ __forceinline__ void gdp_step(float (&s)[BK], float decay, const floa
         for (int k = 0; k < BK; ++k) {
             if (k < K_d) kv += s[k] * kj[k];
         }
-        const float delta = beta[j] * (bf16_to_f32(v[j * v_step]) - kv);
+        const float delta = beta[j] * (Elem<T>::to_f32(v[j * v_step]) - kv);
         if (u_out != nullptr) u_out[j] = delta;
         #pragma unroll
         for (int k = 0; k < BK; ++k) {
@@ -1413,9 +1412,9 @@ __device__ __forceinline__ void gdp_step(float (&s)[BK], float decay, const floa
 // keys a key head, raw, and its `n` corrected values a value head): `S <- g
 // S + sum_j k_j u_j^T`, as its own step folded it. The keys are normed into
 // `sk` by the warp.
-template <int BK>
+template <int BK, class T>
 __device__ __forceinline__ void gdp_replay(float (&s)[BK], bool live, const float* __restrict__ g,
-                                           const bf16* __restrict__ keys, const float* __restrict__ u,
+                                           const T* __restrict__ keys, const float* __restrict__ u,
                                            float* __restrict__ sk, int h, int h_k, int K_d, int V_d,
                                            int n, int v_idx)
 {
@@ -1439,13 +1438,13 @@ __device__ __forceinline__ void gdp_replay(float (&s)[BK], bool live, const floa
     __syncwarp();
 }
 
-template <typename StateT, int BK>
-__device__ __forceinline__ void gdp_store(StateT* __restrict__ at, const float (&s)[BK], int K_d,
+template <int BK>
+__device__ __forceinline__ void gdp_store(float* __restrict__ at, const float (&s)[BK], int K_d,
                                           int V_d, int v_idx)
 {
     #pragma unroll
     for (int k = 0; k < BK; ++k) {
-        if (k < K_d) state_store(at + (long long)k * V_d + v_idx, s[k]);
+        if (k < K_d) at[(long long)k * V_d + v_idx] = s[k];
     }
 }
 
@@ -1453,8 +1452,7 @@ __device__ __forceinline__ void gdp_store(StateT* __restrict__ at, const float (
 // its `n` updates in order (`k` and `v` hold `n` heads' worth a head, `beta`
 // `n` a head, each head's run together), and reads the state after the last
 // by its `q`. A warp owns 32 value columns of a (lane, head), the column's
-// state held whole; a bf16 state rounds between rows as a stored one would.
-// `K_d` is at most `BK`.
+// state held whole. `K_d` is at most `BK`.
 //
 // A decode step (no `qo_indptr`, a lane a row) first folds the rows its lane
 // carries (`Carry`: their gates, keys and corrected values from its buffer),
@@ -1466,9 +1464,129 @@ __device__ __forceinline__ void gdp_store(StateT* __restrict__ at, const float (
 // each own row of a prompt or run past the commit (every one, where the
 // lane folds none), lands in the lane's buffer: its keys (raw, `n` a key
 // head) and corrected values, and a decode step's its gates.
-template <typename StateT, typename OutT, int BK>
+template <typename OutT, int BK, class Q>
+__device__ __forceinline__ void gdn_product_rows(
+    Live live, const Q* __restrict__ qkv, const float* __restrict__ gates, StateRows rows,
+    const u32* __restrict__ qo_indptr, OutT* __restrict__ out, int K_h, int V_h, int K_d, int V_d,
+    int n, int conv_dim, float q_scale, bool write_state, const u8* __restrict__ write_state_mask,
+    const int* __restrict__ commit_len, const int* __restrict__ snap,
+    const int* __restrict__ snap_rows, const int* __restrict__ snap_slots, Carry carry, bool ext) {
+    const int r = blockIdx.y;
+    const int h = blockIdx.z;
+    const int v_idx = blockIdx.x * 32 + threadIdx.x;
+    const bool inside = v_idx < V_d;
+    const bool decode = qo_indptr == nullptr;
+    int t0 = r;
+    int T = 1;
+    if (decode) {
+        if (live.past(r)) return;
+    } else {
+        if (live.past_lane(r)) return;
+        t0 = static_cast<int>(qo_indptr[r]);
+        T = static_cast<int>(qo_indptr[r + 1]) - t0;
+    }
+    if (T <= 0) return;
+    const i32* rid = rows.row(r);
+    if (rid[0] < 0) return;
+    const bool fold = folds(write_state, write_state_mask, r);
+    const int h_k = h / (V_h / K_h);
+    float* state = rows.atom<float>(rid, h, (long long)K_d * V_d);
+    const CarryLane cl = carry.lane(r);
+    const bool buffers = carry.lanes != nullptr && cl.at != CARRY_NONE;
+    // The rows the lane carries: folded from its buffer ahead of a decode
+    // step's own row, or the head of an extended run.
+    const int carried = carry.lanes != nullptr ? carry.carried(cl) : 0;
+    const int lead = decode ? carried : 0;
+    const int skip = decode || ext ? carried : 0;
+    const int run = lead + T;
+    int commit = run;
+    if (commit_len != nullptr) {
+        commit = commit_len[r];
+        if (commit > run) commit = run;
+        if (commit < 0) commit = 0;
+    }
+    Snaps sn = decode ? Snaps{0, 0} : snaps_of(snap, r);
+
+    extern __shared__ float smem[];
+    float* sq = smem;
+    float* sk = smem + K_d;
+
+    float s[BK];
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        s[k] = (inside && k < K_d) ? state[(long long)k * V_d + v_idx] : 0.f;
+    }
+    for (int j = 0; j < lead; ++j) {
+        gdp_replay<BK>(s, inside, carry.carried_row<float>(cl, j, 0), carry.carried_row<Q>(cl, j, 1),
+                       carry.carried_row<float>(cl, j, 2), sk, h, h_k, K_d, V_d, n, v_idx);
+        if (inside && fold && j + 1 == commit) gdp_store<BK>(state, s, K_d, V_d, v_idx);
+    }
+    const int k_at = K_h * K_d;
+    const int v_at = k_at + K_h * n * K_d;
+    const int gw = V_h * (1 + n);
+    constexpr int NMAX = 8;
+    for (int t = 0; t < T; ++t) {
+        const int at = lead + t;
+        const long long row = t0 + t;
+        const Q* x = qkv + row * conv_dim;
+        gdp_norm(x + (long long)h_k * K_d, sq, K_d, q_scale);
+        for (int j = 0; j < n; ++j) {
+            gdp_norm(x + k_at + ((long long)h_k * n + j) * K_d, sk + j * K_d, K_d, 1.f);
+        }
+        __syncwarp();
+        const float* g = gates + row * gw;
+        // Where the row lands in the lane's buffer: a decode step's own row,
+        // or an own row past the commit (every one, where the lane folds
+        // none).
+        const int e = at - skip;
+        const bool lands = buffers && e >= 0 && (decode || !fold || at >= commit);
+        float u[NMAX];
+        if (inside) {
+            gdp_step<BK>(s, __expf(g[h]), sk, K_d, n, x + v_at + (long long)h * n * V_d + v_idx, V_d,
+                         g + V_h + h * n, lands ? u : nullptr);
+            float o = 0.f;
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                if (k < K_d) o += s[k] * sq[k];
+            }
+            out[(row * V_h + h) * V_d + v_idx] = Elem<OutT>::from_f32(o);
+        }
+        if (lands) {
+            if (inside) {
+                float* du = carry.own_row<float>(cl, e, 2) + (long long)h * n * V_d + v_idx;
+                for (int j = 0; j < n; ++j) du[(long long)j * V_d] = u[j];
+            }
+            // The key head's first value head and tile land its raw keys;
+            // a decode step's value head its gates.
+            if (blockIdx.x == 0) {
+                if (h % (V_h / K_h) == 0) {
+                    Q* dk = carry.own_row<Q>(cl, e, 1) + (long long)h_k * n * K_d;
+                    const Q* sk_raw = x + k_at + (long long)h_k * n * K_d;
+                    for (int i = threadIdx.x; i < n * K_d; i += 32) dk[i] = sk_raw[i];
+                }
+                if (decode) {
+                    float* dg = carry.own_row<float>(cl, e, 0);
+                    if (threadIdx.x == 0) dg[h] = g[h];
+                    for (int j = threadIdx.x; j < n; j += 32) dg[V_h + h * n + j] = g[V_h + h * n + j];
+                }
+            }
+        }
+        if (inside && at < commit && sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) {
+            if (fold) {
+                gdp_store<BK>(rows.atom<float>(snap_slots + (long long)sn.e0 * rows.pieces, h,
+                                                        (long long)K_d * V_d),
+                                      s, K_d, V_d, v_idx);
+            }
+        }
+        if (sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) ++sn.e0;
+        if (inside && fold && at + 1 == commit) gdp_store<BK>(state, s, K_d, V_d, v_idx);
+        __syncwarp();
+    }
+}
+
+template <typename OutT, int BK, class Q>
 __global__ void __launch_bounds__(32) gdn_product(
-    const bf16* __restrict__ qkv,
+    const Q* __restrict__ qkv,
     const float* __restrict__ gates,
     StateRows rows,
     const u32* __restrict__ qo_indptr,
@@ -1483,125 +1601,12 @@ __global__ void __launch_bounds__(32) gdn_product(
     const int* __restrict__ snap_slots,
     Carry carry,
     bool ext,
-    const u32* __restrict__ win)
-{
-    const int r = blockIdx.y;
-    const int h = blockIdx.z;
-    const int v_idx = blockIdx.x * 32 + threadIdx.x;
-    const bool live = v_idx < V_d;
-    const bool decode = qo_indptr == nullptr;
-    int t0 = r;
-    int T = 1;
-    if (decode) {
-        if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    } else {
-        if (win != nullptr && r >= static_cast<int>(win[2])) return;
-        t0 = static_cast<int>(qo_indptr[r]);
-        T = static_cast<int>(qo_indptr[r + 1]) - t0;
-    }
-    if (T <= 0) return;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
-    if (rid[0] < 0) return;
-    const bool fold = folds(write_state, write_state_mask, rl);
-    const int h_k = h / (V_h / K_h);
-    StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
-    const CarryLane cl = carry.lane(rl);
-    const bool buffers = carry.lanes != nullptr && cl.at != CARRY_NONE;
-    // The rows the lane carries: folded from its buffer ahead of a decode
-    // step's own row, or the head of an extended run.
-    const int carried = carry.lanes != nullptr ? carry.carried(cl) : 0;
-    const int lead = decode ? carried : 0;
-    const int skip = decode || ext ? carried : 0;
-    const int run = lead + T;
-    int commit = run;
-    if (commit_len != nullptr) {
-        commit = commit_len[rl];
-        if (commit > run) commit = run;
-        if (commit < 0) commit = 0;
-    }
-    Snaps sn = decode ? Snaps{0, 0} : snaps_of(snap, rl);
-
-    extern __shared__ float smem[];
-    float* sq = smem;
-    float* sk = smem + K_d;
-
-    float s[BK];
-    #pragma unroll
-    for (int k = 0; k < BK; ++k) {
-        s[k] = (live && k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
-    }
-    for (int j = 0; j < lead; ++j) {
-        gdp_replay<BK>(s, live, carry.carried_row<float>(cl, j, 0), carry.carried_row<bf16>(cl, j, 1),
-                       carry.carried_row<float>(cl, j, 2), sk, h, h_k, K_d, V_d, n, v_idx);
-        #pragma unroll
-        for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
-        if (live && fold && j + 1 == commit) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
-    }
-    const int k_at = K_h * K_d;
-    const int v_at = k_at + K_h * n * K_d;
-    const int gw = V_h * (1 + n);
-    constexpr int NMAX = 8;
-    for (int t = 0; t < T; ++t) {
-        const int at = lead + t;
-        const long long row = t0 + t + row0;
-        const bf16* x = qkv + row * conv_dim;
-        gdp_norm(x + (long long)h_k * K_d, sq, K_d, q_scale);
-        for (int j = 0; j < n; ++j) {
-            gdp_norm(x + k_at + ((long long)h_k * n + j) * K_d, sk + j * K_d, K_d, 1.f);
-        }
-        __syncwarp();
-        const float* g = gates + row * gw;
-        // Where the row lands in the lane's buffer: a decode step's own row,
-        // or an own row past the commit (every one, where the lane folds
-        // none).
-        const int e = at - skip;
-        const bool lands = buffers && e >= 0 && (decode || !fold || at >= commit);
-        float u[NMAX];
-        if (live) {
-            gdp_step<BK>(s, __expf(g[h]), sk, K_d, n, x + v_at + (long long)h * n * V_d + v_idx, V_d,
-                         g + V_h + h * n, lands ? u : nullptr);
-            float o = 0.f;
-            #pragma unroll
-            for (int k = 0; k < BK; ++k) {
-                if (k < K_d) o += s[k] * sq[k];
-            }
-            out[(row * V_h + h) * V_d + v_idx] = Elem<OutT>::from_f32(o);
-            #pragma unroll
-            for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
-        }
-        if (lands) {
-            if (live) {
-                float* du = carry.own_row<float>(cl, e, 2) + (long long)h * n * V_d + v_idx;
-                for (int j = 0; j < n; ++j) du[(long long)j * V_d] = u[j];
-            }
-            // The key head's first value head and tile land its raw keys;
-            // a decode step's value head its gates.
-            if (blockIdx.x == 0) {
-                if (h % (V_h / K_h) == 0) {
-                    bf16* dk = carry.own_row<bf16>(cl, e, 1) + (long long)h_k * n * K_d;
-                    const bf16* sk_raw = x + k_at + (long long)h_k * n * K_d;
-                    for (int i = threadIdx.x; i < n * K_d; i += 32) dk[i] = sk_raw[i];
-                }
-                if (decode) {
-                    float* dg = carry.own_row<float>(cl, e, 0);
-                    if (threadIdx.x == 0) dg[h] = g[h];
-                    for (int j = threadIdx.x; j < n; j += 32) dg[V_h + h * n + j] = g[V_h + h * n + j];
-                }
-            }
-        }
-        if (live && at < commit && sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) {
-            if (fold) {
-                gdp_store<StateT, BK>(rows.atom<StateT>(snap_slots + (long long)sn.e0 * rows.pieces, h,
-                                                        (long long)K_d * V_d),
-                                      s, K_d, V_d, v_idx);
-            }
-        }
-        if (sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) ++sn.e0;
-        if (live && fold && at + 1 == commit) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
-        __syncwarp();
-    }
+    FireWindow win) {
+    windowed<&gdn_product_rows<OutT, BK, Q>>(
+        win, by_rows(qkv, conv_dim), by_rows(gates, V_h * (1 + n)), rows, qo_indptr,
+        by_rows(out, V_h * V_d), K_h, V_h, K_d, V_d, n, conv_dim, q_scale, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(snap), snap_rows, snap_slots,
+        carry, ext);
 }
 
 // A beam group's fold of its gated-delta-product state: its fold rows
@@ -1610,7 +1615,7 @@ __global__ void __launch_bounds__(32) gdn_product(
 // the state stored once. A warp a (head, 32 value columns), folding the
 // groups in turn (the folding ones lead the table; the first of no rows
 // ends it).
-template <typename StateT, int BK>
+template <int BK, class T>
 __global__ void __launch_bounds__(32) gdp_fold(
     StateRows rows,
     int K_h, int V_h, int K_d, int V_d, int n,
@@ -1631,23 +1636,21 @@ __global__ void __launch_bounds__(32) gdp_fold(
         const i32* rid = rows.row(rl);
         if (rid[0] < 0) continue;
         const CarryLane cl = carry.lane(rl);
-        StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
+        float* state = rows.atom<float>(rid, h, (long long)K_d * V_d);
         float s[BK];
         #pragma unroll
         for (int k = 0; k < BK; ++k) {
-            s[k] = (live && k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
+            s[k] = (live && k < K_d) ? state[(long long)k * V_d + v_idx] : 0.f;
         }
         for (int j = 0; j < m; ++j) {
             u64 slot;
             u32 tok;
             carry.fold_at(cl, f.fold_off, j, slot, tok);
             gdp_replay<BK>(s, live, carry.plane_at<const float>(slot, tok, 0),
-                           carry.plane_at<const bf16>(slot, tok, 1), carry.plane_at<const float>(slot, tok, 2),
+                           carry.plane_at<const T>(slot, tok, 1), carry.plane_at<const float>(slot, tok, 2),
                            smem, h, h_k, K_d, V_d, n, v_idx);
-            #pragma unroll
-            for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
         }
-        if (live) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
+        if (live) gdp_store<BK>(state, s, K_d, V_d, v_idx);
         __syncwarp();
     }
 }
@@ -1661,31 +1664,14 @@ extern "C" __global__ void pie_gdn_step(
     float* __restrict__ out,
     int K_h, int V_h, int K_d, int V_d,
     int write_state,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
     const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
     const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
     const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
     const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
-    ::pie::ssm::gdn_step_impl<::pie::ssm::state_bf16, false>(
-        q_norm, k_norm, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state != 0, nullptr, win);
-}
-
-extern "C" __global__ void pie_gdn_step_smem(
-    const unsigned char* __restrict__ scratch,
-    int off_q, int off_k, int off_v, int off_g, int off_b,
-    ::pie::StateRows rows,
-    float* __restrict__ out,
-    int K_h, int V_h, int K_d, int V_d,
-    int write_state,
-    const ::pie::u32* __restrict__ win)
-{
-    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
-    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
-    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
-    const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
-    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
-    ::pie::ssm::gdn_step_smem_impl<::pie::ssm::gqa_smem_bv>(
-        q_norm, k_norm, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state != 0, nullptr, win);
+    ::pie::windowed<&::pie::ssm::gdn_step_impl>(
+        win, q_norm, k_norm, v, g_log, beta, rows, ::pie::by_rows(out, V_h * V_d), K_h, V_h, K_d,
+        V_d, write_state != 0, nullptr);
 }

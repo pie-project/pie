@@ -56,12 +56,13 @@ def _vk_causal_conv1d(call, dev):
     plain = call.attr("plain", False)
     if (residual or plain) and call.attr("dilation", 1) != 1:
         return None
-    form = "conv1d_short_add" if residual else "conv1d_short" if plain else "conv1d"
     channels = call.cols("x")
+    form = "conv1d_odd" if channels % 2 != 0 else "conv1d"
+    form += "_short_add" if residual else "_short" if plain else ""
     rows = call.rows("x")
     conv_width = call.attr("conv_width", 0)
     dilation = call.attr("dilation", 1)
-    if rows <= 0 or channels <= 0 or channels % 2 != 0 or conv_width <= 0 or dilation <= 0:
+    if rows <= 0 or channels <= 0 or conv_width <= 0 or dilation <= 0:
         return None
     if (conv_width - 1) * dilation + 1 > 64:
         return None
@@ -73,7 +74,7 @@ def _vk_causal_conv1d(call, dev):
     piece_atoms = call.tuning("state_piece_atoms", 65535)
     if piece_atoms < channels and piece_atoms % 2 != 0:
         return None
-    pairs = channels // 2
+    pairs = (channels + 1) // 2
     gx = (pairs + 127) // 128
     if call.attr("chunked", False):
         lanes = call.attr("lanes", 0)

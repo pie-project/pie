@@ -50,6 +50,50 @@ pub fn plane_reservations(trace: &Trace) -> Result<Vec<u64>> {
         .collect())
 }
 
+/// What `trace`'s weights take of the device: every plane but those of the
+/// params `streamed`, which stay on the host, every plane the load derives
+/// from them past sizing ([`derived_bytes`]), and the seats of `adapters`.
+pub fn held_bytes(trace: &Trace, streamed: &[usize], adapters: &engine::Adapters) -> Result<u64> {
+    let planes = plane_reservations(trace)?;
+    let held = (planes.iter().enumerate()).filter(|(at, _)| !streamed.contains(at));
+    let held: u64 = held.map(|(_, bytes)| *bytes).sum();
+    Ok(held
+        .saturating_add(derived_bytes(trace))
+        .saturating_add(adapter_bytes(trace, seats_of(adapters))))
+}
+
+/// The seats each bank of a load of `adapters` lays: one for each it serves,
+/// and those programs bring theirs to, whether any come.
+fn seats_of(adapters: &engine::Adapters) -> u32 {
+    let served = u32::try_from(adapters.served.len()).unwrap_or(u32::MAX);
+    served.saturating_add(match adapters.brought {
+        true => BROUGHT_ADAPTERS,
+        false => 0,
+    })
+}
+
+/// The bytes of `seats` adapters at every bank of `trace`: 0 where it has none.
+fn adapter_bytes(trace: &Trace, seats: u32) -> u64 {
+    (trace.banks.iter())
+        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
+        .map(|bank| bank_seats(bank, seats).3)
+        .fold(0, u64::saturating_add)
+}
+
+/// The rows, the columns and the bytes of one adapter's plane of `bank`, a
+/// plane of one axis a row, and the bytes of `seats` of them.
+fn bank_seats(bank: &poem_ir::BankDecl, seats: u32) -> (u64, u64, u64, u64) {
+    let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+    let (rows, cols) = match bank.shape.as_slice() {
+        [dim] => (1, *dim),
+        [lead @ .., cols] => (lead.iter().product::<u64>(), *cols),
+        [] => (0, 0),
+    };
+    let slot = rows.saturating_mul(cols).saturating_mul(elem);
+    let bytes = u64::from(seats).saturating_mul(slot);
+    (rows, cols, slot, bytes.max(4).next_multiple_of(4))
+}
+
 /// A plane of `bytes` laid at `cursor` (on the binding alignment): where its
 /// reservation begins, where the plane starts within it and the
 /// reservation's bytes; `cursor` moves past it.
@@ -72,8 +116,9 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Concurrent adapter seats per dynamic `Def::Bank(Adapter)` on Vulkan/WGPU.
-pub const ADAPTER_IDS: u32 = 64;
+/// The adapters programs bring that lie on the device at once, beside those a
+/// load serves.
+pub const BROUGHT_ADAPTERS: u32 = 64;
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
@@ -201,6 +246,7 @@ impl<B: GpuApi> Weights<B> {
         device_cap: u64,
         max_tokens: u32,
         streamed: &[usize],
+        adapters: &engine::Adapters,
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
 
@@ -235,11 +281,11 @@ impl<B: GpuApi> Weights<B> {
         let layout = plan.tiers(&reserved, &planes, streamed, device_cap)?;
         let places = places(trace, &layout)?;
 
+        let cuts = cuts(trace, &places, &pairings, device.max_buffer())?;
         let spans = |tier: Tier| -> Vec<(u64, u64)> {
-            places
-                .iter()
-                .filter(|p| p.tier == tier)
-                .map(|p| (p.at, p.reserved))
+            (places.iter().zip(&cuts))
+                .filter(|(p, _)| p.tier == tier)
+                .flat_map(|(p, &cut)| spans_of(p, cut))
                 .collect()
         };
         let mut store = Store::with(
@@ -257,9 +303,18 @@ impl<B: GpuApi> Weights<B> {
         // a snapshot directory's shard), mapped. The budget decides where
         // the cache seats them (`Shell::preseat_weights`).
         let tables = crate::store::rows::streamed(trace);
+        let mut gathered: Vec<usize> = plan.gathered();
+        for at in plan.gathered() {
+            if let Some(pairing) = pairings.get(trace.params[at].name.as_str()) {
+                gathered.push(pairing.scales);
+                gathered.extend(pairing.biases);
+            }
+        }
         let kind = |at: usize| {
             if tables.contains(&at) {
                 "token-id table"
+            } else if gathered.contains(&at) {
+                "hashed table"
             } else {
                 "routed expert bank"
             }
@@ -271,10 +326,16 @@ impl<B: GpuApi> Weights<B> {
             }
             let name = trace.params[at].name.as_str();
             let runs = identity_runs(&streaming, name, place.bytes).map_err(|why| {
+                let instead = if checkpoint::file::serve::is_artifact(path) {
+                    "No kernel here reads the form this artifact stores it in: serve a release \
+                     whose form one does"
+                } else {
+                    "Import the model to a `.zt` artifact (`ztensor import`), which lays it as \
+                     the trace reads it"
+                };
                 Fault::Residency(format!(
                     "`{name}` ({}) has its host copy read from the checkpoint as it lies, \
-                     and {} does not hold it so: {why}. Import the model to a `.zt` artifact \
-                     (`ztensor import`), which lays it as the trace reads it",
+                     and {} does not hold it so: {why}. {instead}",
                     kind(at),
                     path.display()
                 ))
@@ -287,26 +348,39 @@ impl<B: GpuApi> Weights<B> {
                 .values()
                 .flat_map(|plane| plane.runs().iter().map(|run| run.file))
                 .collect();
-            let (table_bytes, bank_bytes) =
-                host_planes
-                    .iter()
-                    .fold((0u64, 0u64), |(t, b), (&at, plane)| {
-                        if tables.contains(&at) {
-                            (t + plane.bytes, b)
-                        } else {
-                            (t, b + plane.bytes)
-                        }
-                    });
+            let mut held = [0u64; 3];
+            for (&at, plane) in &host_planes {
+                let of = if tables.contains(&at) {
+                    0
+                } else if gathered.contains(&at) {
+                    1
+                } else {
+                    2
+                };
+                held[of] += plane.bytes;
+            }
             tracing::info!(
-                token_id_table_mib = table_bytes >> 20,
-                routed_bank_mib = bank_bytes >> 20,
+                token_id_table_mib = held[0] >> 20,
+                hashed_table_mib = held[1] >> 20,
+                routed_bank_mib = held[2] >> 20,
                 dense_device_mib = layout.tiers.device >> 20,
                 files = files.len(),
                 "the weight cache's planes keep their host copy in the checkpoint, read in \
                  place from its mapped files, each block checked against its digest at the first \
                  read; the budget decides which the pool seats"
             );
-            Some(Mapping::open(snapshot, &streaming.files, &files)?)
+            if held[1] > 0 {
+                tracing::info!(
+                    hashed_table_mib = held[1] >> 20,
+                    "a hashed table stays on the host: each fire waits \
+                     there for the ids it hashes and the rows they name"
+                );
+            }
+            let map = Mapping::open(snapshot, &streaming.files, &files)?;
+            for (_, plane) in host_planes.iter().filter(|(at, _)| gathered.contains(at)) {
+                map.scattered(plane);
+            }
+            Some(map)
         } else {
             None
         };
@@ -353,7 +427,9 @@ impl<B: GpuApi> Weights<B> {
         let host = match host_map {
             Some(map) => {
                 let order: Vec<usize> = host_planes.keys().copied().collect();
-                let planes: Vec<HostPlane> = host_planes.into_values().collect();
+                let planes = (host_planes.into_iter())
+                    .map(|(at, plane)| (trace.params[at].name.as_str(), plane))
+                    .collect();
                 let (tier, minted) = HostTier::new(device, handles, map, planes)?;
                 phantom.extend(order.into_iter().zip(minted));
                 Some(tier)
@@ -362,6 +438,7 @@ impl<B: GpuApi> Weights<B> {
         };
 
         let mut weight_table = Vec::with_capacity(places.len());
+        let mut pieces = Vec::with_capacity(places.len());
         for (at, place) in places.iter().enumerate() {
             if !landed[at] {
                 return Err(Fault::Param {
@@ -369,35 +446,50 @@ impl<B: GpuApi> Weights<B> {
                     why: "is a plan param the load contract never published",
                 });
             }
-            let dense = |place: &Place, at: usize| -> Result<Tensor> {
+            // `at`'s rows from `first`, or all of them: a cut plane's handle
+            // binds its first piece, its readers each piece's own.
+            let dense = |at: usize, run: Option<(u32, u32)>| -> Result<Tensor> {
+                let place = &places[at];
+                let row = place.bytes / u64::from(place.rows.max(1));
+                let (first, rows) = run.unwrap_or((0, place.rows));
+                let bytes = match run.or(cuts[at].map(|per| (0, per))) {
+                    Some((_, rows)) => u64::from(rows) * row,
+                    None => place.bytes,
+                };
                 let handle = match place.tier {
-                    Tier::Device => store.bind(handles, place.offset, place.bytes)?,
+                    Tier::Device => {
+                        store.bind(handles, place.offset + u64::from(first) * row, bytes)?
+                    }
                     Tier::Host => *phantom.get(&at).ok_or(Fault::Ceiling {
                         what: "bytes of the host tier",
                         need: place.bytes,
                         have: 0,
                     })?,
                 };
-                Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
+                Ok(Tensor::new(handle, rows, place.width, place.dtype))
             };
-            weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
-                Some(pairing) => WeightRow::Planes(crate::kernels_slang::Bank {
-                    codes: dense(place, at)?,
-                    scales: dense(&places[pairing.scales], pairing.scales)?,
-                    biases: pairing.biases.map(|b| dense(&places[b], b)).transpose()?,
-                    group: pairing.group,
-                    bits: pairing.bits,
-                }),
-                None => WeightRow::Dense(dense(place, at)?),
-            }));
-        }
-
-        let mut pieces = vec![Vec::new(); places.len()];
-        for (at, param) in trace.params.iter().enumerate() {
-            if let Some(pairing) = pairings.get(param.name.as_str()) {
-                pieces[at] =
-                    bank_pieces(&store, handles, &places, at, pairing, device.max_buffer())?;
-            }
+            let pairing = pairings.get(trace.params[at].name.as_str());
+            let held = |run: Option<(u32, u32)>| -> Result<WeightRow> {
+                Ok(match pairing {
+                    Some(pairing) => WeightRow::Planes(crate::kernels_slang::Bank {
+                        codes: dense(at, run)?,
+                        scales: dense(pairing.scales, run)?,
+                        biases: pairing.biases.map(|b| dense(b, run)).transpose()?,
+                        group: pairing.group,
+                        bits: pairing.bits,
+                    }),
+                    None => WeightRow::Dense(dense(at, run)?),
+                })
+            };
+            weight_table.push(Some(held(None)?));
+            // (a bank's scales and biases are cut with it, and read through it)
+            pieces.push(match cuts[at] {
+                Some(per) => (0..place.rows)
+                    .step_by(per as usize)
+                    .map(|first| Ok((first, held(Some((first, per.min(place.rows - first))))?)))
+                    .collect::<Result<Vec<_>>>()?,
+                None => Vec::new(),
+            });
         }
 
         let mut gathered_widest = [0u64; 3];
@@ -415,21 +507,21 @@ impl<B: GpuApi> Weights<B> {
                     }
                 }
 
-                None => {
-                    return Err(Fault::Residency(format!(
-                        "`{}` is a dense gathered table on the host tier, and only a \
-                         quantized one seats: import it quantized",
-                        trace.params[at].name
-                    )));
-                }
+                None => gathered_widest[0] = gathered_widest[0].max(row(&places[at])),
             }
         }
-        let rows = Gathered::reserve(
-            device,
-            handles,
-            gathered_widest,
-            plan.gathered_demand(max_tokens),
-        )?;
+        let demand = plan.gathered_demand(max_tokens);
+        let rows = Gathered::reserve(device, handles, gathered_widest, demand)?;
+        // (a rung's room is reckoned before its weights are laid)
+        debug_assert_eq!(
+            rows.as_ref().map_or(0, Gathered::device_bytes),
+            crate::experts::seats_room(
+                plan.gathered_widest(trace, |at| places[at].tier == Tier::Host),
+                demand
+            )[0],
+            "the seats of the gathered tables the host keeps, as a rung's room reckons them"
+        );
+        let seats = seats_of(adapters);
         let mut adapter_bufs = Vec::new();
         let mut adapter_tensors = vec![None; trace.banks.len()];
         let mut bank_map = if trace.banks.is_empty() {
@@ -442,14 +534,7 @@ impl<B: GpuApi> Weights<B> {
                 continue;
             }
             let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
-            let (rows, cols) = match bank.shape.as_slice() {
-                [dim] => (1, *dim),
-                [r, c] => (*r, *c),
-                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
-                [] => (0, 0),
-            };
-            let slot = rows.saturating_mul(cols).saturating_mul(elem);
-            let total = (u64::from(ADAPTER_IDS) * slot).max(4).next_multiple_of(4);
+            let (rows, cols, slot, total) = bank_seats(bank, seats);
             let buf = B::Buffer::zeroed(device, total, crate::books::owners::ADAPTERS)?;
             let handle = handles.bind(&buf, 0, total)?;
             let buf_idx = adapter_bufs.len();
@@ -465,7 +550,7 @@ impl<B: GpuApi> Weights<B> {
                 Bank {
                     buf_idx: Some(buf_idx),
                     offset: 0,
-                    adapters: ADAPTER_IDS,
+                    adapters: seats,
                     slot,
                     rows,
                     cols,
@@ -473,16 +558,26 @@ impl<B: GpuApi> Weights<B> {
                 },
             );
         }
+        debug_assert_eq!(
+            adapter_bufs.iter().map(B::Buffer::bytes).sum::<u64>(),
+            adapter_bytes(trace, seats),
+            "the seats of the adapters, as the room beside the weights reckons them"
+        );
         Ok(Weights {
             store,
             host,
             layout,
             rows,
-            table: WeightTable(weight_table, pieces, adapter_tensors),
+            table: WeightTable(weight_table, pieces, adapter_tensors, seats),
             banks: bank_map,
             adapter_bufs,
             decoded: Vec::new(),
-            cached_bytes: streamed.iter().map(|&at| reserved[at]).sum(),
+            // (a gathered table is no plane of the cache's: a fire waits on
+            // the host for its rows)
+            cached_bytes: (streamed.iter())
+                .filter(|at| !gathered.contains(at))
+                .map(|&at| reserved[at])
+                .sum(),
             hashes: NgramHashes::write(device, trace)?,
         })
     }
@@ -962,78 +1057,124 @@ fn param_bytes(param: &poem_ir::Param) -> Result<u64> {
     })
 }
 
-/// Bank `at`'s pieces where a plane of it outgrows one binding of `ceiling`
-/// bytes: its rows cut into runs whose planes each bind whole, a multiple of
-/// 256 rows apart (every view starts on a 256-byte boundary), each a bank of
-/// views into its planes; none where every plane binds whole. A plane laid
-/// other than row by row is left whole.
-fn bank_pieces<B: GpuApi>(
-    store: &Store<B>,
-    handles: &Handles<B>,
+/// The rows a piece of each param's planes holds where one of them outgrows
+/// one binding of `ceiling` bytes, by param (none where all bind whole): a
+/// multiple of 256, as every view starts on a 256-byte boundary, and few
+/// enough that each piece, its plane's padding beside it, lies in one
+/// reservation. A plane laid other than row by row is left whole; one an op
+/// reads that takes no pieces is refused by its name, as that op would read
+/// its first piece alone.
+fn cuts(
+    trace: &Trace,
     places: &[Place],
-    at: usize,
-    pairing: &Pairing,
+    pairings: &BTreeMap<&str, Pairing>,
     ceiling: u64,
-) -> Result<Vec<(u32, crate::kernels_slang::Bank)>> {
+) -> Result<Vec<Option<u32>>> {
     const STEP: u64 = 256;
-    let planes: Vec<&Place> = [Some(at), Some(pairing.scales), pairing.biases]
-        .into_iter()
-        .flatten()
-        .map(|q| &places[q])
+    let mut out = vec![None; places.len()];
+    // (a bank's scales and biases are cut with its codes, below)
+    let beside: std::collections::BTreeSet<usize> = (pairings.values())
+        .flat_map(|pairing| std::iter::once(pairing.scales).chain(pairing.biases))
         .collect();
-    let rows = u64::from(places[at].rows);
-    if planes.iter().all(|p| p.bytes <= ceiling)
-        || rows == 0
-        || planes.iter().any(|p| {
-            p.tier != Tier::Device
-                || u64::from(p.rows) != rows
-                || p.bytes % rows != 0
-                || p.dtype == Dtype::U4g64tiled
-        })
-    {
-        return Ok(Vec::new());
-    }
-    let most = planes
-        .iter()
-        .map(|p| ceiling / (p.bytes / rows).max(1))
-        .min()
-        .unwrap_or(0)
-        / STEP
-        * STEP;
-    if most == 0 {
-        return Ok(Vec::new());
-    }
-    let count = rows.div_ceil(most);
-    let per = rows.div_ceil(count).next_multiple_of(STEP).min(most);
-    let view = |p: &Place, first: u64, n: u64| -> Result<Tensor> {
-        let row = p.bytes / rows;
-        Ok(Tensor::new(
-            store.bind(handles, p.offset + first * row, n * row)?,
-            u32::try_from(n).unwrap_or(u32::MAX),
-            p.width,
-            p.dtype,
-        ))
-    };
-    let mut out = Vec::new();
-    let mut first = 0u64;
-    while first < rows {
-        let n = per.min(rows - first);
-        out.push((
-            crate::inputs::count("bank rows", first)?,
-            crate::kernels_slang::Bank {
-                codes: view(&places[at], first, n)?,
-                scales: view(&places[pairing.scales], first, n)?,
-                biases: pairing
-                    .biases
-                    .map(|b| view(&places[b], first, n))
-                    .transpose()?,
-                group: pairing.group,
-                bits: pairing.bits,
-            },
-        ));
-        first += n;
+    for (at, param) in trace.params.iter().enumerate() {
+        if beside.contains(&at) {
+            continue;
+        }
+        let pairing = pairings.get(param.name.as_str());
+        let planes: Vec<usize> = match pairing {
+            Some(pairing) => [Some(at), Some(pairing.scales), pairing.biases]
+                .into_iter()
+                .flatten()
+                .collect(),
+            None => vec![at],
+        };
+        let rows = u64::from(places[at].rows);
+        let held = || planes.iter().map(|&q| &places[q]);
+        if rows == 0
+            || held().all(|p| p.bytes <= ceiling)
+            || held().any(|p| {
+                p.tier != Tier::Device
+                    || u64::from(p.rows) != rows
+                    || p.bytes % rows != 0
+                    || p.dtype == Dtype::U4g64tiled
+            })
+        {
+            continue;
+        }
+        if let Some(op) = read_whole(trace, at) {
+            let widest = held().map(|p| p.bytes).max().unwrap_or(0);
+            return Err(Fault::Residency(format!(
+                "`{}` takes {widest} bytes in one plane, and this device binds at most {ceiling} \
+                 at once: `{op}` reads it whole (a token table's gather and an output head alone \
+                 read a plane in pieces here)",
+                param.name
+            )));
+        }
+        let most = held()
+            .map(|p| ceiling.saturating_sub(p.reserved - p.bytes) / (p.bytes / rows).max(1))
+            .min()
+            .unwrap_or(0)
+            / STEP
+            * STEP;
+        if most == 0 {
+            continue;
+        }
+        let per = rows.div_ceil(rows.div_ceil(most)).next_multiple_of(STEP);
+        for q in planes {
+            out[q] = u32::try_from(per.min(most)).ok();
+        }
     }
     Ok(out)
+}
+
+/// The first op that reads param `at` other than a run of its rows at a time
+/// (`Run::row_pieces`): any but a token table's gather and an output head.
+fn read_whole(trace: &Trace, at: usize) -> Option<&'static str> {
+    use poem_ir::{Def, Gather, Linear, Operands as _, Operation};
+    let is = |id: poem_ir::ValueId| matches!(trace.values[id.0 as usize].def, Def::Weight(w) if w as usize == at);
+    let mut ids = Vec::new();
+    let whole = trace.nodes.iter().find(|node| {
+        ids.clear();
+        node.op.inputs(&mut ids);
+        let read = ids.iter().filter(|&&id| is(id)).count();
+        let by_rows = read == 1
+            && match &node.op {
+                Operation::Gather(Gather::Embed {
+                    table,
+                    weights: None,
+                    scales: None,
+                    concat: false,
+                    ..
+                }) => is(*table),
+                Operation::Linear(Linear::Matmul {
+                    w,
+                    quant: None,
+                    logits: true,
+                    ..
+                }) => is(*w),
+                _ => false,
+            };
+        read > 0 && !by_rows
+    });
+    whole.map(|node| node.op.name())
+}
+
+/// Where the store may part `place`, cut `per` rows a piece: its
+/// reservation's spans, one a piece.
+fn spans_of(place: &Place, per: Option<u32>) -> Vec<(u64, u64)> {
+    let end = place.at + place.reserved;
+    let mut starts = vec![place.at];
+    if let Some(per) = per {
+        let row = place.bytes / u64::from(place.rows);
+        starts.extend(
+            (per..place.rows)
+                .step_by(per as usize)
+                .map(|first| place.offset + u64::from(first) * row),
+        );
+    }
+    (starts.iter().enumerate())
+        .map(|(i, &at)| (at, starts.get(i + 1).copied().unwrap_or(end) - at))
+        .collect()
 }
 
 fn rectangle(shape: &[u64]) -> (u64, u64) {
@@ -1177,14 +1318,86 @@ mod plane_tests {
             sizes.iter().map(|&b| plane_reservation(b)).sum::<u64>()
         );
     }
+
+    /// A bank whose scales outgrow one binding too is cut at the same rows in
+    /// every plane, whatever rows its scales alone would be cut at.
+    #[test]
+    fn a_banks_planes_are_cut_at_the_same_rows() {
+        use std::collections::BTreeMap;
+
+        use poem::ops::{elemwise, gather};
+        use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
+
+        use super::{Pairing, cuts, places};
+
+        const ROWS: u32 = 320_001_536;
+        struct Table;
+        impl ForwardHybrid for Table {
+            fn states(&self) -> StateRows {
+                StateRows::new()
+            }
+
+            fn forward(&self, inputs: Input) {
+                let table = Weight::sym("table", [u64::from(ROWS), 160], Dtype::U4g32);
+                let x = gather::embed(&inputs.tokens(), &table, ROWS);
+                poem::output("x", &elemwise::cast(&x, Dtype::F32), None);
+            }
+        }
+        let trace = poem::trace_hybrid("table", &Table, Platform::Wgpu);
+        let at = |name: &str| {
+            (trace.params.iter().position(|param| param.name == name))
+                .unwrap_or_else(|| panic!("no plane `{name}`"))
+        };
+        let planes = ["table", "table.scales", "table.biases"].map(at);
+        let bytes = super::plane_bytes(&trace).expect("each plane has a size");
+        let places = places(&trace, &crate::experts::Layout::resident(&bytes)).expect("laid");
+        let pairing = Pairing {
+            scales: planes[1],
+            biases: Some(planes[2]),
+            group: 32,
+            bits: 4,
+        };
+        let ceiling = (2 << 30) - 4;
+        assert!(planes.iter().all(|&plane| bytes[plane] > ceiling));
+        let cuts = cuts(
+            &trace,
+            &places,
+            &BTreeMap::from([("table", pairing)]),
+            ceiling,
+        )
+        .expect("its gather reads it in pieces");
+        assert_eq!(planes.map(|plane| cuts[plane]), [Some(26_667_008); 3]);
+    }
 }
 #[cfg(test)]
 mod stored_tests {
+    use checkpoint::types::ScaleForm;
     use poem::import::paired;
     use poem::{Dtype, Platform};
 
+    /// Whether a product here, dense or `routed`, multiplies codes stored at
+    /// `read` by bf16 rows.
+    fn multiplied(read: Dtype, routed: bool) -> bool {
+        use crate::kernels_slang::linear::{moe::select, qmm};
+        let group = match read.repr() {
+            dtype::Fmt::Q {
+                g: dtype::Group::N(group),
+                ..
+            } => *group,
+            _ => return false,
+        };
+        let bits = u32::try_from(read.bits()).expect("a code's bits");
+        match paired(read) {
+            Some(ScaleForm::Bf16AffineFactors) if routed => select::AFFINE.contains(&(group, bits)),
+            Some(ScaleForm::Bf16AffineFactors) => qmm::stamped(group, bits),
+            Some(ScaleForm::RawE8M0) => routed && (group, bits) == (32, 4),
+            _ => false,
+        }
+    }
+
     /// A stored format `Platform::reads_stored` says these engines read is
-    /// one their load takes, dense or routed.
+    /// one their load takes and a product of theirs multiplies, dense or
+    /// routed.
     #[test]
     fn a_format_said_to_be_read_is_one_a_load_takes() {
         for platform in [Platform::Vulkan, Platform::Wgpu] {
@@ -1193,12 +1406,18 @@ mod stored_tests {
                 let Some(read) = platform.reads_stored(stored, axes) else {
                     continue;
                 };
-                let packed = paired(stored).is_some() || stored.gguf_block().is_some();
+                let packed = paired(stored).is_some()
+                    || stored.gguf_block().is_some()
+                    || stored.fp8_blocks().is_some();
                 if !packed {
                     continue;
                 }
                 let refused = paired(read).and_then(super::unread);
                 assert_eq!(refused, None, "{platform:?} {stored:?} of {axes} axes");
+                assert!(
+                    multiplied(read, axes == 3),
+                    "{platform:?} has no product of {stored:?} of {axes} axes"
+                );
                 let param = poem_ir::Param {
                     name: "w".into(),
                     shape: vec![256; axes],
@@ -1226,10 +1445,7 @@ mod stored_tests {
                 .filter(|d| !d.placed() && d.elem().is_none());
             for read in packed.filter(|d| platform.gathers_stored(*d)) {
                 assert!(
-                    matches!(
-                        paired(read),
-                        Some(checkpoint::types::ScaleForm::Bf16AffineFactors)
-                    ),
+                    matches!(paired(read), Some(ScaleForm::Bf16AffineFactors)),
                     "{platform:?} {read:?} binds as {:?}",
                     paired(read)
                 );

@@ -71,10 +71,11 @@ struct Params {
     int eos;
     int lanes;
 #if !defined(PIE_COMMITTED)
-    // The row of the bound slot table the window's row 0 is: the table is
-    // the fire's whole, the ids and rows the window's own.
+    // The row of the bound slot table the window's row 0 is.
     uint row0;
 #endif
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(int, params.seg_words)
@@ -120,7 +121,7 @@ void hash_row(int window[MAX_NGRAM], uint row) {
             int head = base + k;
             U64 prime = hash_at(uint(params.ngram + head));
             U64 offset = hash_at(uint(params.ngram + params.heads + head));
-            ngram_ids[row * uint(params.heads) + uint(head)] = int(u64_add(u64_mod(mixed, prime), offset).lo);
+            ngram_ids[(PIE_FIRE(first) + row) * uint(params.heads) + uint(head)] = int(u64_add(u64_mod(mixed, prime), offset).lo);
         }
     }
 }
@@ -136,7 +137,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #if defined(PIE_UPDATE)
     uint slab = pie_piece_unit(PIE_FIRE(row0) + r, 0u) * params.slot_stride;
     int window[MAX_NGRAM] = { 0, 0, 0, 0 };
-    int fresh = ids[r];
+    int fresh = ids[PIE_FIRE(first) + r];
     window[0] = fresh;
     for (int p = 1; p <= span; p++) {
         window[p] = cell(state[slab + uint(span - p)]);
@@ -186,12 +187,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (rows <= 0) {
         return;
     }
+    uint own = PIE_FIRE(first) + uint(begin);
     uint slab = pie_piece_unit(PIE_FIRE(row0) + uint(begin), 0u) * params.slot_stride;
     for (int t = 0; t < rows; t++) {
         int window[MAX_NGRAM] = { 0, 0, 0, 0 };
-        window[0] = ids[uint(begin + t)];
+        window[0] = ids[own + uint(t)];
         for (int p = 1; p <= span; p++) {
-            window[p] = t >= p ? ids[uint(begin + t - p)] : cell(state[slab + uint(span - (p - t))]);
+            window[p] = t >= p ? ids[own + uint(t - p)] : cell(state[slab + uint(span - (p - t))]);
         }
         mask_window(window);
         hash_row(window, uint(begin + t));
@@ -199,7 +201,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     int next[MAX_NGRAM] = { 0, 0, 0, 0 };
     for (int p = 0; p < span; p++) {
         int src = rows - span + p;
-        next[p] = src >= 0 ? ids[uint(begin + src)] + 1 : state[slab + uint(p + rows)];
+        next[p] = src >= 0 ? ids[own + uint(src)] + 1 : state[slab + uint(p + rows)];
     }
     for (int p = 0; p < span; p++) {
         state[slab + uint(p)] = next[p];

@@ -351,6 +351,8 @@ impl Detector {
                 symmetric: false,
                 preemphasis: None,
                 edge: mel::Edge::Within,
+                spectrum: mel::Spectrum::Power,
+                bank: mel::Bank::Slaney,
                 scale: mel::Scale::Floored(ear.floor),
                 trim: 0,
             },

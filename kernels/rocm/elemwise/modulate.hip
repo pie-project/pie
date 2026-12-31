@@ -8,6 +8,7 @@
 // a row to the modulation row it reads.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
 
@@ -22,12 +23,13 @@ __device__ __forceinline__ int modulation_row(const i32* __restrict__ lane_of_ro
 // `o = x * (1 + scale) + shift` (FORM 0), `x * (1 + scale)` (1), or
 // `tanh(gate) * x` (2); the vectors are `m`'s row, `scale` then `shift`.
 template <class T, class TM, int FORM>
-__global__ void modulate(const T* __restrict__ x, const TM* __restrict__ m,
-                         const i32* __restrict__ lane_of_row, T* __restrict__ o, int width,
-                         int m_width, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void modulate_rows(Live live, const T* __restrict__ x,
+                                              const TM* __restrict__ m,
+                                              const i32* __restrict__ lane_of_row,
+                                              T* __restrict__ o, int width, int m_width)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const T* xr = x + row * width;
     T* orow = o + row * width;
     const TM* mr = m + static_cast<long long>(modulation_row(lane_of_row, row)) * m_width;
@@ -45,14 +47,27 @@ __global__ void modulate(const T* __restrict__ x, const TM* __restrict__ m,
     }
 }
 
+template <class T, class TM, int FORM>
+__global__ void modulate(const T* __restrict__ x, const TM* __restrict__ m,
+                         const i32* __restrict__ lane_of_row, T* __restrict__ o, int width,
+                         int m_width, FireWindow win)
+{
+    windowed<&modulate_rows<T, TM, FORM>>(win, by_rows(x, width),
+                                          by_rows(m, lane_of_row != nullptr ? 0 : m_width),
+                                          by_rows(lane_of_row, 1), by_rows(o, width), width,
+                                          m_width);
+}
+
 // `r_out = r + g * y`, `g` the row's gate vector.
 template <class T, class TM>
-__global__ void gated_residual_add(const T* __restrict__ r, const TM* __restrict__ g,
-                                   const T* __restrict__ y, const i32* __restrict__ lane_of_row,
-                                   T* __restrict__ r_out, int width, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void gated_residual_add_rows(Live live, const T* __restrict__ r,
+                                                        const TM* __restrict__ g,
+                                                        const T* __restrict__ y,
+                                                        const i32* __restrict__ lane_of_row,
+                                                        T* __restrict__ r_out, int width)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const T* rr = r + row * width;
     const T* yr = y + row * width;
     T* orow = r_out + row * width;
@@ -60,6 +75,17 @@ __global__ void gated_residual_add(const T* __restrict__ r, const TM* __restrict
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         orow[i] = from_f32<T>(fmaf(to_f32(gr[i]), to_f32(yr[i]), to_f32(rr[i])));
     }
+}
+
+template <class T, class TM>
+__global__ void gated_residual_add(const T* __restrict__ r, const TM* __restrict__ g,
+                                   const T* __restrict__ y, const i32* __restrict__ lane_of_row,
+                                   T* __restrict__ r_out, int width, FireWindow win)
+{
+    windowed<&gated_residual_add_rows<T, TM>>(win, by_rows(r, width),
+                                              by_rows(g, lane_of_row != nullptr ? 0 : width),
+                                              by_rows(y, width), by_rows(lane_of_row, 1),
+                                              by_rows(r_out, width), width);
 }
 
 constexpr int kNormLayer = 0;
@@ -72,14 +98,13 @@ constexpr int kNormRmsWeight = 2;
 // `residual`, and the norm reads that.
 template <class T, class TM, int BLOCK, int NORM, bool GATED>
 __device__ __forceinline__ void norm_modulate_row(
-    const T* __restrict__ src, const TM* __restrict__ g, const T* __restrict__ y,
+    Live live, const T* __restrict__ src, const TM* __restrict__ g, const T* __restrict__ y,
     T* __restrict__ residual, const T* __restrict__ weight, const TM* __restrict__ m,
     const i32* __restrict__ lane_of_row, T* __restrict__ o, int width, int m_width,
-    float norm_eps, const u32* __restrict__ win) {
+    float norm_eps) {
     static_assert(BLOCK % kWave == 0, "a block is whole wavefronts");
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int tid = threadIdx.x;
     const int mrow = modulation_row(lane_of_row, row);
     const TM* mr = m + static_cast<long long>(mrow) * m_width;
@@ -133,9 +158,14 @@ template <class T, class TM, int BLOCK, int NORM>
 __global__ __launch_bounds__(BLOCK) void norm_modulate(
     const T* __restrict__ x, const T* __restrict__ weight, const TM* __restrict__ m,
     const i32* __restrict__ lane_of_row, T* __restrict__ o, int width, int m_width,
-    float norm_eps, const u32* __restrict__ win) {
-    norm_modulate_row<T, TM, BLOCK, NORM, false>(x, nullptr, nullptr, nullptr, weight, m,
-                                                 lane_of_row, o, width, m_width, norm_eps, win);
+    float norm_eps, FireWindow win) {
+    const TM* no_gate = nullptr;
+    const T* no_stream = nullptr;
+    T* no_sum = nullptr;
+    windowed<&norm_modulate_row<T, TM, BLOCK, NORM, false>>(
+        win, by_rows(x, width), no_gate, no_stream, no_sum, weight,
+        by_rows(m, lane_of_row != nullptr ? 0 : m_width), by_rows(lane_of_row, 1), by_rows(o, width),
+        width, m_width, norm_eps);
 }
 
 template <class T, class TM, int BLOCK, int NORM>
@@ -143,9 +173,11 @@ __global__ __launch_bounds__(BLOCK) void gated_residual_norm_modulate(
     const T* __restrict__ r, const TM* __restrict__ g, const T* __restrict__ y,
     T* __restrict__ r_out, const T* __restrict__ weight, const TM* __restrict__ m,
     const i32* __restrict__ lane_of_row, T* __restrict__ o, int width, int m_width,
-    float norm_eps, const u32* __restrict__ win) {
-    norm_modulate_row<T, TM, BLOCK, NORM, true>(r, g, y, r_out, weight, m, lane_of_row, o, width,
-                                                m_width, norm_eps, win);
+    float norm_eps, FireWindow win) {
+    windowed<&norm_modulate_row<T, TM, BLOCK, NORM, true>>(
+        win, by_rows(r, width), by_rows(g, lane_of_row != nullptr ? 0 : width), by_rows(y, width),
+        by_rows(r_out, width), weight, by_rows(m, lane_of_row != nullptr ? 0 : m_width),
+        by_rows(lane_of_row, 1), by_rows(o, width), width, m_width, norm_eps);
 }
 
 }  // namespace pie::elemwise

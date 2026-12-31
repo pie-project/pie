@@ -20,91 +20,91 @@
       "pie:inferlet/blob": [
         "./src/bindings/interfaces/pie-inferlet-blob.js"
       ],
-      "pie:inferlet/blob@0.3.0": [
+      "pie:inferlet/blob@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-blob.js"
       ],
       "pie:inferlet/channel": [
         "./src/bindings/interfaces/pie-inferlet-channel.js"
       ],
-      "pie:inferlet/channel@0.3.0": [
+      "pie:inferlet/channel@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-channel.js"
       ],
       "pie:inferlet/forward": [
         "./src/bindings/interfaces/pie-inferlet-forward.js"
       ],
-      "pie:inferlet/forward@0.3.0": [
+      "pie:inferlet/forward@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-forward.js"
       ],
       "pie:inferlet/frames": [
         "./src/bindings/interfaces/pie-inferlet-frames.js"
       ],
-      "pie:inferlet/frames@0.3.0": [
+      "pie:inferlet/frames@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-frames.js"
       ],
       "pie:inferlet/grammar": [
         "./src/bindings/interfaces/pie-inferlet-grammar.js"
       ],
-      "pie:inferlet/grammar@0.3.0": [
+      "pie:inferlet/grammar@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-grammar.js"
       ],
       "pie:inferlet/media": [
         "./src/bindings/interfaces/pie-inferlet-media.js"
       ],
-      "pie:inferlet/media@0.3.0": [
+      "pie:inferlet/media@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-media.js"
       ],
       "pie:inferlet/model": [
         "./src/bindings/interfaces/pie-inferlet-model.js"
       ],
-      "pie:inferlet/model@0.3.0": [
+      "pie:inferlet/model@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-model.js"
       ],
       "pie:inferlet/pipeline": [
         "./src/bindings/interfaces/pie-inferlet-pipeline.js"
       ],
-      "pie:inferlet/pipeline@0.3.0": [
+      "pie:inferlet/pipeline@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-pipeline.js"
       ],
       "pie:inferlet/run": [
         "./src/bindings/interfaces/pie-inferlet-run.js"
       ],
-      "pie:inferlet/run@0.3.0": [
+      "pie:inferlet/run@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-run.js"
       ],
       "pie:inferlet/serve": [
         "./src/bindings/interfaces/pie-inferlet-serve.js"
       ],
-      "pie:inferlet/serve@0.3.0": [
+      "pie:inferlet/serve@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-serve.js"
       ],
       "pie:inferlet/session": [
         "./src/bindings/interfaces/pie-inferlet-session.js"
       ],
-      "pie:inferlet/session@0.3.0": [
+      "pie:inferlet/session@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-session.js"
       ],
       "pie:inferlet/system": [
         "./src/bindings/interfaces/pie-inferlet-system.js"
       ],
-      "pie:inferlet/system@0.3.0": [
+      "pie:inferlet/system@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-system.js"
       ],
       "pie:inferlet/tokenizer": [
         "./src/bindings/interfaces/pie-inferlet-tokenizer.js"
       ],
-      "pie:inferlet/tokenizer@0.3.0": [
+      "pie:inferlet/tokenizer@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-tokenizer.js"
       ],
       "pie:inferlet/types": [
         "./src/bindings/interfaces/pie-inferlet-types.js"
       ],
-      "pie:inferlet/types@0.3.0": [
+      "pie:inferlet/types@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-types.js"
       ],
       "pie:inferlet/working-set": [
         "./src/bindings/interfaces/pie-inferlet-working-set.js"
       ],
-      "pie:inferlet/working-set@0.3.0": [
+      "pie:inferlet/working-set@0.7.0": [
         "./src/bindings/interfaces/pie-inferlet-working-set.js"
       ]
     }
