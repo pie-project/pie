@@ -491,8 +491,7 @@ pub(super) fn refit(
         let most = took.saturating_sub(laid.lacked);
         if working_at(asked_lanes, asked_tokens, false)? > most {
             let from = (asked_lanes.min(laid.lanes), asked_tokens.min(laid.tokens));
-            let fewest = Fewest::of(laid.holding, least);
-            let mut next = next_laid(from, fewest, laid.halved, |lanes, tokens| {
+            let mut fits = |lanes, tokens| {
                 let takes = working_at(lanes, tokens, false)?;
                 tracing::info!(
                     "a fire of {tokens} rows and {lanes} lanes takes {}, of the {} MiB it may",
@@ -503,7 +502,23 @@ pub(super) fn refit(
                     most >> 20,
                 );
                 Ok(takes <= most)
-            })?;
+            };
+            // Its lanes go before the rows of the model's largest still: under
+            // them a picture is scaled to the fire, or refused where its model
+            // reads one size.
+            let still = (boot.trace.facts.picture_rows).map_or(0, |rows| rows.min(from.1));
+            let mut under = |least| {
+                next_laid(
+                    from,
+                    Fewest::of(laid.holding, least),
+                    laid.halved,
+                    &mut fits,
+                )
+            };
+            let mut next = under(least.max(still))?;
+            if next.is_none() && still > least {
+                next = under(least)?;
+            }
             // Neither its rows nor its lanes give it: its pictures' budget may,
             // where the load set it and it holds the weights.
             let given = if next.is_none() && laid.holding && boot.knobs.patches_derived {
