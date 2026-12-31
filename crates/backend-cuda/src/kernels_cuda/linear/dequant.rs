@@ -1,8 +1,8 @@
 //! Host-only: fallback launcher and helpers for `kernels/cuda/linear/dequant.cu`
-//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_affine` / `linear.matmul_nvfp4`).
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_affine`, `linear.matmul_nvfp4`, `linear.matmul_mxfp4`).
 //!
 //! Quantized planes widened to bf16 (`linear/dequant.cu`) and the dense
-//! products that read them: the affine planes, and NVFP4's.
+//! products that read them: the affine planes, NVFP4's and MXFP4's.
 
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
@@ -22,7 +22,7 @@ use crate::kernels_cuda::tensor::Tensor;
 /// one a stream, the size of the widest plane fired on it, since the decode
 /// and the gemm are consecutive on the stream. Keyed by region it was one a
 /// region, the whole model in bf16 across a load.
-const DECODED_WEIGHT: &str = "linear.quant.decoded_weight";
+pub(crate) const DECODED_WEIGHT: &str = "linear.quant.decoded_weight";
 
 const DEQUANT: &str = "linear/dequant.cu";
 
@@ -288,9 +288,6 @@ fn dense_affine_via_dense(
 /// Codes a 16-byte load holds: the by-route arm's step along K.
 const CHUNK: u32 = 32;
 
-/// The decoded bf16 tile a dense product reads, as the affine arm keeps it.
-const NVFP4_DECODED: &str = "linear.nvfp4.decoded_weight";
-
 const BLOCK: u32 = 256;
 
 pub(crate) struct Planes {
@@ -366,7 +363,7 @@ pub fn nvfp4_plane(
     let (codes, scales, tensor_scales) = whole(codes, scales, tensor_scales, n)?;
     planes(op, codes, scales, tensor_scales, n, k)?;
     let bytes = (n as usize).saturating_mul(k as usize).saturating_mul(2);
-    let tile = ctx.scratch_stream(op, NVFP4_DECODED, bytes)? as usize as u64;
+    let tile = ctx.scratch_stream(op, DECODED_WEIGHT, bytes)? as usize as u64;
     let pairs = u32::try_from(u64::from(n) * u64::from(k / 2)).map_err(|_| {
         refuse(
             op,
@@ -444,6 +441,101 @@ pub fn nvfp4_matmul(
         y,
         seat,
         crate::kernels_cuda::linear::moe::ExpertTable::RESIDENT,
+        act.rows,
+        1,
+        1,
+    )
+}
+
+// MXFP4 projections read at bf16: `codes` are e2m1 nibble pairs, `scales` one
+// e8m0 per 32 codes, each plane bound as bytes with no third plane beside
+// them, which is what tells them from an MLX bank's.
+
+/// The planes of one `[n, k]` projection widened into a bf16 tile, each value
+/// exactly.
+pub fn mxfp4_plane(
+    ctx: &Ctx,
+    op: &'static str,
+    codes: Tensor,
+    scales: Tensor,
+    n: u32,
+    k: u32,
+) -> Result<Tensor, Error> {
+    mxfp4_held(op, codes, scales, n, k)?;
+    let bytes = (n as usize).saturating_mul(k as usize).saturating_mul(2);
+    let tile = ctx.scratch_stream(op, DECODED_WEIGHT, bytes)? as usize as u64;
+    let count = u64::from(n) * u64::from(k);
+    ctx.fire(
+        op,
+        Fire::at(kernel(DEQUANT, "::pie::linear::dequantize_mxfp4"))
+            .apply(Launch::flat(extent(op, count / 8)?, BLOCK)),
+        &[
+            codes.arg(),
+            scales.arg(),
+            ArgValue::Ptr(tile),
+            (count as i64).arg(),
+        ],
+    )?;
+    Ok(Tensor::new(tile, n, k, Dtype::Bf16))
+}
+
+/// That the planes hold `n` rows of `k` codes, `k` in whole 32s.
+fn mxfp4_held(
+    op: &'static str,
+    codes: Tensor,
+    scales: Tensor,
+    n: u32,
+    k: u32,
+) -> Result<(), Error> {
+    let bytes = |plane: Tensor| u64::from(plane.rows) * u64::from(plane.width);
+    let count = u64::from(n) * u64::from(k);
+    if k == 0 || !k.is_multiple_of(32) || bytes(codes) != count / 2 || bytes(scales) != count / 32 {
+        return Err(refuse(
+            op,
+            format!(
+                "{} bytes of mxfp4 codes under {} exponents are no {n} rows of {k}",
+                bytes(codes),
+                bytes(scales)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The dense product `y = act · Wᵀ`, as [`nvfp4_matmul`] runs it: through a
+/// widened tile and the dense gemm, a decode's few rows by the select's
+/// launch over one expert.
+pub fn mxfp4_matmul(
+    ctx: &Ctx,
+    op: &'static str,
+    act: Tensor,
+    codes: Tensor,
+    scales: Tensor,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    use crate::kernels_cuda::linear::moe::{ExpertTable, select_mxfp4_routed};
+    let t = dtype_dispatch!(op, act.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let (n, k) = (y.width, act.width);
+    if act.rows == 0 {
+        return Ok(());
+    }
+    if act.dtype == Dtype::Bf16 && act.rows > 16 {
+        let tile = mxfp4_plane(ctx, op, codes, scales, n, k)?;
+        return gemm::act_x_wt(ctx, op, act, tile, y);
+    }
+    mxfp4_held(op, codes, scales, n, k)?;
+    select_mxfp4_routed(
+        ctx,
+        op,
+        t,
+        act,
+        None,
+        codes,
+        scales,
+        None,
+        y,
+        GroupSeat::RESIDENT,
+        ExpertTable::RESIDENT,
         act.rows,
         1,
         1,

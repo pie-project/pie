@@ -703,12 +703,53 @@ fn ragged_answers_every_mask_form() {
         .iter()
         .map(|_| b.zeros(Dtype::Bf16, rows as u32, (qh * d) as u32))
         .collect();
+    // The first again over f16 rows, its answer read back in f32.
+    let [qw, kw] = [(qh * d) as u32, (kvh * d) as u32];
+    let half = [(qt, qw), (kt, kw), (vt, kw)].map(|(t, w)| (t, b.zeros(Dtype::F16, t.rows, w)));
+    let half_out = b.zeros(Dtype::F16, rows as u32, qw);
+    let back = b.zeros(Dtype::F32, rows as u32, qw);
     if !b
         .run(|ctx| {
             for (m, &o) in masks.iter().zip(&outs) {
-                forward(ctx, qt, kt, vt, qit, kit, d as u32, kvh as u32, 0.18, m, o)?;
+                forward(
+                    ctx,
+                    qt,
+                    kt,
+                    vt,
+                    (qit, 0),
+                    (kit, 0),
+                    d as u32,
+                    kvh as u32,
+                    0.18,
+                    m,
+                    o,
+                )?;
             }
-            Ok(())
+            for (from, to) in half {
+                backend_xla::lower::lower(ctx, |l| {
+                    let v = l.read(from)?.f32(l.f());
+                    l.land(to, v)
+                })?;
+            }
+            let [q, k, v] = half.map(|(_, t)| t);
+            let m = &masks[0];
+            forward(
+                ctx,
+                q,
+                k,
+                v,
+                (qit, 0),
+                (kit, 0),
+                d as u32,
+                kvh as u32,
+                0.18,
+                m,
+                half_out,
+            )?;
+            backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(half_out)?.f32(l.f());
+                l.land(back, v)
+            })
         })
         .unwrap()
     {
@@ -745,6 +786,10 @@ fn ragged_answers_every_mask_form() {
             &unit,
         );
         check_rows(&b.read_f32(o), &want, qh * d, rows, 2e-3);
+        if which == 0 {
+            // (the reference rounds to bf16)
+            check_rows(&b.read_f32(back), &want, qh * d, rows, 2e-3);
+        }
     }
 }
 
@@ -1186,4 +1231,378 @@ fn a_lanes_mask_hides_its_keys_among_the_blocks_selected() {
             check_rows(&b.read_f32(*o), &want, qh * d, live, 2e-3);
         }
     }
+}
+
+/// A row reads past its own key: a fixed number of keys (the window and as
+/// many ahead), or on to its ceiling, never past what its lane holds (the
+/// pages behind hold other keys here). Every key lies in the pages; a long
+/// fire walks row blocks, a short one each row's own window.
+#[test]
+fn a_row_reads_past_its_own_key_to_its_bound() {
+    let mut rng = Rng(67);
+    let (qh, kvh, d, window) = (4usize, 2usize, 64usize, 65u32);
+    let lane0: Vec<i32> = (0..45).map(|i| (i * 7 + 3) % 50).collect();
+    let lanes = vec![lane0, vec![50, 45, 46, 47, 48, 49, 51, 52]];
+    // (a span of whole 128-key chunks, which a window's walk then reads by)
+    let pool = Pool::new(&mut rng, 16, kvh, d, 53, lanes, 48);
+    let (w, scale) = ((qh * d) as u32, 0.125f32);
+    // (a lane that has read before, and one from its first row)
+    for runs in [
+        [(0i32, 300i32, 380i32), (1, 0, 110)],
+        // (a window that starts on its page's last key)
+        [(0, 639, 3), (1, 40, 1)],
+        [(0, 111, 1), (1, 60, 3)],
+    ] {
+        // (a few rows a lane, the padded ones counted, walk row by row)
+        let live = runs.iter().map(|r| r.2 as usize).sum::<usize>();
+        let pad = if live > 100 { 4 } else { 0 };
+        let mut fire = Fire::plain(&prefill_rows(&runs, pad));
+        let rows = live + pad;
+        // (the short fires' lanes hold keys past their last row)
+        let more = if rows > 100 { 0 } else { 70 };
+        fire.kv_len = (runs.iter().enumerate())
+            .map(|(lane, r)| (r.1 + r.2 + more).min(pool.capacity(lane) as i32))
+            .collect();
+        // Two pictures a lane: a third of a run's rows each, a text row
+        // before, between and after them.
+        let ceiling: Vec<i32> = (0..rows)
+            .map(|r| {
+                let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                let (first, n) = (runs[lane].1, runs[lane].2);
+                let third = n / 3;
+                match p - first {
+                    at if p < 0 || at < 1 => p,
+                    at if at < third => first + third - 1,
+                    at if at > third && at < 2 * third => first + 2 * third - 1,
+                    _ if more > 0 => p + 30,
+                    _ => p,
+                }
+            })
+            .collect();
+        let q = rng.bf16s(rows * qh * d, 1.0);
+        let mut b = Bench::new();
+        let kv = pool.bind(&mut b);
+        let plan = fire.prefill(&mut b);
+        let last = b.i32(rows as u32, 1, &ceiling);
+        let qt = b.bf16(rows as u32, w, &q);
+        let qr = ragged(&mut b, &runs, qt);
+        let cases = [
+            (Some(window), Some(64u32), false),
+            (None, Some(7), false),
+            (Some(window), None, false),
+            (Some(window), None, true),
+            (None, None, true),
+        ];
+        let outs = cases.map(|_| b.zeros(Dtype::Bf16, rows as u32, w));
+        let lse = b.zeros(Dtype::F32, rows as u32, qh as u32);
+        if !b
+            .run(|ctx| {
+                for ((window, ahead, one_way), o) in cases.into_iter().zip(outs) {
+                    let call = arbiter::masked(
+                        qr, &plan, plan.mask, window, one_way, d as u32, scale, o, 2,
+                    )?;
+                    low::attend(ctx, call.reading(ahead, None, one_way.then_some(last)), kv)?;
+                }
+                let call = arbiter::masked_lse(
+                    qr,
+                    &plan,
+                    plan.mask,
+                    Some(window),
+                    false,
+                    d as u32,
+                    scale,
+                    outs[0],
+                    lse,
+                    2,
+                )?;
+                low::attend(ctx, call.reading(Some(64), None, None), kv)
+            })
+            .unwrap()
+        {
+            return;
+        }
+        for (at, ((window, ahead, one_way), o)) in cases.into_iter().zip(outs).enumerate() {
+            let (want, want_lse) = sdpa(
+                &q,
+                rows,
+                qh,
+                kvh,
+                d,
+                d,
+                &pool.keys,
+                &pool.values,
+                f64::from(scale),
+                &|r| {
+                    let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                    if p < 0 {
+                        return Vec::new();
+                    }
+                    let end = match (one_way, ahead) {
+                        (true, _) => ceiling[r] + 1,
+                        (false, Some(ahead)) => p + ahead as i32 + 1,
+                        (false, None) => i32::MAX,
+                    };
+                    let first = window.map_or(0, |w| (p + 1 - w as i32).max(0));
+                    (first..end.min(fire.kv_len[lane]))
+                        .map(|key| pool.slot(lane, key as usize))
+                        .collect()
+                },
+                &no_bias,
+                &unit,
+            );
+            check_rows(&b.read_f32(o), &want, qh * d, live, 2e-3);
+            if at == 0 {
+                assert_close(
+                    &b.read_f32(lse)[..live * qh],
+                    &want_lse[..live * qh],
+                    2e-3,
+                    1e-4,
+                );
+            }
+        }
+    }
+}
+
+/// A row reads from its floor to its ceiling, its last key outright: an
+/// encoder-decoder's token reads its lane's memory, far behind its own key,
+/// and its own tokens past it, by one kv. In a prompt and in a step; the keys
+/// between and beside hold large values, so one read shows. A ceiling of -1
+/// is the row's own key, a window's start stands where it lies past the
+/// floor, and a row of no key between answers zero.
+#[test]
+fn a_row_reads_from_its_floor_to_its_ceiling() {
+    let mut rng = Rng(73);
+    let (qh, kvh, d) = (4usize, 2usize, 64usize);
+    let lane0: Vec<i32> = (0..45).map(|i| (i * 7 + 3) % 50).collect();
+    let lanes = vec![lane0, vec![50, 45, 46, 47, 48, 49, 51, 52]];
+    // Each lane's memory, its first rows.
+    let memory = [100i32, 21];
+    let prompt = [(0i32, 100i32, 260i32), (1, 21, 90)];
+    let steps = [(0i32, 640i32, 1i32), (1, 119, 1)];
+    // (whose keys hold the large values: the tokens', then the memory's)
+    for loud in [false, true] {
+        let mut pool = Pool::new(&mut rng, 16, kvh, d, 53, lanes.clone(), 48);
+        let wide = kvh * d;
+        for (lane, &rows) in memory.iter().enumerate() {
+            for p in 0..pool.capacity(lane) {
+                if (p < rows as usize) == loud {
+                    let at = pool.slot(lane, p) * wide;
+                    for v in &mut pool.values[at..at + wide] {
+                        *v = round_bf16(*v * 48.0);
+                    }
+                }
+            }
+        }
+        for (runs, decode) in [(prompt, false), (steps, true)] {
+            let pad = if decode { 0 } else { 4 };
+            let mut fire = Fire::plain(&prefill_rows(&runs, pad));
+            fire.kv_len = runs.iter().map(|r| r.1 + r.2).collect();
+            let rows = fire.positions.len();
+            let of = |at: &dyn Fn(i32, i32) -> i32| -> Vec<i32> {
+                (fire.req.iter().zip(&fire.positions))
+                    .map(|(&lane, &p)| at(memory[lane as usize], p))
+                    .collect()
+            };
+            // (floors, ceilings, window): the memory; the tokens; both by
+            // turns; a window past its floor and before it; none between.
+            let cases = [
+                (of(&|_, _| 0), of(&|n, _| n - 1), None),
+                (of(&|n, _| n), of(&|_, _| -1), None),
+                (of(&|n, p| p % 2 * n), of(&|n, p| p % 2 * -n + n - 1), None),
+                (of(&|_, p| (p - 40).max(0)), of(&|_, _| -1), Some(9)),
+                (of(&|_, p| (p - 3).max(0)), of(&|_, _| -1), Some(65)),
+                (of(&|_, _| 0), of(&|n, _| n - 1), Some(8)),
+            ];
+            let q = rng.bf16s(rows * qh * d, 1.0);
+            let (w, scale) = ((qh * d) as u32, 0.125f32);
+            let mut b = Bench::new();
+            let kv = pool.bind(&mut b);
+            let (step, plan) = (fire.decode(&mut b), fire.prefill(&mut b));
+            let qt = b.bf16(rows as u32, w, &q);
+            let qr = ragged(&mut b, &runs, qt);
+            let bounds: Vec<(Tensor, Tensor, Tensor)> = (cases.iter())
+                .map(|(floor, last, _)| {
+                    let o = b.zeros(Dtype::Bf16, rows as u32, w);
+                    let n = rows as u32;
+                    (b.i32(n, 1, floor), b.i32(n, 1, last), o)
+                })
+                .collect();
+            if !b
+                .run(|ctx| {
+                    for (&(floor, last, o), (.., window)) in bounds.iter().zip(&cases) {
+                        let hd = d as u32;
+                        let call = if decode {
+                            attn::decode(qt, &step, *window, hd, scale, o)?
+                        } else {
+                            arbiter::masked(qr, &plan, plan.mask, *window, true, hd, scale, o, 2)?
+                        };
+                        low::attend(ctx, call.reading(None, Some(floor), Some(last)), kv)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+            {
+                return;
+            }
+            for (at, ((floor, last, window), (.., o))) in cases.iter().zip(&bounds).enumerate() {
+                let reads = |r: usize| -> Vec<usize> {
+                    let (lane, p) = (fire.req[r] as usize, fire.positions[r]);
+                    if p < 0 {
+                        return Vec::new();
+                    }
+                    let first = window.map_or(0, |w| p + 1 - w as i32).max(floor[r]).max(0);
+                    let end = if last[r] < 0 { p } else { last[r] } + 1;
+                    (first..end)
+                        .map(|key| pool.slot(lane, key as usize))
+                        .collect()
+                };
+                let (keys, values) = (&pool.keys, &pool.values);
+                let scale = f64::from(scale);
+                let answers = |values: &[f32]| {
+                    let (unit, none) = (&unit, &no_bias);
+                    sdpa(
+                        &q, rows, qh, kvh, d, d, keys, values, scale, &reads, none, unit,
+                    )
+                    .0
+                };
+                let want = answers(values);
+                // (each key's share is rounded to bf16's eight bits)
+                let sizes = answers(&values.iter().map(|v| v.abs()).collect::<Vec<f32>>());
+                let got = b.read_f32(*o);
+                let live = (rows - pad) * qh * d;
+                for (i, (got, want)) in got[..live].iter().zip(&want).enumerate() {
+                    assert!(
+                        (got - want).abs() <= 1e-3 + sizes[i] / 128.0,
+                        "loud memory {loud}, step {decode}, case {at}, row {}: {got}, not {want}",
+                        i / (qh * d)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// How the lanes of [`a_lane_s_rows_answer_alike_whatever_lies_beside_them`]
+/// lie: over pages of a pool, or over segments of one plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lies {
+    Paged,
+    Segments,
+}
+
+/// Lanes of `lens` rows read out by one block at heads of `d`, each its own
+/// rows; `spoiled` states the lane left sound where the others' keys, or their
+/// values, hold no finite number. `None` without a device.
+fn beside(
+    lies: Lies,
+    keys: bool,
+    d: usize,
+    lens: &[i32],
+    spoiled: Option<usize>,
+) -> Option<Vec<f32>> {
+    const HEADS: usize = 4;
+    const PAGES: usize = 8;
+    let wide = HEADS * d;
+    let rows = lens.iter().sum::<i32>() as usize;
+    let unfinite = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
+    let others = |lane: &usize| spoiled.is_some_and(|sound| *lane != sound);
+    let (mut rng, mut b) = (Rng(91), Bench::new());
+    let q = rng.bf16s(rows * wide, 1.0);
+    let q = b.bf16(rows as u32, wide as u32, &q);
+    let o = b.zeros(Dtype::Bf16, rows as u32, wide as u32);
+    let ran = if lies == Lies::Paged {
+        let runs: Vec<(i32, i32, i32)> = (lens.iter().enumerate())
+            .map(|(lane, &n)| (lane as i32, 0, n))
+            .collect();
+        let lists = (0..lens.len())
+            .map(|lane| {
+                (lane * PAGES..(lane + 1) * PAGES)
+                    .map(|p| p as i32)
+                    .collect()
+            })
+            .collect();
+        let slots = lens.len() * PAGES;
+        let mut pool = Pool::new(&mut rng, 16, HEADS, d, slots, lists, PAGES as u32);
+        for lane in (0..lens.len()).filter(others) {
+            for p in 0..pool.capacity(lane) {
+                let at = pool.slot(lane, p) * wide;
+                let plane = match keys {
+                    true => &mut pool.keys,
+                    false => &mut pool.values,
+                };
+                plane[at..at + wide].fill(unfinite[p % 3]);
+            }
+        }
+        let fire = Fire::plain(&prefill_rows(&runs, 0));
+        let (kv, plan) = (pool.bind(&mut b), fire.prefill(&mut b));
+        let q = ragged(&mut b, &runs, q);
+        b.run(|ctx| {
+            let call = attn::prefill(q, &plan, &kv, None, d as u32, HEADS as u32, 0.125, o)?;
+            low::attend(ctx, call, kv)
+        })
+    } else {
+        let mut planes = [(); 2].map(|()| rng.bf16s(rows * wide, 1.0));
+        let mut ends = vec![0i32];
+        for (lane, n) in lens.iter().enumerate() {
+            let (from, to) = (ends[lane], ends[lane] + n);
+            ends.push(to);
+            for row in (from as usize..to as usize).filter(|_| others(&lane)) {
+                planes[usize::from(!keys)][row * wide..(row + 1) * wide].fill(unfinite[row % 3]);
+            }
+        }
+        let [k, v] = planes.map(|plane| b.bf16(rows as u32, wide as u32, &plane));
+        let segments = b.i32(ends.len() as u32, 1, &ends);
+        b.run(|ctx| low::dense::bidirectional(ctx, q, k, v, (segments, 0), d as u32, 0.125, o))
+    };
+    ran.expect("the step runs").then(|| b.read_f32(o))
+}
+
+/// A lane's rows answer, bit for bit, what they do beside any other lanes,
+/// whatever keys or values those hold: the lane compared behind the others,
+/// ahead of them and between, in one block of rows and over several.
+#[test]
+fn a_lane_s_rows_answer_alike_whatever_lies_beside_them() {
+    let mut wrong = Vec::new();
+    for d in [32usize, 64, 128] {
+        for (lens, own) in [
+            (&[21i32, 23][..], 1usize),
+            (&[23, 21], 0),
+            (&[5, 6, 7], 1),
+            (&[1, 1, 1], 1),
+            (&[128, 128, 128, 128], 2),
+        ] {
+            for lies in [Lies::Paged, Lies::Segments] {
+                for keys in [true, false] {
+                    let fire = |spoiled| beside(lies, keys, d, lens, spoiled);
+                    let (Some(want), Some(got)) = (fire(None), fire(Some(own))) else {
+                        return;
+                    };
+                    let what = format!("{lies:?}, keys {keys}, heads of {d}, lanes of {lens:?}");
+                    assert!(want.iter().all(|v| v.is_finite()), "{what}");
+                    let wide = want.len() / lens.iter().sum::<i32>() as usize;
+                    let mut from = 0;
+                    for (lane, &n) in lens.iter().enumerate() {
+                        let cut = from..from + n as usize * wide;
+                        from = cut.end;
+                        if lane != own {
+                            let finite = |row: &[f32]| row.iter().all(|v| v.is_finite());
+                            assert!(!got[cut].chunks(wide).any(finite), "{what}: lane {lane}");
+                            continue;
+                        }
+                        let apart = cut.filter(|&at| got[at].to_bits() != want[at].to_bits());
+                        let apart: Vec<usize> = apart.collect();
+                        if let Some(&at) = apart.first() {
+                            wrong.push(format!(
+                                "{what}: {} numbers apart, the first {}, not {}",
+                                apart.len(),
+                                got[at],
+                                want[at]
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

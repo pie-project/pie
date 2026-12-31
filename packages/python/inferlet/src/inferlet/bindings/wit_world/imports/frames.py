@@ -76,26 +76,28 @@ class ImageFormat(Enum):
     sequence any decoder reads, which is what makes an mp4 regression
     provable rather than merely visible.
     
-    `mp4-h264` is the real video format: H.264 High profile, muxed into ISO
-    base media (avc1 + avcC). The engine's host encodes it: NVENC on a
-    server built with the CUDA shell, VideoToolbox on a Metal server under
-    macOS. Any other refuses by name.
+    `mp4` is the real video format, muxed into ISO base media: H.264 High
+    profile (avc1 + avcC) by the card's encoder where it has one (NVENC
+    on a CUDA server, VideoToolbox on a Metal one under macOS), else AV1
+    (av01 + av1C) in software on any native server. The browser's engine
+    encodes none and refuses by name.
     """
     PNG = 0
     JPEG = 1
     WEBP = 2
     RAW_RGB8 = 3
     Y4M = 4
-    MP4_H264 = 5
+    MP4 = 5
 
 class Filter(Enum):
     """
-    How `resize` resamples. Every filter but `bilinear-no-antialias` is
+    How `resize` resamples. Every filter but the `-no-antialias` ones is
     Pillow's to the byte: its weights over every source pixel a target one
     covers (so a shrunk picture is antialiased), held to 22 bits, a pass
     across and then one down, each rounded to bytes.
     `bilinear-no-antialias` reads the four source pixels about a target
-    one's center however many it covers (torch's bilinear `interpolate`).
+    one's center however many it covers (torch's bilinear `interpolate`),
+    and `bicubic-no-antialias` the sixteen (OpenCV's `INTER_CUBIC`).
     """
     BOX = 0
     BILINEAR = 1
@@ -103,6 +105,7 @@ class Filter(Enum):
     BICUBIC = 3
     LANCZOS = 4
     BILINEAR_NO_ANTIALIAS = 5
+    BICUBIC_NO_ANTIALIAS = 6
 
 class MirrorEdge(Enum):
     """
@@ -207,6 +210,12 @@ class Frames:
     A host-side handle to decoded pixels: `count` frames of `width` x
     `height` interleaved RGB8, in presentation order.
     
+    A handle may hold an alpha beside its colours, a byte a pixel: a still
+    read by `decode-rgba`, or pixels built four wide. Every verb carries
+    it; what reads three colours reads them as the file or the model states
+    them, the alpha unread. `png` and `webp` keep it; `raw-rgb8` leaves it
+    out; any other format shows the picture over white.
+    
     Self-describing: the guest never hardcodes a model's
     latent geometry or frame rate, it asks. A still image is a handle with
     `count() == 1`; `fps()` is then meaningless and reads 0.
@@ -216,8 +225,9 @@ class Frames:
     def from_rgb8(cls, bytes: bytes, width: int, height: int, count: int, fps: float) -> Self:
         """
         Build a handle from raw interleaved RGB8. `bytes` must be exactly
-        `count * height * width * 3` long; every other length is refused by
-        name with both figures.
+        `count * height * width * 3` long, or `* 4`, an alpha after each
+        pixel's colours; every other length is refused by name with both
+        figures.
         
         This is the constructor that lets a test, or a guest holding pixels
         it made itself, reach the encoders before a VAE decode pass
@@ -235,8 +245,9 @@ class Frames:
         the plane on `ch`; this takes that cell host-side, the way
         `channel.take` would, and turns it into frames.
         
-        The cell must be `count * height * width * 3` f32 in the model's own
-        range, [-1, 1] — what the `pixels` seam lands for an RGB decoder —
+        The cell must be `count * height * width * 3` f32 (or `* 4`, a
+        decoder's that draws an alpha) in the model's own range, [-1, 1] —
+        what the `pixels` seam lands for an RGB decoder —
         one row per output voxel in `(t, h, w)` order, `w` fastest, which is
         exactly presentation order. Values are mapped to RGB8 by
         `(x + 1) / 2` and CLAMPED, so a decoder that overshoots produces a
@@ -275,6 +286,15 @@ class Frames:
         """
         raise NotImplementedError
     @classmethod
+    def decode_rgba(cls, b: blob.Blob) -> Self:
+        """
+        `decode`, a still's alpha kept where a pixel of it shows through:
+        for a model that reads one. `decode` leaves it out.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    @classmethod
     def concat(cls, parts: List[Self]) -> Self:
         """
         Join `parts`, in order, into one handle host-side; parts must share
@@ -289,7 +309,8 @@ class Frames:
         cell, the inverse of `from-channel` and to the same statute — the
         bytes do not enter linear memory.
         
-        The cell is written as `count * height * width * 3` f32 in the
+        The cell is written as `count * height * width * 3` f32 (or, where
+        the channel is that wide, `* 4`, an opaque frame's alpha 1) in the
         model's own range, [-1, 1], one row per voxel in `(t, h, w)`
         order with `w` fastest, which is what a VAE encode pass's
         pixel input reads. RGB8 maps by `2 * (x / 255) - 1`, exactly
@@ -338,6 +359,19 @@ class Frames:
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
+    def over(self, fill: Tuple[int, int, int]) -> Self:
+        """
+        Every frame set over the colour `fill` by its alpha, and opaque; one
+        with no alpha as it is.
+        """
+        raise NotImplementedError
+    def over_checkers(self, greys: Tuple[int, int], side: int, nearest: bool) -> Self:
+        """
+        `over`, on a ground of `side`-pixel squares of the two greys by
+        turns, the first at the top left; a blend is rounded to the
+        `nearest` byte, else down.
+        """
+        raise NotImplementedError
     def frame(self, index: int) -> Self:
         """
         The `index`-th frame, alone: a still out of a clip. Errors past the
@@ -374,13 +408,74 @@ class Frames:
         
         `sound` is the clip's sound track, muxed beside the pictures: it
         starts with the first frame and is cut, or padded with silence, to
-        last what the frames last, to the sample. Only `mp4-h264` carries
+        last what the frames last, to the sample. Only `mp4` carries
         one (16-bit PCM today); a sound beside any other format is refused
         by name rather than dropped.
         
         Errors: a still format against a multi-frame handle, a sound beside
-        a format that carries none, `mp4-h264` without an NVIDIA encoder,
+        a format that carries none, `mp4` in the browser,
         or an encoder failure — each by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def __enter__(self) -> Self:
+        """Returns self"""
+        return self
+                                
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> bool | None:
+        """
+        Release this resource.
+        """
+        raise NotImplementedError
+
+
+class Clip:
+    """
+    A client's clip, its frames found and none decoded: a file of few
+    bytes holds gigabytes of them. `frames` decodes those asked for, each
+    at the size asked for. Read on every server: a y4m, a GIF, an mp4 or
+    QuickTime file of H.264; on a native one with `ffmpeg` installed,
+    HEVC, AV1, VP8 and VP9 too, in those, WebM, Matroska and AVI.
+    """
+    
+    @classmethod
+    def open(cls, b: blob.Blob) -> Self:
+        """
+        The clip `b` holds, its format sniffed from its bytes. Errors by
+        name where they are no clip, or one no decoder here reads.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def width(self) -> int:
+        """
+        Its frames' size, upright as the file says they are shown.
+        """
+        raise NotImplementedError
+    def height(self) -> int:
+        raise NotImplementedError
+    def count(self) -> int:
+        """
+        How many frames it shows.
+        """
+        raise NotImplementedError
+    def fps(self) -> float:
+        """
+        Its mean frame rate; 0 where it states no time.
+        """
+        raise NotImplementedError
+    def has_sound(self) -> bool:
+        """
+        Whether its file holds sound beside the frames.
+        """
+        raise NotImplementedError
+    def frames(self, at: List[int], width: int, height: int, filter: Filter) -> Frames:
+        """
+        The frames at the places `at` holds, in its order and as often as
+        it does, each resampled by `filter` to `width` x `height`, their
+        rate 0. Errors past the last frame, on a zero side, and past the
+        host's bounds on their bytes and on the time to decode them.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
@@ -401,11 +496,11 @@ def encode_bounds(format: ImageFormat) -> Encodes:
     """
     The frames `format` is encoded at on this engine, as its encoder
     answers them, so a guest refuses a size or a format before it runs a
-    pass for it. Only `mp4-h264` is bounded: NVENC answers its card's and
-    driver's own H.264 bounds (`nvEncGetEncodeCaps`), and `nothing` on an
-    engine with no H.264 encoder, or a card with none; VideoToolbox states
-    no bounds, nor does any other format (`any`). A card with an encoder
-    that cannot answer is an error by name.
+    pass for it. Only `mp4` is bounded: NVENC answers its card's and
+    driver's own H.264 bounds (`nvEncGetEncodeCaps`), the software AV1
+    encoder its own where the card has none, and `nothing` in the browser;
+    VideoToolbox states no bounds, nor does any other format (`any`). A
+    card with an encoder that cannot answer is an error by name.
     
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
     """

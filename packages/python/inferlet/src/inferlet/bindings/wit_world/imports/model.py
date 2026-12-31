@@ -125,6 +125,35 @@ class LaneDecl:
     embeds: bool
     outputs: List[OutputDecl]
 
+@dataclass
+class Cells:
+    """
+    A box of a clip's cells, along time, height and width.
+    """
+    start: Tuple[int, int, int]
+    extent: Tuple[int, int, int]
+
+@dataclass
+class ClipPiece:
+    """
+    One pass of a clip read in several: the cells it is given, and what is
+    kept of the output it makes (counted from that output's own first
+    cell), which goes at `at` in the whole clip's.
+    """
+    read: Cells
+    kept: Cells
+    at: Tuple[int, int, int]
+
+@dataclass
+class ClipCut:
+    """
+    `extent`: the output's, of the whole clip; `settled`: the first of its
+    frames that stay as they are where the clip goes on past its end.
+    """
+    extent: Tuple[int, int, int]
+    settled: int
+    pieces: List[ClipPiece]
+
 
 def name() -> str:
     """
@@ -142,6 +171,12 @@ def meta() -> str:
     block drafter's shape, a diffusion model's latent space and what a
     prompt makes of its inputs, ...), `{}` where it states none. The host
     passes it on unread. Static.
+    """
+    raise NotImplementedError
+def adapters() -> List[str]:
+    """
+    The adapters served beside the model, by the names `forward.adapter`
+    takes; empty where none is.
     """
     raise NotImplementedError
 def switches() -> List[SwitchDecl]:
@@ -164,6 +199,34 @@ def max_pass_rows() -> int:
 def max_pass_clips() -> int:
     """
     The voxel clips one fire binds, 0 for no bound.
+    """
+    raise NotImplementedError
+def max_pass_voxels(switches: List[Tuple[str, str]]) -> int:
+    """
+    The voxel rows one pass of lanes of these switches binds, across all
+    its clips; 0 for a lane that reads none. Static.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
+def cut_clip(switches: List[Tuple[str, str]], input: str, output: str, extent: Tuple[int, int, int], made: int) -> ClipCut:
+    """
+    The passes that make output `output`, of a clip of `extent` cells bound
+    to the voxel input `input` of a lane of these switches, just as one
+    pass of the whole clip makes it: that pass alone where one fire holds
+    the clip. Only its frames from `made` on, where a clip goes on from one
+    already read: `at` still counts from the whole's first, and no more of
+    the cells before is read than reaches them. Refused, naming what reads
+    the whole of it, where the clip is past a fire and can't be cut.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
+def holds_pass(read: int, made: int) -> bool:
+    """
+    Whether this deployment ever holds a pass that reads a value of `read`
+    bytes an earlier pass left in a channel, and puts one of `made` bytes
+    for the guest to take: false for one no wait makes room for. Static.
     """
     raise NotImplementedError
 def max_picture_blocks() -> int:

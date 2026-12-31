@@ -1,7 +1,9 @@
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, Tensor};
 
 const FILE: &str = "attn/kv.hip";
@@ -14,9 +16,20 @@ pub fn native_bf16(pool: &KvPool) -> bool {
     pool.keys.dtype == Dtype::Bf16
 }
 
+/// The element a plain kernel reads rows or a cache's pages at.
+pub(crate) fn element(op: &'static str, dtype: Dtype) -> Result<&'static str, Error> {
+    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F32 => "float" }))
+}
+
+/// Whether the pool's pages are f32, which the plain kernels alone read.
+#[must_use]
+pub fn native_f32(pool: &KvPool) -> bool {
+    pool.keys.dtype == Dtype::F32 && pool.values.dtype == Dtype::F32
+}
+
 /// Whether the pool's pages are e4m3 under a unit scale, read as they are
 /// (vLLM's `fp8` KV): OCP e4m3fn codes, which `attn/kv.hip` reads on
-/// gfx942's fnuz converters.
+/// gfx942's fnuz converters, and in software on gfx90a, which has none.
 #[must_use]
 pub fn native_e4m3(pool: &KvPool) -> bool {
     pool.keys.dtype == Dtype::E4m3 && pool.values.dtype == Dtype::E4m3 && pool.scheme_byte == 0
@@ -239,14 +252,19 @@ pub(crate) fn write_mla_to_pages(
     const MLA_WRITE_BLOCK: u32 = 256;
 
     let num_requests = lanes_of(op, indptr)?;
-    let fp8 = mla_fp8_rows(pool);
+    let entry = if mla_fp8_rows(pool) {
+        dtype_dispatch!(op, ckv.dtype, { Bf16 => () });
+        "::pie::attn::mla_kv_append<true>".to_string()
+    } else {
+        format!(
+            "::pie::attn::mla_kv_append<false, {}, {}>",
+            element(op, ckv.dtype)?,
+            element(op, pool.keys.dtype)?
+        )
+    };
     ctx.fire(
         op,
-        Fire::at(kernel(
-            "attn/mla.hip",
-            &format!("::pie::attn::mla_kv_append<{fp8}>"),
-        ))
-        .apply(Launch::per_row(ckv.rows, MLA_WRITE_BLOCK)),
+        Fire::at(kernel("attn/mla.hip", &entry)).apply(Launch::per_row(ckv.rows, MLA_WRITE_BLOCK)),
         &[
             ckv.arg(),
             kpe,

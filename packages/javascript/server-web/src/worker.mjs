@@ -1,10 +1,27 @@
 import init, * as bindings from "../pkg/pie_browser.js";
 import * as platform from "../pkg/platform.mjs";
 import models from "../pkg/models.mjs";
-import drivers from "../pkg/drivers.mjs";
+import drivers, { shared } from "../pkg/drivers.mjs";
 
-// Where the drivers lie, each a file of its own: only the one a boot binds is fetched.
+// Where the drivers lie, each a file of its own: only the one a boot binds is fetched,
+// and a file one ships beside it (`<name>.share/`) once a request asks for it.
 const DRIVERS = typeof __PIE_DRIVERS__ === "undefined" ? "../pkg/drivers/" : __PIE_DRIVERS__;
+
+// Answers `request` with the bytes of `file`, which lies among the drivers.
+function fetchBeside(file, request) {
+  const url = new URL(DRIVERS + file.split("/").map(encodeURIComponent).join("/"), import.meta.url);
+  fetch(url)
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`${url}: ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      console.log(`pie: ${file} fetched (${(bytes.length / 1048576).toFixed(1)} MiB)`);
+      return bytes;
+    })
+    .then(
+      (bytes) => bindings.pie_range_ready(request, bytes),
+      (e) => bindings.pie_range_failed(request, String(e?.message ?? e)),
+    );
+}
 
 globalThis.__pieHost = {
   fetchRange(offset, len, request) {
@@ -12,24 +29,28 @@ globalThis.__pieHost = {
   },
   // `name` is one of `drivers`: the runtime refuses any other before it asks.
   fetchDriver(name, request) {
-    const url = new URL(`${DRIVERS}${name}.wasm`, import.meta.url);
-    fetch(url)
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`${url}: ${res.status}`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        console.log(`pie: driver ${name} fetched (${(bytes.length / 1048576).toFixed(1)} MiB)`);
-        return bytes;
-      })
-      .then(
-        (bytes) => bindings.pie_range_ready(request, bytes),
-        (e) => bindings.pie_range_failed(request, String(e?.message ?? e)),
-      );
+    fetchBeside(`${name}.wasm`, request);
+  },
+  // Whether the bundle ships the file `name` beside the driver `driver`: a
+  // host may answer a file it has not with a page of its own.
+  hasShared(driver, name) {
+    return shared.includes(`${driver}.share/${name}`);
+  },
+  fetchShared(driver, name, request) {
+    fetchBeside(`${driver}.share/${name}`, request);
+  },
+  // What the engine measured of the device, whole each time: in the order it was handed over.
+  keepFile(path, text) {
+    profileKept = profileKept
+      .then(() => keepProfile(path, text))
+      .catch((e) => console.warn(`pie: ${path} is not kept for the next visit: ${e?.message ?? e}`));
   },
 };
 
 let wasm = null;
 let tick = null;
 let cacheFill = null;
+let profileKept = Promise.resolve();
 const CACHE_FILE_LIMIT = 1900 * 1048576;
 
 async function fillCache(href, dir, key, size) {
@@ -82,6 +103,9 @@ function scheduleTick(delayMs = 0) {
     if (tickScheduled) {
       tickScheduled = false;
       scheduleTick(0);
+    } else if (next === -2) {
+      // (a page brings nothing between microtasks)
+      scheduleTickAfterMessages();
     } else if (next >= 0) {
       scheduleTick(next);
     }
@@ -119,6 +143,38 @@ async function describe(url) {
 
 function cacheKey(name, size, etag) {
   return `${name}|${size}|${etag}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+// Where this device's measurements lie, beside the cached artifacts: a file a GPU and browser
+// version, as a native profile is a device and driver's. The engine keys what is in it.
+const PROFILES = "pie-profiles";
+
+async function profilePath(config) {
+  const powerPreference = /power_preference["']?\s*[:=]\s*["']([\w-]+)["']/.exec(config)?.[1] ?? "high-performance";
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference }).catch(() => null);
+  const { vendor, architecture, device, description } = adapter?.info ?? {};
+  const browser = /(Firefox|Chrome|Version)\/(\d+)/.exec(navigator.userAgent);
+  const key = [vendor, architecture, device, description, browser?.[1], browser?.[2]].filter(Boolean).join("-");
+  return `${PROFILES}/${key.replace(/[^a-zA-Z0-9._-]/g, "_") || "device"}.toml`;
+}
+
+async function profileFile(path, create) {
+  const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(PROFILES, { create });
+  return await dir.getFileHandle(path.slice(PROFILES.length + 1), { create });
+}
+
+async function keptProfile(path) {
+  try {
+    return await (await (await profileFile(path, false)).getFile()).text();
+  } catch {
+    return undefined;
+  }
+}
+
+async function keepProfile(path, text) {
+  const writable = await (await profileFile(path, true)).createWritable();
+  await writable.write(text);
+  await writable.close();
 }
 
 async function cacheDir() {
@@ -180,10 +236,12 @@ export const host = {
         (e) => bindings.pie_range_failed(request, String(e?.message ?? e)),
       );
     };
+    const profile = await profilePath(config);
+    const kept = await keptProfile(profile);
     const t0 = performance.now();
     let summary;
     try {
-      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, JSON.stringify(models), packages, JSON.stringify(drivers))));
+      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, JSON.stringify(models), packages, JSON.stringify(drivers), profile, kept)));
     } finally {
       globalThis.__pieHost.fetchRange = refuse;
       console.log(`pie: lazy boot served ${requests} range request(s), ${(served / 1048576).toFixed(0)} MiB from ${from}, in ${(performance.now() - t0).toFixed(0)} ms`);
@@ -198,6 +256,7 @@ export const host = {
 
   async awaitCache() {
     await cacheFill;
+    await profileKept;
   },
 
   async installLanguage(language, wasmBytes, precompiled) {

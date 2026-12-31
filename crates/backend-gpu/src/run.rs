@@ -2,8 +2,12 @@ use crate::kernels_slang::attn::mla::MlaPlan;
 use crate::kernels_slang::attn::sdpa::Tables;
 use crate::kernels_slang::linear::moe::select::RoutedScratch;
 use crate::kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
-use poem_exec::fire::At;
-use poem_ir::{Def, Dim, Dtype, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
+use poem_exec::fire::operand::{Copied, Extent, Operands};
+use poem_exec::fire::pieces::{Limits, Piece};
+use poem_exec::fire::{At, reach};
+use poem_ir::{
+    Def, Dim, Dtype, GeomKind, Node, Operation, RuntimeInput, StructKind, Ty, ValueDecl, ValueId,
+};
 
 use crate::backend::GpuApi;
 use crate::dispatch::copy::CopyPlan;
@@ -20,14 +24,16 @@ pub enum WeightRow {
     Planes(Bank),
 }
 
-/// The weight rows by param, and beside them each bank whose planes outgrow
-/// one binding cut by its rows: each piece's first row and bank, the pieces
-/// in order (none where the bank binds whole).
+/// The weight rows by param, and beside them each whose planes outgrow one
+/// binding cut by its rows: each piece's first row and what it holds, the
+/// pieces in order (none where it binds whole). A cut plane's own handle
+/// binds its first piece. Then the adapters' banks, and how many each seats.
 #[derive(Clone, Debug, Default)]
 pub struct WeightTable(
     pub Vec<Option<WeightRow>>,
-    pub Vec<Vec<(u32, Bank)>>,
+    pub Vec<Vec<(u32, WeightRow)>>,
     pub Vec<Option<Tensor>>,
+    pub u32,
 );
 
 /// A fire's carve: each value's rectangle, and its capturing lanes.
@@ -167,9 +173,17 @@ pub struct FireTables {
     /// The fire's mask plane, whole: no window cuts it.
     pub mask: Tensor,
 
-    /// Two words a row: its boundary (`mask::NONE` stating no mask) and its
-    /// offset in the plane; a window cuts them by its rows.
-    pub mask_words: Tensor,
+    /// The rows' table attention binds (`mask::row_table`); a window cuts it
+    /// by its rows.
+    pub row_table: Tensor,
+
+    /// Two i32 a row: the keys `[first, end)` its lane holds; a window cuts
+    /// them by its rows.
+    pub spans: Tensor,
+
+    /// Each row's last key (`RuntimeInput::PictureEnds`), an i32 a row; a
+    /// window cuts them by its rows.
+    pub lasts: Tensor,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,7 +208,19 @@ pub struct FireBindings {
 
     pub readout_rows: Tensor,
 
+    /// Where each lane's rows read out start, in the fire's lane order, and
+    /// their end: `lanes + 1` entries.
+    pub readout_indptr: Vec<u32>,
+
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
+    /// The rows a value over the readouts is laid at in this fire.
+    pub readouts: u32,
+
     pub adapter_routes: Option<Tensor>,
+    /// Each token row's image mark, staged where the model reads them.
+    pub image_marks: Option<Tensor>,
 
     pub patches: Option<Tensor>,
 
@@ -260,6 +286,15 @@ struct Split {
     begun: u32,
 }
 
+/// The most workgroups one axis launches on every device this backend runs
+/// (WebGPU's `max_compute_workgroups_per_dimension`, Vulkan's least).
+pub(crate) const GROUPS_AN_AXIS: u32 = 65_535;
+
+const LIMITS: Limits = Limits {
+    groups: GROUPS_AN_AXIS,
+    align: crate::arena::ALIGN as u32,
+};
+
 pub struct Run<'c, B: GpuApi> {
     pub ctx: &'c Ctx<'c>,
 
@@ -267,9 +302,13 @@ pub struct Run<'c, B: GpuApi> {
 
     values: &'c [ValueDecl],
 
-    /// Per value: a selection's packing table, or made of them alone
-    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
-    packing_rowed: &'c [bool],
+    /// How the values lie by row, which a window cuts them by.
+    laid: &'c reach::Rows,
+
+    /// Per region and row axis: whether a fire starts the region's rows past
+    /// the fire's first ([`crate::Shell::walk_binds`]); none outside a
+    /// load's bind walk.
+    late: &'c [[bool; poem_ir::RowAxis::COUNT]],
 
     nodes: &'c [Node],
 
@@ -309,6 +348,9 @@ pub struct Run<'c, B: GpuApi> {
     place: &'c At,
 
     copy: CopyPlan,
+
+    /// The rows in hand of a launch cut by them ([`Run::in_pieces`]).
+    piece: std::cell::RefCell<Option<Piece>>,
 
     scratch: FireScratch<'c, B>,
 
@@ -380,7 +422,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             ctx,
             handles,
             values,
-            packing_rowed: &[],
+            piece: std::cell::RefCell::new(None),
+            laid: &reach::DECLARED,
+            late: &[],
             nodes,
             weights,
             rows,
@@ -506,20 +550,20 @@ impl<'c, B: GpuApi> Run<'c, B> {
         crate::kernels_slang::ssm::Csr {
             table: self.windows.table(),
             at: window.indptr_at,
-            lanes: u32::try_from(window.indptr_host.len().saturating_sub(1)).unwrap_or(u32::MAX),
+            lanes: u32::try_from(window.bounds.len().saturating_sub(1)).unwrap_or(u32::MAX),
         }
     }
 
     pub fn qo_indptr_host(&self) -> &'c [i32] {
-        &self.window().indptr_host
+        &self.window().bounds
     }
 
     /// Whether every lane in the active window carries exactly 1 token
     /// (single-token decode step regime vs. multi-token / ragged chunked regime).
     pub(crate) fn is_step_window(&self) -> bool {
         let window = self.window();
-        if window.indptr_host.len() >= 2 {
-            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        if window.bounds.len() >= 2 {
+            window.bounds.windows(2).all(|w| w[1] - w[0] == 1)
         } else {
             window.span.rows == window.span.lanes
         }
@@ -536,12 +580,19 @@ impl<'c, B: GpuApi> Run<'c, B> {
             if handle.buf == self.fire.tables.request_of_token.buf {
                 return gathered.request_of_token;
             }
-            if handle.buf == self.fire.tables.mask_words.buf {
-                return gathered.mask_words;
+            if handle.buf == self.fire.tables.row_table.buf {
+                return gathered.row_table;
+            }
+            if handle.buf == self.fire.tables.spans.buf {
+                return gathered.spans;
+            }
+            if handle.buf == self.fire.tables.lasts.buf {
+                return gathered.lasts;
             }
         }
         let span = self.window().span;
-        self.slice(handle, span.row_offset, span.rows)
+        let cut = self.slice(handle, span.row_offset, span.rows);
+        self.late_on(poem_ir::RowAxis::Tokens, cut)
     }
 
     /// A row-shaped value as attention binds it: in a window of the fire's
@@ -563,6 +614,16 @@ impl<'c, B: GpuApi> Run<'c, B> {
             self.cut_rows(handle)
         } else {
             handle
+        }
+    }
+
+    /// A fire table beside values bound as `span` says ([`Self::windowed`]):
+    /// whole where they are bound from the window's first row, else cut.
+    pub fn beside(&self, span: crate::kernels_slang::ssm::RowSpan, table: Tensor) -> Tensor {
+        if span.row0 == self.row0() {
+            self.attended_rows(table)
+        } else {
+            self.cut_rows(table)
         }
     }
 
@@ -679,122 +740,167 @@ impl<'c, B: GpuApi> Run<'c, B> {
     }
 
     fn slice(&self, handle: Tensor, skip: u32, keep: u32) -> Tensor {
-        if skip == 0 && keep >= handle.rows {
+        let lies = (handle.rows, handle.width, handle.dtype);
+        let Some(cut) = Extent::of(lies, (skip, keep)).unwrap_or_else(|why| panic!("{why}")) else {
             return handle;
-        }
-        let stride = u64::from(handle.width)
-            * poem_compiler::arena::elem_bytes(handle.dtype).unwrap_or_else(|| {
-                panic!(
-                    "a {:?} rectangle has no element size and so no row to step by",
-                    handle.dtype
-                )
-            });
-        let rows = keep.min(handle.rows.saturating_sub(skip));
-        let cut = self
-            .handles
-            .window(
-                handle.buf,
-                u64::from(skip) * stride,
-                u64::from(rows) * stride,
+        };
+        let buf = (self.handles.window(handle.buf, cut.skip, cut.bytes)).unwrap_or_else(|fault| {
+            panic!(
+                "the window's cut of handle {} at row {skip} for {} rows does not land: {fault}",
+                handle.buf, cut.rows
             )
-            .unwrap_or_else(|fault| {
-                panic!(
-                    "the window's cut of handle {} at row {skip} for {rows} rows does \
-                     not land: {fault}",
-                    handle.buf
-                )
-            });
-        Tensor::new(cut, rows, handle.width, handle.dtype)
+        });
+        Tensor::new(buf, cut.rows, handle.width, handle.dtype)
     }
 
-    fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
-        let at = id.0 as usize;
+    /// What the launch in hand binds of each value ([`Operands`]).
+    fn asked<R>(&self, ask: impl FnOnce(Operands<'_>) -> R) -> R {
+        let piece = self.piece.borrow();
+        ask(Operands {
+            values: self.values,
+            laid: self.laid,
+            window: self.window(),
+            read_out: self.read_out(),
+            clips: &self.fire.clip_starts,
+            piece: piece.as_ref(),
+        })
+    }
 
-        // The mask plane is whole in every window: its rows' entries say
-        // where their columns lie.
-        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask)) {
-            return handle;
+    /// Value `id` cut to the window's rows ([`Self::late_on`]).
+    fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
+        let cut = self.cut_here(id, handle);
+        match self.asked(|of| of.axis(id)) {
+            Some(axis) => self.late_on(axis, cut),
+            None => cut,
         }
-        if self.window().gathered.is_some() {
-            return self.compacted(id, handle);
+    }
+
+    /// `cut`, the window's rows on `axis`: in a load's bind walk one that some
+    /// fire starts past its first row says so ([`Handles::late`]), its
+    /// kernel's form for that built whatever lane this fire has ahead.
+    fn late_on(&self, axis: poem_ir::RowAxis, cut: Tensor) -> Tensor {
+        let region = self.place.region.get() as usize;
+        let late = (self.late.get(region)).is_some_and(|late| late[axis as usize]);
+        if late && self.window().gathered.is_none() {
+            Tensor::new(self.handles.late(cut.buf), cut.rows, cut.width, cut.dtype)
+        } else {
+            cut
         }
-        // A selection's packing tables are indexed by group, or by the
-        // selection's own lanes in packing order, never by the fire's lanes:
-        // a window's lane offset slices neither them nor what is made of
-        // them alone (a group's bounds scaled to a coarser grid).
-        if self.packing_rowed.get(at).copied().unwrap_or(false) {
-            return handle;
+    }
+
+    fn cut_here(&self, id: ValueId, handle: Tensor) -> Tensor {
+        if let Some(gathered) = &self.window().gathered {
+            return match self.asked(|of| of.copied(id)) {
+                Copied::Whole => handle,
+                Copied::Table(kind) => {
+                    (gathered.page_tables.get(self.table_of(kind))).map_or(handle, |table| {
+                        match kind {
+                            GeomKind::Indptr => table.page_indptr,
+                            GeomKind::Indices => table.page_indices,
+                            GeomKind::LastPageLen => table.last_page_lens,
+                            GeomKind::KvLen => table.kv_len,
+                            _ => handle,
+                        }
+                    })
+                }
+                Copied::Column => self.column(id, handle),
+            };
         }
-        match self.span_of(id) {
+        match self.asked(|of| of.span(id)) {
             Some((skip, keep)) => self.slice(handle, skip, keep),
             None => handle,
         }
     }
 
-    /// The rows of value `id` a window of the fire's own rows cuts, its
-    /// first and its count; `None` where it binds the value whole (no row
-    /// dimension, the capture's rows, the readouts).
-    fn span_of(&self, id: ValueId) -> Option<(u32, u32)> {
-        let at = id.0 as usize;
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return None;
-        };
-        let seated = self.window();
-        let window = seated.span;
-        let tokens = seated.tokens;
+    fn read_out(&self) -> reach::Readouts<'_> {
+        reach::Readouts {
+            bounds: &self.fire.readout_indptr,
+            every: self.fire.readouts,
+        }
+    }
 
-        let patch = seated.patch;
-        Some(match shape.first() {
-            Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
-            Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
-            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
-            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => return None,
-            // A capture's rows are the fire's capturing lanes, whatever the
-            // window: its kernels walk them through the capture table.
-            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return None,
-            Some(Dim::Const(_)) | None => return None,
-            Some(Dim::Patches) => (patch.row_offset, patch.rows),
-            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
-            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (seated.voxel.row_offset, seated.voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows)
+    /// Fires `ops` in pieces of their rows where they are voxel rows past
+    /// the workgroups one axis launches and each row reads its own alone,
+    /// else whole: `fire` says whether it took them, and takes every piece or
+    /// none. A naming walk makes the pieces of the most rows the load lays.
+    pub(crate) fn in_pieces<'o, I, E>(
+        &mut self,
+        ops: I,
+        mut fire: impl FnMut(&mut Self) -> std::result::Result<bool, E>,
+        torn: impl FnOnce() -> E,
+    ) -> std::result::Result<bool, E>
+    where
+        I: IntoIterator<Item = &'o Operation>,
+        I::IntoIter: DoubleEndedIterator + Clone,
+    {
+        let ops = ops.into_iter();
+        let room = |id| self.scratch.capacity(id);
+        let Some((steps, rows, most)) = self.asked(|of| of.steps(ops, room, LIMITS)) else {
+            return fire(self);
+        };
+        let each = steps.most(LIMITS);
+        if self.ctx.naming().is_some() {
+            for _ in 1..most.div_ceil(each) {
+                fire(self)?;
             }
-            Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
-            Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
-            Some(&Dim::Ragged { num, den, .. }) => {
-                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
+            return fire(self);
+        }
+        let mut piece = |run: &mut Self, first, rows| {
+            *run.piece.borrow_mut() = Some(steps.piece(first, rows));
+            let took = fire(run);
+            *run.piece.borrow_mut() = None;
+            took
+        };
+        // A piece past the first binds each value from a row past its first,
+        // which some device's kernels have a form of their own for.
+        if self.ctx.binds_only() && rows > 2 {
+            piece(self, 2, (rows - 2).min(each))?;
+        }
+        if rows <= each {
+            return fire(self);
+        }
+        for first in (0..rows).step_by(each as usize) {
+            if !piece(self, first, each)? {
+                return if first == 0 { Ok(false) } else { Err(torn()) };
             }
-        })
+        }
+        Ok(true)
+    }
+
+    /// [`Self::in_pieces`] of the one `op`, which `whole` names.
+    pub(crate) fn op_in_pieces(
+        &mut self,
+        op: &impl poem_ir::Operands,
+        whole: impl FnOnce() -> Operation,
+        mut fire: impl FnMut(&mut Self) -> std::result::Result<(), crate::kernels_slang::Error>,
+    ) -> std::result::Result<(), poem_exec::KernelError> {
+        let room = |id| self.scratch.capacity(id);
+        if !self.asked(|of| of.past_an_axis(op, room, LIMITS)) {
+            return fire(self).map_err(crate::error::kernel);
+        }
+        self.in_pieces(
+            [&whole()],
+            |run| fire(run).map(|()| true),
+            || crate::kernels_slang::Error::Unsupported { op: op.name() },
+        )
+        .map(|_| ())
+        .map_err(crate::error::kernel)
     }
 
     /// Value `id` as a kernel that adds a first row to its rows binds it
     /// (that row the fire's data, not its commands'): whole, the row of it
     /// the window's first is, and the rows of it the window holds (what a
-    /// cut of it holds). A value no window cuts (a readout row, the mask, a
+    /// cut of it holds). A value no window cuts (the mask, a
     /// weight) is whole from row 0; in a gathered window, its compacted
     /// column, from row 0.
     pub fn rowed(&self, id: ValueId) -> (Tensor, u32, u32) {
-        let uncut = matches!(
-            self.values[id.0 as usize].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        );
         if self.window().gathered.is_some() {
             let cut = self.tensor(id);
             return (cut, 0, cut.rows);
         }
         let whole = self.whole(id);
-        match self.span_of(id) {
-            Some((skip, keep)) if !uncut => {
-                (whole, skip, keep.min(whole.rows.saturating_sub(skip)))
-            }
-            _ => (whole, 0, whole.rows),
-        }
+        let (first, rows) = self.asked(|of| of.stepped(id, whole.rows));
+        (whole, first, rows)
     }
 
     /// Row-shaped values as a kernel that adds one first row to each of
@@ -803,6 +909,24 @@ impl<'c, B: GpuApi> Run<'c, B> {
     /// their first rows part, each is cut as [`Self::tensor`] cuts it and
     /// the span starts at 0.
     pub fn windowed<const N: usize>(
+        &self,
+        ids: [ValueId; N],
+    ) -> ([Tensor; N], crate::kernels_slang::ssm::RowSpan) {
+        debug_assert!(
+            // (a naming walk lays a lane that drafts as one that reads out its
+            // last row, and runs nothing)
+            self.ctx.naming().is_some()
+                || ids
+                    .windows(2)
+                    .all(|two| self.rowed(two[0]).2 == self.rowed(two[1]).2),
+            "values of unlike row counts are launched over the first's"
+        );
+        self.stepped_together(ids)
+    }
+
+    /// `ids` whole and the one row their windows' rows start at, with the
+    /// first's count, or each cut, from row 0, where their first rows part.
+    fn stepped_together<const N: usize>(
         &self,
         ids: [ValueId; N],
     ) -> ([Tensor; N], crate::kernels_slang::ssm::RowSpan) {
@@ -821,56 +945,37 @@ impl<'c, B: GpuApi> Run<'c, B> {
         (cut, crate::kernels_slang::ssm::RowSpan { row0: 0, rows })
     }
 
-    fn compacted(&self, id: ValueId, handle: Tensor) -> Tensor {
-        let at = id.0 as usize;
-        let gathered = self
-            .window()
-            .gathered
-            .as_ref()
-            .expect("`compacted` is reached only through a gathered window");
-        if let Def::Input(RuntimeInput::Geometry { kind }) = &self.values[at].def {
-            let Some(table) = gathered.page_tables.get(self.table_of(*kind)) else {
-                return handle;
-            };
-            return match kind {
-                GeomKind::Indptr => table.page_indptr,
-                GeomKind::Indices => table.page_indices,
-                GeomKind::LastPageLen => table.last_page_lens,
-                GeomKind::KvLen => table.kv_len,
+    /// Value `id`'s rows of the window as a kernel that steps to an element
+    /// binds them ([`Self::rowed`]): each value from its own.
+    pub fn placed(&self, id: ValueId) -> crate::kernels_slang::tensor::Placed {
+        if matches!(self.values[id.0 as usize].def, Def::Weight(_)) {
+            return self.tensor(id).into();
+        }
+        let (whole, row0, rows) = self.rowed(id);
+        let rows = Tensor::new(whole.buf, rows, whole.width, whole.dtype);
+        (rows, row0 * whole.width).into()
+    }
 
-                _ => handle,
-            };
-        }
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return handle;
-        };
-        match shape.first() {
-            Some(Dim::Tokens) => {
-                assert_eq!(
-                    self.copy.region,
-                    self.place.region.get(),
-                    "value {at} is being resolved inside a copied region whose gather \
-                     has not run; `poem_exec::fire::walk` brackets a copied region's \
-                     nodes and this is what says the bracket was lost",
-                );
-                let Some(key) = self.address(handle.buf) else {
-                    panic!(
-                        "value {at} is row-shaped and its handle {} resolves to no \
-                         binding; every operand of a copied region was minted by this \
-                         same fire",
-                        handle.buf
-                    )
-                };
-                self.copy.tight(key).unwrap_or_else(|| {
-                    panic!(
-                        "value {at} is row-shaped and its column was not compacted; the \
-                         copy plan is built from the same region's operands the walk is \
-                         dispatching, so a miss is a plan and a template built apart"
-                    )
-                })
-            }
-            _ => handle,
-        }
+    /// The column a copied window's rows of value `id` were gathered into.
+    fn column(&self, id: ValueId, handle: Tensor) -> Tensor {
+        assert_eq!(
+            self.copy.region,
+            self.place.region.get(),
+            "value {} is being resolved inside a copied region whose gather has not run; \
+             `poem_exec::fire::walk` brackets a copied region's nodes and this is what says \
+             the bracket was lost",
+            id.0,
+        );
+        (self.address(handle.buf))
+            .and_then(|key| self.copy.tight(key))
+            .unwrap_or_else(|| {
+                panic!(
+                    "value {} is row-shaped and its column was not compacted; the copy plan \
+                     is built from the same region's operands the walk is dispatching, so a \
+                     miss is a plan and a template built apart",
+                    id.0
+                )
+            })
     }
 
     pub fn tensor(&self, id: ValueId) -> Tensor {
@@ -904,6 +1009,25 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
+    /// `ids` as the movers of rows bind them ([`Self::windowed`]): each value
+    /// whole, its elements before the window's first counted, or, where their
+    /// first rows part, each cut ([`Self::halves`]).
+    pub fn led<const N: usize>(
+        &self,
+        ids: [ValueId; N],
+    ) -> [crate::kernels_slang::gather::rows::Led; N] {
+        let (bound, span) = self.stepped_together(ids);
+        if span.row0 == 0 {
+            return ids.map(|id| self.halves(id, self.tensor(id)).into());
+        }
+        let mut at = 0;
+        bound.map(|t| {
+            let (_, _, rows) = self.rowed(ids[at]);
+            at += 1;
+            (Tensor { rows, ..t }, span.row0 * t.width).into()
+        })
+    }
+
     /// `dst = src` ahead of an arm that then updates `dst` in place. A `dst` the
     /// planner seated over `src` already holds it, and copying a view onto itself
     /// binds it twice writable, which WebGPU refuses.
@@ -914,66 +1038,39 @@ impl<'c, B: GpuApi> Run<'c, B> {
         crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
     }
 
-    /// The row `segments` counts `rows`' row 0 at: a fire's table (the
-    /// patch rows' segments or runs, a selection's lane or group bounds)
-    /// counts the fire's rows, so the window's first row of `rows`; an op's,
-    /// its own rows from 0. A runtime input holding no row bounds is
-    /// refused, and so is a gathered window, whose rows its compacted copy no
-    /// longer stands at.
-    pub fn segments_base(&self, segments: ValueId, rows: ValueId) -> Result<u32, String> {
-        let Def::Input(input) = &self.values[segments.0 as usize].def else {
-            return Ok(0);
-        };
-        let fire_rows = match input {
-            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
-            RuntimeInput::Geometry { kind } => match kind {
-                GeomKind::GroupIndptr { .. }
-                | GeomKind::GroupIndptrAt { .. }
-                | GeomKind::LaneIndptr { .. } => true,
-                GeomKind::Indptr
-                | GeomKind::Indices
-                | GeomKind::SeqLens
-                | GeomKind::LastPageLen
-                | GeomKind::KvLen
-                | GeomKind::RowValid
-                | GeomKind::RequestOfToken
-                | GeomKind::WritePage { .. }
-                | GeomKind::WriteOffset { .. }
-                | GeomKind::GroupOfLane => false,
-            },
-            _ => false,
-        };
-        if !fire_rows {
-            return Err(format!("the fire's {input:?} holds no row bounds"));
+    /// `x`'s rows laid at `y` for an arm that then updates them in place
+    /// ([`Self::copy_into`]), either from its window's first element
+    /// ([`Self::led`]).
+    pub fn taken_in_place(
+        &self,
+        x: ValueId,
+        y: ValueId,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        let (src, dst) = (self.tensor(x), self.tensor(y));
+        if src.dtype == dst.dtype && self.handles.same_place(src.buf, dst.buf) {
+            return Ok(());
         }
-        if self.window().gathered.is_some() {
-            return Err(
-                "a gathered window's rows stand where the fire's bounds do not count".into(),
-            );
-        }
-        Ok(self.span_of(rows).map_or(0, |(first, _)| first))
+        let ([src], [dst]) = (self.led([x]), self.led([y]));
+        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
     }
 
-    /// The row `grid` addresses `rows`' row 0 at: the fire's grids hold fire-wide rows, so the
-    /// window's first row; a grid an op derived counts from the window's first clip, so 0.
-    pub fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        let seated = self.window();
-        if seated.gathered.is_some()
-            || !matches!(
-                self.values[grid.0 as usize].def,
-                Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
-            )
-        {
-            return 0;
-        }
-        let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
-            return 0;
-        };
-        match shape.first() {
-            Some(Dim::Tokens) => seated.tokens.row_offset,
-            Some(Dim::Voxels) => seated.voxel.row_offset,
-            _ => 0,
-        }
+    /// The row `segments` counts `rows`' first at ([`reach::Rows::segments_base`]).
+    pub fn segments_base(&self, segments: ValueId, rows: ValueId) -> Result<u32, String> {
+        self.asked(|of| of.segments_base(segments, rows))
+    }
+
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
+    pub fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> Result<u32, crate::kernels_slang::Error> {
+        (self.asked(|of| of.grid_base(grid, rows))).map_err(|detail| {
+            crate::kernels_slang::Error::Backend {
+                op: "a clip's grid",
+                detail,
+            }
+        })
     }
 
     fn whole(&self, id: ValueId) -> Tensor {
@@ -981,9 +1078,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.rotations,
+            Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.tables.lasts,
 
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
 
@@ -1007,10 +1103,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     )
                 })
             }
-            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
-                "value {at} reads this fire's image marks, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's image marks, which were not staged")
+            }),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, which no lane \
@@ -1081,8 +1176,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 ..
             }) if self.fire.geometry.is_empty() => self.fire.tables.request_of_token,
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at).grid,
-            // Each voxel input its own rectangle, as wide as the widest
-            // voxel input row; each read at its own width and element.
+            // Each voxel input its own rectangle, at its own rows, width and
+            // element.
             Def::Input(RuntimeInput::Guest {
                 id,
                 axis: poem_ir::InputAxis::Voxel,
@@ -1172,6 +1267,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
+    /// How many adapters each bank seats.
+    pub(crate) fn adapter_seats(&self) -> u32 {
+        self.weights.3
+    }
+
     pub(crate) fn is_adapter_bank(&self, id: ValueId) -> bool {
         matches!(
             self.values.get(id.0 as usize).map(|v| &v.def),
@@ -1185,6 +1285,36 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 .spatial_moments(self.handles, clips, groups)?
                 .unwrap_or_else(|fault| {
                     panic!("the moment planes this load reserved do not mint: {fault}")
+                }),
+        )
+    }
+
+    pub fn channel_weights(&self, rows: u32, dim: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .channel_weights(self.handles, rows, dim)?
+                .unwrap_or_else(|fault| {
+                    panic!("the channel weights this load reserved do not mint: {fault}")
+                }),
+        )
+    }
+
+    pub fn blend_run(&self, rows: u32, width: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .blend_run(self.handles, rows, width)?
+                .unwrap_or_else(|fault| {
+                    panic!("the blend's room this load reserved does not mint: {fault}")
+                }),
+        )
+    }
+
+    pub fn distances(&self, rows: u32, width: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .distances(self.handles, rows, width)?
+                .unwrap_or_else(|fault| {
+                    panic!("the distances this load reserved do not mint: {fault}")
                 }),
         )
     }
@@ -1293,10 +1423,10 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
-    /// Weight value `id`'s bank cut by its rows where a plane of it
-    /// outgrows one binding: each piece's first row and bank, in order;
-    /// empty where the bank binds whole.
-    pub fn bank_pieces(&self, id: ValueId) -> &'c [(u32, Bank)] {
+    /// Weight value `id` cut by its rows where a plane of it outgrows one
+    /// binding: each piece's first row and what it holds, in order; empty
+    /// where it binds whole.
+    pub fn row_pieces(&self, id: ValueId) -> &'c [(u32, WeightRow)] {
         match &self.values[id.0 as usize].def {
             Def::Weight(w) => self.weights.1.get(*w as usize).map_or(&[], Vec::as_slice),
             _ => &[],
@@ -1320,11 +1450,18 @@ impl<'c, B: GpuApi> Run<'c, B> {
         }
     }
 
-    /// The packing tables of the trace, and what is made of them alone
-    /// ([`poem_ir::packing_rowed`]).
+    /// How the trace's values lie by row.
     #[must_use]
-    pub fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
-        self.packing_rowed = rowed;
+    pub fn with_laid(mut self, laid: &'c reach::Rows) -> Self {
+        self.laid = laid;
+        self
+    }
+
+    /// The regions a fire starts past its first rows, by row axis: what a
+    /// load's bind walk builds each window for.
+    #[must_use]
+    pub(crate) fn with_late(mut self, late: &'c [[bool; poem_ir::RowAxis::COUNT]]) -> Self {
+        self.late = late;
         self
     }
 
@@ -1360,17 +1497,49 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self
     }
 
+    /// The planes a routed op reading weight values `bank` and `bias` reads,
+    /// where the weight cache streams them.
+    fn expert_planes(
+        &self,
+        bank: Option<ValueId>,
+        bias: Option<ValueId>,
+    ) -> Option<[Option<usize>; 4]> {
+        let param = |v: Option<ValueId>| {
+            v.and_then(|v| match &self.values[v.0 as usize].def {
+                Def::Weight(w) => Some(*w as usize),
+                _ => None,
+            })
+        };
+        self.expert_caches?.planes_of(param(bank), param(bias))
+    }
+
+    /// The passes a routed op reading weight values `bank` and `bias` runs
+    /// in for a fire of `pairs` routes: more than one where the stage of
+    /// its layer does not seat every expert they may name.
+    #[must_use]
+    pub fn expert_passes(&self, bank: Option<ValueId>, bias: Option<ValueId>, pairs: u32) -> u32 {
+        match (self.expert_caches, self.expert_planes(bank, bias)) {
+            (Some(experts), Some(planes)) => experts.passes(planes, pairs),
+            _ => 1,
+        }
+    }
+
     /// The expert table a routed op reading weight values `bank` and
     /// `bias` through `routes` reads, where the weight cache streams them
-    /// (`op` names it in a fault).
+    /// (`op` names it in a fault), and the routes it runs over: pass `pass`
+    /// of [`Run::expert_passes`] for a fire of `pairs` routes.
     pub fn expert_table(
         &self,
         op: &'static str,
         bank: Option<ValueId>,
         bias: Option<ValueId>,
         routes: Tensor,
+        (pairs, pass): (u32, u32),
     ) -> Result<
-        Option<crate::kernels_slang::linear::moe::select::ExpertTable>,
+        Option<(
+            crate::kernels_slang::linear::moe::select::ExpertTable,
+            Tensor,
+        )>,
         crate::kernels_slang::Error,
     > {
         let (Some(experts), Some(pool), Some(host)) =
@@ -1378,13 +1547,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
         else {
             return Ok(None);
         };
-        let param = |v: Option<ValueId>| {
-            v.and_then(|v| match &self.values[v.0 as usize].def {
-                Def::Weight(w) => Some(*w as usize),
-                _ => None,
-            })
-        };
-        let Some(planes) = experts.planes_of(param(bank), param(bias)) else {
+        let Some(planes) = self.expert_planes(bank, bias) else {
             return Ok(None);
         };
         experts
@@ -1398,6 +1561,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 &self.staged_layer,
                 pool,
                 self.stages,
+                (pairs, pass),
             )
             .map_err(|why| crate::kernels_slang::Error::Backend {
                 op,
@@ -1493,15 +1657,17 @@ impl<'c, B: GpuApi> Run<'c, B> {
         })
     }
 
+    /// What a gather of `ids` reads in place of `table` where the host keeps
+    /// it: the rows they name, laid for this fire, and each id's row of them.
     pub fn gathered_table(
         &self,
-        bank: Bank,
+        table: WeightRow,
         ids: Tensor,
-    ) -> Result<Option<(Bank, Tensor)>, crate::kernels_slang::Error> {
+    ) -> Result<Option<(WeightRow, Tensor)>, crate::kernels_slang::Error> {
         let (Some(rows), Some(host)) = (self.rows, self.host) else {
             return Ok(None);
         };
-        rows.stage(self.handles, host, bank, ids).map_err(|why| {
+        rows.stage(self.handles, host, table, ids).map_err(|why| {
             crate::kernels_slang::Error::Backend {
                 op: "gather.embed",
                 detail: why.to_string(),
@@ -1617,6 +1783,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
         &self.caches.0
     }
 
+    /// Each compressor's state, by the kv row its gather keys by.
+    pub fn pool_states(&self) -> &'c [(u32, crate::kernels_slang::attn::pool::PoolState)] {
+        &self.caches.1
+    }
+
     pub fn is_kv_cache(&self, id: ValueId) -> bool {
         let Some(Def::Cache(c)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
             return false;
@@ -1645,6 +1816,35 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 id.0
             ),
         }
+    }
+
+    /// The frames each of the window's clips keeps in state row `id`, a
+    /// record a clip in the order its grids name them; `None` where no lane
+    /// of the fire carries a clip.
+    pub(crate) fn kept_frames(
+        &self,
+        id: ValueId,
+    ) -> Option<crate::kernels_slang::conv::cache::Kept> {
+        let slots = self.fire.voxels.as_ref()?.slots;
+        let seated = self.window();
+        // (a gathered window's clips are the table's)
+        let first = match seated.gathered {
+            Some(_) => 0,
+            None => seated.voxel.lane_offset,
+        };
+        let pool = self.recurrent(id);
+        let state = crate::kernels_slang::ssm::StatePool {
+            bank: pool.state,
+            slots,
+            pool: pool.pool,
+            origin: pool.origin,
+            slot_stride: pool.slot_stride,
+            pieces: pool.pieces,
+            piece_first: pool.piece_first,
+            piece_atoms: pool.piece_atoms,
+            snapshots: None,
+        };
+        Some(crate::kernels_slang::conv::cache::Kept { state, first })
     }
 
     fn cache(&self, id: ValueId) -> &CachePool {
@@ -1683,8 +1883,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 plan: p,
                 causal,
                 floor,
+                ceiling,
                 ..
-            }) if *p == plan => !*causal || floor.is_some(),
+            }) if *p == plan => !*causal || floor.is_some() || ceiling.is_some(),
             _ => false,
         })
     }

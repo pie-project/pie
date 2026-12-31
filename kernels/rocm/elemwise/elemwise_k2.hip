@@ -4,38 +4,17 @@
  *
  * Standalone v6 Tier-1 HIP source runtime-JIT'd by `backend-cuda::kernels_cuda::jit::hiprtc`
  * against `include/pie_layout.h` and `prim/device.hip` (supports both CDNA wavefront-64
- * and RDNA wavefront-32). Every kernel accepts `const pie::PieWindow* win` for HIP Graph replay.
+ * and RDNA wavefront-32).
  */
 
 #include "include/pie_layout.h"
 #include "prim/device.hip"
+#include "include/window.h"
 
 __device__ __forceinline__ float load_bf16_or_f32(const void* p, size_t idx, uint32_t is_f32) {
     return is_f32
         ? static_cast<const float*>(p)[idx]
         : pie::to_f32(static_cast<const pie::bf16*>(p)[idx]);
-}
-
-__device__ __forceinline__ void resolve_row_window(
-    const pie::PieWindow* win,
-    uint32_t live_rows_fallback,
-    uint32_t& live_rows,
-    uint32_t& row_offset
-) {
-    live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    row_offset = (win != nullptr) ? win->row_offset : 0u;
-}
-
-__device__ __forceinline__ void resolve_row_window_fan(
-    const pie::PieWindow* win,
-    uint32_t live_rows_fallback,
-    uint32_t fan,
-    uint32_t& live_rows,
-    uint32_t& row_offset
-) {
-    const uint32_t f = (fan == 0u) ? 1u : fan;
-    live_rows = ((win != nullptr) ? win->live_rows : live_rows_fallback) * f;
-    row_offset = ((win != nullptr) ? win->row_offset : 0u) * f;
 }
 
 __device__ __forceinline__ float block_sum_f32(float val) {
@@ -57,27 +36,21 @@ __device__ __forceinline__ float block_sum_f32(float val) {
     return total_shared;
 }
 
-extern "C" __global__ void pie_rmsnorm_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ weight,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t head_dim,
-    uint32_t weight_width,
-    float eps,
-    uint32_t plus_one,
-    uint32_t has_weight,
-    uint32_t weight_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+__device__ __forceinline__ void pie_rmsnorm_bf16_rows(pie::Live live,
+                                                      const pie::bf16* __restrict__ x,
+                                                      const void* __restrict__ weight,
+                                                      pie::bf16* __restrict__ y,
+                                                      uint32_t live_rows_fallback, uint32_t width,
+                                                      uint32_t head_dim, uint32_t weight_width,
+                                                      float eps, uint32_t plus_one,
+                                                      uint32_t has_weight, uint32_t weight_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t heads = width / head_dim;
     const uint32_t row = blockIdx.x;
     const uint32_t head = blockIdx.y;
     if (row >= live_rows || head >= heads) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t base = static_cast<size_t>(row) * width + static_cast<size_t>(head) * head_dim;
     const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
     // Eight bf16 a 16-byte load, the row held in registers (one read of x):
     // a decode row of a few thousand columns is a handful of loads a lane.
@@ -146,58 +119,78 @@ extern "C" __global__ void pie_rmsnorm_bf16(
     }
 }
 
-extern "C" __global__ void pie_residual_add_bf16(
-    const pie::bf16* __restrict__ x,
-    const pie::bf16* __restrict__ y,
-    pie::bf16* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_rmsnorm_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ weight,
+                                 pie::bf16* __restrict__ y, pie::FireWindow win,
+                                 uint32_t live_rows_fallback, uint32_t width, uint32_t head_dim,
+                                 uint32_t weight_width, float eps, uint32_t plus_one,
+                                 uint32_t has_weight, uint32_t weight_is_f32)
+{
+    pie::windowed<&pie_rmsnorm_bf16_rows>(win, pie::by_rows(x, width), weight,
+                                          pie::by_rows(y, width), live_rows_fallback, width,
+                                          head_dim, weight_width, eps, plus_one, has_weight,
+                                          weight_is_f32);
+}
+
+__device__ __forceinline__ void pie_residual_add_bf16_rows(pie::Live live,
+                                                           const pie::bf16* __restrict__ x,
+                                                           const pie::bf16* __restrict__ y,
+                                                           pie::bf16* __restrict__ y_out,
+                                                           uint32_t live_rows_fallback,
+                                                           uint32_t width)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = pie::from_f32<pie::bf16>(pie::to_f32(x[base + c]) + pie::to_f32(y[base + c]));
     }
 }
 
-extern "C" __global__ void pie_residual_add_f32(
-    const float* __restrict__ x,
-    const float* __restrict__ y,
-    float* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_residual_add_bf16(const pie::bf16* __restrict__ x,
+                                      const pie::bf16* __restrict__ y,
+                                      pie::bf16* __restrict__ y_out, pie::FireWindow win,
+                                      uint32_t live_rows_fallback, uint32_t width)
+{
+    pie::windowed<&pie_residual_add_bf16_rows>(win, pie::by_rows(x, width), pie::by_rows(y, width),
+                                               pie::by_rows(y_out, width), live_rows_fallback,
+                                               width);
+}
+
+__device__ __forceinline__ void pie_residual_add_f32_rows(pie::Live live,
+                                                          const float* __restrict__ x,
+                                                          const float* __restrict__ y,
+                                                          float* __restrict__ y_out,
+                                                          uint32_t live_rows_fallback,
+                                                          uint32_t width)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = x[base + c] + y[base + c];
     }
 }
 
-extern "C" __global__ void pie_gated_residual_add_bf16(
-    const pie::bf16* __restrict__ x,
-    const pie::bf16* __restrict__ y,
-    const void* __restrict__ g,
-    const uint32_t* __restrict__ lane_of_row,
-    pie::bf16* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t g_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_residual_add_f32(const float* __restrict__ x, const float* __restrict__ y,
+                                     float* __restrict__ y_out, pie::FireWindow win,
+                                     uint32_t live_rows_fallback, uint32_t width)
+{
+    pie::windowed<&pie_residual_add_f32_rows>(win, pie::by_rows(x, width), pie::by_rows(y, width),
+                                              pie::by_rows(y_out, width), live_rows_fallback,
+                                              width);
+}
+
+__device__ __forceinline__ void pie_gated_residual_add_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ x, const pie::bf16* __restrict__ y,
+    const void* __restrict__ g, const uint32_t* __restrict__ lane_of_row,
+    pie::bf16* __restrict__ y_out, uint32_t live_rows_fallback, uint32_t width, uint32_t g_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const uint32_t r = row + row_offset;
+    const uint32_t r = row;
     const uint32_t g_row = (lane_of_row != nullptr) ? lane_of_row[r] : r;
     const size_t base = static_cast<size_t>(r) * width;
     const size_t g_base = static_cast<size_t>(g_row) * width;
@@ -209,24 +202,64 @@ extern "C" __global__ void pie_gated_residual_add_bf16(
     }
 }
 
-extern "C" __global__ void pie_residual_add_rmsnorm_bf16(
-    const pie::bf16* __restrict__ x,
-    const pie::bf16* __restrict__ y,
-    const void* __restrict__ weight,
-    pie::bf16* __restrict__ y_out,
-    pie::bf16* __restrict__ out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    float eps,
-    uint32_t plus_one,
-    uint32_t weight_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_gated_residual_add_bf16(const pie::bf16* __restrict__ x,
+                                            const pie::bf16* __restrict__ y,
+                                            const void* __restrict__ g,
+                                            const uint32_t* __restrict__ lane_of_row,
+                                            pie::bf16* __restrict__ y_out, pie::FireWindow win,
+                                            uint32_t live_rows_fallback, uint32_t width,
+                                            uint32_t g_is_f32)
+{
+    pie::windowed<&pie_gated_residual_add_bf16_rows>(win, pie::by_rows(x, width),
+                                                     pie::by_rows(y, width),
+                                                     pie::by_rows(static_cast<const unsigned char*>(g), lane_of_row != nullptr ? 0u : width * (g_is_f32 ? 4u : 2u)),
+                                                     pie::by_rows(lane_of_row, 1),
+                                                     pie::by_rows(y_out, width), live_rows_fallback,
+                                                     width, g_is_f32);
+}
+
+__device__ __forceinline__ void pie_gated_residual_add_f32_rows(
+    pie::Live live, const float* __restrict__ x, const float* __restrict__ y,
+    const void* __restrict__ g, const uint32_t* __restrict__ lane_of_row,
+    float* __restrict__ y_out, uint32_t live_rows_fallback, uint32_t width, uint32_t g_is_f32)
+{
+    const uint32_t row = blockIdx.x;
+    if (row >= live.rows_or(live_rows_fallback)) return;
+    const uint32_t g_row = (lane_of_row != nullptr) ? lane_of_row[row] : row;
+    const size_t base = static_cast<size_t>(row) * width;
+    const size_t g_base = static_cast<size_t>(g_row) * width;
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float gv = load_bf16_or_f32(g, g_base + c, g_is_f32);
+        y_out[base + c] = y[base + c] + gv * x[base + c];
+    }
+}
+
+extern "C" __global__ void pie_gated_residual_add_f32(const float* __restrict__ x,
+                                           const float* __restrict__ y,
+                                           const void* __restrict__ g,
+                                           const uint32_t* __restrict__ lane_of_row,
+                                           float* __restrict__ y_out, pie::FireWindow win,
+                                           uint32_t live_rows_fallback, uint32_t width,
+                                           uint32_t g_is_f32)
+{
+    pie::windowed<&pie_gated_residual_add_f32_rows>(
+        win, pie::by_rows(x, width), pie::by_rows(y, width),
+        pie::by_rows(static_cast<const unsigned char*>(g),
+                     lane_of_row != nullptr ? 0u : width * (g_is_f32 ? 4u : 2u)),
+        pie::by_rows(lane_of_row, 1), pie::by_rows(y_out, width), live_rows_fallback, width,
+        g_is_f32);
+}
+
+__device__ __forceinline__ void pie_residual_add_rmsnorm_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ x, const pie::bf16* __restrict__ y,
+    const void* __restrict__ weight, pie::bf16* __restrict__ y_out, pie::bf16* __restrict__ out,
+    uint32_t live_rows_fallback, uint32_t width, float eps, uint32_t plus_one,
+    uint32_t weight_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     float sum_sq = 0.0f;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const pie::bf16 s_bf16 = pie::from_f32<pie::bf16>(pie::to_f32(x[base + c]) + pie::to_f32(y[base + c]));
@@ -243,116 +276,148 @@ extern "C" __global__ void pie_residual_add_rmsnorm_bf16(
     }
 }
 
-extern "C" __global__ void pie_softcap_bf16(
-    const pie::bf16* __restrict__ x,
-    pie::bf16* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    float cap
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_residual_add_rmsnorm_bf16(const pie::bf16* __restrict__ x,
+                                              const pie::bf16* __restrict__ y,
+                                              const void* __restrict__ weight,
+                                              pie::bf16* __restrict__ y_out,
+                                              pie::bf16* __restrict__ out, pie::FireWindow win,
+                                              uint32_t live_rows_fallback, uint32_t width,
+                                              float eps, uint32_t plus_one, uint32_t weight_is_f32)
+{
+    pie::windowed<&pie_residual_add_rmsnorm_bf16_rows>(win, pie::by_rows(x, width),
+                                                       pie::by_rows(y, width), weight,
+                                                       pie::by_rows(y_out, width),
+                                                       pie::by_rows(out, width), live_rows_fallback,
+                                                       width, eps, plus_one, weight_is_f32);
+}
+
+__device__ __forceinline__ void pie_softcap_bf16_rows(pie::Live live,
+                                                      const pie::bf16* __restrict__ x,
+                                                      pie::bf16* __restrict__ y_out,
+                                                      uint32_t live_rows_fallback, uint32_t width,
+                                                      float cap)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     const float inv_cap = 1.0f / cap;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = pie::from_f32<pie::bf16>(cap * tanhf(pie::to_f32(x[base + c]) * inv_cap));
     }
 }
 
-extern "C" __global__ void pie_softcap_f32(
-    const float* __restrict__ x,
-    float* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    float cap
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_softcap_bf16(const pie::bf16* __restrict__ x, pie::bf16* __restrict__ y_out,
+                                 pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width,
+                                 float cap)
+{
+    pie::windowed<&pie_softcap_bf16_rows>(win, pie::by_rows(x, width), pie::by_rows(y_out, width),
+                                          live_rows_fallback, width, cap);
+}
+
+__device__ __forceinline__ void pie_softcap_f32_rows(pie::Live live, const float* __restrict__ x,
+                                                     float* __restrict__ y_out,
+                                                     uint32_t live_rows_fallback, uint32_t width,
+                                                     float cap)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     const float inv_cap = 1.0f / cap;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = cap * tanhf(x[base + c] * inv_cap);
     }
 }
 
-extern "C" __global__ void pie_relu2_bf16(
-    const pie::bf16* __restrict__ x,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t fan
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window_fan(win, live_rows_fallback, fan, live_rows, row_offset);
+extern "C" __global__ void pie_softcap_f32(const float* __restrict__ x, float* __restrict__ y_out,
+                                pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width,
+                                float cap)
+{
+    pie::windowed<&pie_softcap_f32_rows>(win, pie::by_rows(x, width), pie::by_rows(y_out, width),
+                                         live_rows_fallback, width, cap);
+}
+
+__device__ __forceinline__ void pie_relu2_bf16_rows(pie::Live live, const pie::bf16* __restrict__ x,
+                                                    pie::bf16* __restrict__ y,
+                                                    uint32_t live_rows_fallback, uint32_t width,
+                                                    uint32_t fan)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback) * (fan > 0u ? fan : 1u);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float v = fmaxf(pie::to_f32(x[base + c]), 0.0f);
         y[base + c] = pie::from_f32<pie::bf16>(v * v);
     }
 }
 
-extern "C" __global__ void pie_relu2_f32(
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t fan
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window_fan(win, live_rows_fallback, fan, live_rows, row_offset);
+extern "C" __global__ void pie_relu2_bf16(const pie::bf16* __restrict__ x, pie::bf16* __restrict__ y,
+                               pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width,
+                               uint32_t fan)
+{
+    pie::windowed<&pie_relu2_bf16_rows>(win, pie::by_rows(x, width * (fan > 0u ? fan : 1u)),
+                                        pie::by_rows(y, width * (fan > 0u ? fan : 1u)),
+                                        live_rows_fallback, width, fan);
+}
+
+__device__ __forceinline__ void pie_relu2_f32_rows(pie::Live live, const float* __restrict__ x,
+                                                   float* __restrict__ y,
+                                                   uint32_t live_rows_fallback, uint32_t width,
+                                                   uint32_t fan)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback) * (fan > 0u ? fan : 1u);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float v = fmaxf(x[base + c], 0.0f);
         y[base + c] = v * v;
     }
 }
 
-extern "C" __global__ void pie_clamp_fixed_bf16(
-    const pie::bf16* __restrict__ x,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    float lo,
-    float hi
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_relu2_f32(const float* __restrict__ x, float* __restrict__ y,
+                              pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width,
+                              uint32_t fan)
+{
+    pie::windowed<&pie_relu2_f32_rows>(win, pie::by_rows(x, width * (fan > 0u ? fan : 1u)),
+                                       pie::by_rows(y, width * (fan > 0u ? fan : 1u)),
+                                       live_rows_fallback, width, fan);
+}
+
+__device__ __forceinline__ void pie_clamp_fixed_bf16_rows(pie::Live live,
+                                                          const pie::bf16* __restrict__ x,
+                                                          pie::bf16* __restrict__ y,
+                                                          uint32_t live_rows_fallback,
+                                                          uint32_t width, float lo, float hi)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y[base + c] = pie::from_f32<pie::bf16>(fminf(fmaxf(pie::to_f32(x[base + c]), lo), hi));
     }
 }
 
-extern "C" __global__ void pie_clamp_learned_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ lo,
-    const void* __restrict__ hi,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t bounds_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_clamp_fixed_bf16(const pie::bf16* __restrict__ x, pie::bf16* __restrict__ y,
+                                     pie::FireWindow win, uint32_t live_rows_fallback,
+                                     uint32_t width, float lo, float hi)
+{
+    pie::windowed<&pie_clamp_fixed_bf16_rows>(win, pie::by_rows(x, width), pie::by_rows(y, width),
+                                              live_rows_fallback, width, lo, hi);
+}
+
+__device__ __forceinline__ void pie_clamp_learned_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ x, const void* __restrict__ lo,
+    const void* __restrict__ hi, pie::bf16* __restrict__ y, uint32_t live_rows_fallback,
+    uint32_t width, uint32_t bounds_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float lv = load_bf16_or_f32(lo, c, bounds_is_f32);
         const float hv = load_bf16_or_f32(hi, c, bounds_is_f32);
@@ -360,64 +425,80 @@ extern "C" __global__ void pie_clamp_learned_bf16(
     }
 }
 
-extern "C" __global__ void pie_add_bias_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ bias,
-    pie::bf16* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t bias_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_clamp_learned_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ lo,
+                                       const void* __restrict__ hi, pie::bf16* __restrict__ y,
+                                       pie::FireWindow win, uint32_t live_rows_fallback,
+                                       uint32_t width, uint32_t bounds_is_f32)
+{
+    pie::windowed<&pie_clamp_learned_bf16_rows>(win, pie::by_rows(x, width), lo, hi,
+                                                pie::by_rows(y, width), live_rows_fallback, width,
+                                                bounds_is_f32);
+}
+
+__device__ __forceinline__ void pie_add_bias_bf16_rows(pie::Live live,
+                                                       const pie::bf16* __restrict__ x,
+                                                       const void* __restrict__ bias,
+                                                       pie::bf16* __restrict__ y_out,
+                                                       uint32_t live_rows_fallback, uint32_t width,
+                                                       uint32_t bias_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = pie::from_f32<pie::bf16>(
             pie::to_f32(x[base + c]) + load_bf16_or_f32(bias, c, bias_is_f32));
     }
 }
 
-extern "C" __global__ void pie_add_bias_f32(
-    const float* __restrict__ x,
-    const void* __restrict__ bias,
-    float* __restrict__ y_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t bias_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_add_bias_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ bias,
+                                  pie::bf16* __restrict__ y_out, pie::FireWindow win,
+                                  uint32_t live_rows_fallback, uint32_t width, uint32_t bias_is_f32)
+{
+    pie::windowed<&pie_add_bias_bf16_rows>(win, pie::by_rows(x, width), bias,
+                                           pie::by_rows(y_out, width), live_rows_fallback, width,
+                                           bias_is_f32);
+}
+
+__device__ __forceinline__ void pie_add_bias_f32_rows(pie::Live live, const float* __restrict__ x,
+                                                      const void* __restrict__ bias,
+                                                      float* __restrict__ y_out,
+                                                      uint32_t live_rows_fallback, uint32_t width,
+                                                      uint32_t bias_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         y_out[base + c] = x[base + c] + load_bf16_or_f32(bias, c, bias_is_f32);
     }
 }
 
-extern "C" __global__ void pie_layernorm_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ weight,
-    const void* __restrict__ bias,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    float eps,
-    uint32_t has_weight,
-    uint32_t has_bias,
-    uint32_t weight_is_f32,
-    uint32_t bias_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_add_bias_f32(const float* __restrict__ x, const void* __restrict__ bias,
+                                 float* __restrict__ y_out, pie::FireWindow win,
+                                 uint32_t live_rows_fallback, uint32_t width, uint32_t bias_is_f32)
+{
+    pie::windowed<&pie_add_bias_f32_rows>(win, pie::by_rows(x, width), bias,
+                                          pie::by_rows(y_out, width), live_rows_fallback, width,
+                                          bias_is_f32);
+}
+
+__device__ __forceinline__ void pie_layernorm_bf16_rows(pie::Live live,
+                                                        const pie::bf16* __restrict__ x,
+                                                        const void* __restrict__ weight,
+                                                        const void* __restrict__ bias,
+                                                        pie::bf16* __restrict__ y,
+                                                        uint32_t live_rows_fallback, uint32_t width,
+                                                        float eps, uint32_t has_weight,
+                                                        uint32_t has_bias, uint32_t weight_is_f32,
+                                                        uint32_t bias_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     float local_sum = 0.0f;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         local_sum += pie::to_f32(x[base + c]);
@@ -437,29 +518,29 @@ extern "C" __global__ void pie_layernorm_bf16(
     }
 }
 
-extern "C" __global__ void pie_rmsnorm_gated_bf16(
-    const void* __restrict__ x,
-    const pie::bf16* __restrict__ gate,
-    const void* __restrict__ weight,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t head_dim,
-    float eps,
-    uint32_t sigmoid_gate,
-    uint32_t x_is_f32,
-    uint32_t has_weight,
-    uint32_t weight_is_f32,
-    uint32_t weight_width
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_layernorm_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ weight,
+                                   const void* __restrict__ bias, pie::bf16* __restrict__ y,
+                                   pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width,
+                                   float eps, uint32_t has_weight, uint32_t has_bias,
+                                   uint32_t weight_is_f32, uint32_t bias_is_f32)
+{
+    pie::windowed<&pie_layernorm_bf16_rows>(win, pie::by_rows(x, width), weight, bias,
+                                            pie::by_rows(y, width), live_rows_fallback, width, eps,
+                                            has_weight, has_bias, weight_is_f32, bias_is_f32);
+}
+
+__device__ __forceinline__ void pie_rmsnorm_gated_bf16_rows(
+    pie::Live live, const void* __restrict__ x, const pie::bf16* __restrict__ gate,
+    const void* __restrict__ weight, pie::bf16* __restrict__ y, uint32_t live_rows_fallback,
+    uint32_t width, uint32_t head_dim, float eps, uint32_t sigmoid_gate, uint32_t x_is_f32,
+    uint32_t has_weight, uint32_t weight_is_f32, uint32_t weight_width)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t heads = width / head_dim;
     const uint32_t row = blockIdx.x;
     const uint32_t head = blockIdx.y;
     if (row >= live_rows || head >= heads) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t base = static_cast<size_t>(row) * width + static_cast<size_t>(head) * head_dim;
     float sum_sq = 0.0f;
     for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
         const float xv = load_bf16_or_f32(x, base + c, x_is_f32);
@@ -478,74 +559,90 @@ extern "C" __global__ void pie_rmsnorm_gated_bf16(
     }
 }
 
-extern "C" __global__ void pie_gate_sigmoid_mul_bf16(
-    const pie::bf16* __restrict__ x,
-    const pie::bf16* __restrict__ gate,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t gate_width,
-    uint32_t per_head,
-    float scale
-) {
+extern "C" __global__ void pie_rmsnorm_gated_bf16(const void* __restrict__ x,
+                                       const pie::bf16* __restrict__ gate,
+                                       const void* __restrict__ weight, pie::bf16* __restrict__ y,
+                                       pie::FireWindow win, uint32_t live_rows_fallback,
+                                       uint32_t width, uint32_t head_dim, float eps,
+                                       uint32_t sigmoid_gate, uint32_t x_is_f32,
+                                       uint32_t has_weight, uint32_t weight_is_f32,
+                                       uint32_t weight_width)
+{
+    pie::windowed<&pie_rmsnorm_gated_bf16_rows>(win,
+                                                pie::by_rows(static_cast<const unsigned char*>(x), width * (x_is_f32 ? 4u : 2u)),
+                                                pie::by_rows(gate, width), weight,
+                                                pie::by_rows(y, width), live_rows_fallback, width,
+                                                head_dim, eps, sigmoid_gate, x_is_f32, has_weight,
+                                                weight_is_f32, weight_width);
+}
+
+__device__ __forceinline__ void pie_gate_sigmoid_mul_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ x, const pie::bf16* __restrict__ gate,
+    pie::bf16* __restrict__ y, uint32_t live_rows_fallback, uint32_t width, uint32_t gate_width,
+    uint32_t per_head, float scale)
+{
     // Flat over the live rows' elements, four (8 bytes) a thread where the
     // rows and planes allow: at decode rows a block a row left the
     // sigmoid's ALU too few threads in flight. Each element rounds as the
     // row-per-block walk rounded it.
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     if (width == 0u) return;
-    const size_t live = static_cast<size_t>(live_rows) * width;
-    const pie::bf16* xr = x + static_cast<size_t>(row_offset) * width;
-    const pie::bf16* gr = gate + static_cast<size_t>(row_offset) * gate_width;
-    pie::bf16* yr = y + static_cast<size_t>(row_offset) * width;
+    const size_t ends = static_cast<size_t>(live_rows) * width;
     const uint32_t head_dim = (per_head && gate_width > 0u) ? (width / gate_width) : 1u;
     auto gated = [&](size_t row, uint32_t c, float xv) {
         const uint32_t gc = per_head ? (c / head_dim) : c;
-        const float sig = 1.0f / (1.0f + expf(-pie::to_f32(gr[row * gate_width + gc])));
+        const float sig = 1.0f / (1.0f + expf(-pie::to_f32(gate[row * gate_width + gc])));
         return pie::from_f32<pie::bf16>(xv * (sig * scale));
     };
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t ends = reinterpret_cast<size_t>(xr) | reinterpret_cast<size_t>(yr);
-    if (width % 4u == 0u && (ends & (4u * sizeof(pie::bf16) - 1u)) == 0u) {
+    const size_t lies = reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(y);
+    if (width % 4u == 0u && (lies & (4u * sizeof(pie::bf16) - 1u)) == 0u) {
         struct alignas(8) Pack {
             pie::bf16 v[4];
         };
-        for (size_t p = first; p < live / 4u; p += stride) {
+        for (size_t p = first; p < ends / 4u; p += stride) {
             const size_t i = 4u * p;
             const size_t row = i / width;
             const uint32_t c = static_cast<uint32_t>(i - row * width);
-            Pack v = reinterpret_cast<const Pack*>(xr)[p];
+            Pack v = reinterpret_cast<const Pack*>(x)[p];
 #pragma unroll
             for (int e = 0; e < 4; ++e) v.v[e] = gated(row, c + e, pie::to_f32(v.v[e]));
-            reinterpret_cast<Pack*>(yr)[p] = v;
+            reinterpret_cast<Pack*>(y)[p] = v;
         }
         return;
     }
-    for (size_t i = first; i < live; i += stride) {
+    for (size_t i = first; i < ends; i += stride) {
         const size_t row = i / width;
         const uint32_t c = static_cast<uint32_t>(i - row * width);
-        yr[i] = gated(row, c, pie::to_f32(xr[i]));
+        y[i] = gated(row, c, pie::to_f32(x[i]));
     }
 }
 
-extern "C" __global__ void pie_standardize_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ bias,
-    const void* __restrict__ scale,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t param_is_f32
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_gate_sigmoid_mul_bf16(const pie::bf16* __restrict__ x,
+                                          const pie::bf16* __restrict__ gate,
+                                          pie::bf16* __restrict__ y, pie::FireWindow win,
+                                          uint32_t live_rows_fallback, uint32_t width,
+                                          uint32_t gate_width, uint32_t per_head, float scale)
+{
+    pie::windowed<&pie_gate_sigmoid_mul_bf16_rows>(win, pie::by_rows(x, width),
+                                                   pie::by_rows(gate, gate_width),
+                                                   pie::by_rows(y, width), live_rows_fallback,
+                                                   width, gate_width, per_head, scale);
+}
+
+__device__ __forceinline__ void pie_standardize_bf16_rows(pie::Live live,
+                                                          const pie::bf16* __restrict__ x,
+                                                          const void* __restrict__ bias,
+                                                          const void* __restrict__ scale,
+                                                          pie::bf16* __restrict__ y,
+                                                          uint32_t live_rows_fallback,
+                                                          uint32_t width, uint32_t param_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float v = (pie::to_f32(x[base + c]) - load_bf16_or_f32(bias, c, param_is_f32))
             * load_bf16_or_f32(scale, c, param_is_f32);
@@ -553,20 +650,26 @@ extern "C" __global__ void pie_standardize_bf16(
     }
 }
 
-extern "C" __global__ void pie_snake_bf16(
-    const pie::bf16* __restrict__ x,
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_standardize_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ bias,
+                                     const void* __restrict__ scale, pie::bf16* __restrict__ y,
+                                     pie::FireWindow win, uint32_t live_rows_fallback,
+                                     uint32_t width, uint32_t param_is_f32)
+{
+    pie::windowed<&pie_standardize_bf16_rows>(win, pie::by_rows(x, width), bias, scale,
+                                              pie::by_rows(y, width), live_rows_fallback, width,
+                                              param_is_f32);
+}
+
+__device__ __forceinline__ void pie_snake_bf16_rows(pie::Live live, const pie::bf16* __restrict__ x,
+                                                    const float* __restrict__ alpha,
+                                                    const float* __restrict__ beta,
+                                                    pie::bf16* __restrict__ y,
+                                                    uint32_t live_rows_fallback, uint32_t width)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const size_t base = static_cast<size_t>(row) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float v = pie::to_f32(x[base + c]);
         const float s = sinf(v * expf(alpha[c]));
@@ -574,22 +677,24 @@ extern "C" __global__ void pie_snake_bf16(
     }
 }
 
-extern "C" __global__ void pie_moe_sigmoid_gate_add_bf16(
-    const pie::bf16* __restrict__ routed,
-    const pie::bf16* __restrict__ shared,
-    const pie::bf16* __restrict__ gate,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t gate_stride
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_snake_bf16(const pie::bf16* __restrict__ x, const float* __restrict__ alpha,
+                               const float* __restrict__ beta, pie::bf16* __restrict__ y,
+                               pie::FireWindow win, uint32_t live_rows_fallback, uint32_t width)
+{
+    pie::windowed<&pie_snake_bf16_rows>(win, pie::by_rows(x, width), alpha, beta,
+                                        pie::by_rows(y, width), live_rows_fallback, width);
+}
+
+__device__ __forceinline__ void pie_moe_sigmoid_gate_add_bf16_rows(
+    pie::Live live, const pie::bf16* __restrict__ routed, const pie::bf16* __restrict__ shared,
+    const pie::bf16* __restrict__ gate, pie::bf16* __restrict__ y, uint32_t live_rows_fallback,
+    uint32_t width, uint32_t gate_stride)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t base = static_cast<size_t>(row + row_offset) * width;
-    const size_t g_base = static_cast<size_t>(row + row_offset) * gate_stride;
+    const size_t base = static_cast<size_t>(row) * width;
+    const size_t g_base = static_cast<size_t>(row) * gate_stride;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const uint32_t gc = (gate_stride == 1u) ? 0u : c;
         const float s = 1.0f / (1.0f + expf(-pie::to_f32(gate[g_base + gc])));
@@ -598,24 +703,35 @@ extern "C" __global__ void pie_moe_sigmoid_gate_add_bf16(
     }
 }
 
-extern "C" __global__ void pie_merge_lse_bf16(
-    const pie::bf16* __restrict__ o1,
-    const float* __restrict__ lse1,
-    const pie::bf16* __restrict__ o2,
-    const float* __restrict__ lse2,
-    pie::bf16* __restrict__ o_out,
-    float* __restrict__ lse_out,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t num_heads,
-    uint32_t head_dim
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+extern "C" __global__ void pie_moe_sigmoid_gate_add_bf16(const pie::bf16* __restrict__ routed,
+                                              const pie::bf16* __restrict__ shared,
+                                              const pie::bf16* __restrict__ gate,
+                                              pie::bf16* __restrict__ y, pie::FireWindow win,
+                                              uint32_t live_rows_fallback, uint32_t width,
+                                              uint32_t gate_stride)
+{
+    pie::windowed<&pie_moe_sigmoid_gate_add_bf16_rows>(win, pie::by_rows(routed, width),
+                                                       pie::by_rows(shared, width),
+                                                       pie::by_rows(gate, gate_stride),
+                                                       pie::by_rows(y, width), live_rows_fallback,
+                                                       width, gate_stride);
+}
+
+__device__ __forceinline__ void pie_merge_lse_bf16_rows(pie::Live live,
+                                                        const pie::bf16* __restrict__ o1,
+                                                        const float* __restrict__ lse1,
+                                                        const pie::bf16* __restrict__ o2,
+                                                        const float* __restrict__ lse2,
+                                                        pie::bf16* __restrict__ o_out,
+                                                        float* __restrict__ lse_out,
+                                                        uint32_t live_rows_fallback,
+                                                        uint32_t num_heads, uint32_t head_dim)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     const uint32_t h = blockIdx.y;
     if (row >= live_rows || h >= num_heads) return;
-    const size_t l_idx = static_cast<size_t>(row + row_offset) * num_heads + h;
+    const size_t l_idx = static_cast<size_t>(row) * num_heads + h;
     const size_t o_off = l_idx * head_dim;
     const float l1 = lse1[l_idx];
     const float l2 = lse2[l_idx];
@@ -642,28 +758,36 @@ extern "C" __global__ void pie_merge_lse_bf16(
     if (lse_out != nullptr && threadIdx.x == 0u) lse_out[l_idx] = mx + log2f(w1 + w2);
 }
 
-extern "C" __global__ void pie_glu_bf16(
-    const pie::bf16* __restrict__ packed,
-    const pie::bf16* __restrict__ gate,
-    const pie::bf16* __restrict__ up,
-    const float* __restrict__ weights,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t fan,
-    uint32_t inter,
-    uint32_t act_kind,
-    uint32_t is_packed,
-    uint32_t has_limit,
-    float param,
-    float up_cap,
-    float limit
-) {
-    uint32_t live_rows, row_offset;
-    resolve_row_window_fan(win, live_rows_fallback, fan, live_rows, row_offset);
+extern "C" __global__ void pie_merge_lse_bf16(const pie::bf16* __restrict__ o1, const float* __restrict__ lse1,
+                                   const pie::bf16* __restrict__ o2, const float* __restrict__ lse2,
+                                   pie::bf16* __restrict__ o_out, float* __restrict__ lse_out,
+                                   pie::FireWindow win, uint32_t live_rows_fallback,
+                                   uint32_t num_heads, uint32_t head_dim)
+{
+    pie::windowed<&pie_merge_lse_bf16_rows>(win, pie::by_rows(o1, num_heads * head_dim),
+                                            pie::by_rows(lse1, num_heads),
+                                            pie::by_rows(o2, num_heads * head_dim),
+                                            pie::by_rows(lse2, num_heads),
+                                            pie::by_rows(o_out, num_heads * head_dim),
+                                            pie::by_rows(lse_out, num_heads), live_rows_fallback,
+                                            num_heads, head_dim);
+}
+
+__device__ __forceinline__ void pie_glu_bf16_rows(pie::Live live,
+                                                  const pie::bf16* __restrict__ packed,
+                                                  const pie::bf16* __restrict__ gate,
+                                                  const pie::bf16* __restrict__ up,
+                                                  const float* __restrict__ weights,
+                                                  pie::bf16* __restrict__ y,
+                                                  uint32_t live_rows_fallback, uint32_t fan,
+                                                  uint32_t inter, uint32_t act_kind,
+                                                  uint32_t is_packed, uint32_t has_limit,
+                                                  float param, float up_cap, float limit)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback) * (fan > 0u ? fan : 1u);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
-    const size_t r = static_cast<size_t>(row + row_offset);
+    const size_t r = static_cast<size_t>(row);
     const pie::bf16* gr = is_packed ? (packed + r * (2u * inter)) : (gate + r * inter);
     const pie::bf16* ur = is_packed ? (packed + r * (2u * inter) + inter) : (up + r * inter);
     pie::bf16* orow = y + r * inter;
@@ -693,4 +817,20 @@ extern "C" __global__ void pie_glu_bf16(
         }
         orow[c] = pie::from_f32<pie::bf16>(act * row_w);
     }
+}
+
+extern "C" __global__ void pie_glu_bf16(const pie::bf16* __restrict__ packed,
+                             const pie::bf16* __restrict__ gate, const pie::bf16* __restrict__ up,
+                             const float* __restrict__ weights, pie::bf16* __restrict__ y,
+                             pie::FireWindow win, uint32_t live_rows_fallback, uint32_t fan,
+                             uint32_t inter, uint32_t act_kind, uint32_t is_packed,
+                             uint32_t has_limit, float param, float up_cap, float limit)
+{
+    pie::windowed<&pie_glu_bf16_rows>(win, pie::by_rows(packed, 2u * inter * (fan > 0u ? fan : 1u)),
+                                      pie::by_rows(gate, inter * (fan > 0u ? fan : 1u)),
+                                      pie::by_rows(up, inter * (fan > 0u ? fan : 1u)),
+                                      pie::by_rows(weights, (fan > 0u ? fan : 1u)),
+                                      pie::by_rows(y, inter * (fan > 0u ? fan : 1u)),
+                                      live_rows_fallback, fan, inter, act_kind, is_packed,
+                                      has_limit, param, up_cap, limit);
 }

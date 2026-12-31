@@ -393,6 +393,12 @@ impl Ctx {
         self.peers
     }
 
+    /// The stream whose order the launches run in ([`Ctx::in_order_of`]).
+    #[must_use]
+    pub const fn owner(&self) -> *mut c_void {
+        self.owner
+    }
+
     #[must_use]
     pub const fn stream(&self) -> *mut c_void {
         self.stream
@@ -404,6 +410,10 @@ impl Ctx {
     /// hundred-row bf16 product so).
     pub fn cublas(&self, op: &'static str) -> Result<*mut c_void, Error> {
         if self.cublas.is_null() {
+            // (a test's size-only walk multiplies nothing)
+            if cfg!(test) && crate::kernels_cuda::sizing::active() {
+                return Ok(self.cublas);
+            }
             return Err(refuse(op, "this context carries no cuBLAS handle"));
         }
         #[cfg(feature = "cuda")]

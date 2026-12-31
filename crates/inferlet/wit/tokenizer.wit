@@ -60,7 +60,8 @@ interface tokenizer {
     // Converts input text into a list of token IDs
     encode: func(text: string) -> list<u32>;
 
-    // Converts token IDs back into a decoded string
+    // Converts token IDs back into a decoded string, the special tokens
+    // written out but the roles `pad` and `unk`, which say nothing
     decode: func(tokens: list<u32>) -> result<string, error>;
 
     // One entry of a token table: the id the model uses and the raw bytes it
@@ -99,6 +100,7 @@ interface tokenizer {
     special-tokens: func() -> list<token>;
     // The id of the token the model gives `name` (HF's pad, bos, eos...): an
     // open set of roles the model states and the host gives no meaning to.
-    // None when the model gives that role no token.
+    // None when the model gives that role no token; `unk` it need not state,
+    // the tokenizer holding it.
     role: func(name: string) -> option<u32>;
 }

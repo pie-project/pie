@@ -10,6 +10,7 @@
 //! ([`packing_rowed`]).
 
 use crate::operands::Operands;
+use crate::ops::{Gather, Operation};
 use crate::trace::Trace;
 use crate::value::{Def, Dim, GeomKind, RuntimeInput, Ty, ValueId};
 
@@ -89,6 +90,73 @@ pub fn packing_rowed(trace: &Trace) -> Vec<bool> {
     }
 }
 
+/// Per value of `trace`: whether it is declared over tokens
+/// (`Dim::Tokens`, `Dim::TokensTimes(k)`) and made of rows read out alone (a
+/// mixture of experts inside a draft head), so that its rows are the rows
+/// read out, `k` of them each.
+#[must_use]
+pub fn readout_rowed(trace: &Trace) -> Vec<bool> {
+    let lead = |v: ValueId| match &trace.values.get(v.0 as usize)?.ty {
+        Ty::Tensor { shape, .. } => shape.first().copied(),
+        Ty::Struct(_) => None,
+    };
+    let mut rowed = vec![false; trace.values.len()];
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    for node in &trace.nodes {
+        inputs.clear();
+        outputs.clear();
+        node.op.inputs(&mut inputs);
+        node.op.outputs(&mut outputs);
+        let (mut readouts, mut other) = (false, false);
+        for &v in &inputs {
+            if matches!(trace.values[v.0 as usize].def, Def::Weight(_)) {
+                continue;
+            }
+            match lead(v) {
+                Some(Dim::Readouts) => readouts = true,
+                Some(Dim::Tokens | Dim::TokensTimes(_)) if rowed[v.0 as usize] => readouts = true,
+                Some(Dim::Const(_)) | None => {}
+                Some(_) => other = true,
+            }
+        }
+        if !readouts || other {
+            continue;
+        }
+        for &v in &outputs {
+            if !inputs.contains(&v) && matches!(lead(v), Some(Dim::Tokens | Dim::TokensTimes(_))) {
+                rowed[v.0 as usize] = true;
+            }
+        }
+    }
+    rowed
+}
+
+/// Whether `op` reads a token's row beside a row read out, as one row
+/// (`rowed`: [`readout_rowed`]'s): it takes a lane's rows to be the ones it
+/// reads out. A gather by row is what reads them out, and pairs none.
+#[must_use]
+pub fn pairs_readouts(trace: &Trace, rowed: &[bool], op: &Operation) -> bool {
+    if matches!(op, Operation::Gather(Gather::Rows { .. })) {
+        return false;
+    }
+    let mut inputs = Vec::new();
+    op.inputs(&mut inputs);
+    let (mut tokens, mut readouts) = (false, false);
+    for v in inputs {
+        let at = v.0 as usize;
+        let Ty::Tensor { shape, .. } = &trace.values[at].ty else {
+            continue;
+        };
+        match shape.first() {
+            Some(Dim::Readouts) => readouts = true,
+            Some(Dim::Tokens | Dim::TokensTimes(_)) if rowed[at] => readouts = true,
+            Some(Dim::Tokens | Dim::TokensTimes(_)) => tokens = true,
+            _ => {}
+        }
+    }
+    tokens && readouts
+}
+
 #[cfg(test)]
 mod tests {
     use super::packing_rowed;
@@ -159,11 +227,10 @@ mod tests {
             facts: crate::Facts::default(),
             inputs: vec![],
             covers: vec![],
-            cover_hints: vec![],
             banks: vec![],
             ragged_axes: vec![],
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
         }
     }

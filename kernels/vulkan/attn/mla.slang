@@ -1,4 +1,5 @@
 #include "prim/bf16.slang"
+#include "prim/flat.slang"
 #include "prim/params.slang"
 #include "prim/pool.slang"
 #include "prim/reduce.slang"
@@ -31,6 +32,8 @@ struct Params {
     int rope;
     int src_row_stride;
     float eps;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 
@@ -38,7 +41,7 @@ PIE_PARAMS_FIRED(4, Params, params);
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
-    uint row = group.x;
+    uint row = PIE_FIRE(first) + group.x;
     uint lid = local.x;
     uint base = row * uint(params.src_row_stride);
     uint kv_lora = uint(params.kv_lora);
@@ -70,21 +73,23 @@ struct Params {
     int heads;
     int nope;
     int rope;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    int i = int(gid.x) * 2;
+    int i = int(PIE_FLAT_LANE(gid)) * 2;
     if (i >= PIE_FIRE(total)) {
         return;
     }
     int per = params.nope + params.rope;
     int d = i % per;
     int h = (i / per) % params.heads;
-    int n = i / (params.heads * per);
-    uint word = q_b[uint(i) >> 1];
+    int n = int(PIE_FIRE(first)) + i / (params.heads * per);
+    uint word = q_b[(PIE_FIRE(first) * uint(params.heads * per) + uint(i)) >> 1];
     if (d < params.nope) {
         q_nope[uint((n * params.heads + h) * params.nope + d) >> 1] = word;
     } else {
@@ -111,6 +116,11 @@ struct Params {
     int kv_lora;
     int rope;
     int rows;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
+    // The window's first row in the write tables, bound whole: a token's
+    // row, where the other planes may hold a row a readout.
+    uint tables;
 };
 PIE_PARAMS_FIRED(8, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -126,8 +136,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (row >= uint(PIE_FIRE(rows))) {
         return;
     }
-    int page = int(w_page[row]);
-    int off = int(w_off[row]);
+    int page = int(w_page[PIE_FIRE(tables) + row]);
+    int off = int(w_off[PIE_FIRE(tables) + row]);
+    row += PIE_FIRE(first);
     if (page < 0 || off < 0 || off >= params.page_size) {
         return;
     }
@@ -150,6 +161,8 @@ struct Params {
     int rank;
     int nope;
     int v_dim;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -160,7 +173,7 @@ PIE_PARAMS_FIRED(3, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint i = 2u * gid.x;
     uint h = gid.y;
-    uint t = gid.z;
+    uint t = PIE_FIRE(first) + gid.z;
     uint rank = uint(params.rank);
     if (i >= rank) {
         return;
@@ -187,6 +200,8 @@ struct Params {
     int rank;
     int v_dim;
     int nope;
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -197,7 +212,7 @@ PIE_PARAMS_FIRED(3, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint j = 2u * gid.x;
     uint h = gid.y;
-    uint t = gid.z;
+    uint t = PIE_FIRE(first) + gid.z;
     if (j >= uint(params.v_dim)) {
         return;
     }
@@ -216,7 +231,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #else
 
 #define MLA_LANES 32
+// The latent pairs a lane holds at most: `16 * LANES` columns a head, or, a
+// wide entry's, `32 * LANES`.
+#if defined(PIE_WIDE)
+#define MAX_CKV_PAIRS 16
+#else
 #define MAX_CKV_PAIRS 8
+#endif
 #define MAX_KPE_PAIRS 2
 
 [[vk::binding(0)]] StructuredBuffer<uint> q_nope;
@@ -245,7 +266,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #error "a ring is a window's, and a selection is no window"
 #endif
 // A lane's folded index, buffer base and first row of the fire, then its
-// record's units from the sixth int on (`attn/sdpa.slang`'s `ring_lanes`).
+// record's units from the seventh int on (`attn/sdpa.slang`'s `ring_lanes`).
 [[vk::binding(MLA_RING_AT)]] StructuredBuffer<int> ring_lanes;
 #define MLA_SEGMENTS_AT (MLA_RING_AT + 1)
 #else
@@ -284,6 +305,11 @@ struct Params {
     uint ring_v;
     uint slot_stride;
 #endif
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
+    // The window's first row in the fire's positions and requests, bound whole:
+    // a token's row, where the other planes may hold a row a readout.
+    uint tables;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -294,11 +320,11 @@ uint2 key_at(int r, int j) {
     uint ckv = uint(params.ckv);
     uint kpe = uint(params.kpe);
 #if defined(PIE_RING)
-    uint lane = (6u + params.pieces) * uint(r);
+    uint lane = (7u + params.pieces) * uint(r);
     if (j < ring_lanes[lane]) {
         uint place = uint(j) % params.ring_rows;
-        uint rec_k = uint(ring_lanes[lane + 6u + params.ring_piece]) * params.slot_stride;
-        uint rec_v = uint(ring_lanes[lane + 6u + params.ring_piece_v]) * params.slot_stride;
+        uint rec_k = uint(ring_lanes[lane + 7u + params.ring_piece]) * params.slot_stride;
+        uint rec_v = uint(ring_lanes[lane + 7u + params.ring_piece_v]) * params.slot_stride;
         return uint2(rec_k + params.ring_k + ((place * ckv) >> 1),
             rec_v + params.ring_v + ((place * kpe) >> 1));
     }
@@ -306,8 +332,7 @@ uint2 key_at(int r, int j) {
     // pages, the fire's own.
     int base = ring_lanes[lane + 1u];
     int first = ring_lanes[lane + 2u];
-    int buffered = max(first - base + params.page_size - 1, 0) / params.page_size;
-    int at = j >= first ? j - first + buffered * params.page_size : j - base;
+    int at = j >= first ? j - first + ring_lanes[lane + 6u] : j - base;
 #else
     int at = j;
 #endif
@@ -340,7 +365,8 @@ float lane_sum(float v, uint lane) {
 [numthreads(MLA_LANES, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint h = group.x;
-    uint row = group.y;
+    uint row = PIE_FIRE(first) + group.y;
+    uint table_row = PIE_FIRE(tables) + group.y;
     uint lane = local.x;
     uint ckv = uint(params.ckv);
     uint kpe = uint(params.kpe);
@@ -348,8 +374,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint ppairs = kpe / (2u * uint(MLA_LANES));
     uint heads = uint(params.heads);
 
-    int r = req_of_token[row];
-    int j_end = position_ids[row] + 1;
+    int r = req_of_token[table_row];
+    int j_end = position_ids[table_row] + 1;
 
     uint qn_base = ((row * heads + h) * ckv) >> 1;
     uint qp_base = ((row * heads + h) * kpe) >> 1;
@@ -457,3 +483,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_mla_paged_selected_lse_bf16 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_ring_bf16 PIE_RING=1 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_lse_ring_bf16 PIE_RING=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_wide_bf16 PIE_WIDE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_wide_bf16 PIE_WIDE=1 PIE_SELECTED=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_wide_bf16 PIE_WIDE=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_lse_wide_bf16 PIE_WIDE=1 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_ring_wide_bf16 PIE_WIDE=1 PIE_RING=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_ring_wide_bf16 PIE_WIDE=1 PIE_RING=1 PIE_LSE=1 PIE_GROUP_X=32

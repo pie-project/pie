@@ -1,6 +1,6 @@
 import Foundation
 
-/// A client of a pie server: a remote `pie serve`, or a `PieServer` in this
+/// A client of a pie server: a remote `pie-server`, or a `PieServer` in this
 /// process.
 public actor PieClient {
     private let transport: any PieTransport
@@ -26,7 +26,7 @@ public actor PieClient {
         var data = Data()
     }
 
-    /// Connects to a `pie serve` at `ws://host:port`.
+    /// Connects to a `pie-server` at `ws://host:port`.
     public static func connect(to url: URL, identity: String? = "default/swift") async throws -> PieClient {
         try await PieClient(transport: WebSocketTransport(url: url, identity: identity))
     }

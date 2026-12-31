@@ -166,10 +166,11 @@ pub struct MoeAffineGrouped;
 #[decision(id = "kernel.moe.affine_wmma", flag, default = true, tune = search)]
 pub struct MoeAffineWmma;
 
-/// The fewest routes an affine routed matmul groups at.
+/// Routes per expert above which affine routed matmuls group, as
+/// [`MoeMxfp4GroupedReuse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.affine_grouped_from", constant(range(1..=65_536)), default = 16, tune = search)]
-pub struct MoeAffineGroupedFrom(pub u32);
+#[decision(id = "kernel.moe.affine_grouped_reuse", constant(range(0..=64)), default = 2, tune = search)]
+pub struct MoeAffineGroupedReuse(pub u32);
 
 /// Whether a routed matmul whose experts see few routes each (a decode
 /// batch) takes the batch kernels, which read each expert once for all its
@@ -312,7 +313,7 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeMxfp4GroupedReuse>()
         .add::<MoeAffineGrouped>()
         .add::<MoeAffineWmma>()
-        .add::<MoeAffineGroupedFrom>()
+        .add::<MoeAffineGroupedReuse>()
         .add::<MoeBatch>()
         .add::<MoeBatchFrom>()
         .add::<MoeBatchUntil>()
@@ -340,7 +341,7 @@ pub fn register(registry: &mut Registry) {
 /// value), as CUDA's: each has an accessor of its name that records the
 /// decision as read on the profile it came from, so a decision counts as
 /// read only where a dispatch consults it for the loaded model's shapes, and
-/// `pie tune` times it only on models it can move.
+/// `pie-tune` times it only on models it can move.
 macro_rules! tuning {
     ($($field:ident: $ty:ty = $default:expr, $how:ident $decision:ident;)*) => {
         /// The kernel decisions one load runs under, resolved once from its
@@ -489,7 +490,7 @@ tuning! {
     mxfp4_grouped_reuse: u32 = 2, get MoeMxfp4GroupedReuse;
     affine_grouped: bool = true, on MoeAffineGrouped;
     affine_wmma: bool = true, on MoeAffineWmma;
-    affine_grouped_from: u32 = 16, get MoeAffineGroupedFrom;
+    affine_grouped_reuse: u32 = 2, get MoeAffineGroupedReuse;
     moe_batch: bool = true, on MoeBatch;
     moe_batch_from: u32 = 2, get MoeBatchFrom;
     moe_batch_until: u32 = 32, get MoeBatchUntil;

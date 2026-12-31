@@ -3,15 +3,13 @@
 # Mimi codec in one release. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/csm.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor")
 load("./lib/mimi.poem", "read_mimi")
 load("./lib/rope.poem", "computes")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
 
     def read_llama(reads, stack, pfx):
@@ -55,9 +53,19 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda chk: has("backbone_model.layers.0.self_attn.q_proj.weight") and has("depth_decoder.codebooks_head.weight") and has("codec_model.upsample.conv.weight"),
             extra = lambda b, s: read(b, s),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "audio_embed": dtype.bf16,
+        "books_head": compute(target),
+        "text_embed": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "tts.wasm"

@@ -56,7 +56,14 @@ pub struct FrameStamp {
     pub fires: u32,
 }
 
-const STRICT_WATCHDOG_US: u64 = 1_000_000;
+/// How long after the last landing a frame, with nothing executing, is held
+/// for lanes whose guests compute: as long as that frame took, within these
+/// ([`FramePolicy::quiet_after`]). A guest in step comes back in a small part
+/// of a frame (8 to 130 us against 6 to 33 ms, as loads measure it); one
+/// slower than a frame would cost the others more than its row saves them.
+/// The least is what a slow host's guests need behind a short frame.
+const QUIET_LEAST: Duration = Duration::from_millis(4);
+const QUIET_MOST: Duration = Duration::from_millis(50);
 
 const GATHER_POLL_US: u64 = 500;
 const JOIN_HOLD_US: u64 = 2_000;
@@ -73,6 +80,20 @@ struct ArrivedFire {
     /// The program its instance runs, as the seal trace names it; 0 where
     /// the trace is off ([`seal_trace`]).
     program: u64,
+    /// No lane of it holds kv ([`crate::engine::FireRequest::kv_less`]).
+    kv_less: bool,
+    /// A pass without kv submitted behind another of its own lane. It is
+    /// sealed as a decode is, however many rows it runs: held behind
+    /// another lane's as a prompt is, two lanes a step apart would never
+    /// share one.
+    step: bool,
+}
+
+impl ArrivedFire {
+    /// Whether it takes a prompt in.
+    fn is_prompt(&self) -> bool {
+        self.fire_id.is_some() && self.tokens > self.rows.max(1) && !self.step
+    }
 }
 
 struct PlacedFire {
@@ -103,16 +124,29 @@ struct LaneState {
     awaited: bool,
     served: bool,
     retired_at: Option<Instant>,
+    /// Since when its next submit is expected, where no landing came after:
+    /// it opened, its guest ran again after input from outside, or its
+    /// owner was unblocked or resumed.
+    expected_since: Instant,
+    /// Its guest took longer than [`FramePolicy::quiet_after`] over its last
+    /// submit, and a frame went without it: the next goes at once, until it
+    /// submits in time again.
+    slow: bool,
     parked: bool,
     frames: VecDeque<PendingFrame>,
     fired_this_boundary: bool,
     /// Its last sealed frame carried a prompt: its next pass is built on the
     /// host from what that prompt answers, so only decodes wait for it.
     prompting: bool,
+    /// Its last sealed frame ran several rows a lane without kv: no frame
+    /// waits for its next pass. Queued, that pass joins the next frame;
+    /// nothing says one follows.
+    rows_without_kv: bool,
+    /// Its fires posted and not landed.
+    posted: usize,
     /// It comes back only by a submit of its own: its pipeline closed
-    /// ([`FramePolicy::on_lane_leave`]), its guest parked it
-    /// (`forward.park()`, [`FramePolicy::on_lane_park`]), or its guest waits
-    /// on outside input ([`FramePolicy::on_owner_away`]). Kept only while frames it submitted
+    /// ([`FramePolicy::on_lane_leave`]) or its guest parked it
+    /// (`forward.park()`, [`FramePolicy::on_lane_park`]). Kept only while frames it submitted
     /// wait to go, and never expected again by its owner's unblock or
     /// resume. Kept parked as any other, an unblock would expect it again,
     /// and a frame would wait for good on a lane that never submits (a
@@ -128,9 +162,10 @@ struct LaneState {
 enum GateVerdict {
     Satisfied,
     Blocking,
-    /// It waits on its own output from a fire not yet settled: it can
-    /// submit nothing before that frame lands, so the frame goes without
-    /// it and it joins the next one it submits for.
+    /// It waits on its own output from a fire not yet settled, or on input
+    /// from outside the runtime: it can submit nothing before that comes,
+    /// so the frame goes without it and it joins the next one it submits
+    /// for.
     Waits,
 }
 
@@ -150,10 +185,16 @@ fn hold(fires: &mut Vec<WorkItemCompletion>, completion: &WorkItemCompletion) {
 }
 
 impl LaneState {
+    /// Whether its next frame takes a prompt in ([`ArrivedFire::is_prompt`]).
+    fn prompt_next(&self) -> bool {
+        self.frames
+            .front()
+            .is_some_and(|front| front.fires.iter().any(ArrivedFire::is_prompt))
+    }
+
     /// Settlement is read here, at each plan: a lane whose awaited fire
     /// settled holds the frame again until it submits. `guest_waits`:
-    /// whether its whole guest waits on a fire not settled
-    /// ([`FramePolicy::guest_waits`]).
+    /// whether its whole guest waits ([`FramePolicy::guest_waits`]).
     fn gate_verdict(&self, guest_waits: bool) -> GateVerdict {
         if !self.awaited || self.frames.front().is_some_and(PendingFrame::is_complete) {
             return GateVerdict::Satisfied;
@@ -242,6 +283,9 @@ pub(crate) struct FramePolicy {
     sealed: VecDeque<SealedFrame>,
     executing_now: bool,
     last_retire_at: Option<Instant>,
+    /// How long the frame that landed last executed: from its post, or from
+    /// the landing before it where it was posted behind another.
+    last_frame: Option<Duration>,
     pending_binds: BTreeMap<ProcessId, usize>,
     staged: BTreeSet<ProcessId>,
     /// The seal under way runs while lanes are coming off a prompt: no
@@ -258,14 +302,18 @@ pub(crate) struct FramePolicy {
     /// ([`Self::on_guest_runs`]) or each settles, it submits on none of its
     /// lanes.
     guest_waits: BTreeMap<ProcessId, Vec<WorkItemCompletion>>,
+    /// Owners whose whole guest waits on input from outside the runtime
+    /// ([`Self::on_owner_away`]) until it runs again
+    /// ([`Self::on_guest_runs`]).
+    away: BTreeSet<ProcessId>,
     /// Lanes whose pipeline closed, by lane, with their owner: kept until
     /// the owner leaves, so a fire that raced the close rides the next seal
     /// as a straggler and never makes the lane expected again (a closed
     /// lane re-expected by such a fire would hold every later frame for
     /// good).
     closed: BTreeMap<ProcessId, Option<ProcessId>>,
-    /// Lanes a frame sealed past while their guests computed and the device
-    /// would otherwise have gone idle: each rejoins with its next submit.
+    /// Lanes a frame sealed past, their guests quiet for [`Self::quiet_after`]
+    /// with the device idle: each rejoins with its next submit.
     /// Named in the stall dump; cleared by that submit.
     sealed_past: BTreeSet<ProcessId>,
     /// Owners blocked on the planner or a store ([`Self::on_owner_waits`])
@@ -277,7 +325,6 @@ pub(crate) struct FramePolicy {
     /// named.
     unsealed_said: Option<Instant>,
     truncated_seqs: BTreeMap<ProcessId, u64>,
-    strict_watchdog_deadline: Option<Instant>,
     /// When a held frame last said which lanes it waits on.
     hold_said: Option<Instant>,
     /// The frame to seal next has waited on a lane that had not submitted
@@ -508,6 +555,9 @@ impl FramePolicy {
         for lane in lanes {
             self.in_flight_lanes.insert(lane);
             self.in_flight_since.entry(lane).or_insert(now);
+            if let Some(state) = self.lanes.get_mut(&lane) {
+                state.posted += 1;
+            }
             if prompts.contains(&lane) {
                 self.prompts_executing.insert(lane);
             }
@@ -529,6 +579,7 @@ impl FramePolicy {
             sealed: VecDeque::new(),
             executing_now: false,
             last_retire_at: None,
+            last_frame: None,
             pending_binds: BTreeMap::new(),
             staged: BTreeSet::new(),
             prompts_only: false,
@@ -539,13 +590,13 @@ impl FramePolicy {
             departing: BTreeSet::new(),
             suspended: BTreeSet::new(),
             guest_waits: BTreeMap::new(),
+            away: BTreeSet::new(),
             closed: BTreeMap::new(),
             sealed_past: BTreeSet::new(),
             blocked: BTreeSet::new(),
             seal_skips: SealSkips::default(),
             unsealed_said: None,
             truncated_seqs: BTreeMap::new(),
-            strict_watchdog_deadline: None,
             hold_said: None,
             parked_on_lane: false,
             join_hold: None,
@@ -569,7 +620,8 @@ impl FramePolicy {
         self.k == 1
     }
 
-    /// [`Self::on_fire_reading`] for a fire that reads out one row a lane.
+    /// [`Self::on_fire_reading`] for a fire that reads out one row a lane,
+    /// its lanes on kv.
     #[cfg(test)]
     pub fn on_fire_enqueued(
         &mut self,
@@ -579,7 +631,7 @@ impl FramePolicy {
         tokens: usize,
         rows: usize,
     ) {
-        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, tokens, 0);
+        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, tokens, 0, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -593,6 +645,7 @@ impl FramePolicy {
         readouts: usize,
         rung_rows: usize,
         program: u64,
+        kv_less: bool,
     ) {
         let accept_began = self.stats.is_some().then(Instant::now);
         self.record_arrival(
@@ -606,6 +659,10 @@ impl FramePolicy {
                 readouts,
                 rung_rows,
                 program,
+                kv_less,
+                step: kv_less
+                    && (self.lanes.get(&stamp.lane))
+                        .is_some_and(|lane| lane.posted > 0 || !lane.frames.is_empty()),
             },
         );
         if let (Some(began), Some(stats)) = (accept_began, &self.stats) {
@@ -631,6 +688,8 @@ impl FramePolicy {
                 readouts: 0,
                 rung_rows: 0,
                 program: 0,
+                kv_less: false,
+                step: false,
             },
         );
     }
@@ -658,15 +717,20 @@ impl FramePolicy {
             }
             _ => false,
         };
+        let quiet_after = self.quiet_after();
         let lane = self.lanes.entry(stamp.lane).or_insert_with(|| LaneState {
             owner,
             awaited: !suspended,
             served: false,
             retired_at: None,
+            expected_since: Instant::now(),
+            slow: false,
             parked: suspended,
             frames: VecDeque::new(),
             fired_this_boundary: true,
             prompting: false,
+            rows_without_kv: false,
+            posted: 0,
             own_submit: closed,
             waits_on: Vec::new(),
         });
@@ -678,7 +742,14 @@ impl FramePolicy {
             lane.awaited = true;
             lane.own_submit = false;
         }
-        self.sealed_past.remove(&stamp.lane);
+        // Judged by the first fire of its next frame, not by those behind it.
+        let passed = self.sealed_past.remove(&stamp.lane);
+        if lane.frames.is_empty() {
+            let since =
+                (lane.retired_at).map_or(lane.expected_since, |at| at.max(lane.expected_since));
+            let late = since.elapsed() >= quiet_after;
+            lane.slow = passed && late;
+        }
         lane.waits_on.clear();
         let for_front_frame = lane
             .frames
@@ -733,10 +804,14 @@ impl FramePolicy {
             awaited: !suspended,
             served: false,
             retired_at: None,
+            expected_since: Instant::now(),
+            slow: false,
             parked: suspended,
             frames: VecDeque::new(),
             fired_this_boundary: true,
             prompting: false,
+            rows_without_kv: false,
+            posted: 0,
             own_submit: false,
             waits_on: Vec::new(),
         });
@@ -769,10 +844,12 @@ impl FramePolicy {
 
     pub fn on_frame_retired(&mut self, lanes: impl IntoIterator<Item = ProcessId>) {
         let now = Instant::now();
-        self.last_retire_at = Some(now);
+        let landed_before = self.last_retire_at.replace(now);
+        let mut posted_at: Option<Instant> = None;
         for lane in lanes {
             self.in_flight_lanes.remove(&lane);
-            self.in_flight_since.remove(&lane);
+            let since = self.in_flight_since.remove(&lane);
+            posted_at = posted_at.into_iter().chain(since).min();
             if self.prompts_executing.remove(&lane)
                 && let Some(posted) = self.prompt_posted.take()
             {
@@ -780,8 +857,16 @@ impl FramePolicy {
             }
             if let Some(state) = self.lanes.get_mut(&lane) {
                 state.retired_at = Some(now);
+                state.posted = state.posted.saturating_sub(1);
             }
         }
+        self.last_frame =
+            (posted_at.max(landed_before)).map(|from| now.saturating_duration_since(from));
+    }
+
+    /// How long a frame is held for guests that compute, the device idle.
+    fn quiet_after(&self) -> Duration {
+        (self.last_frame.unwrap_or_default()).clamp(QUIET_LEAST, QUIET_MOST)
     }
 
     fn retire_parks(&mut self) {
@@ -956,7 +1041,6 @@ impl FramePolicy {
             self.pending_binds.remove(&owner);
             self.forget_staged(owner);
         }
-        self.maybe_reset_episode();
     }
 
     pub fn on_process_leave(&mut self, owner: ProcessId) {
@@ -977,6 +1061,7 @@ impl FramePolicy {
         self.pending_binds.remove(&owner);
         self.suspended.remove(&owner);
         self.guest_waits.remove(&owner);
+        self.away.remove(&owner);
         self.blocked.remove(&owner);
         // A lane closed by a park keeps its order record while its fires
         // are out or held ([`Self::on_lane_leave`]): it goes with its owner.
@@ -988,7 +1073,6 @@ impl FramePolicy {
             !theirs
         });
         self.forget_staged(owner);
-        self.maybe_reset_episode();
     }
 
     pub fn on_process_suspend(&mut self, owner: ProcessId) {
@@ -1077,22 +1161,24 @@ impl FramePolicy {
         self.park_owner(owner, "owner-waits");
     }
 
-    /// `owner`'s guest waits on input from outside the runtime: a session
-    /// receive, a timer, an HTTP response. Nothing the frame does brings
-    /// that input, so no frame waits on its lanes: they are parked, and
-    /// each comes back with its own next submit ([`Self::record_arrival`]).
-    /// A guest that computes, or waits on its own fires and channels, is
-    /// not away: its lanes stay awaited.
+    /// Every task of `owner`'s guest waits, one of them on input from
+    /// outside the runtime (its client's stream, a timer, an HTTP response)
+    /// and none on a fire of its own. Nothing the frame does brings that
+    /// input, so no frame waits on its lanes until the guest runs again
+    /// ([`Self::on_guest_runs`]); what arrived of an incomplete frame goes
+    /// as it stands. A guest that reads its client in one task while
+    /// another computes or waits on a pass is not away.
     pub fn on_owner_away(&mut self, owner: ProcessId) {
-        self.park_owner(owner, "outside-wait");
-        for lane in self.lanes.values_mut() {
-            if lane.owner == Some(owner) {
-                lane.own_submit = true;
-            }
+        self.away.insert(owner);
+        let owned: Vec<ProcessId> = (self.lanes.iter())
+            .filter(|(_, lane)| lane.owner == Some(owner))
+            .map(|(id, _)| *id)
+            .collect();
+        for lane in owned {
+            self.truncate_incomplete(lane);
         }
-        self.lanes.retain(|_, lane| {
-            lane.awaited || (lane.parked && !lane.own_submit) || !lane.frames.is_empty()
-        });
+        // Not joining while it waits: it holds no frame back as one.
+        self.forget_staged(owner);
     }
 
     /// Parks `owner`'s lanes: none is awaited, what arrived of an
@@ -1118,7 +1204,6 @@ impl FramePolicy {
         }
         // Not joining while it waits: it holds no frame back as one.
         self.forget_staged(owner);
-        self.maybe_reset_episode();
     }
 
     /// `owner`'s wait on the planner or a store ended, before control went
@@ -1167,14 +1252,24 @@ impl FramePolicy {
     /// so its lanes are waited for again but where each waits on its own.
     pub fn on_guest_runs(&mut self, owner: ProcessId) {
         self.guest_waits.remove(&owner);
+        if self.away.remove(&owner) {
+            let now = Instant::now();
+            for lane in self.lanes.values_mut() {
+                if lane.owner == Some(owner) {
+                    lane.expected_since = now;
+                }
+            }
+        }
     }
 
-    /// Whether `lane`'s whole guest waits on a fire not settled
-    /// ([`Self::on_lane_waits`]).
+    /// Whether `lane`'s whole guest waits: on a fire not settled
+    /// ([`Self::on_lane_waits`]), or on the outside
+    /// ([`Self::on_owner_away`]).
     fn guest_waits(&self, lane: &LaneState) -> bool {
-        lane.owner
-            .and_then(|owner| self.guest_waits.get(&owner))
-            .is_some_and(|fires| unsettled(fires))
+        lane.owner.is_some_and(|owner| {
+            self.away.contains(&owner)
+                || (self.guest_waits.get(&owner)).is_some_and(|fires| unsettled(fires))
+        })
     }
 
     pub fn on_process_resume(&mut self, owner: ProcessId) {
@@ -1194,6 +1289,7 @@ impl FramePolicy {
             if lane.owner == Some(owner) && lane.parked && !lane.own_submit {
                 lane.parked = false;
                 lane.awaited = true;
+                lane.expected_since = Instant::now();
             }
         }
     }
@@ -1223,13 +1319,6 @@ impl FramePolicy {
         self.in_flight_since.remove(&pid);
     }
 
-    fn maybe_reset_episode(&mut self) {
-        if self.lanes.values().any(|lane| lane.awaited) {
-            return;
-        }
-        self.strict_watchdog_deadline = None;
-    }
-
     pub fn has_queued_frames(&self) -> bool {
         self.lanes.values().any(|lane| !lane.frames.is_empty())
     }
@@ -1239,7 +1328,7 @@ impl FramePolicy {
         let mut out = format!(
             "frame k={} lanes={} awaited={} sealed={} \
 pending_binds={} staged={} joins_in_flight={} departing={} suspended={} \
-blocked={} pending_slots={} watchdog={:?}",
+blocked={} away={} pending_slots={} quiet_after={:?}",
             self.k,
             self.lanes.len(),
             self.lanes.values().filter(|lane| lane.awaited).count(),
@@ -1250,9 +1339,9 @@ blocked={} pending_slots={} watchdog={:?}",
             self.departing.len(),
             self.suspended.len(),
             self.blocked.len(),
+            self.away.len(),
             self.pending_slots,
-            self.strict_watchdog_deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+            self.quiet_after(),
         );
         let _ = write!(
             out,
@@ -1270,20 +1359,22 @@ blocked={} pending_slots={} watchdog={:?}",
                     .owner
                     .is_some_and(|owner| self.pending_binds.contains_key(&owner));
             // What the lane waits on, named: its own fire or bind, its guest
-            // computing (held while a frame covers the device), or sealed
-            // past while its guest computed (it rejoins with its next submit).
+            // computing, or sealed past once its guest had gone quiet (it
+            // rejoins with its next submit).
             let waits = if self.sealed_past.contains(pid) {
-                "sealed past: its guest computed while the device would have idled; rejoins with its next submit"
+                "sealed past: its guest went quiet with the device idle; rejoins with its next submit"
             } else if !lane.awaited || front_complete {
                 "nothing"
             } else if self.in_flight_lanes.contains(pid) {
                 "its fire in flight"
             } else if owes {
                 "its bind"
+            } else if lane.owner.is_some_and(|owner| self.away.contains(&owner)) {
+                "input from outside: no frame waits on it"
             } else if !lane.frames.is_empty() {
                 "the rest of its frame's fires"
             } else {
-                "its guest computing: held while a frame is in flight"
+                "its guest computing"
             };
             let _ = write!(
                 out,

@@ -31,6 +31,20 @@ impl Kv {
             .map_or_else(Vec::new, |(_, refs)| refs.clone())
     }
 
+    /// The fire's kv page copies, every lane's, before any lane reads or
+    /// writes.
+    pub(super) fn copy_slots(&mut self, lanes: &[engine::fire::Lane]) {
+        let copies = lanes.iter().flat_map(|lane| &lane.slot_copies);
+        for (_, pairs) in copies.filter(|(shape, _)| *shape == super::pool::KV) {
+            for &[src, dst] in pairs {
+                match self.pages.get(&src).cloned() {
+                    Some(cells) => self.pages.insert(dst, cells),
+                    None => self.pages.remove(&dst),
+                };
+            }
+        }
+    }
+
     /// The lane's first `n` positions' tokens.
     pub(super) fn history(&self, slot: u32, pages: &[u32], n: u32) -> EngineResult<Vec<u32>> {
         let size = self.page_size.max(1);
@@ -153,5 +167,37 @@ impl CerebrasEngine {
             self.kv.cached.extend(&history[agree..]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::fire::Lane;
+
+    use super::super::pool::{BUFFER, KV};
+    use super::Kv;
+
+    /// A fire's copies lay what a page holds in another, every lane's; one
+    /// from a page nothing was written to leaves nothing in its target, and
+    /// another shape's touch no page.
+    #[test]
+    fn a_kv_copy_lays_what_its_page_holds() {
+        let held = |tokens: [u32; 2]| tokens.map(Some).to_vec();
+        let mut kv = Kv {
+            page_size: 2,
+            pages: [(1, held([7, 8])), (3, held([5, 6])), (4, held([9, 9]))].into(),
+            ..Kv::default()
+        };
+        let lane = |slot_copies| Lane {
+            slot_copies,
+            ..Lane::default()
+        };
+        kv.copy_slots(&[
+            lane(vec![(BUFFER, vec![[1, 4]]), (KV, vec![[1, 2]])]),
+            // (page 9 was never written)
+            lane(vec![(KV, vec![[9, 3]])]),
+        ]);
+        let want = [(1, held([7, 8])), (2, held([7, 8])), (4, held([9, 9]))];
+        assert_eq!(kv.pages, want.into());
     }
 }

@@ -1,16 +1,13 @@
-# Wan 2.1 / 2.2 as a program: `def model(size)` is the program its
-# arguments name (`-a size=t2v_1p3b`), `wan2(c)` the model of dimensions
-# `c`. The Wan video DiT, with its UMT5-XXL text encoder and its causal 3D
-# VAE (Wan 2.1's 16-channel or Wan 2.2's residual 48-channel). The denoiser
-# reads its text context zero-padded to 512 rows. Its readings: `text`,
-# `vae.decode`, `vae.encode`, `denoise` and `schedule`, the flow schedule
-# it samples under (UniPC's flow sigmas, at a static shift of `c.shift`).
-# Its blocks' attention projections and feed-forwards are the group `blocks`,
-# the rest of its DiT's and its text encoder's projections and table the group
-# `proj`; the VAE computes in bf16. Read from a diffusers
+# Wan 2.1 / 2.2 as a program: `def model(size)` is the program its arguments
+# name (`-a size=t2v_1p3b`), `wan2(c)` the model of dimensions `c`. The Wan
+# video DiT, with its UMT5-XXL text encoder and its causal 3D VAE (Wan 2.1's
+# 16-channel or Wan 2.2's residual 48-channel). The denoiser reads its text
+# context zero-padded to 512 rows. Its readings: `text`, `vae.decode`,
+# `vae.encode`, `denoise` and `schedule`, the flow schedule it samples under
+# (UniPC's flow sigmas, at a static shift of `c.shift`). Read from a diffusers
 # pipeline (`dit.`, `te.`, `vae.`).
 
-load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "unipc_flow_sigmas")
@@ -21,8 +18,8 @@ load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
 def embedder(in_dim, dim, act = "silu"):
     """Two-layer timestep (`silu`, returning `(emb, hidden)`) or caption (`gelu`) embedder."""
     s = struct(
-        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
-        linear_2 = linear(dim, dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -38,29 +35,20 @@ def self_attention(dim, head_dim, rope_dims, sm_scale):
     eps = 1e-6
     thetas = [10000.0] * 4
     s = struct(
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         norm_q = rmsnorm(dim, eps = eps),
         norm_k = rmsnorm(dim, eps = eps),
-        out = linear(dim, dim, group = "blocks", bias = True),
+        out = linear(dim, dim, bias = True),
     )
 
     def forward(s, h, vg):
         q = ops.elemwise.rope_axes(s.norm_q(s.q(h)), vg.positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         k = ops.elemwise.rope_axes(s.norm_k(s.k(h)), vg.positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         v = s.v(h)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, vg.perm),
-            ops.gather.pack_rows(k, vg.perm),
-            ops.gather.pack_rows(v, vg.perm),
-            vg.csr,
-            vg.csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        return s.out(ops.gather.unpack_rows(o, vg.perm))
+        o = ops.attention(q, k, v, head_dim, sm_scale)
+        return s.out(o)
 
     return module(s, forward)
 
@@ -68,37 +56,28 @@ def cross_attention(dim, head_dim, sm_scale):
     """Multi-head cross-attention from video latents to text context."""
     eps = 1e-6
     s = struct(
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         norm_q = rmsnorm(dim, eps = eps),
         norm_k = rmsnorm(dim, eps = eps),
-        out = linear(dim, dim, group = "blocks", bias = True),
+        out = linear(dim, dim, bias = True),
     )
 
-    def forward(s, h, ctx, vg, cg):
+    def forward(s, h, ctx):
         cq = s.norm_q(s.q(h))
         ck = s.norm_k(s.k(ctx))
         cv = s.v(ctx)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(cq, vg.perm),
-            ops.gather.pack_rows(ck, cg.perm),
-            ops.gather.pack_rows(cv, cg.perm),
-            vg.csr,
-            cg.csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        return s.out(ops.gather.unpack_rows(o, vg.perm))
+        o = ops.attention(cq, ck, cv, head_dim, sm_scale)
+        return s.out(o)
 
     return module(s, forward)
 
 def ffn(dim, inter):
     """Approximate-GELU feed-forward network."""
     s = struct(
-        up = linear(dim, inter, group = "blocks", bias = True),
-        down = linear(inter, dim, group = "blocks", bias = True),
+        up = linear(dim, inter, bias = True),
+        down = linear(inter, dim, bias = True),
     )
 
     def forward(s, h):
@@ -106,12 +85,14 @@ def ffn(dim, inter):
 
     return module(s, forward)
 
-def block(c):
-    """Wan 2.2 DiT block: modulated self-attention, text cross-attention, and modulated FFN."""
+def block(c, rope_dims = None):
+    """Wan 2.2 DiT block: modulated self-attention, text cross-attention, and
+    modulated FFN; a head's channels turned by the axes `rope_dims` gives them
+    to, a clip's three where it names none."""
     dim = c.dim
     hd = c.head_dim
     hw = 2 * (hd // 6)
-    rope_dims = [hd - 2 * hw, hw, hw, 0]
+    rope_dims = rope_dims or [hd - 2 * hw, hw, hw, 0]
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     eps = 1e-6
     s = struct(
@@ -122,39 +103,82 @@ def block(c):
         ffn = ffn(dim, c.ffn),
     )
 
-    def forward(s, x, ctx, proj, vg, cg):
-        e = add_bias(s.table, copy(proj))
+    def forward(s, x, ctx, proj, vg):
+        e = add_bias(s.table, proj)
         attn_ss, rem = ops.gather.split_cols(e, 2 * dim)
         attn_gate, rem = ops.gather.split_cols(rem, dim)
         ffn_ss, ffn_gate = ops.gather.split_cols(rem, 2 * dim)
 
-        h = modulate(layernorm_no_scale(x, eps), attn_ss, vg.lanes, "scale_shift")
-        x = gated_residual_add(x, attn_gate, s.self_attn(h, vg), vg.lanes)
+        h = modulate(layernorm_no_scale(x, eps), attn_ss, "scale_shift")
+        x = gated_residual_add(x, attn_gate, s.self_attn(h, vg))
 
-        x = residual_add(s.cross(s.norm2(x), ctx, vg, cg), x)
+        x = residual_add(s.cross(s.norm2(x), ctx), x)
 
-        hf = modulate(layernorm_no_scale(x, eps), ffn_ss, vg.lanes, "scale_shift")
-        return gated_residual_add(x, ffn_gate, s.ffn(hf), vg.lanes)
+        hf = modulate(layernorm_no_scale(x, eps), ffn_ss, "scale_shift")
+        return gated_residual_add(x, ffn_gate, s.ffn(hf))
 
     return module(s, forward)
 
-def denoiser(c):
-    """Wan 2.2 diffusion transformer over video latents with text cross-attention."""
+def tower(c, reads, makes, rope_dims = None):
+    """What a Wan DiT of dimensions `c` holds, `reads` channels a token in and
+    `makes` out."""
     dim = c.dim
-    patch_dims = [1, PATCH, PATCH]
-    patch = c.channels * 4
-    context_len = 512
-    eps = 1e-6
-    s = struct(
-        patch_embed = linear(patch, dim, group = "proj", bias = True),
+    return struct(
+        patch_embed = linear(reads, dim, bias = True),
         text_embed = embedder(c.text_dim, dim, act = "gelu"),
         time_embed = embedder(c.freq_dim, dim, act = "silu"),
-        time_proj = linear(dim, 6 * dim, group = "proj", bias = True),
-        head_proj = linear(dim, 2 * dim, group = "proj", bias = True),
-        blocks = [block(c) for _ in range(c.dit_layers)],
+        time_proj = linear(dim, 6 * dim, bias = True),
+        head_proj = linear(dim, 2 * dim, bias = True),
+        blocks = [block(c, rope_dims) for _ in range(c.dit_layers)],
         head_table = weight([2 * dim], dtype.f32),
-        proj_out = linear(dim, patch, group = "proj", bias = True),
+        proj_out = linear(dim, makes, bias = True),
     )
+
+def prompt_rows(c, arm):
+    """The prompt's rows, zeros past them to 512."""
+    return arm.input("context", "row", c.text_dim, rows = 512)
+
+def told(s, c, arm, text):
+    """What the blocks of the tower `s` read beside the rows of `arm`: the
+    step's modulation (`proj`), its head's (`head`), and the prompt's rows
+    (`ctx`), embedded of what `text()` makes."""
+    t = arm.input("timestep", "lane", 1, dtype.f32)
+    temb, h_t = s.time_embed(sinusoid(t, c.freq_dim, 10000.0, True, 1.0))
+    proj = s.time_proj(ops.elemwise.silu(temb))
+    head = add_bias(s.head_table, s.head_proj(h_t))
+    return struct(proj = proj, head = head, ctx = s.text_embed(text()))
+
+def read_head(s, x, head):
+    """The tower's velocity of each of its rows `x`."""
+    return s.proj_out(modulate(layernorm_no_scale(x, 1e-6), head, "scale_shift"))
+
+# What a clip drawn from a picture reads beside each latent: whether it is of
+# the first frame, once for each of the frames a latent folds, and the clip of
+# that picture alone.
+OPENING_MASK = 4
+
+def clip_reads(c, opens):
+    """The channels of a token: of its square of latents, and where the clip
+    `opens` on a picture of what it reads beside them."""
+    square = PATCH * PATCH
+    return square * (c.channels + (OPENING_MASK + c.channels if opens else 0))
+
+def opened(c, arm, x, frame, default = None):
+    """The tokens `x` of a clip's latents beside those of the picture it opens
+    on (the input `opening`, a lane's clip `default` where its latents state
+    one); `frame`, each token's latent frame, `[1]`."""
+    patch_dims = [1, PATCH, PATCH]
+    clip = ops.conv.patchify(arm.input("opening", "voxel", c.channels, default = default), arm.grid(), patch_dims, arm.token_grid(patch_dims))
+    wide = iota_like(frame, PATCH * PATCH * OPENING_MASK) * 0.0
+    first = (wide + frame).eq(0.0).select(wide + 1.0, wide)
+    return ops.gather.concat_cols([x, first.cast(x.dtype), clip])
+
+def denoiser(c):
+    """Wan 2.2 diffusion transformer over video latents with text cross-attention."""
+    patch_dims = [1, PATCH, PATCH]
+    patch = c.channels * 4
+    opens = getattr(c, "opens", False)
+    s = tower(c, clip_reads(c, opens), patch)
 
     def forward(s, arm):
         ctx_arm = arm.on(fact.switch("stream", "context"))
@@ -162,38 +186,31 @@ def denoiser(c):
 
         given = fact.switch("positions", "given")
         computed, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch_dims), arm.positions(), 0), 3)
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
+        positions = merge([arm.on(given).input("positions", "row", 3, dtype.f32), computed.on(~given)])
 
         vg = struct(
-            lanes = vid_arm.request_of_token(),
             positions = positions.on(~fact.switch("stream", "context")),
-            perm = vid_arm.row_permutation(),
-            csr = vid_arm.group_indptr(),
         )
-        cg = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
 
-        t = vid_arm.input("timestep", dtype.f32, "lane", 1)
-        temb, h_t = s.time_embed(sinusoid(t, c.freq_dim, 10000.0, True, 1.0))
-        proj = s.time_proj(ops.elemwise.silu(temb))
-        head_mod = add_bias(s.head_table, s.head_proj(h_t))
-
-        ctx = s.text_embed(ctx_arm.input("context", dtype.bf16, "row", c.text_dim, rows = context_len))
+        by = told(s, c, vid_arm, lambda: prompt_rows(c, ctx_arm))
 
         grid, tgrid = vid_arm.grid(), vid_arm.token_grid(patch_dims)
         # A lane's latents, a clip's: its release bounds a frame's area
         # (`c.largest`) but not its frames, any 4n+1 of them, so it states
-        # no most a lane (`unbounded()`; `c.largest_source`).
-        latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels, rows = unbounded())
-        x = s.patch_embed(ops.conv.patchify(latents, grid, patch_dims, tgrid))
+        # no most a lane (`c.largest_source`).
+        latents = vid_arm.input("latents", "voxel", c.channels)
+        x = ops.conv.patchify(latents, grid, patch_dims, tgrid)
+        if opens:
+            x = opened(c, vid_arm, x, ops.gather.split_cols(vg.positions, 1)[0])
+        x = s.patch_embed(x)
 
         for b in s.blocks:
-            x = b(x, ctx, proj, vg, cg)
-        h = modulate(layernorm_no_scale(x, eps), head_mod, vg.lanes, "scale_shift")
-        return struct(rows = s.proj_out(h), tgrid = tgrid, patch = patch_dims, grid = grid)
+            x = b(x, by.ctx, by.proj, vg)
+        return struct(rows = read_head(s, x, by.head), tgrid = tgrid, patch = patch_dims, grid = grid)
 
     return module(s, forward)
 
-def text_encoder():
+def text_encoder(layers = 24):
     """UMT5-XXL text encoder, each layer its own relative bias."""
     return t5_encoder(
         vocab = 256384,
@@ -201,25 +218,24 @@ def text_encoder():
         heads = 64,
         head_dim = 64,
         inter = 10240,
-        layers = 24,
+        layers = layers,
         buckets = 32,
         max_tokens = 512,
         eps = 1e-6,
         per_layer = True,
-        embed_dtype = dtype.bf16,
     )
 
-def vae_resnet(c_in, c_out, plane, vdt):
+def vae_resnet(c_in, c_out, plane):
     """Causal 3D VAE residual block with per-conv frame cache."""
     eps = 1e-12
     shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         norm1 = rmsnorm(c_in, eps = eps),
-        conv1 = conv_3d(c_in, c_out, 27, vdt, bias = dtype.f32, cache = state([2 * plane, c_in], dtype.bf16)),
+        conv1 = conv_3d(c_in, c_out, 27, bias = dtype.f32, cache = state([2 * plane, c_in])),
         norm2 = rmsnorm(c_out, eps = eps),
-        conv2 = conv_3d(c_out, c_out, 27, vdt, bias = dtype.f32, cache = state([2 * plane, c_out], dtype.bf16)),
-        shortcut = conv_3d(c_in, c_out, 1, vdt, bias = dtype.f32) if c_in != c_out else None,
+        conv2 = conv_3d(c_out, c_out, 27, bias = dtype.f32, cache = state([2 * plane, c_out])),
+        shortcut = conv_3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
 
     def forward(s, x, g):
@@ -230,14 +246,14 @@ def vae_resnet(c_in, c_out, plane, vdt):
 
     return module(s, forward)
 
-def vae_mid_attention(top, vdt):
+def vae_mid_attention(top):
     """Per-frame spatial self-attention inside the VAE mid block."""
     eps = 1e-12
     sm_scale = f32(1.0 / f32(sqrt(top)))
     s = struct(
         norm = rmsnorm(top, eps = eps),
-        qkv = linear(top, 3 * top, vdt, bias = True),
-        proj = linear(top, top, vdt, bias = True),
+        qkv = linear(top, 3 * top, bias = True),
+        proj = linear(top, top, bias = True),
     )
 
     def forward(s, x, g):
@@ -248,7 +264,7 @@ def vae_mid_attention(top, vdt):
 
     return module(s, forward)
 
-def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual, vdt):
+def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual):
     """VAE decoder upsampling stage with optional DupUp3D residual shortcut (Wan 2.2)."""
     if residual and up_flag:
         if temporal and c_in != c_out:
@@ -256,9 +272,9 @@ def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual, 
         if not temporal and c_in != 2 * c_out:
             fail("a (1, 2, 2) DupUp3D halves the width")
     s = struct(
-        resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane, vdt) for r in range(3)],
-        time_conv = conv_3d(c_out, 2 * c_out, 3, vdt, bias = dtype.f32, cache = state([2 * plane, c_out], dtype.bf16)) if (up_flag and temporal) else None,
-        resample = conv_3d(c_out, resample_out, 9, vdt, bias = dtype.f32) if up_flag else None,
+        resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane) for r in range(3)],
+        time_conv = conv_3d(c_out, 2 * c_out, 3, bias = dtype.f32, cache = state([2 * plane, c_out])) if (up_flag and temporal) else None,
+        resample = conv_3d(c_out, resample_out, 9, bias = dtype.f32) if up_flag else None,
     )
 
     def forward(s, x, g, first):
@@ -284,7 +300,7 @@ def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual, 
 
     return module(s, forward)
 
-def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, vdt):
+def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual):
     """VAE encoder downsampling stage with optional AvgDown3D residual shortcut (Wan 2.2)."""
     factor_t = 2 if temporal else 1
     factor_s = 2 if down_flag else 1
@@ -294,9 +310,9 @@ def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, vdt):
     factor = [factor_t, factor_s, factor_s]
     group = (c_in * volume // c_out) if residual else 1
     s = struct(
-        resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane, vdt) for r in range(2)],
-        resample = conv_3d(c_out, c_out, 9, vdt, bias = dtype.f32) if down_flag else None,
-        time_conv = conv_3d(c_out, c_out, 3, vdt, bias = dtype.f32, cache = state([plane // 4, c_out], dtype.bf16)) if (down_flag and temporal) else None,
+        resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane) for r in range(2)],
+        resample = conv_3d(c_out, c_out, 9, bias = dtype.f32) if down_flag else None,
+        time_conv = conv_3d(c_out, c_out, 3, bias = dtype.f32, cache = state([plane // 4, c_out])) if (down_flag and temporal) else None,
     )
 
     def forward(s, x, g, first):
@@ -317,10 +333,9 @@ def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, vdt):
 
     return module(s, forward)
 
-def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
+def vae_decoder(latents_mean, latents_std, residual, p0):
     """Causal 3D VAE decoder from standardized latents to RGB pixels, a frame
-    of at most `p0` latents; one wider than one fire seats read `tile`
-    latents a fire where given."""
+    of at most `p0` latents."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
     patch = 2 if residual else 1
@@ -335,7 +350,7 @@ def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
     up = []
     for i, (c_in, c_out, res_out) in enumerate(stages):
         up_flag = i != 3
-        up.append(vae_up_block(c_in, c_out, res_out, plane, up_flag, temporal_up[i], residual, vdt))
+        up.append(vae_up_block(c_in, c_out, res_out, plane, up_flag, temporal_up[i], residual))
         if up_flag:
             plane *= 4
     top = stages[0][0]
@@ -345,21 +360,21 @@ def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
     s = struct(
         denorm_bias = weight([z_ch], values = [f32(-mu / sd) for mu, sd in zip(latents_mean, latents_std)]),
         denorm_scale = weight([z_ch], values = [f32(sd) for sd in latents_std]),
-        post_quant = conv_3d(z_ch, z_ch, 1, vdt, bias = dtype.f32),
-        conv_in = conv_3d(z_ch, top, 27, vdt, bias = dtype.f32, cache = state([2 * p0, z_ch], dtype.bf16)),
-        mid_res0 = vae_resnet(top, top, p0, vdt),
-        mid_attn = vae_mid_attention(top, vdt),
-        mid_res1 = vae_resnet(top, top, p0, vdt),
+        post_quant = conv_3d(z_ch, z_ch, 1, bias = dtype.f32),
+        conv_in = conv_3d(z_ch, top, 27, bias = dtype.f32, cache = state([2 * p0, z_ch])),
+        mid_res0 = vae_resnet(top, top, p0),
+        mid_attn = vae_mid_attention(top),
+        mid_res1 = vae_resnet(top, top, p0),
         up = up,
         norm_out = rmsnorm(last, eps = eps),
-        conv_out = conv_3d(last, pix_ch, 27, vdt, bias = dtype.f32, cache = state([2 * plane, last], dtype.bf16)),
+        conv_out = conv_3d(last, pix_ch, 27, bias = dtype.f32, cache = state([2 * plane, last])),
     )
 
     def forward(s, arm, first):
         g0 = arm.grid()
         # A fire decodes one latent frame, which the frame caches hold at
         # most `p0` latents of.
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = most(p0, tile = tile) if tile != None else most(p0)))
+        z = arm.input("latents", "voxel", z_ch, rows = most(p0))
         z = standardize(z, s.denorm_bias, s.denorm_scale)
         z, g = s.post_quant(z, g0, shape1)
         x, _ = s.conv_in(z, g, shape3)
@@ -381,7 +396,7 @@ def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
 
     return module(s, forward)
 
-def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
+def vae_encoder(latents_mean, latents_std, residual, p0):
     """Causal 3D VAE encoder from RGB pixels to standardized latents."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
@@ -394,21 +409,21 @@ def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
     down = []
     for i in range(4):
         down_flag = i != 3
-        down.append(vae_down_block(dims[i], dims[i + 1], plane, down_flag, temporal_down[i], residual, vdt))
+        down.append(vae_down_block(dims[i], dims[i + 1], plane, down_flag, temporal_down[i], residual))
         if down_flag:
             plane //= 4
     top = dims[4]
     shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
-        conv_in = conv_3d(pix_ch, dims[0], 27, vdt, bias = dtype.f32, cache = state([2 * 64 * p0, pix_ch], dtype.bf16)),
+        conv_in = conv_3d(pix_ch, dims[0], 27, bias = dtype.f32, cache = state([2 * 64 * p0, pix_ch])),
         down = down,
-        mid_res0 = vae_resnet(top, top, plane, vdt),
-        mid_attn = vae_mid_attention(top, vdt),
-        mid_res1 = vae_resnet(top, top, plane, vdt),
+        mid_res0 = vae_resnet(top, top, plane),
+        mid_attn = vae_mid_attention(top),
+        mid_res1 = vae_resnet(top, top, plane),
         norm_out = rmsnorm(top, eps = eps),
-        conv_out = conv_3d(top, 2 * z_ch, 27, vdt, bias = dtype.f32, cache = state([2 * plane, top], dtype.bf16)),
-        quant = conv_3d(2 * z_ch, z_ch, 1, vdt, bias = dtype.f32),
+        conv_out = conv_3d(top, 2 * z_ch, 27, bias = dtype.f32, cache = state([2 * plane, top])),
+        quant = conv_3d(2 * z_ch, z_ch, 1, bias = dtype.f32),
         norm_bias = weight([z_ch], values = [f32(mu) for mu in latents_mean]),
         norm_scale = weight([z_ch], values = [f32(1.0 / sd) for sd in latents_std]),
     )
@@ -418,7 +433,7 @@ def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
         # A fire encodes the frames of one latent frame, the temporal
         # compression's four at most, each of the `64 * p0` pixels (after
         # unshuffling) its frame cache holds.
-        px = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(4 * 64 * p0 * patch * patch))
+        px = arm.input("pixels", "voxel", rgb, rows = most(4 * 64 * p0 * patch * patch))
         x, g = ops.conv.pixel_unshuffle(px, g0, [1, patch, patch]) if patch > 1 else (px, g0)
         x, g = s.conv_in(x, g, shape3)
 
@@ -438,7 +453,7 @@ def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
 
     return module(s, forward)
 
-def vae(c, vdt):
+def vae(c):
     """Wan 2.1/2.2 causal 3D VAE: streaming chunked decode and encode passes."""
     residual = c.spatial_compression == 16
     # The latent's per-channel statistics the VAE's diffusers config states and
@@ -471,8 +486,8 @@ def vae(c, vdt):
     # (`c.largest` pixels): what its frame caches hold and a fire of it reads.
     p0 = c.largest // (c.spatial_compression * c.spatial_compression)
     s = struct(
-        dec = vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = (c.vae_tile // 8) * (c.vae_tile // 8) if hasattr(c, "vae_tile") else None),
-        enc = vae_encoder(vdt, latents_mean, latents_std, residual, p0),
+        dec = vae_decoder(latents_mean, latents_std, residual, p0),
+        enc = vae_encoder(latents_mean, latents_std, residual, p0),
     )
 
     def forward(s, decode_arm, encode_arm):
@@ -509,7 +524,7 @@ def wan2(c):
         dit = denoiser(c),
         dit2 = denoiser(c) if two_experts(c) else None,
         te = text_encoder(),
-        vae = vae(c, dtype.bf16),
+        vae = vae(c),
         tokenizer = UMT5_TOKENIZER,
     )
 
@@ -539,48 +554,50 @@ def wan2(c):
         # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
         # beside the unconditional where `guidance` is past 1)
         "guidance": "cfg",
-        # What the release's pipeline exports a clip at.
-        "fps": 16,
+        # What the release exports a clip at.
+        "fps": c.fps,
     }
-    if hasattr(c, "vae_tile"):
-        # Its release's tiled decode, past what one fire seats.
-        latent["decode_tile"] = {
-            "pixels": c.vae_tile,
-            "stride": c.vae_tile_stride,
-            "blend": c.vae_tile_blend,
-            "source": c.vae_tile_source,
-        }
-    # Imported to a target, the blocks' self- and cross-attention projections
-    # and feed-forwards are held at it; the patch, timestep, caption and
-    # output projections, the modulation tables, the UMT5 text encoder and
-    # the VAE stay wide. Wan publishes no quantized export of its own: the set
-    # is ours, the usual one. Quantized blocks seat either size on a 46 GB
-    # card with the encoder wide.
-    def precisions(target):
-        return {"proj": compute(target)}
-
+    if getattr(c, "opens", False):
+        # (its card draws a clip of no size at 480P's pixels in the picture's
+        # shape, the picture stretched onto it)
+        latent["opening"] = {"input": "opening", "fit": "stretch", "shape": True}
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
             # pipelines/wan/pipeline_wan.py:404, :173-181), masks its pads in
             # its encoder (:183-186), drops their rows (:188) and reads zero rows past them to 512 (:189-191),
             # as its `context` rows do: no pad token's row.
-            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            # It cleans the prompt, and the negative, first
+            # (Wan-Video/Wan2.2@1ea34ff4 wan/modules/tokenizers.py:12-21,
+            # :76-77, `clean='whitespace'` at wan/modules/t5.py:504).
+            "text": {
+                "reading": "text",
+                "clean": ["ftfy", "unescape", "spaces", "strip"],
+                "max_tokens": 512,
+                "cut": "end",
+                "pad": "none",
+            },
             # The largest frame it serves, in pixels, of a clip of any
             # count of frames, and the documentation that states it.
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source, "enforced": True},
+            # The sizes it was made for, where another is drawn worse.
+            "made_for": getattr(c, "made_for", None),
             "latent": latent,
             # Its size's release's defaults (`c.sampling`), and its
             # scheduler's solver (UniPCMultistepScheduler: `solver_order`,
             # `solver_type`, `lower_order_final`; its flow sigmas are the
             # `schedule` reading's).
             "sampling": stated_sampling(c) | {
+                "negative_prompt": NEGATIVE_PROMPT,
                 "solver": {"kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": True},
+                # (a clip drawn over another is noised to 0.8 of the steps where
+                # its request names no `strength`, as diffusers'
+                # WanVideoToVideoPipeline draws)
+                "from_clip": {"strength": 0.8, "steps": "down"},
             },
         }),
     )
@@ -589,18 +606,37 @@ def wan2(c):
 # The side of the square of latents one token covers.
 PATCH = 2
 
+# The fewest frames a clip naming none is cut to, about a second: ours, not a
+# release's, four latent frames past the first.
+LEAST_FRAMES = 17
+
+# What a clip is guided away from where its request names no
+# `negative_prompt`: the release's own code puts it in, for every size and for
+# a clip from a picture too (`sample_neg_prompt`, Wan-Video/Wan2.1@9737cba9 and
+# Wan-Video/Wan2.2@1ea34ff4 wan/configs/shared_config.py:19; Wan2.1
+# wan/text2video.py:168-169, Wan2.2 wan/text2video.py:261-262 and
+# wan/textimage2video.py:293-294, 496-497). Theirs puts it in for an empty one
+# too; here an empty one is none. The release draws no clip over another; one
+# is guided away from the same.
+NEGATIVE_PROMPT = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+
 SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
         # What a request naming none of it is sampled at: its pipeline's
-        # defaults (diffusers v0.43.0 pipelines/wan/pipeline_wan.py:391-392),
-        # its card's guidance (Wan-AI/Wan2.1-T2V-1.3B-Diffusers README.md:188).
-        sampling = {"steps": 50, "guidance": 5.0},
+        # defaults (diffusers v0.43.0 pipelines/wan/pipeline_wan.py:391-392;
+        # its size and frames, diffusers@64e6f041 the same file:388-390, the
+        # frames Wan-Video/Wan2.1@9737cba9 generate.py:84-85 too), its card's
+        # guidance (Wan-AI/Wan2.1-T2V-1.3B-Diffusers README.md:188).
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 832, "height": 480}, "frames": 81, "least_frames": LEAST_FRAMES},
         # Its largest frame, 832x480: its release serves only 480P
         # (480*832, 832*480), of any 4n+1 frames.
         largest = 832 * 480,
         largest_source = "Wan-Video/Wan2.1@9737cba9 generate.py:94-96 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:45-53 (t2v-1.3B: 480*832, 832*480); --frame_num any 4n+1, 81 by default (Wan2.1@9737cba9 generate.py:84-85,117-121)",
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.1@9737cba9 wan/configs/shared_config.py:18, `sample_fps`).
+        fps = 16,
         layers = 24,
         vocab = 256384,
         dim = 1536,
@@ -613,15 +649,6 @@ SIZES = {
         freq_dim = 256,
         shift = 3.0,
         spatial_compression = 8,
-        # Its release's tiled decode (its VAE, AutoencoderKLWan): 256-pixel
-        # tiles 192 apart, each blended over the 64 they overlap into the
-        # tiles above and left of it, then cropped to 192 (diffusers 0.43.0
-        # models/autoencoders/autoencoder_kl_wan.py:1080-1085, :1367-1368,
-        # :1400).
-        vae_tile = 256,
-        vae_tile_stride = 192,
-        vae_tile_blend = 256 - 192,
-        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_wan.py:1080-1085,1367-1368,1400 (AutoencoderKLWan.tiled_decode)",
     ),
     # Wan 2.2 T2V-A14B: two 14B Wan video DiTs over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE. The high-noise expert (`transformer`) denoises the steps
@@ -633,12 +660,18 @@ SIZES = {
         # at 3.0 (Wan-AI/Wan2.2-T2V-A14B-Diffusers@5be7df96 README.md:192-194,
         # `guidance_scale`, `guidance_scale_2`); a request's one `guidance`
         # guides both, as its pipeline's `guidance_scale_2` unset does
-        # (pipeline_wan.py:517-518).
-        sampling = {"steps": 40, "guidance": [4.0, 3.0]},
+        # (pipeline_wan.py:517-518). Its 81 frames are its config's
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/shared_config.py:20); its size
+        # is the smaller its release lists (wan/configs/__init__.py:44, 480P),
+        # not the 1280*720 it defaults to (generate.py:118).
+        sampling = {"steps": 40, "guidance": [4.0, 3.0], "size": {"width": 832, "height": 480}, "frames": 81, "least_frames": LEAST_FRAMES},
         # Its largest frame, 1280x720: its release serves 480P and 720P
         # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
         largest = 1280 * 720,
         largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (t2v-A14B: 720*1280, 1280*720, 480*832, 832*480); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/shared_config.py:18, `sample_fps`).
+        fps = 16,
         layers = 24,
         vocab = 256384,
         dim = 5120,
@@ -653,26 +686,58 @@ SIZES = {
         experts = 2,
         boundary = 0.875,
         spatial_compression = 8,
-        # Its release's tiled decode (its VAE, AutoencoderKLWan): 256-pixel
-        # tiles 192 apart, each blended over the 64 they overlap into the
-        # tiles above and left of it, then cropped to 192 (diffusers 0.43.0
-        # models/autoencoders/autoencoder_kl_wan.py:1080-1085, :1367-1368,
-        # :1400).
-        vae_tile = 256,
-        vae_tile_stride = 192,
-        vae_tile_blend = 256 - 192,
-        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_wan.py:1080-1085,1367-1368,1400 (AutoencoderKLWan.tiled_decode)",
+    ),
+    # Wan 2.2 I2V-A14B: T2V-A14B's two experts, each reading beside the latents
+    # the picture its clip opens on.
+    "i2v_a14b": struct(
+        opens = True,
+        # Its config's steps and guidance (Wan-Video/Wan2.2
+        # wan/configs/wan_i2v_A14B.py: 40, 3.5 for each expert), at 480P's
+        # pixels.
+        sampling = {"steps": 40, "guidance": [3.5, 3.5], "size": {"width": 832, "height": 480}, "frames": 81, "least_frames": LEAST_FRAMES},
+        largest = 1280 * 720,
+        largest_source = "Wan-Video/Wan2.2@1ea34ff4 wan/configs/__init__.py:43-50 (i2v-A14B: 720*1280, 1280*720, 480*832, 832*480), an area its picture's shape is drawn at",
+        fps = 16,
+        layers = 24,
+        vocab = 256384,
+        dim = 5120,
+        heads = 40,
+        head_dim = 128,
+        ffn = 13824,
+        dit_layers = 40,
+        channels = 16,
+        text_dim = 4096,
+        freq_dim = 256,
+        # (Wan-AI/Wan2.2-I2V-A14B-Diffusers@596658fd: `flow_shift` 3,
+        # `boundary_ratio` 0.9)
+        shift = 3.0,
+        experts = 2,
+        boundary = 0.9,
+        spatial_compression = 8,
     ),
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
     "ti2v_5b": struct(
         # What a request naming none of it is sampled at: its pipeline's
-        # defaults, its card's (Wan-AI/Wan2.2-TI2V-5B-Diffusers README.md:169-170).
-        sampling = {"steps": 50, "guidance": 5.0},
+        # defaults, its card's (Wan-AI/Wan2.2-TI2V-5B-Diffusers README.md:169-170);
+        # its config's 121 frames (Wan-Video/Wan2.2@1ea34ff4
+        # wan/configs/wan_ti2v_5B.py:36) at the wide one of its two sizes
+        # (wan/configs/__init__.py:46).
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1280, "height": 704}, "frames": 121, "least_frames": LEAST_FRAMES},
         # Its largest frame, 1280x704: its release serves only 704*1280 and
         # 1280*704, of any 4n+1 frames.
         largest = 1280 * 704,
         largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (ti2v-5B: 704*1280, 1280*704); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
+        # Its two sizes are those it was made for: a clip of 640x352 is drawn
+        # with streaks and patches of colour, whatever its length.
+        made_for = {
+            "pixels": 1280 * 704,
+            "sizes": [{"width": 1280, "height": 704}, {"width": 704, "height": 1280}],
+            "source": "Wan-Video/Wan2.2@1ea34ff4 wan/configs/__init__.py:43-50 (ti2v-5B: 704*1280, 1280*704)",
+        },
+        # The frames a second its release writes a clip at
+        # (Wan-Video/Wan2.2@1ea34ff4 wan/configs/wan_ti2v_5B.py:32, `sample_fps`).
+        fps = 24,
         layers = 24,
         vocab = 256384,
         dim = 3072,
@@ -692,7 +757,7 @@ SIZES = {
 # prompt as written); the model publishes it in its meta.
 def config(size = "t2v_1p3b", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Wan", SIZES, size, overrides = overrides, format = "plain")
 

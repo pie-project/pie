@@ -56,8 +56,7 @@ struct SplitParams {
 
 /// The rows a scorer landed in `scores` ranked with each row's keys over a
 /// cluster of CTAs held in their shared memory (`index_select_split`):
-/// `Ok(false)` where the ranking is not the radix select's
-/// (`kernel.sdpa.index_radix` off), the fire has more rows than
+/// `Ok(false)` where the fire has more rows than
 /// `kernel.sdpa.index_split_until`, its rows are narrower than
 /// `SPLIT_FROM`, or a row's keys outgrow the widest cluster's memory, and
 /// the caller ranks a block a row.
@@ -75,7 +74,7 @@ pub(super) fn ranked_split(
 ) -> Result<bool, Error> {
     const OP: &str = "attn.index_topk";
     let rows = selection.rows;
-    if !ctx.tuning().index_radix() || rows > ctx.tuning().index_split_until() || rows == 0 {
+    if rows > ctx.tuning().index_split_until() || rows == 0 {
         return Ok(false);
     }
     let stride = score_stride.unsigned_abs();

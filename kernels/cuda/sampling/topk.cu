@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::sampling {
 
@@ -25,16 +26,16 @@ __device__ __forceinline__ void warp_best(float& v, unsigned& i)
 }
 
 template <class T>
-__global__ void argmax(
+__device__ __forceinline__ void argmax_row(
+    const Live live,
     const T* __restrict__ x,
     int* __restrict__ y,
     int width,
     int depth,
-    int column,
-    const u32* __restrict__ win)
+    int column)
 {
     const unsigned row = blockIdx.x;
-    if (win != nullptr && row >= win[0]) return;
+    if (live.past(row)) return;
     const T* src = x + static_cast<size_t>(row) * static_cast<size_t>(width);
 
     float best = neg_inf();
@@ -90,19 +91,31 @@ __global__ void argmax(
     }
 }
 
+template <class T>
+__global__ void argmax(
+    const T* __restrict__ x,
+    int* __restrict__ y,
+    int width,
+    int depth,
+    int column,
+    FireWindow win)
+{
+    windowed<&argmax_row<T>>(win, by_rows(x, width), by_rows(y, depth), width, depth, column);
+}
+
 constexpr unsigned TOPK_THREADS = 128;
 constexpr unsigned TOPK_WARPS = TOPK_THREADS / 32;
 
 template <class T, int K>
-__global__ void __launch_bounds__(TOPK_THREADS) topk(
+__device__ __forceinline__ void topk_row(
+    const Live live,
     const T* __restrict__ x,
     float* __restrict__ values,
     int* __restrict__ indices,
-    int width,
-    const u32* __restrict__ win)
+    int width)
 {
     const unsigned row = blockIdx.x;
-    if (win != nullptr && row >= win[0]) return;
+    if (live.past(row)) return;
     const unsigned lid = threadIdx.x;
     const T* src = x + static_cast<size_t>(row) * static_cast<size_t>(width);
 
@@ -182,6 +195,17 @@ __global__ void __launch_bounds__(TOPK_THREADS) topk(
             ++head;
         }
     }
+}
+
+template <class T, int K>
+__global__ void __launch_bounds__(TOPK_THREADS) topk(
+    const T* __restrict__ x,
+    float* __restrict__ values,
+    int* __restrict__ indices,
+    int width,
+    FireWindow win)
+{
+    windowed<&topk_row<T, K>>(win, by_rows(x, width), by_rows(values, K), by_rows(indices, K), width);
 }
 
 }

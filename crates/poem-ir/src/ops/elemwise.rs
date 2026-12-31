@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -9,6 +10,49 @@ pub struct Yarn {
     pub beta_fast: f32,
     pub beta_slow: f32,
     pub original_max_position: u32,
+    /// Whether the ramp's ends are rounded out to whole pairs, as most
+    /// releases have it.
+    pub truncate: bool,
+}
+
+impl Yarn {
+    /// The pairs the ramp runs between, of `dim` turned dims at `theta`: up
+    /// to the first a pair keeps its frequency, from the second it is
+    /// divided by the factor. What every engine turns by.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn ramp(&self, dim: u32, theta: f32) -> (f32, f32) {
+        let (low, high) = yarn_ramp(
+            [f64::from(self.beta_fast), f64::from(self.beta_slow)],
+            f64::from(self.original_max_position),
+            f64::from(dim),
+            f64::from(theta),
+            self.truncate,
+        );
+        (low as f32, high as f32)
+    }
+}
+
+/// The pairs, of `dim` turned dims at `theta`, that turn `turns` times (the
+/// more first) over `original` positions, within the pairs there are:
+/// rounded out to whole ones where the release `truncate`s them.
+#[must_use]
+pub fn yarn_ramp(
+    turns: [f64; 2],
+    original: f64,
+    dim: f64,
+    theta: f64,
+    truncate: bool,
+) -> (f64, f64) {
+    let [low, high] = turns
+        .map(|turns| dim * (original / (turns * core::f64::consts::TAU)).ln() / (2.0 * theta.ln()));
+    let (low, high) = if truncate {
+        (low.floor(), high.ceil())
+    } else {
+        (low, high)
+    };
+    let low = low.max(0.0);
+    (low, high.min(dim - 1.0).max(low))
 }
 
 /// A rotation's frequencies stated outright (a `rope_scaling` the model
@@ -162,17 +206,45 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
-    /// Floor atom: unpack `bits`-wide packed lanes (`1`, `2`, `4`, or `8`) from
-    /// each `U8`/`U32` word of `x` into `y` (`I32` or `F32`), sign-extending
-    /// when `signed` is true.
-    BitUnpack {
-        #[input]
-        x: ValueId,
-        bits: u8,
-        signed: bool,
-        #[output]
-        y: ValueId,
-    },
+}
+
+impl Elemwise {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Unrowed};
+        match self {
+            Elemwise::Rope {
+                q, k, positions, ..
+            } => {
+                list(sink, Own, [*q, *positions]);
+                list(sink, Own, *k);
+            }
+            Elemwise::RelativeBucketBias { embedding, .. } => list(sink, Unrowed, [*embedding]),
+            Elemwise::Binary { x, y, .. } => list(sink, Own, [*x, *y]),
+            Elemwise::RopeAxes { x, positions, .. } => list(sink, Own, [*x, *positions]),
+            Elemwise::Unary { x, .. } | Elemwise::Cast { x, .. } | Elemwise::Reduce { x, .. } => {
+                list(sink, Own, [*x])
+            }
+            Elemwise::Select { cond, a, b, .. } => list(sink, Own, [*cond, *a, *b]),
+            // Only how many rows there are, no row's values.
+            Elemwise::Fill { like, .. } | Elemwise::Iota { like, .. } => {
+                list(sink, Unrowed, [*like]);
+            }
+            Elemwise::Peer { x, at, .. } => list(sink, Own, [*x, *at]),
+        }
+    }
+
+    /// The output, and the inputs of whose elements each of its own reads the
+    /// one in its place alone (where they have its shape): every engine's
+    /// kernels read it before they write there, so the output may take such
+    /// an input's bytes. `None` for an op no engine is held to that of.
+    pub(super) fn over(&self) -> Option<(ValueId, Vec<ValueId>)> {
+        match self {
+            Elemwise::Unary { x, y, .. } | Elemwise::Cast { x, y } => Some((*y, vec![*x])),
+            Elemwise::Binary { x, y, z, .. } => Some((*z, vec![*x, *y])),
+            _ => None,
+        }
+    }
 }
 
 /// What an [`Elemwise::Binary`] computes.
@@ -274,7 +346,8 @@ pub enum Turn {
         interleaved: bool,
     },
     /// Multimodal: a `(t, h, w)` position a row, `sections` naming which
-    /// pairs of the first `rotary_dim` turn by which axis.
+    /// pairs of the first `rotary_dim` turn by which axis, pair `i` being
+    /// `(i, i + rotary_dim/2)` but where `form` says otherwise.
     Mrope {
         sections: [u32; 3],
         form: MropeForm,
@@ -303,13 +376,45 @@ pub enum GateActivation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MropeForm {
+    /// The head's own frequencies, the axes taking turns: pair `i` turns at
+    /// `theta^(-2i / rotary_dim)`, by the row where `i % 3` is 1 and `i` is
+    /// under `3 s1`, by the column where it is 2 and `i` under `3 s2`, by
+    /// time elsewhere (Qwen3-VL's `apply_interleaved_mrope`).
     Interleaved,
+    /// Contiguous sections, the frequencies starting over in each: pair `j`
+    /// of a section of `s` turns at `theta^(-j / s)` (the axial turn of
+    /// Qwen2-VL's vision tower).
     Blocked,
+    /// `Blocked`'s frequencies, each section a run of `2 s` columns of its
+    /// own whose pair `j` is `(j, j + s)` within it, not across the head
+    /// (Gemma 4's vision tower, `apply_multidimensional_rope`).
     Split,
     /// Contiguous sections at the head's own frequencies: pair `i` turns
     /// at `theta^(-2i / rotary_dim)` by the temporal position for the first
     /// `s0` pairs, the row's for the next `s1`, the column's for the next
-    /// `s2` (Qwen2-VL's text `mrope_section`). `Blocked` restarts the
-    /// frequencies in each section, as an axial vision turn does.
+    /// `s2` (Qwen2-VL's text `mrope_section`).
     Sections,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gpt-oss's ramp (heads of 64 at 150000, 4096 positions) runs between the
+    /// pairs its release states, not the whole ones about them: rounded, its
+    /// logits stood 5e-2 off the release's.
+    #[test]
+    fn a_ramp_ends_where_its_release_states() {
+        let yarn = |truncate| Yarn {
+            factor: 32.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            original_max_position: 4096,
+            truncate,
+        };
+        let (low, high) = yarn(false).ramp(64, 150_000.0);
+        assert!((low - 8.092_779).abs() < 1e-5, "{low}");
+        assert!((high - 17.398_024).abs() < 1e-5, "{high}");
+        assert_eq!(yarn(true).ramp(64, 150_000.0), (8.0, 18.0));
+    }
 }

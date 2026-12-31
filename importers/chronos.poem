@@ -2,7 +2,7 @@
 # `models/chronos.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_wb", "told")
+load("./lib/codec.poem", "read_wb", "shared_table")
 
 def read_res_b(b, blk, stem):
     read_wb(b, blk.hidden_layer, stem + ".hidden_layer")
@@ -13,7 +13,7 @@ def read_hf(b, s):
     """Amazon's `ChronosBoltModelForForecasting`: `shared`,
     `input_patch_embedding`, `encoder.block.{l}`, `decoder.block.{l}`,
     `output_patch_embedding`."""
-    b.read(s.shared, "shared.weight")
+    b.read(s.shared, shared_table(""))
     read_res_b(b, s.encoder.input_patch, "input_patch_embedding")
     b.read(s.encoder.rel_bias, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
     for l, w in enumerate(s.encoder.layers):
@@ -46,12 +46,11 @@ def read_hf(b, s):
     b.read(s.decoder.final_norm.w, "decoder.final_layer_norm.weight")
     read_res_b(b, s.decoder.output_patch, "output_patch_embedding")
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     """Amazon's `ChronosBoltModelForForecasting` checkpoint."""
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("input_patch_embedding.hidden_layer.weight")
                 and has("output_patch_embedding.output_layer.weight")

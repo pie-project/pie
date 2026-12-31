@@ -84,6 +84,58 @@ pub struct Plan {
     /// The routed banks the weight cache takes, which `device_bytes` never
     /// counted: their experts lie in the pool, not on the weight tier.
     pooled: BTreeSet<usize>,
+    /// How many hashed tables, the widest first, lie off the device
+    /// ([`Plan::leave_tables`]).
+    tables_off: usize,
+    /// The fires are fitted as if the weight cache held nothing for the
+    /// load's life ([`Plan::stream_cached`]).
+    streams: bool,
+}
+
+/// A hashed n-gram table and its companions: their params, and the bytes they
+/// take of the tier that holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedTable {
+    pub param: usize,
+    pub planes: Vec<usize>,
+    pub bytes: u64,
+}
+
+impl HashedTable {
+    /// The widest target an import may state that lays the plain table `param`
+    /// in no more than `most` bytes, else the narrowest, and its bytes; `None`
+    /// where the release stores it in codes.
+    #[must_use]
+    pub fn smaller(param: &poem_ir::Param, most: u64) -> Option<(&'static str, u64)> {
+        // (a release's own codes are kept as they are by an import to a target)
+        let plain = poem::compute_dtype(param.dtype) == Some(param.dtype);
+        let (true, [rows, width]) = (plain, &param.shape[..]) else {
+            return None;
+        };
+        // (codes, and a bf16 scale and bias a group of them)
+        let forms: Vec<(&'static str, u64)> = [("u8g64", 8, 64), ("u4g32", 4, 32)]
+            .into_iter()
+            .filter(|(_, _, group)| width.is_multiple_of(*group))
+            .map(|(target, bits, group)| (target, rows * (width * bits / 8 + width / group * 4)))
+            .collect();
+        (forms.iter().find(|(_, bytes)| *bytes <= most))
+            .or(forms.last())
+            .copied()
+    }
+}
+
+/// The hashed tables of `bytes` (the widest first) that leave the device: the
+/// fewest whose going lets the `weights` they are among lie in `room`, or all.
+#[must_use]
+pub fn tables_past(bytes: &[u64], weights: u64, room: u64) -> usize {
+    let mut left = weights;
+    for (off, table) in bytes.iter().enumerate() {
+        if left <= room {
+            return off;
+        }
+        left = left.saturating_sub(*table);
+    }
+    bytes.len()
 }
 
 #[derive(Debug, Clone)]
@@ -215,7 +267,8 @@ impl Plan {
     /// ([`Ranking::caching`]) are the pool's, not the weight tier's; the
     /// planes a weight cache streams are moved off the device after
     /// ([`Plan::host_rows`], [`Plan::host_experts`], [`Plan::file_weights`]),
-    /// as are the planes the package declares host ([`Plan::host_declared`]).
+    /// as are the hashed tables the card has no room for
+    /// ([`Plan::host_hashed`]).
     #[must_use]
     pub fn cut(ranking: &Ranking) -> Plan {
         let pooled: BTreeSet<usize> = ranking.cached.iter().map(|(param, _)| *param).collect();
@@ -227,37 +280,67 @@ impl Plan {
         }
     }
 
-    /// Moves every plane the trace declares `ParamPlacement::Host` that this
-    /// plan still seats on the device to the pinned host tier (served through
-    /// its mapped device address), and returns the device bytes it freed.
-    pub fn host_declared(&mut self, trace: &Trace) -> Result<u64> {
+    /// The hashed n-gram tables of `trace` (declared `ParamPlacement::Host`:
+    /// read a few rows a token) this plan seats on the device, each with its
+    /// companions, the widest first.
+    pub fn hashed_tables(&self, trace: &Trace) -> Result<Vec<HashedTable>> {
         let bytes = crate::weights::plane_bytes(trace)?;
-        let mut freed = 0u64;
-        for (at, param) in trace.params.iter().enumerate() {
-            if param.placement != poem_ir::ParamPlacement::Host || self.streamed_whole(at) {
-                continue;
-            }
-            let reserved = bytes[at].next_multiple_of(crate::weights::ALIGN);
-            self.groups.push(GroupPlan {
-                param: at,
-                name: param.name.clone(),
-                planes: vec![GroupPlane {
+        let lead = poem_ir::residency::leads(trace);
+        let mut tables: Vec<HashedTable> = (0..trace.params.len())
+            .filter(|&at| {
+                trace.params[at].placement == poem_ir::ParamPlacement::Host
+                    && !self.streamed_whole(at)
+            })
+            .map(|at| {
+                let planes: Vec<usize> = (at..lead.len()).filter(|&p| lead[p] == at).collect();
+                HashedTable {
                     param: at,
-                    bytes: bytes[at],
-                    reserved,
-                }],
-                bytes: reserved,
-                held: Held::Pinned,
-            });
-            self.pinned_of.insert(at);
-            // A bank the weight cache takes was never counted on the device.
-            if !self.pooled.contains(&at) {
-                self.device_bytes = self.device_bytes.saturating_sub(reserved);
-            }
-            self.host_bytes += reserved;
-            freed += reserved;
+                    bytes: planes
+                        .iter()
+                        .map(|&p| bytes[p].next_multiple_of(crate::weights::ALIGN))
+                        .sum(),
+                    planes,
+                }
+            })
+            .collect();
+        tables.sort_by_key(|table| std::cmp::Reverse(table.bytes));
+        Ok(tables)
+    }
+
+    /// Leaves the `count` widest of [`Plan::hashed_tables`] off the device
+    /// when the load lays its weights out ([`Plan::host_hashed`]).
+    pub const fn leave_tables(&mut self, count: usize) {
+        self.tables_off = count;
+    }
+
+    /// Fits the fires in the room the weight cache's planes would be held
+    /// in: they are held in what is left, or stream.
+    pub const fn stream_cached(&mut self) {
+        self.streams = true;
+    }
+
+    /// Whether the fires are fitted so ([`Plan::stream_cached`]).
+    #[must_use]
+    pub const fn streams_cached(&self) -> bool {
+        self.streams
+    }
+
+    /// How many hashed tables this plan leaves off the device.
+    #[must_use]
+    pub const fn tables_left(&self) -> usize {
+        self.tables_off
+    }
+
+    /// Moves the hashed tables this plan leaves off the device
+    /// ([`Plan::leave_tables`]) to the pinned host tier, each read where it
+    /// lies through its mapped device address; returns them.
+    pub fn host_hashed(&mut self, trace: &Trace) -> Result<Vec<HashedTable>> {
+        let mut tables = self.hashed_tables(trace)?;
+        tables.truncate(self.tables_off);
+        for table in &tables {
+            self.host_rows(trace, &table.planes)?;
         }
-        Ok(freed)
+        Ok(tables)
     }
 
     /// Moves the planes `params` (the tables the weight cache streams by
@@ -324,9 +407,10 @@ impl Plan {
     /// serving file's mapping, neither on the device nor pinned. `experts`
     /// are the routed banks among them ([`Plan::cached_experts`]).
     ///
-    /// Not `in_place`, the runtime holds them whole in the pool for the
-    /// load's life: each is copied into its pool slots once, at the first
-    /// weight residency, and never read where it lies. `in_place`, a
+    /// Not `in_place`, the runtime is to hold them whole in the pool for the
+    /// load's life, each copied into its slots before the first fire; where
+    /// the pool turns out not to hold them, a fire reads a pinned copy, or
+    /// the mapping itself (`Shell::preseat_weights`). `in_place`, a
     /// deployment that streams reads a miss out of the mapping, which needs
     /// a device that faults mapped pages in ([`pageable_access`]).
     ///
@@ -739,36 +823,52 @@ impl Tier {
                 });
             }
         }
-        if !mapped.is_empty() {
-            let bytes: u64 = plan.mapped_layout().iter().map(|plane| plane.2).sum();
-            let groups = plan
-                .groups()
-                .iter()
-                .filter(|group| group.held == Held::Mapped)
-                .count();
-            let filed = mapped
-                .iter()
-                .filter(|plane| plan.filed(plane.param))
-                .count();
-            tracing::info!(
-                "the MAPPED tier holds {groups} group(s), {} plane(s), {bytes} \
-                 byte(s) left in {}: {filed} plane(s) the pool will hold, copied into their \
-                 slots at the first weight residency and never read where they lie; the \
-                 rest read in place, a GPU touch faulting the page in over HMM",
-                mapped.len(),
-                source.as_ref().map_or_else(
-                    || "<no artifact>".to_string(),
-                    |artifact| artifact.path().display().to_string()
-                ),
-            );
-        }
-        Ok(Tier {
+        let tier = Tier {
             plan,
             host,
             wholes,
             source,
             mapped,
-        })
+        };
+        // Where the planes the pool is to hold are served from is settled
+        // once it is fitted, and said then (`Shell::preseat_weights`).
+        if !tier.mapped.is_empty() && !tier.plan.files() {
+            tier.say_mapped("");
+        }
+        Ok(tier)
+    }
+
+    /// Logs what lies in the serving file, `filed` saying where the planes
+    /// left there for the pool are served from.
+    pub fn say_mapped(&self, filed: &str) {
+        let planes = self.plan.mapped_layout();
+        let bytes: u64 = planes.iter().map(|plane| plane.2).sum();
+        let groups = (self.plan.groups().iter())
+            .filter(|group| group.held == Held::Mapped)
+            .count();
+        let pool = (self.mapped.iter())
+            .filter(|plane| self.plan.filed(plane.param))
+            .count();
+        let source = self.source.as_ref().map_or_else(
+            || "<no artifact>".to_string(),
+            |artifact| artifact.path().display().to_string(),
+        );
+        let here = self.mapped.len() - pool;
+        let mut lies = Vec::new();
+        if pool > 0 {
+            lies.push(format!("{pool} plane(s) {filed}"));
+        }
+        if here > 0 {
+            lies.push(format!(
+                "{here} plane(s) read in place, a GPU touch faulting the page in over HMM"
+            ));
+        }
+        tracing::info!(
+            "the MAPPED tier holds {groups} group(s), {} plane(s), {bytes} byte(s) left in \
+             {source}: {}",
+            self.mapped.len(),
+            lies.join("; "),
+        );
     }
 
     /// What checks the planes left in the file as they are copied out.
@@ -878,7 +978,7 @@ mod tests {
     #[test]
     fn experts_every_case() {
         a_packed_bank_the_plan_pairs_no_scales_with_is_refused_by_name();
-        a_host_declared_table_leaves_the_device_and_nothing_else_does();
+        the_widest_hashed_tables_leave_the_device_with_their_scales();
         the_serving_order_names_every_plane_once_routed_banks_last();
     }
 
@@ -914,49 +1014,61 @@ mod tests {
         );
     }
 
-    fn a_host_declared_table_leaves_the_device_and_nothing_else_does() {
-        let trace = poem_compiler::catalog::deployment(
-            "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16",
-        )
-        .expect("the catalog ships the deployment")
-        .trace(Platform::Cuda);
-        let at = |name: &str| {
-            trace
-                .params
-                .iter()
-                .position(|param| param.name == name)
-                .unwrap_or_else(|| panic!("the trace declares `{name}`"))
+    fn the_widest_hashed_tables_leave_the_device_with_their_scales() {
+        // Qwen 4's one table, coded: its scales and biases go with it.
+        let trace = poem_compiler::catalog::trace_of(
+            "qwen4(experts=16,layers=4,size=35b_a3b)",
+            poem::Dtype::U4g64,
+            poem::Dtype::Bf16,
+            Platform::Cuda,
+        );
+        let mut plan = Plan::default();
+        let tables = plan.hashed_tables(&trace).expect("sized");
+        let [table] = &tables[..] else {
+            panic!("one table, not {tables:?}");
         };
-        let table = at("ple.table");
+        let mut named: Vec<&str> = (table.planes.iter())
+            .map(|&p| trace.params[p].name.as_str())
+            .collect();
+        named.sort_unstable();
+        assert_eq!(named, ["ple.table", "ple.table.biases", "ple.table.scales"]);
+        plan.leave_tables(1);
+        assert_eq!(plan.host_hashed(&trace).expect("moves"), tables);
+        assert_eq!(plan.host_demand(), table.bytes);
+        assert!(plan.hashed_tables(&trace).expect("sized").is_empty());
+
+        // Hunyuan 4.1's four: the fewest that let the rest fit, widest first.
+        let trace = poem_compiler::catalog::trace_of(
+            "hunyuan4(size=v4p1_flash)",
+            poem::Dtype::Bf16,
+            poem::Dtype::Bf16,
+            Platform::Cuda,
+        );
         let mut plan = Plan::of(&trace, &Attachments::new()).expect("plans");
         let full = plan.device_demand();
-        let freed = plan.host_declared(&trace).expect("the table moves");
-        let bytes = crate::weights::plane_bytes(&trace).expect("sized")[table]
-            .next_multiple_of(crate::weights::ALIGN);
-        assert_eq!(freed, bytes, "the codes of the table and nothing else move");
-        assert!(plan.pinned(table));
-        assert_eq!(
-            (0..trace.params.len())
-                .filter(|&p| plan.streamed_whole(p))
-                .count(),
-            1,
-            "only the table leaves the device"
-        );
-        assert_eq!(plan.device_demand(), full - bytes);
-        assert_eq!(plan.host_demand(), bytes);
-        assert_eq!(
-            plan.host_declared(&trace).expect("again"),
-            0,
-            "a second call moves nothing"
-        );
+        assert!(plan.host_hashed(&trace).expect("none asked").is_empty());
+        assert_eq!(plan.device_demand(), full, "where they fit, they stay");
+        let tables = plan.hashed_tables(&trace).expect("sized");
+        plan.leave_tables(1);
+        assert_eq!(plan.host_hashed(&trace).expect("moves"), tables[..1]);
+        assert_eq!(plan.device_demand(), full - tables[0].bytes);
+        let bytes: Vec<u64> = tables.iter().map(|table| table.bytes).collect();
+        assert_eq!(bytes.len(), 4);
+        assert!(bytes.is_sorted_by(|a, b| a >= b));
+        let rest = 40u64 << 30;
+        let weights = rest + bytes.iter().sum::<u64>();
+        let past = |room| super::tables_past(&bytes, weights, room);
+        assert_eq!(past(weights), 0);
+        assert_eq!(past(weights - 1), 1);
+        assert_eq!(past(weights - bytes[0] - 1), 2);
+        assert_eq!(past(rest), 4);
+        assert_eq!(past(0), 4, "what is left is the fit's to refuse");
 
-        let trace = gpt_oss();
-        let mut plan = Plan::of(&trace, &scales_of(&trace)).expect("plans");
-        assert_eq!(plan.host_declared(&trace).expect("nothing to move"), 0);
-        assert!(
-            !plan.streams(),
-            "a trace that declares no host plane plans as before"
-        );
+        // The form named in a refusal is one its rows divide into.
+        let param = &trace.params[tables[0].param];
+        let coded = Some(("u4g32", param.shape[0] * 60));
+        assert_eq!(super::HashedTable::smaller(param, bytes[0]), coded);
+        assert_eq!(super::HashedTable::smaller(param, 0), coded);
     }
 
     fn a_packed_bank_the_plan_pairs_no_scales_with_is_refused_by_name() {

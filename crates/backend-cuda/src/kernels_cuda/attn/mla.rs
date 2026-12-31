@@ -4,7 +4,9 @@ use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::MlaPlan;
-use crate::kernels_cuda::jit::{Ctx, Launch, count, dtype_dispatch, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 use prep::split_kv_a_norm;
 
@@ -146,6 +148,49 @@ pub fn latents_rope(
     )
 }
 
+/// `y[t, h] = x[t, h] · W_h` for the f32 rows no batched GEMM multiplies
+/// (`mla_absorb_plain`): `heads` matrices `w_stride` elements apart, input
+/// `i` and output `o` meeting at `i * steps.0 + o * steps.1`.
+#[allow(clippy::too_many_arguments)]
+fn absorb_plain(
+    ctx: &Ctx,
+    op: &'static str,
+    x: Tensor,
+    (w, w_dtype): (u64, Dtype),
+    heads: u32,
+    (inputs, outputs): (u32, u32),
+    steps: (u32, u32),
+    w_stride: u64,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const BLOCK: u32 = 256;
+    if x.rows == 0 {
+        return Ok(());
+    }
+    let entry = format!(
+        "::pie::attn::mla::mla_absorb_plain<{}, {}>",
+        kv::element(op, x.dtype)?,
+        kv::element(op, w_dtype)?
+    );
+    ctx.fire(
+        op,
+        Fire::at(kernel("attn/mla/prep.cu", &entry)).apply(
+            Launch::grid([x.rows, heads, outputs.div_ceil(BLOCK)], [BLOCK, 1, 1]).smem(inputs * 4),
+        ),
+        &[
+            x.arg(),
+            ArgValue::Ptr(w),
+            y.arg(),
+            stated(op, heads)?.arg(),
+            stated(op, inputs)?.arg(),
+            stated(op, outputs)?.arg(),
+            stated(op, steps.0)?.arg(),
+            stated(op, steps.1)?.arg(),
+            i64::try_from(w_stride).unwrap_or(i64::MAX).arg(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn absorb_q(
     ctx: &Ctx,
@@ -158,7 +203,19 @@ pub fn absorb_q(
     q_latent: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_q";
-    dtype_dispatch!(OP, q_nope.dtype, { Bf16 => () });
+    if q_nope.dtype != Dtype::Bf16 {
+        return absorb_plain(
+            ctx,
+            OP,
+            q_nope,
+            (kv_b.ptr, kv_b.dtype),
+            heads,
+            (nope_dim, kv_lora_rank),
+            (kv_lora_rank, 1),
+            u64::from(nope_dim + v_head_dim) * u64::from(kv_lora_rank),
+            q_latent,
+        );
+    }
     let heads = count(OP, "the head count this absorb states", heads)?;
     let nope = stated(OP, nope_dim)?;
     let v_dim = stated(OP, v_head_dim)?;
@@ -211,7 +268,20 @@ pub fn absorb_out(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_out";
-    dtype_dispatch!(OP, latent.dtype, { Bf16 => () });
+    if latent.dtype != Dtype::Bf16 {
+        let past = u64::from(nope_dim) * u64::from(kv_lora_rank) * kv_b.dtype.bits().div_ceil(8);
+        return absorb_plain(
+            ctx,
+            OP,
+            latent,
+            (kv_b.ptr.wrapping_add(past), kv_b.dtype),
+            heads,
+            (kv_lora_rank, v_head_dim),
+            (1, kv_lora_rank),
+            u64::from(nope_dim + v_head_dim) * u64::from(kv_lora_rank),
+            o,
+        );
+    }
     let heads = count(OP, "the head count this absorb states", heads)?;
     let nope = stated(OP, nope_dim)?;
     let v_dim = stated(OP, v_head_dim)?;
@@ -269,6 +339,19 @@ pub fn batched_matmul(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.batched_matmul";
+    if act.dtype != Dtype::Bf16 && y.dtype == act.dtype {
+        return absorb_plain(
+            ctx,
+            OP,
+            act,
+            (w.ptr, w.dtype),
+            heads,
+            (k, n),
+            if w_transposed { (1, k) } else { (n, 1) },
+            u64::from(n) * u64::from(k),
+            y,
+        );
+    }
     dtype_dispatch!(OP, act.dtype, { Bf16 => () });
     dtype_dispatch!(OP, w.dtype, { Bf16 => () });
     dtype_dispatch!(OP, y.dtype, { Bf16 => () });
@@ -324,9 +407,6 @@ pub fn mix_heads(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.mix_heads";
-    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, w.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
     let tokens = count(OP, "rows", act.rows)?;
     let heads_i = stated(OP, heads)?;
     let n_i = stated(OP, n)?;
@@ -351,6 +431,35 @@ pub fn mix_heads(
             ),
         ));
     }
+    if act.dtype != Dtype::Bf16 && y.dtype == act.dtype {
+        const BLOCK: u32 = 256;
+        if act.rows == 0 {
+            return Ok(());
+        }
+        let entry = format!(
+            "::pie::attn::mla::mix_heads_plain<{}, {}, {w_transposed}>",
+            kv::element(OP, act.dtype)?,
+            kv::element(OP, w.dtype)?
+        );
+        return ctx.fire(
+            OP,
+            Fire::at(kernel("attn/mla/prep.cu", &entry)).apply(Launch::grid(
+                [act.rows, y.width.div_ceil(BLOCK), 1],
+                [BLOCK, 1, 1],
+            )),
+            &[
+                act.arg(),
+                w.arg(),
+                y.arg(),
+                heads_i.arg(),
+                n_i.arg(),
+                d_i.arg(),
+            ],
+        );
+    }
+    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, w.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
     let handle = ctx.cublas(OP)?;
     #[cfg(feature = "cuda")]
     {
@@ -541,7 +650,10 @@ fn dispatch_dense(
     // A rope part other than 64 wide (GLM-5.3-Flash's none) is the naive
     // kernel's too: the FA2 arms read a 64-wide one beside the latent.
     // An fp8 pool is the naive arm's tensor-core kernel's, which widens it.
+    // So are f32 rows, or an f32 cache's.
     if ctx.tuning().mla_naive()
+        || q_nope.dtype != Dtype::Bf16
+        || (!fp8_rows(pool) && pool.keys.dtype != Dtype::Bf16)
         || window.is_some()
         || layer.kv_lora_rank != 512
         || layer.rope_dim != 64
@@ -584,6 +696,8 @@ fn dispatch_dense(
                 causal,
                 top_k: 0,
                 window,
+                rows: q_nope.dtype,
+                cache: pool.keys.dtype,
                 fp8: fp8_rows(pool),
             },
         );
@@ -635,7 +749,6 @@ pub fn attention_decode(
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_decode";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
     let heads = count(OP, "the head count this attention states", heads)?;
     let rope = rope_per_head(OP, q_pe, heads)?;
     let layer = Layer::of(OP, pool, kv_lora_rank, rope)?;
@@ -672,7 +785,6 @@ pub fn attention_prefill(
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_prefill";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
     let heads = count(OP, "the head count this attention states", heads)?;
     let rope = rope_per_head(OP, q_pe, heads)?;
     let layer = Layer::of(OP, pool, kv_lora_rank, rope)?;
@@ -709,7 +821,6 @@ fn selected(
     o: &mut Tensor,
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, q.data.dtype, { Bf16 => () });
     debug_assert_eq!(selection.dtype, Dtype::I32, "the selection is i32 page ids");
     let heads = count(op, "the head count this attention states", heads)?;
     let rope = rope_per_head(op, q_pe, heads)?;
@@ -779,6 +890,8 @@ fn selected(
             causal,
             top_k: stated(op, selection.width)?,
             window: 0,
+            rows: q.data.dtype,
+            cache: pool.keys.dtype,
             fp8: fp8_rows(pool),
         },
     )

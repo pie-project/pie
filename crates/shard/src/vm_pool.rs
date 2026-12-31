@@ -270,6 +270,29 @@ pub struct OwnedGuestInstanceGuard {
     owned: OwnedGuestInstance,
 }
 
+/// When a refused reclaim is tried again: a second on (at a tick each 250
+/// ms), then twice as long at each refusal, a minute at most. A try waits
+/// for the queue.
+#[derive(Clone, Copy, Debug)]
+struct Again {
+    /// The ticks left to pass, of `pause`.
+    left: u32,
+    pause: u32,
+}
+
+impl Again {
+    fn after(last: Option<Again>) -> Again {
+        let pause = last.map_or(4, |last| (last.pause * 2).min(240));
+        Again { left: pause, pause }
+    }
+
+    /// A tick passes: whether it tries again.
+    fn tick(&mut self) -> bool {
+        self.left = self.left.saturating_sub(1);
+        self.left == 0
+    }
+}
+
 /// The most bytes of idle pages on their way to the host at once. Pages leave
 /// a copy at a time, asked as state takes room: under a few copies' worth,
 /// they leave no faster than a full load takes their room, and what one slow
@@ -379,6 +402,8 @@ pub struct VmPool {
     reported_kv_target: Option<(u32, u32, Option<u32>)>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,
+    /// The last reclaim was refused, and when it is tried again.
+    reclaim_due: Option<Again>,
     current_rung_idx: usize,
     open_chunks: BTreeMap<u32, OpenChunk>,
     /// Per-shape index of non-full, non-pinned open chunks so `try_alloc_slot_below`
@@ -512,6 +537,7 @@ impl VmPool {
             reported_kv_target: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_tick_at: None,
+            reclaim_due: None,
             current_rung_idx: 0,
             open_chunks: BTreeMap::new(),
             non_full_chunks: HashMap::new(),
@@ -951,9 +977,11 @@ impl VmPool {
         // Held only where the widest fire's rows fit beside them
         // ([`engine::chunk::holds_whole`]), as the engine that seated them judged.
         // With none but the engine's own caches, nothing the runtime names
-        // is evicted: the set is held.
+        // is evicted: the set is held. One the engine states reclaimable
+        // is lent its chunks instead, which state takes back.
         let held = (weights.is_empty() && !rings.is_empty())
             || (chunks_all > 0
+                && !weights.iter().any(|w| w.reclaimable)
                 && engine::chunk::holds_whole(avail, chunks_all, self.facts.fire_chunks));
         if !held && chunks_floor > avail {
             return Err(Error::Impossible(format!(
@@ -1085,12 +1113,15 @@ impl VmPool {
             })
             .collect();
         for (w, take) in self.named.clone().iter().zip(split_lend(spare, &wants)) {
-            for place in 0..take {
+            let staging = staging_chunks(w, take);
+            for at in 0..take {
                 let Some(logical) = self.take_free_logical_below(limit) else {
                     break;
                 };
                 self.lent.insert(logical, w.id);
-                self.named_places.insert(logical, place);
+                if let Some(place) = at.checked_sub(staging) {
+                    self.named_places.insert(logical, place);
+                }
             }
         }
         if self.lent.is_empty() {
@@ -1107,6 +1138,21 @@ impl VmPool {
             self.lent.len()
         );
         Ok(())
+    }
+
+    /// The slots of the chunks lent to named shapes that hold no atom: what
+    /// their misses are staged through past the floor ([`staging_chunks`]).
+    fn lent_staging(&self) -> Vec<(ShapeId, Vec<u32>)> {
+        (self.named.iter())
+            .map(|w| {
+                let spc = w.slots_per_chunk.max(1);
+                let slots = (self.lent.iter())
+                    .filter(|&(l, shape)| *shape == w.id && !self.named_places.contains_key(l))
+                    .flat_map(|(&l, _)| (0..spc).map(move |k| l * spc + k))
+                    .collect();
+                (w.id, slots)
+            })
+            .collect()
     }
 
     /// The atoms the chunks lent to named shapes hold, each in its slot.
@@ -1770,7 +1816,19 @@ impl VmPool {
 
     fn update_weight_residency(&mut self, engine: &mut dyn DeviceDriver) -> Result<()> {
         let mut residency = self.weight_residency.clone().unwrap_or_default();
-        let staging = self.ring_staging();
+        let mut staging = self.ring_staging();
+        for (id, lent) in self.lent_staging() {
+            // (the floor's slots, claimed at boot, stay)
+            let spc = |w: &&WeightShape| w.id == id;
+            let spc = (self.named.iter().find(spc)).map_or(1, |w| w.slots_per_chunk.max(1));
+            let mut slots: Vec<u32> = (residency.staging.iter())
+                .filter(|(shape, _)| *shape == id)
+                .flat_map(|(_, slots)| slots.iter().copied())
+                .filter(|slot| self.reserved_chunks.contains(&(slot / spc)))
+                .collect();
+            slots.extend(lent);
+            staging.push((id, slots));
+        }
         residency
             .staging
             .retain(|(id, _)| !staging.iter().any(|(ring, _)| ring == id));
@@ -1873,6 +1931,13 @@ impl VmPool {
             total_chunks,
             segment_chunks: total_chunks,
             run_chunks: 0,
+            // (the guests' own reserve among it, which the runtime's count
+            // leaves out)
+            pass_room: self.facts.pass_room.map(|room| engine::chunk::PassRoom {
+                run_chunks: self.run_chunks,
+                chunks: self.safe_state_chunks_capacity(),
+                ..room
+            }),
             segments: SegmentFacts {
                 committed: 1,
                 max: 1,
@@ -2409,6 +2474,13 @@ impl VmPool {
         self.kv_moves_barred = barred;
     }
 
+    /// Whether this load's pool packs records at all: what stands of
+    /// [`Self::kv_pages_may_move`] from its load on.
+    #[must_use]
+    pub fn packs_records(&self) -> bool {
+        self.is_initialized() && self.supports_tiers && !self.kv_moves_barred
+    }
+
     /// `id` is bound to a program that computes its geometry on the device.
     pub fn note_device_geometry(&mut self, id: InstanceId) {
         self.device_geometry.insert(id);
@@ -2749,7 +2821,9 @@ impl VmPool {
         let mut done = 0;
         let mut failed = None;
         for (_, from, to) in &moved {
-            match engine.move_record(self.device_domain, from, to) {
+            // (a grown ring padded, as every fire names the record)
+            let (from, to) = (self.padded(from), self.padded(to));
+            match engine.move_record(self.device_domain, &from, &to) {
                 Ok(()) => done += 1,
                 Err(err) => {
                     failed = Some(err);
@@ -4400,15 +4474,28 @@ impl VmPool {
     /// `budget_device`, else the pool less the held weights; no more than
     /// the device backs where it refused a segment.
     fn hard_budget_chunks(&self) -> u32 {
+        let backed = self.chunks_not_refused().max(self.floor_chunks());
+        self.stated_budget_chunks().min(backed)
+    }
+
+    /// The chunks no rung lends to state.
+    fn least_top_chunks(&self) -> u32 {
+        let first = self.facts.act_chunks.first().map_or(0, |&(_, c)| c);
+        first.max(self.facts.act_span_chunks.unwrap_or(0))
+    }
+
+    /// The least a budget leaves the pool: its reserved chunks, the narrowest
+    /// rung's and one of state.
+    fn floor_chunks(&self) -> u32 {
+        (self.reserved_chunks.len() as u32 + self.least_top_chunks() + 1)
+            .min(self.facts.total_chunks)
+    }
+
+    /// [`Self::hard_budget_chunks`] of a device that refuses no segment.
+    fn stated_budget_chunks(&self) -> u32 {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
-        let min_top = self
-            .facts
-            .act_chunks
-            .first()
-            .map_or(0, |&(_, c)| c)
-            .max(self.facts.act_span_chunks.unwrap_or(0));
-        let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
-        let stated = match self.base_device_bytes {
+        let min_floor = self.floor_chunks();
+        match self.base_device_bytes {
             Some(bytes) => u32::try_from(bytes / chunk_bytes)
                 .unwrap_or(max_chunks)
                 .clamp(min_floor, max_chunks),
@@ -4417,8 +4504,23 @@ impl VmPool {
                     u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0),
                 )
                 .clamp(min_floor, max_chunks),
-        };
-        stated.min(self.chunks_not_refused().max(min_floor))
+        }
+    }
+
+    /// The longest run of adjacent chunks state may ever take: within one
+    /// buffer, past every chunk held for the load's life (the engine's own, and
+    /// weights it doesn't stream) and below the narrowest rung's. No room given
+    /// back makes a longer one.
+    fn longest_run(&self) -> u32 {
+        let limit = (self.stated_budget_chunks()).saturating_sub(self.least_top_chunks());
+        let state = (0..limit)
+            .filter(|&phys| {
+                let logical = self.table.logical(phys);
+                logical.is_some_and(|logical| !self.reserved_chunks.contains(&logical))
+            })
+            .collect();
+        let runs = self.stretches_of(&state);
+        runs.into_iter().map(|(_, len)| len).max().unwrap_or(0)
     }
 
     fn compute_effective_budget_chunks(
@@ -4427,13 +4529,7 @@ impl VmPool {
         pressure: f64,
     ) -> (u32, Option<i64>) {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
-        let min_top = self
-            .facts
-            .act_chunks
-            .first()
-            .map_or(0, |&(_, c)| c)
-            .max(self.facts.act_span_chunks.unwrap_or(0));
-        let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
+        let min_floor = self.floor_chunks();
         let hard_chunks = self.hard_budget_chunks();
         let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
         let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
@@ -4488,9 +4584,11 @@ impl VmPool {
             }
             self.current_rung_idx = new_idx;
         }
-        self.reclaim_to_budget(engine, events)?;
+        // The budget stands whether or not the pool is down to it yet.
+        let reclaimed = self.reclaim_to_budget(engine, events);
+        self.reclaim_due = (reclaimed.is_err()).then(|| Again::after(self.reclaim_due));
         events.push(self.capacity_event(pressure as f32, host_room));
-        Ok(())
+        reclaimed
     }
 
     pub fn update_budget(
@@ -4559,8 +4657,15 @@ impl VmPool {
         let pressure = self.sample_pressure(engine, false);
         let (target_chunks, host_room) = self.compute_effective_budget_chunks(engine, pressure);
         let over = host_room.is_some_and(|room| room < 0);
-        if target_chunks == self.budget_chunks
-            || (target_chunks.abs_diff(self.budget_chunks) < self.budget_step() && !over)
+        let due = self.reclaim_due.as_mut().map(Again::tick);
+        // A refused reclaim is not tried before its time; a budget that
+        // grows moves nothing.
+        if due == Some(false) && target_chunks <= self.budget_chunks {
+            return Ok(false);
+        }
+        if due != Some(true)
+            && (target_chunks == self.budget_chunks
+                || (target_chunks.abs_diff(self.budget_chunks) < self.budget_step() && !over))
         {
             return Ok(false);
         }
@@ -4624,7 +4729,11 @@ impl VmPool {
                 .keys()
                 .any(|&l| self.table.physical(l).is_some_and(|p| p >= target_limit))
         {
-            let _ = self.evacuate_above(engine, target_limit, events);
+            match self.evacuate_above(engine, target_limit, events) {
+                // (no room below: what lies above keeps its segments)
+                Ok(()) | Err(Error::Exhausted { .. }) => {}
+                Err(refused) => return Err(refused),
+            }
         }
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit
@@ -5649,11 +5758,11 @@ impl VmPool {
             return Err(exhausted(self));
         }
         // No room given back makes this one: refused for good, never waited for.
-        let most = self.run_chunks.min(self.facts.total_chunks);
+        let most = self.longest_run();
         if run > most {
             return Err(Error::Impossible(format!(
                 "a run of {run} adjacent chunks of guest state, where this load's pool holds \
-                 one of at most {most}"
+                 one of at most {most} beside the weights held in it"
             )));
         }
         self.take_landed(events);
@@ -6629,6 +6738,19 @@ fn spread_atom(nth: u32, count: u32) -> u32 {
     u32::try_from(u64::from(nth) * stride % count).unwrap_or(0)
 }
 
+/// Of `take` chunks lent to `w`, those left without atoms for its misses to
+/// be staged through, past its floor's: as many slots as the atoms one read
+/// names ([`WeightShape::staged`]) miss on average with the rest held, so
+/// none where every atom is.
+fn staging_chunks(w: &WeightShape, take: u32) -> u32 {
+    let spc = w.slots_per_chunk.max(1);
+    let all = w.count.div_ceil(spc).max(1);
+    let missed =
+        (u64::from(w.staged) * u64::from(all.saturating_sub(take))).div_ceil(u64::from(all));
+    let past = u32::try_from(missed).unwrap_or(u32::MAX);
+    past.saturating_sub(w.floor_slots).div_ceil(spc).min(take)
+}
+
 fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
     let mut given = vec![0u32; wants.len()];
     let mut spare = u128::from(spare);
@@ -6709,6 +6831,8 @@ mod tests {
         keyed: HashMap<u32, u32>,
         /// The record move that fails, counted from 0.
         fail_move: Option<usize>,
+        /// Evacuations are refused, the table as it stood.
+        refuse_evacuations: bool,
         residencies: Vec<WeightResidency>,
         /// The slots each copy between tiers moved.
         slot_copies: Vec<SlotCopy>,
@@ -6730,6 +6854,7 @@ mod tests {
                 record_moves: Vec::new(),
                 keyed: HashMap::new(),
                 fail_move: None,
+                refuse_evacuations: false,
                 residencies: Vec::new(),
                 slot_copies: Vec::new(),
                 backs: u32::MAX,
@@ -6777,6 +6902,9 @@ mod tests {
             Ok(())
         }
         fn evacuate(&mut self, ev: &Evacuation) -> Result<()> {
+            if self.refuse_evacuations {
+                return Err(Error::Device("the queue refused the copies".into()));
+            }
             self.table.apply(ev)
         }
         fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> {
@@ -7258,6 +7386,8 @@ mod tests {
             name: "routed".into(),
             seated: None,
             lendable: 30,
+            reclaimable: false,
+            staged: 0,
         }])
     }
 
@@ -7317,6 +7447,35 @@ mod tests {
         assert!(matches!(run(9), Err(Error::Impossible(_))));
     }
 
+    /// Beside 10 chunks of weights held for the load's life, 9 are state's: a
+    /// longer run is refused as impossible, where a request waited for room no
+    /// other held. One the state in the way leaves short is short of room.
+    #[test]
+    fn a_run_past_what_held_weights_leave_is_impossible() {
+        let weights = WeightShape {
+            id: ShapeId(10),
+            kind: WeightKind::Expert,
+            slot_bytes: 512,
+            slots_per_chunk: 2,
+            count: 20,
+            floor_slots: 4,
+            name: "routed".into(),
+            seated: None,
+            lendable: 0,
+            reclaimable: false,
+            staged: 0,
+        };
+        let (mut pool, mut eng) = lending_pool_of(vec![weights]);
+        pool.run_chunks = 20;
+        pool.boot_weights(&mut eng).unwrap();
+        assert!(eng.residencies.last().unwrap().held);
+        let meta = pool.shapes_by_id[&ShapeId(0)];
+        let mut run = |n| pool.alloc_contiguous_chunk_run(&mut eng, meta, n, &mut Vec::new());
+        assert!(matches!(run(10), Err(Error::Impossible(_))));
+        run(5).expect("half of what they leave");
+        assert!(matches!(run(9), Err(Error::Exhausted { .. })));
+    }
+
     /// Weights of 17 chunks fit the pool's 19 with two to spare: held where
     /// the engine states its widest fire takes no more; where it takes
     /// three, streamed, but for the atoms the chunks past it hold.
@@ -7332,6 +7491,8 @@ mod tests {
             name: "routed".into(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
+            staged: 0,
         };
         for (fire, held) in [(0, true), (2, true), (3, false)] {
             let (mut pool, mut eng) = lending_pool_of(vec![experts.clone()]);
@@ -7342,6 +7503,23 @@ mod tests {
             assert_eq!(told.resident.len(), if held { 34 } else { 28 });
             assert_eq!(told.staging.is_empty(), held);
         }
+        // One stated reclaimable is lent its chunks instead, every atom in
+        // one, and state growing past the rest takes them back.
+        let (mut pool, mut eng) = lending_pool_of(vec![WeightShape {
+            floor_slots: 0,
+            reclaimable: true,
+            ..experts
+        }]);
+        pool.boot_weights(&mut eng).unwrap();
+        let told = eng.residencies.last().unwrap();
+        assert!(!told.held);
+        assert_eq!((told.resident.len(), pool.lent.len()), (34, 17));
+        for page in 1..=pool.target_kv_capacity_pages() {
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut Vec::new())
+                .unwrap_or_else(|why| panic!("page {page}: {why}"));
+        }
+        assert!(pool.lent.len() < 17, "state took chunks back");
+        assert!(eng.residencies.last().unwrap().resident.len() < 34);
     }
 
     /// A pool of 40 chunks and a mixture of 10 layers of 10 experts, two a
@@ -7359,6 +7537,8 @@ mod tests {
                 name: "routed".into(),
                 seated: None,
                 lendable: 0,
+                reclaimable: false,
+                staged: 0,
             }],
         )
     }
@@ -7389,6 +7569,22 @@ mod tests {
         let target = pool.target_kv_capacity_pages();
         pool.lent.clear();
         assert_eq!(pool.target_kv_capacity_pages(), target, "counted once");
+
+        // One that stages a layer's 40 experts, of which 12 are missed at 36
+        // of 50 chunks held, is left the slots its floor of 4 is short of.
+        let (mut pool, mut eng) = streaming_pool();
+        pool.facts.weights[0].staged = 40;
+        pool.boot_weights(&mut eng).unwrap();
+        let told = eng.residencies.last().unwrap();
+        let slots: BTreeSet<u32> = told.staging[0].1.iter().copied().collect();
+        assert_eq!(
+            (told.staging.len(), slots.len(), told.resident.len()),
+            (1, 12, 64)
+        );
+        assert!(told.resident.iter().all(|r| !slots.contains(&r.slot)));
+        pool.give_back_lent(&mut eng, 36, None).unwrap();
+        let told = eng.residencies.last().unwrap();
+        assert_eq!((told.staging[0].1.len(), told.resident.len()), (4, 0));
 
         // A pool that states more chunks than its budget lends within the
         // budget, and backs no segment past it.
@@ -7465,6 +7661,55 @@ mod tests {
         pool.back_more(&mut eng, u32::MAX, &mut events).unwrap();
         fill(&mut pool, &mut eng);
         assert!(pool.committed_segments > 9);
+    }
+
+    /// A budget lowered under held state moves it below. Where the engine
+    /// refuses the move, the refusal is told, the pool's table and the
+    /// engine's stay one, and it is tried again, ever longer apart.
+    #[test]
+    fn a_refused_move_to_a_lower_budget_is_told_and_made_later() {
+        let (mut pool, mut eng) = init_pool(10, 0, 0, false);
+        pool.supports_pool = true;
+        pool.facts.segments.growth = Growth::Bottom;
+        (pool.segment_chunks, pool.committed_segments) = (1, 10);
+        let mut events = Vec::new();
+        for page in 1..=12 {
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut events)
+                .unwrap();
+        }
+        pool.free_pages(PageKind::Kv, &(1..=10).collect::<Vec<_>>())
+            .unwrap();
+        let stood = pool.table.clone();
+        let slots =
+            |pool: &VmPool| [11, 12].map(|page| pool.translate_kv_page(page).expect("it is held"));
+        let lay = slots(&pool);
+        let low = pool
+            .budget_chunks
+            .min(pool.reserved_chunks.len() as u32 + 4);
+        eng.refuse_evacuations = true;
+        let refused = pool.apply_effective_budget(&mut eng, low, 0.0, None, &mut events);
+        assert!(matches!(refused, Err(Error::Device(_))), "{refused:?}");
+        assert!(pool.table == stood && eng.table == stood, "one table");
+        assert_eq!(slots(&pool), lay, "each page lies where it lay");
+        let mut tries = 0;
+        for _ in 0..1000 {
+            if pool.reclaim_due.as_mut().is_some_and(Again::tick) {
+                tries += 1;
+                let refused = pool.apply_effective_budget(&mut eng, low, 0.0, None, &mut events);
+                assert!(refused.is_err());
+            }
+        }
+        assert!((6..=10).contains(&tries), "ever longer apart: {tries}");
+
+        eng.refuse_evacuations = false;
+        pool.apply_effective_budget(&mut eng, low, 0.0, None, &mut events)
+            .unwrap();
+        assert!(
+            pool.table != stood && eng.table == pool.table,
+            "moved in both"
+        );
+        assert!(pool.reclaim_due.is_none());
+        slots(&pool);
     }
 
     /// State fills the pool page by page and past several chunks at once:
@@ -8117,6 +8362,19 @@ mod tests {
                 2048 / u64::from(per_chunk),
                 per_chunk,
             ),
+            SlotShape {
+                role: SlotRole::RsBuffer,
+                ..mk(
+                    3,
+                    SlotKind::List {
+                        tokens: 1,
+                        rate: 1,
+                        window: None,
+                    },
+                    1024,
+                    2,
+                )
+            },
         ];
         let facts = ChunkFacts {
             chunk_bytes: 2048,
@@ -8278,6 +8536,24 @@ mod tests {
         assert_eq!(pool.record_chunks_relocated(), 1, "nothing moved back");
     }
 
+    /// Buffered rows take the chunk the records are packed out of, as the
+    /// runtime counts on ([`VmPool::packs_records`]); not beside a program
+    /// that lays its geometry out on the device.
+    #[test]
+    fn buffered_rows_take_a_chunk_the_records_are_packed_out_of() {
+        let (mut pool, mut eng, _) = pool_with_scattered_records();
+        assert!(pool.packs_records());
+        pool.note_device_geometry(InstanceId(1));
+        let rows = |pool: &mut VmPool, eng: &mut MockPoolEngine, pages: &[u32]| {
+            pool.alloc_pages(eng, PageKind::RsBuffer, pages, &mut Vec::new())
+        };
+        assert!(rows(&mut pool, &mut eng, &[1, 2]).is_err());
+        pool.device_geometry.clear();
+        rows(&mut pool, &mut eng, &[1, 2]).expect("a chunk of two pages");
+        assert_eq!(pool.record_chunks_relocated(), 1);
+        assert!(rows(&mut pool, &mut eng, &[3]).is_err(), "none scattered");
+    }
+
     #[test]
     /// A record moved leaves nothing under its old first piece: what the
     /// engine keeps by key goes with it, and the record that takes that
@@ -8311,6 +8587,29 @@ mod tests {
             "the new record inherits nothing"
         );
         assert_eq!(eng.keyed.get(&record_slots(&pool, 1)[0]), Some(&11));
+    }
+
+    /// A record whose ring has not grown to its shape's pieces is moved by
+    /// the pieces a fire names it by, and keeps those it holds.
+    #[test]
+    fn a_record_of_a_short_ring_is_moved_whole() {
+        let (mut pool, mut eng) = record_pool(3, 4, 4);
+        pool.ring = Some((ShapeId(2), 16));
+        let mut ev = Vec::new();
+        for id in 1..=8 {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        let old = record_slots(&pool, 1);
+        assert_eq!(old.len(), 1, "a new ring holds one piece");
+        pool.free_records(&[2, 3, 4, 6]).unwrap();
+        let limit = pool.committed_phys_limit();
+        assert!(
+            pool.relocate_record_chunk(&mut eng, old[0] / 4, limit)
+                .unwrap()
+        );
+        let new = record_slots(&pool, 1);
+        let named = |slot| vec![(ShapeId(2), vec![slot; 3])];
+        assert_eq!(eng.record_moves, [(named(old[0]), named(new[0]))]);
     }
 
     #[test]

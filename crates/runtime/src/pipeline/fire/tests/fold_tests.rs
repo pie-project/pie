@@ -314,6 +314,7 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
         start: 0,
         slots: a1_slots,
         page_size: 16,
+        ends: Vec::new(),
         failure: PipelineFailure::default(),
     }
     .landed(true);
@@ -364,7 +365,7 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
     {
         let mut kv = stores.kv.lock();
         kv.freeze(p1, 65).unwrap();
-        kv.seal_rows(p1, 0, &p1_slots, 16).unwrap();
+        kv.seal_rows(p1, 0, &p1_slots, 16, &[]).unwrap();
         assert!(kv.share(p1, tenant_of("a")).is_err(), "too late to ask");
     }
     let (a4, a4_slots) = keyed_pass_as(&stores, &mine, Some(tenant_of("a")));
@@ -420,13 +421,15 @@ async fn a_hit_is_pinned_on_the_shard_before_it_is_mapped() {
         written(&stores, ws, &tokens[..upto]);
         let mut kv = stores.kv.lock();
         kv.freeze(ws, upto as u64).unwrap();
-        kv.seal_landed(ws, 0, &slots, 16).unwrap();
+        kv.seal_landed(ws, 0, &slots, 16, &[]).unwrap();
         let epoch = kv.current_epoch();
         kv.release_working_set(ws, epoch);
         kv.retire_idle();
     }
     let (mut engine, _, _) = crate::store::vm::tests::open_mock_vm_group(false);
-    tracker.flush_pending_ops(&mut engine).unwrap();
+    tracker
+        .flush_pending_ops(&mut engine, &Default::default())
+        .unwrap();
 
     let (ws, slots) = keyed_pass_as(&stores, &tokens, share());
     let full = rows(0, &tokens);
@@ -447,8 +450,10 @@ async fn a_hit_is_pinned_on_the_shard_before_it_is_mapped() {
         });
         async move { gone.map_or(Ok(()), |gone| Err(gone.into())) }
     };
+    let named = Rows::from(&tokens[..]);
     let held =
-        super::promote::hold_cached(&stores, ws, &full, &slots, Attach::Kv, 65, 16, pin).await;
+        super::promote::hold_cached(&stores, ws, &full, &named, &slots, Attach::Kv, 65, 16, pin)
+            .await;
     let asked = asked.into_inner().unwrap();
     assert_eq!(asked.iter().map(Vec::len).collect::<Vec<_>>(), [4, 2]);
     let supplied = supply(
@@ -460,7 +465,7 @@ async fn a_hit_is_pinned_on_the_shard_before_it_is_mapped() {
         Attach::Kv,
         65,
         16,
-        Some(held.run()),
+        Some(held.found()),
     );
     assert_eq!(supplied.rows, 32, "the short prompt's pages");
     let kv = stores.kv.lock();
@@ -636,6 +641,7 @@ fn stage(
         engine: kv.engine,
         fwd_rep: u32::MAX,
         cells: Vec::new(),
+        reads: Vec::new(),
         failure: failure.clone(),
         retired: None,
         lane: None,
@@ -752,6 +758,62 @@ pub(crate) async fn ending(dropped: bool) -> Anyhow<Ending> {
     })
 }
 
+/// However a fire ends without having run (its lane refused, cancelled in
+/// the queue, its frame refused whole) or having failed, a page it was to
+/// copy may never have been filled: its pipeline takes no other fire, and
+/// no other pipeline takes its set nor a fork of it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_set_fires_no_more_however_its_fire_failed() -> Anyhow<()> {
+    type End = fn(&crate::engine::WorkItemCompletion);
+    let ends: [(&str, End); 4] = [
+        ("engine: lane 1 refused", |fire| {
+            fire.reject_unsubmitted("engine: lane 1 refused");
+        }),
+        ("cancelled in the queue", |fire| {
+            fire.reject_unsubmitted("cancelled in the queue");
+        }),
+        ("the frame was refused", |fire| {
+            fire.reject_unsubmitted("the frame was refused");
+        }),
+        ("test callback failure", |fire| {
+            resolve_test_completion(fire, true);
+        }),
+    ];
+    for (why, end) in ends {
+        let (model, stores, id) = frozen_at(4);
+        let kv = KvWorkingSet::new(model, 0, id, 8);
+        let mut ctx = Flight::context();
+        let pipeline = ctx.resources.push(Pipeline::new())?;
+        let (fires, failure, scope) = {
+            let pipeline = ctx.resources.get(&pipeline)?;
+            (
+                pipeline.fires.clone(),
+                pipeline.failure.clone(),
+                pipeline.scope.clone(),
+            )
+        };
+        assert_eq!(kv.claim_pipeline_scope(&scope), Ok(()));
+        let fold = geometry::Fold::Device;
+        let (completion, _) = submit(&kv, None, &cursor(12), &fires, &failure, &fold);
+        let ahead = kv.forked(stores.kv.lock().create_working_set());
+        end(&completion);
+
+        // (refused before it reads the pass, which is none)
+        let pass = Resource::new_borrow(u32::MAX);
+        let again = open_pipeline(&mut ctx, &pipeline, &pass).await?;
+        let again = again.err().expect("a failed pipeline fires no more");
+        assert!(again.contains(why), "{again}");
+        scope.close();
+        let next = crate::store::PipelineScope::new(|| true);
+        let behind = kv.forked(stores.kv.lock().create_working_set());
+        for set in [&kv, &ahead, &behind] {
+            let refused = set.claim_pipeline_scope(&next).expect_err("it has ended");
+            assert!(refused.to_string().contains(why), "{refused}");
+        }
+    }
+    Ok(())
+}
+
 /// A fire that fails ends its pipeline and the sets the pipeline owns:
 /// closed and drained, it passes none of them to another pipeline, and
 /// the refusal names it and its first failure. The cursor the failed
@@ -838,6 +900,57 @@ async fn a_set_of_a_failed_pipeline_fires_on_no_other() -> Anyhow<()> {
 // the scheduler dispatches none of them before the frame's last has
 // arrived. A fire behind one that folds by a count the device computes
 // is therefore staged before that count exists.
+
+/// A pass that reads a state, right behind one that read none and whose rows
+/// the device counts, waits for the count and starts where it ends: never
+/// refused for coming early. Where the fire left its pipeline's queue uncounted
+/// the wait still ends with it, and a set another pipeline fires on is refused
+/// at once: no fire waited for waits on this one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_state_waits_for_the_rows_before_it_to_be_counted() -> Anyhow<()> {
+    use crate::store::{PipelineScope, ScopeRefusal};
+    for dropped in [false, true] {
+        let flight = in_flight_on(&geometry::Fold::Device, true, false);
+        let geom = crate::store::rs::RsGeometry {
+            state_size: 8,
+            buffer_page_tokens: 4,
+        };
+        let id = (flight.stores.rs.lock().unwrap()).create_working_set(geom);
+        let rs = RsWorkingSet::new(flight.kv.model, 0, id, geom);
+        let fires = Arc::downgrade(&flight.fires);
+        let own = PipelineScope::new(move || fires.upgrade().is_none_or(|fires| fires.drained()));
+        let mut ctx = Flight::context();
+        let stands = state_stands(
+            &mut ctx,
+            (&flight.fires, &flight.failure, &own),
+            &flight.kv,
+            &rs,
+        );
+        let lands = async {
+            if dropped {
+                drop(flight.fires.lock().unwrap().pop_front());
+            }
+            settle_tasks().await;
+            assert_eq!(flight.length().2, 1, "the engine has the fire");
+            let other = PipelineScope::new(|| true);
+            let held = Err(ScopeRefusal::Held(own.id()));
+            assert_eq!(flight.kv.claim_pipeline_scope(&other), held);
+            assert_eq!(flight.stores.rs.lock().unwrap().frozen(id), Ok(0));
+            record_kv_writes(vec![report(flight.tag, 3)]);
+            resolve_test_completion(&flight.completion, false);
+        };
+        let (stood, ()) = tokio::join!(stands, lands);
+        let frozen = flight.stores.rs.lock().unwrap().frozen(id);
+        if dropped {
+            assert!(stood?.is_err(), "no one told its count");
+            assert_eq!(frozen, Ok(0));
+        } else {
+            assert_eq!(stood?, Ok(()));
+            assert_eq!(frozen, Ok(7));
+        }
+    }
+    Ok(())
+}
 
 /// A prompt read in passes each made while the ones before are on their way:
 /// none but the first can be hashed as it is made, starting inside a page
@@ -941,4 +1054,139 @@ async fn a_set_holds_what_its_scope_heard_and_no_other_clip() {
     assert_eq!(held(None, &heard).await, 0, "a set that shares nothing");
     let epoch = stores.kv.lock().current_epoch();
     stores.kv.lock().release_working_set(first, epoch);
+}
+
+/// Another question over the same picture resumes at the picture's end,
+/// inside a page of the first's, and seals its own. A hybrid does where a
+/// state was kept at that row. Another picture is read.
+#[tokio::test(flavor = "current_thread")]
+async fn another_question_resumes_where_the_picture_ends() {
+    use crate::policy::share::tenant_of;
+    use crate::store::kv::hash::{Hash256, Rows};
+    let asked = |picture: u8, question: u32| {
+        let mut tokens = vec![7; 25];
+        tokens.extend((0..16).map(|t| question + t));
+        Rows::holding(&tokens, 0, &[(5, 20, [picture; 32], 10)])
+    };
+    let full = rows(0, &[0; 41]);
+    for hybrid in [false, true] {
+        let model = crate::store::registry::register_model(16, &[64], &[4]);
+        let stores = crate::store::registry::get(model, 0);
+        let set = |rows: &Rows| {
+            let mut kv = stores.kv.lock();
+            kv.set_keeps(true);
+            let ws = kv.create_working_set();
+            kv.share(ws, tenant_of("a")).unwrap();
+            let (domain, _) = kv.pass_domain(ws).unwrap();
+            (ws, rows.chain(&domain, None, 0, 0, rows.len()))
+        };
+        let first = asked(1, 100);
+        let (a, a_slots) = set(&first);
+        written(&stores, a, &[0; 41]);
+        {
+            let mut kv = stores.kv.lock();
+            kv.log_rows(a, 0, &first).unwrap();
+            assert_eq!(kv.fold(a, 41, false).unwrap(), 2);
+        }
+        let state = || {
+            stores
+                .rs
+                .lock()
+                .unwrap()
+                .create_working_set(crate::store::rs::RsGeometry {
+                    state_size: 64,
+                    buffer_page_tokens: 16,
+                })
+        };
+        let resume = async |rows: &Rows| {
+            let (ws, slots) = set(rows);
+            let attach = if hybrid {
+                Attach::Checkpoint(state())
+            } else {
+                Attach::Kv
+            };
+            let supplied = super::promote::supply_async(
+                0, &stores, ws, &full, rows, &slots, attach, 41, 16, None,
+            )
+            .await;
+            (ws, slots, supplied.rows)
+        };
+        if hybrid {
+            assert_eq!(resume(&asked(1, 200)).await.2, 0, "no state is kept");
+            let kept = state();
+            let mut rs = stores.rs.lock().unwrap();
+            let laid = rs
+                .prepare_group(kept, true, false, None, None, None)
+                .unwrap();
+            let laid = rs.publish_prepared(laid).unwrap();
+            rs.settle(laid);
+            assert!(rs.checkpoint(kept, a_slots[24], None).unwrap());
+        }
+        assert_eq!(resume(&asked(2, 200)).await.2, 0, "another picture");
+        // The same question again: its whole pages, or as far as the state.
+        let again = if hybrid { 25 } else { 32 };
+        assert_eq!(resume(&first).await.2, again);
+        let mut last = a;
+        for question in [200, 300] {
+            let rows = asked(1, question);
+            let (b, slots, resumed) = resume(&rows).await;
+            assert_eq!(resumed, 25);
+            let mut kv = stores.kv.lock();
+            let lent = kv.lookup(b, 1).unwrap();
+            assert_eq!(kv.lookup(last, 1).unwrap(), lent, "the latest one's page");
+            if question == 300 {
+                kv.set_keeps(false);
+                let epoch = kv.current_epoch();
+                kv.release_working_set(last, epoch);
+            }
+            last = b;
+            assert_eq!(super::kv::written_demand(&mut kv, b, 1..3).unwrap(), 1);
+            let mut granted = kv.reserve_device_pages(1).unwrap();
+            let ((from, to), txn) =
+                super::kv::realize_written_reserved(&mut kv, b, 1..3, &mut granted).unwrap();
+            assert_eq!(from, [lent.0]);
+            assert_eq!(kv.lookup(b, 1).unwrap().0, to[0]);
+            let own: Vec<Option<Hash256>> = kv.page_token_hashes(b, 1).unwrap();
+            assert_eq!(
+                own[..9],
+                slots[16..25].iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            assert!(own[9..].iter().all(Option::is_none));
+            assert_eq!(kv.page_hash_at(b, 1).unwrap(), None);
+            super::kv::settle(&mut kv, txn.unwrap());
+            // Its own page seals under its own key.
+            kv.log_rows(b, 25, &rows.cut(25, 41)).unwrap();
+            assert_eq!(kv.fold(b, 41, false).unwrap(), 1);
+            let keys = crate::store::kv::KvStore::fresh_page_keys(&slots, 16);
+            assert_eq!(kv.page_hash_at(b, 1).unwrap(), Some(keys[1]));
+        }
+    }
+}
+
+/// The page a state is kept inside is kept with it, where only what states
+/// stand on is kept: as its set goes, sealed only then.
+#[test]
+fn a_kept_states_page_is_kept_as_its_set_goes() {
+    use crate::store::kv::hash::Rows;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let rows = Rows::holding(&[7; 41], 0, &[(5, 20, [1; 32], 10)]);
+    let ws = stores.kv.lock().create_working_set();
+    (stores
+        .kv
+        .lock()
+        .share(ws, crate::policy::share::tenant_of("a")))
+    .unwrap();
+    written(&stores, ws, &[0; 41]);
+    let mut kv = stores.kv.lock();
+    kv.set_keeps(false);
+    let (domain, _) = kv.pass_domain(ws).unwrap();
+    let slots = rows.chain(&domain, None, 0, 0, 41);
+    let keys = crate::store::kv::KvStore::fresh_page_keys(&slots, 16);
+    kv.log_rows(ws, 0, &rows).unwrap();
+    kv.keep_checkpoint(ws, 2, None);
+    kv.freeze(ws, 41).unwrap();
+    let epoch = kv.current_epoch();
+    kv.release_working_set(ws, epoch);
+    assert_eq!(kv.cached_run_end(&keys[..1], &slots[24], true).len(), 2);
 }

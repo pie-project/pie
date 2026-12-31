@@ -22,14 +22,22 @@ impl<B: GpuApi> Run<'_, B> {
     /// ring's geometry in the pools' row order (`Pools::ring_layers`), the
     /// order the cache table binds them in.
     pub fn fold_rings(&self) -> Result<(), crate::kernels_slang::Error> {
-        let layers: Vec<&crate::kernels_slang::KvPool> = self
-            .cache_pools()
+        let rows = self.cache_pools();
+        let mut layers: Vec<crate::kernels_slang::KvPool> = rows
             .iter()
             .filter_map(|pool| match pool {
-                crate::run::CachePool::Kv(pool) if pool.ring.is_some() => Some(pool),
+                crate::run::CachePool::Kv(pool) if pool.ring.is_some() => Some(*pool),
                 _ => None,
             })
             .collect();
+        // Then the compressors' states beside windowed rows, in their order.
+        for (row, state) in self.pool_states() {
+            if let (Some(_), Some(crate::run::CachePool::Kv(pool))) =
+                (state.ring, rows.get(*row as usize))
+            {
+                layers.push(state.as_rows(pool));
+            }
+        }
         if layers.is_empty() {
             return Ok(());
         }
@@ -74,6 +82,17 @@ impl<B: GpuApi> Run<'_, B> {
         })
     }
 
+    /// The tier a dense attention runs at: the device's subgroups on WGSL,
+    /// whose block kernel is stamped for them.
+    fn dense_tier(&self) -> crate::kernels_slang::Tier {
+        use crate::kernels_slang::Tier;
+        use crate::kernels_slang::encode::Target;
+        match (self.ctx.target(), self.tier()) {
+            (Target::Wgsl, Tier::Subgroup) => Tier::Subgroup,
+            _ => self.tuning().dense_attention(),
+        }
+    }
+
     fn prefill_tables(
         &self,
         plan: poem_ir::ValueId,
@@ -107,8 +126,8 @@ impl<B: GpuApi> Run<'_, B> {
     /// The plan's tables as a dispatch over `q` reads them. A query of the
     /// fire's token rows reads them as the plan holds them: whole, from the
     /// window's first row. A query of the fire's readouts (a head over each
-    /// lane's readout row, whose rows are not the window's tokens) reads the
-    /// window's own cut of them from its row 0, over its own rows.
+    /// lane's readout row, whose rows are not the window's tokens) starts at
+    /// the window's first readout, and the tables at its first token.
     fn tables_over(&self, q: poem_ir::ValueId, plan: sdpa::Tables) -> sdpa::Tables {
         let readouts = matches!(
             &self.values()[q.0 as usize].ty,
@@ -117,14 +136,14 @@ impl<B: GpuApi> Run<'_, B> {
         if !readouts {
             return plan;
         }
-        let rows = self.attended(q).rows;
+        let (_, row0, rows) = self.rowed(q);
         if self.window().gathered.is_some() {
             return sdpa::Tables { rows, ..plan };
         }
-        // The tables whole, from the window's first token row: the same
-        // views whatever window a fire cuts.
+        // Both whole, each from a row of its own: the same views whatever
+        // window a fire cuts.
         sdpa::Tables {
-            row0: 0,
+            row0,
             table0: self.window().span.row_offset,
             rows,
             ..plan
@@ -185,6 +204,7 @@ impl<B: GpuApi> Run<'_, B> {
         sm_scale: f32,
         o: crate::kernels_slang::Tensor,
         lse: Option<crate::kernels_slang::Tensor>,
+        bias: Option<sdpa::Bias>,
     ) -> Result<(), crate::kernels_slang::Error> {
         const OP: &str = "attn.prefill";
         let tables = self.tables_over(q, self.prefill_tables(plan, mask));
@@ -196,12 +216,23 @@ impl<B: GpuApi> Run<'_, B> {
         let (q, pool, o) = (q, *pool, o);
         let tiled = || {
             sdpa::prefill(
-                self.ctx, tactic, q, &tables, &pool, window, head_dim, sm_scale, o, lse,
+                self.ctx,
+                tactic,
+                q,
+                &tables,
+                &pool,
+                window,
+                sdpa::Reach::Causal,
+                bias,
+                head_dim,
+                sm_scale,
+                o,
+                lse,
             )
         };
         let walked = || {
             sdpa::decode(
-                self.ctx, tactic, q, &tables, &pool, window, head_dim, sm_scale, o, lse, None,
+                self.ctx, tactic, q, &tables, &pool, window, bias, head_dim, sm_scale, o, lse, None,
             )
         };
         // Which of the two a fire takes is its rows a request; a naming
@@ -223,6 +254,42 @@ impl<B: GpuApi> Run<'_, B> {
         }
     }
 
+    /// Attention whose rows read other keys than a causal row's (`reach`):
+    /// tiled whatever the rows a request brings.
+    #[allow(clippy::too_many_arguments)]
+    fn wide_attention(
+        &self,
+        q: poem_ir::ValueId,
+        plan: poem_ir::ValueId,
+        mask: Option<crate::kernels_slang::Tensor>,
+        cache: poem_ir::ValueId,
+        window: Option<u32>,
+        reach: sdpa::Reach,
+        head_dim: u32,
+        kv_heads: u32,
+        sm_scale: f32,
+        o: crate::kernels_slang::Tensor,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        const OP: &str = "attn.paged";
+        let pool = self.pool(cache);
+        Self::kv_heads_agree(OP, pool, kv_heads)?;
+        Self::mask_is_bytes(OP, mask)?;
+        sdpa::prefill(
+            self.ctx,
+            self.tuning().sdpa(self.tier(), head_dim),
+            self.attended(q),
+            &self.tables_over(q, self.prefill_tables(plan, mask)),
+            pool,
+            window,
+            reach,
+            None,
+            head_dim,
+            sm_scale,
+            o,
+            None,
+        )
+    }
+
     /// Decode attention, split into key ranges where the rows are too few.
     #[allow(clippy::too_many_arguments)]
     fn decode_attention(
@@ -236,6 +303,7 @@ impl<B: GpuApi> Run<'_, B> {
         sm_scale: f32,
         o: poem_ir::ValueId,
         lse: Option<poem_ir::ValueId>,
+        bias: Option<sdpa::Bias>,
     ) -> Result<(), crate::kernels_slang::Error> {
         sdpa::decode(
             self.ctx,
@@ -244,6 +312,7 @@ impl<B: GpuApi> Run<'_, B> {
             &self.tables_over(q, self.decode_tables("attn.decode", plan, mask)?),
             self.pool(cache),
             window,
+            bias,
             head_dim,
             sm_scale,
             self.attended(o),
@@ -265,7 +334,7 @@ impl<B: GpuApi> Run<'_, B> {
         window: Option<u32>,
         head_dim: u32,
         sm_scale: f32,
-        ratio: u32,
+        blocks: poem_ir::Blocks,
         o: poem_ir::ValueId,
     ) -> Result<(), crate::kernels_slang::Error> {
         if window.is_some() {
@@ -284,7 +353,7 @@ impl<B: GpuApi> Run<'_, B> {
             self.pool(cache),
             head_dim,
             sm_scale,
-            ratio,
+            blocks,
             self.attended(selection),
             self.attended(o),
         )
@@ -395,10 +464,100 @@ impl<B: GpuApi> Run<'_, B> {
                     page_size,
                 )
             }
-            // No Slang kernel runs relative-position attention yet: refused by name, never
-            // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                use crate::kernels_slang::attn::rel_pos;
+                let tq = self.placed(*q);
+                let rows = rel_pos::table_rows(tq.rows, *chunks);
+                let table = self.distances(rows, tq.width).ok_or_else(|| {
+                    crate::kernels_slang::Error::Backend {
+                        op: "attn.rel_pos",
+                        detail: format!(
+                            "the load reserved no room for {rows} distances of {} channels",
+                            tq.width
+                        ),
+                    }
+                })?;
+                rel_pos::attention(
+                    self.ctx,
+                    [tq, self.placed(*k), self.placed(*v)],
+                    self.placed(*grid),
+                    rel_pos::Weights {
+                        rel_k: self.tensor(*rel_k),
+                        bias_u: self.tensor(*bias_u),
+                        bias_v: self.tensor(*bias_v),
+                    },
+                    *heads,
+                    *sm_scale,
+                    *base,
+                    *chunks,
+                    table,
+                    self.placed(*o),
+                    self.grid_base(*grid, *q)?,
+                )
+            }
+            Attn::VoxelWindow {
+                q,
+                k,
+                v,
+                grid,
+                window,
+                head_dim,
+                sm_scale,
+                o,
+            } => crate::kernels_slang::attn::window::attention(
+                self.ctx,
+                [*q, *k, *v].map(|id| self.tensor(id)),
+                self.tensor(*grid),
+                crate::kernels_slang::attn::window::Window {
+                    cells: *window,
+                    head_dim: *head_dim,
+                    sm_scale: *sm_scale,
+                    strip: crate::kernels_slang::attn::window::STRIP,
+                },
+                self.tensor(*o),
+                self.grid_base(*grid, *q)?,
+            ),
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (tq, table) = (self.placed(*q), self.placed(*grid));
+                let weights = self
+                    .channel_weights(table.rows.saturating_mul(tq.width), *head_dim)
+                    .ok_or_else(|| crate::kernels_slang::Error::Backend {
+                        op: "attn.channel",
+                        detail: format!(
+                            "the load reserved no room for the weights of {} clip(s) of {} \
+                             channels in groups of {head_dim}",
+                            table.rows, tq.width
+                        ),
+                    })?;
+                crate::kernels_slang::attn::channel::attention(
+                    self.ctx,
+                    [tq, self.placed(*k), self.placed(*v)],
+                    table,
+                    *head_dim,
+                    weights,
+                    self.placed(*o),
+                    self.grid_base(*grid, *q)?,
+                )
             }
             Attn::Voxel {
                 q,
@@ -427,25 +586,25 @@ impl<B: GpuApi> Run<'_, B> {
                 // One value at several of the three is one tensor, so the
                 // kernel can read it through one binding where the host
                 // refuses overlapping views (`Encode::binds_overlap`).
-                let tq = self.tensor(*q);
-                let tk = if k == q { tq } else { self.tensor(*k) };
+                let tq = self.placed(*q);
+                let tk = if k == q { tq } else { self.placed(*k) };
                 let tv = if v == q {
                     tq
                 } else if v == k {
                     tk
                 } else {
-                    self.tensor(*v)
+                    self.placed(*v)
                 };
                 crate::kernels_slang::attn::voxel::attention(
                     self.ctx,
                     tq,
                     tk,
                     tv,
-                    self.tensor(*grid),
+                    self.placed(*grid),
                     *segment,
                     *sm_scale,
-                    self.tensor(*o),
-                    self.grid_base(*grid, *q),
+                    self.placed(*o),
+                    self.grid_base(*grid, *q)?,
                 )
             }
             Attn::Plan {
@@ -467,14 +626,12 @@ impl<B: GpuApi> Run<'_, B> {
                     ),
                 }
                 let fire = self.bindings();
-                let (positions, t) = (fire.positions, fire.tables);
+                let t = fire.tables;
                 let built = sdpa::Tables::plan(
                     "attn.plan",
                     sdpa::Tables {
-                        positions: self.attended_rows(positions),
-                        request_of_token: self.attended_rows(t.request_of_token),
+                        row_table: self.attended_rows(t.row_table),
                         mask: t.mask,
-                        mask_words: self.attended_rows(t.mask_words),
                         row0: self.row0(),
                         table0: self.row0(),
                         rows: self.window_rows(),
@@ -489,7 +646,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Ok(())
             }
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -508,11 +665,11 @@ impl<B: GpuApi> Run<'_, B> {
                 rel: None,
                 lse: None,
             } if self.is_decode_plan(*plan) => self.decode_attention(
-                *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, None,
+                *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, None, None,
             ),
 
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -527,8 +684,8 @@ impl<B: GpuApi> Run<'_, B> {
                 mask,
                 selection: None,
                 bias: None,
-                // This backend splits no prompt's rows, so a replay floor stays 0.
-                floor: _,
+                // (a row with a floor reads from it: below)
+                floor: None,
                 causal: true,
                 selected: None,
                 rel: None,
@@ -544,29 +701,76 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 self.attended(*o),
                 None,
+                None,
             ),
 
+            Attn::ReplayFloor {
+                positions,
+                state,
+                mark,
+                floor,
+            } => {
+                let state = self.state_pool(*state);
+                if state.bank.dtype != poem_ir::Dtype::I32 || state.bank.width != 1 {
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
+                }
+                let ([positions, floor], span) = self.windowed([*positions, *floor]);
+                let indptr = self.qo_indptr();
+                crate::kernels_slang::attn::replay_floor::replay_floor(
+                    self.ctx,
+                    [positions, floor],
+                    (indptr, indptr.rows.saturating_sub(1)),
+                    &state,
+                    *mark,
+                    self.row0(),
+                    span,
+                )
+            }
+            Attn::KvEnds {
+                request_of_token,
+                cache: _,
+                ends,
+            } => {
+                // Every page table counts alike the keys of a lane that holds any.
+                let Some(kv_len) = self.bindings().geometry.first().and_then(|t| t.kv_len) else {
+                    return Err(crate::kernels_slang::Error::Backend {
+                        op: op.name(),
+                        detail: "the fire binds no page table".into(),
+                    });
+                };
+                let ([rows, ends], span) = self.windowed([*request_of_token, *ends]);
+                crate::kernels_slang::attn::kv_ends::kv_ends(self.ctx, rows, kv_len, ends, span)
+            }
+            Attn::WindowSink {
+                q,
+                positions,
+                request_of_token,
+                cache,
+                sink,
+                window,
+                head_dim,
+                sm_scale,
+                o,
+            } => {
+                let ([q, ends, request_of_token, o], span) =
+                    self.windowed([*q, *positions, *request_of_token, *o]);
+                sdpa::window_sink(
+                    self.ctx,
+                    self.tuning().sdpa(self.tier(), *head_dim),
+                    q,
+                    ends,
+                    request_of_token,
+                    self.pool(*cache),
+                    self.tensor(*sink),
+                    *window,
+                    *head_dim,
+                    *sm_scale,
+                    o,
+                    span,
+                )
+            }
             Attn::Paged {
-                selection: Some(_),
-                bias: None,
-                selected: Some(poem_ir::Blocks { per_head: true, .. }),
-                lse: None,
-                ..
-            }
-            | Attn::IndexTopk {
-                score: IndexScore::BlockMax,
-                ..
-            }
-            | Attn::IndexTopk {
-                score: IndexScore::PooledTokens,
-                ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            // Bounded replay's floors are DeepSeek-V4.1's, served on CUDA.
-            Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
-            Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -581,11 +785,7 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
                 bias: None,
-                selected:
-                    Some(poem_ir::Blocks {
-                        ratio,
-                        per_head: false,
-                    }),
+                selected: Some(blocks),
                 rel: None,
                 lse: None,
             } if self.is_decode_plan(*plan) => self.selected_attention(
@@ -597,11 +797,11 @@ impl<B: GpuApi> Run<'_, B> {
                 *window,
                 *head_dim,
                 *sm_scale,
-                *ratio,
+                *blocks,
                 *o,
             ),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -617,11 +817,7 @@ impl<B: GpuApi> Run<'_, B> {
                 // This backend splits no prompt's rows, so a replay floor stays 0.
                 floor: _,
                 causal: true,
-                selected:
-                    Some(poem_ir::Blocks {
-                        ratio,
-                        per_head: false,
-                    }),
+                selected: Some(blocks),
                 rel: None,
                 lse: None,
             } => {
@@ -638,7 +834,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *window,
                     *head_dim,
                     *sm_scale,
-                    *ratio,
+                    *blocks,
                     *o,
                 )
             }
@@ -651,8 +847,10 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
             } => {
-                // The kernels read `q`, `k` and `v` cut at one window, the
-                // segments counting from where its first row stands.
+                // The kernels step to the window's rows and to its boundaries,
+                // which count from where the first of those rows stands.
+                let ([tq, tk, tv, to], window) = self.windowed([*q, *k, *v, *o]);
+                let ([table], bounds) = self.windowed([*segments]);
                 let seg_base = self.segments_base(*segments, *q).map_err(|detail| {
                     crate::kernels_slang::Error::Backend {
                         op: "attn.dense",
@@ -666,20 +864,24 @@ impl<B: GpuApi> Run<'_, B> {
                     vec![
                         poem_ir::BoundAttr::U32(*head_dim),
                         poem_ir::BoundAttr::F32(*sm_scale),
+                        poem_ir::BoundAttr::U32(bounds.row0),
                     ],
                 )? {
                     return Ok(());
                 }
                 crate::kernels_slang::attn::dense::bidirectional(
                     self.ctx,
-                    self.tensor(*q),
-                    self.tensor(*k),
-                    self.tensor(*v),
-                    self.tensor(*segments),
+                    self.dense_tier(),
+                    tq,
+                    tk,
+                    tv,
+                    table,
+                    bounds,
                     seg_base,
                     *head_dim,
                     *sm_scale,
-                    self.tensor(*o),
+                    to,
+                    window,
                 )
             }
             Attn::Ragged {
@@ -717,8 +919,8 @@ impl<B: GpuApi> Run<'_, B> {
                         return Err(crate::kernels_slang::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model \
-                                     states none on: only an attention the model text spells \
-                                     `stated_group_mask()` reads a lane's mask"
+                                     states none on: only an attention its text gives \
+                                     `mask = True` reads a lane's mask"
                                 .to_string(),
                         });
                     }
@@ -770,6 +972,7 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::attn::dense::ragged(
                     self.ctx,
+                    self.dense_tier(),
                     self.uncut(*q),
                     self.uncut(*k),
                     self.uncut(*v),
@@ -783,12 +986,123 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
+                ahead,
+                mask,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
                 causal: false,
-                mask: Some(_),
+                floor: _,
+                sm_scale,
+                o,
                 selection: None,
                 bias: None,
-                ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                selected: None,
+                rel: None,
+                lse: None,
+            } => self.wide_attention(
+                *q,
+                *plan,
+                mask.map(|mask| self.tensor(mask)),
+                *cache,
+                *window,
+                sdpa::Reach::Span {
+                    rows: self.attended_rows(self.bindings().tables.spans),
+                    ahead: *ahead,
+                },
+                *head_dim,
+                *kv_heads,
+                *sm_scale,
+                self.attended(*o),
+            ),
+            // A row bounded by its first key or its last, or both: the rows
+            // of an encoder-decoder's tokens over the memory they hold first
+            // (`attend_tokens`, `attend_memory`), a picture's to its end.
+            Attn::Paged {
+                ceiling,
+                ahead: None,
+                mask,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
+                causal: true,
+                floor,
+                sm_scale,
+                o,
+                selection: None,
+                bias: None,
+                selected: None,
+                rel: None,
+                lse: None,
+            } if ceiling.is_some() || floor.is_some() => self.wide_attention(
+                *q,
+                *plan,
+                mask.map(|mask| self.tensor(mask)),
+                *cache,
+                *window,
+                sdpa::Reach::Bounds {
+                    first: floor.map(|floor| self.attended(floor)),
+                    last: ceiling.map(|ceiling| self.attended(ceiling)),
+                },
+                *head_dim,
+                *kv_heads,
+                *sm_scale,
+                self.attended(*o),
+            ),
+            Attn::Paged {
+                ceiling: None,
+                ahead: None,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
+                sm_scale,
+                o,
+                lse,
+                // This backend splits no prompt's rows, so a replay floor stays 0.
+                floor: _,
+                mask,
+                selection: None,
+                bias: Some(bias),
+                causal: true,
+                selected: None,
+                rel: Some(rel),
+            } => {
+                let bias = Some(sdpa::Bias {
+                    rows: self.attended(*bias),
+                    extent: rel.extent,
+                    log_floor: rel.log_floor,
+                    log_alpha: rel.log_alpha,
+                });
+                if self.is_decode_plan(*plan) {
+                    self.decode_attention(
+                        *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, *lse, bias,
+                    )
+                } else {
+                    self.prefill_attention(
+                        *q,
+                        *plan,
+                        mask.map(|mask| self.tensor(mask)),
+                        *cache,
+                        *window,
+                        *head_dim,
+                        *kv_heads,
+                        *sm_scale,
+                        self.attended(*o),
+                        lse.map(|lse| self.attended(lse)),
+                        bias,
+                    )
+                }
+            }
             Attn::Paged {
                 selection: None,
                 bias: Some(_),
@@ -796,7 +1110,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 mask,
                 q,
@@ -824,9 +1138,10 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 *o,
                 Some(*lse),
+                None,
             ),
             Attn::Paged {
-                ceiling: _,
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -856,6 +1171,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *sm_scale,
                 self.attended(*o),
                 Some(self.attended(*lse)),
+                None,
             ),
             Attn::KvAppend {
                 k,
@@ -974,15 +1290,17 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let ([q_nope, q_latent], span) = self.windowed([*q_nope, *q_latent]);
                 crate::kernels_slang::attn::mla::absorb_q(
                     self.ctx,
-                    self.tensor(*q_nope),
+                    q_nope,
                     self.tensor(*kv_b),
                     *heads,
                     *kv_lora_rank,
                     *nope_dim,
                     *v_head_dim,
-                    self.tensor(*q_latent),
+                    q_latent,
+                    span,
                 )
             }
             Attn::MlaAbsorbOut {
@@ -1007,15 +1325,17 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let ([latent, o], span) = self.windowed([*latent, *o]);
                 crate::kernels_slang::attn::mla::absorb_out(
                     self.ctx,
-                    self.tensor(*latent),
+                    latent,
                     self.tensor(*kv_b),
                     *heads,
                     *kv_lora_rank,
                     *v_head_dim,
                     *nope_dim,
-                    self.tensor(*o),
+                    o,
+                    span,
                 )
             }
             Attn::MlaKvAppend {
@@ -1025,35 +1345,45 @@ impl<B: GpuApi> Run<'_, B> {
                 write_page,
                 write_offset,
             } => {
-                if self.try_attn_primitive(
-                    "attn.mla_kv_append",
-                    vec![
-                        Some(*kv_c),
-                        *k_pe,
-                        Some(*cache),
-                        Some(*write_page),
-                        Some(*write_offset),
-                    ],
-                    vec![],
-                    vec![],
-                )? {
+                let ([kv, pe], window) = self.windowed([*kv_c, k_pe.unwrap_or(*kv_c)]);
+                let ([page, offset], tables) = self.windowed([*write_page, *write_offset]);
+                let at = crate::kernels_slang::attn::kv_append::Rows {
+                    window,
+                    tables: tables.row0,
+                };
+                if window.row0 == tables.row0
+                    && self.try_attn_primitive(
+                        "attn.mla_kv_append",
+                        vec![
+                            Some(*kv_c),
+                            *k_pe,
+                            Some(*cache),
+                            Some(*write_page),
+                            Some(*write_offset),
+                        ],
+                        vec![],
+                        vec![],
+                    )?
+                {
                     return Ok(());
                 }
                 match k_pe {
-                    Some(k_pe) => crate::kernels_slang::attn::mla::kv_append(
+                    Some(_) => crate::kernels_slang::attn::mla::kv_append(
                         self.ctx,
-                        self.tensor(*kv_c),
-                        self.tensor(*k_pe),
+                        kv,
+                        pe,
                         self.pool(*cache),
-                        self.tensor(*write_page),
-                        self.tensor(*write_offset),
+                        page,
+                        offset,
+                        at,
                     ),
                     None => crate::kernels_slang::attn::index::kv_append(
                         self.ctx,
-                        self.tensor(*kv_c),
+                        kv,
                         self.pool(*cache),
-                        self.tensor(*write_page),
-                        self.tensor(*write_offset),
+                        page,
+                        offset,
+                        at,
                     ),
                 }
             }
@@ -1073,8 +1403,10 @@ impl<B: GpuApi> Run<'_, B> {
             } => {
                 // The manifests' kernels land no log-sum-exp and read every
                 // key.
+                let from = self.rowed(*q).1;
                 if lse.is_none()
                     && window.is_none()
+                    && from == self.row0()
                     && self.try_attn_primitive(
                         "attn.mla_paged",
                         vec![Some(*q), Some(*q_pe), None, Some(*cache)],
@@ -1093,35 +1425,49 @@ impl<B: GpuApi> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
+                let lse_of = lse.unwrap_or(*o);
+                let ([q, q_pe, o, lse_t], span) = self.windowed([*q, *q_pe, *o, lse_of]);
+                let lse = lse.map(|_| lse_t);
+                let positions = self.attended_rows(positions);
+                let request_of_token = self.attended_rows(request_of_token);
+                let span = crate::kernels_slang::attn::kv_append::Rows {
+                    window: span,
+                    tables: self.row0(),
+                };
                 if self.is_step_window() {
                     crate::kernels_slang::attn::mla::attention_decode(
                         self.ctx,
-                        self.tensor(*q),
-                        self.tensor(*q_pe),
+                        q,
+                        q_pe,
                         self.pool(*cache),
-                        self.cut_rows(positions),
-                        self.cut_rows(request_of_token),
+                        positions,
+                        request_of_token,
                         *heads,
                         *kv_lora_rank,
                         *sm_scale,
-                        self.tensor(*o),
-                        lse.map(|l| self.tensor(l)),
+                        o,
+                        lse,
                         *window,
+                        span,
                     )
                 } else {
                     crate::kernels_slang::attn::mla::attention_prefill(
                         self.ctx,
-                        self.ragged(*q),
-                        self.tensor(*q_pe),
+                        crate::kernels_slang::RaggedTensor {
+                            data: q,
+                            indptr: self.qo_indptr(),
+                        },
+                        q_pe,
                         self.pool(*cache),
-                        self.cut_rows(positions),
-                        self.cut_rows(request_of_token),
+                        positions,
+                        request_of_token,
                         *heads,
                         *kv_lora_rank,
                         *sm_scale,
-                        self.tensor(*o),
-                        lse.map(|l| self.tensor(l)),
+                        o,
+                        lse,
                         *window,
+                        span,
                     )
                 }
             }
@@ -1139,7 +1485,9 @@ impl<B: GpuApi> Run<'_, B> {
                 window: None,
             } => {
                 // The manifests' kernels land no log-sum-exp.
+                let from = self.rowed(*q).1;
                 if lse.is_none()
+                    && from == self.row0()
                     && self.try_attn_primitive(
                         "attn.mla_paged",
                         vec![Some(*q), Some(*q_pe), Some(*selection), Some(*cache)],
@@ -1158,35 +1506,50 @@ impl<B: GpuApi> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
+                let lse_of = lse.unwrap_or(*o);
+                let ([q, q_pe, o, selection, lse_t], span) =
+                    self.windowed([*q, *q_pe, *o, *selection, lse_of]);
+                let lse = lse.map(|_| lse_t);
+                let positions = self.attended_rows(positions);
+                let request_of_token = self.attended_rows(request_of_token);
+                let span = crate::kernels_slang::attn::kv_append::Rows {
+                    window: span,
+                    tables: self.row0(),
+                };
                 if self.is_step_window() {
                     crate::kernels_slang::attn::mla::attention_decode_selected(
                         self.ctx,
-                        self.tensor(*q),
-                        self.tensor(*q_pe),
-                        self.tensor(*selection),
+                        q,
+                        q_pe,
+                        selection,
                         self.pool(*cache),
-                        self.cut_rows(positions),
-                        self.cut_rows(request_of_token),
+                        positions,
+                        request_of_token,
                         *heads,
                         *kv_lora_rank,
                         *sm_scale,
-                        self.tensor(*o),
-                        lse.map(|l| self.tensor(l)),
+                        o,
+                        lse,
+                        span,
                     )
                 } else {
                     crate::kernels_slang::attn::mla::attention_prefill_selected(
                         self.ctx,
-                        self.ragged(*q),
-                        self.tensor(*q_pe),
-                        self.tensor(*selection),
+                        crate::kernels_slang::RaggedTensor {
+                            data: q,
+                            indptr: self.qo_indptr(),
+                        },
+                        q_pe,
+                        selection,
                         self.pool(*cache),
-                        self.cut_rows(positions),
-                        self.cut_rows(request_of_token),
+                        positions,
+                        request_of_token,
                         *heads,
                         *kv_lora_rank,
                         *sm_scale,
-                        self.tensor(*o),
-                        lse.map(|l| self.tensor(l)),
+                        o,
+                        lse,
+                        span,
                     )
                 }
             }
@@ -1199,7 +1562,7 @@ impl<B: GpuApi> Run<'_, B> {
                 head_dim,
                 top_k,
                 ratio,
-                score: IndexScore::Pooled,
+                score: score @ (IndexScore::Pooled | IndexScore::PooledTokens),
                 selection,
             } => {
                 let Some(scores) = self.index_scores() else {
@@ -1209,21 +1572,72 @@ impl<B: GpuApi> Run<'_, B> {
                 };
                 let fire = self.bindings();
                 let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
+                let ([q, weighed, selection], span) =
+                    self.windowed([*q, weights.unwrap_or(*q), *selection]);
                 crate::kernels_slang::attn::index::topk(
                     self.ctx,
-                    self.tensor(*q),
-                    weights.map(|w| self.tensor(w)),
+                    q,
+                    weights.map(|_| weighed),
                     self.pool(*keys),
-                    self.cut_rows(positions),
-                    self.cut_rows(request_of_token),
+                    self.attended_rows(positions),
+                    self.attended_rows(request_of_token),
                     scores,
                     *heads,
                     *head_dim,
                     *top_k,
                     *ratio,
-                    self.tensor(*selection),
+                    *score == IndexScore::PooledTokens,
+                    selection,
+                    crate::kernels_slang::attn::kv_append::Rows {
+                        window: span,
+                        tables: self.row0(),
+                    },
                 )
             }
+
+            Attn::IndexTopk {
+                q,
+                weights: None,
+                keys,
+                heads,
+                head_dim,
+                top_k,
+                ratio,
+                score: IndexScore::BlockMax,
+                selection,
+            } => {
+                let Some(scores) = self.index_scores() else {
+                    return Err(crate::kernels_slang::Error::Unsupported {
+                        op: "attn.index_topk",
+                    });
+                };
+                let fire = self.bindings();
+                let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
+                let ([q, selection], span) = self.windowed([*q, *selection]);
+                crate::kernels_slang::attn::index::topk_block_max(
+                    self.ctx,
+                    q,
+                    self.pool(*keys),
+                    self.attended_rows(positions),
+                    self.attended_rows(request_of_token),
+                    scores,
+                    *heads,
+                    *head_dim,
+                    *top_k,
+                    *ratio,
+                    selection,
+                    crate::kernels_slang::attn::kv_append::Rows {
+                        window: span,
+                        tables: self.row0(),
+                    },
+                )
+            }
+
+            Attn::IndexTopk {
+                weights: Some(_),
+                score: IndexScore::BlockMax,
+                ..
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
 
             Attn::IndexBlockMean {
                 boundary_pos,
@@ -1244,14 +1658,17 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let ([pos, req, entries], window) =
+                    self.windowed([*boundary_pos, *boundary_req, *entries]);
                 crate::kernels_slang::attn::index::block_mean(
                     self.ctx,
-                    self.tensor(*boundary_pos),
-                    self.tensor(*boundary_req),
+                    pos,
+                    req,
                     self.pool(*keys),
                     *head_dim,
                     *ratio,
-                    self.tensor(*entries),
+                    entries,
+                    window,
                 )
             }
             Attn::PoolBoundary {
@@ -1274,27 +1691,32 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let ([at, valid, pos, req, rope], window) = self.windowed([
+                    *positions,
+                    *row_valid,
+                    *boundary_pos,
+                    *boundary_req,
+                    *boundary_rope,
+                ]);
+                let owner = self.beside(window, self.bindings().tables.request_of_token);
                 if self.is_step_window() {
                     crate::kernels_slang::attn::pool::boundary_decode(
-                        self.ctx,
-                        self.tensor(*positions),
-                        self.cut_rows(self.bindings().tables.request_of_token),
-                        self.tensor(*row_valid),
-                        *ratio,
-                        self.tensor(*boundary_pos),
-                        self.tensor(*boundary_req),
-                        self.tensor(*boundary_rope),
+                        self.ctx, at, owner, valid, *ratio, pos, req, rope, window,
                     )
                 } else {
                     crate::kernels_slang::attn::pool::boundary_prefill(
                         self.ctx,
-                        self.ragged(*positions),
-                        self.cut_rows(self.bindings().tables.request_of_token),
-                        self.tensor(*row_valid),
+                        crate::kernels_slang::RaggedTensor {
+                            data: at,
+                            ..self.ragged(*positions)
+                        },
+                        owner,
+                        valid,
                         *ratio,
-                        self.tensor(*boundary_pos),
-                        self.tensor(*boundary_req),
-                        self.tensor(*boundary_rope),
+                        pos,
+                        req,
+                        rope,
+                        window,
                     )
                 }
             }
@@ -1313,16 +1735,19 @@ impl<B: GpuApi> Run<'_, B> {
                         op: "attn.pool_gather",
                     });
                 };
+                let ([pos, req, entries], window) =
+                    self.windowed([*boundary_pos, *boundary_req, *entries]);
                 crate::kernels_slang::attn::pool::gather(
                     self.ctx,
-                    self.tensor(*boundary_pos),
-                    self.tensor(*boundary_req),
+                    pos,
+                    req,
                     self.pool(*pages),
                     *head_dim,
                     *ratio,
                     state,
                     ape.map(|id| self.tensor(id)),
-                    self.tensor(*entries),
+                    entries,
+                    window,
                 )
             }
 
@@ -1340,16 +1765,22 @@ impl<B: GpuApi> Run<'_, B> {
                         op: "attn.pool_state_write",
                     });
                 };
+                let ([kv, score], window) = self.windowed([*kv, *score]);
+                let ([page, offset], tables) = self.windowed([*write_page, *write_offset]);
                 crate::kernels_slang::attn::pool::state_write(
                     self.ctx,
-                    self.tensor(*kv),
-                    self.tensor(*score),
+                    kv,
+                    score,
                     self.pool(*pages),
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
+                    page,
+                    offset,
                     *head_dim,
                     *ratio,
                     state,
+                    crate::kernels_slang::attn::kv_append::Rows {
+                        window,
+                        tables: tables.row0,
+                    },
                 )
             }
             Attn::PoolKvAppend {
@@ -1359,15 +1790,21 @@ impl<B: GpuApi> Run<'_, B> {
                 pool: into,
                 write_page,
                 write_offset,
-            } => crate::kernels_slang::attn::pool::kv_append(
-                self.ctx,
-                self.tensor(*entries),
-                self.tensor(*boundary_pos),
-                self.tensor(*boundary_req),
-                self.pool(*into),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
+                ratio: _,
+            } => {
+                let ([entries, pos, req], window) =
+                    self.windowed([*entries, *boundary_pos, *boundary_req]);
+                crate::kernels_slang::attn::pool::kv_append(
+                    self.ctx,
+                    entries,
+                    pos,
+                    req,
+                    self.pool(*into),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                    window,
+                )
+            }
             Attn::PoolLse {
                 q,
                 positions,
@@ -1381,19 +1818,24 @@ impl<B: GpuApi> Run<'_, B> {
                 lse,
                 selection: None,
                 top_k: None,
-            } => crate::kernels_slang::attn::pool::attention_lse(
-                self.ctx,
-                self.tensor(*q),
-                self.tensor(*positions),
-                self.tensor(*request_of_token),
-                self.pool(*entries),
-                *ratio,
-                *heads,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o),
-                self.tensor(*lse),
-            ),
+            } => {
+                let ([q, positions, owner, o, lse], window) =
+                    self.windowed([*q, *positions, *request_of_token, *o, *lse]);
+                crate::kernels_slang::attn::pool::attention_lse(
+                    self.ctx,
+                    q,
+                    positions,
+                    owner,
+                    self.pool(*entries),
+                    *ratio,
+                    *heads,
+                    *head_dim,
+                    *sm_scale,
+                    o,
+                    lse,
+                    window,
+                )
+            }
             Attn::PoolLse {
                 q,
                 positions,
@@ -1407,21 +1849,26 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
                 lse,
-            } => crate::kernels_slang::attn::pool::attention_lse_selected(
-                self.ctx,
-                self.tensor(*q),
-                self.tensor(*positions),
-                self.tensor(*request_of_token),
-                self.tensor(*selection),
-                self.pool(*entries),
-                *ratio,
-                *top_k,
-                *heads,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o),
-                self.tensor(*lse),
-            ),
+            } => {
+                let ([q, positions, owner, selection, o, lse], window) =
+                    self.windowed([*q, *positions, *request_of_token, *selection, *o, *lse]);
+                crate::kernels_slang::attn::pool::attention_lse_selected(
+                    self.ctx,
+                    q,
+                    positions,
+                    owner,
+                    selection,
+                    self.pool(*entries),
+                    *ratio,
+                    *top_k,
+                    *heads,
+                    *head_dim,
+                    *sm_scale,
+                    o,
+                    lse,
+                    window,
+                )
+            }
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
             Attn::Paged { .. } | Attn::MlaPaged { .. } | Attn::PoolLse { .. } => {

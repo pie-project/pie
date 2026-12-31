@@ -87,18 +87,11 @@ impl FireRequest {
             .max(self.pads_to as usize)
     }
 
-    /// The rows the fire reads out: a lane's last row, the rows it names,
-    /// or none.
+    /// The rows the fire reads out through the engine's table of readout
+    /// rows ([`::engine::Lane::table_rows`]).
     #[must_use]
     pub fn readouts(&self) -> usize {
-        self.lanes
-            .iter()
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
-            .sum()
+        self.lanes.iter().map(|lane| lane.table_rows()).sum()
     }
 
     /// The rows the fire's sequence lanes read out: [`Self::readouts`]
@@ -111,12 +104,14 @@ impl FireRequest {
         self.lanes
             .iter()
             .filter(|lane| !lane.kv_less)
-            .map(|lane| match &lane.readout {
-                engine::fire::Readout::Last => 1,
-                engine::fire::Readout::Rows(rows) => rows.len(),
-                engine::fire::Readout::None => 0,
-            })
+            .map(|lane| lane.table_rows())
             .sum()
+    }
+
+    /// Whether none of its lanes holds kv.
+    #[must_use]
+    pub fn kv_less(&self) -> bool {
+        self.lanes.iter().all(|lane| lane.kv_less)
     }
 
     pub fn pages(&self) -> impl Iterator<Item = u32> + '_ {
@@ -183,9 +178,14 @@ pub struct StepFire {
     pub shapes: Option<&'static ::engine::StepShapes>,
 }
 
-#[derive(Default)]
 pub struct FrameFire {
     pub steps: Vec<StepFire>,
+    /// The rows the pool's rung holds free of state for its widest step: the
+    /// step's own, those it carries as a rung counts them, or the buffered
+    /// rung it pads to, whichever is more. The pool comes down under none of
+    /// it while the frame flies, and the engine lays no fire of it past them
+    /// ([`::engine::FrameSubmission::cleared`]).
+    pub cleared: usize,
     /// Scheduled pipeline wave slot (`0` for `P = 1`, `0..W` for `P > 1`).
     pub wave_slot: u32,
 }

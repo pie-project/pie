@@ -1,19 +1,18 @@
-# MiniMax-M3 and MiniMax-M3.1-Flash, their language models, as a program:
-# `minimax_m3(c)` is the model of dimensions `c`, each size's in `SIZES`.
-# Dense GQA and a clamped SwiGLU-OAI MLP on the first `c.dense_layers`
-# layers; block-indexed sparse attention and routed experts beside a shared
-# one on the rest. Its weights state no dtype: the deployment's precisions
-# hold them, each declared in a group: `proj` (the attentions' projections,
-# the dense MLPs and the shared expert), `index` (the indexers'
-# projections), `experts` (the routed banks), `router`, `table` and `head`.
+# MiniMax-M3 and MiniMax-M3.1-Flash as a program: `minimax_m3(c)` is the
+# model of dimensions `c`, each size's in `SIZES`.
+# Dense GQA and a clamped SwiGLU-OAI MLP on the first `c.dense_layers` layers;
+# block-indexed sparse attention and routed experts beside a shared one on the
+# rest. The picture tower, a CLIP-like ViT turned over time, rows and
+# columns, is the part `vision`.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
 # size=m3p1_flash`); a release is read onto it by importers/minimax_m3.poem.
 
 load("./lib/attn.poem", "attend")
+load("./lib/clips.poem", "paired")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
 load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 
@@ -36,12 +35,12 @@ TOKENIZER = tokenizer.byte_bpe(
     }),
 )
 
-def swiglu_oai(hidden, inter, alpha, limit):
+def swiglu_oai(hidden, inter, alpha, limit, dtype = None):
     """A clamped SwiGLU-OAI MLP `inter` wide."""
     s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
+        gate = linear(hidden, inter, dtype = dtype),
+        up = linear(hidden, inter, dtype = dtype),
+        down = linear(inter, hidden, dtype = dtype),
     )
 
     def forward(s, x):
@@ -56,21 +55,29 @@ def indexer(c, keys):
     token, the state `keys`."""
     hd = c.index_head_dim
     s = struct(
-        q_proj = linear(c.hidden, c.index_heads * hd, group = "index"),
-        k_proj = linear(c.hidden, hd, group = "index"),
+        q_proj = linear(c.hidden, c.index_heads * hd, dtype = c.dtype),
+        k_proj = linear(c.hidden, hd, dtype = c.dtype),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         keys = keys,
     )
 
     def forward(s, x, inputs):
-        keys = inputs.kv(s.keys)
         positions = inputs.positions()
         q = s.q_norm(s.q_proj(x))
         k = s.k_norm(s.k_proj(x))
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.index_kv_append(k, keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
-        return ops.attn.index_topk(q, None, keys, c.index_heads, hd, c.index_top_k, c.index_block, score = "block_max")
+        ops.attn.index_kv_append(k, s.keys)
+        return ops.attn.index_topk(
+            q,
+            None,
+            s.keys,
+            c.index_heads,
+            hd,
+            c.index_top_k,
+            c.index_block,
+            score = "block_max",
+        )
 
     return module(s, forward)
 
@@ -79,10 +86,10 @@ def attention(c, kv, ratio = None):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        q_proj = linear(c.hidden, c.q_heads * hd, dtype = c.dtype),
+        k_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v_proj = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o_proj = linear(c.q_heads * hd, c.hidden, dtype = c.dtype),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -93,23 +100,21 @@ def attention(c, kv, ratio = None):
         k = s.k_norm(s.k_proj(x))
         v = s.v_proj(x)
         q, k = ops.elemwise.rope(q, inputs.positions(), hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, s.kv)
+        k, v = s.kv.append(k, v)
 
         # Each lane by its kind; on a sparse layer decode and prefill lanes read
         # the key blocks the indexer picked, one pick a head.
         selection = select() if select != None else None
         o = attend(
             q,
-            inputs,
-            s.kv,
-            c.q_heads,
-            c.kv_heads,
+            k,
+            v,
             hd,
             sm_scale,
             mask = True,
             selection = selection,
             ratio = ratio,
-            per_head = True,
+            per_head = selection != None,
             scores = True,
         )
         return s.o_proj(o)
@@ -137,18 +142,16 @@ def decoder_layer(l, c, experts):
                 c.inter,
                 experts,
                 min(c.top_k, experts),
-                None,
                 router_f32 = True,
                 score = routing.sigmoid(renormalize = True, scaling = c.routed_scaling),
                 bias = True,
                 act = gating.swiglu_alpha(c.swiglu_alpha),
                 limit = c.swiglu_limit,
-                shared = swiglu_oai(c.hidden, c.shared_inter, c.swiglu_alpha, c.swiglu_limit),
-                group = "experts",
-                router_group = "router",
+                shared = swiglu_oai(c.hidden, c.shared_inter, c.swiglu_alpha, c.swiglu_limit, dtype = c.dtype),
+                dtype = c.experts_dtype,
             ) if sparse else None
         ),
-        dense = None if sparse else swiglu_oai(c.hidden, c.dense_inter, c.swiglu_alpha, c.swiglu_limit),
+        dense = None if sparse else swiglu_oai(c.hidden, c.dense_inter, c.swiglu_alpha, c.swiglu_limit, dtype = c.dtype),
     )
 
     def forward(s, y, inputs):
@@ -162,49 +165,117 @@ def decoder_layer(l, c, experts):
 
     return module(s, forward)
 
+# The tower's patches: 14 pixels, two frames deep, merged 2x2.
+PATCH = 14
+MERGE = 2
+TEMPORAL = 2
+
+# The release's normalization of a picture's channels (CLIP's).
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
+
+# How a picture is read: in whole blocks.
+PICTURE = {
+    "frame": {"smart": {"factor": 28, "min_pixels": 3136, "max_pixels": 451584}},
+    "filter": "bicubic",
+    "span": ["]<]start of image[>[", "]<]image[>[", "]<]end of image[>["],
+}
+
+# What it makes of a clip (its `MiniMaxM3VLVideoProcessor`): a frame a second,
+# each two a still behind its time, four of those read together.
+VIDEO = {
+    "sampled": {"even": {"fps": 1.0, "least": 4, "most": 768}},
+    "together": TEMPORAL,
+    "run": 4,
+    "frame": {"smart": {"factor": 28, "min_pixels": 3136, "max_pixels": 602112}},
+    "filter": "bicubic",
+    "stamp": {"text": "]<]{s} seconds[>["},
+    "span": ["]<]start of image[>[", "]<]video[>[", "]<]end of image[>["],
+}
+
+def vision_block(v):
+    th = v.hidden
+    hd = th // v.heads
+    # The pairs an axis turns; what is left of a head past the three does not
+    # turn.
+    pairs = hd // 3 // 2
+    s = struct(
+        norm1 = layernorm(th, eps = v.eps),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        o_proj = linear(th, th, bias = True),
+        norm2 = layernorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter, bias = True),
+        fc2 = linear(v.inter, th, bias = True),
+    )
+
+    def forward(s, y, at):
+        n = s.norm1(y)
+        q, k = ops.elemwise.rope(s.q_proj(n), at, hd, v.theta, rotary.mrope([pairs] * 3, "blocked", 6 * pairs), k = s.k_proj(n))
+        o = ops.attention(q, k, s.v_proj(n), hd, f32(1.0 / f32(sqrt(hd))), within = "run")
+        y = residual_add(s.o_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    """The picture tower of dimensions `v`: patches of two frames (a still
+    its one twice), a clip's attending over the times of their run, each projected to the trunk's `out` columns, then four
+    together to a token."""
+    th = v.hidden
+    s = struct(
+        patch_embed = linear(3 * TEMPORAL * PATCH * PATCH, th),
+        pre_norm = layernorm(th, eps = v.eps),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        proj1 = linear(th, out, bias = True),
+        proj2 = linear(out, out, bias = True),
+        merge1 = linear(MERGE * MERGE * out, out, bias = True),
+        merge2 = linear(out, out, bias = True),
+    )
+
+    def forward(s, inputs):
+        x = paired(inputs.pixels(TEMPORAL * 3 * PATCH * PATCH), PATCH, MEAN, STD)
+        at = inputs.patch_positions()
+        y = s.pre_norm(s.patch_embed(x))
+        for b in s.blocks:
+            y = b(y, at)
+        y = s.proj2(ops.elemwise.gelu(s.proj1(y), False))
+        return s.merge2(ops.elemwise.gelu(s.merge1(ops.gather.merge_rows(y, MERGE)), False))
+
+    return module(s, forward)
+
 def minimax_m3(c, experts = None, kv_dtype = None):
-    """The MiniMax-M3 language model of dimensions `c`, `experts` routed
+    """The MiniMax-M3 model of dimensions `c`, `experts` routed
     experts wide (`c.experts` if none: a miniature reads its checkpoint's
     first ones), its kv rows at the dtype `kv_dtype` names, the
     deployment's where none."""
     experts = experts or c.experts
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         layers = [decoder_layer(l, c, experts) for l in range(c.layers)],
+        tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
         tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
+        if s.tower != None:
+            y = y.on(fact.media).place(s.tower(inputs)).everywhere()
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.head))
-
-    # Imported to `target`: under 4-bit codes the table, the head and the
-    # projections 8-bit, the indexers at the compute dtype; else the table and
-    # the head at the compute dtype; the router always at it.
-    def precisions(target):
-        if target == dtype.u4g64:
-            return {
-                "table": dtype.u8g64,
-                "head": dtype.u8g64,
-                "proj": dtype.u8g64,
-                "index": compute(target),
-                "router": compute(target),
-            }
-        return {"table": compute(target), "head": compute(target), "router": compute(target)}
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
-        # experts, NVFP4 ones, as the releases' configs state.
-        acts = {"proj": dtype.mxfp8a8g32, "index": dtype.mxfp8a8g32, "experts": [dtype.mxfp8a8g32, dtype.nvfp4a4]},
-        meta = published(c),
+        parts = {"vision": "tower"} if c.vision != None else {},
+        media = {"vision": media.image(patch = PATCH, block = MERGE, frames = TEMPORAL, mrope = False, mean = MEAN, std = STD)} if c.vision != None else {},
+        # Whether it takes pictures.
+        meta = published(c, {"picture": PICTURE, "video": VIDEO} if c.vision != None else {}),
         **({"kv": getattr(dtype, kv_dtype)} if kv_dtype != None else {})
     )
 
@@ -213,7 +284,7 @@ def minimax_m3(c, experts = None, kv_dtype = None):
 # its first six layers, three dense and three sparse, and eight of its
 # routed experts).
 SIZES = {
-    # MiniMax-M3 (MiniMaxAI/MiniMax-M3), its language model: 60 layers, three
+    # MiniMax-M3 (MiniMaxAI/MiniMax-M3), 60 layers, three
     # dense, then 128 routed experts beside a shared one.
     "m3": struct(
         layers = 60,
@@ -238,10 +309,11 @@ SIZES = {
         index_block = 128,
         index_top_k = 16,
         norm_eps = 1e-6,
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 5120, theta = 10000.0, eps = 1e-5),
     ),
 }
 
-# MiniMax-M3.1-Flash (MiniMaxAI/MiniMax-M3.1-Flash), its language model: M3's
+# MiniMax-M3.1-Flash (MiniMaxAI/MiniMax-M3.1-Flash), M3's
 # dimensions, its rope turning at 1e7; every layer ranks its key blocks (the
 # release's `sparse_attention_freq` all 1), its first three dense ones too.
 SIZES["m3p1_flash"] = amended(SIZES["m3"], theta = 10000000.0, index_from = 0)
@@ -254,16 +326,18 @@ FORMATS = {"m3": "m3", "m3p1_flash": "m3p1"}
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95}
 
-def config(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "m3", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, vision = True, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    c = sized("MiniMax-M3", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), context = 1048576)
+    return c if vision else amended(c, vision = None)
 
-def model(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
-    """MiniMax-M3's language model of the size `size` names (`SIZES`),
+def model(size = "m3", layers = None, experts = None, kv_dtype = None, dtype = None, experts_dtype = None, vision = True, **overrides):
+    """MiniMax-M3 of the size `size` names (`SIZES`),
     `layers` deep and `experts` routed experts wide where they are given (a
-    miniature reading its checkpoint's first layers and experts); its kv
+    miniature reading its checkpoint's first layers and experts), with its
+    picture tower unless `vision` is false; its kv
     rows at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where
     none."""
-    return minimax_m3(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype)
+    return minimax_m3(config(size = size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, vision = vision, **overrides), experts = experts, kv_dtype = kv_dtype)

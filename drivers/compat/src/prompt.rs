@@ -3,10 +3,12 @@
 //! chat's messages carry, and the encoding of the whole that a prefill can
 //! take. A family's template writes the rest ([`crate::formats`]).
 
-use crate::ChatRequest;
+use crate::hear::{Clip, Ear};
+use crate::{ChatRequest, Part};
 use inferlet::media;
 use inferlet::pieces::{Encoded, Mark, Pieces, Span};
 
+use crate::request::Still;
 use crate::vision::Vision;
 
 /// A request rendered to tokens.
@@ -19,7 +21,7 @@ pub struct Prompt<P = media::Picture> {
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
     /// Each clip, where the first of its rows sits in `tokens`.
-    pub clips: Vec<(u32, crate::hear::Clip)>,
+    pub clips: Vec<(u32, Clip)>,
     /// How many tokens stand ahead of a completion's text (a bos the
     /// tokenizer opens it on): a completion's echo does not spell them.
     pub prefix: usize,
@@ -40,11 +42,44 @@ pub type Opened = (Pieces, usize);
 pub fn build(
     req: &ChatRequest,
     text: impl FnOnce(&str) -> Opened,
-    chat: impl FnOnce(&mut Vec<media::Image>) -> Result<Pieces, String>,
+    chat: impl FnOnce(&mut Vec<media::Picture>) -> Result<Pieces, String>,
 ) -> Result<Prompt, String> {
-    build_encoded(req, text, |images| {
-        chat(images)?.try_encode(inferlet::pieces::encode_marked)
-    })
+    build_heard(req, text, |images, _| chat(images))
+}
+
+/// [`build`] for a template that writes clips too: `chat` keeps each it
+/// hears ([`clips`]) in the second vector.
+///
+/// # Errors
+///
+/// As [`build`].
+pub fn build_heard(
+    req: &ChatRequest,
+    text: impl FnOnce(&str) -> Opened,
+    chat: impl FnOnce(&mut Vec<media::Picture>, &mut Vec<Clip>) -> Result<Pieces, String>,
+) -> Result<Prompt, String> {
+    let mut clips = Vec::new();
+    let mut prompt = build_encoded(req, text, |images| {
+        chat(images, &mut clips)?.try_encode(inferlet::pieces::encode_marked)
+    })?;
+    if !clips.is_empty() {
+        let (at, starts) = apart(req, &prompt.at);
+        prompt.at = at;
+        prompt.clips = starts.into_iter().zip(clips).collect();
+    }
+    (prompt.images, prompt.at) = crate::vision::joined(prompt.images, prompt.at);
+    Ok(prompt)
+}
+
+/// `starts`, where each picture's and clip's run starts, a chat's in order:
+/// the pictures', and the clips'.
+fn apart(req: &ChatRequest, starts: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let parts = req.messages.iter().flat_map(|m| &m.parts);
+    let runs = parts.filter(|part| matches!(part, Part::Image(_) | Part::Audio(_)));
+    let (sounds, pictures): (Vec<_>, Vec<_>) =
+        (runs.zip(starts)).partition(|(part, _)| matches!(part, Part::Audio(_)));
+    let starts = |runs: Vec<(&Part, &u32)>| runs.into_iter().map(|(_, start)| *start).collect();
+    (starts(pictures), starts(sounds))
 }
 
 /// [`build`] for a template that encodes a chat its own way: `chat` gives
@@ -56,7 +91,7 @@ pub fn build(
 pub fn build_encoded(
     req: &ChatRequest,
     text: impl FnOnce(&str) -> Opened,
-    chat: impl FnOnce(&mut Vec<media::Image>) -> Result<Encoded, String>,
+    chat: impl FnOnce(&mut Vec<media::Picture>) -> Result<Encoded, String>,
 ) -> Result<Prompt, String> {
     let mut images = Vec::new();
     let (encoded, prefix) = match completion(req, text) {
@@ -66,7 +101,7 @@ pub fn build_encoded(
     let encoded = nonempty(encoded, || inferlet::model::role("bos"))?;
     Ok(Prompt {
         tokens: encoded.tokens,
-        images: images.into_iter().map(media::Picture::from).collect(),
+        images,
         at: encoded.media,
         ends: encoded.ends,
         clips: Vec::new(),
@@ -108,34 +143,61 @@ pub fn after_bos(raw: &str, bos: Option<u32>, encode: impl FnOnce(&str) -> Vec<u
     (pieces, prefix)
 }
 
-/// The picture of `bytes` as `vision` reads it, kept in `images`: its span.
+/// The picture `still` as `vision` reads it, kept in `images`: its span.
 /// A model that reads no pictures refuses it.
 pub fn picture(
     vision: Option<&Vision>,
-    bytes: &[u8],
-    images: &mut Vec<media::Image>,
+    still: &Still,
+    images: &mut Vec<media::Picture>,
 ) -> Result<Span, String> {
     let vision = vision.ok_or("this model reads no pictures")?;
-    let (span, image) = vision.picture(bytes)?;
-    images.push(image);
+    let (span, picture) = vision.read(still)?;
+    images.push(picture);
     Ok(span)
 }
 
-/// Each message's pictures as their spans, message by message, each kept
-/// in `images` in that order.
+/// Each message's pictures as their spans, message by message, one that is
+/// cut into tiles a span each, each kept in `images` in that order.
 pub fn pictures(
     vision: Option<&Vision>,
     req: &ChatRequest,
-    images: &mut Vec<media::Image>,
+    images: &mut Vec<media::Picture>,
 ) -> Result<Vec<Vec<Span>>, String> {
     req.messages
         .iter()
         .map(|m| {
-            m.images
-                .iter()
-                .map(|bytes| picture(vision, bytes, images))
-                .collect()
+            let mut spans = Vec::new();
+            for bytes in &m.images {
+                match vision.filter(|vision| vision.tiles.is_some()) {
+                    Some(vision) => {
+                        for (span, still) in vision.stills(bytes, &mut None)? {
+                            images.push(still);
+                            spans.push(span);
+                        }
+                    }
+                    None => spans.push(picture(vision, bytes, images)?),
+                }
+            }
+            Ok(spans)
         })
+        .collect()
+}
+
+/// Each message's clips as their spans, each kept in `clips` in that order.
+/// A model that hears none refuses one.
+pub fn clips(req: &ChatRequest, clips: &mut Vec<Clip>) -> Result<Vec<Vec<Span>>, String> {
+    let sounds = req.messages.iter().any(|m| !m.clips.is_empty());
+    let ear = if sounds { Ear::of_model()? } else { None };
+    let mut listen = |bytes: &Vec<u8>| {
+        let (span, clip) = ear
+            .as_ref()
+            .ok_or("this model hears no audio")?
+            .listen(bytes)?;
+        clips.push(clip);
+        Ok(span)
+    };
+    (req.messages.iter())
+        .map(|m| m.clips.iter().map(&mut listen).collect())
         .collect()
 }
 
@@ -199,6 +261,18 @@ mod tests {
         req.prompt_tokens = Some(vec![5, 6]);
         let (ids, _) = completion(&req, |_| unreachable!("ids come first")).unwrap();
         assert_eq!(ids.encode(bytes).tokens, [5, 6]);
+    }
+
+    #[test]
+    fn a_clips_run_is_told_from_the_pictures_beside_it() {
+        let mut first = Message::text(Role::User, "a");
+        first.push_clip(crate::image::Picture::Bytes(vec![0]));
+        first.push_image(vec![0]);
+        let mut second = Message::text(Role::User, "b");
+        second.push_image(vec![0]);
+        second.push_clip(crate::image::Picture::Bytes(vec![0]));
+        let req = ChatRequest::new(vec![first, second]);
+        assert_eq!(apart(&req, &[3, 5, 8, 9]), (vec![5, 8], vec![3, 9]));
     }
 
     #[test]

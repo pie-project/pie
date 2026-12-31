@@ -1,10 +1,10 @@
-//! Compile-time static `.poem` kernel catalog + native `$PIE_HOME/kernels/` overlay (v6).
+//! Compile-time static `.poem` kernel catalog + native `<kernels_dir>/` overlay (v6).
 //!
 //! Each backend's `kernels/<backend>/**/*.poem` manifests (both `pattern_def`
 //! fusion rules and `kernel`/`optim` specs) are evaluated at `cargo build` time
 //! by `build.rs` and linked directly into the binary with zero `.star`, zero
 //! `.piepack`, and zero Starlark runtime on `wasm32`.
-//! On native targets, user drop-ins under `$PIE_HOME/kernels/<target>/` are
+//! On native targets, user drop-ins under `<kernels_dir>/<target>/` are
 //! parsed once at startup and overlaid on top (restart-only activation; no file-watcher).
 
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
@@ -344,8 +344,10 @@ pub fn catalog_for_forms(pairs: &[(&str, &str)]) -> CompiledCatalog {
 
 /// Computes a deterministic 32-byte BLAKE3 consensus digest over `target` and
 /// every active [`KernelSpec`]'s `(symbol, form, priority, impl_hash)` in
-/// sorted order. Multi-rank TP/EP deployments compare this digest across ranks
-/// so any mismatched `$PIE_HOME/kernels/` overlay or mutated `.cu`/`.poem`
+/// sorted order, and over every source `target` was built with: a header no
+/// manifest names, and a file a laid-over manifest leans on, are kernels too.
+/// Multi-rank TP/EP deployments compare this digest across ranks
+/// so any mismatched `<kernels_dir>/` overlay or mutated `.cu`/`.poem`
 /// asset is caught before launching collectives.
 #[must_use]
 pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] {
@@ -357,6 +359,13 @@ pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"pie-kernel-consensus-v1:");
     hasher.update(target.as_bytes());
+    let built = match target {
+        "gpu" => "vulkan",
+        other => other,
+    };
+    for (_, digest) in (generated::SOURCES_DIGESTS.iter()).filter(|(of, _)| *of == built) {
+        hasher.update(digest);
+    }
     for (sym, form, prio, impl_hash) in rows {
         hasher.update(&[0]);
         hasher.update(sym.as_bytes());
@@ -366,6 +375,99 @@ pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] 
         hasher.update(&impl_hash);
     }
     *hasher.finalize().as_bytes()
+}
+
+/// [`catalog_consensus_digest`] of the kernels a load of `target` in this
+/// process runs: the built-in ones and those `kernels_dir` lays over them.
+#[must_use]
+pub fn loaded_consensus_digest(target: &str) -> [u8; 32] {
+    catalog_consensus_digest(target, &load_catalog(target).specs)
+}
+
+/// What an engine states of a fused call by name beside its declared
+/// attributes: of a paged attention, its layout and its fire.
+const ENGINE_STATED: &[&str] = &[
+    "ahead",
+    "causal",
+    "has_mask",
+    "hnd_layout",
+    "is_decode",
+    "k_page_stride_elems",
+    "max_lanes",
+    "q_heads",
+    "softcap",
+    "v_page_stride_elems",
+];
+
+/// The attributes a fused kernel's launch reads by name that neither the
+/// kernel nor its pattern declares, a line each. Such a read answers its
+/// default whatever the op states: a cover's attributes are named by the
+/// declared list alone. Left out are the engine's own ([`ENGINE_STATED`], the
+/// kv pool's, a routed bank's) and those read by place.
+#[must_use]
+pub fn undeclared_attrs(patterns: &[PatternSpec], specs: &[KernelSpec]) -> Vec<String> {
+    let mut found = Vec::new();
+    for spec in specs {
+        let poem_ir::KernelImpl::PoemConfigure(launch) = &spec.impl_ else {
+            continue;
+        };
+        if !spec.symbol.starts_with("fused.") {
+            continue;
+        }
+        let source = launch.manifest_source.as_str();
+        let body_of = |name: &str| {
+            let (_, body) = source.split_once(format!("\ndef {name}(").as_str())?;
+            let ends = ["\nkernel(", "\ndef ", "\npattern_def("];
+            let end = ends.iter().filter_map(|end| body.find(end)).min();
+            Some(&body[..end.unwrap_or(body.len())])
+        };
+        // The launch's functions, and those they hand the call to.
+        let mut todo: Vec<&str> = (launch.variants.iter())
+            .map(|variant| variant.configure_fn.as_str())
+            .collect();
+        let mut read = std::collections::BTreeSet::<&str>::new();
+        let mut at = 0;
+        while let Some(&name) = todo.get(at) {
+            at += 1;
+            let Some(body) = body_of(name) else {
+                continue;
+            };
+            read.extend(body.split("call.attr(\"").skip(1).filter_map(|rest| {
+                let (name, rest) = rest.split_once('"')?;
+                rest.starts_with([',', ')']).then_some(name)
+            }));
+            for before in body.split("(call,").chain(body.split("(call)")) {
+                let called = before
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                if !called.is_empty() && !todo.contains(&called) {
+                    todo.push(called);
+                }
+            }
+        }
+        let declared = |name: &str| {
+            let mut stated = (spec.attrs.iter()).chain(
+                (patterns.iter().filter(|p| p.symbol == spec.symbol)).flat_map(|p| &p.attrs),
+            );
+            name.starts_with("kv_")
+                || name.ends_with("_streamed")
+                || name.ends_with("_scale_atoms")
+                || name.bytes().all(|b| b.is_ascii_digit())
+                || ENGINE_STATED.contains(&name)
+                || stated.any(|attr| attr == name)
+        };
+        let missing: Vec<&str> = read.into_iter().filter(|name| !declared(name)).collect();
+        if !missing.is_empty() {
+            found.push(format!(
+                "`{}` of `{}` reads the attributes {missing:?}, and neither it nor its pattern declares them",
+                spec.symbol, launch.manifest_path
+            ));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Overlays user drop-in `.poem` manifests from `dir` (`<target>/**/*.poem`)
@@ -465,7 +567,13 @@ pub fn try_overlay_user_dir(
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
         let (user_pats, user_specs) = poem::star::pattern::eval_backend_source(&fname, &src, &libs)
-            .map_err(|e| format!("{}: {e:#}", path.display()))?;
+            .map_err(|e| {
+                let none = match libs.is_empty() {
+                    true => "; no `models/` directory was found, whose `lib/` it loads from",
+                    false => "",
+                };
+                format!("{}: {e:#}{none}", path.display())
+            })?;
         for p in user_pats {
             let key = (p.symbol.clone(), p.form.clone());
             if let Some(&idx) = pat_idx.get(&key) {
@@ -489,7 +597,81 @@ pub fn try_overlay_user_dir(
             }
         }
     }
-    Ok(())
+    let mut read = BTreeMap::new();
+    for spec in specs.iter_mut() {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&spec.impl_hash);
+        if hash_overlaid_sources(dir, canonical_target, &spec.impl_, &mut read, &mut hasher)? {
+            spec.impl_hash = *hasher.finalize().as_bytes();
+        }
+    }
+    match undeclared_attrs(patterns, specs) {
+        found if found.is_empty() => Ok(()),
+        found => Err(found.join("; ")),
+    }
+}
+
+/// What a kernel source's name ends in, as the build script finds them.
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+const SOURCE_EXTS: &[&str] = &["cu", "cuh", "hip", "h", "metal", "slang", "wgsl", "csl"];
+
+/// Hashes the kernel files under `dir` that the manifests of `kimpl` quote,
+/// however a launch comes by the name, and whether it found any. A built-in
+/// manifest's count too: a file laid without one replaces the built-in's.
+/// `read` holds each manifest's digest, its kernels sharing one.
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+fn hash_overlaid_sources(
+    dir: &std::path::Path,
+    target: &str,
+    kimpl: &poem_ir::KernelImpl,
+    read: &mut BTreeMap<String, Option<[u8; 32]>>,
+    hasher: &mut blake3::Hasher,
+) -> Result<bool, String> {
+    let cfg = match kimpl {
+        poem_ir::KernelImpl::PoemConfigure(cfg) => cfg,
+        poem_ir::KernelImpl::ByBucketRows(arms) => {
+            let mut found = false;
+            for arm in arms {
+                found |= hash_overlaid_sources(dir, target, &arm.impl_, read, hasher)?;
+            }
+            return Ok(found);
+        }
+        _ => return Ok(false),
+    };
+    if !read.contains_key(&cfg.manifest_path) {
+        let quoted: std::collections::BTreeSet<&str> = (cfg.manifest_source.split('"'))
+            .skip(1)
+            .step_by(2)
+            .filter(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(_, ext)| SOURCE_EXTS.contains(&ext))
+            })
+            .collect();
+        let mut files = blake3::Hasher::new();
+        let mut found = false;
+        for name in quoted {
+            let at = [
+                dir.join(name),
+                dir.join(&cfg.base_dir).join(name),
+                dir.join(target).join(name),
+            ];
+            let Some(path) = at.iter().find(|path| path.is_file()) else {
+                continue;
+            };
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read kernel source `{}`: {e}", path.display()))?;
+            files.update(name.as_bytes());
+            files.update(&(bytes.len() as u64).to_le_bytes());
+            files.update(&bytes);
+            found = true;
+        }
+        let digest = found.then(|| *files.finalize().as_bytes());
+        read.insert(cfg.manifest_path.clone(), digest);
+    }
+    if let Some(digest) = &read[&cfg.manifest_path] {
+        hasher.update(digest);
+    }
+    Ok(read[&cfg.manifest_path].is_some())
 }
 
 /// Resolves relative file paths in `spec.impl_` against `base_dir`, loads
@@ -545,28 +727,6 @@ fn resolve_impl_rec(
             for (name, text) in &cfg.libraries {
                 hasher.update(name.as_bytes());
                 hasher.update(text.as_bytes());
-            }
-            // Hash any referenced device kernel source files (`source = "..."`)
-            // so mutating a `.cu`/`.hip`/`.metal`/`.slang`/`.csl` overlay file
-            // deterministically changes `spec.impl_hash` and multi-rank consensus.
-            let mut ref_paths: Vec<String> = cfg
-                .manifest_source
-                .split("source = \"")
-                .skip(1)
-                .filter_map(|chunk| chunk.split('"').next().map(str::to_owned))
-                .collect();
-            ref_paths.sort();
-            ref_paths.dedup();
-            for sref in ref_paths {
-                let resolved = resolve_path(base_dir, &sref);
-                if resolved.is_file() {
-                    let bytes = std::fs::read(&resolved).map_err(|e| {
-                        format!("failed to read kernel source `{}`: {e}", resolved.display())
-                    })?;
-                    hasher.update(b":src:");
-                    hasher.update(sref.as_bytes());
-                    hasher.update(&bytes);
-                }
             }
         }
         poem_ir::KernelImpl::Launch(plan) => {
@@ -755,10 +915,53 @@ mod tests {
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     #[test]
     fn every_poem_configure_variant_across_all_6_backends_matches_at_least_once() {
+        // Kernels in a catalog for their pattern alone: each declines every
+        // call, and its engine's dispatch fires the op.
+        const HOST_FIRED: &[(&str, &str)] = &[
+            ("vulkan", "fused.moe_bias_sum"),
+            ("wgpu", "fused.moe_bias_sum"),
+        ];
+        // The ops whose CUDA and ROCm kernels take f32 rows too, asked with
+        // their sample's bf16 slots widened.
+        const WIDE: &[&str] = &[
+            "attn.channel",
+            "attn.dense",
+            "attn.kv_append",
+            "attn.mla_kv_append",
+            "attn.paged_plain",
+            "attn.pool_lse",
+            "attn.rel_pos",
+            "attn.voxel",
+            "attn.window_sink",
+            "conv.avg_down",
+            "conv.cache_store",
+            "conv.conv3d",
+            "conv.group_norm",
+            "conv.max_down",
+            "conv.resize_bilinear",
+            "conv.unwindows",
+            "conv.upsample",
+            "conv.windows",
+            "elemwise.rope",
+            "elemwise.rope_axes",
+            "gather.embed",
+            "gather.merge_rows",
+            "gather.pool_rows",
+            "gather.split_heads",
+            "gather.split_qkv_padded",
+            "linear.indexed_matmul",
+            "linear.matmul",
+            "linear.rel_bias",
+            "linear.weighted_sum",
+            "sampling.markov_walk",
+            "sampling.selector_walk",
+            "ssm.dyn_conv",
+        ];
         use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
         use poem_ir::{BoundAttr, Dtype, KernelImpl};
 
         let mut total_checked = 0usize;
+        let mut declined: Vec<String> = Vec::new();
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras"] {
             let specs = builtin_specs(target);
             let dev = DevSnapshot {
@@ -895,7 +1098,7 @@ mod tests {
                     // The fused router is the tcgen05 gate alone: every other
                     // call declines to the unfused GEMM + pick pair, as on main.
                     "fused.matmul_moe_route" => {
-                        for slot in ["bias", "scale", "hint"] {
+                        for slot in ["bias", "scale"] {
                             call.dtypes.remove(slot);
                             call.cols.remove(slot);
                             call.rows.remove(slot);
@@ -1279,7 +1482,7 @@ mod tests {
                     "ssm.gated_delta" => {
                         set_slot(&mut call, "qkv", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "gates", Dtype::F32, 16, 4);
-                        set_slot(&mut call, "state", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "state", Dtype::F32, 16, 128);
                         set_slot(&mut call, "y", Dtype::F32, 16, 256);
                         call.attrs.insert("k_heads".into(), BoundAttr::U32(1));
                         call.attrs.insert("v_heads".into(), BoundAttr::U32(2));
@@ -1291,8 +1494,6 @@ mod tests {
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
                         call.attrs
                             .insert("write_state".into(), BoundAttr::Bool(true));
-                        call.attrs
-                            .insert("fused_decay".into(), BoundAttr::Bool(false));
                         call.attrs.insert("fused_ok".into(), BoundAttr::Bool(true));
                         call.attrs
                             .insert("fla_aligned".into(), BoundAttr::Bool(true));
@@ -1401,6 +1602,7 @@ mod tests {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("fan".into(), BoundAttr::U32(1));
                     }
                     "elemwise.select" => {
                         set_slot(&mut call, "cond", Dtype::F32, 16, 1);
@@ -1480,6 +1682,13 @@ mod tests {
                         call.attrs
                             .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
                     }
+                    "attn.paged_plain" => {
+                        call.attrs.insert("causal".into(), BoundAttr::I32(1));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                        call.attrs
+                            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
+                    }
                     "attn.dense" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 1024);
                         set_slot(&mut call, "k", Dtype::Bf16, 16, 512);
@@ -1503,6 +1712,28 @@ mod tests {
                         call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(2));
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "attn.voxel_window" => {
+                        // 2 heads of 64 over 16 voxel rows in 2 clips.
+                        for slot in ["q", "k", "v", "o"] {
+                            set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
+                        }
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        for (name, value) in [
+                            ("window_t", 3),
+                            ("window_h", 5),
+                            ("window_w", 5),
+                            ("head_dim", 64),
+                            ("q_rows", 16),
+                            ("lanes", 2),
+                            ("tile_t", 4),
+                            ("tile_h", 4),
+                            ("tile_w", 4),
+                            ("tiles", 2),
+                        ] {
+                            call.attrs.insert(name.into(), BoundAttr::U32(value));
+                        }
+                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
                     }
                     "attn.rel_pos" => {
                         // 2 heads of 64 over 16 voxel rows in 2 clips, 4-row chunks.
@@ -2079,6 +2310,8 @@ mod tests {
                             .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                         call.attrs.insert("experts".into(), BoundAttr::U32(64));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                        call.attrs.insert("groups".into(), BoundAttr::U32(0));
+                        call.attrs.insert("sinks".into(), BoundAttr::U32(0));
                     }
                     "linear.weighted_sum" => {
                         call.dtypes.remove("shared");
@@ -2135,9 +2368,14 @@ mod tests {
                             .insert("use_dense".into(), BoundAttr::Bool(false));
                         call.attrs.insert("logits".into(), BoundAttr::Bool(false));
                     }
-                    "linear.matmul_nvfp4" => {
+                    "linear.matmul_nvfp4" | "linear.matmul_mxfp4" => {
+                        let codes = if spec.symbol.ends_with("nvfp4") {
+                            Dtype::Nvfp4
+                        } else {
+                            Dtype::Mxfp4
+                        };
                         set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
-                        set_slot(&mut call, "w", Dtype::Nvfp4, 128, 128);
+                        set_slot(&mut call, "w", codes, 128, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
                         call.attrs.insert("logits".into(), BoundAttr::Bool(false));
                     }
@@ -2352,13 +2590,15 @@ mod tests {
                         eval_configure_variants(cfg, &call, &dev_sm100).unwrap_or_else(|e| {
                             panic!("[{target}] `{}` configure(sm100) errored: {e}", spec.symbol)
                         })
-                    })
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "[{target}] `{}` had 0 matching variants on synthetic input",
-                            spec.symbol
-                        )
                     });
+                if HOST_FIRED.contains(&(target, spec.symbol.as_str())) {
+                    assert!(plan.is_none(), "[{target}] `{}` launches", spec.symbol);
+                    continue;
+                }
+                let Some(plan) = plan else {
+                    declined.push(format!("[{target}] `{}`", spec.symbol));
+                    continue;
+                };
                 assert!(
                     !plan.passes.is_empty(),
                     "[{target}] `{}` returned empty pass list",
@@ -2529,9 +2769,36 @@ mod tests {
                         }
                     }
                 }
+                if matches!(target, "cuda" | "rocm") && WIDE.contains(&spec.symbol.as_str()) {
+                    let mut wide = call.clone();
+                    for dtype in wide.dtypes.values_mut() {
+                        if *dtype == Dtype::Bf16 {
+                            *dtype = Dtype::F32;
+                        }
+                    }
+                    wide.attrs.insert("kv_bf16".into(), BoundAttr::Bool(false));
+                    wide.attrs.insert("kv_f32".into(), BoundAttr::Bool(true));
+                    let wide = eval_configure_variants(cfg, &wide, &dev).unwrap_or_else(|e| {
+                        panic!("[{target}] `{}` in f32 errored: {e}", spec.symbol)
+                    });
+                    let Some(wide) = wide else {
+                        declined.push(format!("[{target}] `{}` in f32", spec.symbol));
+                        continue;
+                    };
+                    for op in &wide.passes {
+                        if let poem_ir::PassOp::Launch(pass) = op {
+                            check_pass(pass);
+                        }
+                    }
+                }
                 total_checked += 1;
             }
         }
+        assert!(
+            declined.is_empty(),
+            "no variant matched on synthetic input: {}",
+            declined.join(", ")
+        );
         assert!(
             total_checked >= 44,
             "expected >= 44 Tier-1 PoemConfigure kernels across 6 backends, got {total_checked}"
@@ -2880,6 +3147,7 @@ mod tests {
                     | LaunchArg::LiveRows
                     | LaunchArg::BucketRows
                     | LaunchArg::Cols { .. }
+                    | LaunchArg::FirstElement { .. }
                     | LaunchArg::Stride { .. }
                     | LaunchArg::ConstU32(_)
                     | LaunchArg::ConstI32(_)
@@ -2909,6 +3177,7 @@ mod tests {
                 1 => Some("subgroup"),
                 2 => Some("fp16"),
                 3 => Some("coopmat"),
+                4 => Some("bf16matrix"),
                 _ => return None,
             };
             let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
@@ -2946,6 +3215,9 @@ mod tests {
                     Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
                     Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
                     Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
+                    Some("bf16matrix") => {
+                        defines.push(("PIE_BF16_MATRIX".to_owned(), "1".to_owned()))
+                    }
                     _ => {}
                 }
                 return Some(defines);
@@ -3489,6 +3761,39 @@ mod tests {
         assert_eq!(layout4.threads, [256, 1, 1]);
     }
 
+    /// Its manifest names the file by a variable and from the kernels' root;
+    /// laid without the manifest, it replaces the built-in's all the same.
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn an_edit_to_a_kernel_file_laid_over_the_built_in_moves_the_consensus_digest() {
+        const FILE: &str = "cuda/linear/moe/select_fp4_sm80.cu";
+        const MANIFEST: &str = "cuda/linear/linear.poem";
+        let kernels = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
+        let text = builtin_kernel_source(FILE).expect("the file is built in");
+        let digest = |manifest: bool, text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(FILE).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(FILE), text).unwrap();
+            if manifest {
+                std::fs::copy(kernels.join(MANIFEST), dir.path().join(MANIFEST)).unwrap();
+            }
+            let mut patterns = builtin_patterns("cuda").to_vec();
+            let mut specs = builtin_specs("cuda").to_vec();
+            try_overlay_user_dir(dir.path(), "cuda", &mut patterns, &mut specs).unwrap();
+            catalog_consensus_digest("cuda", &specs)
+        };
+        for manifest in [true, false] {
+            let held = digest(manifest, text);
+            assert_eq!(
+                held,
+                digest(manifest, text),
+                "alike, with its manifest: {manifest}"
+            );
+            let edited = digest(manifest, &format!("{text}\n"));
+            assert_ne!(held, edited, "edited, with its manifest: {manifest}");
+        }
+    }
+
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     #[test]
     fn an_overlay_moves_the_consensus_digest_and_a_broken_one_rolls_back() {
@@ -3498,7 +3803,7 @@ mod tests {
         assert_ne!(base_digest, [0u8; 32]);
         assert_eq!(base_digest, catalog_consensus_digest("cuda", base_specs));
 
-        // Valid `$PIE_HOME/kernels/` overlay matches across identical ranks,
+        // Valid `<kernels_dir>/` overlay matches across identical ranks,
         // and mutating the overlay `.cu` source on Rank 1 deterministically
         // changes `impl_hash` and `catalog_consensus_digest` (catching rank drift).
         let tmp =
@@ -3596,11 +3901,16 @@ kernel(
         use poem_ir::{Dim, KernelImpl, Platform, Ty};
         use std::collections::HashMap;
 
+        // The most rows, and lanes, a fire of Vulkan or WebGPU takes
+        // (`FireCeiling`): a readout is a row a lane.
+        const WIDEST: u32 = 10_240;
+        const LANES: u32 = 512;
+
         let deployments = [
             "qwen3(size=0p6b)-bf16-kv-bf16",
             "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
             "gemma4(size=e2b)-bf16-kv-bf16",
-            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(size=20b)-bf16-kv-bf16",
             "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         ];
@@ -3760,7 +4070,15 @@ kernel(
                             let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
                                 continue;
                             };
-                            for bucket_rows in [1u32, 32] {
+                            let read_out = (call.outs.iter().flatten()).any(|vid| {
+                                matches!(
+                                    annotated.values.get(vid.0 as usize).map(|v| &v.ty),
+                                    Some(Ty::Tensor { shape, .. })
+                                        if shape.first() == Some(&Dim::Readouts)
+                                )
+                            });
+                            let widest = if read_out { LANES } else { WIDEST };
+                            for bucket_rows in [1, 32, widest] {
                                 let mut snap = poem::star::pattern::CallSnapshot {
                                     symbol: call.symbol.clone(),
                                     alt: u32::from(call.alt),
@@ -3827,9 +4145,26 @@ kernel(
                                         .unwrap_or_else(|| format!("attr{i}"));
                                     snap.attrs.insert(name, val.clone());
                                 }
-                                if let Err(e) =
-                                    poem::star::pattern::eval_configure_variants(cfg, &snap, dev)
+                                let plan =
+                                    poem::star::pattern::eval_configure_variants(cfg, &snap, dev);
+                                if let Ok(Some(plan)) = &plan
+                                    && ["vulkan", "wgpu"].contains(target)
                                 {
+                                    for pass in &plan.passes {
+                                        let poem_ir::PassOp::Launch(pass) = pass else {
+                                            continue;
+                                        };
+                                        assert!(
+                                            pass.grid.iter().all(|&groups| groups <= 65_535),
+                                            "[{target}] `{dep}` `{}` launches {:?} of `{}` at \
+                                             {bucket_rows} rows, past the 65535 an axis takes",
+                                            call.symbol,
+                                            pass.grid,
+                                            pass.entry
+                                        );
+                                    }
+                                }
+                                if let Err(e) = plan {
                                     panic!(
                                         "[{target}] `{dep}` `{}` (bucket={bucket_rows}) configure() errored: {e}",
                                         call.symbol

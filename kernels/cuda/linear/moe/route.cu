@@ -1,6 +1,7 @@
 #include "linear/codec.cuh"
 #include "linear/act_quant.cuh"
 #include "prim/device.cuh"
+#include "window.cuh"
 #ifdef __CUDACC_RTC__
 
 #include "prim/mma_sm80.cuh"
@@ -18,15 +19,8 @@ namespace pie::linear {
 // Routes laid out by expert for the grouped GEMM: each routed expert's
 // count, its rows' start (`align` rows apart, rounded up, for the contiguous
 // layout, `m_max` apart for the masked one) and each route's row.
-// Under a live window (`win`: `win[0]` tokens from token `win[1]`, `top`
-// routes a token) only its routes are laid out; the rest are neither read
-// into the GEMM nor written back.
-__device__ __forceinline__ bool route_live(int r, int top, const u32* __restrict__ win)
-{
-    if (win == nullptr) return true;
-    const int t = r / top - static_cast<int>(win[1]);
-    return t >= 0 && t < static_cast<int>(win[0]);
-}
+// Under a live window only its tokens' routes (`top` each) are laid out; the
+// rest are neither read into the GEMM nor written back.
 
 // Routes counted and placed a block at a time: the block
 // tallies its routes' experts in shared memory and adds each expert's tally
@@ -36,37 +30,33 @@ __device__ __forceinline__ bool route_live(int r, int top, const u32* __restrict
 // within an expert. `tally` is `2 * experts` ints of dynamic shared memory.
 constexpr int kTallyRoutes = 2048;
 
-__global__ void route_count_tally(
-    const i32* __restrict__ routes,
-    int count,
-    int top,
-    const u32* __restrict__ win,
-    int experts,
-    i32* __restrict__ counts)
-{
+__device__ __forceinline__ void route_count_tally_rows(
+    Live live, const i32* __restrict__ routes, int count, int top, int experts,
+    i32* __restrict__ counts) {
     extern __shared__ int tally[];
     for (int e = threadIdx.x; e < experts; e += blockDim.x) tally[e] = 0;
     __syncthreads();
     const int r0 = blockIdx.x * kTallyRoutes;
     const int r1 = min(r0 + kTallyRoutes, count);
     for (int r = r0 + threadIdx.x; r < r1; r += blockDim.x) {
+        if (live.past(r, top)) continue;
         const int e = routes[r];
-        if (e >= 0 && e < experts && route_live(r, top, win)) atomicAdd(&tally[e], 1);
+        if (e >= 0 && e < experts) atomicAdd(&tally[e], 1);
     }
     __syncthreads();
     for (int e = threadIdx.x; e < experts; e += blockDim.x)
         if (tally[e] != 0) atomicAdd(&counts[e], tally[e]);
 }
 
-__global__ void route_place_tally(
-    const i32* __restrict__ routes,
-    int count,
-    int top,
-    const u32* __restrict__ win,
-    int experts,
-    i32* __restrict__ cursor,
-    i32* __restrict__ pos)
-{
+__global__ void route_count_tally(
+        const i32* __restrict__ routes, int count, int top, FireWindow win, int experts,
+        i32* __restrict__ counts) {
+    windowed<&route_count_tally_rows>(win, by_rows(routes, top), count, top, experts, counts);
+}
+
+__device__ __forceinline__ void route_place_tally_rows(
+    Live live, const i32* __restrict__ routes, int count, int top, int experts,
+    i32* __restrict__ cursor, i32* __restrict__ pos) {
     extern __shared__ int tally[];
     int* base = tally + experts;
     for (int e = threadIdx.x; e < experts; e += blockDim.x) tally[e] = 0;
@@ -80,8 +70,8 @@ __global__ void route_place_tally(
         const int r = r0 + threadIdx.x + i * 256;
         rank[i] = -1;
         if (r < r1) {
-            const int e = routes[r];
-            if (e >= 0 && e < experts && route_live(r, top, win)) rank[i] = atomicAdd(&tally[e], 1);
+            const int e = !live.past(r, top) ? routes[r] : -1;
+            if (e >= 0 && e < experts) rank[i] = atomicAdd(&tally[e], 1);
         }
     }
     __syncthreads();
@@ -95,6 +85,12 @@ __global__ void route_place_tally(
     }
 }
 
+__global__ void route_place_tally(
+        const i32* __restrict__ routes, int count, int top, FireWindow win, int experts,
+        i32* __restrict__ cursor, i32* __restrict__ pos) {
+    windowed<&route_place_tally_rows>(win, by_rows(routes, top), count, top, experts, cursor, pos);
+}
+
 // The experts' starts across a block: each thread sums a run of consecutive
 // experts' rows, the block scans the runs, and each thread writes its run's
 // starts. The same integers, without one thread walking every expert.
@@ -106,26 +102,12 @@ constexpr int kOffsetThreads = 1024;
 // route placed at its start past its rank. `shared` is `2 * experts` ints.
 constexpr int kSmallPer = 16;
 
-__global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
-    const i32* __restrict__ routes,
-    int count,
-    int top,
-    const u32* __restrict__ win,
-    int experts,
-    int m_max,
-    int align,
-    i32* __restrict__ counts,
-    i32* __restrict__ offsets,
-    i32* __restrict__ pos,
-    const float* __restrict__ input_scales,
-    const float* __restrict__ tensor_scales,
-    float* __restrict__ alpha,
-    int alpha_rows,
-    const float* __restrict__ input_scales2,
-    const float* __restrict__ tensor_scales2,
-    float* __restrict__ alpha2,
-    int alpha_rows2)
-{
+__device__ __forceinline__ void route_lay_out_small_rows(
+    Live live, const i32* __restrict__ routes, int count, int top, int experts, int m_max,
+    int align, i32* __restrict__ counts, i32* __restrict__ offsets, i32* __restrict__ pos,
+    const float* __restrict__ input_scales, const float* __restrict__ tensor_scales,
+    float* __restrict__ alpha, int alpha_rows, const float* __restrict__ input_scales2,
+    const float* __restrict__ tensor_scales2, float* __restrict__ alpha2, int alpha_rows2) {
     extern __shared__ int lay[];
     int* tally = lay;
     int* start = lay + experts;
@@ -139,8 +121,8 @@ __global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
         const int r = tid + i * kOffsetThreads;
         rank[i] = -1;
         if (r < count) {
-            const int e = routes[r];
-            if (e >= 0 && e < experts && route_live(r, top, win)) rank[i] = atomicAdd(&tally[e], 1);
+            const int e = !live.past(r, top) ? routes[r] : -1;
+            if (e >= 0 && e < experts) rank[i] = atomicAdd(&tally[e], 1);
         }
     }
     __syncthreads();
@@ -195,6 +177,18 @@ __global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
     }
 }
 
+__global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
+        const i32* __restrict__ routes, int count, int top, FireWindow win, int experts, int m_max,
+        int align, i32* __restrict__ counts, i32* __restrict__ offsets, i32* __restrict__ pos,
+        const float* __restrict__ input_scales, const float* __restrict__ tensor_scales,
+        float* __restrict__ alpha, int alpha_rows, const float* __restrict__ input_scales2,
+        const float* __restrict__ tensor_scales2, float* __restrict__ alpha2, int alpha_rows2) {
+    windowed<&route_lay_out_small_rows>(
+        win, by_rows(routes, top), count, top, experts, m_max, align, counts, offsets, pos,
+        input_scales, tensor_scales, alpha, alpha_rows, input_scales2, tensor_scales2, alpha2,
+        alpha_rows2);
+}
+
 // `route_lay_out_small` and the NVFP4 quantize of a narrow W4A4 fire (at
 // most 1024 routes over 512 experts) in one launch: every block lays the
 // routes out alike -- a route's rank its 32-route chunk's matches ahead of it
@@ -202,29 +196,13 @@ __global__ void __launch_bounds__(kOffsetThreads) route_lay_out_small(
 // layout and the experts' alphas, and each block quantizes its share of the
 // routes' 16-wide blocks to their rows. Dynamic shared memory: `33 * experts`
 // ints for the counts and starts, `count` for the rows.
-__global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
-    const i32* __restrict__ routes,
-    int count,
-    int top,
-    const u32* __restrict__ win,
-    int experts,
-    int align,
-    i32* __restrict__ counts,
-    i32* __restrict__ offsets,
-    i32* __restrict__ pos,
-    const float* __restrict__ tensor_scales,
-    float* __restrict__ alpha,
-    int alpha_rows,
-    const float* __restrict__ tensor_scales2,
-    const float* __restrict__ input_scales2,
-    float* __restrict__ alpha2,
-    int alpha_rows2,
-    const bf16* __restrict__ x,
-    const float* __restrict__ input_scales,
-    u8* __restrict__ codes,
-    u8* __restrict__ atoms,
-    int k)
-{
+__device__ __forceinline__ void route_lay_out_quant_nvfp4_rows(
+    Live live, const i32* __restrict__ routes, int count, int top, int experts, int align,
+    i32* __restrict__ counts, i32* __restrict__ offsets, i32* __restrict__ pos,
+    const float* __restrict__ tensor_scales, float* __restrict__ alpha, int alpha_rows,
+    const float* __restrict__ tensor_scales2, const float* __restrict__ input_scales2,
+    float* __restrict__ alpha2, int alpha_rows2, const bf16* __restrict__ x,
+    const float* __restrict__ input_scales, u8* __restrict__ codes, u8* __restrict__ atoms, int k) {
     // A programmatic dependent (`kernel.pdl`) reads nothing until its
     // producer is done; its consumer (the gate-up GEMM) may launch from here.
     pdl_wait();
@@ -246,8 +224,8 @@ __global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
         const int r = c * 32 + lane;
         int e = -1;
         if (r < count) {
-            e = routes[r];
-            if (e < 0 || e >= experts || !route_live(r, top, win)) e = -1;
+            e = !live.past(r, top) ? routes[r] : -1;
+            if (e >= experts) e = -1;
         }
         const unsigned m = __match_any_sync(0xffffffffu, e);
         rank[i] = __popc(m & ((1u << lane) - 1u));
@@ -332,6 +310,20 @@ __global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
     }
 }
 
+__global__ void __launch_bounds__(256) route_lay_out_quant_nvfp4(
+        const i32* __restrict__ routes, int count, int top, FireWindow win, int experts, int align,
+        i32* __restrict__ counts, i32* __restrict__ offsets, i32* __restrict__ pos,
+        const float* __restrict__ tensor_scales, float* __restrict__ alpha, int alpha_rows,
+        const float* __restrict__ tensor_scales2, const float* __restrict__ input_scales2,
+        float* __restrict__ alpha2, int alpha_rows2, const bf16* __restrict__ x,
+        const float* __restrict__ input_scales, u8* __restrict__ codes, u8* __restrict__ atoms,
+        int k) {
+    windowed<&route_lay_out_quant_nvfp4_rows>(
+        win, by_rows(routes, top), count, top, experts, align, counts, offsets, pos, tensor_scales,
+        alpha, alpha_rows, tensor_scales2, input_scales2, alpha2, alpha_rows2, by_rows(x, k),
+        input_scales, codes, atoms, k);
+}
+
 __global__ void __launch_bounds__(kOffsetThreads) route_offsets_scan(
     const i32* __restrict__ counts,
     int experts,
@@ -367,21 +359,15 @@ __global__ void __launch_bounds__(kOffsetThreads) route_offsets_scan(
     if (tid == kOffsetThreads - 1) offsets[experts] = run_sum[tid];
 }
 
-// `y[r] = grouped[pos[r]]`, a dropped route zeros, a route past the live
-// window untouched; a thread a pair.
-__global__ void route_gather(
-    const bf16* __restrict__ grouped,
-    const i32* __restrict__ pos,
-    bf16* __restrict__ y,
-    int count,
-    int n,
-    int top,
-    const u32* __restrict__ win)
-{
+// `y[plane_route(r)] = grouped[pos[r]]`, a dropped route zeros, a route past
+// the live window untouched; a thread a pair.
+__device__ __forceinline__ void route_gather_rows(
+    Live live, const bf16* __restrict__ grouped, const i32* __restrict__ pos, bf16* __restrict__ y,
+    int count, int n, int top) {
     const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= static_cast<long long>(count) * (n / 2)) return;
     const int r = static_cast<int>(at / (n / 2));
-    if (!route_live(r, top, win)) return;
+    if (live.past(r, top)) return;
     const int c = static_cast<int>(at % (n / 2)) * 2;
     const int o = pos[r];
     bf16x2* dst = reinterpret_cast<bf16x2*>(y + static_cast<long long>(r) * n + c);
@@ -392,21 +378,21 @@ __global__ void route_gather(
     *dst = *reinterpret_cast<const bf16x2*>(grouped + static_cast<long long>(o) * n + c);
 }
 
+__global__ void route_gather(
+        const bf16* __restrict__ grouped, const i32* __restrict__ pos, bf16* __restrict__ y,
+        int count, int n, int top, FireWindow win) {
+    windowed<&route_gather_rows>(win, grouped, pos, by_rows(y, 1ull * top * n), count, n, top);
+}
+
 // `route_gather`, 16 bytes a thread: the same rows, written whole.
-__global__ void route_gather_vec8(
-    const bf16* __restrict__ grouped,
-    const i32* __restrict__ pos,
-    bf16* __restrict__ y,
-    int count,
-    int n,
-    int top,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void route_gather_vec8_rows(
+    Live live, const bf16* __restrict__ grouped, const i32* __restrict__ pos, bf16* __restrict__ y,
+    int count, int n, int top) {
     const int runs = n / 8;
     const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= static_cast<long long>(count) * runs) return;
     const int r = static_cast<int>(at / runs);
-    if (!route_live(r, top, win)) return;
+    if (live.past(r, top)) return;
     const int c = static_cast<int>(at % runs) * 8;
     const int o = pos[r];
     uint4* dst = reinterpret_cast<uint4*>(y + static_cast<long long>(r) * n + c);
@@ -415,6 +401,12 @@ __global__ void route_gather_vec8(
         return;
     }
     *dst = *reinterpret_cast<const uint4*>(grouped + static_cast<long long>(o) * n + c);
+}
+
+__global__ void route_gather_vec8(
+        const bf16* __restrict__ grouped, const i32* __restrict__ pos, bf16* __restrict__ y,
+        int count, int n, int top, FireWindow win) {
+    windowed<&route_gather_vec8_rows>(win, grouped, pos, by_rows(y, 1ull * top * n), count, n, top);
 }
 
 // Each expert's product scale: its activations' static global times its
@@ -500,24 +492,17 @@ __device__ inline void block_argmax(
 
 template <class T, bool FusedGemv>
 __device__ __forceinline__ void moe_topk_softmax_body(
-    const T* __restrict__ logits,
-    const T* __restrict__ act,
-    const T* __restrict__ bias,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    int num_experts, int K, int hidden,
-    const u32* __restrict__ win,
-    const T* __restrict__ per_expert_scale = nullptr)
-{
+    Live live, const T* __restrict__ logits, const T* __restrict__ act, const T* __restrict__ bias,
+    i32* __restrict__ topk_idx, float* __restrict__ topk_w, int num_experts, int K, int hidden,
+    const T* __restrict__ per_expert_scale) {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int tid = threadIdx.x;
     const T* row =
         FusedGemv ? logits
-                  : logits + static_cast<long long>(plane_row) * num_experts;
+                  : logits + static_cast<long long>(n) * num_experts;
 
     __shared__ float probs[kRouterMaxExperts];
     __shared__ float buf[kSoftmaxBlock];
@@ -525,7 +510,7 @@ __device__ __forceinline__ void moe_topk_softmax_body(
 
     float local_max = -flt_max();
     if constexpr (FusedGemv) {
-        const T* x = act + static_cast<long long>(plane_row) * hidden;
+        const T* x = act + static_cast<long long>(n) * hidden;
         const int warp = tid >> 5;
         const int lane = tid & 31;
         constexpr int kWarps = kSoftmaxBlock / 32;
@@ -582,8 +567,8 @@ __device__ __forceinline__ void moe_topk_softmax_body(
     for (int j = tid; j < num_experts; j += kSoftmaxBlock) probs[j] *= inv_Z;
     __syncthreads();
 
-    i32* out_idx = topk_idx + static_cast<long long>(plane_row) * K;
-    float* out_w = topk_w + static_cast<long long>(plane_row) * K;
+    i32* out_idx = topk_idx + static_cast<long long>(n) * K;
+    float* out_w = topk_w + static_cast<long long>(n) * K;
     float w_sum = 0.f;
     for (int k = 0; k < K; ++k) {
         float best_v = -1.f;
@@ -613,30 +598,22 @@ __device__ __forceinline__ void moe_topk_softmax_body(
 
 template <class T>
 __global__ void moe_topk_softmax(
-    const T* __restrict__ logits,
-    const T* __restrict__ act,
-    const T* __restrict__ bias,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    int num_experts, int K, int hidden,
-    const u32* __restrict__ win)
-{
-    moe_topk_softmax_body<T, false>(logits, act, bias, topk_idx, topk_w,
-                                num_experts, K, hidden, win);
+        const T* __restrict__ logits, const T* __restrict__ act, const T* __restrict__ bias,
+        i32* __restrict__ topk_idx, float* __restrict__ topk_w, int num_experts, int K, int hidden,
+        FireWindow win) {
+    windowed<&moe_topk_softmax_body<T, false>>(
+        win, by_rows(logits, num_experts), act, bias, by_rows(topk_idx, K), by_rows(topk_w, K),
+        num_experts, K, hidden, static_cast<const T*>(nullptr));
 }
 
 template <class T>
 __global__ void moe_topk_softmax_scaled(
-    const T* __restrict__ logits,
-    const T* __restrict__ act,
-    const T* __restrict__ per_expert_scale,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    int num_experts, int K, int hidden,
-    const u32* __restrict__ win)
-{
-    moe_topk_softmax_body<T, false>(logits, act, nullptr, topk_idx, topk_w,
-                                num_experts, K, hidden, win, per_expert_scale);
+        const T* __restrict__ logits, const T* __restrict__ act,
+        const T* __restrict__ per_expert_scale, i32* __restrict__ topk_idx,
+        float* __restrict__ topk_w, int num_experts, int K, int hidden, FireWindow win) {
+    windowed<&moe_topk_softmax_body<T, false>>(
+        win, by_rows(logits, num_experts), act, static_cast<const T*>(nullptr),
+        by_rows(topk_idx, K), by_rows(topk_w, K), num_experts, K, hidden, per_expert_scale);
 }
 
 // A row's top `K` (at most 16) of its `num_experts` (at most `32 kPerLane`)
@@ -645,24 +622,17 @@ __global__ void moe_topk_softmax_scaled(
 // of the top `K` logits) without its block reductions, under the fire's live
 // window, each weight times `per_expert_scale` where it is given.
 template <class T, int kPerLane>
-__global__ void __launch_bounds__(32) moe_topk_softmax_lane(
-    const T* __restrict__ logits,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    int num_experts,
-    int K,
-    const u32* __restrict__ win,
-    const T* __restrict__ per_expert_scale)
-{
+__device__ __forceinline__ void moe_topk_softmax_lane_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    int num_experts, int K, const T* __restrict__ per_expert_scale) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int row_at = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int lane = static_cast<int>(threadIdx.x);
-    const T* row = logits + static_cast<long long>(row_at) * num_experts;
+    const T* row = logits + static_cast<long long>(n) * num_experts;
     float val[kPerLane];
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) {
@@ -700,8 +670,8 @@ __global__ void __launch_bounds__(32) moe_topk_softmax_lane(
         best_e[k] = bi < num_experts ? bi : -1;
     }
     if (lane == 0) {
-        i32* out_idx = topk_idx + static_cast<long long>(row_at) * K;
-        float* out_w = topk_w + static_cast<long long>(row_at) * K;
+        i32* out_idx = topk_idx + static_cast<long long>(n) * K;
+        float* out_w = topk_w + static_cast<long long>(n) * K;
         float w_sum = 0.f;
         const float row_max = best_w[0];
 #pragma unroll
@@ -722,25 +692,25 @@ __global__ void __launch_bounds__(32) moe_topk_softmax_lane(
     }
 }
 
+template <class T, int kPerLane>
+__global__ void __launch_bounds__(32) moe_topk_softmax_lane(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        int num_experts, int K, FireWindow win, const T* __restrict__ per_expert_scale) {
+    windowed<&moe_topk_softmax_lane_rows<T, kPerLane>>(
+        win, by_rows(logits, num_experts), by_rows(topk_idx, K), by_rows(topk_w, K), num_experts, K,
+        per_expert_scale);
+}
+
 template <class T>
-__global__ void moe_topk_sigmoid_sink(
-    const T* __restrict__ logits,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    const float* __restrict__ correction_bias,
-    const float* __restrict__ global_scale,
-    int E,
-    int S,
-    int K,
-    float scaling,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void moe_topk_sigmoid_sink_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    const float* __restrict__ correction_bias, const float* __restrict__ global_scale, int E, int S,
+    int K, float scaling) {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int tid = threadIdx.x;
     const int W = E + S;
-    const T* row = logits + static_cast<long long>(plane_row) * W;
+    const T* row = logits + static_cast<long long>(n) * W;
     __shared__ float scores[kRouterMaxExperts];
     __shared__ float orig_scores[kRouterMaxExperts];
     __shared__ bool taken[kRouterMaxExperts];
@@ -755,8 +725,8 @@ __global__ void moe_topk_sigmoid_sink(
     __syncthreads();
 
     if (tid == 0) {
-        i32* idx = topk_idx + static_cast<long long>(plane_row) * (K + S);
-        float* w = topk_w + static_cast<long long>(plane_row) * (K + S);
+        i32* idx = topk_idx + static_cast<long long>(n) * (K + S);
+        float* w = topk_w + static_cast<long long>(n) * (K + S);
         float sum = 0.f;
         const int picks = K < E ? K : E;
         for (int k = 0; k < picks; ++k) {
@@ -790,6 +760,16 @@ __global__ void moe_topk_sigmoid_sink(
     }
 }
 
+template <class T>
+__global__ void moe_topk_sigmoid_sink(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        const float* __restrict__ correction_bias, const float* __restrict__ global_scale, int E,
+        int S, int K, float scaling, FireWindow win) {
+    windowed<&moe_topk_sigmoid_sink_rows<T>>(
+        win, by_rows(logits, 1ull * (E + S)), by_rows(topk_idx, 1ull * (K + S)),
+        by_rows(topk_w, 1ull * (K + S)), correction_bias, global_scale, E, S, K, scaling);
+}
+
 __device__ __forceinline__ float sqrt_softplus(float x) {
 
     const float sp = x > 20.f ? x : log1pf(expf(x));
@@ -812,30 +792,19 @@ __device__ __forceinline__ float ranked_warp_max(float v) {
 }
 
 template <class T, bool kSoftplus, int kPer>
-__global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
-    const T* __restrict__ logits,
-    i32* __restrict__ topk_idx,
-    float* __restrict__ topk_w,
-    const float* __restrict__ correction_bias,
-    int rows,
-    int E,
-    int K,
-    bool renormalize,
-    float routed_scaling_factor,
-    int groups,
-    int kept,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void moe_topk_ranked_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    const float* __restrict__ correction_bias, int rows, int E, int K, bool renormalize,
+    float routed_scaling_factor, int groups, int kept) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int n = static_cast<int>(blockIdx.x) * kRankedRows + static_cast<int>(threadIdx.x >> 5);
     if (n >= rows) return;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int tid = static_cast<int>(threadIdx.x & 31);
-    const T* row = logits + static_cast<long long>(plane_row) * E;
+    const T* row = logits + static_cast<long long>(n) * E;
 
     float orig[kPer];
     unsigned key[kPer];
@@ -904,8 +873,8 @@ __global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
             if (e < E && !((keep >> (e / size)) & 1u)) key[m] = 0u;
         }
     }
-    i32* idx = topk_idx + static_cast<long long>(plane_row) * K;
-    float* w = topk_w + static_cast<long long>(plane_row) * K;
+    i32* idx = topk_idx + static_cast<long long>(n) * K;
+    float* w = topk_w + static_cast<long long>(n) * K;
     int my_e = -1;
     float my_w = 0.f;
     float sum = 0.f;
@@ -955,38 +924,37 @@ __global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
     for (int k = tid; k < K; k += 32) w[k] *= scale;
 }
 
+template <class T, bool kSoftplus, int kPer>
+__global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        const float* __restrict__ correction_bias, int rows, int E, int K, bool renormalize,
+        float routed_scaling_factor, int groups, int kept, FireWindow win) {
+    windowed<&moe_topk_ranked_rows<T, kSoftplus, kPer>>(
+        win, by_rows(logits, E), by_rows(topk_idx, K), by_rows(topk_w, K), correction_bias, rows, E,
+        K, renormalize, routed_scaling_factor, groups, kept);
+}
+
 __device__ __forceinline__ float hash_sqrt_softplus(float x) {
     const float sp = x > 20.f ? x : log1pf(expf(x));
     return sqrtf(fmaxf(sp, 0.f));
 }
 
-__global__ void hash_route_gather(
-    const i32* __restrict__ token_ids,
-    const i64* __restrict__ tid2eid,
-    const bf16* __restrict__ logits,
-    i32* __restrict__ routes,
-    float* __restrict__ weights,
-    int tokens,
-    int vocab,
-    int n_experts,
-    int top_k,
-    int renormalize,
-    float scaling,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void hash_route_gather_rows(
+    Live live, const i32* __restrict__ token_ids, const i64* __restrict__ tid2eid,
+    const bf16* __restrict__ logits, i32* __restrict__ routes, float* __restrict__ weights,
+    int tokens, int vocab, int n_experts, int top_k, int renormalize, float scaling) {
     const int n = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
                 + static_cast<int>(threadIdx.x);
     if (n >= tokens) return;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
 
-    const i32 raw = token_ids[plane_row];
+    const i32 raw = token_ids[n];
     const int tid = (raw >= 0 && raw < vocab) ? raw : 0;
     const i64* picks = tid2eid + static_cast<long long>(tid) * top_k;
-    const bf16* score = logits + static_cast<long long>(plane_row) * n_experts;
-    i32* ids = routes + static_cast<long long>(plane_row) * top_k;
-    float* ws = weights + static_cast<long long>(plane_row) * top_k;
+    const bf16* score = logits + static_cast<long long>(n) * n_experts;
+    i32* ids = routes + static_cast<long long>(n) * top_k;
+    float* ws = weights + static_cast<long long>(n) * top_k;
     float sum = 0.f;
     for (int r = 0; r < top_k; ++r) {
         const i64 e = picks[r];
@@ -1000,20 +968,29 @@ __global__ void hash_route_gather(
     for (int r = 0; r < top_k; ++r) ws[r] *= scale;
 }
 
-__global__ void group_routes(
-    i32* __restrict__ routes,
-    int tokens,
-    int groups,
-    const u32* __restrict__ win)
-{
+__global__ void hash_route_gather(
+        const i32* __restrict__ token_ids, const i64* __restrict__ tid2eid,
+        const bf16* __restrict__ logits, i32* __restrict__ routes, float* __restrict__ weights,
+        int tokens, int vocab, int n_experts, int top_k, int renormalize, float scaling,
+        FireWindow win) {
+    windowed<&hash_route_gather_rows>(
+        win, by_rows(token_ids, 1), tid2eid, by_rows(logits, n_experts), by_rows(routes, top_k),
+        by_rows(weights, top_k), tokens, vocab, n_experts, top_k, renormalize, scaling);
+}
+
+__device__ __forceinline__ void group_routes_rows(
+    Live live, i32* __restrict__ routes, int tokens, int groups) {
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
                   + static_cast<int>(threadIdx.x);
     if (idx >= tokens * groups) return;
     const int n = idx / groups;
     const int slot = idx - n * groups;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-    routes[static_cast<long long>(plane_row) * groups + slot] = slot;
+    if (live.past(n)) return;
+    routes[static_cast<long long>(n) * groups + slot] = slot;
+}
+
+__global__ void group_routes(i32* __restrict__ routes, int tokens, int groups, FireWindow win) {
+    windowed<&group_routes_rows>(win, by_rows(routes, groups), tokens, groups);
 }
 
 /// `y[route] = x[route / act_div] . W[expert]^T (+ bias[expert])` for the
@@ -1189,6 +1166,101 @@ __global__ void moe_route_order(
             for (int g = 0; g * group_routes < c && w < work_cap; ++g) work[w++] = e * 65536 + g;
         }
         offsets[num_experts + 1] = w;
+    }
+}
+
+/// An expert's planes as `moe_stage_misses` copies them: where each lies in a
+/// slot, and its bytes (whole 16s; 0 one the bank lacks).
+struct StagePlanes {
+    u32 offset[4];
+    u32 bytes[4];
+};
+
+/// The experts a select would read over the bus more than once, copied into
+/// the pool first: those whose planes lie outside it (`pool`, `pool_bytes`)
+/// with more than `slice` routes (`offsets`, the route order's), in expert
+/// order into the slots `slots` names (their count, then an address each)
+/// until they run out. Block 0 writes `out`, the bank's `table` with the
+/// copies' addresses in it; block `b` past it copies piece `b - 1` of the
+/// copies laid end to end. Each block finds which experts those are itself,
+/// so none waits for another. The slots change behind a recorded launch, not
+/// its arguments.
+__global__ void __launch_bounds__(256) moe_stage_misses(
+    const i32* __restrict__ offsets,
+    const u64* __restrict__ table,
+    const u64* __restrict__ slots,
+    u64* __restrict__ out,
+    u64 pool,
+    u64 pool_bytes,
+    int experts,
+    int entries,
+    int slice,
+    StagePlanes planes)
+{
+    constexpr int kPiece = 64 * 1024;
+    constexpr int kWords = 4096 / 32;
+    __shared__ u32 taken[kWords];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int room = static_cast<int>(slots[0]);
+    const int whole = static_cast<int>(planes.bytes[0] + planes.bytes[1] + planes.bytes[2] + planes.bytes[3]);
+    const int pieces = (whole + kPiece - 1) / kPiece;
+    const int at = static_cast<int>(blockIdx.x) - 1;
+    const int rank = at < 0 ? -1 : at / pieces;
+    if (rank >= room) return;
+
+    const int words = (experts + 31) / 32;
+    if (tid < words) {
+        u32 mine = 0;
+        for (int e = tid * 32; e < min(tid * 32 + 32, experts); ++e) {
+            if (offsets[e + 1] - offsets[e] <= slice) continue;
+            bool missed = false, copies = true;
+            for (int p = 0; p < entries; ++p) {
+                if (planes.bytes[p] == 0) continue;
+                const u64 from = table[static_cast<long long>(e) * entries + p];
+                missed |= from - pool >= pool_bytes;
+                copies &= (from & 15) == 0;
+            }
+            if (missed && copies) mine |= 1u << (e & 31);
+        }
+        taken[tid] = mine;
+    }
+    __syncthreads();
+
+    if (at < 0) {
+        for (int e = tid; e < experts; e += 256) {
+            const bool named = (taken[e >> 5] >> (e & 31)) & 1u;
+            int before = __popc(taken[e >> 5] & ((1u << (e & 31)) - 1u));
+            for (int w = 0; w < (e >> 5); ++w) before += __popc(taken[w]);
+            const u64 slot = named && before < room ? slots[1 + before] : 0;
+            for (int p = 0; p < entries; ++p) {
+                const long long i = static_cast<long long>(e) * entries + p;
+                out[i] = slot != 0 && planes.bytes[p] != 0 ? slot + planes.offset[p] : table[i];
+            }
+        }
+        return;
+    }
+
+    int left = rank, word = 0;
+    while (word < words && left >= __popc(taken[word])) left -= __popc(taken[word++]);
+    if (word >= words) return;
+    u32 bits = taken[word];
+    for (; left > 0; --left) bits &= bits - 1;
+    const int expert = word * 32 + __ffs(bits) - 1;
+    const u64 slot = slots[1 + rank];
+
+    // The piece's bytes of each plane, the planes end to end.
+    const int lo = (at % pieces) * kPiece;
+    const int hi = min(lo + kPiece, whole);
+    int start = 0;
+    for (int p = 0; p < entries; ++p) {
+        const int bytes = static_cast<int>(planes.bytes[p]);
+        const int from = max(lo, start) - start;
+        const int to = min(hi, start + bytes) - start;
+        start += bytes;
+        const u8* src = reinterpret_cast<const u8*>(table[static_cast<long long>(expert) * entries + p]);
+        u8* dst = reinterpret_cast<u8*>(slot + planes.offset[p]);
+        for (int b = from + tid * 16; b < to; b += 256 * 16)
+            *reinterpret_cast<uint4*>(dst + b) = ld_stream(src + b);
     }
 }
 

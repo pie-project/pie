@@ -107,7 +107,7 @@ pub(crate) fn validate_input_channel(
 /// its pictures are not the `[h, w]` the input states every one is (`grid`),
 /// or it holds more voxels than the input states it serves (`most(n)`: not
 /// its makers' largest, `made_for(n)`, which refuses nothing), or than one
-/// run of a clip its release reads in runs (`made_for(n, of = whole)`):
+/// run of a clip its release reads in runs:
 /// that refusal names the run, so a guest decodes it in runs.
 fn within_most(
     input: &poem_ir::InputDecl,
@@ -164,6 +164,29 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
+/// Refuses a clip of another shape than one its lane binds already: a lane's
+/// voxel inputs lie over one clip, each a row a voxel of it.
+fn same_clip(inputs: &[InputBinding]) -> Result<(), String> {
+    let mut clips = (inputs.iter()).filter_map(|input| Some((&input.name, input.clip?)));
+    let Some((first, clip)) = clips.next() else {
+        return Ok(());
+    };
+    match clips.find(|&(_, these)| these != clip) {
+        None => Ok(()),
+        Some((name, these)) => Err(format!(
+            "input `{name}` binds a clip of {these:?} but input `{first}` binds {clip:?}; a \
+             lane's voxel inputs lie over the same clip"
+        )),
+    }
+}
+
+/// The clip a lane of `inputs` carries ([`same_clip`]), if any.
+fn lane_clips(inputs: &[InputBinding]) -> Vec<[u32; 3]> {
+    (inputs.iter().find_map(|input| input.clip))
+        .into_iter()
+        .collect()
+}
+
 /// How many lanes a pass fires: its working sets, where it binds a `state`
 /// (`stated`); without one, what the bounds of its `embed` split its tokens
 /// into (`bounds`, one more than the lanes); with neither, the lanes that
@@ -212,6 +235,22 @@ fn rows_counted(reads_kv: bool, reads_state: bool, binds_geometry: bool) -> Resu
     }
     let sequence = reads_kv || reads_state;
     Ok(!(sequence && binds_geometry))
+}
+
+/// Refuses the pictures of a pass whose rows the host counts: such a fire
+/// carries tokens, clips and rows, and a tower would read nothing.
+fn pictures_carried(
+    counted: bool,
+    mut pictures: impl Iterator<Item = usize>,
+) -> Result<(), String> {
+    let Some(at) = pictures.position(|n| n > 0).filter(|_| counted) else {
+        return Ok(());
+    };
+    Err(format!(
+        "lane {at} carries a picture, and this pass's rows are counted by the host, whose fires \
+         carry none; a picture is read by a lane that keeps a kv cache, or a recurrent state with \
+         `embed` or its positions bound"
+    ))
 }
 
 fn lane_count(
@@ -282,11 +321,7 @@ fn counted_lane_rows(
     lane: &crate::pipeline::instance::LaneBinding,
     decl: &crate::model::Lane,
 ) -> Result<(u32, Vec<[u32; 3]>), String> {
-    let clips: Vec<[u32; 3]> = lane
-        .inputs
-        .iter()
-        .filter_map(|binding| binding.clip)
-        .collect();
+    let clips = lane_clips(&lane.inputs);
     // One row per patch of each clip.
     let tokens = |[pt, ph, pw]: [u32; 3]| {
         clips
@@ -430,45 +465,37 @@ enum ChannelPoll {
     },
 }
 
+/// The channel's next value, or what stands before it. A value the device has
+/// written is not yet good: it is handed over once the fire that wrote it,
+/// and so every fire before that one on the pipeline, is finalized. Until
+/// then one that failed goes unseen, and what followed it ran on stale cells.
+/// `gated`: the caller holds the pipeline's finalizer gate, and may finalize.
 fn poll_channel(
     ctx: &mut ProcessCtx,
     this: &Resource<Channel>,
     mode: ChannelReadMode,
-    pop_settled: bool,
-    settle_ready_take: bool,
+    gated: bool,
 ) -> Anyhow<ChannelPoll> {
     let (cell, fires) = {
         let channel = ctx.ctx().table.get(this)?;
         (channel.cell.clone(), channel.fires.clone())
     };
-    if settle_ready_take
-        && matches!(mode, ChannelReadMode::Take)
-        && fires
-            .as_ref()
-            .is_some_and(|fires| !fires.lock().unwrap().is_empty())
-    {
-        let (ready, unread) = {
+    if let Some(fires) = &fires {
+        let (ready, index) = {
             let mut cell = cell.lock().unwrap();
-            let ready = cell.read();
-            (ready, cell.unread_len())
+            (cell.read().map(drop), cell.taken())
         };
         match ready {
-            Ok(_) => {
-                if pop_settled && let Some(op) = crate::pipeline::fire::pop_settled(fires.as_ref())
-                {
-                    return Ok(ChannelPoll::Finalize(op));
-                }
-                let queue = fires
-                    .as_ref()
-                    .expect("the ready take has a pending fire queue");
-                // A visible channel may precede fire completion. Wait on that
-                // completion, not the already-ready channel, before taking it,
-                // unless the front cell cannot be a pending fire's: then its
-                // fire is finalized already, by an earlier take or by a
-                // submit's drain, and holding it for the next completion would
-                // leave the lane that many tokens behind for good.
-                if unread <= queue.writers_of(&cell) {
-                    return Ok(ChannelPoll::AwaitCompletion(Arc::clone(queue)));
+            Ok(()) => {
+                let gate = (!gated).then(|| fires.try_finalize_guard());
+                if matches!(gate, Some(None)) || fires.owes(&cell, index) {
+                    return Ok(match gated {
+                        true => match crate::pipeline::fire::pop_settled(Some(fires)) {
+                            Some(op) => ChannelPoll::Finalize(op),
+                            None => ChannelPoll::AwaitCompletion(Arc::clone(fires)),
+                        },
+                        false => ChannelPoll::AwaitCompletion(Arc::clone(fires)),
+                    });
                 }
             }
             Err(ChannelError::Empty) => {}
@@ -489,7 +516,7 @@ fn poll_channel(
         Err(error) => return Ok(ChannelPoll::Ready(Err(error.to_string()))),
     }
 
-    if pop_settled && let Some(op) = crate::pipeline::fire::pop_settled(fires.as_ref()) {
+    if gated && let Some(op) = crate::pipeline::fire::pop_settled(fires.as_ref()) {
         return Ok(ChannelPoll::Finalize(op));
     }
 
@@ -502,19 +529,16 @@ async fn materialize_channel(
     mode: ChannelReadMode,
 ) -> Anyhow<Result<Vec<u8>, String>> {
     let waits = accessor.with(|mut access| access.get().guest_waits());
-    let mut settle_ready_take = true;
     loop {
-        let state = accessor
-            .with(|mut access| poll_channel(access.get(), &this, mode, false, settle_ready_take))?;
+        let state = accessor.with(|mut access| poll_channel(access.get(), &this, mode, false))?;
         let state = match state {
             ChannelPoll::Pending {
                 fires: Some(fires), ..
             }
             | ChannelPoll::AwaitCompletion(fires) => {
                 let _finalize_guard = fires.finalize_guard().await;
-                let state = accessor.with(|mut access| {
-                    poll_channel(access.get(), &this, mode, true, settle_ready_take)
-                })?;
+                let state =
+                    accessor.with(|mut access| poll_channel(access.get(), &this, mode, true))?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
                         crate::pipeline::fire::tell_front_awaited(Some(&fires), &waits, false);
@@ -526,7 +550,6 @@ async fn materialize_channel(
                         accessor.with(|mut access| {
                             crate::pipeline::fire::complete_finalize(access.get(), finalized);
                         });
-                        settle_ready_take = false;
                         continue;
                     }
                     state => state,
@@ -542,7 +565,6 @@ async fn materialize_channel(
             ChannelPoll::Finalize(_) => unreachable!("finalizer gate required before FIFO pop"),
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
-                settle_ready_take = true;
                 crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &waits, false);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
@@ -559,16 +581,15 @@ pub(crate) async fn materialize_channel_blocking(
     this: Resource<Channel>,
     mode: ChannelReadMode,
 ) -> Anyhow<Result<Vec<u8>, String>> {
-    let mut settle_ready_take = true;
     loop {
-        let state = poll_channel(ctx, &this, mode, false, settle_ready_take)?;
+        let state = poll_channel(ctx, &this, mode, false)?;
         let state = match state {
             ChannelPoll::Pending {
                 fires: Some(fires), ..
             }
             | ChannelPoll::AwaitCompletion(fires) => {
                 let _finalize_guard = fires.finalize_guard().await;
-                let state = poll_channel(ctx, &this, mode, true, settle_ready_take)?;
+                let state = poll_channel(ctx, &this, mode, true)?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
                         crate::pipeline::fire::tell_front_awaited(
@@ -582,7 +603,6 @@ pub(crate) async fn materialize_channel_blocking(
                     ChannelPoll::Finalize(op) => {
                         let finalized = crate::pipeline::fire::finalize_op_await(op).await;
                         crate::pipeline::fire::complete_finalize(ctx, finalized);
-                        settle_ready_take = false;
                         continue;
                     }
                     state => state,
@@ -598,7 +618,6 @@ pub(crate) async fn materialize_channel_blocking(
             ChannelPoll::Finalize(_) => unreachable!("finalizer gate required before FIFO pop"),
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
-                settle_ready_take = true;
                 crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &ctx.guest_waits(), true);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
@@ -1023,7 +1042,7 @@ impl ProcessCtx {
         }
         let mut next = inputs.clone();
         next.push(binding.clone());
-        if let Err(error) = input_rows(&next) {
+        if let Err(error) = input_rows(&next).and_then(|_| same_clip(&next)) {
             return Ok(Err(format!("lane {lane}: {error}")));
         }
         inputs.push(binding);
@@ -1235,6 +1254,7 @@ impl ProcessCtx {
                 }
                 None => (None, None),
             };
+            let adapter = self.adapter;
             let pass = self.ctx().table.get(&this)?;
             if pass.is_bound() {
                 return Ok(Err("forward pass program is already attached".to_string()));
@@ -1336,6 +1356,9 @@ impl ProcessCtx {
                 Ok(counted) => counted,
                 Err(error) => return Ok(Err(error)),
             };
+            if let Err(error) = pictures_carried(counted, lanes.iter().map(|l| l.media.len())) {
+                return Ok(Err(error));
+            }
             let counted = if !counted {
                 None
             } else if embeds {
@@ -1357,7 +1380,7 @@ impl ProcessCtx {
                     if decls[at].embeds {
                         counted_lanes.push(CountedLane {
                             rows: 0,
-                            clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
+                            clips: lane_clips(&lane.inputs),
                         });
                         continue;
                     }
@@ -1395,10 +1418,14 @@ impl ProcessCtx {
                 .zip(&decls)
                 .map(|(lane, decl)| LaneFacts {
                     switches: decl.switches.clone(),
+                    recordless: decl.recordless,
+                    pageless: decl.pageless,
                     group: lane.group,
                     inputs: lane.inputs.iter().map(InputBinding::feed).collect(),
-                    clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
+                    clips: lane_clips(&lane.inputs),
                     patch: decl.patch,
+                    // (a working set's own, where the pass binds sets)
+                    adapter: adapter.filter(|_| pass.bindings.state.is_none()),
                 })
                 .collect();
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls
@@ -1808,7 +1835,8 @@ impl ProcessCtx {
                     for attached in &cells {
                         attached.lock().unwrap().detach(instance_id);
                     }
-                    return Ok(Err(format!("pipeline: register+bind: {error:#}")));
+                    let why = format!("pipeline: register+bind: {error:#}");
+                    return Ok(Err(crate::planner::told(why)));
                 }
             };
             let t_bind = t0.elapsed();
@@ -1914,6 +1942,20 @@ impl pie::inferlet::forward::Host for ProcessCtx {
 
     async fn park(&mut self, on: Resource<crate::pipeline::Pipeline>) -> Anyhow<()> {
         crate::pipeline::fire::park_frame(self, on)
+    }
+
+    async fn adapter(&mut self, name: Option<String>) -> Anyhow<Result<(), String>> {
+        self.adapter = match name {
+            Some(name) => {
+                let served = artifact::adapters::served();
+                let Some(id) = served.iter().position(|adapter| adapter.name == name) else {
+                    return Ok(Err(format!("no adapter `{name}` is served")));
+                };
+                Some(id as u32)
+            }
+            None => None,
+        };
+        Ok(Ok(()))
     }
 }
 
@@ -2259,6 +2301,15 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_no_fire_would_carry_is_refused_by_its_lane() {
+        use super::pictures_carried;
+        assert_eq!(pictures_carried(false, [1, 0].into_iter()), Ok(()));
+        assert_eq!(pictures_carried(true, [0, 0].into_iter()), Ok(()));
+        let why = pictures_carried(true, [0, 1].into_iter()).unwrap_err();
+        assert!(why.contains("lane 1 carries a picture"), "{why}");
+    }
+
+    #[test]
     fn an_input_channel_is_validated_against_its_declaration() {
         use poem_ir::InputAxis::{Lane, Row, Voxel};
         let latents = input("latents", Row, 64, poem_ir::Dtype::Bf16);
@@ -2340,6 +2391,33 @@ mod tests {
         }
     }
 
+    /// A lane's voxel inputs lie over one clip, which it carries once however
+    /// many it binds; one of another shape is refused by both names.
+    #[test]
+    fn a_lane_s_voxel_inputs_lie_over_one_clip() {
+        let bound = |name: &str, clip| super::InputBinding {
+            name: name.to_string(),
+            id: 0,
+            channel_rep: 0,
+            channel_id: ::engine::ChannelId(0),
+            rows: None,
+            clip: Some(clip),
+        };
+        let frames = [
+            bound("mel", [9, 1, 1]),
+            bound("mu", [9, 1, 1]),
+            bound("time", [9, 1, 1]),
+        ];
+        assert_eq!(super::same_clip(&frames), Ok(()));
+        assert_eq!(super::lane_clips(&frames), [[9, 1, 1]]);
+        let refused = super::same_clip(&[bound("mel", [9, 1, 1]), bound("mu", [8, 1, 1])]);
+        let refused = refused.expect_err("two clips on one lane");
+        assert!(
+            refused.contains("`mel`") && refused.contains("`mu`"),
+            "{refused}"
+        );
+    }
+
     /// A voxel input stating `most(n)` takes a clip of up to `n` voxels and
     /// refuses a larger one by the input's name.
     #[test]
@@ -2367,8 +2445,7 @@ mod tests {
         assert!(refused.contains("`rows`"), "{refused}");
     }
 
-    /// A voxel input stating one run of a clip read in runs, `made_for(n, of
-    /// = whole)`, binds a pass of up to one run and refuses one past it by
+    /// A voxel input stating one run of a clip read in runs binds a pass of up to one run and refuses one past it by
     /// the input's name and the run, so a guest decodes it in runs: a run of
     /// 17 latent frames of 32x32 is 17408 latents.
     #[test]
@@ -2425,7 +2502,7 @@ mod tests {
     }
 
     /// A voxel lane carries its clips' patches, padded or extended as its
-    /// input states: `patches_plus(k)` the patches and `k` rows after them,
+    /// input states: its patches and the `k` rows it lays past them,
     /// and a clip of other patches than it states exactly is refused.
     #[test]
     fn a_clip_lane_carries_its_patches_and_the_rows_its_input_states() {
@@ -2598,6 +2675,77 @@ mod tests {
         Ok(())
     }
 
+    /// A host-read channel whose first value, 7, the device has written.
+    fn written() -> (
+        super::Arc<super::Mutex<super::ChannelCell>>,
+        super::Arc<dyn engine::channel::MirrorMemory>,
+    ) {
+        let mirror = crate::engine::channel::HostRing::new(4, 1)
+            .binding(engine::ChannelId(0))
+            .memory;
+        crate::engine::channel::Cells::of(&*mirror).store(0, &7i32.to_ne_bytes());
+        mirror.words()[1].store(1, std::sync::atomic::Ordering::Release);
+        let mut cell = super::ChannelCell::new(vec![1], super::Dtype::I32, 1);
+        cell.role = Some(super::HostRole::Reader);
+        cell.attach_reader_mirror(0, super::Arc::clone(&mirror), 4, 1, 0, 0, 1, 2, 3)
+            .expect("a reader's mirror");
+        (super::Arc::new(super::Mutex::new(cell)), mirror)
+    }
+
+    /// Three fires, then the one that writes the value read, then one more,
+    /// all landed and none finalized: the value is the guest's only where
+    /// none before its writer failed, whether those bind its channel (a
+    /// prompt's pieces) or not (a sampler's steps before the decode). One
+    /// that failed after it is the next value's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_value_behind_a_failed_fire_is_an_error() -> anyhow::Result<()> {
+        use super::*;
+        use crate::pipeline::fire::lifecycle_tests::{
+            pending_fire_fixture, queue_around, resolve_test_completion,
+        };
+        for mode in [ChannelReadMode::Take, ChannelReadMode::Read] {
+            for (failed, binding) in [
+                (None, true),
+                (Some(0), true),
+                (Some(1), true),
+                (Some(1), false),
+                (Some(2), true),
+                (Some(3), false),
+            ] {
+                let (cell, _mirror) = written();
+                let cells = vec![cell.clone()];
+                let (fires, last, ws, _stores, failure) = pending_fire_fixture(cells.clone());
+                let bound = if binding { cells } else { Vec::new() };
+                let pieces = queue_around(&fires, &bound, &failure);
+                for (at, piece) in pieces.iter().enumerate() {
+                    resolve_test_completion(piece, failed == Some(at));
+                }
+                resolve_test_completion(&last, false);
+                let mut context = ProcessCtx::new(
+                    uuid::Uuid::new_v4(),
+                    crate::inferlet::process::OutputMode::Discard,
+                    &crate::inferlet::sandbox::InstancePolicy::deny_all(),
+                    None,
+                )
+                .await?;
+                context.ctx().table.push(ws)?;
+                let channel = context.ctx().table.push(Channel {
+                    cell,
+                    fires: Some(fires.clone()),
+                })?;
+                let got = materialize_channel_blocking(&mut context, channel, mode).await?;
+                match failed {
+                    None | Some(3) => assert_eq!(got, Ok(7i32.to_ne_bytes().to_vec())),
+                    Some(at) => {
+                        let why = got.expect_err("the value of a pipeline that failed");
+                        assert!(why.contains("test callback failure"), "piece {at}: {why}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_ready_take_keeps_pending_kv_for_teardown() -> anyhow::Result<()> {
         use super::*;
@@ -2610,17 +2758,8 @@ mod tests {
         for failed in [false, true] {
             // The channel is visible before the native completion: a
             // cancelled ready-Take keeps the unresolved fire.
-            let mirror = crate::engine::channel::HostRing::new(4, 1)
-                .binding(engine::ChannelId(0))
-                .memory;
-            crate::engine::channel::Cells::of(&*mirror).store(0, &7i32.to_ne_bytes());
+            let (cell, mirror) = written();
             let words = mirror.words();
-            words[1].store(1, Ordering::Release);
-            let mut cell = ChannelCell::new(vec![1], Dtype::I32, 1);
-            cell.role = Some(HostRole::Reader);
-            cell.attach_reader_mirror(0, Arc::clone(&mirror), 4, 1, 0, 0, 1, 2, 3)
-                .map_err(anyhow::Error::msg)?;
-            let cell = Arc::new(Mutex::new(cell));
             assert_eq!(
                 cell.lock().expect("test channel").read(),
                 Ok(7i32.to_ne_bytes().to_vec())
@@ -2699,8 +2838,7 @@ mod tests {
             payload: vec![0u8; 4096],
             rows: 4096,
             positions: Vec::new(),
-            row_end: 0,
-            end: 0,
+            ..Default::default()
         });
         assert_eq!(
             attach_lane_media(
@@ -2778,9 +2916,11 @@ mod tests {
                         .map(|i| Laid {
                             span: Arc::clone(&huge),
                             lay: lay(i),
+                            time: 0,
                         })
                         .collect(),
                     marks: Vec::new(),
+                    text: Vec::new(),
                 }),
             }]
         };
@@ -2789,6 +2929,24 @@ mod tests {
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &run(true), &limits, true).unwrap_err();
         assert!(err.contains("8192") && err.contains("4096"), "{err}");
+
+        // Runs of their own (a page's tiles) are cut between: more stills
+        // in all than a fire holds, none of them more than one fire's.
+        let tiles: Vec<_> = (0..20)
+            .map(|i| crate::pipeline::media::BoundRun {
+                lane: 0,
+                anchor: 4 + 32 * i,
+                rows: 32,
+                run: crate::pipeline::media::Run::one(Arc::clone(&huge)),
+            })
+            .collect();
+        crate::pipeline::fire::admit_pass_media(&req, &tiles, &limits, false)
+            .expect("each tile fits a fire");
+        let mut two = req.clone();
+        two.lanes.push(two.lanes[0].clone());
+        let err =
+            crate::pipeline::fire::admit_pass_media(&two, &tiles, &limits, false).unwrap_err();
+        assert!(err.contains("20 images"), "{err}");
     }
 
     /// A decoder's memory lane (no kv, no tokens) rides a pass whose other

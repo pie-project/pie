@@ -5,10 +5,13 @@
 # (`model.`). Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("../models/mistral3.poem", "config")
 load("./lib/chat.poem", "templated")
-load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight")
+load("./lib/pixtral.poem", "read_merger")
 load("./lib/rope.poem", "computes")
+
+# Of Ministral 3's releases that answer without thinking.
+INSTRUCT = wording(lacks = ["[THINK]"])
 
 def at(x, path):
     """The field at `path` below `x`, None where a step is None."""
@@ -23,10 +26,10 @@ def tower_prefix():
     `vision_tower.vision_model.`."""
     return "vision_tower.vision_model." if has("vision_tower.vision_model.patch_conv.weight") else "vision_tower."
 
-def read_tower(b, t, depth):
+def read_tower(b, t, v):
     """The tower under `vision_tower.` (or mlx_lm's `vision_tower.vision_model.`)
     and `multi_modal_projector.`, read as the part `vision`; `t` None where
-    the part is cut."""
+    the part is cut, `v` its dimensions."""
     tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
     tower = tower_prefix()
     patch = tower + "patch_conv.weight"
@@ -44,10 +47,11 @@ def read_tower(b, t, depth):
     read_expr(b, w, patch, patch_rows, part = "vision")
     tensor("ln_pre.w", tower + "ln_pre.weight")
     tensor("proj_norm.w", "multi_modal_projector.norm.weight")
-    tensor("patch_merger", "multi_modal_projector.patch_merger.merging_layer.weight")
+    merger = "multi_modal_projector.patch_merger.merging_layer.weight"
+    read_merger(b, at(t, "merger"), merger, v.hidden, v.merge)
     tensor("linear_1", "multi_modal_projector.linear_1.weight")
     tensor("linear_2", "multi_modal_projector.linear_2.weight")
-    for l in range(depth):
+    for l in range(v.depth):
         n = lambda leaf: "{}transformer.layers.{}.{}".format(tower, l, leaf)
         p = lambda leaf: "blocks.{}.{}".format(l, leaf)
         for path, name in [
@@ -66,7 +70,8 @@ def read_tower(b, t, depth):
 def read_safetensors(b, s, trunk, head_name, tower = None):
     read_weight(b, s.embed, trunk + "embed_tokens.weight")
     read_weight(b, s.final_norm.w, trunk + "norm.weight")
-    read_weight(b, s.head, head_name)
+    if s.head != None:
+        read_weight(b, s.head, head_name)
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
         read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
@@ -79,33 +84,48 @@ def read_safetensors(b, s, trunk, head_name, tower = None):
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
     if tower != None:
-        read_tower(b, getattr(s, "tower", None), tower.depth)
+        read_tower(b, getattr(s, "tower", None), tower)
 
-def checkpoints(b, s, m):
-    """The formats a Mistral 3 release is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a Mistral 3 release is read in, onto the model of
+    dimensions `c`."""
     # Devstral Small's release holds a `tekken.json` alone.
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tekken.json"])
-    c = config(**m.args)
     t = getattr(c, "vision", None)
     # Devstral Small is Mistral Small 3.1's text alone, trained on: it states
     # that model's type, and a copy of it with a template names itself there.
-    states = dict(computes(c.theta, c.norm_eps), **dict({"model_type": telltale("mistral3" if t != None else "mistral")}, **templated(c, {
+    yarn = getattr(c, "yarn", None)
+    stretch = computes(c.theta, c.norm_eps, yarn.factor if yarn != None else None)
+    if yarn != None:
+        stretch["text_config.rope_parameters.original_max_position_embeddings"] = yarn.original
+        stretch["text_config.rope_parameters.llama_4_scaling_beta"] = yarn.beta
+    states = dict(stretch, **dict({"model_type": telltale("mistral3" if t != None else "mistral")}, **templated(c, {
         "devstral": wording(has = ["Devstral"]),
+        "ministral3_3b": INSTRUCT,
+        "ministral3_8b": INSTRUCT,
+        "ministral3_14b": INSTRUCT,
+        "ministral3_reasoning": wording(has = ["[THINK]"]),
         "mistral_small_3p1": wording(lacks = ["Devstral"]),
     })))
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and has(tower_prefix() + "patch_conv.weight"),
             states = states,
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", tower = t),
         ),
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight"),
         ),
     ]
+
+def precisions(_target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Its columns are read in another order than any group of codes holds.
+    return {"tower.merger": dtype.bf16}
+
+# The file that answers for it.
+serves = "inst.wasm"

@@ -5,6 +5,15 @@ use crate::error::{Fault, Result};
 
 pub const WG: u32 = 256;
 
+/// The workgroups a widen of `lanes` values launches: a value an invocation,
+/// up to the most an axis takes on every device. Past them an invocation
+/// steps on over what was launched, value by value, to its row's end, so a
+/// row of any length widens in one launch.
+#[must_use]
+pub fn groups(lanes: u32) -> u32 {
+    lanes.div_ceil(WG).clamp(1, crate::run::GROUPS_AN_AXIS)
+}
+
 /// The widen's WGSL with binding 2 (its config) in address space `$cfg`.
 macro_rules! widen_source {
     ($cfg:literal) => {
@@ -24,14 +33,15 @@ struct Cfg {
             r#" cfg : Cfg;
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-  let i = gid.x;
-  if (i >= cfg.lanes) { return; }
-  let e = cfg.src_half + i;
-  let w = src[e >> 1u];
-  var half : u32 = w & 0xffffu;
-  if ((e & 1u) == 1u) { half = w >> 16u; }
-  dst[cfg.dst_word + i] = half << 16u;
+fn main(@builtin(global_invocation_id) gid : vec3<u32>,
+        @builtin(num_workgroups) launched : vec3<u32>) {
+  for (var i = gid.x; i < cfg.lanes; i += launched.x * 256u) {
+    let e = cfg.src_half + i;
+    let w = src[e >> 1u];
+    var half : u32 = w & 0xffffu;
+    if ((e & 1u) == 1u) { half = w >> 16u; }
+    dst[cfg.dst_word + i] = half << 16u;
+  }
 }
 "#
         )
@@ -62,15 +72,16 @@ struct Cfg {
 @group(0) @binding(2) var<storage, read> table : array<Cfg>;
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid : vec3<u32>,
+        @builtin(num_workgroups) launched : vec3<u32>) {
   let cfg = table[gid.y];
-  let i = gid.x;
-  if (i >= cfg.lanes) { return; }
-  let e = cfg.src_half + i;
-  let w = src[e >> 1u];
-  var half : u32 = w & 0xffffu;
-  if ((e & 1u) == 1u) { half = w >> 16u; }
-  dst[cfg.dst_word + i] = half << 16u;
+  for (var i = gid.x; i < cfg.lanes; i += launched.x * 256u) {
+    let e = cfg.src_half + i;
+    let w = src[e >> 1u];
+    var half : u32 = w & 0xffffu;
+    if ((e & 1u) == 1u) { half = w >> 16u; }
+    dst[cfg.dst_word + i] = half << 16u;
+  }
 }
 "#;
 

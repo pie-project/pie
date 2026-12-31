@@ -46,7 +46,11 @@ nixl = ["dep:transport", "transport/nixl"]
 
 profile-fire = ["runtime/profile-fire"]
 test-slot-fill = ["runtime/test-slot-fill", "backend-cuda?/test-slot-fill", "backend-metal?/test-slot-fill"]
-fault-injection = ["backend-cuda?/fault-injection"]
+fault-injection = [
+    "backend-cuda?/fault-injection",
+    "backend-vulkan?/fault-injection",
+    "backend-wgpu?/fault-injection",
+]
 
 [dependencies]
 comm = { path = "../comm" }
@@ -109,6 +113,7 @@ dirs = "7.0"
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }

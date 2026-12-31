@@ -19,7 +19,9 @@ use poem_ir::Trace;
 /// computed over as it states: block FP8, eight picks a token, e4m3
 /// activations a 1x128 block. GLM-5.3's is block FP8 throughout (the head's
 /// routed banks too), cut to its three dense layers and one routed one.
-const ROWS: [&str; 1] = ["glm5(experts=8,layers=7,size=v5p3)-mtp-e4m3tile128a8-kv-bf16-l4"];
+const ROWS: [&str; 1] = [
+    "glm5(experts=8,layers=7,size=v5p3,dtype=e4m3tile128a8,experts_dtype=e4m3tile128a8)-mtp-e4m3tile128-kv-bf16-l4",
+];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.
 const SHAPES: [(u32, u32); 2] = [(4, 4096), (16, 2048)];

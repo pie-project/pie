@@ -1,7 +1,7 @@
 """Config dataclasses for `pie.server.Server`.
 
 They mirror the worker's `config::*` types; `Config.to_toml()` renders the
-document `pie serve --config` reads (what `pie config init` writes), so the
+document `pie-server --config` reads, so the
 file and the embedded server share one schema. Fields default to `None`
 and are left out of the TOML, so the Rust side supplies its own defaults.
 """
@@ -27,6 +27,8 @@ class ServerConfig:
     allow_upload: Optional[bool] = None
     # True: a client may write new weights over the served model's.
     allow_weight_reload: Optional[bool] = None
+    # How long a stop waits for running requests ("5s").
+    drain: Optional[str] = None
 
 
 @dataclass
@@ -50,6 +52,9 @@ class RuntimeConfig:
     # Whether prompt checkpoints are kept for prefix reuse. None: the
     # server's default (True); False matches vLLM's --no-enable-prefix-caching.
     prefix_caching: Optional[bool] = None
+    # Whether tokens may be taken back (drafts, beams, retraction) on a model
+    # of short convolutions alone. None: the server's default (False).
+    retraction: Optional[bool] = None
     cache_dir: Optional[str | os.PathLike[str]] = None
     models_dir: Optional[str | os.PathLike[str]] = None
     languages_dir: Optional[str | os.PathLike[str]] = None
@@ -87,6 +92,12 @@ class MemoryConfig:
     kv_device_tokens: Optional[int] = None
     # Pinned host bytes for suspended kv; omit for every seat at full context.
     budget_host: Optional[str] = None
+    # Pinned host bytes for routed experts vulkan reads in place ("0": none);
+    # omit for at most half of the host's free memory.
+    pinned_experts: Optional[str] = None
+    # False refuses a load that would stream weights the device has no room to
+    # hold (cuda); omit to let it stream.
+    stream_weights: Optional[bool] = None
     # Disk bytes suspended kv spills to below the host (the only tier on metal
     # and vulkan); omit for the engine's default. The tier is always on.
     budget_disk: Optional[str] = None
@@ -106,6 +117,8 @@ class EngineConfig:
     tensor_parallel_size: Optional[int] = None
     # The longest sequence one lane holds; omit for the model's own context.
     max_context: Optional[int] = None
+    # The most patches of pictures one fire reads: a larger picture is scaled down.
+    max_patches: Optional[int] = None
     measure: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
     kernels_dir: Optional[str | os.PathLike[str]] = None
@@ -186,6 +199,7 @@ class Config:
         engine: dict = {"type": e.type, "device": e.device}
         put(engine, "tensor_parallel_size", e.tensor_parallel_size)
         put(engine, "max_context", e.max_context)
+        put(engine, "max_patches", e.max_patches)
         put(engine, "measure", e.measure)
         put(engine, "profile", e.profile)
         put(engine, "kernels_dir", e.kernels_dir)

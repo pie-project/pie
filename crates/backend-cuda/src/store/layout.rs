@@ -409,14 +409,15 @@ pub struct ExpertPlane {
 
 /// The routed experts of the MoE layers of one size: a slot holds one
 /// expert of one layer, its plane of each bank the layer's selects read.
-/// Atom `layer * experts + expert` is expert `expert` of `banks[layer]`.
+/// A layer's atoms follow the last's, its experts in order ([`Self::first`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpertShape {
     pub id: ShapeId,
     pub slot_bytes: u64,
     pub per_chunk: u32,
-    /// Experts a layer.
-    pub experts: u32,
+    /// Each layer's experts: layers of one shape share an expert's bytes,
+    /// not their count.
+    pub experts: Vec<u32>,
     /// Each layer's planes.
     pub banks: Vec<Vec<ExpertPlane>>,
     /// The slots a fire's routes may read: what the cache never drops below.
@@ -427,7 +428,37 @@ impl ExpertShape {
     /// The atoms there are.
     #[must_use]
     pub fn count(&self) -> u32 {
-        self.banks.len() as u32 * self.experts
+        self.experts.iter().sum()
+    }
+
+    /// `layer`'s first atom.
+    #[must_use]
+    pub fn first(&self, layer: u32) -> u32 {
+        self.experts[..layer as usize].iter().sum()
+    }
+
+    /// The layer `atom` is of, and its expert there.
+    #[must_use]
+    pub fn expert(&self, atom: u32) -> (u32, u32) {
+        let mut expert = atom;
+        for (layer, &experts) in self.experts.iter().enumerate() {
+            if expert < experts {
+                return (layer as u32, expert);
+            }
+            expert -= experts;
+        }
+        unreachable!("atom {atom} of a shape of {}", self.count())
+    }
+
+    /// The staging slots one select's misses may take: a layer's experts, on
+    /// the selects that stage them (CUDA's, `linear::moe::stage_misses`).
+    #[must_use]
+    pub fn staged(&self) -> u32 {
+        if cfg!(feature = "rocm") {
+            0
+        } else {
+            self.experts.iter().copied().max().unwrap_or(0)
+        }
     }
 }
 
@@ -896,9 +927,42 @@ fn read_only_by(
 /// (the runtime then holds or streams them as it does routed banks): read
 /// only by the embedding gather, out of the checkpoint: a bf16 plane of its
 /// own with no companion ([`token_rows`]), or MXFP8 codes beside their e8m0
-/// exponents read side by side ([`mxfp8_rows`]).
+/// exponents read side by side ([`mxfp8_rows`]); less those a slot would hold
+/// beside a table read whole ([`rows_kept_whole`]).
 #[must_use]
 pub fn streamed_rows(trace: &poem_ir::Trace) -> Vec<usize> {
+    let kept = rows_kept_whole(trace);
+    let mut tables = streamable_rows(trace);
+    tables.retain(|at| !kept.contains(at));
+    tables
+}
+
+/// The tables that would stream by their rows but stay on the device: the
+/// recipe lays tables gathered alike in one slot, and a slot with a table
+/// this engine reads whole (a 4-bit embedding of as many rows) opens no
+/// cache.
+#[must_use]
+pub fn rows_kept_whole(trace: &poem_ir::Trace) -> Vec<usize> {
+    use poem_ir::residency::{Residency, leads, residency};
+    let classes = residency(trace);
+    let lead = leads(trace);
+    let gathered = |at: usize| match classes[lead[at]] {
+        Residency::Rows(atom) => Some((atom.rows, atom.ids_per_token, atom.hashed)),
+        _ => None,
+    };
+    let tables = streamable_rows(trace);
+    let whole: Vec<_> = (0..trace.params.len())
+        .filter(|at| !classes[*at].is_resident() && !tables.contains(at))
+        .filter_map(gathered)
+        .collect();
+    tables
+        .into_iter()
+        .filter(|&at| gathered(at).is_some_and(|alike| whole.contains(&alike)))
+        .collect()
+}
+
+/// [`streamed_rows`] and [`rows_kept_whole`].
+fn streamable_rows(trace: &poem_ir::Trace) -> Vec<usize> {
     let mut tables = token_rows(trace);
     tables.extend(mxfp8_rows(trace));
     tables.sort_unstable();
@@ -1404,11 +1468,9 @@ impl Layout {
             {
                 continue;
             }
-            let Some(count) = slot.banks.first().map(|bank| bank.atoms) else {
-                continue;
-            };
             let mut layers = Vec::with_capacity(slot.banks.len());
             for bank in &slot.banks {
+                let count = bank.atoms;
                 let mut at = 0u64;
                 let mut planes = Vec::with_capacity(bank.params.len());
                 let mut laid = 0;
@@ -1418,7 +1480,7 @@ impl Layout {
                     else {
                         break;
                     };
-                    if bank.atoms != count || count == 0 || !bytes.is_multiple_of(count) {
+                    if count == 0 || !bytes.is_multiple_of(count) {
                         break;
                     }
                     // A plane with TMA rows on its boundary, as the recipe
@@ -1457,8 +1519,8 @@ impl Layout {
                 }
             }
             // Every layer of the shape or none: an atom's number is its
-            // layer's place among them.
-            if layers.len() != slot.banks.len() {
+            // place among them all.
+            if layers.is_empty() || layers.len() != slot.banks.len() {
                 continue;
             }
             experts.push(ExpertShape {
@@ -1467,7 +1529,9 @@ impl Layout {
                 per_chunk: u32::try_from(chunk_bytes / slot.bytes.max(1))
                     .unwrap_or(u32::MAX)
                     .max(1),
-                experts: u32::try_from(count).unwrap_or(u32::MAX),
+                experts: (slot.banks.iter())
+                    .map(|bank| u32::try_from(bank.atoms).unwrap_or(u32::MAX))
+                    .collect(),
                 banks: layers,
                 floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
             });
@@ -1574,8 +1638,12 @@ impl Layout {
     /// The chunks `slots` slots of a shape take.
     #[must_use]
     pub fn chunks_for(&self, kind: Kind, slots: u64) -> u64 {
-        self.shape(kind)
-            .map_or(0, |shape| slots.div_ceil(u64::from(shape.per_chunk.max(1))))
+        self.shape(kind).map_or(0, |shape| match shape.slot_bytes {
+            // (a kv list beside rings holds no row: its one chunk's refs are
+            // every page a lane names, `BesideRings`)
+            0 => slots.min(1),
+            _ => slots.div_ceil(u64::from(shape.per_chunk.max(1))),
+        })
     }
 
     /// The chunks every weight the caches stream takes held whole: each
@@ -1685,7 +1753,7 @@ mod tests {
     /// dense `resident_bytes`, matching Metal option B (`d9faa1207`).
     #[test]
     fn a_held_load_states_mxfp8_token_tables_as_rows_shapes() {
-        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@experts=mxfp4,layers.*.engram.table=mxfp8";
         let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Cuda);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
@@ -1741,5 +1809,40 @@ mod tests {
             after + engram_bytes <= whole,
             "resident_bytes {after} still charges the {engram_bytes}-byte Engram table (whole {whole})"
         );
+    }
+
+    /// A bf16 token table streams by its rows alone, and stays on the device
+    /// beside a table of as many rows that this engine reads whole.
+    #[test]
+    fn a_row_table_beside_one_read_whole_stays_on_the_device() {
+        use poem_ir::{Def, Gather, Operation};
+        const NAME: &str = "llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16";
+        let mut trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Cuda);
+        let streamed = streamed_rows(&trace);
+        let &[at] = streamed.as_slice() else {
+            panic!("{NAME} streams one table: {streamed:?}");
+        };
+        assert!(rows_kept_whole(&trace).is_empty());
+
+        // Another table gathered alike, of a dtype the gather reads whole.
+        let node = trace.nodes.iter().position(|node| {
+            matches!(&node.op, Operation::Gather(Gather::Embed { table, .. })
+                if matches!(trace.values[table.0 as usize].def, Def::Weight(w) if w as usize == at))
+        });
+        let mut twin = trace.nodes[node.expect("the table's gather")].clone();
+        let Operation::Gather(Gather::Embed { table, .. }) = &mut twin.op else {
+            unreachable!()
+        };
+        let mut value = trace.values[table.0 as usize].clone();
+        value.def = Def::Weight(u32::try_from(trace.params.len()).expect("few params"));
+        table.0 = u32::try_from(trace.values.len()).expect("few values");
+        trace.values.push(value);
+        let mut param = trace.params[at].clone();
+        param.name.push_str("_twin");
+        param.dtype = poem_ir::Dtype::U4g64;
+        trace.params.push(param);
+        trace.nodes.push(twin);
+        assert_eq!(rows_kept_whole(&trace), [at]);
+        assert!(streamed_rows(&trace).is_empty());
     }
 }

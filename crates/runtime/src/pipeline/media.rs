@@ -25,11 +25,13 @@ pub enum Lay {
     Placed { row: u32, col: u32 },
 }
 
-/// A still of a run and where it goes.
+/// A still of a run, where it goes, and its time among the frames of a clip
+/// its tower reads together (0 of a picture): its patches' first position.
 #[derive(Clone, Debug)]
 pub struct Laid {
     pub span: Arc<EncodedSpan>,
     pub lay: Lay,
+    pub time: u32,
 }
 
 /// The rows a still's blocks land at: `count` lines of `width` rows, the
@@ -110,14 +112,15 @@ impl Laid {
     }
 }
 
-/// One run of `rows` tokens its stills fill, each row a still's block or
-/// one of `marks` (`(row, mark)`, ascending): the rows the program itself
-/// makes.
+/// One run of `rows` tokens its stills fill, each row a still's block, one
+/// of `marks` (`(row, mark)`, ascending: the rows the program itself makes)
+/// or one of `text` (ascending: the prompt's own tokens between its stills).
 #[derive(Clone, Debug)]
 pub struct Run {
     pub rows: u32,
     pub stills: Vec<Laid>,
     pub marks: Vec<(u32, i32)>,
+    pub text: Vec<u32>,
 }
 
 /// A stated run the host refuses, by name.
@@ -143,7 +146,8 @@ pub enum RunRefusal {
     Overlap { row: u32 },
     /// Two stills are placed at `(row, col)`.
     Placed { row: u32, col: u32 },
-    /// Its stills' blocks and its marks are `filled` rows, not its `rows`.
+    /// Its stills' blocks, its marks and its text are `filled` rows, not its
+    /// `rows`.
     Count { filled: u64, rows: u32 },
     /// The model places its tokens by M-RoPE, by each still's own grid.
     Mrope,
@@ -202,7 +206,8 @@ impl std::fmt::Display for RunRefusal {
             }
             RunRefusal::Count { filled, rows } => write!(
                 f,
-                "{name}: the stills' blocks and the marks fill {filled} rows, not the run's {rows}"
+                "{name}: the stills' blocks, the marks and the text fill {filled} rows, not the \
+                 run's {rows}"
             ),
             RunRefusal::Mrope => write!(
                 f,
@@ -216,12 +221,13 @@ impl std::fmt::Display for RunRefusal {
 impl std::error::Error for RunRefusal {}
 
 impl Run {
-    /// What it is, hashed: each still as it was prepared, where it goes, and
-    /// the rows the program makes.
+    /// What it is, hashed: each still as it was prepared, where it goes and
+    /// its time, the rows the program makes, and which are text. The text's
+    /// own tokens are its rows', which a key holds beside this name.
     #[must_use]
     pub fn name(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"pie:media-rows:v1");
+        h.update(b"pie:media-rows:v2");
         h.update(&self.rows.to_le_bytes());
         h.update(&(self.stills.len() as u64).to_le_bytes());
         for laid in &self.stills {
@@ -233,19 +239,25 @@ impl Run {
             h.update(&[kind]);
             h.update(&a.to_le_bytes());
             h.update(&b.to_le_bytes());
+            h.update(&laid.time.to_le_bytes());
         }
+        h.update(&(self.marks.len() as u64).to_le_bytes());
         for &(row, mark) in &self.marks {
             h.update(&row.to_le_bytes());
             h.update(&mark.to_le_bytes());
         }
+        for row in &self.text {
+            h.update(&row.to_le_bytes());
+        }
         *h.finalize().as_bytes()
     }
 
-    /// Its stills, each laid at rows of its own: a fire may hold some of
-    /// its rows and only the stills landing in them.
+    /// Its stills, each laid at rows of its own and read by itself: a fire
+    /// may hold some of its rows and only the stills landing in them. A
+    /// clip's, of several times, are read together.
     #[must_use]
     pub fn cuts_by_still(&self) -> bool {
-        self.stills.iter().all(|laid| laid.at().is_some())
+        (self.stills.iter()).all(|laid| laid.at().is_some() && laid.time == 0)
     }
 
     /// The run of the stills landing in its rows `[from, to)`, the marks
@@ -266,6 +278,7 @@ impl Run {
             rows: self.rows,
             stills,
             marks: self.marks.clone(),
+            text: self.text.clone(),
         })
     }
 
@@ -287,8 +300,10 @@ impl Run {
             stills: vec![Laid {
                 span,
                 lay: Lay::At(Strided { offset: 0, stride }),
+                time: 0,
             }],
             marks,
+            text: Vec::new(),
         })
     }
 
@@ -302,6 +317,7 @@ impl Run {
         stills: Vec<Laid>,
         row_ends: &[u32],
         ends: &[u32],
+        text: &[u32],
     ) -> Result<Arc<Run>, RunRefusal> {
         if stills.is_empty() {
             return Err(RunRefusal::Empty);
@@ -321,9 +337,9 @@ impl Run {
             return Err(RunRefusal::Placed { row, col });
         }
         // What the guest states is counted before a row is laid: its
-        // stills' blocks and its marks fill its rows once each, or it is no
-        // run.
-        let mut count = (row_ends.len() as u64).saturating_add(ends.len() as u64);
+        // stills' blocks, its marks and its text fill its rows once each, or
+        // it is no run.
+        let mut count = (row_ends.len() + ends.len() + text.len()) as u64;
         for (index, laid) in stills.iter().enumerate() {
             let Some(at) = laid.at() else { continue };
             let (h, w) = (laid.span.grid.t * laid.span.grid.h, laid.span.grid.w);
@@ -379,14 +395,17 @@ impl Run {
         let mut marks: Vec<(u32, i32)> = (row_ends.iter().map(|&row| (row, MARK_ROW_END)))
             .chain(ends.iter().map(|&row| (row, MARK_END)))
             .collect();
-        for &(row, _) in &marks {
+        for row in (marks.iter().map(|&(row, _)| row)).chain(text.iter().copied()) {
             fill(u64::from(row), None)?;
         }
         marks.sort_unstable();
+        let mut text = text.to_vec();
+        text.sort_unstable();
         Ok(Arc::new(Run {
             rows,
             stills,
             marks,
+            text,
         }))
     }
 
@@ -597,16 +616,17 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
                     None => PATCH_ROUTE_DROP,
                 });
             }
+            let time = i32::try_from(laid.time).unwrap_or(i32::MAX);
             let owed = 2 * span.rows as usize;
             if span.positions.len() == owed {
                 for yx in span.positions.as_chunks::<2>().0 {
-                    m.positions.push(0);
+                    m.positions.push(time);
                     m.positions.push(i32::try_from(yx[0]).unwrap_or(i32::MAX));
                     m.positions.push(i32::try_from(yx[1]).unwrap_or(i32::MAX));
                 }
             } else {
                 for _ in 0..span.rows {
-                    m.positions.extend_from_slice(&[0, 0, 0]);
+                    m.positions.extend_from_slice(&[time, 0, 0]);
                 }
             }
         }
@@ -656,8 +676,9 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
             match runs.get(next).filter(|r| r.anchor == p) {
                 Some(run) => {
                     let start = cursor;
-                    let g = run.run.stills[0].span.grid;
-                    let (gh, gw) = (g.h.max(1), g.w.max(1));
+                    let span = &run.run.stills[0].span;
+                    // The tokens closing a row are its last columns.
+                    let (gh, gw) = (span.grid.h.max(1), span.grid.w.max(1) + span.row_end);
                     let hw = gh * gw;
                     for k in 0..run.rows.min(rows - p) {
                         let t = k / hw;
@@ -699,8 +720,7 @@ mod tests {
             payload: vec![128; rows as usize],
             rows,
             positions: Vec::new(),
-            row_end: 0,
-            end: 0,
+            ..Default::default()
         })
     }
 
@@ -716,6 +736,34 @@ mod tests {
         overlapping_runs_are_refused_by_name();
         a_still_s_blocks_route_past_its_marked_rows();
         a_run_s_stills_land_where_each_is_laid();
+        a_clip_s_frames_land_apart_and_are_read_together();
+        a_row_s_end_is_its_last_column_by_m_rope();
+    }
+
+    // A frame of 2 x 2 blocks, each row closed by a newline, between two
+    // text tokens: the numbers of a release whose tower lays its rows so.
+    fn a_row_s_end_is_its_last_column_by_m_rope() {
+        let image = media::front::Image {
+            patch: 1,
+            frames: 1,
+            block: 1,
+            mrope: true,
+            row_end: 1,
+            end: 0,
+        };
+        let rgb = media::front::Rgb8::new(2, 2, vec![0; 12]).expect("a frame");
+        let span = Arc::new(image.cut(&rgb).expect("cuts"));
+        assert_eq!((span.token_count, span.position_span), (6, 3));
+        let bound = bind(0, 8, &[at(1, &span)]).expect("binds");
+        let laid = lane_media(&bound, &[8], &[5]);
+        #[rustfmt::skip]
+        let want = [
+            5, 5, 5,
+            6, 6, 6,  6, 6, 7,  6, 6, 8,
+            6, 7, 6,  6, 7, 7,  6, 7, 8,
+            9, 9, 9,
+        ];
+        assert_eq!(laid[0].token_positions, want);
     }
 
     fn marked_span() -> Arc<EncodedSpan> {
@@ -727,6 +775,7 @@ mod tests {
     fn marked(side: u32) -> Arc<EncodedSpan> {
         let image = media::front::Image {
             patch: 1,
+            frames: 1,
             block: 4,
             mrope: false,
             row_end: 1,
@@ -749,6 +798,7 @@ mod tests {
         let laid = |span: &Arc<EncodedSpan>, offset, stride| Laid {
             span: Arc::clone(span),
             lay: Lay::At(Strided { offset, stride }),
+            time: 0,
         };
         let stills = vec![
             laid(&tile, 0, wide),
@@ -759,7 +809,7 @@ mod tests {
             .map(|r| r * wide + cols * side)
             .chain((0..base).map(|r| local + r * (base + 1) + base))
             .collect();
-        let run = Run::stated(rows, stills.clone(), &row_ends, &[rows - 1]).expect("a run");
+        let run = Run::stated(rows, stills.clone(), &row_ends, &[rows - 1], &[]).expect("a run");
         let bound = Bound { at: 3, run };
         let matched = bind(0, rows + 4, &[bound]).expect("binds");
         let media = lane_media(&matched, &[rows + 4], &[0]);
@@ -783,7 +833,7 @@ mod tests {
         // Refused by name: a stride under the width, a row filled twice,
         // blocks and marks short of the run, a still past the run, no still.
         let refused = |stills: Vec<Laid>, ends: &[u32]| {
-            Run::stated(rows, stills, &row_ends, ends)
+            Run::stated(rows, stills, &row_ends, ends, &[])
                 .unwrap_err()
                 .name()
         };
@@ -801,6 +851,7 @@ mod tests {
         let placed = |row, col| Laid {
             span: Arc::clone(&tile),
             lay: Lay::Placed { row, col },
+            time: 0,
         };
         let mut twice = stills.clone();
         twice.extend([placed(0, 1), placed(0, 1)]);
@@ -810,7 +861,7 @@ mod tests {
         // places and the mosaic's extent, the laid ones none.
         let mut mosaic = stills.clone();
         mosaic.extend([placed(0, 0), placed(1, 2)]);
-        let run = Run::stated(rows, mosaic, &row_ends, &[rows - 1]).expect("a run");
+        let run = Run::stated(rows, mosaic, &row_ends, &[rows - 1], &[]).expect("a run");
         assert!(!run.cuts_by_still());
         let m = &lane_media(
             &[BoundRun {
@@ -831,6 +882,38 @@ mod tests {
         assert_eq!(
             m.places[4 * (laid_rows + t)..4 * (laid_rows + t) + 4],
             [1, 2, 2, 3]
+        );
+    }
+
+    /// Two frames of a clip read together, a stamp of two tokens between
+    /// them: each lands at its own rows, its patches at its time, the stamp's
+    /// rows left the prompt's; a fire holds both frames whichever rows it
+    /// takes.
+    fn a_clip_s_frames_land_apart_and_are_read_together() {
+        let frame = span(3);
+        let clip = |text: &[u32]| {
+            let laid = |offset, time| Laid {
+                span: Arc::clone(&frame),
+                lay: Lay::At(Strided { offset, stride: 3 }),
+                time,
+            };
+            Run::stated(8, vec![laid(0, 0), laid(5, 1)], &[], &[], text)
+        };
+        assert_eq!(clip(&[3]).unwrap_err().name(), "StillsCount");
+        assert_eq!(clip(&[3, 5]).unwrap_err().name(), "StillsOverlap");
+        let run = clip(&[4, 3]).expect("a run");
+        assert!(!run.cuts_by_still());
+        assert!(Arc::ptr_eq(&run, &run.landing_in(5, 8)));
+        let matched = bind(0, 10, &[Bound { at: 1, run }]).expect("binds");
+        let m = &lane_media(&matched, &[10], &[0])[0];
+        assert_eq!(m.routes, [1, 2, 3, 6, 7, 8]);
+        assert_eq!(m.runs, [0, 0]);
+        let times: Vec<i32> = m.positions.iter().copied().step_by(3).collect();
+        assert_eq!(times, [0, 0, 0, 1, 1, 1]);
+        assert!(
+            m.ends
+                .iter()
+                .all(|[row, last]| ![4, 5].contains(row) && *last == 8)
         );
     }
 

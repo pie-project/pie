@@ -3,30 +3,47 @@
 //!
 //! An edit's pictures are its references: the files of its form (`image[]`,
 //! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
-//! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
-//! refused: nothing here repaints a region. Beyond the API's own fields a request
-//! may name the sampler's `seed` (0 by default; picture `i` is seeded
-//! `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the empty
-//! one by default) the sampler guides away from, and `trace: true`, which returns
+//! base64 `data:` URL or an http(s) one ([`Reference`]). `strength`, a
+//! fraction, starts the drawing from its picture noised that far instead, and
+//! `mask`, a picture like them, keeps to its transparent pixels what is drawn
+//! anew. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
+//! one that sends pictures, one made of them ([`seed_of`]); the reply states
+//! it; picture `i` is seeded `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the model's
+//! release's own by default, where its driver knows one, else the empty one) the sampler guides away from, the blocks that negative skips
+//! (`negative_skip_layers`) and `skip_layer_guidance`, of a model whose program skips any, and `trace: true`, which returns
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
 //! What asks for a picture this route does not draw is refused by name
-//! (`background: transparent`, `stream`, `partial_images`, a
-//! `output_compression` below 100, `input_fidelity: high`, and another
-//! API's `num_inference_steps` or `guidance_scale`); any other key it does
-//! not read passes, named in a log.
+//! (`stream`, `partial_images`, a
+//! `output_compression` below 100, `input_fidelity: high`, another
+//! API's `num_inference_steps` or `guidance_scale`, and in a JSON body a
+//! form's `image`), and so is an edit that sends no picture
+//! ([`ImageRequest::edits`]); any other key it does not read passes, named in
+//! a log.
 
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
 use crate::image::{Picture, to_base64};
 use crate::multipart::{Form, Part, Source};
+use crate::numbers;
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
 /// The size a request that names none (or `auto`) gets.
 pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
+
+/// What a request asks behind its picture (`background`): whatever the model
+/// draws, no transparency, or transparency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    #[default]
+    Auto,
+    Opaque,
+    Transparent,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
@@ -37,21 +54,106 @@ pub struct ImageRequest {
     pub width: u32,
     pub height: u32,
     pub seed: u32,
+    /// Whether the request names its `seed`.
+    pub seeded: bool,
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
+    /// The blocks its unconditional skips in place of the model's own
+    /// (`[]`: none).
+    pub negative_skip_layers: Option<Vec<u32>>,
+    pub skip_layer_guidance: Option<SkipLayerGuidance>,
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
+    pub background: Background,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
+    /// How far its picture is noised before the drawing goes on from it, in
+    /// (0, 1]: a picture so named is where the drawing starts, no reference.
+    pub strength: Option<f64>,
+    /// The picture whose transparent pixels say what is drawn anew.
+    pub mask: Option<Reference>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
 }
 
+/// Skip-layer guidance: the prompt denoised once more without `layers`, and
+/// pushed away from by `scale` (either left out: no such pass), from `start`
+/// to `stop`, fractions of the steps, in which the unconditional skips its
+/// own too.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkipLayerGuidance {
+    #[serde(default)]
+    pub layers: Vec<u32>,
+    #[serde(default)]
+    pub scale: f32,
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "whole")]
+    pub stop: f32,
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+/// What `key` names, read as `T`: a value, or, in a form, its JSON.
+fn read_as<T: DeserializeOwned>(
+    body: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<T>, ApiError> {
+    let read = match body.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(text)) => serde_json::from_str(text),
+        Some(value) => T::deserialize(value),
+    };
+    read.map(Some)
+        .map_err(|why| invalid(format!("`{key}` is {what}: {why}"), key))
+}
+
+fn skip_layer_guidance(body: &Map<String, Value>) -> Result<Option<SkipLayerGuidance>, ApiError> {
+    const KEY: &str = "skip_layer_guidance";
+    let what = "`{\"layers\", \"scale\", \"start\", \"stop\"}`";
+    let read: Option<SkipLayerGuidance> = read_as(body, KEY, what)?;
+    let Some(slg) = &read else {
+        return Ok(None);
+    };
+    let why = if !(slg.scale.is_finite() && slg.scale >= 0.0) {
+        "its `scale` is a number from 0"
+    } else if !(0.0 <= slg.start && slg.start <= slg.stop && slg.stop <= 1.0) {
+        "its `start` and `stop` are fractions of the steps, in that order"
+    } else if slg.layers.is_empty() != (slg.scale == 0.0) {
+        "its `layers` and its `scale` come together"
+    } else {
+        return Ok(read);
+    };
+    Err(invalid(format!("`{KEY}`: {why}"), KEY))
+}
+
+impl ImageRequest {
+    /// That it sends what `path` asks of it: an edit, a picture. One without
+    /// would be drawn of its prompt alone, as if its picture had been read.
+    pub fn edits(&self, path: &str) -> Result<(), ApiError> {
+        if path.trim_end_matches('/') == "/v1/images/edits" && self.references.is_empty() {
+            return Err(invalid(
+                "an edit sends the pictures it edits: `images`, each `{\"image_url\": ...}`, or \
+                 a form's files `image[]`; `/v1/images/generations` draws a prompt alone",
+                "images",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 24] = [
+const KEYS: [&str; 27] = [
+    "negative_skip_layers",
+    "skip_layer_guidance",
+    "strength",
     "model",
     "prompt",
     "negative_prompt",
@@ -100,6 +202,45 @@ pub enum Reference {
     Part(Part),
 }
 
+/// Whether a request names its `seed`.
+#[must_use]
+pub fn names_seed(body: &Map<String, Value>) -> bool {
+    body.get("seed").is_some_and(|seed| !seed.is_null())
+}
+
+/// The seed of a drawing that reads `read` (a picture, a clip, a sound) and
+/// names none: made of what the request sends of them, a URL as it is
+/// written, and of its `prompt`, so the same request draws the same. At the
+/// default an edit of a picture drawn at the default would start from the
+/// very noise that picture was made of, and is ruined. `body` is the
+/// request's, which a form's files are slices of.
+pub fn seed_of(
+    prompt: &str,
+    read: &[&Reference],
+    body: &inferlet::serve::Blob,
+) -> Result<u32, String> {
+    let mut parts = vec![prompt.as_bytes().to_vec()];
+    for reference in read {
+        parts.push(match reference {
+            Reference::Picture(Picture::Bytes(bytes)) => bytes.clone(),
+            Reference::Picture(Picture::Remote(url)) => url.clone().into_bytes(),
+            Reference::Part(part) => part.blob(body).map_err(|e| e.0)?.bytes(),
+        });
+    }
+    Ok(seed_over(&parts))
+}
+
+/// FNV-1a over `parts`, each behind its length, folded into 31 bits (picture
+/// `i` adds `i`) and never the default, 0.
+fn seed_over(parts: &[Vec<u8>]) -> u32 {
+    let turned = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+    let hash = parts.iter().fold(0xcbf2_9ce4_8422_2325, |hash, part| {
+        let hash = (part.len() as u64).to_le_bytes().iter().fold(hash, turned);
+        part.iter().fold(hash, turned)
+    });
+    (((hash >> 32) ^ hash) as u32 >> 1).max(1)
+}
+
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
 }
@@ -113,6 +254,55 @@ fn uint(body: &Map<String, Value>, key: &str) -> Result<Option<u32>, ApiError> {
             .map(Some)
             .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer"), key)),
     }
+}
+
+/// The clip or the sound `clip` names under `key` (`{"video_url": ...}`,
+/// `{"audio_url": ...}`), as [`named_picture`].
+pub fn named_clip(clip: &Value, key: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = (clip.get(key).and_then(Value::as_str)).ok_or_else(|| {
+        invalid(
+            format!("`{param}` is `{{\"{key}\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
+/// How much of what a request starts from is drawn anew (`strength`), a
+/// fraction above 0.
+pub fn strength(body: &Map<String, Value>) -> Result<Option<f64>, ApiError> {
+    match body.get("strength") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => (v.as_f64().filter(|s| *s > 0.0 && *s <= 1.0))
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(
+                    "`strength` is a number above 0 and at most 1: how much is drawn anew",
+                    "strength",
+                )
+            }),
+    }
+}
+
+/// The picture `image` names (`{"image_url": ...}`), `what` the request
+/// calls it, a 400 naming `param` where it names none.
+pub fn named_picture(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = match image.get("image_url") {
+        Some(Value::String(url)) => Some(url.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    let url = url.ok_or_else(|| {
+        invalid(
+            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
 }
 
 /// `WIDTHxHEIGHT`, or `auto`.
@@ -167,6 +357,9 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     for (alias, key) in [
         ("num_inference_steps", "steps"),
         ("guidance_scale", "guidance"),
+        // (a form's names for its files, which a JSON body's pictures lack)
+        ("image", "images"),
+        ("image[]", "images"),
     ] {
         if !matches!(body.get(alias), None | Some(Value::Null)) {
             return Err(invalid(
@@ -175,20 +368,18 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     }
-    only(
-        body,
-        "background",
-        &json!("auto"),
-        "a picture here is opaque",
-    )
-    .or_else(|_| {
-        only(
-            body,
-            "background",
-            &json!("opaque"),
-            "a picture here is opaque",
-        )
-    })?;
+    let background = match body.get("background") {
+        None | Some(Value::Null) => Background::Auto,
+        Some(Value::String(said)) if said == "auto" => Background::Auto,
+        Some(Value::String(said)) if said == "opaque" => Background::Opaque,
+        Some(Value::String(said)) if said == "transparent" => Background::Transparent,
+        Some(_) => {
+            return Err(invalid(
+                "`background` is `auto`, `opaque` or `transparent`",
+                "background",
+            ));
+        }
+    };
     only(
         body,
         "stream",
@@ -217,32 +408,15 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         .filter(|key| !KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    if !matches!(body.get("mask"), None | Some(Value::Null)) {
-        return Err(invalid(
-            "a `mask` is not served: the pictures are references the prompt edits",
-            "mask",
-        ));
-    }
+    let mask = match body.get("mask") {
+        None | Some(Value::Null) => None,
+        Some(mask) => Some(named_picture(mask, "`mask`", "mask")?),
+    };
     let references = match body.get("images") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(images)) => images
             .iter()
-            .map(|image| {
-                let url = match image.get("image_url") {
-                    Some(Value::String(url)) => Some(url.as_str()),
-                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-                    _ => None,
-                };
-                let url = url.ok_or_else(|| {
-                    invalid(
-                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
-                        "images",
-                    )
-                })?;
-                crate::image::url(url)
-                    .map(Reference::Picture)
-                    .map_err(|why| invalid(why, "images"))
-            })
+            .map(|image| named_picture(image, "each of `images`", "images"))
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
@@ -270,14 +444,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     }
-    let guidance = match body.get("guidance") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_f64()
-                .ok_or_else(|| invalid("`guidance` must be a number", "guidance"))?
-                as f32,
-        ),
-    };
+    let guidance = numbers::read(body, "guidance", &numbers::GUIDANCE)?;
     let trace = match body.get("trace") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -300,18 +467,25 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         width,
         height,
         seed: uint(body, "seed")?.unwrap_or(0),
+        seeded: names_seed(body),
         steps: uint(body, "steps")?,
         guidance,
+        negative_skip_layers: read_as(body, "negative_skip_layers", "a list of blocks, by number")?,
+        skip_layer_guidance: skip_layer_guidance(body)?,
         trace,
         sized,
+        background,
         references,
+        strength: strength(body)?,
+        mask,
         unread,
     })
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 8] = [
+const NUMBERS: [&str; 9] = [
     "n",
+    "strength",
     "seed",
     "steps",
     "guidance",
@@ -323,7 +497,8 @@ const NUMBERS: [&str; 8] = [
 
 /// An edit sent as `multipart/form-data` of `content_type`: its text fields
 /// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
-/// boolean), its files `image[]` (or `image`) its references, in order.
+/// boolean), its files `image[]` (or `image`) its references, in order, and
+/// `mask` its mask.
 pub fn parse_form<S: Source + ?Sized>(
     content_type: &str,
     body: &S,
@@ -331,6 +506,7 @@ pub fn parse_form<S: Source + ?Sized>(
     let form = Form::parse(content_type, body)?;
     let mut fields = Map::new();
     let mut references = Vec::new();
+    let mut mask = None;
     for part in &form.parts {
         match part.name.as_str() {
             "image" | "image[]" => {
@@ -340,10 +516,10 @@ pub fn parse_form<S: Source + ?Sized>(
                 references.push(Reference::Part(part.clone()));
             }
             "mask" => {
-                return Err(invalid(
-                    "a `mask` is not served: the pictures are references the prompt edits",
-                    "mask",
-                ));
+                if part.len == 0 {
+                    return Err(invalid("the `mask` of the form is empty", "mask"));
+                }
+                mask = Some(Reference::Part(part.clone()));
             }
             name => {
                 let text = form.text_of(part)?;
@@ -364,7 +540,7 @@ pub fn parse_form<S: Source + ?Sized>(
         }
     }
     let mut req = parse(&Value::Object(fields))?;
-    req.references = references;
+    (req.references, req.mask) = (references, mask);
     Ok(req)
 }
 
@@ -419,6 +595,22 @@ pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
                  pass: a larger memory budget serves it, as do fewer references where it has any"
             ),
             None,
+        ));
+    }
+    Ok(())
+}
+
+/// A 400 for a pass one group of which reads more voxel rows (its picture's
+/// latents and its references') than one fire of this deployment carries
+/// (`most`, `model.max-pass-voxels()`; 0: unbounded), naming both.
+pub fn pass_voxels_fit(voxels: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && voxels > most {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {voxels} latents in one pass; this deployment carries at \
+                 most {most}"
+            ),
+            "size",
         ));
     }
     Ok(())
@@ -506,12 +698,17 @@ fn picture(pixels: u64) -> String {
 }
 
 /// The reply: each PNG as `b64_json`, the `size` drawn (`WIDTHxHEIGHT`: the
-/// request's, or what a request naming none is drawn at), and the trace
-/// where one was asked for.
+/// request's, or what a request naming none is drawn at), `drawn_smaller`
+/// where that is `smaller` than its default, `reference_smaller` where its
+/// references were `read_smaller` than their model reads them, the `seed` the first was drawn
+/// at, where it was drawn from noise, and the trace where one was asked for.
 pub fn body(
     created: u64,
     pngs: &[Vec<u8>],
     (width, height): (u32, u32),
+    smaller: Option<Value>,
+    read_smaller: Option<Value>,
+    seed: Option<u32>,
     trace: Option<Value>,
 ) -> String {
     let data: Vec<Value> = pngs
@@ -519,6 +716,15 @@ pub fn body(
         .map(|png| json!({"b64_json": to_base64(png)}))
         .collect();
     let mut reply = json!({"created": created, "data": data, "size": format!("{width}x{height}")});
+    if let Some(smaller) = smaller {
+        reply["drawn_smaller"] = smaller;
+    }
+    if let Some(smaller) = read_smaller {
+        reply["reference_smaller"] = smaller;
+    }
+    if let Some(seed) = seed {
+        reply["seed"] = seed.into();
+    }
     if let Some(trace) = trace {
         reply["trace"] = trace;
     }
@@ -528,6 +734,28 @@ pub fn body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edit naming no seed is drawn at one of its own: the same for the
+    /// same request, another for another picture or prompt, never the
+    /// default a picture naming none is drawn at.
+    #[test]
+    fn an_edit_s_seed_is_made_of_what_it_reads() {
+        let of = |prompt: &str, pictures: &[&[u8]]| {
+            let read = pictures.iter().map(|picture| picture.to_vec());
+            seed_over(
+                &[prompt.as_bytes().to_vec()]
+                    .into_iter()
+                    .chain(read)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let edit = of("make the apple green", &[b"apple"]);
+        assert_eq!(edit, of("make the apple green", &[b"apple"]));
+        assert_ne!(edit, of("make the apple green", &[b"plate"]));
+        assert_ne!(edit, of("make the apple red", &[b"apple"]));
+        assert_ne!(of("x", &[b"ab", b"c"]), of("x", &[b"a", b"bc"]));
+        assert!((1..1 << 31).contains(&edit));
+    }
 
     #[test]
     fn a_pass_wider_than_the_deployment_is_refused_naming_both_figures() {
@@ -639,6 +867,7 @@ mod tests {
             param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
             "mask"
         );
+        assert_eq!(param(json!({"prompt": "x", "strength": 1.5})), "strength");
         assert_eq!(
             param(json!({"prompt": "x", "negative_prompt": 1})),
             "negative_prompt"
@@ -682,9 +911,13 @@ mod tests {
             refused(json!({"prompt": "x", "guidance_scale": 4.0})),
             "guidance_scale"
         );
+        // a form's name for its files, which would be drawn past
+        for key in ["image", "image[]"] {
+            assert_eq!(refused(json!({"prompt": "x", key: "data:,"})), key);
+        }
         for (key, served, not) in [
-            ("background", json!("opaque"), json!("transparent")),
-            ("background", json!("auto"), json!("transparent")),
+            ("background", json!("opaque"), json!("red")),
+            ("background", json!("transparent"), json!(true)),
             ("stream", json!(false), json!(true)),
             ("partial_images", json!(0), json!(2)),
             ("output_compression", json!(100), json!(80)),
@@ -704,8 +937,47 @@ mod tests {
         assert_eq!(unread, ["quality", "seeds", "style"]);
     }
 
+    /// An edit that sends no picture is refused, and is no drawing of its
+    /// prompt alone; a generation needs none.
+    #[test]
+    fn an_edit_without_a_picture_is_refused() {
+        let plain = parse(&json!({"prompt": "x"})).unwrap();
+        for path in ["/v1/images/edits", "/v1/images/edits/"] {
+            let why = plain.edits(path).unwrap_err();
+            assert_eq!((why.status, why.param()), (400, Some("images")));
+        }
+        assert_eq!(plain.edits("/v1/images/generations"), Ok(()));
+        let picture = json!([{"image_url": "data:image/png;base64,AAEC"}]);
+        let edit = parse(&json!({"prompt": "x", "images": picture})).unwrap();
+        assert_eq!(edit.edits("/v1/images/edits"), Ok(()));
+    }
+
     /// A negative prompt is read as written, spaces and all; an empty one is
     /// as none is to the sampler, which reads the empty prompt for both.
+    #[test]
+    fn the_blocks_a_request_skips_are_read_of_json_and_of_a_form() {
+        let slg = json!({"layers": [7, 8, 9], "scale": 2.5, "stop": 0.2});
+        for slg in [slg.clone(), Value::String(slg.to_string())] {
+            let body =
+                json!({"prompt": "x", "negative_skip_layers": [], "skip_layer_guidance": slg});
+            let read = parse(&body).unwrap();
+            assert_eq!(read.negative_skip_layers, Some(vec![]));
+            let slg = read.skip_layer_guidance.unwrap();
+            assert_eq!((slg.scale, slg.start, slg.stop), (2.5, 0.0, 0.2));
+            assert_eq!(slg.layers, [7, 8, 9]);
+        }
+        for (key, value) in [
+            ("negative_skip_layers", json!(22)),
+            ("skip_layer_guidance", json!({"layers": [7]})),
+            ("skip_layer_guidance", json!({"scale": 2.5})),
+            ("skip_layer_guidance", json!({"start": 0.5, "stop": 0.2})),
+        ] {
+            let mut body = json!({"prompt": "x"});
+            body[key] = value;
+            assert_eq!(parse(&body).unwrap_err().param(), Some(key), "{body}");
+        }
+    }
+
     #[test]
     fn a_negative_prompt_is_read_as_written() {
         let negative = |body: Value| parse(&body).unwrap().negative_prompt;
@@ -766,7 +1038,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",
             "--b--\r\n",
         );
-        let refused = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap_err();
-        assert_eq!(refused.body["error"]["param"], "mask");
+        let req = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap();
+        assert!(matches!(req.mask, Some(Reference::Part(part)) if part.len == 1));
     }
 }

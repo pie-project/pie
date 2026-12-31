@@ -125,6 +125,7 @@ pub fn reset() {
     model::reset();
     let _ = crate::catalog::set_overlay_dir(None);
     crate::catalog::clear_program();
+    crate::inferlet::passes::reset();
     engine::backend::reset();
     RUNTIME_ACTIVE.store(false, Ordering::Release);
 }
@@ -272,6 +273,7 @@ fn guest_budget(engines: &[EngineConfig]) -> Result<eta_ir::validate::Budget> {
     if engines.is_empty() {
         return Ok(eta_ir::validate::Budget {
             room_bytes: 0,
+            stages_whole: true,
             submit: None,
         });
     }
@@ -293,7 +295,11 @@ fn guest_budget(engines: &[EngineConfig]) -> Result<eta_ir::validate::Budget> {
         });
     let budget = budgets
         .iter()
-        .map(|budget| eta_ir::validate::Budget { submit, ..*budget })
+        .map(|budget| eta_ir::validate::Budget {
+            submit,
+            stages_whole: budgets.iter().any(|budget| budget.stages_whole),
+            ..*budget
+        })
         .min_by_key(|budget| budget.room_bytes)
         .ok_or_else(|| anyhow::anyhow!("a model served by no engine has no guest budget"))?;
     if budget.room_bytes == 0 {
@@ -562,6 +568,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             state_size: d0.map_or(0, |d| d.chunks.record_bytes),
             buffer_page_size: 0,
             window_state,
+            folds_as_run: d0.is_some_and(|d| {
+                let buffers =
+                    |shape: &::engine::SlotShape| shape.role == ::engine::SlotRole::RsBuffer;
+                d.chunks.record_bytes > d.chunks.ring_bytes()
+                    && !d.chunks.shapes.iter().any(buffers)
+            }),
             ring_cut: d0.and_then(|d| d.chunks.ring_cut()),
         };
         if caps.has_state() {
@@ -593,6 +605,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 .unwrap_or(0)
         },
         budget: guest_budget(&engine_configs)?,
+        pass_room: (engine_configs.iter())
+            .filter_map(|engine| engine.chunks.pass_room)
+            .min_by_key(|room| u64::from(room.run_chunks.min(room.chunks)) * room.chunk_bytes),
     };
     let facts = engine_configs
         .first()
@@ -630,6 +645,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         let mut classes = classes.clone();
         for class in &mut classes.classes {
             class.voxel_rows = None;
+            class.fire_rows = None;
         }
         classes
     };
@@ -644,6 +660,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            class.fire_rows = (class.fire_rows.into_iter().chain(theirs.fire_rows)).min();
         }
     }
     model::register(
@@ -686,7 +703,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // The inferlet sandbox, laid after the engines load and the standard
     // samplers' guest code is built: the pool takes the commit left
     // (`sandbox_pool`), so what those hold is already out of it.
-    let wasm_engine = init_wasmtime(&config.runtime)?;
+    let wasm_engine = match crate::inferlet::passes::take_engine() {
+        Some(engine) => engine,
+        None => init_wasmtime(&config.runtime)?,
+    };
 
     crate::inferlet::routes::mount(config.routes.clone());
     program::spawn(
@@ -744,8 +764,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             let pools = crate::store::chunks::StorePools::of(&d.chunks)
                 .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
             // An engine that states a shared pool: the stores draw from one
-            // pool built of its facts, a copy-on-write record kept back for
-            // each lane a fire runs.
+            // pool built of its facts.
             let shared = if pools.shared {
                 anyhow::ensure!(
                     pools.page_size == 0 || pools.page_size as usize == kv_page_size,
@@ -764,6 +783,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 // starts with says there what it still holds
                 // (`Shared::<Steered>::boot`), before the load returns.
                 pool.hold_back(d.chunks.held_bytes);
+                if d.engine_backend.vm_packs_records() {
+                    pool.shard_packs_records();
+                }
                 // A rung of `r` tokens carries `min(r, max_lanes)` lanes, as
                 // the engine counts them: what a program's fire term takes.
                 pool.set_max_lanes(u32::try_from(d.limits.max_forward_requests).unwrap_or(u32::MAX));
@@ -942,7 +964,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // run switches nothing): a model whose default lanes read out no
     // `logits` (a diffusion model's, or a speech model's whose first reading
     // hears audio), or read them over rows they keep nowhere (an encoder's
-    // masked-LM head), has none to time.
+    // masked-LM head), or read out more than its tokens (a speech model's
+    // codes), has none to time.
     let cover_decodes = engine_configs
         .iter()
         .any(|d| decodes_at_defaults(&d.facts, &d.classes));
@@ -982,6 +1005,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             } else {
                 None
             };
+            if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
+                tracing::warn!("{why}");
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -1007,6 +1033,16 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             engine
         })
         .collect();
+    if let (Some(spec), Ok(blocks @ 1..)) = (
+        crate::model::model().image(),
+        crate::inferlet::host::media::picture_blocks(),
+    ) {
+        let side = u64::from(spec.patch) * u64::from(spec.block);
+        tracing::info!(
+            "a picture is read as it is up to {} pixels; a larger one is scaled to them",
+            u64::from(blocks) * side * side,
+        );
+    }
 
     let _ = engine_count;
     let arena_model_idx =
@@ -1180,8 +1216,8 @@ async fn host_cover(
     if !decodes {
         return Ok((
             cover_estimate(
-                "the model's default lanes decode nothing (no `logits` over a kv cache or a \
-                 recurrent state), which the warm decode that times it needs",
+                "the model's default lanes decode nothing (no `logits` of its tokens over a kv \
+                 cache or a recurrent state), which the warm decode that times it needs",
             ),
             false,
         ));
@@ -1387,9 +1423,23 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
         })
 }
 
+/// The line a load says where the model's pictures read their own rows ahead
+/// ([`poem_ir::Facts::picture_ceilings`]) and the engine's attention does not
+/// (`reads_ahead`, [`::engine::Capabilities::picture_ceilings`]): its text is
+/// served, its pictures are refused.
+fn pictures_unserved(facts: &poem_ir::Facts, reads_ahead: bool) -> Option<String> {
+    (facts.picture_ceilings && !reads_ahead).then(|| {
+        format!(
+            "pictures are not served: {}",
+            crate::pipeline::fire::PICTURES_READ_AHEAD
+        )
+    })
+}
+
 /// Whether the warm run's lanes decode: its prompt's and its decode's, each
 /// at the model's defaults (the `warm` inferlet switches nothing), read out
-/// `logits` and keep what a decode extends, a kv cache or a recurrent state.
+/// `logits` of its tokens, none past the table they are fed to, and keep what
+/// a decode extends, a kv cache or a recurrent state.
 fn decodes_at_defaults(facts: &poem_ir::Facts, classes: &poem_ir::LaneClasses) -> bool {
     [
         poem_ir::Request::new(2, false),
@@ -1399,7 +1449,9 @@ fn decodes_at_defaults(facts: &poem_ir::Facts, classes: &poem_ir::LaneClasses) -
     .all(|request| {
         classes.of(facts.word(request)).is_some_and(|class| {
             (class.reads_kv || class.reads_state)
-                && class.outputs.iter().any(|output| output.name == "logits")
+                && class.outputs.iter().any(|output| {
+                    output.name == "logits" && class.tokens.is_none_or(|rows| output.width <= rows)
+                })
         })
     })
 }
@@ -1435,9 +1487,74 @@ async fn check_routes() -> Result<()> {
         program::expect_world(&driver, program::World::Driver)
             .await
             .map_err(|why| anyhow::anyhow!("the route `{}`: {why:#}", mount.prefix))?;
+        if let Some(why) = unserved(&mount, driver).await? {
+            tracing::error!(
+                route = mount.prefix,
+                driver = mount.program,
+                "this route's driver does not serve the loaded model, and answers every \
+                 request 501: {why}"
+            );
+        }
     }
     Ok(())
 }
+
+/// Why the driver `mount` runs serves no request to the loaded model: what
+/// it answers an `OPTIONS` with a 501. A driver that answers another status,
+/// or none in [`ROUTE_WORD`], says nothing of it. The start goes on: a
+/// program launched by itself needs no route.
+async fn unserved(
+    mount: &crate::inferlet::routes::Mount,
+    driver: program::Program,
+) -> Result<Option<String>> {
+    use crate::inferlet::host::serve::{Arriving, SERVE_EVENTS_HELD, ServeEvent};
+    let (sink, mut events) = tokio::sync::mpsc::channel(SERVE_EVENTS_HELD);
+    let served = process::Served {
+        request: process::ServedRequest {
+            method: crate::inferlet::host::pie::inferlet::serve::Method::Options,
+            path: mount.prefix.clone(),
+            query: String::new(),
+            headers: Vec::new(),
+            websocket: false,
+            body: Arriving::Whole(bytes::Bytes::new()),
+        },
+        args: mount.args.to_string(),
+        sink,
+        route: mount.prefix.clone(),
+        request_id: "start".to_string(),
+    };
+    let (id, _ending) = process::spawn_served(
+        "pie".to_string(),
+        driver,
+        served,
+        crate::policy::Arrival::default(),
+        Vec::new(),
+    )?;
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                ServeEvent::Head { status: 501, .. } => {}
+                ServeEvent::Head { .. } | ServeEvent::Abort => return None,
+                ServeEvent::Chunk { data, .. } => body.extend_from_slice(&data),
+                ServeEvent::End => break,
+            }
+        }
+        let said: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        said.as_ref()
+            .and_then(|said| said.pointer("/error/message")?.as_str())
+            .map(str::to_string)
+    };
+    if let Ok(why) = crate::rt::time::timeout(ROUTE_WORD, read).await {
+        return Ok(why);
+    }
+    process::terminate(id, Err("its word at the start came too late".to_string()));
+    Ok(None)
+}
+
+/// How long the start waits for a route's driver to say whether it serves
+/// the loaded model.
+const ROUTE_WORD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One warm run: `sampler` decoding as `input` asks, launched as a program
 /// is (`pie run`'s path), to its end.
@@ -1684,6 +1801,17 @@ pub(crate) fn sandbox_refusal(error: &impl std::fmt::Display) -> String {
     } else {
         said
     }
+}
+
+/// Has the load to come ask `drivers` what passes they make of its model
+/// ([`crate::inferlet::passes`]), on the engine the bootstrap after it then
+/// runs on.
+pub fn ask_drivers(
+    drivers: Vec<crate::inferlet::passes::Asked>,
+    runtime: &RuntimeConfig,
+) -> Result<()> {
+    crate::inferlet::passes::ask_at_load(drivers, init_wasmtime(runtime)?);
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1936,10 +2064,32 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
 
+    /// A model whose pictures read their own rows ahead, on an engine whose
+    /// attention does not: the load says its pictures are not served, and
+    /// why. On an engine that reads them, or for a model whose pictures do
+    /// not read so, it says nothing.
+    #[test]
+    fn a_load_says_its_pictures_are_not_served_where_the_engine_reads_none_ahead() {
+        let ahead = poem_ir::Facts {
+            picture_ceilings: true,
+            ..poem_ir::Facts::default()
+        };
+        let said = super::pictures_unserved(&ahead, false)
+            .unwrap_or_else(|| panic!("a load whose engine reads no picture ahead says so"));
+        assert!(said.starts_with("pictures are not served: "), "{said}");
+        assert!(said.contains("`attn.paged`'s `ceiling`"), "{said}");
+        assert_eq!(super::pictures_unserved(&ahead, true), None);
+        assert_eq!(
+            super::pictures_unserved(&poem_ir::Facts::default(), false),
+            None
+        );
+    }
+
     /// A speech model's first reading hears audio: its default lanes read
     /// out no `logits`, though its decode reading does; an encoder's
-    /// masked-LM head reads them out over no kv cache. No warm decode times
-    /// either's cover.
+    /// masked-LM head reads them out over no kv cache; a speech model's are
+    /// of codes, more than its table of tokens has rows. No warm decode times
+    /// the cover of any.
     #[test]
     fn the_cover_is_timed_only_where_the_default_lanes_decode() {
         use poem_ir::trace::{LaneClass, LaneClasses, OutputDecl};
@@ -1948,11 +2098,20 @@ mod tests {
             words: vec![word],
             reads_kv,
             reads_state: false,
+            recordless: false,
+            pageless: false,
+            frames: None,
             embeds: false,
             wide: false,
             voxel_rows: None,
             positions: None,
-            whole: None,
+            positions_less: None,
+            tokens: Some(8),
+            most: None,
+            whole: false,
+            reads_out_whole: false,
+            reaches: Vec::new(),
+            fire_rows: None,
             outputs: outputs
                 .iter()
                 .map(|name| OutputDecl {
@@ -1984,6 +2143,9 @@ mod tests {
             classes: vec![class(0, true, &["logits"]), class(1, true, &["hidden"])],
         };
         assert!(super::decodes_at_defaults(&facts, &decodes));
+        let mut codes = decodes;
+        codes.classes[0].tokens = Some(7);
+        assert!(!super::decodes_at_defaults(&facts, &codes));
     }
 
     /// The covers the warm runs' differences gave on boots of ours, in

@@ -3,10 +3,8 @@
 # `c`. A baked-modulation one-step image super-resolution DiT
 # (`kandinskylab/Kandinsky-ImageSR-2.0`) with FLUX.1's AutoencoderKL VAE. Its
 # readings: `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
-# schedule it samples under at its static shift (`c.shift`, none). Its DiT's
-# projections are the group `proj`, held at the deployment's precision; the
-# VAE states its own dtypes.
-# Read from a diffusers pipeline (`dit.` and `vae.`) or a bare transformer.
+# schedule it samples under at its static shift (`c.shift`, none). Read from a
+# diffusers pipeline (`dit.` and `vae.`) or a bare transformer.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "rmsnorm_head")
@@ -20,42 +18,38 @@ def sr_block(c):
     hd = c.head_dim
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod_table = weight([c.n_baked, 6 * dim], dtype.bf16),
+        mod_table = weight([c.n_baked, 6 * dim]),
         xattn_bias = weight([c.n_baked, dim], dtype.f32),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(hd, eps = c.qk_eps),
         k_norm = rmsnorm_head(hd, eps = c.qk_eps),
-        out = linear(dim, dim, bias = True, group = "proj"),
-        ff_in = linear(dim, c.ff_dim, group = "proj"),
-        ff_out = linear(c.ff_dim, dim, group = "proj"),
+        out = linear(dim, dim, bias = True),
+        ff_in = linear(dim, c.ff_dim),
+        ff_out = linear(c.ff_dim, dim),
     )
 
-    def forward(s, x, step_id, lanes, positions, attention):
+    def forward(s, x, step_id, positions, attention):
         mods = ops.gather.embed(step_id, s.mod_table, c.n_baked)
         a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
         a_gate, rem = ops.gather.split_cols(rem, dim)
         m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
-        xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked).cast(x.dtype)
+        xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked)
 
-        h = modulate(layernorm_no_scale(x, c.norm_eps), a_ss, lanes, "shift_scale")
+        h = modulate(layernorm_no_scale(x, c.norm_eps), a_ss, "shift_scale")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         o = attention(q, k, s.v(h))
-        x = gated_residual_add(x, a_gate, s.out(o), lanes)
-        x = residual_add(x, ops.gather.rows(xb, lanes))
+        x = gated_residual_add(x, a_gate, s.out(o))
+        # (f32 as its release adds it, the sum alone rounded)
+        x = residual_add(xb.expand_as(x), x)
 
-        mh = modulate(layernorm_no_scale(x, c.norm_eps), m_ss, lanes, "shift_scale")
+        mh = modulate(layernorm_no_scale(x, c.norm_eps), m_ss, "shift_scale")
         ff = s.ff_out(ops.elemwise.gelu(s.ff_in(mh), False))
-        return gated_residual_add(x, m_gate, ff, lanes)
+        return gated_residual_add(x, m_gate, ff)
 
     return module(s, forward)
-
-def tile_latents(c):
-    """The latents of one tile, `c.tile` pixels a side at 8 pixels a latent:
-    each lane, its denoise, encode and decode, reads one tile."""
-    return (c.tile // 8) * (c.tile // 8)
 
 def denoiser(c):
     dim = c.dim
@@ -65,40 +59,28 @@ def denoiser(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         time_table = weight([c.n_baked, c.time_dim], dtype.f32),
-        vis_in = linear(in_ch, dim, bias = True, group = "proj"),
+        vis_in = linear(in_ch, dim, bias = True),
         blocks = [sr_block(c) for _ in range(c.layers)],
         out_mod = linear(c.time_dim, 2 * dim, dtype.f32, bias = True),
-        out_proj = linear(dim, in_ch, bias = True, group = "proj"),
+        out_proj = linear(dim, in_ch, bias = True),
     )
 
     def forward(s, arm):
-        lanes = arm.request_of_token()
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         positions, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), 3)
-        step_id = arm.input("step_id", dtype.i32, "lane", 1)
-
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        step_id = arm.input("step_id", "lane", 1, dtype.i32)
 
         def attention(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, joint.perm),
-                ops.gather.pack_rows(k, joint.perm),
-                ops.gather.pack_rows(v, joint.perm),
-                joint.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, joint.perm)
+            return ops.attention(q, k, v, hd, sm_scale)
 
-        latents = arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(tile_latents(c)))
+        # Each lane, its denoise, encode and decode, reads one tile.
+        latents = arm.input("latents", "voxel", c.latent_ch, rows = most([1, c.tile // 8, c.tile // 8]))
         x = s.vis_in(ops.conv.patchify(latents, grid, patch, tgrid))
         for b in s.blocks:
-            x = b(x, step_id, lanes, positions, attention)
+            x = b(x, step_id, positions, attention)
         temb = ops.gather.embed(step_id, s.time_table, c.n_baked)
         mod_out = s.out_mod(ops.elemwise.silu(temb)).cast(x.dtype)
-        h = modulate(layernorm_no_scale(x, c.norm_eps), mod_out, lanes, "shift_scale")
+        h = modulate(layernorm_no_scale(x, c.norm_eps), mod_out, "shift_scale")
         velocity = ops.conv.unpatchify(s.out_proj(h), tgrid, patch, grid)
         output("velocity", velocity)
         return velocity
@@ -111,7 +93,7 @@ def kandinsky_sr(c):
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
         dit = denoiser(c),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, latents = tile_latents(c), pixels = c.tile * c.tile),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale),
     )
 
     def forward(s, inputs):
@@ -218,7 +200,7 @@ SIZES = {
 
 def config(size = "2p0", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Kandinsky ImageSR", SIZES, size, overrides = overrides)
 

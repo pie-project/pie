@@ -1,0 +1,48 @@
+# How a release of the MOSS speech models that draw every book at once is read
+# onto the program `models/moss_tts.poem` makes: Transformers' safetensors
+# (`MossTTSDelayModel`), and the files of the audio tokenizer it speaks
+# through.
+
+load("./lib/codec.poem", "read_weight")
+load("./lib/moss_tts.poem", "read_carried_codec", "read_joined", "read_release")
+load("./lib/qwen3.poem", "read_qwen3_stack")
+load("./lib/rope.poem", "turns_at")
+
+def read(b, s, c):
+    books = range(c.codec.books)
+    read_weight(b, s.embed, "language_model.embed_tokens.weight")
+    read_qwen3_stack(b, s.body, "language_model.")
+    read_weight(b, s.head, "lm_heads.0.weight")
+    read_joined(b, s.codes, ["emb_ext.{}.weight".format(i) for i in books])
+    read_joined(b, s.code_heads, ["lm_heads.{}.weight".format(1 + i) for i in books])
+    read_carried_codec(b, s, c)
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+
+    # (the smallest is one file)
+    read_release(b, c, "model.safetensors" if c.args.get("size") == "voice_1p7b" else "model.safetensors.index.json")
+    states = {"language_config." + key: want for key, want in turns_at(c.theta).items()}
+    if c.several != None or c.frames != None:
+        # Dialogue's release and sound's are one in shape and configuration:
+        # the first alone states how it is drawn.
+        drawn = c.sampling["repetition_penalty"] if c.several != None else None
+        states["generation_config.repetition_penalty"] = telltale(drawn)
+    book = "emb_ext.{}.weight"
+    return [
+        checkpoint(
+            "hf",
+            states = dict(states, **{"language_config.rms_norm_eps": c.eps, "n_vq": c.codec.books}),
+            recognizes = lambda ckpt: has(book.format(c.codec.books - 1)) and not has(book.format(c.codec.books)) and shape(book.format(0))[1] == c.hidden,
+            extra = lambda b, s: read(b, s, c),
+        ),
+    ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"codec.**": compute(target), "code_heads": compute(target)}
+
+# The file that answers for it.
+serves = "tts.wasm"

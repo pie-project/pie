@@ -279,6 +279,13 @@ impl Kept {
         Ok(Some((plane.name.as_str(), rows.len() as u32, values)))
     }
 
+    /// Whether the output lane `lane` reads back holds no clip's voxels.
+    #[must_use]
+    pub fn reads_rows(&self, lane: usize) -> bool {
+        matches!(self.readback.get(lane), Some(Some((at, _)))
+            if self.planes[*at].axis != poem_ir::InputAxis::Voxel)
+    }
+
     /// Whether lane `lane` reads back the readout rows.
     #[must_use]
     pub fn reads_readout(&self, lane: usize) -> bool {

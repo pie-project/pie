@@ -1,17 +1,15 @@
 # Kokoro as a program: `model(size)` is the model of the size `size` names
 # (`SIZES`). StyleTTS2-based 24kHz TTS over phonemes: a shared-layer ALBERT
 # phoneme encoder (PL-BERT), a Conv1d + BiLSTM text encoder, a
-# style-conditioned BiLSTM duration and prosody predictor (AdaIN F0 and
-# energy stacks) and an iSTFTNet decoder excited by a harmonic-plus-noise
-# source, each step its own reading; the release's voices are a table of
-# style rows. The ALBERT layer's projections state no dtype: the
-# deployment's precisions hold them. The rest computes in bf16 or f32 as
-# declared.
+# style-conditioned BiLSTM duration and prosody predictor (AdaIN F0 and energy
+# stacks) and an iSTFTNet decoder excited by a harmonic-plus-noise source,
+# each step its own reading; the release's voices are a table of style rows.
+# The rest computes in bf16 or f32 as declared.
 #
 # A guest speaks it by its meta's `durations` (`META`): the phonemes
 # read through `plbert`, the text encoder (`text_conv`, then `lstm.text`) and
-# the duration encoder (`lstm.p0`..`lstm.p2`, `lstm.dur`, `duration`) a
-# step of a BiLSTM a fire; the durations align the phonemes to frames, whose
+# the duration encoder (`lstm.p0`..`lstm.p2`, `lstm.dur`, `duration`),
+# `lstm_steps` of a BiLSTM a fire; the durations align the phonemes to frames, whose
 # rows `lstm.shared` and `prosody` turn to F0 and energy; the host sums F0 to
 # a sine source (`source` merges it) and its STFT, packed beside the aligned
 # rows, is what `vocoder` decodes to the bins the host inverts.
@@ -76,11 +74,11 @@ def adain1d(ch, style_dim, eps):
     then `(1 + gamma) · x + beta` of the style."""
     s = struct(
         norm = instance_norm(ch, eps),
-        fc = linear(style_dim, 2 * ch, dtype.bf16, bias = True),
+        fc = linear(style_dim, 2 * ch, bias = True),
     )
 
     def forward(s, x, style, grid):
-        return modulate(s.norm(x, grid), s.fc(style), None, "scale_shift")
+        return modulate(s.norm(x, grid), s.fc(style), "scale_shift")
 
     return module(s, forward)
 
@@ -96,10 +94,10 @@ def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
     k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         norm1 = adain1d(in_ch, style_dim, eps),
-        conv1 = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        conv1 = conv3d(in_ch, out_ch, 3, bias = dtype.f32),
         norm2 = adain1d(out_ch, style_dim, eps),
-        conv2 = conv3d(out_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
-        conv1x1 = conv3d(in_ch, out_ch, 1, dtype.bf16) if in_ch != out_ch else None,
+        conv2 = conv3d(out_ch, out_ch, 3, bias = dtype.f32),
+        conv1x1 = conv3d(in_ch, out_ch, 1) if in_ch != out_ch else None,
         pool = conv_transpose_depthwise(in_ch, 3, 2, 1) if upsample else None,
     )
 
@@ -125,7 +123,7 @@ def conv_transpose_depthwise(ch, kernel, stride, pad):
     """A depthwise `ConvTranspose1d` (`groups = ch`, `output_padding = 1`:
     twice its frames), laid dense: each
     channel's phases read its own channel alone."""
-    return conv_transpose1d(ch, ch, kernel, stride, pad, dtype.bf16, dtype.f32, output_padding = 1)
+    return conv_transpose1d(ch, ch, kernel, stride, pad, bias = dtype.f32, output_padding = 1)
 
 def plbert_text(c):
     """The phonemes' rows: PL-BERT's (`bert_hidden`) and the text encoder's
@@ -138,48 +136,38 @@ def plbert_text(c):
         k = linear(dim, dim, bias = True),
         v = linear(dim, dim, bias = True),
         o = linear(dim, dim, bias = True),
-        attn_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+        attn_norm = layernorm(dim, eps = c.bert_eps),
         ff1 = linear(dim, c.plbert_ffn, bias = True),
         ff2 = linear(c.plbert_ffn, dim, bias = True),
-        ff_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+        ff_norm = layernorm(dim, eps = c.bert_eps),
     )
     s = struct(
-        word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
-        pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
-        tok_type_bias = weight([c.plbert_emb], dtype.bf16),
-        emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.bert_eps),
-        emb_proj = linear(c.plbert_emb, dim, dtype.bf16, bias = True),
+        word_embed = embed(c.vocab, c.plbert_emb),
+        pos_embed = weight([c.max_pos, c.plbert_emb]),
+        tok_type_bias = weight([c.plbert_emb]),
+        emb_norm = layernorm(c.plbert_emb, eps = c.bert_eps),
+        emb_proj = linear(c.plbert_emb, dim, bias = True),
         layer = layer,
-        bert_proj = linear(dim, c.hidden, dtype.bf16, bias = True),
-        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
+        bert_proj = linear(dim, c.hidden, bias = True),
+        text_embed = embed(c.vocab, c.hidden),
     )
 
-    def albert(l, y, g):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(l.q(y), g.perm),
-            ops.gather.pack_rows(l.k(y), g.perm),
-            ops.gather.pack_rows(l.v(y), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = l.attn_norm(residual_add(l.o(ops.gather.unpack_rows(o, g.perm)), y))
+    def albert(l, y):
+        o = ops.attention(l.q(y), l.k(y), l.v(y), hd, sm_scale)
+        y = l.attn_norm(residual_add(l.o(o), y))
         return l.ff_norm(residual_add(l.ff2(ops.elemwise.gelu(l.ff1(y), True)), y))
 
     def forward(s, arm):
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         # plbert attends its phonemes both ways: a sentence is one pass no fire
         # cuts.
-        tokens = arm.tokens(lanes = 1)
+        tokens = arm.tokens()
         y = residual_add(
             s.word_embed(tokens),
             ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
         )
         y = s.emb_proj(s.emb_norm(add_bias(s.tok_type_bias, y)))
         for _ in range(c.plbert_layers):
-            y = albert(s.layer, y, g)
+            y = albert(s.layer, y)
         output("bert_hidden", s.bert_proj(y))
         output("text_embed", s.text_embed(tokens))
 
@@ -190,37 +178,38 @@ def text_cnn(c):
     most `max_pos` of them (`KModel.context_length`)."""
     k_shape = conv([c.text_kernel, 1, 1], [1, 1, 1], [c.text_kernel // 2, 0, 0])
     s = struct(
-        convs = [conv3d(c.hidden, c.hidden, c.text_kernel, dtype.bf16, bias = dtype.f32) for _ in range(c.text_conv_layers)],
-        norms = [layernorm(c.hidden, dtype.bf16, eps = c.eps) for _ in range(c.text_conv_layers)],
+        convs = [conv3d(c.hidden, c.hidden, c.text_kernel, bias = dtype.f32) for _ in range(c.text_conv_layers)],
+        norms = [layernorm(c.hidden, eps = c.eps) for _ in range(c.text_conv_layers)],
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("embedded", dtype.bf16, "voxel", c.hidden, rows = most(c.max_pos))
+        x = arm.input("embedded", "voxel", c.hidden, rows = most(c.max_pos))
         for cv, ln in zip(s.convs, s.norms):
             x = leaky_relu(ln(cv(x, grid, k_shape)[0]))
         output("text_conv", x, grid = grid)
 
     return module(s, forward)
 
-def lstm_step(c, in_dim, norm):
-    """One step of a BiLSTM (`hidden // 2` a direction) a row: the forward
-    direction's next row `fwd_x` and the backward's `bwd_x`, each with its
-    state (`h`, `c`, f32), to the next states. Where `norm`, a row is first
-    the duration encoder's `AdaLayerNorm` of the step before, and the style
-    rides beside every row (`in_dim` the row's width before)."""
+def lstm_steps(c, in_dim, norm):
+    """`lstm_steps` steps of a BiLSTM (`hidden // 2` a direction) a row: each
+    direction's next rows side by side (`fwd_x`, `bwd_x`: its last run filled
+    up past its end) and its state before them (`h`, `c`, f32), to the state
+    `h` of each step side by side and the state after the last. Where `norm`,
+    a row is first the duration encoder's `AdaLayerNorm` of the step before,
+    and the style rides beside every row (`in_dim` the row's width before)."""
     half = c.hidden // 2
     width = in_dim + (c.style_dim if norm != "none" else 0)
     s = struct(
-        fwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
-        fwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
-        bwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
-        bwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
-        ada = linear(c.style_dim, 2 * in_dim, dtype.bf16, bias = True) if norm == "ada" else None,
+        fwd_ih = linear(width, 4 * half, bias = True),
+        fwd_hh = linear(half, 4 * half, bias = True),
+        bwd_ih = linear(width, 4 * half, bias = True),
+        bwd_hh = linear(half, 4 * half, bias = True),
+        ada = linear(c.style_dim, 2 * in_dim, bias = True) if norm == "ada" else None,
     )
 
     def cell(ih, hh, x, h, cp):
-        gates = (ih(x).cast(dtype.f32) + hh(h.cast(dtype.bf16)).cast(dtype.f32))
+        gates = (ih(x).cast(dtype.f32) + hh(h.cast()).cast(dtype.f32))
         i_r, rem = ops.gather.split_cols(gates, half)
         f_r, rem = ops.gather.split_cols(rem, half)
         g_r, o_r = ops.gather.split_cols(rem, half)
@@ -228,33 +217,37 @@ def lstm_step(c, in_dim, norm):
         return (o_r.sigmoid() * cn.tanh(), cn)
 
     def forward(s, arm):
-        style = arm.input("style", dtype.bf16, "row", c.style_dim) if norm != "none" else None
+        style = arm.input("style", "row", c.style_dim) if norm != "none" else None
+        shift = s.ada(style) if s.ada != None else None
 
-        def row(name):
-            x = arm.input(name, dtype.bf16, "row", in_dim)
-            if s.ada != None:
-                x = modulate(layernorm_no_scale(x, c.eps), s.ada(style), None, "scale_shift")
-            if style != None:
-                x = ops.gather.concat_cols([x, style])
-            return x
+        def run(name, ih, hh):
+            rows = arm.input(name + "_x", "row", c.lstm_steps * in_dim)
+            h = arm.input(name + "_h", "row", half, dtype.f32)
+            cs = arm.input(name + "_c", "row", half, dtype.f32)
+            said = []
+            for x in ops.gather.split_cols(rows, [in_dim] * c.lstm_steps):
+                if shift != None:
+                    x = modulate(layernorm_no_scale(x, c.eps), shift, "scale_shift")
+                if style != None:
+                    x = ops.gather.concat_cols([x, style])
+                h, cs = cell(ih, hh, x, h, cs)
+                said.append(h)
+            output(name + "_y", ops.gather.concat_cols(said))
+            output(name + "_h", h)
+            output(name + "_c", cs)
 
-        state = lambda name: arm.input(name, dtype.f32, "row", half)
-        fh, fc = cell(s.fwd_ih, s.fwd_hh, row("fwd_x"), state("fwd_h"), state("fwd_c"))
-        bh, bc = cell(s.bwd_ih, s.bwd_hh, row("bwd_x"), state("bwd_h"), state("bwd_c"))
-        output("fwd_h", fh)
-        output("fwd_c", fc)
-        output("bwd_h", bh)
-        output("bwd_c", bc)
+        run("fwd", s.fwd_ih, s.fwd_hh)
+        run("bwd", s.bwd_ih, s.bwd_hh)
 
     return module(s, forward)
 
 def duration_head(c):
     """Each phoneme's duration logits (`max_dur` a row) of the duration
     LSTM's rows: the host sums their sigmoids."""
-    s = struct(proj = linear(c.hidden, c.max_dur, dtype.bf16, bias = True))
+    s = struct(proj = linear(c.hidden, c.max_dur, bias = True))
 
     def forward(s, arm):
-        output("durations", s.proj(arm.input("x", dtype.bf16, "row", c.hidden)).cast(dtype.f32))
+        output("durations", s.proj(arm.input("x", "row", c.hidden)).cast(dtype.f32))
 
     return module(s, forward)
 
@@ -262,7 +255,7 @@ def voice_table(c):
     """The style row (`style_dim` for the decoder, then `style_dim` for the
     prosody predictor) the token id names: voice `v`'s row for `n`
     phonemes is `v · voice_rows + n - 1`."""
-    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim, dtype.bf16))
+    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim))
 
     def forward(s, arm):
         output("style", s.table(arm.tokens()).cast(dtype.f32))
@@ -286,13 +279,14 @@ def prosody(c):
     s = struct(
         f0 = stack(),
         n = stack(),
-        f0_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
-        n_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
+        f0_proj = conv3d(half, 1, 1, bias = dtype.f32),
+        n_proj = conv3d(half, 1, 1, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x, style = ops.gather.split_cols(arm.input("features", dtype.bf16, "voxel", h + c.style_dim, rows = most(aligned_frames(c))), h)
+        x = arm.input("aligned", "voxel", h, rows = most([aligned_frames(c), 1, 1]))
+        style = arm.input("style", "voxel", c.style_dim)
         fx, fs, fgrid = x, style, grid
         for blk in s.f0:
             fx, fs, fgrid = blk(fx, fs, fgrid)
@@ -307,11 +301,11 @@ def prosody(c):
 def source(c):
     """The harmonic source's excitation, a sample's sines merged to one: at
     most the samples of a clip's most frames."""
-    s = struct(m_source = harmonic_merge(c.harmonics, dtype.bf16))
+    s = struct(m_source = harmonic_merge(c.harmonics))
 
     def forward(s, arm):
         grid = arm.grid()
-        sines = arm.input("sines", dtype.bf16, "voxel", c.harmonics, rows = most(aligned_frames(c) * frame_samples(c)))
+        sines = arm.input("sines", "voxel", c.harmonics, rows = most(aligned_frames(c) * frame_samples(c)))
         output("excitation", s.m_source(sines), grid = grid)
 
     return module(s, forward)
@@ -320,8 +314,8 @@ def istft_resblock(ch, kernel, dilations, style_dim, eps):
     """iSTFTNet's `AdaINResBlock1`: snake-activated, AdaIN-normed dilated
     convolutions, each pair a residual."""
     s = struct(
-        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
-        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs1 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
         adain1 = [adain1d(ch, style_dim, eps) for _ in dilations],
         adain2 = [adain1d(ch, style_dim, eps) for _ in dilations],
         alpha1 = [snake1d(ch) for _ in dilations],
@@ -368,7 +362,7 @@ def vocoder(c):
     ch = c.istft_ch
     for i, (r, k) in enumerate(zip(c.up_rates, c.up_kernels)):
         c_out = ch // 2
-        ups.append(conv_transpose1d(ch, c_out, k, r, (k - r) // 2, dtype.bf16, dtype.f32))
+        ups.append(conv_transpose1d(ch, c_out, k, r, (k - r) // 2, bias = dtype.f32))
         resblocks.append([istft_resblock(c_out, rk, c.res_dilations, c.style_dim, c.eps) for rk in c.res_kernels])
         if i + 1 < len(c.up_rates):
             stride = 1
@@ -379,18 +373,18 @@ def vocoder(c):
             # more of front padding stands for it, one less at the back
             # (all the last window reads past the rows)
             noise_shapes.append(conv([2 * stride, 1, 1], [stride, 1, 1], [pad + 1, 0, 0], pad_back = [pad - 1, 0, 0]))
-            noise_convs.append(conv3d(n_bins, c_out, 2 * stride, dtype.bf16, bias = dtype.f32))
+            noise_convs.append(conv3d(n_bins, c_out, 2 * stride, bias = dtype.f32))
             noise_res.append(istft_resblock(c_out, 7, c.res_dilations, c.style_dim, c.eps))
         else:
             noise_shapes.append(k1)
-            noise_convs.append(conv3d(n_bins, c_out, 1, dtype.bf16, bias = dtype.f32))
+            noise_convs.append(conv3d(n_bins, c_out, 1, bias = dtype.f32))
             noise_res.append(istft_resblock(c_out, 11, c.res_dilations, c.style_dim, c.eps))
         ch = c_out
 
     s = struct(
-        f0_conv = conv3d(1, 1, 3, dtype.bf16, bias = dtype.f32),
-        n_conv = conv3d(1, 1, 3, dtype.bf16, bias = dtype.f32),
-        asr_res = conv3d(h, c.asr_res_ch, 1, dtype.bf16, bias = dtype.f32),
+        f0_conv = conv3d(1, 1, 3, bias = dtype.f32),
+        n_conv = conv3d(1, 1, 3, bias = dtype.f32),
+        asr_res = conv3d(h, c.asr_res_ch, 1, bias = dtype.f32),
         encode = adain_resblk(h + 2, dec_ch, c.style_dim, c.eps, False),
         decode = [
             adain_resblk(dec_in, dec_ch, c.style_dim, c.eps, False),
@@ -402,16 +396,13 @@ def vocoder(c):
         resblocks = resblocks,
         noise_convs = noise_convs,
         noise_res = noise_res,
-        conv_post = conv3d(ch, n_bins, 7, dtype.bf16, bias = dtype.f32),
+        conv_post = conv3d(ch, n_bins, 7, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.bf16, "voxel", h + 2 * up + c.style_dim + src_frames * n_bins, rows = most(aligned_frames(c)))
-        asr, rest = ops.gather.split_cols(packed, h)
-        f0, rest = ops.gather.split_cols(rest, up)
-        en, rest = ops.gather.split_cols(rest, up)
-        style, har = ops.gather.split_cols(rest, c.style_dim)
+        asr, f0, en = arm.input("aligned", "voxel", h), arm.input("f0", "voxel", up), arm.input("energy", "voxel", up)
+        style, har = arm.input("style", "voxel", c.style_dim), arm.input("source", "voxel", src_frames * n_bins)
         har, har_grid = ops.conv.pixel_shuffle(har, grid, [src_frames, 1, 1])
         f0, f0_grid = ops.conv.pixel_shuffle(f0, grid, [up, 1, 1])
         en, _ = ops.conv.pixel_shuffle(en, grid, [up, 1, 1])
@@ -456,6 +447,9 @@ def meta_of(c):
         "durations": {
             "rate": c.rate,
             "input": "phonemes",
+            # A voice's language is its name's first letter (kokoro 0.9.4
+            # `kokoro/pipeline.py`, `LANG_CODES`): those whose text is read.
+            "languages": {"a": "en-us", "b": "en-gb", "j": "ja", "z": "zh"},
             "bos": 0,
             "eos": 0,
             "max_tokens": c.max_pos,
@@ -463,6 +457,7 @@ def meta_of(c):
             "voice_rows": c.voice_rows,
             "default_voice": "af_heart",
             "style": c.style_dim,
+            "lstm_steps": c.lstm_steps,
             "max_dur": c.max_dur,
             "frame_samples": upsample,
             "f0_frames": 2,
@@ -485,10 +480,10 @@ def kokoro(c):
         tokenizer = TOKENIZER,
         plbert = plbert_text(c),
         text_cnn = text_cnn(c),
-        lstm_text = lstm_step(c, c.hidden, "none"),
-        lstm_p = [lstm_step(c, c.hidden, "style" if i == 0 else "ada") for i in range(c.pred_layers)],
-        lstm_dur = lstm_step(c, c.hidden, "ada"),
-        lstm_shared = lstm_step(c, c.hidden, "ada"),
+        lstm_text = lstm_steps(c, c.hidden, "none"),
+        lstm_p = [lstm_steps(c, c.hidden, "style" if i == 0 else "ada") for i in range(c.pred_layers)],
+        lstm_dur = lstm_steps(c, c.hidden, "ada"),
+        lstm_shared = lstm_steps(c, c.hidden, "ada"),
         duration = duration_head(c),
         voice = voice_table(c),
         prosody = prosody(c),
@@ -544,6 +539,9 @@ SIZES = {
         text_kernel = 5,
         max_dur = 50,
         pred_layers = 3,
+        # The steps a fire takes of an LSTM: more are fewer fires and a longer
+        # program to load.
+        lstm_steps = 4,
         asr_res_ch = 64,
         istft_ch = 512,
         up_rates = [10, 6],
@@ -561,7 +559,7 @@ SIZES = {
 
 def config(size = "82m", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Kokoro", SIZES, size, overrides = overrides)
 

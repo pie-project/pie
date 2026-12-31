@@ -2,7 +2,7 @@
 
 using namespace metal;
 
-constant constexpr uint kLoraMaxRank = 128;
+constant constexpr uint kLoraMaxRank = 256;
 
 // One GPU address per adapter id: where that adapter's plane of a bank lies
 // (an `Adapter` slot or zero plane).
@@ -97,7 +97,9 @@ DEFINE_LORA_CORRECT(lora_correct_bf16, bfloat)
 DEFINE_LORA_CORRECT(lora_correct_f16, half)
 DEFINE_LORA_CORRECT(lora_correct_f32, float)
 
-// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
+// Uncovered `Linear::IndexedMatmul` over a `Def::Bank(Adapter)`: a page counts
+// the experts of one adapter after another's, `experts` of them each (1 of a
+// bank with no experts), and `picks` rows are routed of each row of `x`.
 template <typename T>
 static inline void bank_select_impl(
     const device T* x,
@@ -106,20 +108,23 @@ static inline void bank_select_impl(
     device T* y,
     uint in_width,
     uint out_width,
+    uint experts,
+    uint picks,
     uint3 lid3,
     uint3 tgsize,
     uint3 tgid) {
   const uint row = tgid.y;
-  const int adapter = routes[row];
+  const int page = routes[row];
   device T* out = y + size_t(row) * size_t(out_width);
-  if (adapter < 0) {
+  if (page < 0) {
     for (uint n = lid3.x; n < out_width; n += tgsize.x) {
       out[n] = static_cast<T>(0.0f);
     }
     return;
   }
-  const device T* a = x + size_t(row) * size_t(in_width);
-  const device T* bank = table[adapter].at;
+  const device T* a = x + size_t(row / picks) * size_t(in_width);
+  const device T* bank = table[uint(page) / experts].at +
+      size_t(uint(page) % experts) * size_t(out_width) * size_t(in_width);
   for (uint n = lid3.x; n < out_width; n += tgsize.x) {
     const device T* w = bank + size_t(n) * size_t(in_width);
     float acc = 0.0f;
@@ -138,37 +143,42 @@ static inline void bank_select_impl(
       device T* y                       [[buffer(3)]],                      \
       const constant uint& in_width     [[buffer(4)]],                      \
       const constant uint& out_width    [[buffer(5)]],                      \
+      const constant uint& experts      [[buffer(6)]],                      \
+      const constant uint& picks        [[buffer(7)]],                      \
       uint3 lid3    [[thread_position_in_threadgroup]],                     \
       uint3 tgsize  [[threads_per_threadgroup]],                            \
       uint3 tgid    [[threadgroup_position_in_grid]]) {                     \
     bank_select_impl<T>(                                               \
-        x, table, routes, y, in_width, out_width, lid3, tgsize, tgid);      \
+        x, table, routes, y, in_width, out_width, experts, picks, lid3,     \
+        tgsize, tgid);                                                      \
   }
 
 DEFINE_BANK_SELECT(bank_select_bf16, bfloat)
 DEFINE_BANK_SELECT(bank_select_f16, half)
 DEFINE_BANK_SELECT(bank_select_f32, float)
 
-// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3/DoRA scale).
+// Uncovered fallback for `Gather::Rows` over a `Def::Bank(Adapter)` of one row a page (IA3/DoRA scale).
 template <typename T>
 static inline void bank_gather_impl(
     const device PlaneAt<T>* table,
     const device int* routes,
     device T* y,
     uint width,
+    uint experts,
     uint3 lid3,
     uint3 tgsize,
     uint3 tgid) {
   const uint row = tgid.y;
-  const int adapter = routes[row];
+  const int page = routes[row];
   device T* out = y + size_t(row) * size_t(width);
-  if (adapter < 0) {
+  if (page < 0) {
     for (uint c = lid3.x; c < width; c += tgsize.x) {
       out[c] = static_cast<T>(0.0f);
     }
     return;
   }
-  const device T* vec = table[adapter].at;
+  const device T* vec =
+      table[uint(page) / experts].at + size_t(uint(page) % experts) * size_t(width);
   for (uint c = lid3.x; c < width; c += tgsize.x) {
     out[c] = vec[c];
   }
@@ -180,10 +190,12 @@ static inline void bank_gather_impl(
       const device int* routes          [[buffer(1)]],                      \
       device T* y                       [[buffer(2)]],                      \
       const constant uint& width        [[buffer(3)]],                      \
+      const constant uint& experts      [[buffer(4)]],                      \
       uint3 lid3    [[thread_position_in_threadgroup]],                     \
       uint3 tgsize  [[threads_per_threadgroup]],                            \
       uint3 tgid    [[threadgroup_position_in_grid]]) {                     \
-    bank_gather_impl<T>(table, routes, y, width, lid3, tgsize, tgid);  \
+    bank_gather_impl<T>(                                               \
+        table, routes, y, width, experts, lid3, tgsize, tgid);              \
   }
 
 DEFINE_BANK_GATHER(bank_gather_bf16, bfloat)

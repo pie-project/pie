@@ -231,8 +231,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // Multimodal rotary (M-RoPE) in place, one rotation pair a lane: each pair
 // turns by one of a (t, h, w) position triple, picked per pair by the
 // section layout. Interleaved, axes cycle t, h, w over the first `3 * s1`
-// and `3 * s2` pairs; blocked (`PIE_BLOCKED`), the sections tile one ladder
-// in order; split (`PIE_SPLIT`), each section is its own halves-rotation
+// and `3 * s2` pairs; blocked (`PIE_BLOCKED`), the sections tile the rotated
+// pairs in order, each at a ladder of its own; split (`PIE_SPLIT`), each section is its own halves-rotation
 // over its own columns; sections (`PIE_SECTIONS`), the section holding a
 // pair names its axis, the pair turning at the head's own frequency. Pairs may sit a bf16 half apart from a neighbour's,
 // so a lane writes its two values through atomics on their words.
@@ -283,17 +283,20 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint i2;
 #if defined(PIE_BLOCKED)
     int within = i;
+    int width = params.s0;
     axis_pos = pos.x;
     if (i >= params.s0 + params.s1) {
         axis_pos = pos.z;
         within = i - params.s0 - params.s1;
+        width = params.s2;
     } else if (i >= params.s0) {
         axis_pos = pos.y;
         within = i - params.s0;
+        width = params.s1;
     }
-    inv_freq = exp2(-(2.0 * float(within) / float(params.s0 + params.s1 + params.s2)) * params.base);
+    inv_freq = exp2(-(float(within) / float(width)) * params.base);
     i1 = row + uint(i);
-    i2 = i1 + uint(params.head_dim / 2);
+    i2 = i1 + uint(params.pairs);
 #elif defined(PIE_SECTIONS)
     axis_pos = pos.x;
     if (i >= params.s0 && i < params.s0 + params.s1) {
@@ -354,7 +357,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // its own position and `thetas[a]`. The pair is adjacent channels
 // (interleaved, `form` 0), halves of the prefix (neox, 1), halves of the
 // axis's own block (split, 2), or, the split ladder (3), axes cycling over
-// the rotated channels of every head after a centred pad. Positions are f32,
+// the rotated channels of every head after a centred pad; or adjacent
+// channels each at its own angle (interleaved tiled, 4), channel `k` of an
+// axis at that of `k` modulo half the axis's block. Positions are f32,
 // one row of `axes` a token. A pair may sit a bf16 half from a neighbour's,
 // so bf16 halves are written through atomics on their words.
 
@@ -452,6 +457,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
             return;
         }
         uint within = angle - first_angle;
+        if (params.form == 4) {
+            uint k = 2u * within;
+            uint tile = params.dims[axis] / 2u;
+            float t0 = positions[pos + axis] * theta_pow(params.thetas[axis], -2.0 * float(k % tile) / float(params.dims[axis]));
+            float t1 = positions[pos + axis] * theta_pow(params.thetas[axis], -2.0 * float((k + 1u) % tile) / float(params.dims[axis]));
+            uint at = xh + first_channel + k;
+            float va = x_at(at);
+            float vb = x_at(at + 1u);
+            x_put(at, va * cos(t0) - vb * sin(t0));
+            x_put(at + 1u, vb * cos(t1) + va * sin(t1));
+            return;
+        }
         float freq = theta_pow(params.thetas[axis], -2.0 * float(within) / float(params.dims[axis]));
         float a = positions[pos + axis] * freq;
         sin_v = sin(a);

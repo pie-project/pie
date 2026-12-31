@@ -65,10 +65,16 @@ kernel(
 def _align16(n):
     return ((n + 15) // 16) * 16
 
+_FLOATS = {dtype.bf16: "::pie::bf16", dtype.f32: "float"}
+
 # 1. ssm.dyn_conv
 def _dyn_conv(call, dev):
-    if call.dtype("coeff") != dtype.bf16 or call.dtype("base") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    t = _FLOATS.get(call.dtype("x"))
+    if t == None:
         return None
+    for slot in ["coeff", "base", "y"]:
+        if call.dtype(slot) != call.dtype("x"):
+            return None
     channels = call.cols("x")
     rows = call.rows("x")
     side = call.attr("side", 0)
@@ -89,7 +95,7 @@ def _dyn_conv(call, dev):
     blk = channels if channels < 256 else 256
     return launch(
         source = "dyn_conv.cu",
-        entry = "::pie::ssm::dyn_conv<::pie::bf16>",
+        entry = "::pie::ssm::dyn_conv<{}>".format(t),
         grid = [(channels + 255) // 256, lanes, 1],
         block = [blk, 1, 1],
         args = [
@@ -115,6 +121,7 @@ kernel(
     attrs = ["side", "taps", "group", "lanes"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _dyn_conv),
+        variant(when = {"x.dtype": dtype.f32}, configure = _dyn_conv),
     ],
 )
 
@@ -328,7 +335,7 @@ def _gated_delta(call, dev):
         if fused_ok and conv_dim % 8 == 0 and (k_heads * k_dim) % 8 == 0 and v_dim % 16 == 0 and k_dim % 16 == 0 and k_dim <= 128:
             tiles = n * v_heads * (v_dim // 16)
             if tiles <= 2147483647:
-                stage = 4096 + 512 + 32 + 32
+                stage = 8192 + 512 + 32 + 32
                 smem4 = 4 * 2 * stage
                 smem8 = 8 * 2 * stage
                 most = call.tuning("ssm_gdn_step_blocks", 4)
@@ -430,54 +437,29 @@ def _gated_delta(call, dev):
                 WINDOW,
             ],
         )
-        if k_dim == 128 and v_dim == 128:
-            p_step = launch(
-                source = "gdn_recurrent.cu",
-                entry = "pie_gdn_step_smem",
-                grid = [1, n, v_heads],
-                block = [128, 1, 1],
-                smem = k_dim * 128 * 2 + 2 * k_dim * 4,
-                args = [
-                    SCRATCH,
-                    off_q,
-                    off_k,
-                    off_v,
-                    off_g,
-                    off_b,
-                    STATE_ROWS("state", atoms_attr = "v_heads"),
-                    OUT("y", offset = False),
-                    k_heads,
-                    v_heads,
-                    k_dim,
-                    v_dim,
-                    ws_int,
-                    WINDOW,
-                ],
-            )
-        else:
-            p_step = launch(
-                source = "gdn_recurrent.cu",
-                entry = "pie_gdn_step",
-                grid = [n, v_heads, 1],
-                block = [128, 1, 1],
-                smem = 2 * k_dim * 4,
-                args = [
-                    SCRATCH,
-                    off_q,
-                    off_k,
-                    off_v,
-                    off_g,
-                    off_b,
-                    STATE_ROWS("state", atoms_attr = "v_heads"),
-                    OUT("y", offset = False),
-                    k_heads,
-                    v_heads,
-                    k_dim,
-                    v_dim,
-                    ws_int,
-                    WINDOW,
-                ],
-            )
+        p_step = launch(
+            source = "gdn_recurrent.cu",
+            entry = "pie_gdn_step",
+            grid = [n, v_heads, 1],
+            block = [128, 1, 1],
+            smem = 2 * k_dim * 4,
+            args = [
+                SCRATCH,
+                off_q,
+                off_k,
+                off_v,
+                off_g,
+                off_b,
+                STATE_ROWS("state", atoms_attr = "v_heads"),
+                OUT("y", offset = False),
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                ws_int,
+                WINDOW,
+            ],
+        )
         return plan(passes = [p_qk, p_vg, p_step], scratch_bytes = scratch_bytes)
 
     # Chunked scan
@@ -651,7 +633,7 @@ def _gated_delta(call, dev):
     if k_dim > 256:
         return None
 
-    # Path B / C: staged prep + serial FLA (k_dim <= 128, v_dim % 128 == 0) or warp-tiled (k_dim <= 256)
+    # Path B / C: staged prep + serial FLA (k_dim <= 128, v_dim % 32 == 0) or warp-tiled (k_dim <= 256)
     key_bytes = n * k_heads * k_dim * 4
     val_bytes = n * v_heads * v_dim * 4
     dec_bytes = n * v_heads * 4
@@ -705,14 +687,13 @@ def _gated_delta(call, dev):
             ],
         ),
     ]
-    if k_dim <= 128 and v_dim % 128 == 0:
-        fused_decay = 1 if call.attr("fused_decay", False) else 0
+    if k_dim <= 128 and v_dim % 32 == 0:
         passes.append(
             launch(
                 source = "gdn_chunk.cu",
                 entry = "pie_gdn_chunked_fla",
-                grid = [v_dim // 128, lanes, v_heads],
-                block = [128, 1, 1],
+                grid = [v_dim // 32, lanes, v_heads],
+                block = [32, 1, 1],
                 smem = 2 * 128 * 4,
                 args = [
                     SCRATCH,
@@ -730,7 +711,6 @@ def _gated_delta(call, dev):
                     k_dim,
                     v_dim,
                     ws_int,
-                    fused_decay,
                     WINDOW,
                 ],
             )
@@ -796,7 +776,6 @@ kernel(
         "chunked",
         "lanes",
         "write_state",
-        "fused_decay",
         "fused_ok",
         "fla_aligned",
     ],
@@ -827,10 +806,6 @@ def _kda(call, dev):
 
     # Decode step
     if not chunked:
-        need_work = not write_state
-        work_bytes = _align16(n * heads * head_dim * head_dim * 4) if need_work else 0
-        if work_bytes > 2147483647:
-            return None
         if call.tuning("ssm_kda_step_fused", True) and (head_dim == 32 or head_dim == 64 or head_dim == 128):
             sms = dev.sm_count if dev.sm_count > 0 else 148
             blocks = n * heads
@@ -850,7 +825,6 @@ def _kda(call, dev):
                 grid = [n, heads, splits],
                 block = [256, 1, 1],
                 smem = 4 * head_dim * 4,
-                scratch_bytes = work_bytes,
                 args = [
                     IN("mixed", offset = False),
                     IN("f", offset = False),
@@ -865,7 +839,6 @@ def _kda(call, dev):
                     head_dim,
                     ws_int,
                     NULL_PTR,
-                    SCRATCH if need_work else NULL_PTR,
                     WINDOW,
                 ],
             )
@@ -877,9 +850,7 @@ def _kda(call, dev):
         off_v = _align16(off_k + wide_bytes)
         off_g = _align16(off_v + wide_bytes)
         off_b = _align16(off_g + wide_bytes)
-        tail_off = _align16(off_b + dec_bytes)
-        off_work = tail_off if need_work else -1
-        scratch_bytes = tail_off + work_bytes
+        scratch_bytes = _align16(off_b + dec_bytes)
         if scratch_bytes <= 0 or scratch_bytes > 2147483647:
             return None
         pdl = call.tuning("pdl", False)
@@ -947,7 +918,6 @@ def _kda(call, dev):
                 off_v,
                 off_g,
                 off_b,
-                off_work,
                 STATE_ROWS("state", atoms_attr = "heads"),
                 OUT("y", offset = False),
                 heads,
@@ -966,7 +936,7 @@ def _kda(call, dev):
     task_smem = 3 * ch * 136 * 2 + ch * (ch + 1) * 4 + 3 * 128 * 4
     stage_smem = 3 * ch * 136 * 2 + ch * 136 * 2 + 2 * ch * 24 * 2 + 128 * 4
     scan_smem = 3 * stage_smem + 64
-    if call.tuning("ssm_kda_chunked", True) and head_dim == 128 and dev.sm_major >= 8 and dev.max_smem_optin >= scan_smem:
+    if head_dim == 128 and dev.sm_major >= 8 and dev.max_smem_optin >= scan_smem:
         slots = (n + ch - 1) // ch + lanes
         plane_bytes = (n + ch) * heads * 128 * 2
         sq_bytes = slots * heads * ch * ch * 2

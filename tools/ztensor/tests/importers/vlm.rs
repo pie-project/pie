@@ -109,7 +109,6 @@ fn muse_glimmer_1p5_reads_meta_s_release_whole() {
     // under `model.language_model.`, the tower, its adapter and projection
     // beside it, the head apart.
     let (vocab, h, q, kv, hd, inter) = (202_048, 6656, 32, 2, 128, 19_968);
-    let (th, ti, depth, table, adapter) = (1536, 8960, 50, 1024, 4096);
     let mut t = Tensors::new("");
     t.linear("lm_head", vocab, h);
     let lm = "model.language_model.";
@@ -134,6 +133,18 @@ fn muse_glimmer_1p5_reads_meta_s_release_whole() {
         t.linear(format!("{s}mlp.up_proj"), inter, h);
         t.linear(format!("{s}mlp.down_proj"), h, inter);
     }
+    muse_vision(&mut t, h);
+    reads_whole(
+        "muse_glimmer.poem",
+        &["layers=2", "size=1p5_30b"],
+        &t.release(),
+    );
+}
+
+/// The Muse releases' vision tower, its adapter and its projection to a
+/// trunk `h` wide.
+fn muse_vision(t: &mut Tensors, h: usize) {
+    let (th, ti, depth, table, adapter) = (1536, 8960, 50, 1024, 4096);
     let v = "model.vision_tower.";
     t.linear(
         format!("{v}patch_embedder.patch_embedding"),
@@ -159,9 +170,82 @@ fn muse_glimmer_1p5_reads_meta_s_release_whole() {
     t.linear("model.vision_adapter.fc1", adapter, 4 * th);
     t.linear("model.vision_adapter.fc2", adapter, adapter);
     t.linear("model.vision_projection", h, adapter);
-    reads_whole(
-        "muse_glimmer.poem",
-        &["layers=2", "size=1p5_30b"],
-        &t.release(),
-    );
+}
+
+#[test]
+fn muse_spark_reads_meta_s_release_whole() {
+    // Muse Spark Open's NVFP4 release cut to two trunk layers, the first's
+    // experts bf16, its towers whole.
+    let (vocab, h, q, kv, pool, inter, experts) = (202_048, 8192, 8192, 1024, 4096, 4096, 256);
+    let mut t = Tensors::new("");
+    t.linear("lm_head", vocab, h);
+    let lm = "model.language_model.";
+    t.put(format!("{lm}embed_tokens.weight"), &[vocab, h]);
+    t.put(format!("{lm}norm.weight"), &[h]);
+    for l in 0..2 {
+        let s = format!("{lm}layers.{l}.");
+        for name in [
+            "input_layernorm.weight",
+            "pre_feedforward_layernorm.weight",
+            "post_feedforward_layernorm.weight",
+            "post_attention_residual_gate.gate",
+            "post_feedforward_residual_gate.gate",
+        ] {
+            t.put(format!("{s}{name}"), &[h]);
+        }
+        for (proj, out) in [("q", q), ("k", kv), ("v", kv), ("gate", q), ("o", h)] {
+            t.linear(format!("{s}self_attn.{proj}_proj"), out, h);
+        }
+        t.put_as(format!("{s}mlp.gate.weight"), &[experts, h], Dtype::F32);
+        t.put_as(
+            format!("{s}mlp.gate.e_score_correction_bias"),
+            &[experts],
+            Dtype::F32,
+        );
+        t.linear(format!("{s}mlp.pre_expert_proj"), pool, h);
+        t.linear(format!("{s}mlp.post_expert_proj"), h, pool);
+        t.put(format!("{s}mlp.pre_expert_norm.weight"), &[pool]);
+        t.put(format!("{s}mlp.experts.post_expert_norm.weight"), &[pool]);
+        let banks = [
+            ("gate_up_proj", 2 * inter, pool, vec![experts, 2]),
+            ("down_proj", pool, inter, vec![experts]),
+        ];
+        for (bank, rows, cols, scalars) in banks {
+            let bank = format!("{s}mlp.experts.{bank}");
+            if l == 0 {
+                t.put(&bank, &[experts, rows, cols]);
+                continue;
+            }
+            t.put_as(&bank, &[experts, rows, cols / 2], Dtype::U8);
+            let scales = [experts, rows, cols / 16];
+            t.put_as(format!("{bank}_weight_scale"), &scales, Dtype::F8E4M3);
+            for scalar in ["weight_scale_2", "input_scale"] {
+                t.put_as(format!("{bank}_{scalar}"), &scalars, Dtype::F32);
+            }
+        }
+    }
+    muse_vision(&mut t, h);
+    let a = "model.audio_tower.";
+    let mut taken = 1;
+    for (i, (width, patch)) in [(256, 16), (512, 6), (1024, 5), (2048, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let s = format!("{a}layers.{i}.");
+        t.biased(format!("{s}patch_embedder.proj"), width, taken * patch);
+        t.put(format!("{s}patch_embedder.norm.weight"), &[width]);
+        for j in 0..2 {
+            let s = format!("{s}conv_blocks.{j}.");
+            t.put(format!("{s}conv.weight"), &[width, 1, 7]);
+            t.put(format!("{s}conv.bias"), &[width]);
+            t.put(format!("{s}norm.weight"), &[width]);
+            t.biased(format!("{s}mlp.fc1"), 4 * width, width);
+            t.biased(format!("{s}mlp.fc2"), width, 4 * width);
+        }
+        taken = width;
+    }
+    t.put(format!("{a}norm.weight"), &[taken]);
+    t.biased(format!("{a}proj"), h, taken);
+    t.put(format!("{a}post_proj_norm.weight"), &[h]);
+    reads_whole("muse_spark.poem", &["layers=2"], &t.release());
 }

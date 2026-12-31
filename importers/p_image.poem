@@ -4,10 +4,10 @@
 # Read against, by its config and every tensor's name and shape:
 #   oss  PrunaAI/P-Image-OSS@e6030847
 
-load("./lib/codec.poem", "told")
 load("./lib/configured.poem", "configured_numbers", "read_configured")
-load("../models/p_image.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads")
+load("./qwen3_vl.poem", "read_tower")
+load("./lib/stored.poem", "at_least_8_bits")
 
 def checkpoints_of(c):
 
@@ -47,7 +47,7 @@ def checkpoints_of(c):
         want = encoding(cv.bias.dtype)
         head = cv.bias.name + ".head"
         reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
+        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
 
     def read_dit_block_common(reads, b, stem):
         reads.read(b.norm1.w, stem + ".norm1.weight")
@@ -107,12 +107,15 @@ def checkpoints_of(c):
         tcp = "text_connector." if has("text_connector.proj.weight") else "tc."
         reads.read(te.tc_in_mean, tcp + "input_mean")
         std_name = tcp + "input_std"
-        if not reads.note(te.tc_in_rstd, std_name):
+
+        def rstd():
             held = stored(std_name)
             want = encoding(te.tc_in_rstd.dtype)
             inv = te.tc_in_rstd.name + ".inv"
             reads.push(tensor(inv, src(std_name).unary("recip"), held, shape = te.tc_in_rstd.shape, internal = True))
             reads.push(tensor(te.tc_in_rstd.name, out(inv) if want == held else out(inv).cast(want), want, shape = te.tc_in_rstd.shape))
+
+        reads.read_from([(te.tc_in_rstd, std_name)], rstd)
         reads.read(te.tc_proj, tcp + "proj.weight")
         reads.read(te.tc_out_std, tcp + "output_std")
         reads.read(te.tc_out_mean, tcp + "output_mean")
@@ -173,6 +176,11 @@ def checkpoints_of(c):
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
         conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
 
+    def read_whole(b, m):
+        read(reads(b), m, "dit." if has("dit.transformer_blocks.0.attn.to_q.weight") else "")
+        if has_prefix("te."):
+            read_tower(b, m.te.tower, "te.model.visual.", False)
+
     def read(reads, m, p):
         read_dit(reads, m.dit, p)
         if has_prefix("te."):
@@ -183,24 +191,36 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            told = told,
             # Its blocks' shared modulation: FLUX.1 and SD3.5 hold the same
             # attention names.
             recognizes = lambda chk: (
                 has("dit.transformer_blocks.0.adaln_proj.linear.weight")
                 or has("transformer_blocks.0.adaln_proj.linear.weight")
             ),
-            extra = via(lambda reads, m: read(
-                reads,
-                m,
-                "dit." if has("dit.transformer_blocks.0.attn.to_q.weight") else "",
-            )),
+            extra = read_whole,
         ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.leaves_out("the model that writes a prompt out in full", ["prompt_upsampler/"])
     return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.blocks.*.adaln_*.w": at_least_8_bits(target),
+        "dit.refine.**": compute(target),
+        "vae.**": compute(target),
+    }
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its release decodes and encodes every picture in tiles, its decoder's way
+    # of working: 256 pixels a side, as few as overlap by at least 64, each
+    # blended over its own overlap (diffusers 0.43.0 models/autoencoders/
+    # autoencoder_kl_p_h3_image.py:566-572, :604-720).
+    tiles = {"tile": 256, "least_overlap": 64, "always": True}
+    return ("latent.wasm", {"decode": tiles, "encode": tiles})

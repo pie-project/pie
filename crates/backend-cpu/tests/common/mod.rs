@@ -91,6 +91,7 @@ pub fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> Frame
             inbound_cells: Vec::new(),
         }],
         barrier: false,
+        cleared: engine::fire::TOP_RUNG,
     }
 }
 
@@ -143,7 +144,6 @@ pub fn moe_routed_block(
         experts,
         top_k,
         RouteScore::Softmax,
-        None,
         None,
         None,
         None,

@@ -1,0 +1,13 @@
+# LoRA: a matrix's answer `y` and `B (A x)`, of `rank`, as PEFT's `lora_A` and
+# `lora_B` hold the two, the adapter's scale in `B`. The method where an
+# `[[adapters]]` names none.
+
+def banks(in_dim, out_dim, rank):
+    return struct(
+        lora_a = adapter_weight([rank, in_dim]),
+        lora_b = adapter_weight([out_dim, rank]),
+    )
+
+def forward(s, x, y):
+    delta = ops.linear.matmul(ops.linear.matmul(x, s.lora_a), s.lora_b).cast(dtype.f32)
+    return (y.cast(dtype.f32) + delta).cast(y.dtype)

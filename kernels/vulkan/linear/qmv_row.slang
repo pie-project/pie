@@ -46,6 +46,7 @@ void unpack8(uint4 pairs, out float xs[8]) {
     }
 }
 
+[Lanes(PIE_LANES)]
 [numthreads(64, 4, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint lane = local.x % PIE_HALF;

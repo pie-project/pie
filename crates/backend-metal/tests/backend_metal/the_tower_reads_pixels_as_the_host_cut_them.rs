@@ -11,6 +11,7 @@ use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::Tensor;
 use backend_metal::kernels_metal::gather;
 use media::front::{Image, Rgb8};
+use poem_compiler::testing;
 use poem_ir::Dtype;
 
 fn bf16_to_f32(bits: u16) -> f32 {
@@ -111,6 +112,7 @@ fn run(
     temporal: u32,
     bilinear: bool,
     side: u32,
+    lands: Dtype,
 ) -> Run {
     let mut keep = Vec::new();
     let rows = span.rows;
@@ -122,13 +124,14 @@ fn run(
         in_width,
         Dtype::U8,
     );
-    let y_bytes = u64::from(rows) * u64::from(out_width) * 2;
+    let of = if lands == Dtype::F32 { 4 } else { 2 };
+    let y_bytes = u64::from(rows) * u64::from(out_width) * of;
     let y_buffer = Buffer::zeroed(device, y_bytes.next_multiple_of(16384)).expect("y");
     let y = Tensor::new(
         handles.bind(&y_buffer, 0, y_bytes).expect("y"),
         rows,
         out_width,
-        Dtype::Bf16,
+        lands,
     );
     let positions: Vec<i32> = span
         .positions
@@ -202,14 +205,14 @@ fn run(
     )
     .expect("grid_taps launches");
     frame.commit().expect("the frame lands");
-    let pixels = handles
-        .read(y.buf, y_bytes)
-        .expect("y read back")
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
-        .collect();
+    let landed = handles.read(y.buf, y_bytes).expect("y read back");
+    let pixels = if lands == Dtype::F32 {
+        let words = landed.as_chunks::<4>().0.iter();
+        words.map(|b| f32::from_le_bytes(*b)).collect()
+    } else {
+        let halves = landed.as_chunks::<2>().0.iter();
+        (halves.map(|b| bf16_to_f32(u16::from_le_bytes(*b)))).collect()
+    };
     let ids = handles
         .read(ids.buf, ids_bytes)
         .expect("ids read back")
@@ -269,24 +272,20 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
     }
     .cut(&src)
     .expect("cut");
-    let got = run(&device, &handles, &pipelines, &span, 16, true, 2, true, 48);
+    let lands = |lands| {
+        run(
+            &device, &handles, &pipelines, &span, 16, true, 2, true, 48, lands,
+        )
+    };
+    let (got, exact) = (lands(Dtype::Bf16), lands(Dtype::F32));
     let want = qwen_reference(&src.data, h as usize, w as usize, 16, 2, 2);
-    assert_eq!(got.pixels.len(), want.len());
-    let worst = got
-        .pixels
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.pixels, &want);
     assert!(worst < 1.0 / 64.0, "qwen pixels differ by {worst}");
+    let worst = testing::worst(&exact.pixels, &want);
+    assert!(worst < 1e-6, "qwen pixels in f32 differ by {worst}");
     let (ids, weights) = qwen_taps((h / 16) as usize, (w / 16) as usize, 2, 48);
     assert_eq!(got.ids, ids, "qwen taps");
-    let worst = got
-        .weights
-        .iter()
-        .zip(&weights)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.weights, &weights);
     assert!(worst < 1e-5, "qwen tap weights differ by {worst}");
 
     // Gemma: 16-pixel patches in 3 x 3 blocks, pixel-major, two axis taps
@@ -301,21 +300,21 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
     }
     .cut(&src)
     .expect("cut");
-    let got = run(
-        &device, &handles, &pipelines, &span, 16, false, 1, false, 10240,
-    );
+    let lands = |lands| {
+        run(
+            &device, &handles, &pipelines, &span, 16, false, 1, false, 10240, lands,
+        )
+    };
+    let (got, exact) = (lands(Dtype::Bf16), lands(Dtype::F32));
     let want: Vec<f32> = span
         .payload
         .iter()
         .map(|&v| 2.0 * (f32::from(v) / 255.0 - 0.5))
         .collect();
-    let worst = got
-        .pixels
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let worst = testing::worst(&got.pixels, &want);
     assert!(worst < 1.0 / 64.0, "gemma pixels differ by {worst}");
+    let worst = testing::worst(&exact.pixels, &want);
+    assert!(worst < 1e-6, "gemma pixels in f32 differ by {worst}");
     let ids: Vec<i32> = span
         .positions
         .as_chunks::<2>()

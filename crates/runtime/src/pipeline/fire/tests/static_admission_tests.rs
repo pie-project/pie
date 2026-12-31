@@ -116,8 +116,6 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
                 completion: crate::engine::WorkItemCompletion::new(instance, 0),
                 process_id: Some(uuid::Uuid::from_u128(1)),
                 pipeline_id: Some(uuid::Uuid::from_u128(u128::from(instance))),
-                prelaunch_copy: None,
-                prelaunch_state_copy: None,
                 frame: None,
                 room_held: None,
                 behind_held: None,
@@ -193,13 +191,22 @@ fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
             words: vec![word],
             reads_kv: false,
             reads_state: false,
+            recordless: false,
+            pageless: false,
+            frames: None,
             embeds: false,
             wide: false,
             outputs: Vec::new(),
             patch: None,
             voxel_rows: Some(1000),
             positions: None,
-            whole: None,
+            positions_less: None,
+            tokens: None,
+            most: None,
+            whole: false,
+            reads_out_whole: false,
+            reaches: Vec::new(),
+            fire_rows: None,
         }],
     };
     let pass = |clips: &[[u32; 3]]| {
@@ -244,13 +251,22 @@ fn a_lane_past_its_position_table_is_refused_by_its_length() {
         words: vec![word],
         reads_kv: true,
         reads_state: false,
+        recordless: false,
+        pageless: false,
+        frames: None,
         embeds: true,
         wide: false,
         outputs: Vec::new(),
         patch: None,
         voxel_rows: None,
         positions,
-        whole: None,
+        positions_less: None,
+        tokens: None,
+        most: None,
+        whole: false,
+        reads_out_whole: false,
+        reaches: Vec::new(),
+        fire_rows: None,
     };
     let classes = poem_ir::LaneClasses {
         mask: 0xff,
@@ -264,7 +280,7 @@ fn a_lane_past_its_position_table_is_refused_by_its_length() {
             lanes: vec![lane],
             ..crate::engine::FireRequest::default()
         };
-        admit_pass_positions(&req, &classes, |at| req.lanes[at].kv.held)
+        admit_pass_positions(&req, &classes, |at| req.lanes[at].kv.held, |_, _| None)
     };
     assert_eq!(pass(2, 0, 1500, Vec::new()), Ok(()));
     assert_eq!(pass(1, 0, 448, Vec::new()), Ok(()));
@@ -313,7 +329,7 @@ fn a_program_s_lanes_are_held_to_the_tables_they_read() {
                 lanes: vec![lane],
                 ..crate::engine::FireRequest::default()
             };
-            admit_pass_positions(&req, &classes, |_| 0)
+            admit_pass_positions(&req, &classes, |_| 0, |_, _| None)
         };
         assert_eq!(pass(tabled, rows), Ok(()), "{stem}");
         assert_eq!(pass(free, rows.max(511) + 1), Ok(()), "{stem}");
@@ -323,5 +339,82 @@ fn a_program_s_lanes_are_held_to_the_tables_they_read() {
                 && refused.contains(&format!("past the {rows} its model has positions for")),
             "{refused}"
         );
+        // (FLUX's T5 reads no table: its program states the most it reads)
+        if stem == "flux" {
+            let refused = pass(free, 513).expect_err(stem);
+            assert!(
+                refused.contains("past the 512 its model reads"),
+                "{refused}"
+            );
+        }
     }
+}
+
+/// A drafting lane reads out every row it brings, where its draft head reads
+/// a row's position and slot beside the row read out; one that drafts
+/// nothing reads out what it likes.
+#[test]
+fn a_drafting_lane_reading_out_its_last_row_alone_is_refused() {
+    use crate::engine::fire::lane_of;
+    use ::engine::Readout;
+    use poem_compiler::{Budget, Budgets, DeviceProfile, compile_axes};
+    let source = poem::star::Source::dir(poem_compiler::catalog::models_dir());
+    let args = poem::Args::parse(["size=d0p8b", "drafter=mtp"]).expect("the arguments parse");
+    let program =
+        poem::star::Program::open_with_args(&source, "qwen35.poem", &args).expect("it opens");
+    let knobs = poem::star::Knobs {
+        parts: Some(["mtp".to_string()].into()),
+        ..poem::star::Knobs::default()
+    };
+    let trace = program
+        .trace("qwen35", poem_ir::Platform::Cuda, &knobs)
+        .expect("it traces");
+    let budgets = Budgets::of(Budget::new(4, 64));
+    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+    let classes = poem_exec::feeds::lane_classes(&trace, &compiled, &[]);
+    let pass = |drafts: bool, readout: Readout| {
+        let mut lane = lane_of(0, vec![0; 3], 0, Vec::new());
+        let request = poem_ir::Request::new(3, false).drafting(drafts);
+        lane.lane.word = trace.facts.word(&request);
+        lane.lane.readout = readout;
+        let req = crate::engine::FireRequest {
+            lanes: vec![lane],
+            ..crate::engine::FireRequest::default()
+        };
+        admit_pass_readouts(&req, &classes)
+    };
+    assert_eq!(pass(false, Readout::Last), Ok(()));
+    assert_eq!(pass(true, Readout::Rows(vec![0, 1, 2])), Ok(()));
+    assert_eq!(
+        pass(true, Readout::Last).unwrap_err(),
+        "pipeline: lane 0 drafts after each of its 3 rows and reads out 1; read out every row \
+         of a pass that drafts"
+    );
+}
+
+/// A pass that reads its drafts is never cut, and its rows are its tokens'
+/// all the same, so a later prompt finds them; one that reads its scores is
+/// neither.
+#[test]
+fn a_drafting_pass_s_rows_are_named_by_its_tokens() {
+    use poem_ir::Builtin;
+    let decl = |readout: bool| poem_ir::OutputDecl {
+        name: "out".into(),
+        axis: poem_ir::InputAxis::Row,
+        width: 4,
+        dtype: poem_ir::Dtype::I32,
+        layers: 0,
+        readout,
+        tail: 0,
+        planes: Vec::new(),
+    };
+    assert_eq!(Switched::reads(&decl(true), &[]), (false, false));
+    assert_eq!(
+        Switched::reads(&decl(true), &[Builtin::Drafts]),
+        (true, false)
+    );
+    assert_eq!(
+        Switched::reads(&decl(false), &[Builtin::Scores]),
+        (true, true)
+    );
 }

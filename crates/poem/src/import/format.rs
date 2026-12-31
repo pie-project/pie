@@ -107,7 +107,8 @@ pub enum Key {
     /// pipeline's per-component configurations under their prefix), read in a
     /// GGUF at the key its header states the same under ([`GGUF_KEYS`]); else
     /// into what else a snapshot states (`generation_config.eos_token_id`,
-    /// `chat_template`), or a container attribute's own name.
+    /// `preprocessor_config.size`, `chat_template`), or a container
+    /// attribute's own name.
     Config(String),
     /// A top-level attribute of the container (a GGUF metadata key).
     Attribute(String),
@@ -174,7 +175,11 @@ impl Stated {
                 (Nothing, Nothing) => false,
                 (Nothing, _) | (_, Nothing) => true,
                 (Wording { has, lacks }, Wording { has: h, lacks: l }) => {
-                    has.iter().any(|w| l.contains(w)) || h.iter().any(|w| lacks.contains(w))
+                    // (a word lacked is lacked within a longer one held)
+                    let within = |has: &[String], lacks: &[String]| {
+                        (has.iter()).any(|w| lacks.iter().any(|l| w.contains(l.as_str())))
+                    };
+                    within(has, l) || within(h, lacks)
                 }
                 _ => false,
             }

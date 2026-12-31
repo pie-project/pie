@@ -258,9 +258,9 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
             repack_spec(&ty, *layout, to)?;
             Ok(to.clone())
         }
-        Expr::Cast { src, to, .. } => {
+        Expr::Cast { src, to, chunks } => {
             let ty = infer(src, scope)?;
-            infer_cast(&ty, to)
+            infer_cast(&ty, to, *chunks)
         }
         Expr::Unary { src, op } => {
             let ty = infer(src, scope)?;
@@ -384,12 +384,41 @@ fn shard_range(
     )
 }
 
+/// What `expr`, one of [`changes_nothing`]'s, reads.
+fn operand_of(expr: Expr) -> Expr {
+    match expr {
+        Expr::Slice { src, .. } | Expr::Cast { src, .. } | Expr::Scale { src, .. } => *src,
+        Expr::Concat { mut parts, .. } => parts.remove(0),
+        expr => expr,
+    }
+}
+
+/// Whether `expr` is the tensor it reads: a slice over a whole axis, a cast to
+/// the encoding it has, a concat of one part, a scale by one. An importer
+/// writes one where a release stores what its program holds, as another does
+/// not. (A reshape to the shape a tensor has: [`specialize`].)
+fn changes_nothing(expr: &Expr, scope: &mut Scope<'_>) -> Result<bool, Error> {
+    let one = 1.0f32.to_bits();
+    Ok(match expr {
+        Expr::Slice { src, .. } | Expr::Cast { src, .. } => {
+            let ty = infer(src, scope)?;
+            infer(expr, scope)? == ty
+        }
+        Expr::Concat { parts, .. } if parts.len() == 1 => infer(expr, scope).map(|_| true)?,
+        Expr::Scale {
+            factor: ScaleFactor::Uniform(bits),
+            ..
+        } if *bits == one => infer(expr, scope).map(|_| true)?,
+        _ => false,
+    })
+}
+
 fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
     if let Expr::Transmute { src, to } = expr {
         let src = specialize(*src, scope)?;
         let ty = infer(&src, scope)?;
         let to = infer_transmute(&ty, &to, &src)?;
-        return Ok(src.transmute(to));
+        return Ok(if to == ty { src } else { src.transmute(to) });
     }
     if let Expr::SrcIndexed(template) = &expr {
         let index = scope.instance("SrcIndexed")?;
@@ -443,7 +472,12 @@ fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
         replicas,
     } = expr
     else {
-        return expr.map_children(|src| specialize(src, scope));
+        let expr = expr.map_children(|src| specialize(src, scope))?;
+        return if changes_nothing(&expr, scope)? {
+            Ok(operand_of(expr))
+        } else {
+            Ok(expr)
+        };
     };
     let src = specialize(*src, scope)?;
     let partition = scope.partition.grouped(replicas)?;
@@ -529,19 +563,10 @@ fn narrowed(ty: &TensorType, index: usize, len: i64) -> TensorType {
     }
 }
 
-fn denotes_its_operand(node: &str, how: &str) -> Error {
-    Error::Contract(format!(
-        "{node} {how}, so it denotes its operand; say the operand instead"
-    ))
-}
-
 fn infer_slice(ty: &TensorType, axis: Axis, start: i64, len: i64) -> Result<TensorType, Error> {
     let index = selected_axis(ty, axis, start, len, 1, "Slice")?;
     if start == 0 && len == ty.shape[index] {
-        return Err(denotes_its_operand(
-            "Slice",
-            &format!("covers the whole of axis {index}"),
-        ));
+        return Ok(ty.clone());
     }
     if let Some(group) = block_granularity(ty, index)
         && (start % group != 0 || len % group != 0)
@@ -623,10 +648,10 @@ fn infer_concat(axis: Axis, parts: &[TensorType]) -> Result<TensorType, Error> {
             "Concat needs at least one part".to_string(),
         ));
     };
-    if tail.is_empty() {
-        return Err(denotes_its_operand("Concat", "has one part"));
-    }
     let index = axis_index(axis, head.rank(), "Concat")?;
+    if tail.is_empty() {
+        return Ok(head.clone());
+    }
     let mut total = head.shape[index];
     for (offset, part) in tail.iter().enumerate() {
         if part.rank() != head.rank() {
@@ -729,10 +754,7 @@ fn infer_transmute(ty: &TensorType, to: &TensorType, src: &Expr) -> Result<Tenso
         )));
     }
     if resolved == *ty {
-        return Err(denotes_its_operand(
-            "Transmute",
-            "renames its operand to the type it already has",
-        ));
+        return Ok(resolved);
     }
     if element_bits(&ty.encoding) != element_bits(&to.encoding)
         && !matches!(src, Expr::Src(_) | Expr::Out(_))
@@ -1060,12 +1082,17 @@ fn dim_u32(value: i64, what: &str) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::Contract(format!("{what} {value} does not fit in u32")))
 }
 
-fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
+fn infer_cast(ty: &TensorType, to: &Encoding, chunks: u32) -> Result<TensorType, Error> {
     if *to == ty.encoding {
-        return Err(denotes_its_operand(
-            "Cast",
-            &format!("re-encodes its operand as the {to:?} it already is"),
-        ));
+        // (codes kept as they are are read under no factors: stating how those
+        // lie is a mistake)
+        if chunks != 0 {
+            return Err(Error::Contract(format!(
+                "Cast reads the factors of {chunks} chunks and leaves its operand the {to:?} it \
+                 already is, unscaled"
+            )));
+        }
+        return Ok(ty.clone());
     }
     match (&ty.encoding, to) {
         (Encoding::Quant(from), Encoding::Quant(into))
@@ -1089,12 +1116,14 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
                 )));
             }
         }
-        (Encoding::Quant(from), Encoding::Quant(into)) if from.splits_to(into) => {
+        (Encoding::Quant(from), Encoding::Quant(into))
+            if from.splits_to(into) || from.widens_to(into) =>
+        {
             let group = i64::from(into.normalized_group_size());
             let width = ty.shape.last().copied().unwrap_or(0);
             if group <= 0 || width % group != 0 {
                 return Err(Error::Contract(format!(
-                    "Cast splits {:?} as {:?} along rows of {width}, which is not a \
+                    "Cast lands {:?} as {:?} along rows of {width}, which is not a \
                      whole number of {group}-weight blocks",
                     from.scheme, into.scheme
                 )));
@@ -1156,9 +1185,6 @@ fn infer_scale(ty: TensorType, factor_bits: u32) -> Result<TensorType, Error> {
              reads as; state the constant the contract meant"
                 .to_string(),
         ));
-    }
-    if factor == 1.0 {
-        return Err(denotes_its_operand("Scale", "multiplies by one"));
     }
     Ok(ty)
 }
@@ -1436,6 +1462,51 @@ mod tests {
                 share(1, rank, 4).unwrap(),
                 Expr::src("k").slice(0, i64::from(rank) * 128, 128),
             );
+        }
+    }
+
+    /// What leaves a tensor as it is is that tensor, alone and within a read; an
+    /// importer need not know which release stores it so.
+    #[test]
+    fn what_changes_nothing_is_the_tensor() {
+        let read = |expr| Resolver::new(&OneTensor, Partition::WHOLE).specialize(expr, "k");
+        let k = || Expr::src("k");
+        let bf16 = || Encoding::Raw(DType::Bf16);
+        let to = |shape| TensorType::new(shape, bf16());
+        for (same, other) in [
+            (
+                k().transmute(to(vec![512, 64])),
+                k().transmute(to(vec![64, 512])),
+            ),
+            (
+                k().transmute(to(vec![-1, 64])),
+                k().transmute(to(vec![128, 256])),
+            ),
+            (k().slice(1, 0, 64), k().slice(1, 0, 32)),
+            (k().cast(bf16()), k().cast(Encoding::Raw(DType::F32))),
+            (Expr::concat(0, vec![k()]), Expr::concat(0, vec![k(), k()])),
+            (k().scale(1.0), k().scale(0.5)),
+        ] {
+            assert_eq!(read(same.clone()).unwrap(), k(), "{same:?}");
+            let part = read(same.clone().slice(0, 0, 8)).unwrap();
+            assert_eq!(part, k().slice(0, 0, 8), "{same:?}");
+            assert_eq!(read(other.clone()).unwrap(), other);
+        }
+        // What only looks so is a mistake still: another size, an axis it has
+        // not, the zero an unset factor is, factors the codes never meet.
+        let chunked = Expr::Cast {
+            src: Box::new(k()),
+            to: bf16(),
+            chunks: 2,
+        };
+        for wrong in [
+            k().transmute(to(vec![512, 65])),
+            Expr::concat(2, vec![k()]),
+            k().scale(0.0),
+            chunked,
+        ] {
+            let read = Resolver::new(&OneTensor, Partition::WHOLE).infer(&wrong, "k");
+            assert!(read.is_err(), "{wrong:?}");
         }
     }
 

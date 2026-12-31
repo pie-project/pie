@@ -6,6 +6,7 @@
 //! (FOLLOWUPS F65). Skipped without a PJRT plugin.
 
 use crate::common_llm::{Model, Refs, Seq, tokens};
+use poem_compiler::testing;
 
 const PROMPT: usize = 24;
 const LANES: u32 = 4;
@@ -13,7 +14,7 @@ const STEPS: u32 = 4;
 /// The u4g64 deployments, cut to two layers: gpt-oss's head is 45 groups
 /// of a 201088 vocabulary (where the miscompile bit), qwen3's 64 groups.
 const DEPLOYMENTS: [&str; 2] = [
-    "gpt_oss(experts=16,layers=5,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4",
+    "gpt_oss(experts=16,layers=5,size=20b)-u4g64-mxfp4-kv-bf16@experts=mxfp4",
     "qwen3(size=8b)-u4g64-kv-bf16",
 ];
 
@@ -60,11 +61,7 @@ fn answers_alone(name: &str) {
         for l in 0..LANES as usize {
             let lane = alone[l].lane(&model, &mut refs, vec![token(l)]);
             let by_itself = model.fire(vec![lane]);
-            let apart = by_itself[0]
-                .iter()
-                .zip(&together[l])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let apart = testing::worst(&by_itself[0], &together[l]);
             worst = worst.max(apart);
             assert!(
                 agrees(&by_itself[0], &together[l]),

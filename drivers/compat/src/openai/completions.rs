@@ -148,8 +148,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
     }
     if let Some(enabled) = body.speculative {
         req.sampling.speculative = enabled;
-        // Asked for outright, it holds above temperature zero too.
-        req.sampling.speculative_sampled = enabled;
+        req.sampling.speculative_asked = enabled;
     }
     if let Some(p) = body.top_p {
         req.sampling.top_p = Some(p);
@@ -191,6 +190,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         prompt_logprobs,
         prompt,
         include_thoughts: false,
+        unheard: false,
     };
     Ok(req)
 }

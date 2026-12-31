@@ -91,9 +91,33 @@ impl ChatProtocol {
         }
     }
 
+    /// The model `incoming` names.
+    #[must_use]
+    pub fn asked<'a>(&'a self, incoming: &'a Incoming) -> Option<&'a str> {
+        match self {
+            Self::Gemini { model, .. } => Some(model),
+            _ => incoming.body.get("model")?.as_str(),
+        }
+    }
+
+    /// What the request names is not here: a 404 in this protocol's error
+    /// shape.
+    pub fn not_found(&self, message: impl Into<String>) -> ApiError {
+        match self {
+            Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {
+                ApiError::openai_no_model(message)
+            }
+            Self::Anthropic => ApiError::new(
+                404,
+                serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message.into()}}),
+            ),
+            Self::Gemini { .. } => ApiError::gemini(404, "NOT_FOUND", message),
+        }
+    }
+
     /// A failure of the server's own (the host's, a model's load) in this
     /// protocol's error shape: overloaded where the host had no room just
-    /// now ([`crate::error::shortage`]).
+    /// now ([`crate::error::again`]).
     pub fn server(&self, message: impl Into<String>) -> ApiError {
         match self {
             Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {

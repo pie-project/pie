@@ -6,18 +6,18 @@
 // row. A thread a (channel, request), walking the request's rows.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::attn {
 
 template <class T>
-__global__ void block_dyn_conv(const T* __restrict__ x, const i32* __restrict__ indptr,
-                               const T* __restrict__ coeff, const T* __restrict__ base,
-                               T* __restrict__ y, int channels, int side, int taps, int group,
-                               const u32* __restrict__ win) {
+__device__ __forceinline__ void block_dyn_conv_rows(
+    Live live, const T* __restrict__ x, const i32* __restrict__ indptr, const T* __restrict__ coeff,
+    const T* __restrict__ base, T* __restrict__ y, int channels, int side, int taps, int group) {
     const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int r = static_cast<int>(blockIdx.y);
     if (c >= channels) return;
-    if (win != nullptr && blockIdx.y >= win[2]) return;
+    if (live.past_lane(blockIdx.y)) return;
     const int begin = indptr[r];
     const int span = indptr[r + 1] - begin;
 
@@ -35,6 +35,14 @@ __global__ void block_dyn_conv(const T* __restrict__ x, const i32* __restrict__ 
         }
         y[row * channels + c] = from_f32<T>(acc);
     }
+}
+
+template <class T>
+__global__ void block_dyn_conv(const T* __restrict__ x, const i32* __restrict__ indptr,
+                               const T* __restrict__ coeff, const T* __restrict__ base,
+                               T* __restrict__ y, int channels, int side, int taps, int group,
+                               FireWindow win) {
+    windowed<&block_dyn_conv_rows<T>>(win, x, indptr, coeff, base, y, channels, side, taps, group);
 }
 
 }  // namespace pie::attn

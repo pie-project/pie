@@ -47,6 +47,9 @@ struct RacePool {
     held_fires: HeldFires,
     /// `PoolPort::others_chunks_most`, as a test sets it.
     others: parking_lot::Mutex<HashMap<ProcessId, u32>>,
+    /// The device pages a process's own channels hold, which `total` is net
+    /// of (`PoolPort::guest_fixed_pages_of`).
+    channels: parking_lot::Mutex<HashMap<ProcessId, u64>>,
 }
 
 type HeldFires = Arc<parking_lot::Mutex<HashMap<ProcessId, Vec<Box<dyn std::any::Any + Send>>>>>;
@@ -65,6 +68,7 @@ impl RacePool {
             signal: parking_lot::Mutex::new(None),
             held_fires: HeldFires::default(),
             others: parking_lot::Mutex::default(),
+            channels: parking_lot::Mutex::default(),
         }
     }
 
@@ -94,6 +98,9 @@ impl RacePool {
 impl PoolPort for RacePool {
     fn others_chunks_most(&self, pid: ProcessId) -> u32 {
         self.others.lock().get(&pid).copied().unwrap_or(u32::MAX)
+    }
+    fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
+        self.channels.lock().get(&pid).copied()
     }
     fn give_back_held(
         &self,
@@ -288,6 +295,32 @@ fn a_head_short_of_state_beside_free_pages_is_funded_by_eviction() {
     );
     assert_eq!(victims.members.len(), 1);
     assert_eq!(victims.members[0].pid, younger);
+}
+
+/// A pool of eight pages beside the four a prompt's own channels hold: an ask
+/// of ten fits once its passes ahead have given those back, and waits for
+/// them; one of thirteen fits no pool it could have, and is told so.
+#[test]
+fn an_ask_its_own_channels_stand_in_the_way_of_is_not_hopeless() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
+    for (kv_pages, channels, hopeless) in [(10, 4, false), (13, 4, true), (10, 0, true)] {
+        let pool = Arc::new(RacePool::new(8));
+        let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
+        let pid = ProcessId::new_v4();
+        planner.register(pid);
+        planner.note_admitted(pid);
+        pool.channels.lock().insert(pid, channels);
+        let ask = allocation(Demand {
+            kv_pages,
+            rs: RsUnits::default(),
+        });
+        let key = planner.with_inner(|inner| inner.enqueue(pid, ask));
+        assert_eq!(
+            planner.check_hog(key, pid),
+            hopeless,
+            "{kv_pages} beside {channels}"
+        );
+    }
 }
 
 /// A dry pool of eight pages, an older lane's growth and a younger prompt
@@ -1593,6 +1626,7 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
                 need: 9,
                 total: 8,
                 runs: Some((3, 3)),
+                ..
             },
         ) => {
             assert!(
@@ -1711,6 +1745,45 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
         said.contains("its wait for room ended: [never_fits] device memory can never hold"),
         "{said}"
     );
+    // A guest is told it from its code on, however its bind is worded.
+    let worded = |said: &str| crate::planner::told(format!("pipeline: register+bind: {said}"));
+    let past = "[never_fits] device memory can never hold";
+    assert!(worded(&said).starts_with(past), "{}", worded(&said));
+    assert_eq!(
+        worded("no such port"),
+        "pipeline: register+bind: no such port"
+    );
+    // A step past what the device gives one is no wait either: the engine's
+    // refusal of the served bind, whatever it is said under, at the first try.
+    let tries = std::cell::Cell::new(0);
+    let never = crate::store::roles::bind_when_resident::<(), String, _, _, _, _, _, _>(
+        pid,
+        || {
+            tries.set(tries.get() + 1);
+            let past = ::engine::Error::step_past(2 << 30, 1 << 30);
+            async { Err(anyhow::Error::new(past).context("register+bind")) }
+        },
+        || async { Ok(()) },
+        |_, _| async { Err("every segment is committed".to_string()) },
+        || None,
+        |_, _, _| false,
+        |_, _, _| async { Ok(BindRoomWait::IdleOut) },
+        |_, _, _| false,
+        |_, _, _| async { Ok(BindRoomWait::Served) },
+        || {},
+        |_| {},
+        || async {},
+    )
+    .now_or_never()
+    .expect("refused at once, no wait")
+    .expect_err("2 GiB in a piece of 1");
+    let said = format!("{never:#}");
+    assert!(
+        said.starts_with("[never_fits] ") && said.contains("2147483648 bytes"),
+        "{said}"
+    );
+    assert_eq!(worded(&said), said);
+    assert_eq!(tries.get(), 1);
     let starved = PlannerError::Starved {
         need: 3,
         free: 0,

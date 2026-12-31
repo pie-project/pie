@@ -28,6 +28,9 @@ struct Params {
     uint padded;
     uint width;
     uint x_pitch;
+    // The sort's first route, or the gather's first activation row, in the
+    // plane bound whole.
+    uint first;
 };
 
 #if defined(PIE_ROUTE_SORT)
@@ -57,7 +60,7 @@ void main(uint3 local : SV_GroupThreadID) {
     GroupMemoryBarrierWithGroupSync();
 
     for (uint i = lid; i < PIE_FIRE(n); i += nthreads) {
-        int e = expert_ids[i];
+        int e = expert_ids[PIE_FIRE(first) + i];
         if (e >= 0 && uint(e) < E) {
             counts[uint(e)].add(1u);
         }
@@ -78,7 +81,7 @@ void main(uint3 local : SV_GroupThreadID) {
     GroupMemoryBarrierWithGroupSync();
 
     for (uint i = lid; i < PIE_FIRE(n); i += nthreads) {
-        int e = expert_ids[i];
+        int e = expert_ids[PIE_FIRE(first) + i];
         if (e < 0 || uint(e) >= E) continue;
         uint previous = counts[uint(e)].add(1u);
         uint at = base[uint(e)] + previous;
@@ -119,7 +122,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     }
     uint k = max(params.experts_per_token, 1u);
     uint pitch = params.x_pitch != 0u ? params.x_pitch : params.width;
-    uint src = (uint(sel) / k) * pitch + c;
+    uint src = (PIE_FIRE(first) + uint(sel) / k) * pitch + c;
     out_[word] = f32_to_bf16(bf16_at(x, src)) | (f32_to_bf16(bf16_at(x, src + 1u)) << 16);
 }
 #else
@@ -131,7 +134,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     int sel = perm[r];
     uint k = params.experts_per_token < 1u ? 1u : params.experts_per_token;
     uint pitch = params.x_pitch != 0u ? params.x_pitch : params.width;
-    out_[r * params.width + c] = sel < 0 ? uint16_t(0u) : x[(uint(sel) / k) * pitch + c];
+    out_[r * params.width + c] = sel < 0 ? uint16_t(0u) : x[(PIE_FIRE(first) + uint(sel) / k) * pitch + c];
 }
 #endif
 
@@ -140,7 +143,10 @@ void main(uint3 thread : SV_DispatchThreadID) {
 struct Scatter {
     uint n;
     uint width;
-    uint zero;
+    // Set where a route with no place keeps its row, another pass's.
+    uint keeps;
+    // The first of the launch's rows in `y`, bound whole.
+    uint first;
 };
 
 #if defined(PIE_WGSL)
@@ -164,7 +170,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if (r >= PIE_FIRE(n)) return;
     uint c2 = word - r * half_width;
     int at = inv[r];
-    y[word] = at < 0 ? 0u : sorted[uint(at) * half_width + c2];
+    if (at < 0 && params.keeps != 0u) return;
+    y[PIE_FIRE(first) * half_width + word] = at < 0 ? 0u : sorted[uint(at) * half_width + c2];
 }
 #else
 [numthreads(256, 1, 1)]
@@ -173,7 +180,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uint r = thread.y;
     if (c >= params.width || r >= PIE_FIRE(n)) return;
     int at = inv[r];
-    y[r * params.width + c] = at < 0 ? uint16_t(0u) : sorted[uint(at) * params.width + c];
+    if (at < 0 && params.keeps != 0u) return;
+    y[(PIE_FIRE(first) + r) * params.width + c] = at < 0 ? uint16_t(0u) : sorted[uint(at) * params.width + c];
 }
 #endif
 

@@ -463,7 +463,7 @@ pub fn prefill_graph_float_bytes(
         window_left: window.map(|w| w - 1),
         ctas_per_sm: toggles.prefill_ctas_per_sm,
     };
-    Ok(sched_prefill::plan(OP, &req, device, usize::MAX, usize::MAX)?.float_bytes)
+    sched_prefill::float_bytes(OP, &req, device)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,6 +514,9 @@ pub fn upload(ctx: &Ctx, op: &'static str, bytes: &[u8], int_ptr: u64) -> Result
     }
     #[cfg(feature = "rocm")]
     {
+        if crate::kernels_cuda::jit::device::cardless() {
+            return Ok(());
+        }
         // The plan's bytes are the caller's, dropped when its run ends: a
         // copy from them may run after that, since HIP stages a pageable
         // source only as it reaches it. A pinned slot of the stream's ring
@@ -710,10 +713,8 @@ mod pinned {
                 }
             };
             if queued && ring.slots.len() >= MOST {
-                // SAFETY: an event this ring created.
-                check(op, "hipEventSynchronize", unsafe {
-                    rt::hipEventSynchronize(ring.slots[at].read)
-                })?;
+                crate::device::silence::event(ring.slots[at].read.cast())
+                    .map_err(|why| refuse(op, format!("{why} staging the plan")))?;
             } else if queued || ring.slots.len() <= at {
                 let mut read: rt::Event = core::ptr::null_mut();
                 // SAFETY: an out-pointer for a new event.
@@ -779,7 +780,7 @@ mod pinned {
             // SAFETY: the slot's own event, recorded only on `stream`, which
             // is live until its caller destroys it after this returns.
             unsafe {
-                let _ = rt::hipEventSynchronize(slot.read);
+                let _ = crate::device::silence::event(slot.read.cast());
                 let _ = rt::hipEventDestroy(slot.read);
                 if !slot.host.is_null() {
                     // The slot's last copy ran (the event above).

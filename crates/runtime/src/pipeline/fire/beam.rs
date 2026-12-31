@@ -50,7 +50,7 @@ pub(super) async fn acquire_grant<C: FireContext>(
     let acquired = crate::inferlet::process::said(
         "plan: the planner's grant",
         pid,
-        planner.acquire(pid, pipeline_id, demand),
+        acquire_as_fires_settle(&planner, pid, pipeline_id, demand),
     )
     .await;
     // A request the planner dropped while its process is still its own
@@ -70,6 +70,27 @@ pub(super) async fn acquire_grant<C: FireContext>(
         }
         crate::planner::Acquired::Requote => Ok(None),
     }
+}
+
+/// The planner's grant of `demand`, which `pid` waits for while the fires it
+/// has submitted land and settle: nothing else settles them while its guest
+/// is in this call, and what sets let go behind them comes back only then. A
+/// pipeline the guest ran ahead on and closed is among them: left as it was,
+/// its passes held what the wait was for until the process ended.
+pub(super) async fn acquire_as_fires_settle(
+    planner: &std::sync::Arc<crate::planner::ResidencyPlanner>,
+    pid: uuid::Uuid,
+    pipeline_id: uuid::Uuid,
+    demand: crate::planner::Demand,
+) -> Result<crate::planner::Acquired, crate::planner::PlannerError> {
+    let mut granted = std::pin::pin!(planner.acquire(pid, pipeline_id, demand));
+    tokio::select! {
+        biased;
+        granted = &mut granted => return granted,
+        // (it waits between fires, never with one half settled)
+        () = super::settle_process_fires(pid) => {}
+    }
+    granted.await
 }
 
 /// A beam search's finish of kv set `ws` from page `f0` by `order`
@@ -235,9 +256,7 @@ pub(super) async fn settle_and_wait_resident<C: FireContext>(ctx: &mut C) -> Res
     let Some(planner) = crate::planner::planner_of(ctx.process_id()) else {
         return Err("pipeline: KV working set is suspend-fenced".to_string());
     };
-    ctx.settle_pipeline_tail()
-        .await
-        .map_err(|error| format!("pipeline: settle for eviction: {error:#}"))?;
+    crate::inferlet::process::gate::settle_while_put_out(&planner, ctx.process_id()).await;
     crate::inferlet::process::said(
         "plan: resident again",
         ctx.process_id(),

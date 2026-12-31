@@ -1,6 +1,7 @@
 #include "prim/bf16.slang"
 #include "prim/clip.slang"
 #include "prim/params.slang"
+#include "prim/pool.slang"
 
 // The convolution of `conv/conv3d.slang` as a register-tiled GEMM over
 // `taps * c_in`: a workgroup of 256 lanes a tile of `BM` output rows by `BN`
@@ -33,6 +34,13 @@
 [[vk::binding(3)]] StructuredBuffer<float> bias;
 [[vk::binding(4)]] RWStructuredBuffer<uint> o;
 [[vk::binding(5)]] StructuredBuffer<int> o_grid;
+#if defined(PIE_CACHED)
+[[vk::binding(6)]] StructuredBuffer<int> slots;
+PIE_POOL_SEGMENTS(StructuredBuffer, uint, 7)
+#define PARAMS_AT 11
+#else
+#define PARAMS_AT 6
+#endif
 
 struct Params {
     int c_in;
@@ -59,8 +67,30 @@ struct Params {
     int dt;
     int dh;
     int dw;
+    // The first element of the window's in each plane, bound whole.
+    uint x0;
+    uint grid0;
+    uint o0;
+    uint o_grid0;
+#if defined(PIE_CACHED)
+    uint seg_words;
+    uint state_origin;
+    uint slot_stride;
+    uint pieces;
+    uint piece_first;
+    uint piece_atoms;
+    // The voxels a record holds.
+    int held;
+    // The window's first clip in `slots`, bound whole.
+    uint kept_row;
+#endif
 };
-PIE_PARAMS_FIRED(6, Params, params);
+PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
+#if defined(PIE_CACHED)
+PIE_POOL_READ(uint, params.seg_words)
+PIE_STATE_PIECES
+#include "prim/frames.slang"
+#endif
 
 // A step's operands as scalars, four a float4: a lane writing one component
 // of a shared vector would race its neighbours on WGSL, which lowers it to a
@@ -85,6 +115,8 @@ int past_edge(int at, int n, int reflect) {
     return clamp(at, 0, n - 1);
 }
 
+// The input row a tap reads, -1 for a padded one, or `-2 - at` for voxel
+// `at` of the clip's kept frames (`PIE_CACHED`, as `conv/conv3d.slang`).
 int tap_row(int4 box, int4 at, int it, int ih, int iw) {
     int hi = at.y + ih * params.dh;
     int wi = at.z + iw * params.dw;
@@ -107,10 +139,14 @@ int tap_row(int4 box, int4 at, int it, int ih, int iw) {
     }
     int ti = at.x + it * params.dt;
     if (ti < 0) {
+#if defined(PIE_CACHED)
+        return -2 - (((ti + params.pt) * box.y + hi) * box.z + wi);
+#else
         if (((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
         ti = past_edge(ti, box.x, params.reflect & 1);
+#endif
     }
     if (ti >= box.x) {
         if (params.causal != 0 || ((params.replicate | params.reflect) & 1) == 0) {
@@ -140,9 +176,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (row < PIE_FIRE(rows_out)) {
             Clip og;
             int fire_row = row + PIE_FIRE(o_base);
-            int l = clip_of(o_grid, PIE_FIRE(clips), fire_row, og);
+            int l = clip_from(o_grid, int(PIE_FIRE(o_grid0) / 4u), PIE_FIRE(clips), fire_row, og);
             if (l >= 0) {
-                Clip in_ = clip_at(grid, l);
+                Clip in_ = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
                 in_.off -= PIE_FIRE(x_base);
                 Voxel v = unravel(og, fire_row - og.off);
                 at = int4(v.t * params.st - params.pt, v.h * params.sh - params.ph, v.w * params.sw - params.pw, l);
@@ -189,11 +225,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             uint r = e / 2u;
             uint half_ = e % 2u;
             int from = src[r];
-            uint base = uint(from) * x_words + uint(c0) / 2u + half_ * 4u;
+            uint base = PIE_FIRE(x0) / 2u + uint(from) * x_words + uint(c0) / 2u + half_ * 4u;
             uint at = r / 4u;
             uint lane = r % 4u;
+#if defined(PIE_CACHED)
+            bool kept = from < -1 && kept_holds(uint(corner[r].w), uint(-2 - from));
+            if (kept) {
+                base = kept_word(uint(corner[r].w), uint(-2 - from), uint(params.c_in), uint(c0)) + half_ * 4u;
+            }
+#endif
             [ForceUnroll] for (uint q = 0u; q < 4u; q++) {
                 uint word = 0u;
+#if defined(PIE_CACHED)
+                if (kept) {
+                    word = pie_pool_get(base + q);
+                }
+#endif
                 if (from >= 0) {
                     word = x[base + q];
                 }
@@ -254,7 +301,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             if (params.has_bias != 0u) {
                 sum += float2(bias[col], bias[col + 1]);
             }
-            o[(uint(row) * uint(params.c_out) + uint(col)) >> 1] = pack_bf16(sum.x, sum.y);
+            o[(PIE_FIRE(o0) + uint(row) * uint(params.c_out) + uint(col)) >> 1] = pack_bf16(sum.x, sum.y);
         }
     }
 }
@@ -262,3 +309,6 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate conv_conv3d_tiled_bf16
 // pie:instantiate conv_conv3d_tiled_bm_256_bf16 RM=8 CN=8 PIE_TARGET=spirv
 // pie:instantiate conv_conv3d_tiled_bm_256_bn_32_bf16 RM=8 BN=32 CN=4 PIE_TARGET=spirv
+// pie:instantiate conv_conv3d_tiled_cached_bf16 PIE_CACHED=1
+// pie:instantiate conv_conv3d_tiled_cached_bm_256_bf16 PIE_CACHED=1 RM=8 CN=8 PIE_TARGET=spirv
+// pie:instantiate conv_conv3d_tiled_cached_bm_256_bn_32_bf16 PIE_CACHED=1 RM=8 BN=32 CN=4 PIE_TARGET=spirv

@@ -1,31 +1,28 @@
-load("./codec.poem", "notes_leaf")
+load("./codec.poem", "notes_leaf", weights_from = "read_from")
 
-# An importer's reads, staged: `reads(b)` is a handle whose methods read as
-# `b`'s own do where weights are read, and only note each weight's tensors
-# where the reads are probed (`b.reads_weights` False), as the readers of
-# `./codec.poem` do. Its methods are `read`, `read_expr`, `read_over`, `push`
-# and `extend`; a call whose tensors its arguments do not name names them (`names = ...`),
-# and `w`, the weight they land, where it is no `tensor`'s. `note(w, names)`
-# notes a weight's tensors where the reads are probed, and tells whether they
-# are: a reader that reads nothing then returns.
+# An importer's reads by one handle: `reads(b)`'s methods are `read`,
+# `read_expr`, `read_over`, `push` and `extend`, which read as `b`'s own do, and
+# `read_from`, as `./codec.poem`'s does. A call whose tensors its arguments do
+# not name names them (`names = ...`), and `w`, the weight they land, where it
+# is no `tensor`'s.
 def reads(b):
     probing = not b.reads_weights
 
-    def note(w, names):
+    def note(w, names, expr = None):
         if probing and w != None and names != None:
-            notes_leaf(b, w, names)
+            notes_leaf(b, w, names, expr)
         return probing
 
     def read(w, name):
-        if not note(w, name):
+        if not note(w, name, lambda: src(name)):
             b.read(w, name)
 
     def read_expr(w, expr, names = None):
-        if not note(w, names):
+        if not note(w, names, lambda: expr):
             b.read_expr(w, expr)
 
     def read_over(w, name, over):
-        if not note(w, name):
+        if not note(w, name, lambda: over(src(name))):
             b.read_over(w, name, over)
 
     def push(t, w = None, names = None):
@@ -36,14 +33,30 @@ def reads(b):
         if not note(w, names):
             b.extend(ts)
 
+    def read_from(pairs, read, held = None):
+        weights_from(b, pairs, read, held = held)
+
     return struct(
-        probing = probing,
-        note = note,
+        read_from = read_from,
         read = read,
         read_expr = read_expr,
         read_over = read_over,
         push = push,
         extend = extend,
+    )
+
+def renamed(reads, held):
+    """`reads` (`reads(b)`) of a checkpoint that holds the tensor called `name`
+    as `held(name)`: a release published under names of two kinds. An
+    expression names what it reads itself."""
+    to = lambda names: [held(n) for n in names] if type(names) == "list" else held(names) if names != None else None
+    return struct(
+        read_from = lambda pairs, read, held = None: reads.read_from([(pair[0], to(pair[1])) for pair in pairs], read, held = held),
+        read = lambda w, name: reads.read(w, to(name)),
+        read_expr = lambda w, expr, names = None: reads.read_expr(w, expr, names = to(names)),
+        read_over = lambda w, name, over: reads.read_over(w, to(name), over),
+        push = lambda t, w = None, names = None: reads.push(t, w, names = to(names)),
+        extend = lambda ts, w = None, names = None: reads.extend(ts, w, names = to(names)),
     )
 
 def via(read):

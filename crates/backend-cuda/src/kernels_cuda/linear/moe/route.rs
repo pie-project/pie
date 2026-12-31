@@ -249,6 +249,86 @@ pub fn note_routes(
     )
 }
 
+/// `pie::linear::StagePlanes`, field for field.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct StagePlanes {
+    offset: [u32; 4],
+    bytes: [u32; 4],
+}
+
+/// The bytes a block of `moe_stage_misses` copies.
+#[cfg(feature = "cuda")]
+const STAGE_PIECE: u32 = 64 * 1024;
+
+/// The table a select reads whose experts' routes go in slices of `slice`,
+/// each slice reading its expert again: `table`, or, where it streams and the
+/// experts average half a slice at least, the fire's own, in which each
+/// expert that is missed and has more than one slice names a copy laid by
+/// `moe_stage_misses` in the staging slots, as far as they go. `offsets` are
+/// the route order's.
+#[cfg(feature = "cuda")]
+pub(super) fn stage_misses(
+    ctx: &Ctx,
+    op: &'static str,
+    offsets: u64,
+    experts: u32,
+    slice: u32,
+    routes: u32,
+    table: ExpertTable,
+) -> Result<ExpertTable, Error> {
+    let stage = table.stage;
+    if !table.streams()
+        || stage.slots == 0
+        || stage.stream != ctx.owner().addr()
+        || 2 * routes.div_ceil(experts) < slice
+    {
+        return Ok(table);
+    }
+    let bytes: u32 = stage.planes.iter().map(|&(_, bytes)| bytes).sum();
+    let planes = StagePlanes {
+        offset: stage.planes.map(|(offset, _)| offset),
+        bytes: stage.planes.map(|(_, bytes)| bytes),
+    };
+    // The first block writes the table; the rest take the experts' pieces.
+    let blocks = 1 + experts.min(routes / slice) * bytes.div_ceil(STAGE_PIECE);
+    ctx.fire(
+        op,
+        Fire::at(kernel(ROUTE, "::pie::linear::moe_stage_misses"))
+            .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ArgValue::Ptr(offsets),
+            ArgValue::Ptr(table.at()),
+            ArgValue::Ptr(stage.slots),
+            ArgValue::Ptr(stage.table),
+            ArgValue::Ptr(stage.pool.0),
+            ArgValue::Ptr(stage.pool.1),
+            stated(op, experts)?.arg(),
+            stated(op, stage.entries)?.arg(),
+            stated(op, slice)?.arg(),
+            ArgValue::of(&planes),
+        ],
+    )?;
+    Ok(ExpertTable {
+        table: stage.table,
+        ..table
+    })
+}
+
+/// Nothing streams into a select where no CUDA kernel runs.
+#[cfg(not(feature = "cuda"))]
+pub(super) const fn stage_misses(
+    _: &Ctx,
+    _: &'static str,
+    _: u64,
+    _: u32,
+    _: u32,
+    _: u32,
+    table: ExpertTable,
+) -> Result<ExpertTable, Error> {
+    Ok(table)
+}
+
 /// How a fused gate ([`gate`]) scores its router's logits.
 #[derive(Clone, Copy, Debug)]
 pub enum GateScore {

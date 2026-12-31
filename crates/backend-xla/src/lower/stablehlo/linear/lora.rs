@@ -156,23 +156,30 @@ pub fn bank_select(
     Ok(Some(out))
 }
 
-/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3 / DoRA scale).
-pub fn bank_gather(f: &mut Func, bank: Operand, routes: Operand) -> Result<Option<Val>, Error> {
+/// Uncovered fallback for `Gather::Rows` over a `Def::Bank(Adapter)` of one row a
+/// page (IA3 / DoRA scale).
+pub fn bank_gather(
+    f: &mut Func,
+    bank: Operand,
+    routes: Operand,
+    width: u32,
+) -> Result<Option<Val>, Error> {
     const OP: &str = "gather.rows";
     expect(OP, bank, &[Dtype::Bf16])?;
     expect(OP, routes, &[Dtype::I32])?;
-    let rows = routes.rows;
-    if rows == 0 {
+    let rows = routes.rows.saturating_mul(routes.width);
+    if rows == 0 || width == 0 {
         return Ok(None);
     }
     let m = i64::from(rows);
-    let w = i64::from(bank.width);
-    let k = i64::from(bank.rows);
+    let w = i64::from(width);
+    let k = i64::from(bank.rows) * i64::from(bank.width / width);
+    let planes = f.reshape(bank.val, &[k, w])?;
     let ids = f.reshape(routes.val, &[m])?;
     let zero_i = f.like_i(ids, 0);
     let max_i = f.like_i(ids, (k - 1).max(0));
     let safe = f.clamp(zero_i, ids, max_i)?;
-    let gathered = f.take_rows(bank.val, safe)?;
+    let gathered = f.take_rows(planes, safe)?;
     let valid = f.compare(Cmp::Ge, ids, zero_i)?;
     let valid = f.broadcast(valid, &[m, w], &[0])?;
     let zeros = f.like_f(gathered, 0.0);

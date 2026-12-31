@@ -357,7 +357,7 @@ fn live(t: &Trace) -> Vec<bool> {
     live
 }
 
-fn cache_name(row: &CacheRow) -> &str {
+pub(crate) fn cache_name(row: &CacheRow) -> &str {
     match row {
         CacheRow::Kv { name, .. } | CacheRow::State { name, .. } => name,
     }

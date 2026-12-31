@@ -6,9 +6,10 @@
 //! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::vision::Vision;
+use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (each release's
@@ -36,7 +37,7 @@ const DEVELOPER: &str = "You are a helpful assistant.";
 /// A release's form of the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// MiniMax-M2, M2.5 and M2.7: a cue that always opens the thinking block.
+    /// MiniMax-M2, M2.1, M2.5 and M2.7: a cue that always opens the thinking block.
     M2,
     /// MiniMax-M3: its own system turn, every past turn's reasoning kept, and
     /// a cue by what the request says of thinking.
@@ -54,6 +55,8 @@ pub struct Variant {
     /// What the release tells the model it is: M2's where the conversation
     /// has no system message of its own, M3's always.
     pub identity: String,
+    /// How it reads a picture, where it takes any (M3's).
+    pub vision: Option<Vision>,
 }
 
 /// A format's name, and what it reads as.
@@ -61,6 +64,14 @@ type Named = (&'static str, fn() -> Variant);
 
 /// What a model's `format` names.
 const FORMATS: &[Named] = &[
+    ("m2", || Variant {
+        format: Format::M2,
+        identity: "You are MiniMax-M2, a helpful AI assistant built by MiniMax. \
+                   Knowledge cutoff: 2025-06."
+            .into(),
+        vision: None,
+    }),
+    ("m21", || m2("MiniMax-M2.1")),
     ("m25", || m2("MiniMax-M2.5")),
     ("m27", || m2("MiniMax-M2.7")),
     ("m3", || m3(Format::M3, "MiniMax-M3")),
@@ -73,6 +84,7 @@ fn m2(name: &str) -> Variant {
         identity: format!(
             "You are a helpful assistant. Your name is {name} and is built by MiniMax."
         ),
+        vision: None,
     }
 }
 
@@ -84,6 +96,7 @@ fn m3(format: Format, name: &str) -> Variant {
              Founded in early 2022, MiniMax is a global AI foundation model company committed to \
              advancing the frontiers of AI towards AGI."
         ),
+        vision: None,
     }
 }
 
@@ -93,6 +106,7 @@ impl Variant {
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("MiniMax", model, args)?;
         let mut variant = args.format(FORMATS)?();
+        variant.vision = args.vision()?;
         if let Some(identity) = args.text("identity")? {
             variant.identity = identity;
         }
@@ -117,11 +131,8 @@ impl Variant {
         }
     }
 
-    /// The conversation and the cue.
-    pub fn write(&self, req: &ChatRequest) -> Result<Pieces, String> {
-        if req.messages.iter().any(|m| !m.images.is_empty()) {
-            return Err("the MiniMax driver serves language models, which take no pictures".into());
-        }
+    /// The conversation and the cue, `spans` each message's pictures.
+    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
         let mut p = Pieces::new();
         let (system, rest) = match req.messages.split_first() {
             Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
@@ -157,6 +168,7 @@ impl Variant {
         }
         p.control(TURN_END).close();
 
+        let skipped = req.messages.len() - rest.len();
         let last_user = rest.iter().rposition(|m| m.role == Role::User);
         // Whether the assistant turn last written made calls.
         let mut called = false;
@@ -171,7 +183,18 @@ impl Variant {
                 }
                 Role::User => {
                     turn(&mut p, "user");
-                    p.data(&m.content);
+                    for part in &m.parts {
+                        match part {
+                            Part::Text(text) => p.data(text),
+                            Part::Image(i) => p.span(
+                                (spans.get(skipped + at))
+                                    .and_then(|spans| spans.get(*i).cloned())
+                                    .unwrap_or_default(),
+                            ),
+                            Part::Said(mark, text) => p.push(*mark, text),
+                            Part::Audio(_) | Part::Video(_) => &mut p,
+                        };
+                    }
                 }
                 Role::Assistant => {
                     turn(&mut p, "ai");
@@ -305,10 +328,10 @@ impl Variant {
     pub fn turn_calls(&self) -> TurnCalls {
         TurnCalls {
             opens: Opens::Marker(self.calls_open().into()),
-            parse: match self.format {
+            parse: std::rc::Rc::new(match self.format {
                 Format::M2 => parse_m2,
                 Format::M3 | Format::M3p1 => parse_m3,
-            },
+            }),
         }
     }
 
@@ -600,9 +623,10 @@ impl crate::tagged::Family for Variant {
     fn write(
         &self,
         req: &ChatRequest,
-        _images: &mut Vec<inferlet::media::Image>,
+        images: &mut Vec<inferlet::media::Picture>,
     ) -> Result<Pieces, String> {
-        Variant::write(self, req)
+        let spans = crate::prompt::pictures(self.vision.as_ref(), req, images)?;
+        Variant::write(self, req, &spans)
     }
 
     fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {

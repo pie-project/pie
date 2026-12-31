@@ -17,6 +17,9 @@ pub enum Role {
 
     Ba,
 
+    /// A gated delta product's `[g | beta]`, buffered as its scan reads it.
+    Gates,
+
     KdaF,
 
     KdaB,
@@ -163,27 +166,15 @@ impl Layout {
                 Ok(())
             };
 
-        for node in &trace.nodes {
+        // The chunk plan's rule.
+        for conv in poem_compiler::rs::buffered_convs(trace) {
+            let cache = cache_of(trace, conv.state)?;
+            plane(&mut layout, cache, Role::ConvX, conv.x)?;
+            region(&mut layout, cache, "conv", conv.y)?;
+        }
+        let replayed = poem_compiler::rs::replayed(trace);
+        for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
-                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "ssm.gated_delta of {householder} updates a row, whose buffered rows \
-                             this backend lays no planes for"
-                        ),
-                    });
-                }
-                Operation::Ssm(Ssm::CausalConv1d {
-                    x,
-                    state,
-                    epilogue: poem_ir::ConvOut::Silu,
-                    y,
-                    ..
-                }) => {
-                    let cache = cache_of(trace, *state)?;
-                    plane(&mut layout, cache, Role::ConvX, *x)?;
-                    region(&mut layout, cache, "conv", *y)?;
-                }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
                     state,
@@ -191,12 +182,17 @@ impl Layout {
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     let _ = k_heads;
-                    gates_cache.insert(gates.0, cache);
+                    if *householder > 1 {
+                        plane(&mut layout, cache, Role::Gates, *gates)?;
+                    } else {
+                        gates_cache.insert(gates.0, cache);
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems
@@ -210,7 +206,7 @@ impl Layout {
                     head_dim,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f)?;
                     plane(&mut layout, cache, Role::KdaB, *b)?;
@@ -221,7 +217,7 @@ impl Layout {
                 }
                 Operation::Ssm(Ssm::Mamba2 {
                     dt, z, state, y, ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::M2Dt, *dt)?;
                     plane(&mut layout, cache, Role::M2Z, *z)?;
@@ -245,12 +241,10 @@ impl Layout {
             let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
                 continue;
             };
-            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
-                what: format!(
-                    "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    m.gates.0
-                ),
-            })?;
+            // (gates no replayed scan reads are formed and never buffered)
+            let Some(&cache) = gates_cache.get(&m.gates.0) else {
+                continue;
+            };
             plane(&mut layout, cache, Role::Ba, m.ba)?;
             region(&mut layout, cache, "gates", m.gates)?;
         }
@@ -431,4 +425,31 @@ pub struct Seat {
     pub maps: HashMap<(u32, u32, u32, u32), WindowInputs>,
     /// Extended outputs landed by an earlier op of the current window.
     pub ext: std::cell::RefCell<HashMap<u32, crate::handle::Tensor>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Haru with its audio part runs its trunk under four readings: each
+    /// state's rows lie in one plane a role, whichever reading's values they
+    /// are.
+    #[test]
+    fn every_reading_s_values_of_a_state_lie_in_one_plane() {
+        let deploy = poem::star::Deploy {
+            parts: vec!["audio".to_string()],
+            ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
+        };
+        let target = poem_compiler::catalog::target("haru", deploy).unwrap();
+        let trace = target.try_trace(poem::Platform::Xla).unwrap();
+        let layout = Layout::read(&trace).unwrap().unwrap();
+        let mut seen: Vec<(u32, Role)> = Vec::new();
+        for (at, plane) in layout.planes.iter().enumerate() {
+            assert!(!seen.contains(&(plane.cache, plane.role)), "{plane:?}");
+            seen.push((plane.cache, plane.role));
+            let values = layout.in_of.values().filter(|&&held| held == at).count();
+            assert_eq!(values, 4, "{plane:?}");
+        }
+        assert!(!layout.planes.is_empty());
+    }
 }

@@ -173,13 +173,6 @@ pub fn gather(trace: Trace) -> Trace {
             block_of[i as usize] = b;
         }
     }
-    // A hint names a stretch of ops: it moves only inside one block.
-    if trace.cover_hints.iter().any(|hint| {
-        !hint.nodes.is_empty()
-            && block_of[hint.nodes.start as usize] != block_of[hint.nodes.end as usize - 1]
-    }) {
-        return trace;
-    }
     let block_axis: Vec<Option<RowAxis>> = blocks
         .iter()
         .map(|span| span.clone().find_map(|i| axes[i as usize]))
@@ -460,9 +453,6 @@ fn permute(mut trace: Trace, order: &[u32]) -> Trace {
     };
     for cover in &mut trace.covers {
         cover.span = moved(&cover.span);
-    }
-    for hint in &mut trace.cover_hints {
-        hint.nodes = moved(&hint.nodes);
     }
     trace
 }

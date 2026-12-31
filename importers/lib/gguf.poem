@@ -64,7 +64,7 @@ def projected(a):
         "attn_q.weight": a.q,
         "attn_k.weight": a.k,
         "attn_v.weight": a.v,
-        "attn_output.weight": a.o.base if hasattr(a.o, "base") else a.o,
+        "attn_output.weight": a.o,
     }
     if hasattr(a, "q_norm"):
         leaves["attn_q_norm.weight"] = a.q_norm.w

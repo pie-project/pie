@@ -1,0 +1,55 @@
+# How a release of the MOSS-Audio family is read onto the program
+# `models/moss_audio.poem` makes: Transformers' safetensors, the encoder under
+# `audio_encoder.`, its adapters at `audio_adapter` and
+# `deepstack_audio_merger_list.`, the language model under `language_model.`,
+# its head at `lm_head`.
+
+load("./lib/codec.poem", "read_wb")
+load("./lib/speech.poem", "read_convolver", "read_gated", "read_thinker", "read_tower_layers")
+
+TOWER = "audio_encoder."
+
+def read_audio(b, s, c):
+    """The encoder and the adapters its rows are read through: the part
+    `audio`, which a program that hears nothing has none of."""
+    if s.audio == None:
+        return
+    read_convolver(b, s.audio.conv, [TOWER + "conv{}".format(i) for i in [1, 2, 3]])
+    read_wb(b, s.audio.conv.conv_out, TOWER + "stem_proj")
+    read_tower_layers(b, s.audio.encoder, c, TOWER, k_bias = False)
+    read_wb(b, s.audio.encoder.norm_out, TOWER + "layer_norm")
+    for i, adapter in enumerate(s.text.inlet.adapters):
+        read_gated(b, adapter, "deepstack_audio_merger_list.{}".format(i - 1) if i else "audio_adapter")
+    if not b.reads_weights:
+        for name in [TOWER + "stem_proj.weight", "audio_adapter.gate_proj.weight"]:
+            b.reads_part("audio", name)
+
+def read_hf(b, s, c):
+    read_audio(b, s, c)
+    read_thinker(b, s.text, "language_model.")
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.json+merges.txt"])
+    return [
+        checkpoint(
+            "hf",
+            states = {"model_type": c.model_type, "language_config.rope_theta": c.theta, "language_config.rms_norm_eps": c.eps},
+            recognizes = lambda ckpt: has(TOWER + "stem_proj.weight") and has("deepstack_audio_merger_list.0.gate_proj.weight"),
+            extra = lambda b, s: read_hf(b, s, c),
+        ),
+    ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "audio.**": compute(target),
+        "text.**": target,
+        "text.inlet.**": compute(target),
+    }
+
+def serves(_c):
+    """The file that answers for it, and the system message its release's
+    processor writes where a request has none."""
+    return ("chatml.wasm", {"default_system": "You are a helpful assistant."})

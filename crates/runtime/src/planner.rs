@@ -42,7 +42,7 @@ pub use departure::{Departure, DepartureWatch, follow_restart};
 pub use diagnostics::{PlannerDiagnostics, PlannerQueueEntry};
 pub use error::{
     ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, PlannerError, STARVED, StarveCause,
-    TIERS_FULL, lead_code,
+    TIERS_FULL, coded, lead_code, told,
 };
 pub(crate) use global::reset;
 #[cfg(test)]

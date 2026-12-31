@@ -4,9 +4,8 @@
 # experts. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("../models/qwen25.poem", "config")
 load("./lib/chat.poem", "DISTILLED", "UNTHINKING", "templated")
-load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/codec.poem", "plain_decoder", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def read_hf(b, s):
@@ -27,12 +26,11 @@ def read_hf(b, s):
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    c = config(**m.args)
-    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, {
+    states = dict(computes(c.theta, c.norm_eps, c.args.get("yarn")), **templated(c, {
         "qwen25": UNTHINKING,
         "qwq": wording(has = ["<think>"], lacks = ["<｜User｜>"]),
         "r1_distill": DISTILLED,
@@ -40,9 +38,12 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: plain_decoder(biased = True),
             states = states,
             extra = read_hf,
         ),
     ]
+
+def serves(c):
+    """The file that answers for its release."""
+    return "deepseek.wasm" if c.args.get("size", "").startswith("r1_") else "chatml.wasm"

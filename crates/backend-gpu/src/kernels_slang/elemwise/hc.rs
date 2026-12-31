@@ -1,13 +1,14 @@
 //! Hyper-connections (`elemwise.hc_expand`, `hc_rmsnorm_f32`, `hc_gates`,
 //! `hc_fold`, `hc_collapse`, `hc_mix`, `hc_inject`, `ple_gate`) from
 //! `kernels/elemwise/hc.slang`: a row carried as bf16 streams side by side.
+//! Its planes are bound whole, each from its window's first element.
 #![allow(clippy::too_many_arguments)]
 
 use crate::kernels_slang::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const HC: &str = "elemwise/hc.slang";
 
@@ -62,7 +63,7 @@ fn per_row(op: &'static str, rows: u32) -> Result<Grid, Error> {
     Ok(Grid::of([lanes, 1, 1], [BLOCK, 1, 1]))
 }
 
-pub fn expand(ctx: &Ctx<'_>, x: Tensor, streams: u32, y: Tensor) -> Result<(), Error> {
+pub fn expand(ctx: &Ctx<'_>, x: Placed, streams: u32, y: Placed) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_expand";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_hc_expand_bf16" });
     debug_assert_eq!(y.rows, x.rows, "the expansion lands one wide row per row");
@@ -83,11 +84,13 @@ pub fn expand(ctx: &Ctx<'_>, x: Tensor, streams: u32, y: Tensor) -> Result<(), E
             stated(OP, x.rows)?.arg(),
             stated(OP, fan)?.arg(),
             stated(OP, x.width)?.arg(),
+            x.at.arg(),
+            y.at.arg(),
         ],
     )
 }
 
-pub fn rmsnorm_f32(ctx: &Ctx<'_>, streams: Tensor, eps: f32, y: Tensor) -> Result<(), Error> {
+pub fn rmsnorm_f32(ctx: &Ctx<'_>, streams: Placed, eps: f32, y: Placed) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_rmsnorm_f32";
     let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => "elemwise_hc_rmsnorm_f32_bf16" });
     debug_assert_eq!(y.dtype, dtype::Dtype::F32, "`{OP}` widens to f32");
@@ -102,23 +105,26 @@ pub fn rmsnorm_f32(ctx: &Ctx<'_>, streams: Tensor, eps: f32, y: Tensor) -> Resul
             y.arg_mut(),
             stated(OP, nonzero(OP, "the normed row's width", y.width)?)?.arg(),
             eps.arg(),
+            streams.at.arg(),
+            y.at.arg(),
         ],
     )
 }
 
 pub fn gates(
     ctx: &Ctx<'_>,
-    normed: Tensor,
-    streams: Tensor,
+    normed: Placed,
+    streams: Placed,
     scale: Tensor,
     base: Tensor,
+    independent: bool,
     stream_count: u32,
     gate_eps: f32,
     alpha: f32,
     sinkhorn: u32,
-    x: Tensor,
-    post_mix: Tensor,
-    comb_mix: Tensor,
+    x: Placed,
+    post_mix: Placed,
+    comb_mix: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_gates";
     let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => "elemwise_hc_gates_bf16" });
@@ -142,14 +148,14 @@ pub fn gates(
         fan, stream_count,
         "the row's stream fan is the count the statement states"
     );
-    // The combined form's mix row: the pre and post logits and the
+    // A mix row: the pre and post logits, and of the combined form the
     // combine's M x M. Read at another width it is read past its row.
-    let mix = 2 * fan + fan * fan;
+    let mix = 2 * fan + if independent { 0 } else { fan * fan };
     if normed.width != mix {
         return Err(refuse(
             OP,
             format!(
-                "the combined gates of {fan} streams read a {mix}-wide mix row, and it is {} wide",
+                "the gates of {fan} streams read a {mix}-wide mix row, and it is {} wide",
                 normed.width
             ),
         ));
@@ -174,17 +180,23 @@ pub fn gates(
             gate_eps.arg(),
             alpha.arg(),
             stated(OP, sinkhorn)?.arg(),
+            i32::from(!independent).arg(),
+            normed.at.arg(),
+            streams.at.arg(),
+            post_mix.at.arg(),
+            comb_mix.at.arg(),
+            x.at.arg(),
         ],
     )
 }
 
 pub fn fold(
     ctx: &Ctx<'_>,
-    x: Tensor,
-    streams: Tensor,
-    post_mix: Tensor,
-    comb_mix: Tensor,
-    y: Tensor,
+    x: Placed,
+    streams: Placed,
+    post_mix: Placed,
+    comb_mix: Placed,
+    y: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_fold";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_hc_fold_bf16" });
@@ -212,19 +224,24 @@ pub fn fold(
             stated(OP, y.rows)?.arg(),
             stated(OP, fan)?.arg(),
             stated(OP, x.width)?.arg(),
+            x.at.arg(),
+            streams.at.arg(),
+            post_mix.at.arg(),
+            comb_mix.at.arg(),
+            y.at.arg(),
         ],
     )
 }
 
 pub fn collapse(
     ctx: &Ctx<'_>,
-    mixes: Tensor,
-    streams: Tensor,
+    mixes: Placed,
+    streams: Placed,
     scale: Tensor,
     base: Tensor,
     stream_count: u32,
     hc_eps: f32,
-    y: Tensor,
+    y: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_collapse";
     let entry = dtype_dispatch!(OP, streams.dtype, { Bf16 => "elemwise_hc_collapse_bf16" });
@@ -266,16 +283,19 @@ pub fn collapse(
             stated(OP, fan)?.arg(),
             stated(OP, nonzero(OP, "the hidden width", y.width)?)?.arg(),
             hc_eps.arg(),
+            mixes.at.arg(),
+            streams.at.arg(),
+            y.at.arg(),
         ],
     )
 }
 
 pub fn mix(
     ctx: &Ctx<'_>,
-    gates: Tensor,
-    normed: Tensor,
+    gates: Placed,
+    normed: Placed,
     streams: u32,
-    y: Tensor,
+    y: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_mix";
     let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "elemwise_hc_mix_bf16" });
@@ -303,16 +323,19 @@ pub fn mix(
             stated(OP, y.rows)?.arg(),
             stated(OP, fan)?.arg(),
             stated(OP, y.width)?.arg(),
+            gates.at.arg(),
+            normed.at.arg(),
+            y.at.arg(),
         ],
     )
 }
 
 pub fn inject(
     ctx: &Ctx<'_>,
-    o: Tensor,
-    gates: Tensor,
+    o: Placed,
+    gates: Placed,
     streams: u32,
-    hyper: Tensor,
+    hyper: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_inject";
     let entry = dtype_dispatch!(OP, hyper.dtype, { Bf16 => "elemwise_hc_inject_bf16" });
@@ -340,17 +363,20 @@ pub fn inject(
             stated(OP, hyper.rows)?.arg(),
             stated(OP, fan)?.arg(),
             stated(OP, o.width)?.arg(),
+            o.at.arg(),
+            gates.at.arg(),
+            hyper.at.arg(),
         ],
     )
 }
 
 pub fn ple_gate(
     ctx: &Ctx<'_>,
-    key: Tensor,
-    query: Tensor,
-    value: Tensor,
+    key: Placed,
+    query: Placed,
+    value: Placed,
     streams: u32,
-    y: Tensor,
+    y: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.ple_gate";
     let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "elemwise_hc_ple_gate_bf16" });
@@ -366,14 +392,9 @@ pub fn ple_gate(
         "`{OP}` dots the key and query over the stream row it gates"
     );
     even_hidden(OP, value.width)?;
-    let groups = y.rows.checked_mul(fan).ok_or_else(|| {
-        refuse(
-            OP,
-            format!("the grid will not launch: {} rows x {fan} streams", y.rows),
-        )
-    })?;
+    let rows = nonzero(OP, "rows", y.rows)?;
     ctx.fire(
-        Fire::at(HC, entry).apply(per_row(OP, groups)?),
+        Fire::at(HC, entry).apply(Grid::of([fan * BLOCK, rows, 1], [BLOCK, 1, 1])),
         &[
             key.arg(),
             query.arg(),
@@ -381,6 +402,10 @@ pub fn ple_gate(
             y.arg_mut(),
             stated(OP, fan)?.arg(),
             stated(OP, value.width)?.arg(),
+            key.at.arg(),
+            query.at.arg(),
+            value.at.arg(),
+            y.at.arg(),
         ],
     )
 }

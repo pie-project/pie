@@ -1,4 +1,4 @@
-//! `pie tune` on Metal: kernel benches fit `kernel.qmm`, `kernel.qmm_fp16`
+//! `pie-tune` on Metal: kernel benches fit `kernel.qmm`, `kernel.qmm_fp16`
 //! and `kernel.dense` ([`dense`]); the other searchable decisions are
 //! searched end to end on the served models.
 
@@ -284,9 +284,9 @@ struct Measured {
 }
 
 impl Measured {
-    /// What `pie tune --refit` reads back.
+    /// What `pie-tune --refit` reads back.
     fn to_text(&self, device: &str) -> String {
-        let mut out = format!("# pie tune measurements, kernel.qmm, {device}\n");
+        let mut out = format!("# pie-tune measurements, kernel.qmm, {device}\n");
         for q in &self.candidates {
             let _ = writeln!(out, "candidate {}", body(q));
         }
@@ -518,7 +518,7 @@ fn user_file(profiles: Option<&Path>, device: &str) -> Option<String> {
     Some(crate::chip::registry().prune(&text).0)
 }
 
-/// `pie tune metal --rates`: this device's `[rates]` measured through
+/// `pie-tune metal --rates`: this device's `[rates]` measured through
 /// Metal's own kernels ([`crate::rates::measure`]) at the shapes every
 /// backend times, keyed and saved over the user's file as a load saves what
 /// it measures (`engine::rates::saved_text`).
@@ -541,7 +541,7 @@ pub fn rates(
     let provenance = [
         (
             "source",
-            "\"pie tune metal --rates on this machine\"".to_string(),
+            "\"pie-tune metal --rates on this machine\"".to_string(),
         ),
         crate::rates::provenance(&name),
         ("from", format!("\"{}\"", report.used)),
@@ -1099,7 +1099,7 @@ pub fn run(
     let mut provenance = vec![
         (
             "source",
-            format!("\"pie tune --{} on this machine\"", depth.word()),
+            format!("\"pie-tune --{} on this machine\"", depth.word()),
         ),
         ("measured", format!("[{}]", tuned_ids.join(", "))),
         ("from", format!("\"{}\"", report.used)),
@@ -1380,16 +1380,52 @@ fn time_spread(
     live: &[usize],
     launch: impl Fn(&dyn Encode, usize, usize) -> Result<(), Error>,
 ) -> Result<Vec<(f64, f64, f64, f64)>, String> {
-    time_rounds(device, pipelines, handles, live, 7, launch)
+    time_rounds(device, pipelines, handles, live, 7, None, launch)
 }
 
-/// [`time_spread`] over `rounds` timed rounds (at least 3).
+/// The GPU time of the launches ahead of a timed frame: what keeps the clock
+/// up between short frames. A launch this long keeps it up itself.
+const WARM_S: f64 = 0.001;
+
+/// What keeps the GPU's clock up: launches long enough that they, not their
+/// encoding, are what a frame of them takes.
+type Warm<'a> = &'a dyn Fn(&dyn Encode, usize) -> Result<(), Error>;
+
+/// Run `warm` for `seconds` of the GPU's time, in frames of ever more
+/// launches: an idle GPU's clock runs a short frame at a third of its rate.
+fn warm_for(
+    device: &Context,
+    pipelines: &Pipelines,
+    handles: &Handles,
+    seconds: f64,
+    warm: Warm<'_>,
+) -> Result<(), String> {
+    let (mut ran, mut copies) = (0.0, 1);
+    while ran < seconds {
+        let f = device.frame().map_err(|e| e.to_string())?;
+        let sink = Sink::new(device, &f, pipelines, handles);
+        for copy in 0..copies {
+            warm(&sink, copy).map_err(|e| e.to_string())?;
+        }
+        let took = f.commit_timed().map_err(|e| e.to_string())?.max(1e-6);
+        ran += took;
+        // A few long frames, the GPU idling between them the less.
+        if took < seconds / 8.0 {
+            copies = (copies * 4).min(256);
+        }
+    }
+    Ok(())
+}
+
+/// [`time_spread`] over `rounds` timed rounds (at least 3), `warm` run ahead
+/// of each timed frame where given.
 fn time_rounds(
     device: &Context,
     pipelines: &Pipelines,
     handles: &Handles,
     live: &[usize],
     rounds: usize,
+    warm: Option<Warm<'_>>,
     launch: impl Fn(&dyn Encode, usize, usize) -> Result<(), Error>,
 ) -> Result<Vec<(f64, f64, f64, f64)>, String> {
     let rounds = rounds.max(3);
@@ -1403,12 +1439,23 @@ fn time_rounds(
         }
         f.commit_timed().map_err(|e| e.to_string())
     };
-    // Warm each and time one launch. One `SLOWER` than the fastest keeps
+    let warmed = || match warm {
+        Some(warm) => warm_for(device, pipelines, handles, WARM_S, warm),
+        None => Ok(()),
+    };
+    // Warm each and time one launch, the fastest of three: one hiccup would
+    // keep a kernel from its rounds. One `SLOWER` than the fastest keeps
     // that time: the fit only needs to know it loses.
     let mut once = Vec::new();
     for &c in live {
-        frame(c, 1)?;
-        once.push(frame(c, 1)?);
+        if frame(c, 1)? < WARM_S {
+            warmed()?;
+        }
+        let mut fastest = f64::INFINITY;
+        for _ in 0..3 {
+            fastest = fastest.min(frame(c, 1)?);
+        }
+        once.push(fastest);
     }
     let fastest = once.iter().copied().fold(f64::INFINITY, f64::min);
     let timed: Vec<bool> = once.iter().map(|&t| t <= fastest * SLOWER).collect();
@@ -1422,6 +1469,9 @@ fn time_rounds(
     for _ in 0..rounds {
         for (i, &c) in live.iter().enumerate() {
             if timed[i] {
+                if once[i] < WARM_S {
+                    warmed()?;
+                }
                 seen[i].push(frame(c, batch[i])? / batch[i] as f64);
             }
         }
@@ -1437,7 +1487,7 @@ fn time_rounds(
 }
 
 /// Metal's loads of one model for the check of the estimate
-/// (`engine::load::check`): `pie tune metal --check-estimate`.
+/// (`engine::load::check`): `pie-tune metal --check-estimate`.
 pub struct CheckBench<'a> {
     artifact: &'a Path,
     profiles: Option<&'a Path>,

@@ -5,14 +5,18 @@
 //! `(Split, LayoutReq)` (for example, an unaligned TP cut of a tiled tensor or a
 //! `ColMajor` transpose).
 //!
-//! Each entry is written atomically via temp-file + rename and verified on read
-//! with an embedded 128-bit XXH3 checksum. Eviction is LRU by file mtime,
-//! refreshed on every cache hit.
+//! Each entry is written whole under a name of its own, then renamed, and
+//! verified on read with an embedded 128-bit XXH3 checksum. It is not synced: a
+//! power cut may leave a renamed file short, or of its length with zeroes where
+//! its bytes were not written yet, and the checksum reads either as missing, so
+//! the entry is built again. Eviction is LRU by file mtime, refreshed on every
+//! cache hit.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use xxhash_rust::xxh3::xxh3_128;
@@ -55,11 +59,36 @@ impl std::fmt::Display for BlobKey {
     }
 }
 
+/// An eviction frees one part in this many of the budget past what it must,
+/// so a full store lists its directory once for that many bytes written, not
+/// once for each file.
+const EVICTION_SLACK: u64 = 16;
+
 /// LRU-bounded disk cache under `<cache root>/blobs/`.
+///
+/// The bytes it holds are counted once, at its first write, and kept from then
+/// on by what it writes and removes (its clones share the count). Another
+/// process on the same directory is not seen: its writes let the directory
+/// pass the budget by as much, until this store's own writes reach it or a
+/// store opened later counts them, and its evictions leave the count high,
+/// which costs a listing. Nothing is evicted early: an eviction lists the
+/// directory and goes by what is there.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     dir: PathBuf,
     max_bytes: u64,
+    /// The bytes of its `.blob` files, once counted.
+    held: Arc<Mutex<Option<u64>>>,
+    /// How often its directory was listed.
+    #[cfg(test)]
+    listings: Arc<AtomicU64>,
+}
+
+/// A stored blob, as a listing of its directory finds it.
+struct Entry {
+    modified: SystemTime,
+    len: u64,
+    path: PathBuf,
 }
 
 fn io_err(err: std::io::Error) -> Error {
@@ -71,7 +100,13 @@ impl BlobStore {
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> Result<Self, Error> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(io_err)?;
-        Ok(Self { dir, max_bytes })
+        Ok(Self {
+            dir,
+            max_bytes,
+            held: Arc::default(),
+            #[cfg(test)]
+            listings: Arc::default(),
+        })
     }
 
     /// Opens the store of the cache root `root` (its [`DIR`]), bounded to
@@ -129,14 +164,14 @@ impl BlobStore {
             Err(err) => return Err(io_err(err)),
         };
         if raw.len() < HEADER_BYTES || &raw[..8] != MAGIC {
-            let _ = fs::remove_file(&path);
+            self.discard(&path, raw.len() as u64);
             return Ok(None);
         }
         let len = u64::from_le_bytes(raw[8..16].try_into().expect("8-byte length")) as usize;
         let expected_hash = u128::from_le_bytes(raw[16..32].try_into().expect("16-byte hash"));
         let payload = &raw[HEADER_BYTES..];
         if payload.len() != len || xxh3_128(payload) != expected_hash {
-            let _ = fs::remove_file(&path);
+            self.discard(&path, raw.len() as u64);
             return Ok(None);
         }
         // Refresh mtime for LRU ordering (best-effort on read-only filesystems).
@@ -144,6 +179,14 @@ impl BlobStore {
             let _ = file.set_modified(SystemTime::now());
         }
         Ok(Some(payload.to_vec()))
+    }
+
+    /// Removes the unreadable blob at `path`, of `len` bytes.
+    fn discard(&self, path: &Path, len: u64) {
+        let mut held = self.held.lock().expect("the count of bytes held poisoned");
+        if fs::remove_file(path).is_ok() {
+            *held = held.map(|held| held.saturating_sub(len));
+        }
     }
 
     /// Atomically writes `payload` under `key` and evicts least-recently-used
@@ -166,10 +209,19 @@ impl BlobStore {
             file.write_all(&len.to_le_bytes()).map_err(io_err)?;
             file.write_all(&hash.to_le_bytes()).map_err(io_err)?;
             file.write_all(payload).map_err(io_err)?;
-            file.sync_all().map_err(io_err)?;
         }
+        let mut held = self.held.lock().expect("the count of bytes held poisoned");
+        let replaced = fs::metadata(&final_path).map_or(0, |meta| meta.len());
         fs::rename(&tmp_path, &final_path).map_err(io_err)?;
-        self.evict_lru(&final_path)?;
+        let now = match *held {
+            Some(held) => (held + HEADER_BYTES as u64 + len).saturating_sub(replaced),
+            None => self.total_bytes()?,
+        };
+        *held = Some(if self.max_bytes > 0 && now > self.max_bytes {
+            self.evict_lru(&final_path)?
+        } else {
+            now
+        });
         Ok(final_path)
     }
 
@@ -190,26 +242,14 @@ impl BlobStore {
 
     /// Total bytes currently occupied by `.blob` files in this store.
     pub fn total_bytes(&self) -> Result<u64, Error> {
-        let mut total = 0u64;
-        for entry in fs::read_dir(&self.dir).map_err(io_err)? {
-            let entry = entry.map_err(io_err)?;
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "blob")
-                && !entry.file_name().to_string_lossy().starts_with('.')
-                && let Ok(meta) = entry.metadata()
-            {
-                total = total.saturating_add(meta.len());
-            }
-        }
-        Ok(total)
+        Ok(self.entries()?.iter().map(|entry| entry.len).sum())
     }
 
-    fn evict_lru(&self, keep: &Path) -> Result<(), Error> {
-        if self.max_bytes == 0 {
-            return Ok(());
-        }
-        let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-        let mut total = 0u64;
+    /// Every blob in the directory (one being written is not one yet).
+    fn entries(&self) -> Result<Vec<Entry>, Error> {
+        #[cfg(test)]
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        let mut entries = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(io_err)? {
             let entry = entry.map_err(io_err)?;
             let path = entry.path();
@@ -221,28 +261,36 @@ impl BlobStore {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let len = meta.len();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            total = total.saturating_add(len);
-            entries.push((modified, len, path));
+            entries.push(Entry {
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                len: meta.len(),
+                path,
+            });
         }
+        Ok(entries)
+    }
+
+    /// Removes the least recently used blobs, `keep` never, where the directory
+    /// holds more than the budget: down to [`EVICTION_SLACK`] under it. The
+    /// bytes left.
+    fn evict_lru(&self, keep: &Path) -> Result<u64, Error> {
+        let mut entries = self.entries()?;
+        let mut total: u64 = entries.iter().map(|entry| entry.len).sum();
         if total <= self.max_bytes {
-            return Ok(());
+            return Ok(total);
         }
+        let target = self.max_bytes - self.max_bytes / EVICTION_SLACK;
         // Oldest mtime first.
-        entries.sort_by_key(|(modified, _, _)| *modified);
-        for (_, len, path) in entries {
-            if total <= self.max_bytes {
+        entries.sort_by_key(|entry| entry.modified);
+        for entry in entries {
+            if total <= target {
                 break;
             }
-            if path == keep {
-                continue;
-            }
-            if fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
+            if entry.path != keep && fs::remove_file(&entry.path).is_ok() {
+                total = total.saturating_sub(entry.len);
             }
         }
-        Ok(())
+        Ok(total)
     }
 }
 
@@ -299,5 +347,116 @@ mod tests {
         fs::write(&path3, &raw).expect("corrupt k3");
         assert!(store.get(k3).expect("corrupt miss").is_none());
         assert!(!path3.exists());
+    }
+
+    /// What a power cut leaves of a renamed file whose bytes were not all
+    /// written: short, or of its length with zeroes from some page on.
+    #[test]
+    fn a_blob_a_power_cut_left_short_or_zeroed_is_built_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = BlobStore::open(dir.path(), MAX_BYTES).expect("open store");
+        let key = BlobKey::of(b"plane");
+        let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8 + 1).collect();
+        let whole = {
+            store.put(key, &payload).expect("put");
+            fs::read(store.path_of(key)).expect("read back")
+        };
+        let zeroed_from = |at: usize| {
+            let mut raw = whole.clone();
+            raw[at..].fill(0);
+            raw
+        };
+        for (what, left) in [
+            ("nothing written", Vec::new()),
+            ("cut inside its header", whole[..HEADER_BYTES - 1].to_vec()),
+            ("cut at its header", whole[..HEADER_BYTES].to_vec()),
+            ("cut inside its payload", whole[..4096].to_vec()),
+            ("its last byte missing", whole[..whole.len() - 1].to_vec()),
+            ("all zeroes at its length", zeroed_from(0)),
+            ("its header alone, zeroes after", zeroed_from(HEADER_BYTES)),
+            ("its first page, zeroes after", zeroed_from(4096)),
+            ("its last page zeroes", zeroed_from(16_384)),
+        ] {
+            fs::write(store.path_of(key), &left).expect("leave it so");
+            assert!(store.get(key).expect("read").is_none(), "{what}: a miss");
+            fs::write(store.path_of(key), &left).expect("leave it so");
+            let (bytes, hit) = store
+                .get_or_build(key, || Ok(payload.clone()))
+                .expect("built again");
+            assert!(!hit, "{what}: built, not read");
+            assert_eq!(bytes, payload, "{what}");
+            assert_eq!(fs::read(store.path_of(key)).expect("read"), whole, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_store_lists_its_directory_once_however_many_blobs_it_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blob = 32 + HEADER_BYTES as u64;
+        let key = |i: u32| BlobKey::of(&i.to_le_bytes());
+        let earlier = BlobStore::open(dir.path(), 1000 * blob).expect("open store");
+        for i in 0..10 {
+            earlier.put(key(i), &[i as u8; 32]).expect("put");
+        }
+        let store = BlobStore::open(dir.path(), 1000 * blob).expect("open store");
+        let listed = || store.listings.load(Ordering::Relaxed);
+        for i in 10..500 {
+            store.put(key(i), &[i as u8; 32]).expect("put");
+        }
+        assert_eq!(listed(), 1, "counted at the first write alone");
+        // Written again, removed as unreadable, written by a clone: counted.
+        store.put(key(20), &[1; 32]).expect("put again");
+        fs::write(store.path_of(key(30)), vec![0; blob as usize]).expect("damage");
+        assert!(store.get(key(30)).expect("read").is_none());
+        store.clone().put(key(500), &[2; 32]).expect("put");
+        assert_eq!(*store.held.lock().expect("count"), Some(500 * blob));
+        assert_eq!(listed(), 1);
+        assert_eq!(store.total_bytes().expect("listed"), 500 * blob);
+
+        // Past its budget it lists once for each slack's worth it frees.
+        let before = listed();
+        for i in 501..2_000 {
+            store.put(key(i), &[i as u8; 32]).expect("put");
+        }
+        let evictions = listed() - before;
+        assert!((1..=20).contains(&evictions), "{evictions} listings");
+        let held = store.held.lock().expect("count").expect("counted");
+        assert_eq!(held, store.total_bytes().expect("listed"));
+        assert!(held <= 1000 * blob);
+    }
+
+    /// Two servers on one directory: neither sees what the other writes.
+    #[test]
+    fn a_store_beside_another_evicts_late_and_never_early() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blob = 32 + HEADER_BYTES as u64;
+        let key = |i: u32| BlobKey::of(&i.to_le_bytes());
+        let open = || BlobStore::open(dir.path(), 100 * blob).expect("open store");
+        let (one, other) = (open(), open());
+        one.put(key(0), &[0; 32]).expect("put");
+        for i in 1..=60 {
+            other.put(key(i), &[1; 32]).expect("put");
+        }
+        for i in 61..=110 {
+            one.put(key(i), &[2; 32]).expect("put");
+        }
+        assert_eq!(
+            one.total_bytes().expect("listed"),
+            111 * blob,
+            "late: the budget is passed by what the other wrote unseen"
+        );
+        // The other's own count reaches the budget first, and what it lists is
+        // what is there.
+        for i in 111..=151 {
+            other.put(key(i), &[3; 32]).expect("put");
+        }
+        assert!(other.total_bytes().expect("listed") <= 100 * blob);
+        // The first still counts what the other evicted: past the budget by its
+        // count and not by the directory, it lists, and evicts nothing.
+        let there = one.total_bytes().expect("listed");
+        *one.held.lock().expect("count") = Some(100 * blob);
+        one.put(key(200), &[4; 32]).expect("put");
+        assert_eq!(one.total_bytes().expect("listed"), there + blob);
+        assert_eq!(*one.held.lock().expect("count"), Some(there + blob));
     }
 }

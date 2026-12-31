@@ -20,10 +20,27 @@
 // up to `PIE_RS_SNAPSHOTS` rows inside it in records of their own
 // (`prim/pool.slang`, CONTRACT-BC 16).
 //
+// `PIE_OWN` (a short conv's step and chunked walk): each row's own taps, a run
+// of `conv_width` for each of `groups` equal runs of channels, are added to
+// the weight's.
+//
+// `PIE_BIAS`: a bias a channel, added to the sum before the SiLU.
+//
 // Weights are `[channels, conv_width]`, the taps of channel `c` at
 // `c * conv_width`. The grid is (channel pairs, rows or requests).
+//
+// `PIE_ODD`: an odd channel count. The last
+// lane has one channel, and a row may start in the word the one before it
+// ends in: a lane lands each half through atomics on its word, whose other
+// half keeps what another lane lands there.
 
 #define HIST_MAX 64
+
+#if defined(PIE_ODD)
+#define Y_WORD Atomic<uint>
+#else
+#define Y_WORD uint
+#endif
 
 #if defined(PIE_COMMITTED)
 [[vk::binding(0)]] StructuredBuffer<uint> x;
@@ -32,7 +49,7 @@
 [[vk::binding(3)]] StructuredBuffer<int> commit;
 [[vk::binding(4)]] StructuredBuffer<int> slots;
 [[vk::binding(5)]] StructuredBuffer<uint> weight;
-[[vk::binding(6)]] RWStructuredBuffer<uint> y;
+[[vk::binding(6)]] RWStructuredBuffer<Y_WORD> y;
 #if defined(PIE_SNAPS)
 [[vk::binding(7)]] StructuredBuffer<int> pie_snaps;
 #define SEGMENTS_AT 8
@@ -44,8 +61,11 @@
 [[vk::binding(1)]] StructuredBuffer<int> indptr;
 [[vk::binding(2)]] StructuredBuffer<uint> weight;
 [[vk::binding(3)]] StructuredBuffer<uint> slots;
-[[vk::binding(4)]] RWStructuredBuffer<uint> y;
-#if defined(PIE_SNAPS)
+[[vk::binding(4)]] RWStructuredBuffer<Y_WORD> y;
+#if defined(PIE_OWN)
+[[vk::binding(5)]] StructuredBuffer<uint> own_taps;
+#define SEGMENTS_AT 6
+#elif defined(PIE_SNAPS)
 [[vk::binding(5)]] StructuredBuffer<int> pie_snaps;
 #define SEGMENTS_AT 6
 #else
@@ -55,12 +75,23 @@
 [[vk::binding(0)]] StructuredBuffer<uint> x;
 [[vk::binding(1)]] StructuredBuffer<uint> weight;
 [[vk::binding(2)]] StructuredBuffer<uint> slots;
-[[vk::binding(3)]] RWStructuredBuffer<uint> y;
+[[vk::binding(3)]] RWStructuredBuffer<Y_WORD> y;
+#if defined(PIE_OWN)
+[[vk::binding(4)]] StructuredBuffer<uint> own_taps;
+#define SEGMENTS_AT 5
+#else
 #define SEGMENTS_AT 4
 #endif
+#endif
+#if defined(PIE_BIAS)
+[[vk::binding(SEGMENTS_AT)]] StructuredBuffer<uint> bias;
+#define POOL_AT (SEGMENTS_AT + 1)
+#else
+#define POOL_AT SEGMENTS_AT
+#endif
 // The history bank, in the chunk pool's segments (`prim/pool.slang`).
-PIE_POOL_SEGMENTS(RWStructuredBuffer, float, SEGMENTS_AT)
-#define PARAMS_AT (SEGMENTS_AT + 4)
+PIE_POOL_SEGMENTS(RWStructuredBuffer, float, POOL_AT)
+#define PARAMS_AT (POOL_AT + 4)
 
 struct Params {
     uint seg_words;
@@ -87,6 +118,9 @@ struct Params {
 #if defined(PIE_SNAPS)
     int snap_lane0;
 #endif
+#if defined(PIE_OWN)
+    int groups;
+#endif
 };
 PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
 
@@ -110,6 +144,8 @@ struct Column {
     uint slab;
     uint pitch;
     uint col;
+    // Whether the lane's second channel is there.
+    bool both;
 };
 
 Column column(uint at, uint chans, uint c) {
@@ -117,6 +153,7 @@ Column column(uint at, uint chans, uint c) {
     out.slab = pie_piece_unit(at, c) * params.slot_stride;
     out.pitch = min(params.piece_atoms, chans);
     out.col = c % params.piece_atoms;
+    out.both = paired(chans, c);
     return out;
 }
 
@@ -124,20 +161,73 @@ float silu(float z) {
     return z / (1.0 + exp(-z));
 }
 
+// Whether a lane whose first channel is `c` has a second.
+bool paired(uint chans, uint c) {
+#if defined(PIE_ODD)
+    return c + 1u < chans;
+#else
+    return true;
+#endif
+}
+
 // Channels `c` and `c + 1` of row `row`.
 float2 x_at(uint row, uint chans, uint c) {
+#if defined(PIE_ODD)
+    uint at = (PIE_FIRE(row0) + row) * chans + c;
+    return float2(bf16_at(x, at), paired(chans, c) ? bf16_at(x, at + 1u) : 0.0);
+#else
     uint word = x[((PIE_FIRE(row0) + row) * chans + c) >> 1];
     return float2(bf16_to_f32(word & 0xffffu), bf16_to_f32(word >> 16));
+#endif
+}
+
+#if defined(PIE_ODD)
+void y_half(uint at, float v) {
+    uint shift = (at & 1u) * 16u;
+    y[at >> 1].and(~(0xffffu << shift));
+    y[at >> 1].or(f32_to_bf16(v) << shift);
+}
+#endif
+
+// Channels `c` and `c + 1` of row `row` of the output.
+void y_land(uint row, uint chans, uint c, float2 v) {
+    uint at = (PIE_FIRE(row0) + row) * chans + c;
+#if defined(PIE_ODD)
+    y_half(at, v.x);
+    if (paired(chans, c)) {
+        y_half(at + 1u, v.y);
+    }
+#else
+    y[at >> 1] = pack_bf16(v.x, v.y);
+#endif
+}
+
+// Tap `k` of channels `c` and `c + 1` at row `row`.
+float2 tap_at(uint row, uint chans, uint c, int k) {
+    uint width = uint(params.conv_width);
+    // (a lane of one channel reads it twice: its second is landed nowhere)
+    uint d = paired(chans, c) ? c + 1u : c;
+    float2 w = float2(bf16_at(weight, c * width + uint(k)), bf16_at(weight, d * width + uint(k)));
+#if defined(PIE_OWN)
+    uint groups = uint(params.groups);
+    uint each = chans / groups;
+    uint first = (PIE_FIRE(row0) + row) * groups * width + uint(k);
+    w += float2(bf16_at(own_taps, first + c / each * width), bf16_at(own_taps, first + d / each * width));
+#endif
+    return w;
 }
 
 void y_put(uint row, uint chans, uint c, float2 v) {
+#if defined(PIE_BIAS)
+    v += float2(bf16_at(bias, c), bf16_at(bias, paired(chans, c) ? c + 1u : c));
+#endif
 #if defined(PIE_SHORT)
 #if defined(PIE_ADDS_INPUT)
     v += x_at(row, chans, c);
 #endif
-    y[((PIE_FIRE(row0) + row) * chans + c) >> 1] = pack_bf16(v.x, v.y);
+    y_land(row, chans, c, v);
 #else
-    y[((PIE_FIRE(row0) + row) * chans + c) >> 1] = pack_bf16(silu(v.x), silu(v.y));
+    y_land(row, chans, c, float2(silu(v.x), silu(v.y)));
 #endif
 }
 
@@ -149,7 +239,7 @@ void past_load(Column at, int hist, out float2 past[HIST_MAX]) {
 #define CONV_PAST_LOAD(buf_) \
     for (int s = 0; s < hist; s++) { \
         uint i = first + uint(s) * at.pitch + at.col; \
-        past[s] = float2(buf_[i], buf_[i + 1u]); \
+        past[s] = float2(buf_[i], at.both ? buf_[i + 1u] : 0.0); \
     }
     PIE_POOL_BRANCH(seg, CONV_PAST_LOAD)
 }
@@ -160,7 +250,9 @@ void past_put(Column at, int s, float2 v) {
     uint i = first + uint(s) * at.pitch + at.col;
 #define CONV_PAST_PUT(buf_) \
     buf_[i] = v.x; \
-    buf_[i + 1u] = v.y;
+    if (at.both) { \
+        buf_[i + 1u] = v.y; \
+    }
     PIE_POOL_BRANCH(seg, CONV_PAST_PUT)
 }
 
@@ -173,8 +265,6 @@ void walk(Column slab, int begin, int span, int keep, uint chans, uint c, int sn
     int width = params.conv_width;
     int dil = params.dilation;
     int hist = (width - 1) * dil + 1;
-    uint tap0 = c * uint(width);
-    uint tap1 = tap0 + uint(width);
     float2 past[HIST_MAX];
     past_load(slab, hist, past);
     for (int t = 0; t < span; t++) {
@@ -182,8 +272,7 @@ void walk(Column slab, int begin, int span, int keep, uint chans, uint c, int sn
         for (int k = 0; k < width; k++) {
             int src = t - (width - 1 - k) * dil;
             float2 tap = src < 0 ? past[hist + src] : x_at(uint(begin + src), chans, c);
-            float2 w = float2(bf16_at(weight, tap0 + uint(k)), bf16_at(weight, tap1 + uint(k)));
-            acc += tap * w;
+            acc += tap * tap_at(uint(begin + t), chans, c, k);
         }
         y_put(uint(begin + t), chans, c, acc);
     }
@@ -197,6 +286,7 @@ void walk(Column slab, int begin, int span, int keep, uint chans, uint c, int sn
         into.slab = pie_snap_unit(uint(snap), n, c) * params.slot_stride;
         into.pitch = slab.pitch;
         into.col = slab.col;
+        into.both = slab.both;
         for (int s = 0; s < hist; s++) {
             int src = at - hist + s;
             past_put(into, s, src < 0 ? past[hist + src] : x_at(uint(begin + src), chans, c));
@@ -261,16 +351,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
     Column slab = column(PIE_FIRE(row0) + r, chans, c);
     float2 past[HIST_MAX];
     past_load(slab, hist, past);
-    uint tap0 = c * uint(width);
-    uint tap1 = tap0 + uint(width);
     float2 fresh = x_at(r, chans, c);
     float2 acc = float2(0.0);
     for (int k = 0; k + 1 < width; k++) {
-        float2 w = float2(bf16_at(weight, tap0 + uint(k)), bf16_at(weight, tap1 + uint(k)));
-        acc += past[k * params.dilation + 1] * w;
+        acc += past[k * params.dilation + 1] * tap_at(r, chans, c, k);
     }
-    float2 last = float2(bf16_at(weight, tap0 + uint(width - 1)), bf16_at(weight, tap1 + uint(width - 1)));
-    acc += fresh * last;
+    acc += fresh * tap_at(r, chans, c, width - 1);
     y_put(r, chans, c, acc);
     for (int s = 0; s + 1 < hist; s++) {
         past_put(slab, s, past[s + 1]);
@@ -284,9 +370,46 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate ssm_conv1d_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1
 // pie:instantiate ssm_conv1d_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1
 // pie:instantiate ssm_conv1d_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_conv1d_short_add_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_add_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_add_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
 // pie:instantiate ssm_conv1d_short_bf16 PIE_GROUP_X=128 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_short_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_add_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_add_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_short_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_OWN=1
+// pie:instantiate ssm_conv1d_biased_bf16 PIE_GROUP_X=128 PIE_BIAS=1
+// pie:instantiate ssm_conv1d_biased_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_BIAS=1
+// pie:instantiate ssm_conv1d_biased_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_BIAS=1
+// pie:instantiate ssm_conv1d_biased_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_BIAS=1
+// pie:instantiate ssm_conv1d_biased_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_BIAS=1
+// pie:instantiate ssm_conv1d_odd_bf16 PIE_GROUP_X=128 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_own_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_OWN=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_OWN=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_own_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_OWN=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_biased_bf16 PIE_GROUP_X=128 PIE_BIAS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_biased_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_BIAS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_biased_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_BIAS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_add_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SHORT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_short_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_biased_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_BIAS=1 PIE_ODD=1
+// pie:instantiate ssm_conv1d_odd_biased_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1 PIE_BIAS=1 PIE_ODD=1

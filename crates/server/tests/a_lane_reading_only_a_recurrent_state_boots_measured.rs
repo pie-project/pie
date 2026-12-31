@@ -20,13 +20,13 @@ load("./lib/ssm.poem", "gdn_gates")
 
 def forward(s, all):
     y = s.embed(all.tokens())
-    qkv = ops.ssm.causal_conv1d(s.in_qkv(y), s.conv, all.state(s.conv_state), 4)
-    core = ops.ssm.gated_delta(qkv, s.in_z(y), gdn_gates(s.in_g(y), s.dt_bias, s.a_log), all.state(s.delta_state), 1, 1, 16, 16)
-    x = ops.gather.rows(ops.elemwise.add(s.mix(core.cast(y.dtype)), y), all.readout_rows())
+    qkv = ops.ssm.causal_conv1d(s.in_qkv(y), s.conv, s.conv_state, 4)
+    core = ops.ssm.gated_delta(qkv, gdn_gates(s.in_g(y), s.dt_bias, s.a_log), s.delta_state, 1, 1, 16, 16)
+    x = ops.elemwise.add(s.mix(core.cast(y.dtype)), y).read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def checkpoints(b, s):
-    for name in ["a_log", "conv", "dt_bias", "embed", "head", "in_g", "in_qkv", "in_z", "mix"]:
+    for name in ["a_log", "conv", "dt_bias", "embed", "head", "in_g", "in_qkv", "mix"]:
         read_weight(b, getattr(s, name), name + ".weight")
 
 def model():
@@ -34,7 +34,6 @@ def model():
     struct(
         embed = embed(64, 16),
         in_qkv = linear(16, 48),
-        in_z = linear(16, 16),
         in_g = linear(16, 2),
         conv = weight([48, 4]),
         dt_bias = weight([1]),
@@ -42,7 +41,7 @@ def model():
         mix = linear(16, 16),
         head = linear(16, 64),
         conv_state = state([4, 48], dtype.bf16),
-        delta_state = state([1, 16, 16], dtype.bf16),
+        delta_state = state([1, 16, 16], dtype.f32),
         layers = [1],
     ),
     forward,
@@ -54,7 +53,16 @@ def model():
 /// (`a_log` zero, so the state decays by a half a row).
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
-    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    // Its config names the .poem in its place.
+    let pointers = checkpoint::file::serve::Pointers {
+        poem: Some(checkpoint::file::serve::PoemPointer {
+            file: "named.poem".into(),
+            args: Vec::new(),
+        }),
+        driver: None,
+    };
+    let records = checkpoint::layout::Records::canonical();
+    let mut writer = checkpoint::file::write::Writer::create_serving(path, &pointers, records)?;
     let dtype = |name: &str| {
         if name == "a_log" {
             DType::F32
@@ -62,7 +70,7 @@ fn artifact_at(path: &Path) -> Result<()> {
             DType::Bf16
         }
     };
-    let matrices: [(&str, &[i64]); 9] = [
+    let matrices: [(&str, &[i64]); 8] = [
         ("a_log", &[1]),
         ("conv", &[48, 4]),
         ("dt_bias", &[1]),
@@ -70,7 +78,6 @@ fn artifact_at(path: &Path) -> Result<()> {
         ("head", &[64, 16]),
         ("in_g", &[2, 16]),
         ("in_qkv", &[48, 16]),
-        ("in_z", &[16, 16]),
         ("mix", &[16, 16]),
     ];
     for (id, (name, shape)) in matrices.into_iter().enumerate() {
@@ -90,11 +97,6 @@ fn artifact_at(path: &Path) -> Result<()> {
         };
         writer.add_tensor(&decl, &bytes)?;
     }
-    writer.add_profiled(
-        ztensor::vocab::CONFIG,
-        server::weights::CONFIG_OBJECT,
-        b"{}",
-    )?;
     writer.finish()?;
     Ok(())
 }

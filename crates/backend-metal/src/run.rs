@@ -4,7 +4,8 @@ use crate::kernels_metal::{
     Bank, Ctx, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor,
 };
 use engine::chunk::ShapeId;
-use poem_exec::fire::At;
+use poem_exec::fire::operand::{Copied, Extent, Operands};
+use poem_exec::fire::{At, reach};
 use poem_ir::{Def, Dim, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 use poem_ir::{NormAxis, NormWeight};
 
@@ -125,6 +126,8 @@ pub struct FireBindings {
     pub readout_rows: Tensor,
 
     pub readout_indptr: Vec<u32>,
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
 
     pub nan_flags: Option<Tensor>,
 
@@ -184,6 +187,7 @@ impl FireBindings {
     pub(crate) fn unstaged(trace: &poem_ir::Trace) -> FireBindings {
         use crate::device::handles::NIL;
         let ints = |rows: u32| Tensor::new(NIL, rows, 1, poem_ir::Dtype::I32);
+        let triple = Tensor::new(NIL, 1, 3, poem_ir::Dtype::I32);
         let boxes = Tensor::new(NIL, 1, 4, poem_ir::Dtype::I32);
         let packed = crate::inputs::PackingHandles {
             group_indptr: ints(2),
@@ -241,15 +245,16 @@ impl FireBindings {
             adapter_routes: Some(ints(1)),
             readout_rows: ints(1),
             readout_indptr: vec![0, 1],
+            clip_starts: Default::default(),
             nan_flags: None,
             patches,
             patch_segments: Some(ints(2)),
             patch_routes: Some(ints(1)),
-            patch_positions: Some(ints(1)),
-            patch_grids: Some(ints(1)),
-            patch_places: Some(ints(1)),
+            patch_positions: Some(triple),
+            patch_grids: Some(triple),
+            patch_places: Some(boxes),
             run_segments: Some(ints(2)),
-            mrope_positions: Some(ints(1)),
+            mrope_positions: Some(triple),
             picture_ends: Some(ints(1)),
             image_marks: Some(ints(1)),
             group_of_lane: Some(ints(1)),
@@ -309,6 +314,9 @@ pub enum StructSlot {
 pub struct Readers {
     of: Vec<Vec<u32>>,
     covered: Vec<bool>,
+    /// Per value, the first node whose launch may land it before its own node
+    /// runs (`poem_compiler::ahead`), as the arena holds its slot for it.
+    ahead: Vec<Option<u32>>,
 }
 
 impl Readers {
@@ -329,7 +337,13 @@ impl Readers {
             }
         }
         let covers = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+        let mut ahead: Vec<Option<u32>> = vec![None; trace.values.len()];
+        for (value, at) in poem_compiler::ahead::lands_ahead(trace) {
+            let first = &mut ahead[value.0 as usize];
+            *first = Some(first.map_or(at, |held| held.min(at)));
+        }
         Self {
+            ahead,
             of: readers,
             covered: covers.iter().map(Option::is_some).collect(),
         }
@@ -400,71 +414,14 @@ pub(crate) fn seat_routed(
     }
 }
 
-#[cfg(test)]
-mod seat_tests {
-    use super::{At, ExpertFill, LastFill, ShapeId, ValueId, seat_routed};
-
-    /// A fill that seats every expert but `drops`.
-    struct Fill {
-        drops: Option<i32>,
-    }
-
-    impl ExpertFill for Fill {
-        fn experts(&self, _: usize) -> Option<u32> {
-            Some(8)
-        }
-        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
-            Ok(())
-        }
-        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
-            experts.iter().copied().find(|e| Some(*e) == self.drops)
-        }
-        fn vacant(&self, _: usize) -> Option<u64> {
-            None
-        }
-        fn rows(&self, _: usize) -> Option<(u64, ShapeId)> {
-            None
-        }
-        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
-        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
-        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
-        assert!(
-            refused.contains("param 7") && refused.contains("expert 3"),
-            "{refused}"
-        );
-        // An expert the fire does not route to is not asked after.
-        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
-
-        let last = LastFill::default();
-        let place = At::new();
-        let ids = ValueId(3);
-        for cache in [ShapeId(7), ShapeId(8)] {
-            assert!(!last.seen(&place, ids, Some(cache)));
-            assert!(last.seen(&place, ids, Some(cache)));
-        }
-    }
-}
-
-type FillKey = (ValueId, Option<ShapeId>, u32, u32, bool);
+type FillKey = (ValueId, Option<ShapeId>, u32, u32);
 
 #[derive(Default)]
 struct LastFill(std::cell::Cell<Option<FillKey>>);
 
 impl LastFill {
     fn seen(&self, place: &At, ids: ValueId, cache: Option<ShapeId>) -> bool {
-        let key = (
-            ids,
-            cache,
-            place.region.get(),
-            place.run.get(),
-            place.tail.get(),
-        );
+        let key = (ids, cache, place.region.get(), place.run.get());
         self.0.replace(Some(key)) == Some(key)
     }
 }
@@ -535,9 +492,8 @@ pub struct Run<'c> {
     /// Per value, the nodes that read it.
     readers: &'c Readers,
 
-    /// Per value: a selection's packing table, or made of them alone
-    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
-    packing_rowed: &'c [bool],
+    /// How the values lie by row, which a window cuts them by.
+    laid: &'c reach::Rows,
 
     /// The register tile's input table the precast room holds, if one does.
     table: std::cell::Cell<Option<Laid>>,
@@ -620,13 +576,12 @@ struct Laid {
 }
 
 /// The rows of a value a walk's place reads: its window's spans (rows,
-/// patches, voxels), pass and tail; or, where the window is gathered into the
-/// copy room or cut into passes the encoder may skip, the region, run and
-/// tail themselves.
+/// patches, voxels); or, where the window is gathered into the copy room,
+/// the region and run themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rows {
-    Span([poem_exec::fire::MaskSpan; 3], bool),
-    Region(u32, u32, bool),
+    Span([poem_exec::fire::MaskSpan; 3]),
+    Region(u32, u32),
 }
 
 /// Where a routed MLP that keeps its rows sorted, as Splash's does, has got
@@ -769,7 +724,7 @@ impl<'c> Run<'c> {
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
             readers,
-            packing_rowed: &[],
+            laid: &reach::DECLARED,
             table: std::cell::Cell::new(None),
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
@@ -1143,6 +1098,15 @@ impl<'c> Run<'c> {
         (self.readers.covered.get(at as usize)).is_some_and(|&covered| covered)
     }
 
+    /// Whether the launch at node `at` may land each of `values` before its
+    /// own node runs: the arena keeps their slots theirs from there on.
+    pub(crate) fn lands_ahead(&self, at: u32, values: &[ValueId]) -> bool {
+        values.iter().all(|value| {
+            let first = self.readers.ahead.get(value.0 as usize).copied().flatten();
+            first.is_some_and(|first| first <= at)
+        })
+    }
+
     /// When a projection of `value` may run on the register tile (a 4-bit,
     /// 64-group bank over at most eight rows, a whole number of the tile's
     /// 64 columns), the arrival counters the widest split one takes: the
@@ -1219,6 +1183,7 @@ impl<'c> Run<'c> {
         };
         if !nodes.contains(&at)
             || !nodes.contains(&at2)
+            || !self.lands_ahead(at, &[y2])
             || d2 != head_dim
             || e2 != eps
             || x2 == y
@@ -1620,7 +1585,11 @@ impl<'c> Run<'c> {
         if experts == 0 || experts > moe::REGISTER_EXPERTS {
             return Ok(false);
         }
-        let shared = self.shared_tile(x, fold_at, fold, *folded, inter, columns);
+        // The grouping weighs the shared expert's gate beside the fold's
+        // weights, here: a fold whose weights are not yet made runs apart.
+        let shared = (self.made_before(*weights, y))
+            .then(|| self.shared_tile(x, fold_at, fold, *folded, inter, columns))
+            .flatten();
         let tiles = moe::register_tiles(rt.rows, rt.width, experts, shared.is_some());
         let Some(rooms) = self.register_rooms()? else {
             return Ok(false);
@@ -1682,6 +1651,21 @@ impl<'c> Run<'c> {
             region: (self.place.region.get(), self.place.run.get()),
         }));
         Ok(true)
+    }
+
+    /// Whether `value` stands made where the node writing `at` runs.
+    fn made_before(&self, value: ValueId, at: ValueId) -> bool {
+        use poem_ir::Def;
+        let def = |v: ValueId| self.values.get(v.0 as usize).map(|decl| &decl.def);
+        let Some(&Def::Op(here)) = def(at) else {
+            return false;
+        };
+        match def(value) {
+            Some(Def::Op(node)) => *node < here,
+            Some(Def::Merge(arms)) => arms.iter().all(|(arm, _)| self.made_before(*arm, at)),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// The shared expert of `x` that rides along as tile 0: the nodes after
@@ -1876,7 +1860,7 @@ impl<'c> Run<'c> {
             {
                 return false;
             }
-            let Some(window) = self.windows.at(index, 0) else {
+            let Some(window) = self.windows.get(index, 0) else {
                 return false;
             };
             if window.gathered.is_some()
@@ -2075,11 +2059,10 @@ impl<'c> Run<'c> {
         self
     }
 
-    /// The packing tables of the trace, and what is made of them alone
-    /// ([`poem_ir::packing_rowed`]).
+    /// How the trace's values lie by row.
     #[must_use]
-    pub(crate) fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
-        self.packing_rowed = rowed;
+    pub(crate) fn with_laid(mut self, laid: &'c reach::Rows) -> Self {
+        self.laid = laid;
         self
     }
 
@@ -2109,7 +2092,7 @@ impl<'c> Run<'c> {
 
     pub(crate) fn window(&self) -> Ran<&'c Window> {
         let (region, run) = (self.place.region.get(), self.place.run.get());
-        self.windows.at(region, run).ok_or_else(|| {
+        self.windows.get(region, run).ok_or_else(|| {
             run_fault(format!(
                 "region {region} has no run {run}; this fire cut it into {} over a template of {}",
                 self.windows.runs(region),
@@ -2127,7 +2110,7 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn qo_indptr_host(&self) -> Ran<&'c [i32]> {
-        Ok(&self.window()?.indptr_host)
+        Ok(&self.window()?.bounds)
     }
 
     /// Whether every lane in the active window carries exactly 1 token
@@ -2136,8 +2119,8 @@ impl<'c> Run<'c> {
         let Ok(window) = self.window() else {
             return false;
         };
-        if window.indptr_host.len() >= 2 {
-            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        if window.bounds.len() >= 2 {
+            window.bounds.windows(2).all(|w| w[1] - w[0] == 1)
         } else {
             window.span.rows == window.span.lanes
         }
@@ -2195,6 +2178,15 @@ impl<'c> Run<'c> {
 
     pub(crate) fn run_index(&self) -> u32 {
         self.place.run.get()
+    }
+
+    /// Whether `id`'s rows are a clip's voxels, or as many scaled.
+    pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
+        matches!(
+            &self.values[id.0 as usize].ty,
+            Ty::Tensor { shape, .. }
+                if matches!(shape.first(), Some(Dim::Voxels | Dim::VoxelsScaled(..)))
+        )
     }
 
     fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
@@ -2360,130 +2352,83 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn slice(&self, handle: Tensor, skip: u32, keep: u32) -> Ran<Tensor> {
-        if skip == 0 && keep >= handle.rows {
+        let lies = (handle.rows, handle.width, handle.dtype);
+        let Some(cut) = Extent::of(lies, (skip, keep)).map_err(run_fault)? else {
             return Ok(handle);
-        }
-        let stride = u64::from(handle.width)
-            * poem_compiler::arena::elem_bytes(handle.dtype).ok_or_else(|| {
-                run_fault(format!(
-                    "a {:?} rectangle has no element size and so no row to step by",
-                    handle.dtype
-                ))
-            })?;
-        let rows = keep.min(handle.rows.saturating_sub(skip));
-        let cut = self
-            .handles
-            .cut(
-                handle.buf,
-                u64::from(skip) * stride,
-                u64::from(rows) * stride,
-            )
-            .map_err(|fault| {
-                run_fault(format!(
-                    "the window's cut of handle {} at row {skip} for {rows} rows does \
-                     not land: {fault}",
-                    handle.buf
-                ))
-            })?;
-        Ok(Tensor::new(cut, rows, handle.width, handle.dtype))
+        };
+        let buf = (self.handles.cut(handle.buf, cut.skip, cut.bytes)).map_err(|fault| {
+            run_fault(format!(
+                "the window's cut of handle {} at row {skip} for {} rows does not land: {fault}",
+                handle.buf, cut.rows
+            ))
+        })?;
+        Ok(Tensor::new(buf, cut.rows, handle.width, handle.dtype))
+    }
+
+    /// What the launch in hand binds of each value.
+    fn operands(&self) -> Ran<Operands<'_>> {
+        Ok(Operands {
+            values: self.values,
+            laid: self.laid,
+            window: self.window()?,
+            read_out: self.read_out(),
+            clips: &self.fire.clip_starts,
+            piece: None,
+        })
     }
 
     fn cut(&self, id: ValueId, handle: Tensor) -> Ran<Tensor> {
-        let at = id.0 as usize;
-        if self.window()?.gathered.is_some() {
-            return self.compacted(id, handle);
+        let of = self.operands()?;
+        if let Some(gathered) = &self.window()?.gathered {
+            return match of.copied(id) {
+                Copied::Whole => Ok(handle),
+                Copied::Table(kind) => {
+                    let table = gathered.page_tables.get(self.table_of(kind));
+                    Ok(table.map_or(handle, |table| match kind {
+                        GeomKind::Indptr => table.page_indptr,
+                        GeomKind::Indices => table.page_indices,
+                        GeomKind::LastPageLen => table.last_page_lens,
+                        GeomKind::KvLen => table.kv_len,
+                        _ => handle,
+                    }))
+                }
+                Copied::Column => self.column(id, handle),
+            };
         }
-        // A selection's packing tables are indexed by group, or by the
-        // selection's own lanes in packing order, never by the fire's lanes:
-        // a window's lane offset slices neither them nor what is made of
-        // them alone (a group's bounds scaled to a coarser grid).
-        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
-            || self.packing_rowed.get(at).copied().unwrap_or(false)
-        {
-            return Ok(handle);
+        match of.span(id) {
+            Some((skip, keep)) => self.slice(handle, skip, keep),
+            None => Ok(handle),
         }
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return Ok(handle);
-        };
-        let seated = self.window()?;
-        let window = seated.span;
-        let tokens = seated.tokens;
-        let patch = seated.patch;
-        let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
-            Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
-            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
-            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => {
-                readout_span(&self.fire.readout_indptr, window.lane_offset, window.lanes)
-            }
-            Some(Dim::Const(_)) | None => return Ok(handle),
-            // A capturing lane's row lies in its program's guest region, never cut here.
-            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return Ok(handle),
-            Some(Dim::Patches) => (patch.row_offset, patch.rows),
-            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
-            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (seated.voxel.row_offset, seated.voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows)
-            }
-            Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
-            Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
-            Some(&Dim::Ragged { num, den, .. }) => {
-                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
-            }
-        };
-        self.slice(handle, skip, keep)
     }
 
-    fn compacted(&self, id: ValueId, handle: Tensor) -> Ran<Tensor> {
-        let at = id.0 as usize;
-        let gathered =
-            self.window()?.gathered.as_ref().ok_or_else(|| {
-                run_fault("`compacted` was reached outside a gathered window".into())
-            })?;
-        if let Def::Input(RuntimeInput::Geometry { kind }) = &self.values[at].def {
-            let Some(table) = gathered.page_tables.get(self.table_of(*kind)) else {
-                return Ok(handle);
-            };
-            return Ok(match kind {
-                GeomKind::Indptr => table.page_indptr,
-                GeomKind::Indices => table.page_indices,
-                GeomKind::LastPageLen => table.last_page_lens,
-                GeomKind::KvLen => table.kv_len,
-                _ => handle,
-            });
+    fn read_out(&self) -> reach::Readouts<'_> {
+        let bounds = &self.fire.readout_indptr;
+        reach::Readouts {
+            bounds,
+            every: bounds.last().copied().unwrap_or(0),
         }
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return Ok(handle);
-        };
-        Ok(match shape.first() {
-            Some(Dim::Tokens) => {
-                assert_eq!(
-                    self.copy.region,
-                    self.place.region.get(),
-                    "value {at} is being resolved inside a copied region whose gather \
-                     has not run; `poem_exec::fire::walk` brackets a copied region's \
-                     nodes and this is what says the bracket was lost",
-                );
-                let Some(key) = self.address(handle.buf) else {
-                    return Err(run_fault(format!(
-                        "value {at} is row-shaped and its handle {} resolves to no \
-                         binding; every operand of a copied region was minted by this \
-                         same fire",
-                        handle.buf
-                    )));
-                };
-                self.copy.tight(key).ok_or_else(|| {
-                    run_fault(format!(
-                        "value {at} is row-shaped and its column was not compacted; the \
-                         copy plan is built from the same region's operands the walk is \
-                         dispatching, so a miss is a plan and a template built apart"
-                    ))
-                })?
-            }
-            _ => handle,
-        })
+    }
+
+    /// The column a copied window's rows of value `id` were gathered into.
+    fn column(&self, id: ValueId, handle: Tensor) -> Ran<Tensor> {
+        assert_eq!(
+            self.copy.region,
+            self.place.region.get(),
+            "value {} is being resolved inside a copied region whose gather has not run; \
+             `poem_exec::fire::walk` brackets a copied region's nodes and this is what says \
+             the bracket was lost",
+            id.0,
+        );
+        (self.address(handle.buf))
+            .and_then(|key| self.copy.tight(key))
+            .ok_or_else(|| {
+                run_fault(format!(
+                    "value {} is row-shaped and its column was not compacted; the copy plan \
+                     is built from the same region's operands the walk is dispatching, so a \
+                     miss is a plan and a template built apart",
+                    id.0
+                ))
+            })
     }
 
     pub(crate) fn resolvable(&self, id: ValueId) -> bool {
@@ -2534,79 +2479,23 @@ impl<'c> Run<'c> {
         self.cut(id, self.whole(id)?)
     }
 
-    /// The row `segments` counts `rows`' row 0 at: a fire's table (the
-    /// patch rows' segments or runs, a selection's lane or group bounds)
-    /// counts the fire's rows, so the window's first row of `rows`; an op's,
-    /// its own rows from 0. A runtime input holding no row bounds is
-    /// refused, and so is a gathered window, whose rows its compacted copy no
-    /// longer stands at.
+    /// The row `segments` counts `rows`' first at ([`reach::Rows::segments_base`]).
     pub(crate) fn segments_base(&self, segments: ValueId, rows: ValueId) -> Ran<u32> {
-        const OP: &str = "attn.dense";
-        let Def::Input(input) = &self.values[segments.0 as usize].def else {
-            return Ok(0);
-        };
-        let fire_rows = match input {
-            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
-            RuntimeInput::Geometry { kind } => match kind {
-                GeomKind::GroupIndptr { .. }
-                | GeomKind::GroupIndptrAt { .. }
-                | GeomKind::LaneIndptr { .. } => true,
-                GeomKind::Indptr
-                | GeomKind::Indices
-                | GeomKind::SeqLens
-                | GeomKind::LastPageLen
-                | GeomKind::KvLen
-                | GeomKind::RowValid
-                | GeomKind::RequestOfToken
-                | GeomKind::WritePage { .. }
-                | GeomKind::WriteOffset { .. }
-                | GeomKind::GroupOfLane => false,
-            },
-            _ => false,
-        };
-        let refused = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
-        if !fire_rows {
-            return Err(refused(format!("the fire's {input:?} holds no row bounds")));
-        }
-        let seated = self.window()?;
-        if seated.gathered.is_some() {
-            return Err(refused(
-                "a gathered window's rows stand where the fire's bounds do not count".into(),
-            ));
-        }
-        let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
-            return Ok(0);
-        };
-        Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.tokens.row_offset,
-            Some(Dim::Patches) => seated.patch.row_offset,
-            Some(Dim::Voxels) => seated.voxel.row_offset,
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows).0
+        (self.operands()?.segments_base(segments, rows)).map_err(|detail| {
+            crate::kernels_metal::Error::Backend {
+                op: "attn.dense",
+                detail,
             }
-            _ => 0,
         })
     }
 
-    /// The row `grid` addresses `rows`' row 0 at: the fire's grids hold fire-wide rows, so the
-    /// window's first row; a grid an op derived counts from the window's first clip, so 0.
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
     pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> Ran<u32> {
-        let seated = self.window()?;
-        if seated.gathered.is_some()
-            || !matches!(
-                self.values[grid.0 as usize].def,
-                Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
-            )
-        {
-            return Ok(0);
-        }
-        let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
-            return Ok(0);
-        };
-        Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.tokens.row_offset,
-            Some(Dim::Voxels) => seated.voxel.row_offset,
-            _ => 0,
+        (self.operands()?.grid_base(grid, rows)).map_err(|detail| {
+            crate::kernels_metal::Error::Backend {
+                op: "a clip's grid",
+                detail,
+            }
         })
     }
 
@@ -3029,8 +2918,9 @@ impl<'c> Run<'c> {
     }
 
     /// Each lane's keys on its last page of cache row `cache`, as the cache's
-    /// own page table states them (the window's lanes).
-    pub(crate) fn last_page_lens(&self, cache: ValueId) -> Ran<Tensor> {
+    /// own page table states them: the whole fire's, as a row names its lane
+    /// (`request_of_token`), or a gathered copy's own seats.
+    pub(crate) fn last_page_lens(&self, cache: ValueId) -> Ran<reach::ByFireLane<Tensor>> {
         let table = match self.values.get(cache.0 as usize).map(|v| &v.def) {
             Some(Def::Cache(row)) => self
                 .caches
@@ -3046,20 +2936,17 @@ impl<'c> Run<'c> {
                 )));
             }
         };
-        match &self.window()?.gathered {
+        let lens = match &self.window()?.gathered {
             Some(gathered) => gathered
                 .page_tables
                 .get(table)
                 .map(|seat| seat.last_page_lens)
                 .ok_or_else(|| {
                     run_fault(format!("the gathered window binds no page table {table}"))
-                }),
-            None => {
-                let lens = self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table)?;
-                let span = self.window()?.span;
-                self.slice(lens, span.lane_offset, span.lanes)
-            }
-        }
+                })?,
+            None => self.geometry_of(cache.0 as usize, GeomKind::LastPageLen, table)?,
+        };
+        Ok(reach::ByFireLane::whole(lens))
     }
 
     pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<PoolSlabs> {
@@ -3238,16 +3125,9 @@ impl<'c> Run<'c> {
     fn rows_here(&self) -> Ran<Rows> {
         let window = self.window()?;
         Ok(if window.gathered.is_some() {
-            Rows::Region(
-                self.place.region.get(),
-                self.place.run.get(),
-                self.place.tail.get(),
-            )
+            Rows::Region(self.place.region.get(), self.place.run.get())
         } else {
-            Rows::Span(
-                [window.span, window.patch, window.voxel],
-                self.place.tail.get(),
-            )
+            Rows::Span([window.span, window.patch, window.voxel])
         })
     }
 
@@ -3498,11 +3378,9 @@ impl<'c> Run<'c> {
             "a decode over readout rows runs in a window of whole lanes, and this one \
              was gathered"
         );
-        let (skip, keep) = readout_span(
-            &self.fire.readout_indptr,
-            window.span.lane_offset,
-            window.span.lanes,
-        );
+        let (skip, keep) = self
+            .read_out()
+            .of(window.span.lane_offset, window.span.lanes);
         let t = &self.fire.tables;
         Ok(DecodePlan {
             positions: self.slice(t.readout_positions, skip, keep)?,
@@ -3561,26 +3439,53 @@ impl<'c> Run<'c> {
     }
 }
 
-fn readout_span(indptr: &[u32], lane_offset: u32, lanes: u32) -> (u32, u32) {
-    let first = indptr[lane_offset as usize];
-    let end = indptr[(lane_offset + lanes) as usize];
-    (first, end - first)
-}
-
 #[cfg(test)]
-mod readout_tests {
-    use super::readout_span;
+mod seat_tests {
+    use super::{At, ExpertFill, LastFill, ShapeId, ValueId, seat_routed};
+
+    /// A fill that seats every expert but `drops`.
+    struct Fill {
+        drops: Option<i32>,
+    }
+
+    impl ExpertFill for Fill {
+        fn experts(&self, _: usize) -> Option<u32> {
+            Some(8)
+        }
+        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
+            experts.iter().copied().find(|e| Some(*e) == self.drops)
+        }
+        fn vacant(&self, _: usize) -> Option<u64> {
+            None
+        }
+        fn rows(&self, _: usize) -> Option<(u64, ShapeId)> {
+            None
+        }
+        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn lane_windows_preserve_readout_order_and_duplicates() {
-        let rows = [0, 512, 1, 1, 520, 515];
-        let indptr = [0, 4, 6];
-        let select = |lane, count| {
-            let (first, rows_count) = readout_span(&indptr, lane, count);
-            &rows[first as usize..(first + rows_count) as usize]
-        };
-        assert_eq!(select(0, 1), &[0, 512, 1, 1]);
-        assert_eq!(select(1, 1), &[520, 515]);
-        assert_eq!(select(0, 2), &rows);
-        assert!(select(2, 0).is_empty());
+    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
+        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
+        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
+        assert!(
+            refused.contains("param 7") && refused.contains("expert 3"),
+            "{refused}"
+        );
+        // An expert the fire does not route to is not asked after.
+        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
+
+        let last = LastFill::default();
+        let place = At::new();
+        let ids = ValueId(3);
+        for cache in [ShapeId(7), ShapeId(8)] {
+            assert!(!last.seen(&place, ids, Some(cache)));
+            assert!(last.seen(&place, ids, Some(cache)));
+        }
     }
 }

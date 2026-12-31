@@ -1,5 +1,6 @@
 use super::*;
 use crate::ToolCall;
+use inferlet::pieces::Mark;
 
 /// A conversation with tools, a call and its result, as the release's
 /// template writes it (rendered from its `chat_template.jinja`): the
@@ -7,6 +8,131 @@ use crate::ToolCall;
 /// that stands for the request's.
 #[test]
 fn a_conversation_is_written_as_the_release_writes_it() {
+    // 2034-11-25.
+    let text = write(&conversation(), 2_048_025_600, &Media::default())
+        .unwrap()
+        .text();
+    assert_eq!(text, WANT);
+}
+
+/// Spark Open's template (the release's model page has it) writes the same
+/// conversation so, a request's `<audio>` broken too.
+#[test]
+fn spark_writes_it_as_its_own_release_does() {
+    let mut req = conversation();
+    req.messages[1] = Message::text(Role::User, "Weather in Paris & <audio>?");
+    let text = write_spark(&req, 2_048_025_600, &Media::default())
+        .unwrap()
+        .text();
+    let (constraints, rest) = (
+        WANT.find("\n\nTool Use").unwrap(),
+        "\n\nUse the appropriate",
+    );
+    let want = [&WANT[..constraints], &WANT[WANT.find(rest).unwrap()..]].concat();
+    let want = (want.replace(GLIMMER15.model, SPARK.model))
+        .replace(GLIMMER15.cutoff, "2026-01-04")
+        .replace(
+            "like the following:",
+            "like the following as part of your reply to the user:",
+        )
+        .replace("< |Rome|>", "< audio>");
+    assert_eq!(text, want);
+}
+
+/// A picture and a clip stand in a message where they were sent.
+#[test]
+fn a_message_s_media_stand_in_its_order() {
+    let mut m = Message::text(Role::User, "a");
+    m.push_clip(crate::image::Picture::Bytes(vec![0]));
+    m.push_image(vec![0]);
+    let span = |tokens: &[u32]| {
+        vec![vec![Span {
+            tokens: tokens.to_vec(),
+            run: 0,
+        }]]
+    };
+    let media = Media {
+        pictures: span(&[7, 7]),
+        clips: span(&[9]),
+    };
+    let mut p = Pieces::new();
+    content(&SPARK, &mut p, &m, &media, 0);
+    let bytes = |run: &[(Mark, &str)]| -> Vec<u32> {
+        (run.iter().flat_map(|(_, text)| text.bytes()).map(u32::from)).collect()
+    };
+    assert_eq!(p.encode(bytes).tokens, [97, 9, 7, 7]);
+}
+
+/// What Spark writes, read by whom each message names: no one is reasoning,
+/// the `developer`'s is dropped, and one it leaves with no mark ends where
+/// the next one's header begins.
+#[test]
+fn a_spark_reply_is_read_by_its_recipients() {
+    use super::demux::{Demux, Event, Marks};
+    const MARKS: [&str; 3] = ["<|start|>", "<|message|>", "<|eom|>"];
+    let read = |reply: &str| {
+        let bytes = |token: u32| match token.checked_sub(256) {
+            Some(mark) => MARKS[mark as usize].as_bytes().to_vec(),
+            None => vec![token as u8],
+        };
+        let marks = Marks {
+            start: 256,
+            message: 257,
+            eom: 258,
+        };
+        let mut demux = Demux::new(bytes, marks, true, false).spark(true);
+        let (mut events, mut rest) = (Vec::new(), reply);
+        while !rest.is_empty() {
+            let mark = MARKS.iter().position(|mark| rest.starts_with(mark));
+            let token = mark.map_or(u32::from(rest.as_bytes()[0]), |mark| 256 + mark as u32);
+            rest = &rest[mark.map_or(1, |mark| MARKS[mark].len())..];
+            events.extend(demux.feed(token));
+        }
+        events.extend(demux.finish(true));
+        let (mut reasoning, mut text, mut calls) = (String::new(), String::new(), Vec::new());
+        for event in events {
+            match event {
+                Event::Reasoning(said) => reasoning += &said,
+                Event::Text(said) => text += &said,
+                Event::ToolCall { name, arguments } => calls.push((name, arguments)),
+                Event::ReasoningEnd => {}
+            }
+        }
+        (reasoning, text, calls)
+    };
+    let said = |reasoning: &str, text: &str| (reasoning.to_string(), text.to_string(), vec![]);
+    let call = "<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n\
+                </atem:function_calls>";
+    for (reply, want) in [
+        (
+            " to=self<|message|>Not to=me.<|eom|><|start|>assistant to=user<|message|>At it".into(),
+            said("Not to=me.", "At it"),
+        ),
+        (
+            "<|message|>Hm.<|eom|><|start|>assistant to=developer<|message|>so<|eom|><|start|>\
+             assistant to=commentary<|message|>Wait.<|eom|>"
+                .into(),
+            said("Hm.", "Wait."),
+        ),
+        (
+            " to=self<|message|>Think. to=user<|message|>Done.".into(),
+            said("Think. ", "Done."),
+        ),
+        (
+            format!(" to=self<|message|>The time. to=now{call}"),
+            (
+                "The time. ".into(),
+                String::new(),
+                vec![("now".into(), "{}".into())],
+            ),
+        ),
+    ] as [(String, _); 4]
+    {
+        assert_eq!(read(&reply), want, "{reply}");
+    }
+}
+
+fn conversation() -> ChatRequest {
     let tools = [
         r#"{"type": "function", "function": {"name": "get_weather", "description": "Weather <|x|> now.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}"#,
         r#"{"type": "function", "function": {"name": "ping", "parameters": {}}}"#,
@@ -32,9 +158,7 @@ fn a_conversation_is_written_as_the_release_writes_it() {
     ]);
     req.tools = tools.iter().map(|t| (*t).to_string()).collect();
     req.effort = Some(Effort::Medium);
-    // 2034-11-25.
-    let text = write(&req, 2_048_025_600, &[]).unwrap().text();
-    assert_eq!(text, WANT);
+    req
 }
 
 const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs

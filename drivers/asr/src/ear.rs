@@ -11,7 +11,48 @@ use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
 
-pub use compat::hear::{Conv, after_convs};
+pub use compat::hear::{Conv, Grid, after_convs};
+
+/// The longest clip, in whole seconds, this deployment hears at once: what
+/// one pass of the stem seats ([`stem_seconds`]), or less where a fire holds
+/// fewer of its rows ([`rows_held`]). A clip padded to a window is its window
+/// however it is cut, and one past a fire is refused ([`Ear::fits`]).
+pub fn seated_seconds(clip: &Audio) -> Option<usize> {
+    let stem = stem_seconds(clip);
+    let (Ok(ear), Some(rows)) = (Ear::bound(), rows_held()) else {
+        return stem;
+    };
+    if ear.chunk.is_some() {
+        return stem;
+    }
+    let heard = clip.seconds().ceil() as usize;
+    match ear.seconds_of(rows, stem.map_or(heard, |stem| stem.min(heard))) {
+        Some(held) => Some(held),
+        None => stem,
+    }
+}
+
+/// The most of the stem's rows one fire holds: the encoder's, a row each where
+/// it reads them as rows and else the voxels of its clip, those it reads out,
+/// and the decoder's memory of them; none where nothing bounds them.
+fn rows_held() -> Option<u32> {
+    let encode = Lane::of("audio.encode").ok()?;
+    let by_row = |lane: &Lane| lane.input_on(model::InputAxis::Row).is_ok();
+    let memory = Lane::on("decode", Some("memory")).is_ok_and(|lane| by_row(&lane));
+    let rows = (by_row(&encode) || memory).then(model::max_pass_rows);
+    let voxels = (encode.input_on(model::InputAxis::Voxel).ok()).and_then(|input| {
+        let on = [("reading".to_string(), encode.reading.clone())];
+        let fire = model::max_pass_voxels(&on).ok().filter(|&most| most > 0);
+        let seat = input.rows.and_then(model::RowCount::most);
+        fire.into_iter().chain(seat).min()
+    });
+    let read = (encode.decl.outputs.iter())
+        .filter(|output| output.readout)
+        .map(|output| output.max_rows);
+    (rows.into_iter().chain(voxels).chain(read))
+        .filter(|&most| most > 0)
+        .min()
+}
 
 /// The longest clip, in whole seconds, one pass of the stem (`audio.conv`)
 /// hears as this deployment seats it: its voxel input's most a lane
@@ -20,7 +61,7 @@ pub use compat::hear::{Conv, after_convs};
 /// `rate` over `hop`, a frame a sample where it states none); none where
 /// the stem states no most. Not `clip`'s own frames over its seconds: a
 /// clip padded to a window (`pad_to`) has the window's frames.
-pub fn seated_seconds(clip: &Audio) -> Option<usize> {
+fn stem_seconds(clip: &Audio) -> Option<usize> {
     let conv = Lane::of("audio.conv").ok()?;
     let input = conv.input_on(model::InputAxis::Voxel).ok()?;
     let most = input.rows.and_then(model::RowCount::most)?;
@@ -57,39 +98,27 @@ pub struct Ear {
     pub chunk: Option<usize>,
 }
 
-/// How a run of `len` frames of `mels` bands lies in the stem's grid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Grid {
-    /// A picture of bands by frames, one channel: `[mels, len, 1]`.
-    #[default]
-    Bands,
-    /// A row of frames, the bands its channels: `[1, len, mels]`.
-    Channels,
-    /// The frames along the grid's depth, the bands its channels:
-    /// `[len, 1, 1, mels]`.
-    Depth,
-}
-
-impl Grid {
-    /// Whether a run lies frame by frame, each frame's bands together.
-    pub fn by_frame(self) -> bool {
-        self != Grid::Bands
-    }
-
-    pub fn shape(self, mels: u32, len: u32) -> Vec<u32> {
-        match self {
-            Grid::Bands => vec![mels, len, 1],
-            Grid::Channels => vec![1, len, mels],
-            Grid::Depth => vec![len, 1, 1, mels],
-        }
-    }
-}
-
 impl Ear {
     /// The seconds between two frames.
     pub fn frame_seconds(&self) -> f64 {
         f64::from(self.hop.unwrap_or(1)) / f64::from(self.rate.max(1))
+    }
+
+    /// The seconds between two rows of the stem.
+    pub fn row_seconds(&self) -> f64 {
+        let strides: usize = self.convs.iter().map(|c| c.stride).product();
+        self.frame_seconds() * strides as f64
+    }
+
+    /// The most whole seconds, under `most`, whose frames the stem makes no
+    /// more than `rows` rows of; none where `most` of them are.
+    fn seconds_of(&self, rows: u32, most: usize) -> Option<usize> {
+        let holds = |seconds: usize| {
+            // (a frame more where a clip's edges are padded)
+            let frames = (seconds as f64 / self.frame_seconds()) as usize + 1;
+            after_convs(&self.convs, frames) <= rows as usize
+        };
+        (!holds(most)).then(|| (1..most).rev().find(|&s| holds(s)).unwrap_or(1))
     }
 
     /// The bound model's, its `meta.audio`.
@@ -128,6 +157,20 @@ impl Ear {
         Ok((features, steps))
     }
 
+    /// Whether one fire of `encode` hears `len` frames.
+    ///
+    /// # Errors
+    ///
+    /// It hears fewer: the seconds it does, led with the code a request too
+    /// long is answered a 400 by ([`compat::ApiError`]).
+    pub(crate) fn fits(&self, encode: &Lane, len: u32) -> Result<()> {
+        if encode.input_on(model::InputAxis::Row).is_err() {
+            return Ok(());
+        }
+        let rows = after_convs(&self.convs, len as usize) as u32;
+        whole(rows, model::max_pass_rows(), self.row_seconds())
+    }
+
     /// The encoder's (`encode`'s) `hidden` rows over the stem's for `len`
     /// frames of `clip` from `start`, and their count.
     pub(crate) async fn hear(
@@ -139,11 +182,27 @@ impl Ear {
         len: u32,
         pipe: &Pipeline,
     ) -> Result<(Vec<f32>, u32)> {
+        self.fits(encode, len)?;
         let (features, steps) = self.stem(conv, clip, start, len, pipe).await?;
         let (axis, x) = rows_for(encode, features, steps)?;
         let hidden = encoded(encode, axis, "hidden", x, steps, pipe).await?;
         Ok((hidden, steps))
     }
+}
+
+/// [`Ear::fits`] of `rows` rows of `seconds` each in a fire of `most` (0:
+/// no bound).
+fn whole(rows: u32, most: u32, seconds: f64) -> Result<()> {
+    if most == 0 || rows <= most {
+        return Ok(());
+    }
+    let long = |rows: u32| f64::from(rows) * seconds;
+    Err(format!(
+        "[context_length_exceeded] the model hears {:.1} s of audio at once ({rows} rows), and \
+         one fire of this engine holds {:.1} s ({most} rows)",
+        long(rows),
+        long(most)
+    ))
 }
 
 /// The stem's `steps` rows `features` as the channel `encode` reads them:
@@ -198,6 +257,27 @@ mod tests {
     #[test]
     fn a_clip_padded_to_its_window_is_seated_the_window() {
         assert_eq!(seconds_within(3000, 80, 80, 160, 16000), 30);
+    }
+
+    /// A fire of 640 rows hears 15 s at once of Moonshine's 41.7 rows a
+    /// second, whatever its stem seats, and any clip of fewer rows whole.
+    #[test]
+    fn a_clip_past_a_fire_is_heard_in_pieces_of_what_it_holds() {
+        let ear: Ear = serde_json::from_value(serde_json::json!({
+            "rate": 16000, "convs": [[127, 64, 0], [7, 3, 0], [3, 2, 0]],
+        }))
+        .unwrap();
+        assert_eq!(ear.seconds_of(640, 64), Some(15));
+        assert_eq!(ear.seconds_of(640, 15), None);
+        assert_eq!(ear.seconds_of(4096, 64), None);
+    }
+
+    #[test]
+    fn a_window_past_a_fire_is_refused_with_the_seconds_it_holds() {
+        assert_eq!(whole(1500, 1500, 0.02), Ok(()));
+        let why = whole(1500, 512, 0.02).unwrap_err();
+        assert!(why.starts_with("[context_length_exceeded] "), "{why}");
+        assert!(why.contains("30.0 s") && why.contains("10.2 s"), "{why}");
     }
 
     #[test]

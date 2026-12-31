@@ -3,23 +3,21 @@
 # MLA every `c.full_attn_every` layers (Kimi-K3.1's MLA keys picked by a DSA
 # indexer, where `c.index_heads` states one), one dense SiTU layer then
 # routed SiTU experts in a latent subspace `c.moe_latent` wide, the
-# residual stream carried as AttnRes blocks.
+# residual stream carried as AttnRes blocks. Its picture tower, MoonViT, is
+# the part `vision`.
 #
-# Its routed banks state no dtype: they are the group `experts`, held at
-# the deployment's precision (the release's compressed-tensors MXFP4, or
-# bf16). Every other weight is bf16 whatever it deploys. Its latent rows and indexer keys are kept at
-# the deployment's kv dtype.
+# Every other weight is bf16 whatever it deploys. Its latent rows and indexer
+# keys are kept at the deployment's kv dtype.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
 # size=k3p1_pro`); a release is read onto it by importers/kimi_k3.poem.
 
-load("./lib/attn.poem", "attend_mla", "mla_latents")
+load("./lib/attn.poem", "attend_latent", "mla_latents")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
-load("./lib/mlp.poem", "gating", "glu")
+load("./lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
-load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX")
 
 # Kimi's token ids: its tiktoken ranks, then the reserved tail its
@@ -34,8 +32,8 @@ KIMI_TOKENIZER = tokenizer.byte_bpe(vocab = KIMI_VOCAB, split = KIMI_SPLIT_REGEX
 def res_blend(hidden, eps):
     """AttnRes softmax residual blend across closed blocks and the running prefix."""
     s = struct(
-        norm = weight([hidden], dtype.bf16),
-        proj = weight([1, hidden], dtype.bf16),
+        norm = weight([hidden]),
+        proj = weight([1, hidden]),
     )
 
     def forward(s, prefix, blocks):
@@ -47,30 +45,29 @@ def kda_mixer(c):
     """KDA linear-attention mixer over a short causal conv and f32 delta-rule state."""
     width = c.kda_heads * c.kda_head_dim
     s = struct(
-        q = linear(c.hidden, width, dtype.bf16),
-        k = linear(c.hidden, width, dtype.bf16),
-        v = linear(c.hidden, width, dtype.bf16),
-        conv = causal_conv(3 * width, c.kda_conv_kernel, dtype.bf16),
-        f_a = linear(c.hidden, c.kda_f_rank, dtype.bf16),
-        f_b = linear(c.kda_f_rank, width, dtype.bf16),
-        gate = linear(c.hidden, width, dtype.bf16),
-        b = linear(c.hidden, c.kda_heads, dtype.bf16),
+        q = linear(c.hidden, width),
+        k = linear(c.hidden, width),
+        v = linear(c.hidden, width),
+        conv = causal_conv(3 * width, c.kda_conv_kernel),
+        f_a = linear(c.hidden, c.kda_f_rank),
+        f_b = linear(c.kda_f_rank, width),
+        gate = linear(c.hidden, width),
+        b = linear(c.hidden, c.kda_heads),
         dt_bias = weight([c.kda_heads, c.kda_head_dim], dtype.f32),
         a_log = weight([c.kda_heads], dtype.f32),
         o_norm = weight([c.kda_head_dim], dtype.f32),
-        o_proj = linear(width, c.hidden, dtype.bf16),
-        conv_state = state([c.kda_conv_kernel, 3 * width], dtype.bf16),
+        o_proj = linear(width, c.hidden),
+        conv_state = state([c.kda_conv_kernel, 3 * width]),
         delta_state = state([c.kda_heads, c.kda_head_dim, c.kda_head_dim], dtype.f32),
     )
 
     def forward(s, x, inputs):
-        conv_st = inputs.state(s.conv_state)
-        delta_st = inputs.state(s.delta_state)
+        delta_st = s.delta_state
         qkv = ops.gather.concat_cols([s.q(x), s.k(x), s.v(x)])
         f = s.f_b(s.f_a(x))
         b = s.b(x)
         core = ops.ssm.kda(
-            s.conv(qkv, conv_st),
+            s.conv(qkv, s.conv_state),
             f,
             b,
             s.dt_bias,
@@ -78,7 +75,7 @@ def kda_mixer(c):
             delta_st,
             c.kda_heads,
             c.kda_head_dim,
-            c.kda_norm_eps,
+            c.kda_qk_eps,
             c.gate_floor,
         )
         o = rmsnorm_gated_by(core, s.gate(x), s.o_norm, c.kda_heads, c.kda_norm_eps)
@@ -90,19 +87,18 @@ def dsa_indexer(c, keys):
     """NoPE lightning indexer picking `index_top_k` keys for Kimi-K3.1 MLA layers."""
     index_width = c.index_heads * c.index_head_dim
     s = struct(
-        q_proj = linear(c.q_lora_rank, index_width, dtype.bf16),
-        k_proj = linear(c.hidden, c.index_head_dim, dtype.bf16),
-        weights_proj = linear(c.hidden, c.index_heads, dtype.bf16),
-        k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.norm_eps),
+        q_proj = linear(c.q_lora_rank, index_width),
+        k_proj = linear(c.hidden, c.index_head_dim),
+        weights_proj = linear(c.hidden, c.index_heads),
+        k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
         keys = keys,
     )
 
     def forward(s, x, inputs, q_a = None, cached = None):
         if q_a == None:
-            cached_keys = inputs.kv(s.keys)
             k = s.k_norm(s.k_proj(x))
-            ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
-            return cached_keys
+            ops.attn.index_kv_append(k, s.keys)
+            return s.keys
         q = s.q_proj(q_a)
         scores = s.weights_proj(x)
         return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
@@ -115,23 +111,20 @@ def mla_mixer(c, kv, ix = None):
     v_width = c.mla_heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, dtype.bf16),
+        q_a_proj = linear(c.hidden, c.q_lora_rank),
         q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, dtype.bf16),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, dtype.bf16),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
-        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
-        gate = linear(c.hidden, v_width, dtype.bf16),
-        o_proj = linear(v_width, c.hidden, dtype.bf16),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim)),
+        gate = linear(c.hidden, v_width),
+        o_proj = linear(v_width, c.hidden),
         kv = kv,
         indexer = ix,
     )
 
     def forward(s, x, inputs):
         cached = s.indexer(x, inputs) if s.indexer != None else None
-        pages = inputs.kv(s.kv)
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
         q_a = s.q_a_norm(s.q_a_proj(x))
         selection = s.indexer(x, inputs, q_a = q_a, cached = cached) if s.indexer != None else None
         kv_c, k_pe = mla_latents(s.kv_a_proj(x), s.kv_a_norm.w, c.norm_eps, c.kv_lora_rank)
@@ -141,13 +134,10 @@ def mla_mixer(c, kv, ix = None):
             c.qk_nope_head_dim,
             c.qk_rope_head_dim,
         )
-        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+        ops.attn.mla_kv_append(kv_c, k_pe, s.kv)
 
-        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
-        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
-        ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale, selection = selection)
+        scored = attend_latent(q, q_pe, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale, selection = selection)
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
         o = gate_sigmoid_mul(o, s.gate(x))
         return s.o_proj(o)
@@ -157,9 +147,9 @@ def mla_mixer(c, kv, ix = None):
 def situ_mlp(hidden, inter, beta, up_cap):
     """Dense SiTU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
     s = struct(
-        gate = linear(hidden, inter, dtype.bf16),
-        up = linear(hidden, inter, dtype.bf16),
-        down = linear(inter, hidden, dtype.bf16),
+        gate = linear(hidden, inter),
+        up = linear(hidden, inter),
+        down = linear(inter, hidden),
     )
 
     def forward(s, x):
@@ -171,9 +161,9 @@ def situ_mlp(hidden, inter, beta, up_cap):
 def moe_latent(hidden, latent_dim, eps):
     """Latent projection pair wrapping routed experts (`down`, `norm`, `up`)."""
     s = struct(
-        down = linear(hidden, latent_dim, dtype.bf16),
-        norm = rmsnorm(latent_dim, dtype.bf16, eps = eps),
-        up = linear(latent_dim, hidden, dtype.bf16),
+        down = linear(hidden, latent_dim),
+        norm = rmsnorm(latent_dim, eps = eps),
+        up = linear(latent_dim, hidden),
     )
 
     def forward(s, x, routed_fn):
@@ -184,11 +174,11 @@ def moe_latent(hidden, latent_dim, eps):
 def moe_mlp(c, num_experts, top_k):
     """Routed SiTU MoE in a latent subspace beside a shared SiTU expert."""
     s = struct(
-        router = linear(c.hidden, num_experts, dtype.bf16),
+        router = linear(c.hidden, num_experts),
         bias = weight([num_experts], dtype.f32),
-        gate = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        up = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        down = expert_bank(num_experts, c.moe_latent, c.moe_inter, group = "experts"),
+        gate = expert_bank(num_experts, c.moe_inter, c.moe_latent),
+        up = expert_bank(num_experts, c.moe_inter, c.moe_latent),
+        down = expert_bank(num_experts, c.moe_latent, c.moe_inter),
         latent = moe_latent(c.hidden, c.moe_latent, c.norm_eps),
         shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap),
     )
@@ -216,7 +206,7 @@ def moe_mlp(c, num_experts, top_k):
     return module(s, forward)
 
 def decoder_layer(l, c, is_mla, num_experts, top_k):
-    """AttnRes decoder layer: KDA or MLA mixer (LoRA-adapted) + dense or routed SiTU MLP."""
+    """AttnRes decoder layer: KDA or MLA mixer + dense or routed SiTU MLP."""
     # The first layer has no closed block to blend with: it has no blend.
     opens_block = l % c.res_block == 0
     has_dsa = hasattr(c, "index_heads") and c.index_heads != None
@@ -235,10 +225,9 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
         res_blend = res_blend(c.hidden, c.norm_eps) if l > 0 else None,
         mlp_res = res_blend(c.hidden, c.norm_eps),
         mixer = mixer,
-        mixer_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
-        mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, carried, inputs):
@@ -256,7 +245,6 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
 
         x = s.mixer_norm(h)
         o = s.mixer(x, inputs)
-        o = s.lora(x, o)
         y = o if fresh else residual_add(o, y)
 
         h = s.mlp_res(y, blocks) if blocks else y
@@ -270,6 +258,74 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
 # release's last layer), one dense SiTU layer then routed experts (latent MoE in
 # the released model), the residual stream carried as AttnRes blocks.
 
+# How a picture is read (its `navit_resize_image`): at its own size, scaled
+# down where it is over 65536 patches, at the top left of whole blocks of
+# black, its size said ahead of its rows; one that shows through over a
+# checkerboard laid at that size.
+PICTURE = {
+    "frame": {"ceil": {"factor": 28, "min_pixels": 0, "max_pixels": 65536 * 14 * 14, "padded": True}},
+    "filter": "bicubic",
+    "span": ["<|media_begin|>image {w}x{h}<|media_content|>", "<|media_pad|>", "<|media_end|>"],
+    "ground": {"checkers": {"greys": [255, 180], "side": 8, "resized": True}},
+}
+
+def vision_block(v):
+    th, width = v.hidden, v.heads * v.head_dim
+    hd = v.head_dim
+    s = struct(
+        norm1 = rmsnorm(th, eps = v.eps),
+        # Each head's pairs the columns turn, then those the rows do: its
+        # importer puts them so.
+        qkv = linear(th, 3 * width),
+        proj = linear(width, th),
+        norm2 = rmsnorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter),
+        fc2 = linear(v.inter, th),
+    )
+
+    def forward(s, y, at):
+        q, k, value = ops.gather.split_qkv(s.qkv(s.norm1(y)), width, width)
+        turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [v.theta, v.theta, 0.0, 0.0], "interleaved", hd, hd)
+        o = ops.attention(turned(q), turned(k), value, hd, f32(1.0 / f32(sqrt(hd))))
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.norm2(y)))), y)
+
+    return module(s, forward)
+
+HALF = [0.5, 0.5, 0.5]
+
+def vision_tower(v, out):
+    """The picture tower of dimensions `v`, four patches a token of the
+    trunk's `out` columns. (A clip's frames would add a sinusoid of their
+    time, which a still's one frame does not.)"""
+    th = v.hidden
+    patch_width = 3 * v.patch * v.patch
+    positions = v.grid_side * v.grid_side
+    merged = v.merge * v.merge * th
+    s = struct(
+        patch_embed = linear(patch_width, th),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        norm = rmsnorm(th, eps = v.eps),
+        proj1 = linear(merged, merged),
+        proj2 = linear(merged, out),
+        post_norm = rmsnorm(out, eps = 1e-5),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), HALF, HALF, "chw", 1)
+        grid = inputs.patch_positions()
+        ids, weights = ops.gather.grid_taps(grid, "centres_edge", v.grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), s.patch_embed(x))
+        _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        at = ops.gather.concat_cols([col, row])
+        for b in s.blocks:
+            y = b(y, at)
+        y = ops.gather.merge_rows(s.norm(y), v.merge)
+        return s.post_norm(s.proj2(ops.elemwise.gelu(s.proj1(y), False)))
+
+    return module(s, forward)
+
 def kimi_k3(c, layers = None, experts = None):
     """The Kimi-K3 model of dimensions `c`, `layers` deep and `experts` routed
     experts wide (`c`'s if none: a miniature reads its checkpoint's first
@@ -279,39 +335,56 @@ def kimi_k3(c, layers = None, experts = None):
     top_k = min(c.top_k, num_experts)
 
     is_mla = lambda l: (l + 1) % c.full_attn_every == 0 or l == c.last_full_layer
-    has_mla = any([is_mla(l) for l in range(num_layers)])
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        head = linear(c.hidden, c.vocab, dtype.bf16),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [
             decoder_layer(l, c, is_mla(l), num_experts, top_k)
             for l in range(num_layers)
         ],
-        final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         output_res = res_blend(c.hidden, c.norm_eps),
+        tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
         tokenizer = KIMI_TOKENIZER,
     )
 
     def forward(s, inputs):
-        # a cut of KDA layers alone has no latent cache to plan
-        if has_mla:
-            ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         y = s.embed(inputs.tokens())
+        if s.tower != None:
+            y = y.on(fact.media).place(s.tower(inputs)).everywhere()
 
         blocks = []
         for layer in s.layers:
             y, blocks = layer((y, blocks), inputs)
         if blocks:
             y = s.output_res(y, blocks)
-        x = s.final_norm(y)
-        x = ops.gather.rows(x, inputs.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.head))
 
     return program(
         s,
         forward,
+        parts = {"vision": "tower"} if c.vision != None else {},
+        media = {"vision": media.image(patch = c.vision.patch, block = c.vision.merge, mrope = False, mean = HALF, std = HALF)} if c.vision != None else {},
+        # Whether it takes pictures.
+        meta = published(c, {"picture": PICTURE, "video": "its release publishes no way to write a clip into a prompt"} if c.vision != None else {}),
     )
+
+# The tower both releases hold. Its RMS norms state no epsilon: torch's own,
+# an f32's least step.
+MOONVIT = struct(
+    depth = 27,
+    hidden = 1024,
+    heads = 12,
+    head_dim = 128,
+    inter = 4096,
+    patch = 14,
+    merge = 2,
+    grid_side = 64,
+    theta = 10000.0,
+    eps = 1.1920928955078125e-07,
+)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -336,6 +409,7 @@ SIZES = {
         kda_f_rank = 128,
         kda_conv_kernel = 4,
         kda_norm_eps = 1e-5,
+        kda_qk_eps = 1e-6,
         experts = 896,
         top_k = 16,
         routed_scaling = 1.0,
@@ -346,6 +420,7 @@ SIZES = {
         situ_beta = 4.0,
         situ_cap = 25.0,
         norm_eps = 1e-5,
+        vision = MOONVIT,
     ),
     # Kimi-K3.1 Pro: Kimi-K3 with a DSA indexer on its MLA layers.
     "k3p1_pro": struct(
@@ -371,6 +446,7 @@ SIZES = {
         kda_f_rank = 128,
         kda_conv_kernel = 4,
         kda_norm_eps = 1e-5,
+        kda_qk_eps = 1e-6,
         experts = 896,
         top_k = 16,
         routed_scaling = 1.0,
@@ -381,17 +457,20 @@ SIZES = {
         situ_beta = 4.0,
         situ_cap = 25.0,
         norm_eps = 1e-5,
+        vision = MOONVIT,
     ),
 }
 
-def config(size = "2p8t", layers = None, experts = None, **overrides):
+def config(size = "2p8t", layers = None, experts = None, vision = True, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Kimi-K3", SIZES, size, layers = layers, overrides = overrides)
+    c = sized("Kimi-K3", SIZES, size, layers = layers, overrides = overrides, context = 1048576)
+    return c if vision else amended(c, vision = None)
 
-def model(size = "2p8t", layers = None, experts = None, **overrides):
+def model(size = "2p8t", layers = None, experts = None, vision = True, **overrides):
     """Kimi-K3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
-    its checkpoint's first layers and experts)."""
-    return kimi_k3(config(size = size, layers = layers, **overrides), experts = experts)
+    its checkpoint's first layers and experts), with its picture tower
+    unless `vision` is false."""
+    return kimi_k3(config(size = size, layers = layers, vision = vision, **overrides), experts = experts)

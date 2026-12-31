@@ -270,7 +270,6 @@ impl Drop for PlanState {
 
 #[cfg(feature = "device")]
 struct SeqKvMetaSlot {
-    host: Pinned,
     device: Buffer,
     last_meta: Option<crate::layout_abi::PieSeqKvMeta>,
 }
@@ -541,11 +540,12 @@ pub struct LoadedPacks {
     /// (constant device addresses safe for CUDA Graph capture & replay).
     #[cfg(feature = "device")]
     seq_kv_meta_fire: std::sync::Mutex<HashMap<u32, SeqKvMetaSlot>>,
-    /// Ring of stream-ordered `PieSeqKvMeta` slots for eager / gathered multi-window fires.
+    /// `PieSeqKvMeta` slots for eager / gathered multi-window fires, one a
+    /// stream: it is written and read in that stream's order alone.
     #[cfg(feature = "device")]
     seq_kv_meta_eager: std::sync::Mutex<Vec<SeqKvMetaSlot>>,
     #[cfg(feature = "device")]
-    seq_kv_meta_cursor: std::sync::atomic::AtomicUsize,
+    seq_kv_meta_streams: std::sync::Mutex<Vec<usize>>,
     /// Cached primitive `configure(call, dev)` launch plans keyed by [`PrimitivePlanKey`].
     #[cfg(feature = "device")]
     primitive_plans: std::sync::RwLock<HashMap<PrimitivePlanKey, Option<ConcreteLaunchPlan>>>,
@@ -618,7 +618,7 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
-            seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
+            seq_kv_meta_streams: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -673,7 +673,13 @@ impl LoadedPacks {
         self.slots
             .entry("attn.paged".to_owned())
             .or_insert_with(|| SlotNames {
-                ins: vec!["q".into(), "kv".into(), "sinks".into(), "ceiling".into()],
+                ins: vec![
+                    "q".into(),
+                    "kv".into(),
+                    "sinks".into(),
+                    "ceiling".into(),
+                    "floor".into(),
+                ],
                 outs: vec!["out".into(), "lse".into()],
                 attrs: vec![
                     "head_dim".into(),
@@ -836,7 +842,7 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
-            seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
+            seq_kv_meta_streams: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -950,7 +956,6 @@ impl LoadedPacks {
                     const RING_SLOTS: usize = 16;
                     while ring.len() < RING_SLOTS {
                         ring.push(SeqKvMetaSlot {
-                            host: Pinned::mapped(meta_bytes)?,
                             device: Buffer::zeroed(meta_bytes)?,
                             last_meta: None,
                         });
@@ -961,7 +966,6 @@ impl LoadedPacks {
                         if matches!(row, poem_ir::CacheRow::Kv { .. }) {
                             let table = idx as u32;
                             map.entry(table).or_insert(SeqKvMetaSlot {
-                                host: Pinned::mapped(meta_bytes)?,
                                 device: Buffer::zeroed(meta_bytes)?,
                                 last_meta: None,
                             });
@@ -1390,20 +1394,15 @@ impl LoadedPacks {
             if let (Some(h), Some(d)) = (slab.host.as_ref(), slab.device.as_ref()) {
                 let n = slab.host_bytes.min(slab.device_bytes);
                 if n > 0 {
-                    // SAFETY: `h` is pinned host memory, `d` is device memory,
-                    // `stream` is live; both slabs live for the entire `Shell`.
-                    unsafe {
-                        crate::device::ctx::check(
-                            "cudaMemcpyAsync(step_plan)",
-                            crate::device::rt::cudaMemcpyAsync(
-                                d.ptr() as *mut c_void,
-                                h.host().cast(),
-                                n,
-                                crate::device::rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
-                                stream.cast(),
-                            ),
-                        )?;
-                    }
+                    // The next step's `prepare` writes the slab again with
+                    // this copy maybe still queued, so the copy reads bytes
+                    // of its own: from pinned memory it would read whatever
+                    // stands there as the stream reaches it.
+                    // SAFETY: `h` holds `host_bytes`, which `prepare` has
+                    // written and nothing else writes meanwhile.
+                    let own =
+                        unsafe { core::slice::from_raw_parts(h.host().cast_const(), n) }.to_vec();
+                    crate::device::stage_raw(stream, d.ptr(), &own)?;
                 }
             }
         }
@@ -1431,8 +1430,11 @@ impl LoadedPacks {
                 .qo_indptr_absolute()
                 .unwrap_or_else(|| run.qo_indptr())
                 .ptr;
-            let mask_indptr_ptr = run.mask_indptr().map_or(0, |t| t.ptr);
-            let mask_origin_ptr = run.mask_origin().map_or(0, |t| t.ptr);
+            // The run stands in the trace's first region here, whose classes
+            // the fire may bring no lane of: the tables are the fire's own.
+            let (mask_indptr, mask_origin) = run.fire_masks();
+            let mask_indptr_ptr = mask_indptr.map_or(0, |t| t.ptr);
+            let mask_origin_ptr = mask_origin.map_or(0, |t| t.ptr);
             let mask_bits_ptr = run.maybe_mask_bits().map_or(0, |t| t.ptr);
             let num_seqs = run.fire_lanes();
             let mut seen = std::collections::HashSet::new();
@@ -1469,7 +1471,6 @@ impl LoadedPacks {
                         }
                         let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
                         e.insert(SeqKvMetaSlot {
-                            host: Pinned::mapped(bytes)?,
                             device: Buffer::zeroed(bytes)?,
                             last_meta: None,
                         })
@@ -1561,7 +1562,11 @@ impl LoadedPacks {
                 .ok()
                 .flatten()
                 .map_or_else(StatedScratch::default, |plan| StatedScratch {
-                    scratch: plan.scratch_bytes,
+                    scratch: if decodes_a_plane(&plan) {
+                        0
+                    } else {
+                        plan.scratch_bytes
+                    },
                     step_plan_pool: plan.step_prepare.as_ref().map_or(0, |prep| {
                         prep.plan_bytes
                             .max(64)
@@ -1607,12 +1612,11 @@ impl LoadedPacks {
             let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
             if let Ok(mut map) = self.seq_kv_meta_fire.lock()
                 && !map.contains_key(&table)
-                && let (Ok(host), Ok(device)) = (Pinned::mapped(bytes), Buffer::zeroed(bytes))
+                && let Ok(device) = Buffer::zeroed(bytes)
             {
                 map.insert(
                     table,
                     SeqKvMetaSlot {
-                        host,
                         device,
                         last_meta: None,
                     },
@@ -1621,12 +1625,10 @@ impl LoadedPacks {
             if let Ok(mut ring) = self.seq_kv_meta_eager.lock() {
                 const RING_SLOTS: usize = 16;
                 while ring.len() < RING_SLOTS {
-                    let (Ok(host), Ok(device)) = (Pinned::mapped(bytes), Buffer::zeroed(bytes))
-                    else {
+                    let Ok(device) = Buffer::zeroed(bytes) else {
                         break;
                     };
                     ring.push(SeqKvMetaSlot {
-                        host,
                         device,
                         last_meta: None,
                     });
@@ -1644,7 +1646,7 @@ impl LoadedPacks {
         //   are window-local): never bake fire-wide `seq_kv_meta_fire` into
         //   a window-local body — decline to the window-scoped plan path.
         // - Eager (`stage_ptr == 0 && !capturing`): upload current window's
-        //   `PieSeqKvMeta` into the stream-ordered eager ring.
+        //   `PieSeqKvMeta` into its stream's own slot.
         if stage_ptr == 0 && capturing {
             return Ok(None);
         }
@@ -1684,10 +1686,6 @@ impl LoadedPacks {
                 let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
                 while ring.len() < RING_SLOTS {
                     ring.push(SeqKvMetaSlot {
-                        host: Pinned::mapped(bytes).map_err(|e| KernelError::Backend {
-                            op,
-                            detail: format!("alloc pinned seq_kv_meta: {e}"),
-                        })?,
                         device: Buffer::zeroed(bytes).map_err(|e| KernelError::Backend {
                             op,
                             detail: format!("alloc device seq_kv_meta: {e}"),
@@ -1696,10 +1694,21 @@ impl LoadedPacks {
                     });
                 }
             }
-            let idx = self
-                .seq_kv_meta_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % RING_SLOTS;
+            let mut streams =
+                self.seq_kv_meta_streams
+                    .lock()
+                    .map_err(|_| KernelError::Backend {
+                        op,
+                        detail: "seq_kv_meta_streams mutex poisoned".into(),
+                    })?;
+            let held = streams.iter().position(|&held| held == stream as usize);
+            let idx = held.unwrap_or_else(|| {
+                streams.push(stream as usize);
+                streams.len() - 1
+            });
+            if idx >= ring.len() {
+                return Ok(None);
+            }
             upload_seq_kv_meta(&mut ring[idx], &kv_meta, stream).map_err(|e| {
                 KernelError::Backend {
                     op,
@@ -2959,7 +2968,12 @@ impl LoadedPacks {
 
         let scratch_override_ptr = if plan.scratch_bytes > 0 {
             let need = plan.scratch_bytes as usize;
-            if let Ok(ptr) = ctx.scratch_stream(op, "poem.configure.scratch", need)
+            let slab = if decodes_a_plane(plan) {
+                crate::kernels_cuda::linear::dequant::DECODED_WEIGHT
+            } else {
+                "poem.configure.scratch"
+            };
+            if let Ok(ptr) = ctx.scratch_stream(op, slab, need)
                 && !ptr.is_null()
             {
                 ptr as u64
@@ -3579,15 +3593,18 @@ impl LoadedPacks {
                 };
                 // Track the exact last writer `(stage_key, lane_offset, lanes,
                 // gathered, capture_epoch, stream)` of `prep.key`'s shared slab.
-                // On a whole-fire armed body (`run.is_whole_fire()`), every region's
-                // `live_at(region, 0)` holds the identical whole-fire window across
-                // all layers, so collapsing `stage_ptr != 0` to `1` lets all layers
-                // share a single `step_prepare` launch. On moving-window / mixed-fire
-                // bodies (`!run.is_whole_fire()`), keep the full `stage_ptr` so
-                // distinct window segments never collide and skip `step_prepare`.
+                // On a whole-fire armed body (`run.is_whole_fire()`), the regions of one
+                // class set hold the identical whole-fire window in every fire, so naming
+                // it by the slot they share (`window::Seats`) lets all layers share a
+                // single `step_prepare` launch. Regions of two class sets do not: a body
+                // recorded where both are the whole fire is replayed under a mix the first
+                // has no row of, and its plan would be read as the other's. On
+                // moving-window / mixed-fire bodies (`!run.is_whole_fire()`), keep the
+                // full `stage_ptr` so distinct window segments never collide and skip
+                // `step_prepare`.
                 let capture_epoch = crate::device::graph::active_capture_epoch();
                 let stage_key = if stage_ptr != 0 && run.is_whole_fire() {
-                    1u64
+                    u64::from(run.window().slot) + 1
                 } else {
                     stage_ptr
                 };
@@ -5168,6 +5185,10 @@ fn snapshot_of_trace(
                     "kv_bf16".into(),
                     BoundAttr::Bool(*dtype == dtype::Dtype::Bf16),
                 );
+                snap.attrs.insert(
+                    "kv_f32".into(),
+                    BoundAttr::Bool(*dtype == dtype::Dtype::F32),
+                );
                 snap.attrs
                     .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
                 snap.attrs
@@ -5244,7 +5265,6 @@ fn populate_tuning_snapshot(
             ("ssm_gdn_fused_scan", t.ssm_gdn_fused_scan),
             ("ssm_gdn_tc5", t.ssm_gdn_tc5),
             ("ssm_gdn_out_bf16", t.ssm_gdn_out_bf16),
-            ("ssm_kda_chunked", t.ssm_kda_chunked),
             ("ssm_kda_step_fused", t.ssm_kda_step_fused),
             ("gemv_narrow", t.gemv_narrow),
             ("gemm_fp8_shadow", t.gemm_fp8_shadow),
@@ -5275,7 +5295,6 @@ fn populate_tuning_snapshot(
             ("index_mma", t.index_mma),
             ("index_tc5", t.index_tc5),
             ("index_fp4_tc5", t.index_fp4_tc5),
-            ("index_radix", t.index_radix),
             ("pool_mma", t.pool_mma),
             ("compressed_replay", t.compressed_replay),
             ("grouped_gemv", t.grouped_gemv),
@@ -5340,7 +5359,7 @@ fn populate_tuning_snapshot(
             ("compressed_decode_until", t.compressed_decode_until),
             ("compressed_prefill_from", t.compressed_prefill_from),
             ("compressed_fp4_pass_from", t.compressed_fp4_pass_from),
-            ("affine_grouped_from", t.affine_grouped_from),
+            ("affine_grouped_reuse", t.affine_grouped_reuse),
         ] {
             out.insert(k.to_owned(), BoundAttr::U32(v));
         }
@@ -5378,7 +5397,7 @@ fn populate_tuning_snapshot(
             ("moe_lt_mlp_from", t.moe_lt_mlp_from),
             ("moe_ordered_from", t.moe_ordered_from),
             ("mxfp4_grouped_reuse", t.mxfp4_grouped_reuse),
-            ("affine_grouped_from", t.affine_grouped_from),
+            ("affine_grouped_reuse", t.affine_grouped_reuse),
             ("moe_batch_from", t.moe_batch_from),
             ("moe_batch_until", t.moe_batch_until),
             ("moe_dense_batch_until", t.moe_dense_batch_until),
@@ -5527,7 +5546,7 @@ fn build_call_snapshot_from_run(
                 let v_bpe = pool.values.dtype.bits().div_ceil(8).max(1);
                 let k_stride_elems = u32::try_from(pool.page_stride[0] / k_bpe).unwrap_or(0);
                 let v_stride_elems = u32::try_from(pool.page_stride[1] / v_bpe).unwrap_or(0);
-                let kv_pairs: [(&str, BoundAttr); 19] = [
+                let kv_pairs: [(&str, BoundAttr); 20] = [
                     ("kv_page_size", BoundAttr::U32(pool.page_size.max(1) as u32)),
                     ("kv_layout_hnd", BoundAttr::Bool(pool.layout != 0)),
                     (
@@ -5537,6 +5556,10 @@ fn build_call_snapshot_from_run(
                     (
                         "kv_bf16",
                         BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_bf16(&pool)),
+                    ),
+                    (
+                        "kv_f32",
+                        BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_f32(&pool)),
                     ),
                     ("kv_has_envelopes", BoundAttr::Bool(pool.has_envelopes)),
                     ("kv_page_stride_elems", BoundAttr::U32(stride)),
@@ -5581,7 +5604,7 @@ fn build_call_snapshot_from_run(
                     .or_insert(values_dt);
                 snap.attrs
                     .entry("fire_lanes".into())
-                    .or_insert(BoundAttr::U32(run.fire_lanes().max(1)));
+                    .or_insert(BoundAttr::U32(run.window_lanes().max(1)));
             }
             if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
                 snap.dtypes.entry(name.clone()).or_insert(dt);
@@ -6001,32 +6024,24 @@ fn find_attr<'a>(
     call.attrs.get(idx)
 }
 
+/// Copies `meta` to `slot` in `stream`'s order. The bytes are taken before
+/// this returns: the next attention writes the slot again while the device is
+/// still short of this copy, and a pinned source would hand it that one's
+/// tables.
 #[cfg(feature = "device")]
 fn upload_seq_kv_meta(
     slot: &mut SeqKvMetaSlot,
     meta: &crate::layout_abi::PieSeqKvMeta,
     stream: *mut c_void,
 ) -> Result<()> {
-    let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
-    // SAFETY: `slot.host` was allocated with `Pinned::mapped(bytes)` and `meta` is `#[repr(C)]`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            (meta as *const crate::layout_abi::PieSeqKvMeta).cast::<u8>(),
-            slot.host.host(),
-            bytes,
-        );
-        crate::device::ctx::check(
-            "cudaMemcpyAsync(seq_kv_meta)",
-            crate::device::rt::cudaMemcpyAsync(
-                slot.device.ptr() as *mut c_void,
-                slot.host.host().cast(),
-                bytes,
-                crate::device::rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
-                stream.cast(),
-            ),
-        )?;
-    }
-    Ok(())
+    // SAFETY: `PieSeqKvMeta` is `#[repr(C)]`, whole words with no gap.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::from_ref(meta).cast::<u8>(),
+            core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>(),
+        )
+    };
+    slot.device.stage(stream, 0, bytes)
 }
 
 #[cfg(feature = "rocm")]
@@ -6200,6 +6215,7 @@ fn hash_primitive_call(
         pool.layout.hash(&mut h);
         crate::kernels_cuda::attn::kv::native_e4m3(&pool).hash(&mut h);
         crate::kernels_cuda::attn::kv::native_bf16(&pool).hash(&mut h);
+        crate::kernels_cuda::attn::kv::native_f32(&pool).hash(&mut h);
         pool.has_envelopes.hash(&mut h);
         stride.hash(&mut h);
         pool.keys.rows.hash(&mut h);
@@ -6413,7 +6429,7 @@ fn resolve_kv_pool(
     match mode {
         KvPoolMode::Auto => Some((table, auto_pool)),
         KvPoolMode::Windowed => Some((table, run.pool(vid))),
-        KvPoolMode::Whole => run.pool_whole(vid).map(|p| (table, p)),
+        KvPoolMode::Whole => run.pool_whole(vid).map(|p| (table, p.get())),
     }
 }
 
@@ -6840,6 +6856,10 @@ fn eval_launch_arg(
                 Ok(PatchParam::Fixed4(0u32.to_le_bytes()))
             }
         },
+        LaunchArg::FirstElement { .. } => {
+            pack.push_u32(0);
+            Ok(PatchParam::Fixed4(0u32.to_le_bytes()))
+        }
         LaunchArg::Cols { slot } => {
             let w = find_any_slot(call, slots, slot).map_or(0, |v| run.tensor(v).width);
             pack.push_u32(w);
@@ -6891,9 +6911,140 @@ fn eval_launch_arg(
     }
 }
 
+/// Whether `plan` decodes a weight's codes into its scratch and multiplies by
+/// them there: its scratch is then the stream's decoded-weight tile, which
+/// the load reserves whatever kernel decodes into it
+/// ([`crate::store::decoded_weight_reserve`]), and none of the pack's own.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+fn decodes_a_plane(plan: &ConcreteLaunchPlan) -> bool {
+    (plan.passes.iter())
+        .any(|op| matches!(op, poem_ir::PassOp::BlasGemm(gemm) if gemm.b == "SCRATCH"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide table in each coded form, a prompt's rows by it: the plan decodes
+    /// it to bf16 and takes the tile the load reserves for that, which holds
+    /// it, and none of the pack's own scratch, which the voxel fit's ledger
+    /// does not ask a plain product for.
+    #[test]
+    fn a_product_of_a_coded_table_decodes_into_the_reserved_tile() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        const ROWS: u32 = 512;
+        const N: u32 = 262_144;
+        const K: u32 = 1536;
+        let dev = DevSnapshot {
+            target: "cuda".into(),
+            sm_major: 8,
+            sm_minor: 6,
+            sm_count: 84,
+            max_smem: 49_152,
+            max_smem_optin: 101_376,
+            ..Default::default()
+        };
+        let affine = |bits| {
+            vec![
+                ("tiled", BoundAttr::Bool(false)),
+                ("bits", BoundAttr::U32(bits)),
+                ("group", BoundAttr::U32(64)),
+                ("offset_kind", BoundAttr::Str("post".into())),
+                ("factor_f16", BoundAttr::Bool(false)),
+                ("has_biases", BoundAttr::Bool(true)),
+                ("use_dense", BoundAttr::Bool(true)),
+                ("logits", BoundAttr::Bool(true)),
+            ]
+        };
+        let logits = || vec![("logits", BoundAttr::Bool(true))];
+        let fp8 = vec![
+            ("gran", BoundAttr::U32(128)),
+            ("aligned16", BoundAttr::Bool(true)),
+        ];
+        for (symbol, stored, attrs) in [
+            ("linear.matmul_affine", Dtype::U2g64, affine(2)),
+            ("linear.matmul_affine", Dtype::U4g64, affine(4)),
+            ("linear.matmul_affine", Dtype::U8g64, affine(8)),
+            ("linear.matmul_nvfp4", Dtype::Nvfp4, logits()),
+            ("linear.matmul_mxfp4", Dtype::Mxfp4, logits()),
+            ("linear.matmul_fp8_w8a16", Dtype::Fp8b128, fp8),
+        ] {
+            let mut call = CallSnapshot {
+                symbol: symbol.into(),
+                bucket_rows: ROWS,
+                ..Default::default()
+            };
+            for (slot, dtype, rows, cols) in [
+                ("act", Dtype::Bf16, ROWS, K),
+                ("w", stored, N, K),
+                ("scales", Dtype::U8, N, K / 128),
+                ("y", Dtype::Bf16, ROWS, N),
+            ] {
+                call.dtypes.insert(slot.into(), dtype);
+                call.rows.insert(slot.into(), rows);
+                call.cols.insert(slot.into(), cols);
+                call.strides.insert(slot.into(), cols);
+            }
+            for (name, value) in attrs {
+                call.attrs.insert(name.into(), value);
+            }
+            let plan = (poem_compiler::kernels::builtin_specs("cuda").iter())
+                .filter(|spec| spec.symbol == symbol)
+                .find_map(|spec| match &spec.impl_ {
+                    KernelImpl::PoemConfigure(cfg) => eval_configure_variants(cfg, &call, &dev)
+                        .unwrap_or_else(|why| panic!("{symbol}: {why}")),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{symbol} takes a {stored:?} table"));
+            assert!(decodes_a_plane(&plan), "{symbol} of {stored:?}");
+            let table = u64::from(N) * u64::from(K) * 2;
+            assert_eq!(plan.scratch_bytes, table, "{symbol} of {stored:?}");
+            assert!(crate::store::decoded_weight_reserve(table, 1) >= plan.scratch_bytes);
+        }
+    }
+
+    /// A slot written again before the device has reached its first copy
+    /// still hands the launches between the two the first's tables.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_meta_slot_written_again_keeps_what_was_queued() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let device = crate::device::Context::bind(0, None).expect("a device");
+        let stream = device.stream();
+        let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+        let mut slot = SeqKvMetaSlot {
+            device: Buffer::zeroed(bytes).expect("the slot"),
+            last_meta: None,
+        };
+        let read = Buffer::zeroed(2 * bytes).expect("what the launches read");
+        let of = |num_seqs| crate::layout_abi::PieSeqKvMeta {
+            num_seqs,
+            ..Default::default()
+        };
+        // (the device holds at the first until both are queued)
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let wait = Box::new(move || {
+            let _ = held.recv();
+        });
+        crate::device::ctx::host_fn_on(stream, wait).expect("the stream holds");
+        for (at, seqs) in [(0, 3), (1, 7)] {
+            upload_seq_kv_meta(&mut slot, &of(seqs), stream).expect("queued");
+            let to = read.ptr() + at * bytes as u64;
+            crate::device::alloc::copy_d2d(stream, to, slot.device.ptr(), bytes).expect("queued");
+        }
+        go.send(()).expect("the stream goes on");
+        crate::device::ctx::sync(stream).expect("landed");
+        let at = core::mem::offset_of!(crate::layout_abi::PieSeqKvMeta, num_seqs);
+        for (row, seqs) in [(0, 3u32), (1, 7)] {
+            let mut got = [0u8; 4];
+            read.read((row * bytes + at) as u64, &mut got)
+                .expect("read");
+            assert_eq!(u32::from_ne_bytes(got), seqs, "launch {row}");
+        }
+    }
 
     #[cfg(feature = "device")]
     #[test]
@@ -7614,6 +7765,7 @@ mod sm_tma_safeguards {
                 | LaunchArg::BucketRows
                 | LaunchArg::GridBase { .. }
                 | LaunchArg::Cols { .. }
+                | LaunchArg::FirstElement { .. }
                 | LaunchArg::Stride { .. }
                 | LaunchArg::Attr { .. } => 4,
                 _ => 8,
@@ -7886,6 +8038,7 @@ mod sm_tma_safeguards {
                             | LaunchArg::BucketRows
                             | LaunchArg::GridBase { .. }
                             | LaunchArg::Cols { .. }
+                            | LaunchArg::FirstElement { .. }
                             | LaunchArg::Stride { .. }
                             | LaunchArg::Attr { .. } => {
                                 pack_bytes = align_up(pack_bytes, 4) + 4;
@@ -8001,7 +8154,7 @@ mod sm_tma_safeguards {
 
         for name in [
             "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
-            "deepseek4(experts=16,layers=5,size=v4_flash)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
+            "deepseek4(experts=16,layers=5,size=v4_flash,dtype=fp8b128a8,experts_dtype=mxfp4a8)-bf16-fp8b128-mxfp4-kv-e4m3@layers.*.attn.q_*=fp8b128,layers.*.attn.kv_down=fp8b128,layers.*.attn.o_up=fp8b128,layers.*.attn.indexer.wq_b=fp8b128,layers.*.mlp.shared.*=fp8b128,experts=mxfp4",
             "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {

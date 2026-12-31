@@ -140,6 +140,7 @@ fn the_ropes_answer_the_reference() {
         beta_fast: 32.0,
         beta_slow: 1.0,
         original_max_position: 4096,
+        truncate: true,
     };
     let (low, high) = ramp(rotary as f64, th, 32.0, 1.0, 4096.0);
     for interleaved in [false, true] {
@@ -242,11 +243,14 @@ fn the_ropes_answer_the_reference() {
                 0,
                 hd,
                 theta,
-                4.0,
-                32.0,
-                1.0,
+                poem_ir::ops::elemwise::Yarn {
+                    factor: 4.0,
+                    beta_fast: 32.0,
+                    beta_slow: 1.0,
+                    original_max_position: 4096,
+                    truncate: true,
+                },
                 mscale,
-                4096,
                 interleaved,
             )
         });
@@ -398,6 +402,110 @@ fn a_rotation_at_stated_frequencies_answers_the_reference() {
                 &want,
                 &format!("rope table {shape}, rows 1.."),
             );
+        }
+    }
+}
+
+/// The tiled form in place: three axes of 20 channels of a 64-wide head,
+/// channel `k` of an axis turning with its neighbour `k ^ 1` at the angle of
+/// `k mod 10`, the four channels past them untouched.
+#[test]
+fn a_tiled_rope_turns_each_channel_at_its_own_angle() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (head, block) = (64usize, 20usize);
+    let width = HEADS * head;
+    let n = ROWS * width;
+    let at: Vec<f32> = (0..ROWS * 3).map(|at| (at * 7 % 16) as f32).collect();
+    let positions = gpu.up_f32(&at);
+    let pt = Tensor::new(positions, ROWS as u32, 3, Dtype::F32);
+    let (x, xr) = gpu.up(&noise(91, n));
+    let xt = Tensor::new(x, ROWS as u32, width as u32, Dtype::Bf16);
+    gpu.run(|c| {
+        backend_gpu::kernels_slang::elemwise::rope::axes(
+            c,
+            xt,
+            pt,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(xt),
+            0,
+            [20, 20, 20, 0],
+            [1.0e4; 4],
+            backend_gpu::kernels_slang::elemwise::rope::RopeForm::InterleavedTiled,
+            60,
+            head as u32,
+        )
+    });
+    let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+    let want: Vec<f64> = (0..n)
+        .map(|i| {
+            let (row, c) = (i / width, i % head);
+            let (axis, k) = (c / block, c % block);
+            if axis == 3 {
+                return xr[i];
+            }
+            let freq = 1.0e4f64.powf(-2.0 * (k % (block / 2)) as f64 / block as f64);
+            let (sin, cos) = (f64::from(at[row * 3 + axis]) * freq).sin_cos();
+            let other = if k % 2 == 0 { -xr[i + 1] } else { xr[i - 1] };
+            xr[i] * cos + other * sin
+        })
+        .collect();
+    close(&gpu.down(x, n), &want, "tiled rope");
+}
+
+/// A still's (or a clip's) grid turning a head by blocks: three sections of
+/// 13 pairs over the first 78 of its 80 columns, each a ladder of its own, a
+/// pair half the turned columns apart, the last two columns untouched; and
+/// two of unlike sizes.
+#[test]
+fn a_blocked_rope_turns_each_section_at_its_own_ladder() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HEAD: usize = 80;
+    const THETA: f64 = 1.0e4;
+    let width = HEADS * HEAD;
+    let at: Vec<i32> = (0..ROWS * 3).map(|at| (at * 7 % 46) as i32).collect();
+    let positions = gpu.up_i32(&at);
+    let pt = Tensor::new(positions, ROWS as u32, 3, Dtype::I32);
+    for sections in [[13u32, 13, 13], [0, 12, 28]] {
+        let turned = 2 * sections.iter().sum::<u32>() as usize;
+        let planes = [101, 102].map(|seed| gpu.up(&noise(seed, ROWS * width)));
+        let [q, k] = [&planes[0], &planes[1]]
+            .map(|(plane, _)| Tensor::new(*plane, ROWS as u32, width as u32, Dtype::Bf16));
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::elemwise::rope::mrope_blocked(
+                c,
+                q,
+                k,
+                pt,
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(q),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(pt),
+                sections,
+                turned as u32,
+                HEAD as u32,
+                THETA as f32,
+            )
+        });
+        for (plane, held) in planes {
+            let mut want: Vec<f64> = held.iter().map(|v| f64::from(*v)).collect();
+            for (n, head) in want.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
+                let row = n / HEADS;
+                let mut pair = 0;
+                for (axis, &s) in sections.iter().enumerate() {
+                    for j in 0..s {
+                        let freq = THETA.powf(-f64::from(j) / f64::from(s));
+                        let (sin, cos) = (f64::from(at[3 * row + axis]) * freq).sin_cos();
+                        let (a, b) = (head[pair], head[pair + turned / 2]);
+                        head[pair] = a * cos - b * sin;
+                        head[pair + turned / 2] = b * cos + a * sin;
+                        pair += 1;
+                    }
+                }
+            }
+            close(&gpu.down(plane, ROWS * width), &want, "blocked rope");
         }
     }
 }

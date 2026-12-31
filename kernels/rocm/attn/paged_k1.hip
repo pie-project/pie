@@ -60,10 +60,13 @@ extern "C" __global__ void pie_paged_step_prepare(
     uint32_t causal,
     int32_t ahead,  // a row that is not causal: the keys past its own it reads (-1: every one)
     uint32_t max_splits_cap,
-    uint32_t* __restrict__ prepare_counter
+    uint32_t* __restrict__ prepare_counter,
+    const int32_t* __restrict__ ceiling,  // each q row's last key outright, below or past its own (null, or a row's -1: none)
+    const int32_t* __restrict__ floor_   // each q row's first key (null: none)
 ) {
     // The most keys a row reads (0: every one its lane holds).
-    const uint32_t reach = causal != 0u ? window_len
+    const uint32_t reach = (ceiling != nullptr || floor_ != nullptr) ? 0u
+        : causal != 0u ? window_len
         : (window_len > 0u && ahead >= 0 ? window_len + static_cast<uint32_t>(ahead) : 0u);
     __shared__ uint32_t s_max_kv;
     __shared__ uint32_t s_reduce[256];
@@ -164,10 +167,17 @@ extern "C" __global__ void pie_paged_step_prepare(
                 const uint32_t q_abs = (kv_len >= q_len) ? (kv_len - q_len + qi) : qi;
                 uint32_t k_hi_all = eff_causal ? (q_abs + 1u) : kv_len;
                 if (causal == 0u && ahead >= 0) k_hi_all = q_abs + 1u + static_cast<uint32_t>(ahead);
+                if (ceiling != nullptr && ceiling[q_row] >= 0) {
+                    k_hi_all = static_cast<uint32_t>(ceiling[q_row]) + 1u;
+                }
                 if (k_hi_all > kv_len) k_hi_all = kv_len;
                 const uint32_t win_ref = q_abs + 1u;
-                const uint32_t k_lo_all =
+                uint32_t k_lo_all =
                     (window_len > 0u && win_ref > window_len) ? (win_ref - window_len) : 0u;
+                if (floor_ != nullptr && floor_[q_row] > 0 &&
+                    static_cast<uint32_t>(floor_[q_row]) > k_lo_all) {
+                    k_lo_all = static_cast<uint32_t>(floor_[q_row]);
+                }
                 const uint32_t span = (k_hi_all > k_lo_all) ? (k_hi_all - k_lo_all) : 0u;
                 const uint32_t splits = (span == 0u) ? 1u : ((span + lo - 1u) / lo);
                 if (splits > max_sp) max_sp = splits;
@@ -465,24 +475,22 @@ __global__ __launch_bounds__(256) void pie_paged_merge_partials(
     u32 qh
 ) {
     (void)max_lanes;
+    (void)max_rows;
     const auto* hdr = reinterpret_cast<const MfmaDecodeHeader*>(step_plan_slab);
     if (hdr->partition == 0) return;
     const i32* o_indptr = reinterpret_cast<const i32*>(hdr + 1) + 2u * padded_batch;
     const float* parts = scratch;
     const float* part_lse = scratch + static_cast<long long>(padded_batch) * static_cast<long long>(qh) * D;
-    const u32* win_u32 = (win != nullptr)
-        ? reinterpret_cast<const u32*>(win)
-        : &hdr->live_rows;
+    const u32 rows = win != nullptr ? min(hdr->live_rows, win->live_rows) : hdr->live_rows;
     merge_partials_body<D>(
         parts,
         part_lse,
         o_indptr,
         out,
         nullptr,
-        static_cast<int>(max_rows),
-        &hdr->live_rows,
-        static_cast<int>(qh),
-        win_u32
+        static_cast<int>(rows),
+        win != nullptr ? win->row_offset : hdr->row_offset,
+        static_cast<int>(qh)
     );
 }
 

@@ -44,6 +44,33 @@ pub const WEIGHTS: u32 = 9;
 /// Bytes one fill moves through its host-visible upload at most.
 const UPLOAD: u64 = 64 << 20;
 
+/// The bytes one fill of slots at most `widest` wide moves through an upload
+/// at most: [`UPLOAD`], and no more than half of what `device` has left where
+/// the upload is of its memory too, whose pool took the rest
+/// ([`upload_room`]): a fill holds two at once at most.
+pub(crate) fn upload<B: GpuApi>(device: &B::Context, widest: u64) -> u64 {
+    let most = match books_uploads::<B>(device) {
+        true => UPLOAD.min(device.left() / 2),
+        false => UPLOAD,
+    };
+    most.max(widest).max(4)
+}
+
+/// What a pool of slots at most `widest` wide leaves of the device for their
+/// uploads: two of a slot, where they are of its memory.
+pub(crate) fn upload_room<B: GpuApi>(device: &B::Context, widest: u64) -> u64 {
+    if books_uploads::<B>(device) {
+        2 * widest
+    } else {
+        0
+    }
+}
+
+/// Whether an upload takes of the device's own room.
+fn books_uploads<B: GpuApi>(device: &B::Context) -> bool {
+    B::BOOKS_HOST || device.memory().unified()
+}
+
 /// The threads that lay a fill's rows: the cores this process may run on.
 fn fill_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
@@ -51,7 +78,8 @@ fn fill_threads() -> usize {
 
 /// The tables a plain token-id gather alone reads: bf16, two axes, from
 /// the checkpoint, every reader a `Gather::Embed` with no weights, scales or
-/// concat over the table's own rows.
+/// concat over the table's own rows. A table of one row is none: every gather
+/// reads it whole.
 #[must_use]
 pub fn streamed(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};
@@ -62,6 +90,7 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::Bf16
             || param.shape.len() != 2
+            || param.shape[0] < 2
         {
             continue;
         }
@@ -103,6 +132,42 @@ pub struct Table {
     pub row_bytes: u64,
 }
 
+impl Table {
+    /// The bytes of a stage of `rows` rows.
+    fn stage(&self, rows: u32) -> u64 {
+        u64::from(rows.max(1)) * self.row_bytes
+    }
+
+    /// The bytes that say where in its stage each of `rows` rows lies.
+    fn staged(rows: u32) -> u64 {
+        u64::from(rows.max(1)) * 4
+    }
+}
+
+/// The rows of a table a fire of `rows` token rows stages: a gather of routed
+/// ids (`[Tokens, k]`) stages `k` a token.
+fn staged_rows(trace: &Trace, shapes: &[RowsShape], rows: u32) -> u32 {
+    let classes = poem_ir::residency::residency(trace);
+    let routes = (shapes.iter().flat_map(|shape| &shape.tables))
+        .filter_map(|table| match classes.get(table.param) {
+            Some(poem_ir::residency::Residency::Rows(atom)) => Some(atom.ids_per_token),
+            _ => None,
+        })
+        .max();
+    rows.saturating_mul(routes.unwrap_or(1).max(1))
+}
+
+/// The bytes [`RowCaches::new`] stages the tables of `shapes` in, for fires of
+/// `rows` token rows: for ids read back, and an arm each of `arms`.
+#[must_use]
+pub fn stage_bytes(trace: &Trace, shapes: &[RowsShape], rows: u32, arms: usize) -> u64 {
+    let rows = staged_rows(trace, shapes, rows);
+    (shapes.iter().flat_map(|shape| &shape.tables))
+        .map(|table| table.stage(rows).saturating_add(Table::staged(rows)))
+        .fold(0, u64::saturating_add)
+        .saturating_mul(1 + arms as u64)
+}
+
 /// The tables gathered alike, streamed by blocks of `block_rows` ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowsShape {
@@ -115,7 +180,6 @@ pub struct RowsShape {
     /// The ids (rows of each table).
     pub rows: u64,
     pub blocks: u32,
-    pub floor: u32,
     pub name: String,
 }
 
@@ -179,7 +243,6 @@ impl RowsShape {
                 atom_bytes: slot.atom_bytes,
                 rows: bank.atoms,
                 blocks: u32::try_from(slot.slots).unwrap_or(u32::MAX),
-                floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
             });
         }
         Ok(shapes)
@@ -193,10 +256,14 @@ impl RowsShape {
             slot_bytes: self.slot_bytes,
             slots_per_chunk: self.per_chunk,
             count: self.blocks,
-            floor_slots: self.floor,
+            // (a row no slot holds is read from its fire's stage, never through a
+            // slot: a fire runs without any)
+            floor_slots: 0,
             name: self.name.clone(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
+            staged: 0,
         }
     }
 }
@@ -258,18 +325,16 @@ impl<B: GpuApi> RowCaches<B> {
         chunk_bytes: u64,
         arms: usize,
     ) -> Result<RowCaches<B>> {
-        // A gather of routed ids (`[Tokens, k]`) stages `k` rows a token.
-        let classes = poem_ir::residency::residency(trace);
-        let routes = shapes
-            .iter()
-            .flat_map(|shape| &shape.tables)
-            .filter_map(|table| match classes.get(table.param) {
-                Some(poem_ir::residency::Residency::Rows(atom)) => Some(atom.ids_per_token),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(1);
-        let rows = rows.saturating_mul(routes.max(1));
+        let rows = staged_rows(trace, &shapes, rows);
+        let host = |bytes| B::Buffer::host(device, bytes, crate::books::owners::WEIGHT_CACHE);
+        let lay = |shape: &RowsShape| -> Result<Arm<B>> {
+            let stage = shape.tables.iter().map(|table| host(table.stage(rows)));
+            let staged = shape.tables.iter().map(|_| host(Table::staged(rows)));
+            Ok((
+                stage.collect::<Result<_>>()?,
+                staged.collect::<Result<_>>()?,
+            ))
+        };
         let mut caches = Vec::with_capacity(shapes.len());
         let mut by_param = BTreeMap::new();
         let mut widest = 0u32;
@@ -285,6 +350,7 @@ impl<B: GpuApi> RowCaches<B> {
             for (k, table) in shape.tables.iter().enumerate() {
                 by_param.insert(table.param, (caches.len(), k));
             }
+            let (stage, staged) = lay(&shape)?;
             caches.push(Cache {
                 slots: vec![NOT_HELD; shape.blocks as usize],
                 blocks: units,
@@ -293,55 +359,9 @@ impl<B: GpuApi> RowCaches<B> {
                     u64::from(blocks) * 4,
                     crate::books::owners::WEIGHT_CACHE,
                 )?,
-                stage: shape
-                    .tables
-                    .iter()
-                    .map(|t| {
-                        B::Buffer::host(
-                            device,
-                            u64::from(rows.max(1)) * t.row_bytes,
-                            crate::books::owners::WEIGHT_CACHE,
-                        )
-                    })
-                    .collect::<Result<_>>()?,
-                staged: shape
-                    .tables
-                    .iter()
-                    .map(|_| {
-                        B::Buffer::host(
-                            device,
-                            u64::from(rows.max(1)) * 4,
-                            crate::books::owners::WEIGHT_CACHE,
-                        )
-                    })
-                    .collect::<Result<_>>()?,
-                ring: (0..arms)
-                    .map(|_| {
-                        let stage = shape
-                            .tables
-                            .iter()
-                            .map(|t| {
-                                B::Buffer::host(
-                                    device,
-                                    u64::from(rows.max(1)) * t.row_bytes,
-                                    crate::books::owners::WEIGHT_CACHE,
-                                )
-                            })
-                            .collect::<Result<_>>()?;
-                        let staged = shape
-                            .tables
-                            .iter()
-                            .map(|_| {
-                                B::Buffer::host(
-                                    device,
-                                    u64::from(rows.max(1)) * 4,
-                                    crate::books::owners::WEIGHT_CACHE,
-                                )
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok((stage, staged))
-                    })
-                    .collect::<Result<_>>()?,
+                stage,
+                staged,
+                ring: (0..arms).map(|_| lay(&shape)).collect::<Result<_>>()?,
                 held: false,
                 unit: crate::store::layout::gcd(chunk_bytes, shape.slot_bytes),
                 shape,
@@ -577,7 +597,7 @@ impl<B: GpuApi> RowCaches<B> {
     }
 
     /// Fills the slots `fills` names (virtual byte, cache, block) with their
-    /// blocks' rows from the host, in uploads of [`UPLOAD`] bytes at most,
+    /// blocks' rows from the host, in uploads of [`upload`]'s bytes at most,
     /// the rows laid by [`fill_threads`] threads. Where the API maps host
     /// memory, two uploads made once, the rows laid in one while the other's
     /// copy runs; else an upload a batch, written through the queue.
@@ -599,11 +619,7 @@ impl<B: GpuApi> RowCaches<B> {
             .map(|&(_, cache, _)| self.caches[cache].shape.slot_bytes)
             .max()
             .unwrap_or(0);
-        let capacity = if B::MAPS_HOST {
-            UPLOAD.max(widest).max(4)
-        } else {
-            UPLOAD
-        };
+        let capacity = upload::<B>(device, widest);
         let mapped = if B::MAPS_HOST {
             Some([
                 B::Buffer::host(device, capacity, crate::books::owners::WEIGHT_CACHE)?,
@@ -916,7 +932,7 @@ impl<B: GpuApi> RowCaches<B> {
             let mut stage_rows = vec![NOT_HELD; rows as usize];
             let mut image = vec![0u8; ids_host.len() * row_bytes];
             let mut last = 0usize;
-            let mut pieces = Vec::new();
+            let (mut absent, mut pieces) = (Vec::new(), Vec::new());
             // The window's row `n` is the fire's row `first + n`, staged there.
             for (n, &raw) in ids_host.iter().enumerate() {
                 let id = if raw >= 0 && u64::from(raw.unsigned_abs()) < cache.shape.rows {
@@ -929,15 +945,15 @@ impl<B: GpuApi> RowCaches<B> {
                     continue;
                 }
                 plane.locate(id..id + 1, &mut pieces)?;
-                plane.row_into(
-                    host.map(),
-                    id,
-                    &mut image[n * row_bytes..(n + 1) * row_bytes],
-                )?;
+                absent.push((n, id));
                 stage_rows[n] = first.saturating_add(u32::try_from(n).unwrap_or(NOT_HELD));
                 last = n + 1;
             }
             host.map().missed(&pieces)?;
+            for (n, id) in absent {
+                let row = &mut image[n * row_bytes..(n + 1) * row_bytes];
+                plane.row_into(host.map(), id, row)?;
+            }
             let bytes: Vec<u8> = stage_rows.iter().flat_map(|r| r.to_le_bytes()).collect();
             let (stage, staged) = (&cache.stage[k], &cache.staged[k]);
             let image = &image[..last * row_bytes];

@@ -218,7 +218,9 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 let _ = (x, comm, tag);
-                Err(crate::kernels_slang::Error::Unsupported { op: "send" })
+                Err(crate::kernels_slang::Error::Unsupported {
+                    op: "collective.send",
+                })
             }
             Collective::Recv { y, comm, tag, .. } => {
                 let is_cap = capture_row(self.values(), *y);
@@ -244,14 +246,16 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 let _ = (y, comm, tag);
-                Err(crate::kernels_slang::Error::Unsupported { op: "recv" })
+                Err(crate::kernels_slang::Error::Unsupported {
+                    op: "collective.recv",
+                })
             }
-            Collective::Dispatch { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: "dispatch" })
-            }
-            Collective::Combine { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: "combine" })
-            }
+            Collective::Dispatch { .. } => Err(crate::kernels_slang::Error::Unsupported {
+                op: "collective.dispatch",
+            }),
+            Collective::Combine { .. } => Err(crate::kernels_slang::Error::Unsupported {
+                op: "collective.combine",
+            }),
         }
     }
 }

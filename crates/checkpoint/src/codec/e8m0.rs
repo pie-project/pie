@@ -1,10 +1,15 @@
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+/// The scale byte of a block of e2m1 codes whose largest magnitude is
+/// `absmax`, by the OCP rule: `floor(log2(absmax)) - 2`, two being the
+/// exponent of the largest code. The block's magnitudes past 6 scales clip to
+/// 6: a scale twice as wide holds them, and rounds every other value coarser.
 pub fn encode_e8m0(absmax: f32) -> u8 {
-    if !(absmax > 0.0) {
+    if absmax.is_nan() {
         return 0;
     }
-    let b = ((absmax / 6.0).log2().ceil() + 127.0) as i32;
-    b.clamp(0, 254) as u8
+    // The biased exponent, read from the bits: a log2 rounds up just under a
+    // power of two.
+    let exponent = (absmax.abs().to_bits() >> 23) as u8;
+    exponent.saturating_sub(2)
 }
 
 pub fn exp2_e8m0(sb: u8) -> f32 {

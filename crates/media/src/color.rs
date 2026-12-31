@@ -44,18 +44,86 @@ pub fn rgb8_to_i420(rgb: &[u8], width: usize, height: usize, out: &mut Vec<u8>) 
     out.extend_from_slice(&vs);
 }
 
-pub fn i420_to_rgb8(yuv: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
-    let (us, vs) = yuv[width * height..].split_at(width * height / 4);
+/// How a picture's YUV states its colours: the weights, in 256ths, of luma,
+/// and of chroma in red, green (Cb's and Cr's) and blue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Matrix {
+    black: i32,
+    luma: i32,
+    red: i32,
+    green: (i32, i32),
+    blue: i32,
+}
+
+impl Matrix {
+    /// BT.601, 16 to 235: what a stream stating none is read by.
+    pub const BT601: Matrix = Matrix {
+        black: 16,
+        luma: 298,
+        red: 409,
+        green: (100, 208),
+        blue: 516,
+    };
+
+    /// The matrix `matrix_coefficients` numbers (H.273), over `full` range
+    /// or 16 to 235.
+    #[must_use]
+    pub fn of(coefficients: u32, full: bool) -> Matrix {
+        let (red, blue) = match coefficients {
+            1 => (0.2126, 0.0722),
+            4 => (0.30, 0.11),
+            7 => (0.212, 0.087),
+            9 | 10 => (0.2627, 0.0593),
+            _ if !full => return Matrix::BT601,
+            _ => (0.299, 0.114),
+        };
+        let green = 1.0 - red - blue;
+        let (luma, chroma) = match full {
+            true => (1.0, 1.0),
+            false => (255.0 / 219.0, 255.0 / 224.0),
+        };
+        let weight = |w: f64| (w * chroma * 256.0).round() as i32;
+        Matrix {
+            black: if full { 0 } else { 16 },
+            luma: (luma * 256.0f64).round() as i32,
+            red: weight(2.0 * (1.0 - red)),
+            green: (
+                weight(2.0 * (1.0 - blue) * blue / green),
+                weight(2.0 * (1.0 - red) * red / green),
+            ),
+            blue: weight(2.0 * (1.0 - blue)),
+        }
+    }
+}
+
+/// Planes of 4:2:0, chroma's sides half of luma's rounded up, as RGB.
+pub fn yuv420_to_rgb8(
+    [ys, us, vs]: [&[u8]; 3],
+    (width, height): (usize, usize),
+    by: Matrix,
+    out: &mut Vec<u8>,
+) {
+    let half = width.div_ceil(2);
     for y in 0..height {
         for x in 0..width {
-            let c = 298 * (yuv[y * width + x] as i32 - 16);
-            let at = (y / 2) * (width / 2) + x / 2;
-            let (d, e) = (us[at] as i32 - 128, vs[at] as i32 - 128);
-            for v in [c + 409 * e, c - 100 * d - 208 * e, c + 516 * d] {
+            let c = by.luma * (i32::from(ys[y * width + x]) - by.black);
+            let at = (y / 2) * half + x / 2;
+            let (d, e) = (i32::from(us[at]) - 128, i32::from(vs[at]) - 128);
+            for v in [
+                c + by.red * e,
+                c - by.green.0 * d - by.green.1 * e,
+                c + by.blue * d,
+            ] {
                 out.push(((v + 128) >> 8).clamp(0, 255) as u8);
             }
         }
     }
+}
+
+pub fn i420_to_rgb8(yuv: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
+    let (ys, chroma) = yuv.split_at(width * height);
+    let (us, vs) = chroma.split_at(width * height / 4);
+    yuv420_to_rgb8([ys, us, vs], (width, height), Matrix::BT601, out);
 }
 
 pub fn rgb8_to_nv12_pitched(rgb: &[u8], width: usize, height: usize, pitch: usize, dst: &mut [u8]) {

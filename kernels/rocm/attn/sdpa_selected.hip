@@ -7,6 +7,7 @@
 // round-robin under an online softmax, folded through LDS.
 
 #include "prim/device.hip"
+#include "include/window.h"
 #include "prim/mfma.hip"
 
 namespace pie::attn::sdpa_selected {
@@ -16,18 +17,20 @@ constexpr int kLanes = 32;
 constexpr int kGroups = kBlock / kLanes;
 constexpr int kMaxPer = 16;
 
-__global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
-    const bf16* __restrict__ queries, const bf16* __restrict__ k_pages, const bf16* __restrict__ v_pages,
-    const u32* __restrict__ qo_indptr, const u32* __restrict__ page_indices,
-    const u32* __restrict__ page_indptr, const u32* __restrict__ last_page_lens,
-    const i32* __restrict__ selection, bf16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 D,
-    i32 page_size, i64 stride_page, float sm_scale, i32 top_k, i32 ratio, i32 G, i32 per_head,
-    const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void sdpa_paged_selected_kernel_rows(
+    Live live, const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+    const bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens, const i32* __restrict__ selection, bf16* __restrict__ o,
+    i32 R, i32 H, i32 KVH, i32 D, i32 page_size, i64 stride_page, float sm_scale, i32 top_k,
+    i32 ratio, i32 G, i32 per_head) {
     const int t = static_cast<int>(blockIdx.x);
-    if (!window.live(t)) return;
-    const long long t_row = window.plane(t);
-    R = window.lanes(R);
+    if (live.past<long long>(t)) return;
+    const long long t_row = t;
+    R = live.lanes(R);
+    // The tables are the fire's, from the window's first lane on: they count
+    // rows from that lane's first.
+    const int qo_base = static_cast<int>(qo_indptr[0]);
 
     const int sub = static_cast<int>(threadIdx.x) % kLanes;
     const int group = static_cast<int>(threadIdx.x) / kLanes;
@@ -42,11 +45,11 @@ __global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid;
         else lo = mid + 1;
     }
-    const int qo_lo = static_cast<int>(qo_indptr[lo]);
-    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[lo]) - qo_base;
+    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(page_indptr[lo]);
     const int pages = static_cast<int>(page_indptr[lo + 1]) - pages_first;
     const int kv_len = (pages - 1) * page_size + static_cast<int>(last_page_lens[lo]);
@@ -130,6 +133,20 @@ __global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
     }
 }
 
+__global__ __launch_bounds__(kBlock) void sdpa_paged_selected_kernel(
+        const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+        const bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+        const u32* __restrict__ last_page_lens, const i32* __restrict__ selection,
+        bf16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 D, i32 page_size, i64 stride_page,
+        float sm_scale, i32 top_k, i32 ratio, i32 G, i32 per_head, FireWindow win) {
+    windowed<&sdpa_paged_selected_kernel_rows>(
+        win, by_rows(queries, 1ull * H * D), k_pages, v_pages, by_lanes(qo_indptr, 1), page_indices,
+        by_lanes(page_indptr, 1), by_lanes(last_page_lens, 1),
+        by_rows(selection, (per_head ? 1ull * KVH : 1ull) * top_k), by_rows(o, 1ull * H * D), R, H,
+        KVH, D, page_size, stride_page, sm_scale, top_k, ratio, G, per_head);
+}
+
 // The selected attention on the matrix core (GQA groups up to 16 heads, D =
 // 64, 128, 256): a block a (row, kv head, split), the group sharing every
 // read. A window of the row's keys is listed densely into LDS from its
@@ -179,13 +196,13 @@ struct alignas(2 * N) ValuePack {
 };
 
 template <int D, int G>
-__global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
-    const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+__device__ __forceinline__ void sdpa_selected_mfma_rows(
+    Live live, const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
     const bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
     const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
-    const u32* __restrict__ last_page_lens, const i32* __restrict__ selection,
-    bf16* __restrict__ o, float* __restrict__ part, i32 R, i32 H, i32 KVH, i32 page_size,
-    i64 stride_page, float scale_log2, i32 top_k, i32 ratio, i32 per_head, const u32* __restrict__ win) {
+    const u32* __restrict__ last_page_lens, const i32* __restrict__ selection, bf16* __restrict__ o,
+    float* __restrict__ part, i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page,
+    float scale_log2, i32 top_k, i32 ratio, i32 per_head) {
     constexpr int WAVES = kSelWaves, SUB = 16, KP = D / 32;
     // Columns a lane accumulates: four in a wide group, whose eight would not
     // fit the registers beside the round's reads.
@@ -204,11 +221,13 @@ __global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
     __shared__ i64 table[kSelTable];
     __shared__ int wsum[WAVES];
 
-    const Window window{win};
     const int t = static_cast<int>(blockIdx.x);
-    if (!window.live(t)) return;
-    const long long t_row = window.plane(t);
-    R = window.lanes(R);
+    if (live.past<long long>(t)) return;
+    const long long t_row = t;
+    R = live.lanes(R);
+    // The tables are the fire's, from the window's first lane on: they count
+    // rows from that lane's first.
+    const int qo_base = static_cast<int>(qo_indptr[0]);
     const int kv_head = static_cast<int>(blockIdx.y);
     const int wave = static_cast<int>(threadIdx.x) / kWave, l = lane();
     const int g = l % 16, quad = l / 16;
@@ -217,11 +236,11 @@ __global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid;
         else lo = mid + 1;
     }
-    const int qo_lo = static_cast<int>(qo_indptr[lo]);
-    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[lo]) - qo_base;
+    const int fresh = static_cast<int>(qo_indptr[lo + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(page_indptr[lo]);
     const int pages = static_cast<int>(page_indptr[lo + 1]) - pages_first;
     const int kv_len = (pages - 1) * page_size + static_cast<int>(last_page_lens[lo]);
@@ -405,18 +424,31 @@ __global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
     }
 }
 
+template <int D, int G>
+__global__ __launch_bounds__(kSelThreads) void sdpa_selected_mfma(
+        const bf16* __restrict__ queries, const bf16* __restrict__ k_pages,
+        const bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+        const u32* __restrict__ last_page_lens, const i32* __restrict__ selection,
+        bf16* __restrict__ o, float* __restrict__ part, i32 R, i32 H, i32 KVH, i32 page_size,
+        i64 stride_page, float scale_log2, i32 top_k, i32 ratio, i32 per_head, FireWindow win) {
+    windowed<&sdpa_selected_mfma_rows<D, G>>(
+        win, by_rows(queries, 1ull * H * D), k_pages, v_pages, by_lanes(qo_indptr, 1), page_indices,
+        by_lanes(page_indptr, 1), by_lanes(last_page_lens, 1),
+        by_rows(selection, (per_head ? 1ull * KVH : 1ull) * top_k), by_rows(o, 1ull * H * D), part,
+        R, H, KVH, page_size, stride_page, scale_log2, top_k, ratio, per_head);
+}
+
 // The splits of `sdpa_selected_mfma` folded: per (launch row, head) the
 // splits' sums rescaled to their common max, in split order. One block per
 // (launch row, head), a thread a column.
 constexpr int kMergeSplits = 16;
 
-__global__ __launch_bounds__(256) void sdpa_selected_merge(const float* __restrict__ part,
-                                                           bf16* __restrict__ o, i32 H, i32 D,
-                                                           i32 splits, const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void sdpa_selected_merge_rows(
+    Live live, const float* __restrict__ part, bf16* __restrict__ o, i32 H, i32 D, i32 splits) {
     const int t = static_cast<int>(blockIdx.x), h = static_cast<int>(blockIdx.y);
-    if (!window.live(t)) return;
-    const long long t_row = window.plane(t);
+    if (live.past<long long>(t)) return;
+    const long long t_row = t;
     const long long rows = gridDim.x;
     const float* ml = part + splits * rows * H * D;
     float mz[kMergeSplits];
@@ -440,6 +472,12 @@ __global__ __launch_bounds__(256) void sdpa_selected_merge(const float* __restri
         }
         o[(t_row * H + h) * D + j] = from_f32<bf16>(sum > 0.f ? out / sum : 0.f);
     }
+}
+
+__global__ __launch_bounds__(256) void sdpa_selected_merge(
+        const float* __restrict__ part, bf16* __restrict__ o, i32 H, i32 D, i32 splits,
+        FireWindow win) {
+    windowed<&sdpa_selected_merge_rows>(win, part, by_rows(o, 1ull * H * D), H, D, splits);
 }
 
 }  // namespace pie::attn::sdpa_selected

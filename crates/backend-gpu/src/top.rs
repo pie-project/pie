@@ -95,6 +95,186 @@ pub fn choose(
     })
 }
 
+/// A search for the highest voxel ceiling, under one a load was refused at,
+/// that it is laid with: down to `least`, what the model's default sizes need,
+/// and no further.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowerCeiling {
+    /// The most rows known to do (0: none yet) and the fewest known not to.
+    held: u32,
+    past: u32,
+    tried: u32,
+    least: u32,
+}
+
+impl LowerCeiling {
+    /// How near the highest it stops: one part in this of it.
+    const CLOSE: u32 = 16;
+
+    /// A search under `past` rows, at which the load was refused; none where
+    /// they are the least already.
+    #[must_use]
+    pub fn new(past: u32, least: u32) -> Option<LowerCeiling> {
+        let least = least.max(1);
+        (least < past).then_some(LowerCeiling {
+            held: 0,
+            past,
+            tried: past,
+            least,
+        })
+    }
+
+    /// The rows to try next, told whether the load was laid at the ones last
+    /// tried: the least first (where not even they do, they stay, and what
+    /// gives way next does so beside them), then the middle of what is open;
+    /// `None` where the ones last tried are the answer.
+    pub fn step(&mut self, did: bool) -> Option<u32> {
+        if did {
+            self.held = self.tried;
+        } else {
+            self.past = self.tried;
+        }
+        let next = if self.held == 0 {
+            self.least
+        } else if self.past - self.held > (self.past / Self::CLOSE).max(1) {
+            // (from far off by its ratio, near by its middle)
+            if self.held < self.past / 4 {
+                (f64::from(self.held) * f64::from(self.past)).sqrt() as u32
+            } else {
+                u32::midpoint(self.held, self.past)
+            }
+        } else {
+            self.held
+        };
+        (next != std::mem::replace(&mut self.tried, next)).then_some(next)
+    }
+}
+
+/// A search for the longest context, past one that costs a load nothing and
+/// under one that does, that costs it nothing either: near the longest there
+/// is, in a few tries, each a naming of the load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongerContext {
+    /// The longest context known to cost nothing, and the shortest known to.
+    held: u32,
+    past: u32,
+    tried: u32,
+    page: u32,
+    left: u32,
+}
+
+impl LongerContext {
+    /// The tries it takes at most past the first.
+    pub const TRIES: u32 = 5;
+    /// How near the longest it stops: one part in this of it.
+    const CLOSE: u32 = 16;
+
+    /// A search over whole pages of `page` tokens that tries `first`, past
+    /// `held`, which costs nothing.
+    #[must_use]
+    pub fn new(held: u32, first: u32, page: u32) -> LongerContext {
+        LongerContext {
+            held,
+            past: u32::MAX,
+            tried: first,
+            page: page.max(1),
+            left: Self::TRIES,
+        }
+    }
+
+    /// The context to try next, told whether the one last tried cost nothing,
+    /// and where it did cost, the one a guess says would not (`near`): `None`
+    /// where the longest known to cost nothing ([`Self::held`]) is the answer.
+    pub fn step(&mut self, free: bool, near: Option<u32>) -> Option<u32> {
+        if free {
+            self.held = self.tried;
+        } else {
+            self.past = self.tried;
+        }
+        let close = self.past - self.held <= (self.past / Self::CLOSE).max(self.page);
+        if self.past == u32::MAX || close || self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let between = |at: &u32| self.held < *at && *at < self.past;
+        let half = u32::midpoint(self.held, self.past) / self.page * self.page;
+        self.tried = near.filter(between).unwrap_or(half);
+        between(&self.tried).then_some(self.tried)
+    }
+
+    /// The longest context known to cost nothing.
+    #[must_use]
+    pub fn held(&self) -> u32 {
+        self.held
+    }
+
+    /// The shortest known to cost the load something, where one is.
+    #[must_use]
+    pub fn refused(&self) -> Option<u32> {
+        (self.past < u32::MAX).then_some(self.past)
+    }
+}
+
+/// A search for the most lanes a load carries in one fire, fewer than the
+/// ones asked, at which some rung holds what the model must fire whole: each
+/// step reads whether one did at the lanes last tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FewerLanes {
+    /// The most lanes known to do (0: none yet) and the fewest known not to.
+    held: u32,
+    past: u32,
+    tried: u32,
+    asked: u32,
+}
+
+impl FewerLanes {
+    /// A search under `asked` lanes, at which no rung did.
+    #[must_use]
+    pub fn new(asked: u32) -> FewerLanes {
+        FewerLanes {
+            held: 0,
+            past: asked,
+            tried: asked,
+            asked,
+        }
+    }
+
+    /// Whether not one lane did.
+    #[must_use]
+    pub fn none(&self) -> bool {
+        self.held == 0 && self.past <= 1
+    }
+
+    /// The lanes to try next: the middle of what is open; once none is, the
+    /// most that did, or where none did the asked; `None` where those were
+    /// the last tried.
+    pub fn lanes(&mut self) -> Option<u32> {
+        let lanes = if self.past - self.held > 1 {
+            // (one lane first: where not even one does, no search helps)
+            if self.held == 0 && self.tried == self.asked {
+                1
+            } else {
+                self.held + (self.past - self.held) / 2
+            }
+        } else if self.held > 0 {
+            self.held
+        } else {
+            self.asked
+        };
+        (lanes != std::mem::replace(&mut self.tried, lanes)).then_some(lanes)
+    }
+
+    /// [`FewerLanes::lanes`], told whether a rung did at the lanes last tried.
+    pub fn step(&mut self, did: bool) -> Option<u32> {
+        if did {
+            self.held = self.held.max(self.tried);
+        } else {
+            self.past = self.past.min(self.tried);
+        }
+        self.lanes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +289,38 @@ mod tests {
                 .then_some(PAST_ONE_BINDING)
         };
         rung_facts(spans, 256, &past, 100, &|r| r)
+    }
+
+    /// The longest a search from `declared` keeps where one of up to `free`
+    /// tokens costs nothing, told `near` of each that does, and its namings.
+    fn longest(declared: u32, free: u32, near: Option<u32>) -> (u32, u32) {
+        let (mut search, mut at) = (LongerContext::new(4096, declared, 16), declared);
+        for named in 1.. {
+            match search.step(at <= free, near) {
+                Some(next) => {
+                    assert!(next % 16 == 0 && (4096..declared).contains(&next), "{next}");
+                    at = next;
+                }
+                None => return (search.held(), named),
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_longer_context_that_costs_a_load_gives_way_to_one_close_below() {
+        assert_eq!(longest(32_768, 1 << 20, None), (32_768, 1));
+        for free in (4096..32_768).step_by(16) {
+            let (held, named) = longest(32_768, free, None);
+            assert!(held <= free && free - held <= 32_768 / 16, "{free}: {held}");
+            assert!(named <= 1 + LongerContext::TRIES, "{free}: {named}");
+        }
+        // one a right guess names is found at once, a wrong one costs a try
+        assert_eq!(longest(32_768, 32_000, Some(32_000)), (32_000, 2));
+        let (held, _) = longest(32_768, 20_000, Some(32_000));
+        assert!((17_000..=20_000).contains(&held), "{held}");
+        // of a long one what a few tries find, never the default where half is free
+        assert!(longest(1 << 20, 1 << 19, None).0 >= 1 << 18);
     }
 
     fn counts() -> Counts {
@@ -134,6 +346,31 @@ mod tests {
     fn profile(text: &str) -> profile::Profile {
         let registry = profile::Registry::new("test", &[], &[]);
         registry.load_user(text, "test").unwrap()
+    }
+
+    /// The ceiling found lies, within a sixteenth of the highest that does;
+    /// under the least nothing is tried.
+    #[test]
+    fn a_ceiling_is_lowered_to_what_the_defaults_need_and_no_further() {
+        let found = |past: u32, least: u32, lies: u32| {
+            let mut search = LowerCeiling::new(past, least)?;
+            let (mut rows, mut tried) = (past, Vec::new());
+            while let Some(next) = search.step(rows <= lies) {
+                rows = next;
+                tried.push(rows);
+            }
+            assert!(tried.iter().all(|&rows| rows >= least), "{tried:?}");
+            assert!(tried.len() <= 10, "{tried:?}");
+            Some(rows)
+        };
+        for lies in [16_384, 100_000, 300_000, 757_650] {
+            let rows = found(757_651, 16_384, lies).expect("a search");
+            assert!(rows <= lies && rows >= lies - lies / 8, "{rows} of {lies}");
+        }
+        // not even the least: they stay
+        assert_eq!(found(757_651, 16_384, 1000), Some(16_384));
+        // nothing to give up
+        assert_eq!(found(16_384, 16_384, 1000), None);
     }
 
     #[test]
@@ -180,5 +417,28 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// The most lanes that do, in the steps of a bisection; the asked back
+    /// where not one does.
+    #[test]
+    fn fewer_lanes_are_the_most_that_do() {
+        let found = |asked: u32, most: u32| {
+            let mut search = FewerLanes::new(asked);
+            let (mut at, mut tries) = (asked, 0);
+            let mut next = search.lanes();
+            while let Some(lanes) = next {
+                (at, tries) = (lanes, tries + 1);
+                next = search.step(lanes <= most);
+            }
+            assert!(tries <= 11, "{tries} tries");
+            assert_eq!(search.none(), most == 0, "of {asked}, {most} do");
+            at
+        };
+        for (asked, most) in [(512, 257), (512, 511), (512, 1), (2, 1), (256, 93)] {
+            assert_eq!(found(asked, most), most, "of {asked}");
+        }
+        assert_eq!(found(512, 0), 512);
+        assert_eq!(found(1, 0), 1);
     }
 }

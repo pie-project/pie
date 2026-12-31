@@ -1,0 +1,128 @@
+# How a MOSS audio tokenizer is read onto the codec
+# `models/lib/moss_codec.poem` builds: the release of the codec alone, and the
+# same files in the folder `audio_tokenizer` of a speech model's release.
+
+load("./codec.poem", "read_expr", "read_from", "read_tensor", "read_wb", "read_weight")
+load("./rope.poem", "turned")
+load("./vocoder.poem", "read_weight_normed", "weight_normed")
+
+# A head's width in every stage.
+HEAD = 64
+
+def _spelled(names):
+    """The first of `names` the release holds, else the first."""
+    for name in names:
+        if has(name):
+            return name
+    return names[0]
+
+def read_stage(b, stage, at, joins, leaves):
+    """The transformer `stage` from the release's module `at`. The release
+    joins `joins` rows into one it reads channel by channel, and parts one it
+    leaves into `leaves` so, where the program holds one after another: the
+    channels its projections read and leave are put so (one with none there
+    puts its rows' own: `models/lib/moss_codec.poem`)."""
+    e = lambda w, name, expr: read_expr(b, w, name, expr)
+    t = lambda w, name: read_tensor(b, w, name)
+    if stage.input != None:
+        name = at + "input_proj.weight"
+        cols = turned(1, stage.input.shape[1], joins)
+        e(stage.input, name, lambda: src(name) if joins == 1 else src(name).gather(1, cols))
+    if stage.output != None:
+        out_name = at + "output_proj.weight"
+        rows = turned(1, stage.output.shape[0], leaves)
+        e(stage.output, out_name, lambda: src(out_name) if leaves == 1 else src(out_name).gather(0, rows))
+    hidden = stage.layers[0].o.shape[0]
+    order = turned(hidden // HEAD, HEAD)
+    for i, layer in enumerate(stage.layers):
+        n = lambda leaves: _spelled(["{}transformer.layers.{}.{}".format(at, i, leaf) for leaf in leaves])
+        read_wb(b, layer.attn_norm, n(["norm1"]))
+        read_wb(b, layer.mlp_norm, n(["norm2"]))
+        qkv = n(["self_attn.in_proj.weight", "self_attn.in_projs.0.weight"])
+        e(layer.q, qkv, lambda: src(qkv).gather(0, order))
+        e(layer.k, qkv, lambda: src(qkv).gather(0, [hidden + r for r in order]))
+        e(layer.v, qkv, lambda: src(qkv).slice(0, 2 * hidden, hidden))
+        t(layer.o, n(["self_attn.out_proj.weight", "self_attn.out_projs.0.weight"]))
+        t(layer.attn_scale, n(["layer_scale_1.scale"]))
+        t(layer.fc1, n(["ffn.0.weight", "linear1.weight"]))
+        t(layer.fc2, n(["ffn.2.weight", "ffn.3.weight", "linear2.weight"]))
+        t(layer.mlp_scale, n(["layer_scale_2.scale"]))
+
+def read_quantizer(b, q, h, k):
+    """The residual quantizer, `h` what of it codes a clip. Its projections are convolutions of one tap,
+    weight-normed; its latent is `k.patches[0]` rows, joined channel by
+    channel as any two."""
+    stem = "quantizer."
+    parts = turned(1, k.latent, k.patches[0])
+
+    def normed(w, at, rows = None, cols = None):
+        dims = [w.shape[0], w.shape[1], 1]
+        if rows == None and cols == None:
+            read_weight_normed(b, w, at, dims)
+            return
+        legs = [at + ".parametrizations.weight.original{}".format(i) for i in [0, 1]]
+
+        def lay():
+            x = weight_normed(b, w.name + ".held", at, dims)
+            x = x.gather(0, rows) if rows != None else x.gather(1, cols)
+            want = encoding(w.dtype)
+            f32 = raw(dtype.f32)
+            b.push(tensor(w.name + ".parted", x, f32, shape = w.shape, internal = True))
+            x = out(w.name + ".parted")
+            b.push(tensor(w.name, x if want == f32 else x.cast(want), want, shape = w.shape))
+
+        read_from(b, [(w, legs)], lay)
+
+    whole = k.patches[0] == 1
+    normed(q.project.w, stem + "output_proj", rows = None if whole else parts)
+    bias = stem + "output_proj.bias"
+    read_expr(b, q.project.bias, bias, lambda: src(bias) if whole else src(bias).gather(0, parts))
+    if h != None:
+        normed(h.input, stem + "input_proj", cols = None if whole else parts)
+        read_tensor(b, h.input_bias, stem + "input_proj.bias")
+    for i in range(k.books):
+        at = "{}quantizers.{}.".format(stem, i)
+        read_weight(b, q.books[i], at + "codebook.weight")
+        read_weight_normed(b, q.outs[i], at + "out_proj", [k.inner, k.book_dim, 1])
+        read_tensor(b, q.out_biases[i], at + "out_proj.bias")
+        if h != None:
+            read_weight_normed(b, h.ins[i], at + "in_proj", [k.book_dim, k.inner, 1])
+            read_tensor(b, h.in_biases[i], at + "in_proj.bias")
+            read_unit_rows(b, h.units[i], at + "codebook.weight")
+
+def read_unit_rows(b, w, name):
+    """`w` from the f32 table `name`, each row at unit length."""
+    def lay():
+        f32 = raw(dtype.f32)
+        rows = [w.shape[0], 1]
+        step = lambda leaf, x, shape: b.push(tensor(w.name + leaf, x, f32, shape = shape, internal = True))
+        step(".squares", src(name).unary("square"), w.shape)
+        step(".sums", out(w.name + ".squares").sum([1]), rows)
+        step(".by", out(w.name + ".sums").unary("rsqrt"), rows)
+        step(".unit", src(name).scale_by(out(w.name + ".by")), w.shape)
+        want = encoding(w.dtype)
+        x = out(w.name + ".unit")
+        b.push(tensor(w.name, x if want == f32 else x.cast(want), want, shape = w.shape))
+
+    read_from(b, [(w, [name])], lay)
+
+def read_moss_codec(b, s, k):
+    """The codec `s` of dimensions `k` from its release's tensors."""
+    read_quantizer(b, s.quantizer, s.hears, k)
+    if not b.reads_weights:
+        b.reads_part("clip", "encoder.", prefix = True)
+        b.reads_part("clip", "quantizer.input_proj.", prefix = True)
+    first = 1 if k.patches[0] > 1 else 0
+    leaves = list(k.patches[1:]) + [1]
+    for i, stage in enumerate(s.decoder):
+        read_stage(b, stage, "decoder.{}.".format(first + 2 * i), 1, leaves[i])
+    for i, stage in enumerate(s.hears.stages if s.hears != None else []):
+        read_stage(b, stage, "encoder.{}.".format(1 + 2 * i), 1 if i == 0 else leaves[-1 - i], 1)
+
+def holds_codec(k):
+    """Whether the checkpoint holds the codec of dimensions `k`, and no
+    other of the family: each is told by its last book and its outermost
+    stage."""
+    last = "decoder.{}.input_proj.weight".format((1 if k.patches[0] > 1 else 0) + 2 * (len(k.decoder) - 1))
+    book = "quantizer.quantizers.{}.codebook.weight"
+    return has(last) and shape(last) == [k.decoder[-1].hidden, k.outer[-1]] and has(book.format(k.held - 1)) and not has(book.format(k.held))

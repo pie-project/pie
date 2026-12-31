@@ -133,13 +133,13 @@ def _pat_res_add_gated_lane(p):
     g = p.tensor("g", ["lanes", W], dtype.f32)
     x = p.rows("x", W)
     lanes = p.indices("lane_of_row")
-    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+    p.export("y_out", gated_residual_add(r_in, g, x, of = lanes))
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
     g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
-    p.export("y_out", gated_residual_add(r_in, g, x, None))
+    p.export("y_out", gated_residual_add(r_in, g, x))
 
 def _pat_res_add_plain(p):
     x = p.rows("x", W)
@@ -226,7 +226,7 @@ def _pat_modulate(form, slices, by_lane):
         else:
             m = p.rows("m", m_width, dtype.f32)
             lanes = None
-        y = modulate(x, m, lanes, form)
+        y = modulate(x, m, form, of = lanes)
         p.export("y", y)
     return trace
 
@@ -991,7 +991,7 @@ kernel(
     ],
 )
 
-# 2. fused.residual_add (plain bf16/f32 & gated bf16)
+# 2. fused.residual_add (plain and gated, bf16 and f32)
 def _residual_add_bf16(call, dev):
     w = call.cols("x")
     if w <= 0:
@@ -1027,11 +1027,21 @@ def _residual_add_bf16(call, dev):
     )
 
 def _residual_add_f32(call, dev):
-    if call.attr("gated", False):
-        return None
     w = call.cols("x")
     if w <= 0:
         return None
+    if call.attr("gated", False):
+        has_lanes = call.has("lane_of_row")
+        g_is_f32 = _f32_flag(call, "g")
+        if g_is_f32 == None:
+            return None
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_gated_residual_add_f32",
+            grid = [call.bucket_rows, 1, 1],
+            block = [_block_for(w), 1, 1],
+            args = [IN("x"), IN("y"), IN_WIDE("g") if has_lanes else IN("g"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
+        )
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_residual_add_f32",
@@ -1845,11 +1855,10 @@ def _elem_bytes(dt):
 def _elemwise_rope(call, dev):
     if call.dtype("positions") != dtype.i32:
         return None
+    dt = call.dtype("q")
+    t = _bf16_f16_f32(dt)
     # f16 heads (torch's half model) turn in the full mode alone
-    if call.dtype("q") == dtype.f16:
-        if call.attr("mode", "") != "full":
-            return None
-    elif call.dtype("q") != dtype.bf16:
+    if t == None or (dt == dtype.f16 and call.attr("mode", "") != "full"):
         return None
     mode = call.attr("mode", "")
     rows = call.rows("q")
@@ -1863,7 +1872,7 @@ def _elemwise_rope(call, dev):
     has_k = call.has("k")
 
     if mode == "full":
-        if not has_k or call.dtype("k") != call.dtype("q"):
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1880,7 +1889,7 @@ def _elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false, {}>".format(_bf16_f16_f32(call.dtype("q"))),
+            entry = "::pie::elemwise::rope_full<{}>".format(t),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -1895,17 +1904,6 @@ def _elemwise_rope(call, dev):
                 u32_val(interleaved),
                 pairs,
                 per_block,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                0,
-                0,
-                u64_val(0),
                 WINDOW,
             ],
         )
@@ -1916,7 +1914,7 @@ def _elemwise_rope(call, dev):
         if rotary_dim <= 0 or span <= 0:
             return None
         if has_k:
-            if call.dtype("k") != dtype.bf16 or call.cols("k") % head_dim != 0:
+            if call.dtype("k") != dt or call.cols("k") % head_dim != 0:
                 return None
             num_kv_heads = call.cols("k") // head_dim
             k_arg = IN("k", offset = False)
@@ -1925,7 +1923,7 @@ def _elemwise_rope(call, dev):
             k_arg = IN("q", offset = False)
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_partial<::pie::bf16>",
+            entry = "::pie::elemwise::rope_partial<{}>".format(t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -1944,7 +1942,7 @@ def _elemwise_rope(call, dev):
         )
 
     if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1960,22 +1958,15 @@ def _elemwise_rope(call, dev):
         if s0 < 0 or s1 < 0 or s2 < 0 or (s0 + s1 + s2) > (head_dim // 2):
             return None
         num_kv_heads = k_width // head_dim
-        entry = (
-            "::pie::elemwise::rope_mrope<::pie::bf16>"
-            if mode == "mrope_interleaved"
-            else (
-                "::pie::elemwise::rope_mrope_split<::pie::bf16>"
-                if mode == "mrope_split"
-                else (
-                    "::pie::elemwise::rope_mrope_sections<::pie::bf16>"
-                    if mode == "mrope_sections"
-                    else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
-                )
-            )
-        )
+        form = {
+            "mrope_interleaved": "rope_mrope",
+            "mrope_blocked": "rope_mrope_blocked",
+            "mrope_split": "rope_mrope_split",
+            "mrope_sections": "rope_mrope_sections",
+        }[mode]
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = entry,
+            entry = "::pie::elemwise::{}<{}>".format(form, t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -2004,7 +1995,8 @@ def _elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         half = rotary_dim // 2
         if (
-            call.tuning("rows_vec", True)
+            dt == dtype.bf16
+            and call.tuning("rows_vec", True)
             and half > 0
             and half <= 256
             and rotary_dim % 8 == 0
@@ -2037,7 +2029,7 @@ def _elemwise_rope(call, dev):
                     WINDOW,
                 ],
             )
-        if half > 0 and half <= 256:
+        if dt == dtype.bf16 and half > 0 and half <= 256:
             heads_per_block = 8
             return launch(
                 source = "cuda/elemwise/rope.cu",
@@ -2063,7 +2055,7 @@ def _elemwise_rope(call, dev):
             )
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_partial_last",
+            entry = "::pie::elemwise::rope_partial_last<{}>".format(t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -2085,7 +2077,7 @@ def _elemwise_rope(call, dev):
         )
 
     if mode == "yarn":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -2102,7 +2094,7 @@ def _elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_yarn",
+            entry = "::pie::elemwise::rope_yarn<{}>".format(t),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -2153,13 +2145,14 @@ kernel(
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _elemwise_rope),
         variant(when = {"q.dtype": dtype.f16}, configure = _elemwise_rope),
+        variant(when = {"q.dtype": dtype.f32}, configure = _elemwise_rope),
     ],
 )
 
 # 22. elemwise.rope_axes
 def _elemwise_rope_axes(call, dev):
     dt = call.dtype("x")
-    t = "::pie::bf16" if dt == dtype.bf16 else ("::pie::f16" if dt == dtype.f16 else None)
+    t = {dtype.bf16: "::pie::bf16", dtype.f16: "::pie::f16", dtype.f32: "float"}.get(dt)
     if t == None or call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
         return None
     rows = call.rows("y")
@@ -2255,6 +2248,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_rope_axes),
         variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f32}, configure = _elemwise_rope_axes),
     ],
 )
 
@@ -2449,6 +2443,10 @@ def _elemwise_cast(call, dev):
     width = call.cols("y")
     if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
         return None
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if src_dt == dst_dt:
         elem = _elem_bytes(src_dt)
         if elem <= 0 or width > 2147483647 // elem:
@@ -2472,6 +2470,8 @@ def _elemwise_cast(call, dev):
                 u32_val(width_bytes),
                 u32_val(0),
                 u32_val(wide),
+                u32_val(fan),
+                WINDOW,
             ],
         )
     if src_dt == dtype.f32 and (dst_dt == dtype.bf16 or dst_dt == dtype.f16):
@@ -2488,6 +2488,8 @@ def _elemwise_cast(call, dev):
                 IN("x", offset = False),
                 OUT("y", offset = False),
                 u64_val(n),
+                u32_val(width * fan),
+                WINDOW,
             ],
         )
     return None
@@ -2498,7 +2500,7 @@ kernel(
     stage = "pre",
     ins = ["x"],
     outs = ["y"],
-    attrs = ["aligned16"],
+    attrs = ["aligned16", "fan"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _elemwise_cast),
         variant(when = {"x.dtype": dtype.f16}, configure = _elemwise_cast),
@@ -2599,32 +2601,8 @@ def _log2(x):
     ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
     return e + ln_v / 0.6931471805599453
 
-def _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, beta_fast, beta_slow, orig_max_pos):
-    if yarn_factor == None or yarn_factor <= 1.0:
-        return (1.0, 0.0, 0.0)
-    if beta_fast == None or beta_slow == None or orig_max_pos == None or orig_max_pos <= 0 or theta <= 1.0:
-        return None
-    ln2 = 0.6931471805599453
-    two_pi = 6.283185307179586
-    ln_theta = _log2(theta) * ln2
-    c_fast = rotary_dim * (_log2(orig_max_pos / (beta_fast * two_pi)) * ln2) / (2.0 * ln_theta)
-    c_slow = rotary_dim * (_log2(orig_max_pos / (beta_slow * two_pi)) * ln2) / (2.0 * ln_theta)
-    fl = int(c_fast)
-    if c_fast < fl:
-        fl = fl - 1
-    low = float(fl)
-    if low < 0.0:
-        low = 0.0
-    ce = int(c_slow)
-    if c_slow > ce:
-        ce = ce + 1
-    high = float(ce)
-    max_pair = float(rotary_dim // 2 - 1)
-    if high > max_pair:
-        high = max_pair
-    if high < low:
-        high = low
-    return (float(yarn_factor), low, high)
+def _yarn_ramp(factor, low, high):
+    return (1.0, 0.0, 0.0) if factor == None else (factor, low, high)
 
 def _hc_ty(dt):
     if dt == dtype.bf16:
@@ -3374,9 +3352,8 @@ def _fused_norm_rope(call, dev):
     interleaved = _a(call, "interleaved", "6", False)
     inverse = _a(call, "inverse", "7", False)
     yarn_factor = _a(call, "yarn_factor", "8", None)
-    yarn_bf = _a(call, "yarn_beta_fast", "9", None)
-    yarn_bs = _a(call, "yarn_beta_slow", "10", None)
-    yarn_omp = _a(call, "yarn_orig_max_pos", "11", None)
+    yarn_low = _a(call, "yarn_low", "9", None)
+    yarn_high = _a(call, "yarn_high", "10", None)
     if (not interleaved) or head_dim not in (128, 256, 512):
         return None
     per = head_dim // 32
@@ -3388,9 +3365,7 @@ def _fused_norm_rope(call, dev):
     weighted = call.has("weight")
     if weighted and call.dtype("weight") != dtype.bf16:
         return None
-    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
-    if yarn == None:
-        return None
+    yarn = _yarn_ramp(yarn_factor, yarn_low, yarn_high)
     heads = width // head_dim
     rows = call.bucket_rows
     units = rows * heads
@@ -3463,16 +3438,13 @@ def _fused_norm_rope_last_append(call, dev):
     interleaved = _a(call, "interleaved", "4", False)
     inverse = _a(call, "inverse", "5", False)
     yarn_factor = _a(call, "yarn_factor", "6", None)
-    yarn_bf = _a(call, "yarn_beta_fast", "7", None)
-    yarn_bs = _a(call, "yarn_beta_slow", "8", None)
-    yarn_omp = _a(call, "yarn_orig_max_pos", "9", None)
+    yarn_low = _a(call, "yarn_low", "7", None)
+    yarn_high = _a(call, "yarn_high", "8", None)
     if (not interleaved) or head_dim != 512 or call.cols("x") != 512:
         return None
     if rotary_dim <= 0 or rotary_dim > 128 or rotary_dim % 8 != 0:
         return None
-    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
-    if yarn == None:
-        return None
+    yarn = _yarn_ramp(yarn_factor, yarn_low, yarn_high)
     rows = call.bucket_rows
     if rows <= 0:
         return None
@@ -3535,9 +3507,8 @@ def _fused_norm_rope_pair(call, dev):
     interleaved = _a(call, "interleaved", "5", False)
     inverse = _a(call, "inverse", "6", False)
     yarn_factor = _a(call, "yarn_factor", "7", None)
-    yarn_bf = _a(call, "yarn_beta_fast", "8", None)
-    yarn_bs = _a(call, "yarn_beta_slow", "9", None)
-    yarn_omp = _a(call, "yarn_orig_max_pos", "10", None)
+    yarn_low = _a(call, "yarn_low", "8", None)
+    yarn_high = _a(call, "yarn_high", "9", None)
     if (not interleaved) or inverse or q_head_dim not in (128, 256, 512) or call.cols("kv") != 512:
         return None
     qper = q_head_dim // 32
@@ -3546,9 +3517,7 @@ def _fused_norm_rope_pair(call, dev):
     q_width = call.cols("q_out")
     if q_width <= 0 or q_width % q_head_dim != 0:
         return None
-    yarn = _yarn_ramp_bounds(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
-    if yarn == None:
-        return None
+    yarn = _yarn_ramp(yarn_factor, yarn_low, yarn_high)
     q_heads = q_width // q_head_dim
     rows = call.bucket_rows
     q_units = rows * q_heads

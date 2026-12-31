@@ -98,7 +98,9 @@ impl Program {
         // sized by its bind's depth ([`Plane::pair_room`]), not here: one
         // program binds searches of many depths.
         let sink_planes = sink_only_channels(&self.plan.package);
-        let held = Held::of(&self.plan.package.channels, &sink_planes);
+        let held = Held::of(&self.plan.package.channels, &sink_planes, &|channel| {
+            read_by_its_host_alone(&self.plan, channel)
+        });
         if self.reads_scores() {
             held.with_scores(score_bytes)
         } else {
@@ -302,6 +304,8 @@ pub struct Plane {
     /// The most bytes one run of a guest's state holds: a segment's
     /// (`store::Pools::guest_state`); 0 where unbounded.
     run_bytes: u64,
+    /// The bytes guests' state may take of the pool ([`Plane::set_room`]).
+    room: u64,
     /// The engine's lane arenas, where a sampler's blocks meet
     /// ([`launch::Arenas`]): laid at load ([`Plane::set_arenas`]).
     arenas: launch::Arenas,
@@ -396,6 +400,26 @@ impl PairRoom {
         let fit = u32::try_from(place / self.flight.a_lane).unwrap_or(u32::MAX);
         PairRoom {
             lanes: self.lanes.min(fit).max(1),
+            ..self
+        }
+    }
+
+    /// This room, laid for the lanes whose tables take no more than an eighth
+    /// of the pool's `room` for guests (0: unstated), or no more than their
+    /// instance does, and one at least: laid for every lane of a flight, those
+    /// of one sentence of 24,000 samples a second took a pool it was alone in.
+    #[must_use]
+    pub fn beside(self, room: u64) -> PairRoom {
+        let share = room / 8;
+        if room == 0 || self.bytes() <= share || self.flight.a_lane == 0 {
+            return self;
+        }
+        let tables = share.saturating_sub(self.wave + self.flight.fixed);
+        let fit = tables.max(self.place_bytes()) / self.flight.a_lane;
+        PairRoom {
+            lanes: (self.lanes)
+                .min(u32::try_from(fit).unwrap_or(u32::MAX))
+                .max(1),
             ..self
         }
     }
@@ -521,6 +545,7 @@ impl Plane {
             fire_lanes: 0,
             fire_readouts: 0,
             run_bytes: 0,
+            room: 0,
             arenas: launch::Arenas::default(),
             score_bytes: 0,
             beam_bounds: (0, 1),
@@ -593,6 +618,11 @@ impl Plane {
     /// The most bytes one run of a guest's state holds ([`Plane::run_bytes`]).
     pub fn set_run_bytes(&mut self, bytes: u64) {
         self.run_bytes = bytes;
+    }
+
+    /// The bytes of the pool its guests' state may take, once it is fitted.
+    pub fn set_room(&mut self, bytes: u64) {
+        self.room = bytes;
     }
 
     /// What a (program, extents) pair holds while bound ([`PairRoom`]):
@@ -675,7 +705,8 @@ impl Plane {
             lanes: flight.max_lanes.min(fire_lanes).min(readable).max(1),
             wave: (lane * u64::from(fire_lanes) + fixed).next_multiple_of(launch::SPAN_ALIGN),
         }
-        .within(self.run_bytes))
+        .within(self.run_bytes)
+        .beside(self.room))
     }
 
     /// What [`Plane::pair_room`] holds: each instance's scratch, its
@@ -1146,11 +1177,12 @@ impl Plane {
     /// found them, its claims made ([`Programs::claim_rebase`]): after an
     /// evacuation moved chunks, ahead of the next fire staged.
     pub fn apply_rebase(&mut self, rebase: Rebase) {
+        let score_bytes = self.score_bytes;
         for planned in rebase.instances {
             let Some(bound) = self.instances.get_mut(&planned.id) else {
                 continue;
             };
-            bound.scores = planned.scores;
+            bound.move_scores(planned.scores, score_bytes);
             bound.session.rebase_to(&planned.place, planned.cells);
             if let Some((resident, scratch)) = planned.laid {
                 bound.resident = resident;
@@ -1325,11 +1357,7 @@ impl Plane {
                 ),
             ));
         }
-        // The score seats a fire bound inside the rows move with them.
-        if let (Some(from), Some(to)) = (bound.scores, scores) {
-            bound.session.move_seats(from, self.score_bytes, to);
-        }
-        bound.scores = scores;
+        bound.move_scores(scores, self.score_bytes);
         bound.scratch = scratch;
         bound.resident = resident;
         bound.slots = slots;
@@ -1976,6 +2004,17 @@ struct Bound {
     kept: bool,
 }
 
+impl Bound {
+    /// Its score rows (`bytes` of them) lie at `to` now: the seats a fire
+    /// bound inside them move with them.
+    fn move_scores(&mut self, to: Option<u64>, bytes: u64) {
+        if let (Some(from), Some(to)) = (self.scores, to) {
+            self.session.move_seats(from, bytes, to);
+        }
+        self.scores = to;
+    }
+}
+
 /// Where a guest item lies in the pool, as a binding names it.
 #[derive(Debug, Clone, Copy)]
 pub enum Item<'a> {
@@ -2068,6 +2107,19 @@ fn piece_at(place: &engine::ScratchPlace, bytes: u64, span: Span<'_>) -> Result<
             )),
         },
     }
+}
+
+/// Whether a put of `channel` is read by the host's mirror of it and nothing
+/// on the device, one put at a time: a fire copies the cell to the mirror
+/// before it ends, and the next put waits for the host to take it, so the
+/// device keeps one cell of it.
+fn read_by_its_host_alone(plan: &ExecPlan, channel: u32) -> bool {
+    let package = &plan.package;
+    (package.channels.get(channel as usize)).is_some_and(|declared| {
+        declared.host_role == eta_ir::container::HostRole::Reader && declared.capacity <= 1
+    }) && !plan.ops_read_channel(channel)
+        && !package.inputs.contains(&channel)
+        && !(package.ports.iter()).any(|port| !port.is_const && port.channel == channel)
 }
 
 /// The device-address runs an instance's own state takes at `place`: its
@@ -2282,6 +2334,25 @@ mod tests {
         // and a load stating no run, every pair
         let wide = room(26_215_635, 39_321_856, 205_056);
         assert_eq!(wide.within(0), wide);
+    }
+
+    /// One sentence's sound, 48,000 samples read out a row each, was laid for 64
+    /// lanes, 25 MB, in a pool of 88 MB: it takes a few, and all of them of a
+    /// pool that spares them; a sampler's small tables keep every lane.
+    #[test]
+    fn a_pair_leaves_its_pool_to_its_instances() {
+        const MIB: u64 = 1 << 20;
+        let sound = room(48_000 * super::launch::ROW_BYTES, 48_000 * 4, 94_464);
+        assert!(sound.bytes() > 11 * MIB);
+        let small = sound.beside(88 * MIB);
+        assert!(small.lanes >= 1 && small.bytes() <= 11 * MIB, "{small:?}");
+        assert_eq!(sound.beside(8 << 30), sound);
+        assert_eq!(sound.beside(0), sound);
+        // (a sound of 24 s: a lane at least, whatever the pool)
+        let long = room(576_000 * super::launch::ROW_BYTES, 576_000 * 4, 94_464);
+        assert_eq!(long.beside(30 * MIB).lanes, 1);
+        let sampler = room(338, 768, 94_464);
+        assert_eq!(sampler.beside(88 * MIB), sampler);
     }
 
     /// A clip's decode reading out two 256-pixel tiles of 25 frames a fire

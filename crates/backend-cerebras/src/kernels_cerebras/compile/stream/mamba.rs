@@ -73,11 +73,14 @@ pub fn ty(trace: &Trace, node: u32, kind: u32) -> Option<(u32, Dtype)> {
     })
 }
 
-fn input(value: ValueId, dtype: Dtype, shared: bool) -> In {
+/// `value` as a region reads it: each row its own, or (`every` past 0) one row
+/// of `every` elements every row reads.
+fn input(value: ValueId, dtype: Dtype, every: u32) -> In {
     In {
         value,
         dtype,
-        shared,
+        shared: every > 0,
+        every,
         one: false,
         each: false,
         by: None,
@@ -110,8 +113,8 @@ pub fn gate(node: u32, z: ValueId, z_dtype: Dtype, inner: u32) -> R<Chain> {
     Ok(Chain {
         nodes: vec![node],
         ins: vec![
-            input(synth(node, Kind::Raw), Dtype::F32, false),
-            input(z, z_dtype, false),
+            input(synth(node, Kind::Raw), Dtype::F32, 0),
+            input(z, z_dtype, 0),
         ],
         outs: vec![
             Out {
@@ -165,9 +168,9 @@ pub fn norm(
     Ok(Chain {
         nodes: vec![node],
         ins: vec![
-            input(synth(node, Kind::Gated), Dtype::F32, false),
-            input(synth(node, Kind::Spread), Dtype::F32, false),
-            input(w, w_dtype, true),
+            input(synth(node, Kind::Gated), Dtype::F32, 0),
+            input(synth(node, Kind::Spread), Dtype::F32, 0),
+            input(w, w_dtype, region.width),
         ],
         outs: vec![Out {
             value: y,

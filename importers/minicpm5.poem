@@ -4,8 +4,7 @@
 # `mlp.switch_mlp.`. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
-load("../models/minicpm5.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_weight", "told")
+load("./lib/codec.poem", "read_expr", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def read_bank(b, w, names):
@@ -55,15 +54,14 @@ def read_hf(b, s):
             read_weight(b, f.shared.up, n("mlp.shared_experts.up_proj.weight"))
             read_weight(b, f.shared.down, n("mlp.shared_experts.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a MiniCPM-5 MoE release is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a MiniCPM-5 MoE release is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             # GLM-4.5-Air stores these names too, its projections biased;
             # MiMo-V2-Flash too, its windowed layers holding attention sinks.
@@ -76,3 +74,14 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": compute(target) if target == dtype.u4g64 else target,
+    }
+
+# The file that answers for it.
+serves = "invoke.wasm"

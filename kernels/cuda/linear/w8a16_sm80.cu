@@ -1,21 +1,13 @@
 #include "linear/w8a16.cuh"
+#include "window.cuh"
 
 namespace pie::linear {
 
 
 template <int kMT, int kNSub, int kWarpsN, int kWarpsK, int kStages, int kGran>
-__global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
-    const bf16* __restrict__ x,
-    int x_stride,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ atoms,
-    bf16* __restrict__ y,
-    int y_stride,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void fp8_w8a16_mma_rows(
+    Live live, const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+    const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k) {
     using namespace w8a16;
     static_assert(kGran == 32 || kGran == 128, "a block is 32 or 128 columns of K");
     static_assert(kWarpsK <= 15, "a K group's barrier id is 1 + its index");
@@ -31,8 +23,7 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    int rows = m;
-    if (win != nullptr) rows = min(rows, static_cast<int>(win[0]));
+    int rows = static_cast<int>(live.rows(m));
     // A tile of `kBM` rows a grid row: the rows past it a later tile's.
     const int m0 = static_cast<int>(blockIdx.y) * kBM;
     if (rows <= m0) return;
@@ -45,7 +36,7 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
 
     const int n0 = static_cast<int>(blockIdx.x) * kBN + wn * 8 * kNSub;
     const int steps = k >> 6;
-    const int kblocks = k / kGran;
+    const int kblocks = blocks_of(k, kGran);
     const int iters = steps > wk ? (steps - wk + kWarpsK - 1) / kWarpsK : 0;
     const int gtid = wn * 32 + lane;
 
@@ -173,8 +164,8 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
                 }
             }
         __syncthreads();
-        const int live = min(rows, kBM);
-        for (int i = threadIdx.x; i < live * kBN; i += kWarpsN * kWarpsK * 32) {
+        const int lands = min(rows, kBM);
+        for (int i = threadIdx.x; i < lands * kBN; i += kWarpsN * kWarpsK * 32) {
             const int r = i / kBN;
             const int cl = i % kBN;
             const int col = static_cast<int>(blockIdx.x) * kBN + cl;
@@ -185,6 +176,15 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
             y[static_cast<long long>(r) * y_stride + col] = f32_to_bf16(sum);
         }
     }
+}
+
+template <int kMT, int kNSub, int kWarpsN, int kWarpsK, int kStages, int kGran>
+__global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
+        const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+        const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k,
+        FireWindow win) {
+    windowed<&fp8_w8a16_mma_rows<kMT, kNSub, kWarpsN, kWarpsK, kStages, kGran>>(
+        win, by_rows(x, x_stride), x_stride, codes, atoms, by_rows(y, y_stride), y_stride, m, n, k);
 }
 
 // The same product at a wide fire's rows as a tiled GEMM: a CTA `kBM`
@@ -198,20 +198,10 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) fp8_w8a16_mma(
 // its f32 sums in `part` (a `[splits, m, n]` slab) for `fp8_w8a16_fold`:
 // a plane too narrow to fill the card at a batch's rows, split along K.
 template <int kBM, int kStages, int kGran>
-__global__ void __launch_bounds__(256) fp8_w8a16_gemm(
-    const bf16* __restrict__ x,
-    int x_stride,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ atoms,
-    bf16* __restrict__ y,
-    int y_stride,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win,
-    float* __restrict__ part,
-    int splits)
-{
+__device__ __forceinline__ void fp8_w8a16_gemm_rows(
+    Live live, const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+    const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k,
+    float* __restrict__ part, int splits) {
     using namespace w8a16;
     static_assert(kGran == 32 || kGran == 128, "a block is 32 or 128 columns of K");
     static_assert(kBM == 64 || kBM == 128, "a CTA is 64 or 128 rows");
@@ -231,8 +221,7 @@ __global__ void __launch_bounds__(256) fp8_w8a16_gemm(
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    int rows = m;
-    if (win != nullptr) rows = min(rows, static_cast<int>(win[0]));
+    int rows = static_cast<int>(live.rows(m));
     const int m0 = static_cast<int>(blockIdx.y) * kBM;
     if (rows <= m0) return;
     rows -= m0;
@@ -243,7 +232,7 @@ __global__ void __launch_bounds__(256) fp8_w8a16_gemm(
     const int per = ((k >> 6) + splits - 1) / splits;
     const int first = static_cast<int>(blockIdx.z) * per;
     const int steps = max(0, min(k >> 6, first + per) - first);
-    const int kblocks = k / kGran;
+    const int kblocks = blocks_of(k, kGran);
     // The blocks this CTA's steps read, from `kb0`.
     const int kb0 = first * 64 / kGran;
     const int spans = steps > 0 ? ((first + steps) * 64 - 1) / kGran + 1 - kb0 : 0;
@@ -392,19 +381,22 @@ __global__ void __launch_bounds__(256) fp8_w8a16_gemm(
         }
 }
 
+template <int kBM, int kStages, int kGran>
+__global__ void __launch_bounds__(256) fp8_w8a16_gemm(
+        const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+        const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k,
+        FireWindow win, float* __restrict__ part, int splits) {
+    windowed<&fp8_w8a16_gemm_rows<kBM, kStages, kGran>>(
+        win, by_rows(x, x_stride), x_stride, codes, atoms, by_rows(y, y_stride), y_stride, m, n, k,
+        part, splits);
+}
+
 // `fp8_w8a16_gemm`'s K splits summed: `y = sum_z part[z]`, a thread a pair
 // of columns (`n` even).
-__global__ void __launch_bounds__(256) fp8_w8a16_fold(
-    const float* __restrict__ part,
-    bf16* __restrict__ y,
-    int y_stride,
-    int m,
-    int n,
-    int splits,
-    const u32* __restrict__ win)
-{
-    int rows = m;
-    if (win != nullptr) rows = min(rows, static_cast<int>(win[0]));
+__device__ __forceinline__ void fp8_w8a16_fold_rows(
+    Live live, const float* __restrict__ part, bf16* __restrict__ y, int y_stride, int m, int n,
+    int splits) {
+    int rows = static_cast<int>(live.rows(m));
     const long long i = (static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
     if (i >= static_cast<long long>(rows) * n) return;
     const long long plane = static_cast<long long>(m) * n;
@@ -417,6 +409,12 @@ __global__ void __launch_bounds__(256) fp8_w8a16_fold(
     const int r = static_cast<int>(i / n);
     const int c = static_cast<int>(i % n);
     *reinterpret_cast<unsigned*>(y + static_cast<long long>(r) * y_stride + c) = pack_bf16x2(sum.x, sum.y);
+}
+
+__global__ void __launch_bounds__(256) fp8_w8a16_fold(
+        const float* __restrict__ part, bf16* __restrict__ y, int y_stride, int m, int n,
+        int splits, FireWindow win) {
+    windowed<&fp8_w8a16_fold_rows>(win, part, by_rows(y, y_stride), y_stride, m, n, splits);
 }
 
 // The same plane widened whole to bf16 (`out`, `[n, k]`), for a wide fire's
@@ -436,7 +434,7 @@ __global__ void __launch_bounds__(256) fp8_atoms_to_bf16(
     const int row = static_cast<int>(chunk / per_row);
     const int c0 = static_cast<int>(chunk % per_row) * 16;
     const uint4 v = *reinterpret_cast<const uint4*>(codes + static_cast<long long>(row) * k + c0);
-    const unsigned f2 = factor2(atoms[atom_offset(row, c0 / kGran, k / kGran)]);
+    const unsigned f2 = factor2(atoms[atom_offset(row, c0 / kGran, blocks_of(k, kGran))]);
     uint4 lo, hi;
     lo.x = widen2(v.x, 0x9180u, f2);
     lo.y = widen2(v.x, 0xB3A2u, f2);
@@ -456,17 +454,10 @@ __global__ void __launch_bounds__(256) fp8_atoms_to_bf16(
 // on mma.sync, for a decode's few rows: `fp8_w8a16_mma`'s walk, each lane's
 // sixteen columns of a step its row's eight bytes, widened in registers.
 template <int kMT, int kNSub, int kWarpsN, int kWarpsK, int kStages, int kDepth>
-__global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) affine_w4a16_mma(
-    const bf16* __restrict__ x,
-    const u8* __restrict__ codes,
-    const bf16* __restrict__ scales,
-    const bf16* __restrict__ biases,
-    bf16* __restrict__ y,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void affine_w4a16_mma_rows(
+    Live live, const bf16* __restrict__ x, const u8* __restrict__ codes,
+    const bf16* __restrict__ scales, const bf16* __restrict__ biases, bf16* __restrict__ y, int m,
+    int n, int k) {
     using namespace w8a16;
     static_assert(kWarpsK <= 15, "a K group's barrier id is 1 + its index");
     constexpr int kBM = 16 * kMT;
@@ -481,8 +472,7 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) affine_w4a16_mma(
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    int rows = m;
-    if (win != nullptr) rows = min(rows, static_cast<int>(win[0]));
+    int rows = static_cast<int>(live.rows(m));
     const int m0 = static_cast<int>(blockIdx.y) * kBM;
     if (rows <= m0) return;
     rows -= m0;
@@ -606,8 +596,8 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) affine_w4a16_mma(
             }
         }
     __syncthreads();
-    const int live = min(rows, kBM);
-    for (int i = threadIdx.x; i < live * kBN; i += kWarpsN * kWarpsK * 32) {
+    const int lands = min(rows, kBM);
+    for (int i = threadIdx.x; i < lands * kBN; i += kWarpsN * kWarpsK * 32) {
         const int r = i / kBN;
         const int cl = i % kBN;
         const int col = static_cast<int>(blockIdx.x) * kBN + cl;
@@ -617,6 +607,14 @@ __global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) affine_w4a16_mma(
         for (int w = 0; w < kWarpsK; ++w) sum += red[(w * kBM + r) * kBN + cl];
         y[static_cast<long long>(r) * n + col] = f32_to_bf16(sum);
     }
+}
+
+template <int kMT, int kNSub, int kWarpsN, int kWarpsK, int kStages, int kDepth>
+__global__ void __launch_bounds__(kWarpsN * kWarpsK * 32) affine_w4a16_mma(
+        const bf16* __restrict__ x, const u8* __restrict__ codes, const bf16* __restrict__ scales,
+        const bf16* __restrict__ biases, bf16* __restrict__ y, int m, int n, int k, FireWindow win) {
+    windowed<&affine_w4a16_mma_rows<kMT, kNSub, kWarpsN, kWarpsK, kStages, kDepth>>(
+        win, by_rows(x, k), codes, scales, biases, by_rows(y, n), m, n, k);
 }
 
 }

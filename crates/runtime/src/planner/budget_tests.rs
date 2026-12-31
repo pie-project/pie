@@ -26,6 +26,8 @@ use super::grant::Demand;
 use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
 
+#[path = "given_back_tests.rs"]
+mod given_back_tests;
 #[path = "stall_limit_tests.rs"]
 mod stall_limit_tests;
 
@@ -109,27 +111,40 @@ fn admitted(planner: &ResidencyPlanner, pid: ProcessId) {
 
 /// A working set of `pages` kv pages written and settled, under the budget.
 fn kv_set(model: usize, engine: usize, pages: u64) -> crate::store::kv::page_table::WorkingSetId {
-    use crate::store::kv::write::PageCommit;
     let stores = get(model, engine);
-    crate::store::registry::with_kv_lock(&stores.kv, "test-holder", |kv| {
-        let ws = kv.create_working_set();
-        kv.reserve(ws, pages).unwrap();
-        let indexes: Vec<u64> = (0..pages).collect();
-        let need = kv.write_demand(ws, &indexes).unwrap();
-        let mut granted = kv.reserve_device_pages(need).expect("under the budget");
-        let prepared = kv
-            .prepare_write_reserved(ws, &indexes, &mut granted)
-            .unwrap();
-        let commits: Vec<PageCommit> = (0..pages)
-            .map(|_| PageCommit {
-                token_hashes: Vec::new(),
-                page_hash: None,
-            })
-            .collect();
-        let published = kv.publish_prepared(prepared, &commits).unwrap();
-        kv.settle(published);
-        ws
-    })
+    crate::store::registry::with_kv_lock(&stores.kv, "test-holder", |kv| kv_set_in(kv, pages))
+}
+
+fn kv_set_in(
+    kv: &mut crate::store::kv::KvStore,
+    pages: u64,
+) -> crate::store::kv::page_table::WorkingSetId {
+    let ws = kv.create_working_set();
+    kv_grown(kv, ws, pages);
+    ws
+}
+
+/// `ws` with `pages` written after what it maps.
+fn kv_grown(
+    kv: &mut crate::store::kv::KvStore,
+    ws: crate::store::kv::page_table::WorkingSetId,
+    pages: u64,
+) {
+    use crate::store::kv::write::PageCommit;
+    let indexes: Vec<u64> = kv.reserve(ws, pages).unwrap().collect();
+    let need = kv.write_demand(ws, &indexes).unwrap();
+    let mut granted = kv.reserve_device_pages(need).expect("under the budget");
+    let prepared = kv
+        .prepare_write_reserved(ws, &indexes, &mut granted)
+        .unwrap();
+    let commits: Vec<PageCommit> = (0..pages)
+        .map(|_| PageCommit {
+            token_hashes: Vec::new(),
+            page_hash: None,
+        })
+        .collect();
+    let published = kv.publish_prepared(prepared, &commits).unwrap();
+    kv.settle(published);
 }
 
 /// A process holding `pages` kv pages of its own (a working set its
@@ -239,8 +254,8 @@ fn head_end(planner: &ResidencyPlanner) -> String {
 /// The field's second stall, its shape: one lane, its records 28 chunks,
 /// its own kv filling the budget, no other process, the budget fixed. No
 /// move serves it (it alone holds the room, and its kv is what it runs
-/// on). It ends by name within a bounded number of passes, its client
-/// told why; it never waits with nothing in flight. Before, it waited for
+/// on). It is refused as past the device beside what it holds, its client
+/// told the memory it lacks; it never waits with nothing in flight. Before, it waited for
 /// good ("no pick: the policy is asked", said every five seconds).
 #[tokio::test(flavor = "current_thread")]
 async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_passes() {
@@ -258,14 +273,8 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
         .await
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
-        Err(PlannerError::Starved {
-            cause: StarveCause::CannotFreeRoom,
-            ..
-        }) => {}
-        other => panic!(
-            "failed by name as the pool's sole holder, not {}",
-            said(&other)
-        ),
+        Err(PlannerError::PastDevice { .. }) => {}
+        other => panic!("refused as past the device, not {}", said(&other)),
     }
     assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
     assert_eq!(
@@ -273,6 +282,63 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
         40 * LIST,
         "the budget never moved"
     );
+}
+
+/// A lane's pages lie over three chunks, half of each left by lanes gone, and
+/// it asks a record (two chunks) of a budget of four. A shard that packs kv
+/// lays them in two, and the count grants the record. One that does not has no
+/// room for it: nothing is left to go, so the ask ends by name.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lane_s_scattered_pages_leave_the_room_they_take_packed() {
+    use crate::store::kv::working_set::KvSuspendHandle;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    for packs in [true, false] {
+        let tracker = Arc::new(VmTracker::new(64));
+        let model = budgeted_model(&tracker, None);
+        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+        tracker.on_capacity(stated(4));
+        let stores = get(model, 0);
+        if packs {
+            let shared = stores.shared.as_ref().unwrap();
+            shared.lock().unwrap().shard_packs_records();
+        }
+        let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+        planner.arm_drain_task();
+        let sets: Vec<_> = (0..6)
+            .map(|_| kv_set(model, 0, u64::from(LIST / 2)))
+            .collect();
+        let (pid, residency) = process(&planner);
+        for (at, &ws) in sets.iter().enumerate() {
+            if at % 2 == 0 {
+                (residency.lock().unwrap().kv_working_sets)
+                    .insert((model, 0, ws), KvSuspendHandle::detached());
+                continue;
+            }
+            crate::store::registry::with_kv_lock(&stores.kv, "test-gone", |kv| {
+                let epoch = kv.retired_through();
+                kv.release_working_set(ws, epoch);
+            });
+        }
+        assert_eq!(port.free_chunks(), 1, "each chunk is half its own");
+        let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
+        // (served before the limit, or found at the queue's head and then ended)
+        let mut ended = beat(&planner, &mut ask, PASSES).await;
+        assert_eq!(ended.is_some(), packs, "{}", head_end(&planner));
+        if ended.is_none() {
+            ended = beat_after_stall(&planner, &mut ask).await;
+        }
+        let ended = ended.unwrap_or_else(|| panic!("no end; {}", head_end(&planner)));
+        match (packs, &ended) {
+            (true, Ok(Acquired::Granted(_))) | (false, Err(PlannerError::Starved { .. })) => {}
+            _ => panic!("packs: {packs}; ended {}", said(&ended)),
+        }
+        drop(ended);
+        let held = crate::store::registry::with_kv_lock(&stores.kv, "test-held", |kv| {
+            let sets = sets.iter().step_by(2);
+            sets.map(|&ws| kv.page_len(ws).unwrap()).sum::<u64>()
+        });
+        assert_eq!(held, u64::from(3 * LIST / 2), "its pages stay its own");
+    }
 }
 
 /// The same lane, its budget's room held by an idle checkpoint beside its
@@ -349,7 +415,8 @@ impl Rng {
 async fn no_ask_waits_with_nothing_in_flight_under_random_budget_moves() {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let mut ends = Ends::default();
-    for seed in 1..=96u64 {
+    // (801: a lane's own scattered pages; 2063: it asks past the budget left)
+    for seed in (1..=96u64).chain([801, 2063]) {
         run_invariant(seed, &mut ends).await;
     }
     // The run reaches every end, and waits with something in flight: a
@@ -400,6 +467,14 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
     let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    // A stalled head's forced pass is the drain task's, as on a server.
+    planner.arm_drain_task();
+    // Every other pool has a shard that packs what it places.
+    if seed % 2 == 1 {
+        let stores = get(model, 0);
+        let mut shared = stores.shared.as_ref().unwrap().lock().unwrap();
+        shared.shard_packs_records();
+    }
     test_clock::start();
     let mut lanes: Vec<Lane<'_>> = Vec::new();
     for at in 0..4 {
@@ -1070,8 +1145,8 @@ async fn a_bind_short_of_room_two_shard_placed_guests_hold_fails_the_later_one()
 /// A bind the shard refuses though the free chunks count for it, no other
 /// process holding any: it is failed by name, for its client to ask again, in
 /// the pass that finds no step for it, never left to a stall's clock. So is one
-/// that waits for the chunks the best arrangement lacks past those free, with
-/// nobody to move for them.
+/// that asks more than stands free beside its own state, but for good: nobody
+/// is left to move for it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
     for lacks in [0, 2] {
@@ -1079,11 +1154,17 @@ async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
     }
 }
 
-async fn refused_alone(lacks: u32) {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    // An engine of its own.
-    let engine = 11 + lacks as usize;
-    const HELD: u32 = 6;
+/// An engine of its own whose shard placed `held` chunks for one process, the
+/// rest of its `state` free.
+struct Alone {
+    engine: usize,
+    planner: Arc<ResidencyPlanner>,
+    pid: ProcessId,
+    _residency: Arc<Mutex<ProcessResidency>>,
+    state: u32,
+}
+
+fn alone_with_guest(engine: usize, held: u32) -> Alone {
     let tracker = Arc::new(VmTracker::new(64));
     let mut facts = crate::store::shared::tests::facts();
     facts.segments.committed = facts.segments.max;
@@ -1104,10 +1185,61 @@ async fn refused_alone(lacks: u32) {
     let port = Arc::new(RegistryPool::new(model, engine, true).with_vm_swap_pages(4096));
     let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
     let (pid, _residency) = process(&planner);
-    tracker.on_capacity(stated_net(state - HELD, HELD));
+    tracker.on_capacity(stated_net(state - held, held));
     let ring = GuestItem::Channel(::engine::ChannelId(1));
     tracker.guest_bound([ring], 0);
     tracker.guest_held_by(ring, pid);
+    Alone {
+        engine,
+        planner,
+        pid,
+        _residency,
+        state,
+    }
+}
+
+/// A held fire asks more than its own process leaves of the pool, beside
+/// another that waits on its client: its guest state is no other's to give, so it
+/// fails for good, never for its client to ask again (an edit of eight
+/// pictures asked 316 pages of the 296 its own 841 left).
+#[tokio::test(flavor = "current_thread")]
+async fn a_fire_past_what_its_own_guest_state_leaves_never_fits() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const HELD: u32 = 6;
+    let at = alone_with_guest(15, HELD);
+    let (idle, _b) = process(&at.planner);
+    at.planner
+        .with_inner(|inner| inner.procs.get_mut(&idle).unwrap().idle = true);
+    at.planner.arm_drain_task();
+    let _fire = at.planner.fire_in_flight(at.pid);
+    let held = at.planner.fire_held_for_room(at.pid);
+    let short = ::engine::Error::Exhausted {
+        resource: "chunks",
+        wanted: u64::from(at.state - HELD + 1),
+        available: u64::from(at.state - HELD),
+    };
+    let failed = || {
+        at.planner
+            .with_inner(|inner| inner.failed.get(&at.pid).copied())
+    };
+    for _ in 0..150 {
+        held.refused(true, &short.to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if failed().is_some() {
+            break;
+        }
+    }
+    let why = failed().expect("its fire is not tried for ever");
+    assert_eq!(why.code(), Some("never_fits"), "{why}");
+    crate::store::vm::unregister_tracker(at.engine);
+}
+
+async fn refused_alone(lacks: u32) {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const HELD: u32 = 6;
+    let at = alone_with_guest(11 + lacks as usize, HELD);
+    let (engine, pid, state) = (at.engine, at.pid, at.state);
+    let planner = Arc::clone(&at.planner);
     let short = crate::store::roles::RolesError::EngineShort {
         runs: vec![(2, 1)],
         singles: 1,
@@ -1145,8 +1277,12 @@ async fn refused_alone(lacks: u32) {
         .now_or_never()
         .expect("failed, not left waiting")
         .unwrap();
-    assert!(matches!(error, PlannerError::TiersFull { .. }), "{error}");
-    assert_eq!(error.code(), Some("tiers_full"), "{lacks} lacking");
+    let code = if lacks == 0 {
+        "tiers_full"
+    } else {
+        "never_fits"
+    };
+    assert_eq!(error.code(), Some(code), "{lacks} lacking: {error}");
     crate::store::vm::unregister_tracker(engine);
 }
 

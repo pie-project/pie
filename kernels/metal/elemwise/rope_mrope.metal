@@ -74,8 +74,8 @@ template <typename T>
   const int h = int(pos.y);
   const int m = int(pos.z);
   const int n_head = int(grid.y);
-  const int half_hd = head_dim / 2;
-  const int total = s0 + s1 + s2;
+  // The sections tile the rotated columns' pairs, all of them turned.
+  const int half_turned = int(grid.x);
 
   const int axis_of[3] = {positions[3 * m + 0],
                           positions[3 * m + 1],
@@ -83,18 +83,23 @@ template <typename T>
 
   int axis;
   int within;
+  int width;
   if (i < s0) {
     axis = 0;
     within = i;
+    width = s0;
   } else if (i < s0 + s1) {
     axis = 1;
     within = i - s0;
+    width = s1;
   } else {
     axis = 2;
     within = i - s0 - s1;
+    width = s2;
   }
 
-  const float d = 2.0f * static_cast<float>(within) / static_cast<float>(total);
+  // Each section's own ladder.
+  const float d = static_cast<float>(within) / static_cast<float>(width);
   const float inv_freq = exp2(-d * base);
   const float theta = static_cast<float>(axis_of[axis]) * inv_freq;
   const float costheta = fast::cos(theta);
@@ -102,7 +107,7 @@ template <typename T>
 
   const size_t i1 =
       (size_t(m) * size_t(n_head) + size_t(h)) * size_t(head_dim) + size_t(i);
-  const size_t i2 = i1 + size_t(half_hd);
+  const size_t i2 = i1 + size_t(half_turned);
   const float x1 = static_cast<float>(x[i1]);
   const float x2 = static_cast<float>(x[i2]);
   x[i1] = static_cast<T>(x1 * costheta - x2 * sintheta);

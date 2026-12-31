@@ -138,6 +138,7 @@ enum DummyPrefixDescriptor {
     EverySegment,
     EveryUnmarkedSegment,
     FirstSegment,
+    Input,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -177,6 +178,8 @@ enum PipelineDescriptor {
         split_markers: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         split_cjk: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        squeeze_spaces: bool,
     },
     Unigram {
         replacement: String,
@@ -381,6 +384,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             normalizers,
             split_markers,
             split_cjk,
+            squeeze_spaces,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -390,6 +394,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
                 DummyPrefix::EverySegment => DummyPrefixDescriptor::EverySegment,
                 DummyPrefix::EveryUnmarkedSegment => DummyPrefixDescriptor::EveryUnmarkedSegment,
                 DummyPrefix::FirstSegment => DummyPrefixDescriptor::FirstSegment,
+                DummyPrefix::Input => DummyPrefixDescriptor::Input,
             },
             strip_decoder_marker: *strip_decoder_marker,
             normalizers: normalizers
@@ -398,6 +403,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
                 .collect(),
             split_markers: *split_markers,
             split_cjk: *split_cjk,
+            squeeze_spaces: *squeeze_spaces,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -586,6 +592,7 @@ fn rebuild_pipeline(
             normalizers,
             split_markers,
             split_cjk,
+            squeeze_spaces,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -595,6 +602,7 @@ fn rebuild_pipeline(
                 DummyPrefixDescriptor::EverySegment => DummyPrefix::EverySegment,
                 DummyPrefixDescriptor::EveryUnmarkedSegment => DummyPrefix::EveryUnmarkedSegment,
                 DummyPrefixDescriptor::FirstSegment => DummyPrefix::FirstSegment,
+                DummyPrefixDescriptor::Input => DummyPrefix::Input,
             },
             strip_decoder_marker,
             normalizers: normalizers
@@ -603,6 +611,7 @@ fn rebuild_pipeline(
                 .collect::<Result<Vec<_>>>()?,
             split_markers,
             split_cjk,
+            squeeze_spaces,
         },
         PipelineDescriptor::WordPiece {
             prefix,

@@ -39,7 +39,10 @@ export function main(input) {
 pie run index.js -- --prompt "The capital of France is"
 ```
 
-Exports `eta`, `model`, `tokenizer`, `grammar`, `mask`, `chat`, `media`, `frames` and `session`.
+Exports `eta`, `model`, `tokenizer`, `grammar`, `mask`, `chat`, `media`, `frames`,
+`session` and `system` (`shared`: a file a driver ships beside its module,
+`mine.wasm`'s in `mine.share/`; an inferlet installed or run by a client has
+none).
 
 ## Build and test
 

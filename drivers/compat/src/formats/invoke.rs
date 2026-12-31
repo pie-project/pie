@@ -14,7 +14,7 @@ pub mod typescript;
 use crate::args::Args;
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
 
 /// A release's form of the template.
@@ -88,13 +88,20 @@ impl Format {
         }
     }
 
-    /// The conversation and the cue.
-    pub fn write(self, req: &ChatRequest) -> Result<Pieces, String> {
-        if req.messages.iter().any(|m| !m.images.is_empty()) {
-            return Err("the invoke driver serves language models, which take no pictures".into());
+    /// The conversation and the cue, `spans` each message's pictures and
+    /// `sounds` its clips.
+    pub fn write(
+        self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<Pieces, String> {
+        let media = |m: &Message| !m.images.is_empty() || !m.clips.is_empty();
+        if self != Self::Dots && req.messages.iter().any(media) {
+            return Err("this model takes no pictures and no clips".into());
         }
         match self {
-            Self::Dots => dots::write(req),
+            Self::Dots => dots::write(req, spans, sounds),
             Self::Ernie => ernie::write(req),
             Self::GigaChat => gigachat::write(req),
             Self::MiniCpm => minicpm::write(req),
@@ -125,7 +132,7 @@ impl Format {
         };
         TurnCalls {
             opens: Opens::Marker(marker.into()),
-            parse,
+            parse: std::rc::Rc::new(parse),
         }
     }
 

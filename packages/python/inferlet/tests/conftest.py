@@ -287,6 +287,20 @@ def _make_session(spy: SessionSpy) -> types.ModuleType:
     return m
 
 
+def _make_system() -> types.ModuleType:
+    m = types.ModuleType("wit_world.imports.system")
+
+    async def shared(name: str):
+        if "/" in name:
+            from componentize_py_types import Err
+
+            raise Err("a name is one file's, not a path")
+        return BlobStub(b"read") if name == "words" else None
+
+    m.shared = shared
+    return m
+
+
 # ---------------------------------------------------------------------------
 # The forward-pass surface: pie:inferlet/{types, channel, pipeline,
 # working-set, forward} + the
@@ -608,8 +622,14 @@ def _make_media() -> types.ModuleType:
     m.Place = lambda row, col: (row, col)
     m.Lay_At = lambda value: ("at", value)
     m.Lay_Placed = lambda value: ("placed", value)
-    m.LaidStill = lambda still, laid: (still, laid)
-    m.StillsRun = lambda rows, stills, row_ends, ends: (rows, stills, row_ends, ends)
+    m.LaidStill = lambda still, laid, time: (still, laid, time)
+    m.StillsRun = lambda rows, stills, row_ends, ends, text: (
+        rows,
+        stills,
+        row_ends,
+        ends,
+        text,
+    )
     m.stills_digest = lambda run: b"\x03\x04"
     return m
 
@@ -618,7 +638,7 @@ def _make_frames() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.frames")
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
-    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
+    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS BICUBIC_NO_ANTIALIAS")
     for name in ("FrameBounds", "Encodes", "Encodes_Any", "Encodes_Within", "Encodes_Nothing"):
         setattr(m, name, type(name, (), {}))
     m.Frames = type("Frames", (), {})
@@ -667,6 +687,7 @@ def install() -> None:
         "model": _make_model(),
         "tokenizer": _make_tokenizer(),
         "session": _make_session(SESSION_SPY),
+        "system": _make_system(),
         "pie_inferlet_types": _make_types(),
         "channel": _make_channel(),
         "pipeline": _make_pipeline(),

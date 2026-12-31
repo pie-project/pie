@@ -6,7 +6,11 @@
 pub mod ids;
 pub mod system;
 
+use std::rc::Rc;
+
 use crate::args::Args;
+use crate::request::tool_name;
+use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -54,6 +58,12 @@ pub enum Format {
     /// V7, Mistral Small 3.1's and Devstral's: a system turn between
     /// `[SYSTEM_PROMPT]` marks; results marked by their call's id.
     V7,
+    /// V13, Devstral Small 2's and Ministral 3's: V15's turns, with no model
+    /// settings and no reasoning.
+    V13,
+    /// `"ministral3_reasoning"`: V13, the answer's reasoning between `[THINK]`
+    /// marks, which the model opens itself, and replayed.
+    V13Think,
     /// `"v15"`, Mistral 5's (mistral-common's `InstructTokenizerV15`): V7's
     /// turns; the tools and the model settings (the reasoning effort, a JSON
     /// `response_format`'s schema) ahead of the first user turn; each call
@@ -64,7 +74,10 @@ pub enum Format {
 
 impl Format {
     fn calls_tools(self) -> bool {
-        matches!(self, Self::V3 | Self::V3Tight | Self::V7 | Self::V15)
+        matches!(
+            self,
+            Self::V3 | Self::V3Tight | Self::V7 | Self::V13 | Self::V13Think | Self::V15
+        )
     }
 
     /// What the template writes after a marker.
@@ -83,6 +96,8 @@ pub struct Variant {
     /// The release's template describes tools. A format that has none
     /// cannot.
     pub tools: bool,
+    /// How the release reads a picture, where it reads any.
+    pub vision: Option<Vision>,
 }
 
 /// Messages of one role in a row, which the templates read as one.
@@ -112,8 +127,27 @@ const FORMATS: &[Named] = &[
         default_system: system::MISTRAL_SMALL_3P1.into(),
         ..Variant::of(Format::V7)
     }),
+    ("devstral2", || v13(system::DEVSTRAL2.into())),
+    ("ministral3_3b", || ministral3("3B")),
+    ("ministral3_8b", || ministral3("8B")),
+    ("ministral3_14b", || ministral3("14B")),
+    ("ministral3_reasoning", || Variant {
+        format: Format::V13Think,
+        ..v13(system::MINISTRAL3_REASONING.into())
+    }),
     ("v15", || Variant::of(Format::V15)),
 ];
+
+fn v13(default_system: String) -> Variant {
+    Variant {
+        default_system,
+        ..Variant::of(Format::V13)
+    }
+}
+
+fn ministral3(size: &str) -> Variant {
+    v13(system::MINISTRAL3.replace("{size}", size))
+}
 
 /// The reasoning effort the V15 releases take where a request states none.
 const V15_EFFORT: &str = "high";
@@ -124,6 +158,7 @@ impl Variant {
             format,
             default_system: String::new(),
             tools: format.calls_tools(),
+            vision: None,
         }
     }
 
@@ -136,6 +171,7 @@ impl Variant {
             variant.default_system = text;
         }
         args.flag("tools", &mut variant.tools)?;
+        variant.vision = args.vision()?;
         args.finish()?;
         if variant.tools && !variant.format.calls_tools() {
             return Err("`args.tools`: this `format` writes no tools".into());
@@ -155,8 +191,10 @@ impl Variant {
             Some("`tools` are given, but this model's template describes none")
         } else if !self.tools && req.messages.iter().any(history) {
             Some("this model's template writes no tool calls or results")
-        } else if !matches!(self.format, Format::V7 | Format::V15)
-            && req.messages.iter().any(|m| !m.images.is_empty())
+        } else if !matches!(
+            self.format,
+            Format::V7 | Format::V13 | Format::V13Think | Format::V15
+        ) && req.messages.iter().any(|m| !m.images.is_empty())
         {
             Some("this model's template writes no pictures")
         } else {
@@ -180,7 +218,10 @@ impl Variant {
         let default = (!given && !self.default_system.is_empty()).then(|| self.default_text(time));
         let tools: &[String] = if self.tools { &req.tools } else { &[] };
         let mut p = Pieces::new();
-        if matches!(self.format, Format::V7 | Format::V15) {
+        if matches!(
+            self.format,
+            Format::V7 | Format::V13 | Format::V13Think | Format::V15
+        ) {
             p.control(BOS);
             if let Some(text) = &default {
                 p.control("[SYSTEM_PROMPT]")
@@ -188,10 +229,12 @@ impl Variant {
                     .control("[/SYSTEM_PROMPT]")
                     .close();
             }
-            if self.format == Format::V15 {
-                v15(&mut p, &turns, tools, &v15_settings(req)?);
-            } else {
-                self.v7(&mut p, &turns, tools)?;
+            match self.format {
+                Format::V15 => v15(&mut p, &turns, tools, Some(&v15_settings(req)?), true),
+                Format::V13 | Format::V13Think => {
+                    v15(&mut p, &turns, tools, None, self.think().is_some());
+                }
+                _ => self.v7(&mut p, &turns, tools)?,
             }
             p.close();
             return Ok(p);
@@ -338,15 +381,22 @@ impl Variant {
         Ok(())
     }
 
+    /// Whether each call has a `[TOOL_CALLS]` of its own.
+    fn calls_apart(&self) -> bool {
+        matches!(self.format, Format::V13 | Format::V13Think | Format::V15)
+    }
+
     /// How an answer's calls are read: a list after `[TOOL_CALLS]`, or
-    /// V15's calls each after its own, to the end of the turn.
-    pub fn turn_calls(&self) -> TurnCalls {
+    /// V13's and V15's calls each after its own, to the end of the turn.
+    /// `tools` are those the request declares.
+    pub fn turn_calls(&self, tools: &[String]) -> TurnCalls {
         TurnCalls {
             opens: Opens::Marker(TOOL_CALLS.into()),
-            parse: if self.format == Format::V15 {
-                parse_v15_calls
+            parse: if self.calls_apart() {
+                let named: Vec<String> = tools.iter().filter_map(|t| tool_name(t)).collect();
+                Rc::new(move |text| parse_v15_calls(text, &named))
             } else {
-                parse_calls
+                Rc::new(parse_calls)
             },
         }
     }
@@ -354,16 +404,16 @@ impl Variant {
     /// The tokens that open and close the answer's reasoning, where the
     /// template has any.
     pub fn think(&self) -> Option<(&'static str, &'static str)> {
-        (self.format == Format::V15).then_some((THINK, END_THINK))
+        matches!(self.format, Format::V13Think | Format::V15).then_some((THINK, END_THINK))
     }
 
     /// The special tokens [`Self::tool_call_grammar`] writes by stand-ins
     /// ([`CHARS`], in order); none where it opens past [`Self::call_marker`].
     pub fn stood_in(&self) -> &'static [&'static str] {
-        if self.format == Format::V15 {
-            &[THINK, END_THINK, TOOL_CALLS, ARGS]
-        } else {
-            &[]
+        match self.format {
+            Format::V13 => &[TOOL_CALLS, ARGS],
+            Format::V13Think | Format::V15 => &[TOOL_CALLS, ARGS, THINK, END_THINK],
+            _ => &[],
         }
     }
 
@@ -380,8 +430,8 @@ impl Variant {
         if !self.tools {
             return None;
         }
-        if self.format == Format::V15 {
-            return v15_grammar(tools, one);
+        if self.calls_apart() {
+            return v15_grammar(tools, one, self.think().is_some());
         }
         let names: Vec<String> = tools
             .iter()
@@ -501,8 +551,9 @@ fn v1(p: &mut Pieces, turns: &[Turn], system: Option<&str>) {
 
 /// V15's turns: V7's, with the tools and the `settings` ahead of the first
 /// user turn, reasoning replayed, calls without ids and each run of results
-/// in the order of the calls they answer.
-fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
+/// in the order of the calls they answer. V13 has no `settings`: its texts and
+/// results are written as they come, reasoning left out.
+fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: Option<&str>, thinks: bool) {
     let first_user = turns.iter().position(|t| t.role == Role::User);
     let mut called: Vec<&str> = Vec::new();
     let mut at = 0;
@@ -523,9 +574,11 @@ fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
                             .data(&tojson(&Value::Array(tools)))
                             .control("[/AVAILABLE_TOOLS]");
                     }
-                    p.control("[MODEL_SETTINGS]")
-                        .data(settings)
-                        .control("[/MODEL_SETTINGS]");
+                    if let Some(settings) = settings {
+                        p.control("[MODEL_SETTINGS]")
+                            .data(settings)
+                            .control("[/MODEL_SETTINGS]");
+                    }
                 }
                 p.control("[INST]");
                 for (pictures, text) in &turn.parts {
@@ -539,9 +592,9 @@ fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
             Role::Assistant => {
                 let reasoning = &turn.message.reasoning;
                 let text = turn.text();
-                if reasoning.is_empty() {
-                    // Text alone loses its trailing spaces.
-                    p.data(text.trim_end_matches(' '));
+                if !thinks || reasoning.is_empty() {
+                    // V15's text alone loses its trailing spaces.
+                    p.data(settings.map_or(text.as_str(), |_| text.trim_end_matches(' ')));
                 } else {
                     p.control(THINK)
                         .data(reasoning)
@@ -565,7 +618,9 @@ fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
                     id.and_then(|id| called.iter().position(|c| *c == id))
                         .unwrap_or(usize::MAX)
                 };
-                results.sort_by_key(place);
+                if settings.is_some() {
+                    results.sort_by_key(place);
+                }
                 at += results.len();
                 for result in results {
                     p.control("[TOOL_RESULTS]")
@@ -619,10 +674,10 @@ fn v15_arguments(text: &str) -> String {
     tojson(&value)
 }
 
-/// The whole answer of a forced V15 call: a reasoning block if the model
-/// opens one, then the calls to the tools named, each marker by its
+/// The whole answer of a forced V13 or V15 call: a reasoning block if the model
+/// opens one (`thinks`), then the calls to the tools named, each marker by its
 /// stand-in.
-fn v15_grammar(tools: &[String], one: bool) -> Option<String> {
+fn v15_grammar(tools: &[String], one: bool, thinks: bool) -> Option<String> {
     let names: Vec<String> = tools
         .iter()
         .filter_map(|tool| {
@@ -636,12 +691,17 @@ fn v15_grammar(tools: &[String], one: bool) -> Option<String> {
     let names = names.join(" | ");
     // Each stand-in is a literal of its own: an escape takes every hex
     // digit behind it.
-    let [think, end_think, calls, args] = CHARS.map(|c| format!("\\x{:02x}", c as u32));
+    let [calls, args, think, end_think] = CHARS.map(|c| format!("\\x{:02x}", c as u32));
     let more = if one { "" } else { " call*" };
+    let (opens, block) = if thinks {
+        let block = format!("think ::= \"{think}\" [^{calls}-{end_think}]* \"{end_think}\"\n");
+        ("think? ", block)
+    } else {
+        ("", String::new())
+    };
     Some(format!(
-        r#"root ::= think? call{more}
-think ::= "{think}" [^{think}-{args}]* "{end_think}"
-call ::= "{calls}" tool-name "{args}" json-object
+        r#"root ::= {opens}call{more}
+{block}call ::= "{calls}" tool-name "{args}" json-object
 tool-name ::= {names}
 {JSON_GRAMMAR}"#
     ))
@@ -734,17 +794,19 @@ fn parse_calls(text: &str) -> Option<CallList> {
 }
 
 /// V15's `name[ARGS]{…}` calls, each after its own `[TOOL_CALLS]`, and
-/// nothing else.
-fn parse_v15_calls(text: &str) -> Option<CallList> {
+/// nothing else. A small release often leaves `[ARGS]` out: a call of a tool
+/// `named` reads without it.
+fn parse_v15_calls(text: &str, named: &[String]) -> Option<CallList> {
     text.split(TOOL_CALLS)
         .map(|call| {
-            let (name, arguments) = call.split_once(ARGS)?;
-            let name = name.trim();
+            let (name, arguments) = call.split_at(call.find('{')?);
+            let name = match name.split_once(ARGS) {
+                Some((name, gap)) if gap.trim().is_empty() => name.trim(),
+                None if named.iter().any(|tool| tool == name.trim()) => name.trim(),
+                _ => return None,
+            };
             let arguments: Value = serde_json::from_str(arguments.trim()).ok()?;
-            if name.is_empty() || !arguments.is_object() {
-                return None;
-            }
-            Some((name.to_string(), arguments.to_string()))
+            (!name.is_empty()).then(|| (name.to_string(), arguments.to_string()))
         })
         .collect()
 }
@@ -771,4 +833,106 @@ fn tojson(value: &Value) -> String {
 /// JSON text as `tojson` writes it; text that is not JSON stays.
 fn retojson(text: &str) -> String {
     serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Devstral Small 2's own template renders of a call and its result.
+    #[test]
+    fn v13_writes_what_its_template_renders() {
+        let call = |id: &str, arguments: &str| ToolCall {
+            id: id.into(),
+            name: "f".into(),
+            arguments: arguments.into(),
+        };
+        let asked = Message {
+            reasoning: "left out".into(),
+            tool_calls: vec![call("a", r#"{"a":1}"#), call("b", "")],
+            ..Message::text(Role::Assistant, "On it. ")
+        };
+        let mut req = ChatRequest::new(vec![
+            Message::text(Role::System, "S"),
+            Message::text(Role::User, "one"),
+            asked,
+            Message::text(Role::Tool, "r1"),
+            Message::text(Role::Tool, "r2"),
+            Message::text(Role::User, "two"),
+        ]);
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        req.tools = vec![tool.into()];
+        let model = json!({"format": "devstral2"});
+        let v13 = Variant::stated(&model, &Value::Null).unwrap();
+        let wrote = |req: &ChatRequest| {
+            let spans = vec![Vec::new(); req.messages.len()];
+            v13.write(req, 0, &spans).unwrap().text()
+        };
+        assert_eq!(
+            wrote(&req),
+            r#"<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object"}}}][/AVAILABLE_TOOLS][INST]one[/INST]On it. [TOOL_CALLS]f[ARGS]{"a": 1}[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS][INST]two[/INST]"#
+        );
+        let grammar = v13.tool_call_grammar(&req.tools, false).unwrap();
+        assert!(
+            grammar.starts_with("root ::= call call*\ncall ::= "),
+            "{grammar}"
+        );
+        // Its tokenizer has no `[THINK]`.
+        assert_eq!(v13.think(), None);
+        assert_eq!(v13.stood_in(), [TOOL_CALLS, ARGS]);
+    }
+
+    /// A call without `[ARGS]` is one where it names a tool the request
+    /// declares, and text as it came where it does not or is no JSON object:
+    /// nothing of either goes out before the turn ends.
+    #[test]
+    fn a_call_reads_without_its_args_mark() {
+        let model = json!({"format": "devstral2"});
+        let v13 = Variant::stated(&model, &Value::Null).unwrap();
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        let read = |text: &str| (v13.turn_calls(&tools).parse)(text);
+        let called = |arguments: &str| ("f".to_string(), arguments.to_string());
+        assert_eq!(
+            read(r#"f{"a": "[ARGS]{"}"#),
+            Some(vec![called(r#"{"a":"[ARGS]{"}"#)])
+        );
+        assert_eq!(
+            read(r#"f[ARGS]{"a": 1}[TOOL_CALLS]f{}"#),
+            Some(vec![called(r#"{"a":1}"#), called("{}")])
+        );
+        for text in [r#"g{"a": 1}"#, r#"f({"a": 1})"#, r#"f{"a": 1} and"#, "f"] {
+            assert_eq!(read(text), None, "{text}");
+        }
+    }
+
+    /// What Ministral 3 Reasoning's own template renders of a thought and a
+    /// call, and of an answer that had none.
+    #[test]
+    fn a_reasoning_release_replays_what_it_thought() {
+        let asked = Message {
+            reasoning: "why".into(),
+            tool_calls: vec![ToolCall {
+                id: "a".into(),
+                name: "f".into(),
+                arguments: r#"{"a":1}"#.into(),
+            }],
+            ..Message::text(Role::Assistant, "On it. ")
+        };
+        let req = ChatRequest::new(vec![
+            Message::text(Role::System, "S"),
+            Message::text(Role::User, "one"),
+            asked,
+            Message::text(Role::Tool, "r1"),
+            Message::text(Role::Assistant, "Done. "),
+            Message::text(Role::User, "two"),
+        ]);
+        let model = json!({"format": "ministral3_reasoning"});
+        let thinks = Variant::stated(&model, &Value::Null).unwrap();
+        let spans = vec![Vec::new(); req.messages.len()];
+        assert_eq!(
+            thinks.write(&req, 0, &spans).unwrap().text(),
+            r#"<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][INST]one[/INST][THINK]why[/THINK]On it. [TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS]Done. </s>[INST]two[/INST]"#
+        );
+        assert_eq!(thinks.think(), Some((THINK, END_THINK)));
+    }
 }

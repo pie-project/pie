@@ -389,18 +389,28 @@ pub(super) fn lora_program_of<C: FireContext>(
     Ok(container_has_lora_sink(&p.instance.program.bound.container))
 }
 
+/// The rows a fire of `req`'s lanes holds by their classes
+/// ([`super::submit::row_ceiling`]).
+pub(crate) fn class_rows(req: &crate::engine::FireRequest) -> u32 {
+    crate::model::registered()
+        .and_then(|model| super::submit::row_ceiling(req, model.classes()))
+        .unwrap_or(u32::MAX)
+}
+
 /// The rows a piece of a lone masked lane takes so its mask plane fits the
 /// room of the rung it runs at: a rung of `t` tokens holds `max(t * t,
 /// max_context)` mask bits ([`::engine::Lane::mask`]), and a piece of `r`
 /// rows over a buffer of `b` stages `r * (b + r)`. Bounded by the buffer the
 /// pass's last piece finds (`b0 + rows - r`), every piece fits; nothing is
 /// refused for a long buffer, the pass takes more fires.
+/// No piece is wider than a fire of its lanes' classes ([`class_rows`]).
 pub(super) fn mask_share(
     req: &crate::engine::FireRequest,
     share: u32,
     stores: &crate::store::registry::Stores,
     engine: usize,
 ) -> u32 {
+    let share = share.min(class_rows(req));
     let [lane] = req.lanes.as_slice() else {
         return share;
     };

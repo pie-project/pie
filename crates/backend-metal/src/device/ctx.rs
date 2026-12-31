@@ -101,7 +101,52 @@ impl std::fmt::Display for CoresFrom {
     }
 }
 
+/// Where it is said that the system takes no more of this process's work
+/// ([`Context::on_loss`]): once, whatever ends so after.
+#[derive(Default)]
+pub(crate) struct Loss(std::sync::Mutex<Heard>);
+
+#[derive(Default)]
+struct Heard {
+    sink: Option<engine::DeviceFaultSink>,
+    /// What was said, kept for a sink that comes after it.
+    said: Option<String>,
+}
+
+#[cfg(target_vendor = "apple")]
+impl Loss {
+    fn say(&self, why: &str) {
+        let said = format!(
+            "the system no longer lets this process use the GPU ({why}): start it again, and \
+             restart this machine if it still cannot"
+        );
+        let Ok(mut heard) = self.0.lock() else {
+            return;
+        };
+        if heard.said.is_some() {
+            return;
+        }
+        heard.said = Some(said.clone());
+        let sink = heard.sink.take();
+        drop(heard);
+        if let Some(sink) = sink {
+            sink(said);
+        }
+    }
+
+    /// Says so where `error` is one every later command buffer ends with too.
+    fn ask(&self, error: &objc2_foundation::NSError) {
+        use objc2_metal::MTLCommandBufferError as Ended;
+        let code = usize::try_from(error.code()).ok().map(Ended);
+        if matches!(code, Some(Ended::AccessRevoked | Ended::DeviceRemoved)) {
+            self.say(&error.localizedDescription().to_string());
+        }
+    }
+}
+
 pub struct Context {
+    /// Shared with every frame, whose command buffers tell it.
+    loss: std::sync::Arc<Loss>,
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     device: Device,
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -223,6 +268,7 @@ impl Context {
                 why: "the device would not open an event".to_string(),
             })?;
             let mut context = Context {
+                loss: std::sync::Arc::default(),
                 device,
                 queue,
                 name,
@@ -258,6 +304,21 @@ impl Context {
         {
             Err(Fault::Deviceless)
         }
+    }
+
+    /// Where to say that the system takes no more of this process's work:
+    /// no command buffer lands from then on. An error a later one may end
+    /// without is its own frame's alone. Told at once where it was so before.
+    pub fn on_loss(&self, sink: engine::DeviceFaultSink) {
+        let Ok(mut heard) = self.loss.0.lock() else {
+            return;
+        };
+        let Some(said) = heard.said.clone() else {
+            heard.sink = Some(sink);
+            return;
+        };
+        drop(heard);
+        sink(said);
     }
 
     #[must_use]
@@ -434,6 +495,10 @@ impl Context {
         RESERVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_vendor = "apple")]
         {
+            #[cfg(feature = "fault-injection")]
+            if bytes >= MOST_RESERVED.with(std::cell::Cell::get) {
+                return Err(Fault::Refused { bytes });
+            }
             if bytes > self.max_buffer {
                 return Err(Fault::Ceiling {
                     what: "bytes in one buffer",
@@ -550,6 +615,18 @@ impl Context {
         Ok(began.elapsed())
     }
 
+    /// Commits an empty frame behind what is in flight, and has `told` hear
+    /// how it ended ([`engine::Completion::ask_device`]).
+    pub fn ask(&self, told: engine::DeviceAnswer) -> Result<()> {
+        let told = std::sync::Mutex::new(Some(told));
+        let told = move |refused| {
+            if let Some(told) = told.lock().ok().and_then(|mut told| told.take()) {
+                told(refused);
+            }
+        };
+        self.frame()?.commit_async(Some(Box::new(told))).map(drop)
+    }
+
     /// Keeps `slabs` resident for every frame on this context's queue (or
     /// lets them go, `keep` false), through the Metal 4 residency set the
     /// queue carries: answers false where there is none.
@@ -606,12 +683,14 @@ impl Context {
             let indirect = self.indirect.borrow().clone();
             declare(&encoder, &indirect);
             Ok(Frame {
+                loss: std::sync::Arc::clone(&self.loss),
                 indirect,
                 buffer: RefCell::new(buffer),
                 encoder: RefCell::new(Some(encoder)),
                 blit: None,
                 committed: RefCell::new(Vec::new()),
                 flushed: RefCell::new(Vec::new()),
+                behind: Vec::new(),
                 gate: RefCell::new(None),
                 fenced: std::cell::Cell::new(false),
                 signalled: None,
@@ -630,6 +709,8 @@ impl Context {
 /// the buffer, and opens the next pass. The cells let a fence happen
 /// through a shared `&Frame`, which is all a live encode holds.
 pub struct Frame {
+    #[cfg(target_vendor = "apple")]
+    loss: std::sync::Arc<Loss>,
     /// [`Context`]'s indirect buffers, declared in every compute pass.
     #[cfg(target_vendor = "apple")]
     indirect: Vec<super::alloc::Slab>,
@@ -654,6 +735,9 @@ pub struct Frame {
     /// the order the queue runs them.
     #[cfg(target_vendor = "apple")]
     flushed: RefCell<Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    /// The copies this frame may read what they wrote ([`Frame::behind`]).
+    #[cfg(target_vendor = "apple")]
+    behind: Vec<Ran>,
     /// The TP exchange the open buffer waits behind: committed through it
     /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
     #[cfg(target_vendor = "apple")]
@@ -728,6 +812,15 @@ impl Frame {
             .expect("a flush keeps its buffer");
         buffer.waitUntilCompleted();
         Ok((out, Some(buffer.GPUEndTime() - buffer.GPUStartTime())))
+    }
+
+    /// Has this frame answer for `copy` too, committed before it: it fails
+    /// where the copy did.
+    pub(crate) fn behind(&mut self, copy: &Pending) {
+        #[cfg(target_vendor = "apple")]
+        self.behind.extend(copy.ran());
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = copy;
     }
 
     /// Commits what is encoded so far and opens a fresh buffer on the same
@@ -1534,11 +1627,19 @@ impl Frame {
             buffer.waitUntilCompleted();
             for buffer in self.flushed.get_mut().iter().chain([&buffer]) {
                 if let Some(error) = buffer.error() {
+                    self.loss.ask(&error);
                     return Err(Fault::Device {
                         call: "waitUntilCompleted",
                         why: error.localizedDescription().to_string(),
                     });
                 }
+            }
+            #[cfg(feature = "fault-injection")]
+            if FAIL_NEXT.with(|next| next.replace(false)) {
+                return Err(Fault::Device {
+                    call: "waitUntilCompleted",
+                    why: INJECTED.to_string(),
+                });
             }
             Ok(())
         }
@@ -1584,6 +1685,7 @@ impl Frame {
         #[cfg(target_vendor = "apple")]
         {
             let flushed = std::mem::take(self.flushed.get_mut());
+            let behind = std::mem::take(&mut self.behind);
             // The shared event signalled last, nothing encoded after it.
             let landing = if self.encoder.get_mut().is_none() && self.blit.is_none() {
                 self.signalled.take()
@@ -1591,9 +1693,13 @@ impl Frame {
                 None
             };
             #[cfg(feature = "fault-injection")]
-            let injected = FAIL_NEXT.with(|next| next.replace(false));
+            let lost = LOSE_NEXT.with(|next| next.replace(false));
+            #[cfg(feature = "fault-injection")]
+            let injected = FAIL_NEXT.with(|next| next.replace(false)) || lost;
             if let Some(on_done) = on_done {
                 let heads = Flushed(flushed.clone());
+                let loss = std::sync::Arc::clone(&self.loss);
+                let copies = behind.clone();
                 let handler = block2::RcBlock::new(
                     move |buffer: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                         // SAFETY: Metal hands the handler a live reference to
@@ -1607,14 +1713,24 @@ impl Frame {
                             .iter()
                             .find_map(|head| head.error())
                             .or_else(|| buffer.error());
+                        let ended = refused.clone();
                         let refused = refused.map(|error| error.localizedDescription().to_string());
+                        let refused = copies.iter().find_map(Ran::unlanded).or(refused);
                         #[cfg(feature = "fault-injection")]
                         let refused = if injected {
                             Some(INJECTED.to_string())
                         } else {
                             refused
                         };
+                        // (the frame's own answer first)
                         on_done(refused);
+                        if let Some(error) = ended {
+                            loss.ask(&error);
+                        }
+                        #[cfg(feature = "fault-injection")]
+                        if lost {
+                            loss.say(INJECTED);
+                        }
                     },
                 );
                 // SAFETY: `addCompletedHandler:` copies the block, so the
@@ -1627,8 +1743,10 @@ impl Frame {
                 }
             }
             Ok(Pending {
+                loss: std::sync::Arc::clone(&self.loss),
                 buffer: self.commit_buffer()?,
                 flushed,
+                behind,
                 landing,
                 #[cfg(feature = "fault-injection")]
                 injected,
@@ -1691,12 +1809,53 @@ unsafe impl Send for Flushed {}
 #[cfg(target_vendor = "apple")]
 unsafe impl Sync for Flushed {}
 
+/// A command buffer of a copy, and how it ended.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone)]
+struct Ran {
+    buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    #[cfg(feature = "fault-injection")]
+    injected: bool,
+}
+
+// SAFETY: only `status`, `error` and `waitUntilCompleted` are asked of the
+// buffer, all documented safe from any thread.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for Ran {}
+
+// SAFETY: as for `Send`.
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for Ran {}
+
+#[cfg(target_vendor = "apple")]
+impl Ran {
+    /// Why it did not land, once it ended.
+    fn error(&self) -> Option<String> {
+        #[cfg(feature = "fault-injection")]
+        if self.injected {
+            return Some(INJECTED.to_string());
+        }
+        let error = self.buffer.error()?;
+        Some(error.localizedDescription().to_string())
+    }
+
+    /// [`Ran::error`], to a frame that reads what the copy wrote.
+    fn unlanded(&self) -> Option<String> {
+        (self.error()).map(|why| format!("a copy it reads did not land: {why}"))
+    }
+}
+
 pub struct Pending {
+    #[cfg(target_vendor = "apple")]
+    loss: std::sync::Arc<Loss>,
     #[cfg(target_vendor = "apple")]
     buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     /// The heads a flushed frame committed ahead of `buffer`.
     #[cfg(target_vendor = "apple")]
     flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// The copies the frame answers for ([`Frame::behind`]).
+    #[cfg(target_vendor = "apple")]
+    behind: Vec<Ran>,
     /// A shared event `buffer` signals as its last command, and the value:
     /// what a wait reads before the buffer's completion. A pipeline stage's
     /// buffers were seen reported complete ~750 ms after the GPU ran their
@@ -1718,7 +1877,21 @@ pub struct Pending {
 #[cfg(feature = "fault-injection")]
 thread_local! {
     static FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+#[cfg(feature = "fault-injection")]
+thread_local! {
+    static MOST_RESERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Refuses every buffer of `bytes` or more this thread asks the device for,
+/// until it is called again. A test seam only, under the `fault-injection`
+/// feature, as [`fail_next_frame`].
+#[cfg(feature = "fault-injection")]
+pub fn refuse_buffers_from(bytes: u64) {
+    MOST_RESERVED.with(|most| most.set(bytes));
+}
+
 #[cfg(feature = "fault-injection")]
 thread_local! {
     static LATE_FILLS: std::cell::Cell<std::time::Duration> =
@@ -1748,9 +1921,9 @@ pub(crate) fn late_fills(wait: bool) -> bool {
 #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
 const INJECTED: &str = "a failure injected by `fail_next_frame`";
 
-/// Answers the next frame this thread commits with a completion handler
-/// ([`Frame::commit_async`]) as failed, to its handler and to its
-/// [`Pending::wait`], whatever the device did: tests of what a failed
+/// Answers the next frame this thread commits ([`Frame::commit`],
+/// [`Frame::commit_async`]) as failed, to its handler and to who waits for it,
+/// whatever the device did: tests of what a failed
 /// command buffer leaves, which a real device fault can't be made to give.
 ///
 /// A test seam only, compiled under the `fault-injection` feature (off by
@@ -1760,6 +1933,13 @@ const INJECTED: &str = "a failure injected by `fail_next_frame`";
 #[cfg(feature = "fault-injection")]
 pub fn fail_next_frame() {
     FAIL_NEXT.with(|next| next.set(true));
+}
+
+/// [`fail_next_frame`], as one the system takes no more work after
+/// ([`Context::on_loss`]).
+#[cfg(feature = "fault-injection")]
+pub fn lose_next_frame() {
+    LOSE_NEXT.with(|next| next.set(true));
 }
 
 #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
@@ -1819,6 +1999,21 @@ impl std::fmt::Debug for Pending {
 }
 
 impl Pending {
+    /// Its command buffers, as a frame behind it answers for them.
+    #[cfg(target_vendor = "apple")]
+    fn ran(&self) -> impl Iterator<Item = Ran> + '_ {
+        (self.flushed.iter().chain([&self.buffer])).map(|buffer| Ran {
+            buffer: buffer.clone(),
+            #[cfg(feature = "fault-injection")]
+            injected: self.injected,
+        })
+    }
+
+    /// Whether it ended, and landed; `None` while it runs.
+    pub(crate) fn ended(&self) -> Option<bool> {
+        self.landed().then(|| self.wait().is_ok())
+    }
+
     #[must_use]
     pub fn landed(&self) -> bool {
         #[cfg(target_vendor = "apple")]
@@ -1904,8 +2099,18 @@ impl Pending {
                     why: INJECTED.to_string(),
                 });
             }
+            for copy in &self.behind {
+                copy.buffer.waitUntilCompleted();
+                if let Some(why) = copy.unlanded() {
+                    return Err(Fault::Device {
+                        call: "waitUntilCompleted",
+                        why,
+                    });
+                }
+            }
             for buffer in self.flushed.iter().chain([&self.buffer]) {
                 if let Some(error) = buffer.error() {
+                    self.loss.ask(&error);
                     return Err(Fault::Device {
                         call: "waitUntilCompleted",
                         why: error.localizedDescription().to_string(),
@@ -2006,6 +2211,85 @@ mod tests {
             cores >= 7,
             "no Apple Silicon GPU has fewer than 7 cores: {cores}"
         );
+    }
+
+    /// The loss of the device is said once, after the frame that met it was
+    /// answered, and to who asks after it; a frame that failed alone says none.
+    #[test]
+    #[cfg(feature = "fault-injection")]
+    fn a_device_lost_is_said_once_its_frame_answered() {
+        let device = super::Context::bind().expect("a device");
+        let (says, said) = std::sync::mpsc::channel();
+        let lost = says.clone();
+        device.on_loss(std::sync::Arc::new(move |why| {
+            let _ = lost.send(why);
+        }));
+        for seam in [
+            super::fail_next_frame,
+            super::lose_next_frame,
+            super::lose_next_frame,
+        ] {
+            seam();
+            let says = says.clone();
+            let told = Box::new(move |_: Option<String>| {
+                let _ = says.send("frame".to_string());
+            });
+            let frame = device.frame().expect("a frame");
+            let frame = frame.commit_async(Some(told)).expect("commits");
+            frame.wait().expect_err("it failed");
+        }
+        device.on_loss(std::sync::Arc::new(move |why| {
+            let _ = says.send(why);
+        }));
+        drop(device);
+        let said: Vec<String> = said.iter().collect();
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert_eq!(said[4], said[2]);
+        assert_eq!([&said[0], &said[1], &said[3]], ["frame"; 3]);
+        assert!(said[2].contains("start it again"), "{}", said[2]);
+    }
+
+    /// Asked whether it stands, a device answers once by an empty frame's
+    /// end: it lands, or says why not.
+    #[test]
+    #[cfg(feature = "fault-injection")]
+    fn a_device_asked_answers_by_an_empty_frame() {
+        let device = super::Context::bind().expect("a device");
+        let asked = || {
+            let (says, said) = std::sync::mpsc::channel();
+            let told = move |refused| says.send(refused).expect("it is heard");
+            device.ask(Box::new(told)).expect("it is asked");
+            said.iter().collect::<Vec<Option<String>>>()
+        };
+        assert_eq!(asked(), [None]);
+        super::fail_next_frame();
+        assert!(matches!(&asked()[..], [Some(_)]));
+        assert_eq!(asked(), [None], "it stands again");
+    }
+
+    /// A frame behind a copy that did not land is told failed, to its handler
+    /// and to who waits for it; one behind a copy that did is not.
+    #[test]
+    #[cfg(feature = "fault-injection")]
+    fn a_frame_answers_for_the_copy_it_is_behind() {
+        let device = super::Context::bind().expect("a device");
+        for fails in [true, false] {
+            if fails {
+                super::fail_next_frame();
+            }
+            let copy = device.frame().expect("a frame");
+            let copy = copy.commit_async(None).expect("commits");
+            let mut frame = device.frame().expect("a frame");
+            frame.behind(&copy);
+            let (says, said) = std::sync::mpsc::channel();
+            let told = Box::new(move |refused: Option<String>| {
+                let _ = says.send(refused);
+            });
+            let frame = frame.commit_async(Some(told)).expect("commits");
+            assert_eq!(frame.wait().is_err(), fails);
+            assert_eq!(said.recv().expect("told").is_some(), fails);
+            assert_eq!(copy.ended(), Some(!fails));
+        }
     }
 
     /// A frame's head waits, past the launches it is counted by, until what

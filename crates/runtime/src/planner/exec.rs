@@ -999,12 +999,12 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     // credits while retaining logical IDs so `VmPool` swaps to HostPinned/LocalDisk
     // autonomously with zero `Tiers` calls from runtime.
     if vm_backed(engine, &stores) {
+        let live = |kv: &crate::store::kv::KvStore| -> HashSet<WorkingSetId> {
+            let sets = working_sets.iter().copied();
+            sets.filter(|&ws| kv.page_len(ws).is_ok()).collect()
+        };
         let freed = crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-evict", |kv| {
-            let live: HashSet<WorkingSetId> = working_sets
-                .iter()
-                .copied()
-                .filter(|&ws| kv.page_len(ws).is_ok())
-                .collect();
+            let live = live(kv);
             if live.is_empty() {
                 0
             } else {
@@ -1016,7 +1016,13 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
         } else {
             stores.rs.lock().unwrap().vm_suspend(&rs_working_sets)
         };
-        if freed == 0 && rs_freed.is_zero() {
+        if freed == 0
+            && rs_freed.is_zero()
+            && crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-evict", |kv| {
+                let live = live(kv);
+                kv.vm_unsuspend(&live)
+            })
+        {
             tracing::debug!(pid = %pid, "planner: vm eviction found nothing reclaimable");
             planner.eviction_found_nothing(pid);
             return;
@@ -1368,6 +1374,72 @@ async fn move_out(
     done(&planner, moved.is_ok());
 }
 
+/// Whether a pin named a page the shard no longer holds.
+fn not_resident(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::engine::Error>(),
+            Some(::engine::Error::NotResident { .. })
+        )
+    })
+}
+
+/// Whether a set of these is gone.
+fn any_let_go(
+    stores: &crate::store::registry::Stores,
+    kv: &HashSet<WorkingSetId>,
+    rs: &HashSet<crate::store::rs::RsWorkingSetId>,
+) -> bool {
+    crate::store::registry::with_kv_lock(&stores.kv, "planner-let-go", |store| {
+        kv.iter().any(|&ws| store.page_len(ws).is_err())
+    }) || {
+        let store = stores.rs.lock().unwrap();
+        rs.iter().any(|&ws| !store.holds(ws))
+    }
+}
+
+/// A restore a shard brings back, on its way: dropped before it commits, it
+/// is taken back. Left open where its task died, its pages would be in a move
+/// for good, and every other restore that wants one would wait for its end.
+pub(super) struct VmRestoreGuard {
+    pub(super) model: usize,
+    pub(super) engine: usize,
+    pub(super) kv: Option<KvResidencyTxn>,
+    pub(super) rs: Option<crate::store::rs::RsGrant>,
+}
+
+impl VmRestoreGuard {
+    fn commit(mut self) {
+        let stores = crate::store::registry::get(self.model, self.engine);
+        if let Some(txn) = self.kv.take() {
+            crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-commit", |kv| {
+                kv.vm_commit_restore(txn);
+            });
+        }
+        if let Some(given) = self.rs.take() {
+            stores.rs.lock().unwrap().vm_commit_restore(given);
+        }
+    }
+}
+
+impl Drop for VmRestoreGuard {
+    fn drop(&mut self) {
+        let (kv, rs) = (self.kv.take(), self.rs.take());
+        if kv.is_none() && rs.is_none() {
+            return;
+        }
+        let stores = crate::store::registry::get(self.model, self.engine);
+        if let Some(txn) = kv {
+            crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-abort", |kv| {
+                kv.vm_abort_restore(txn);
+            });
+        }
+        if let Some(given) = rs {
+            stores.rs.lock().unwrap().vm_abort_restore(given);
+        }
+    }
+}
+
 async fn restore(
     planner: Arc<ResidencyPlanner>,
     pid: ProcessId,
@@ -1386,73 +1458,85 @@ async fn restore(
     // `VmPool` without any `Tiers` calls from runtime.
     if vm_backed(engine, &stores) {
         let mut pin_ops = Vec::new();
-        let resumed_kv = if !working_sets.is_empty() {
-            let prepared =
+        let mut resumed = VmRestoreGuard {
+            model,
+            engine,
+            kv: None,
+            rs: None,
+        };
+        if !working_sets.is_empty() {
+            let ended =
                 crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-restore", |kv| {
-                    kv.vm_prepare_restore(&working_sets, pages.lend())
+                    kv.moves_ended()
                 });
-            match prepared {
-                Ok((resumed, ops)) => {
-                    pin_ops.extend(ops);
-                    resumed
-                }
-                Err(KvStoreError::GrantMismatch { .. }) => {
-                    planner.requeue_restore(pid);
-                    return;
-                }
-                Err(error) => {
-                    planner.restore_faulted(pid, &format!("kv vm restore prepare: {error}"));
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        drop(pages);
-        let resumed_rs = if !rs_working_sets.is_empty() {
-            let prepared = stores
-                .rs
-                .lock()
-                .unwrap()
-                .vm_prepare_restore(&rs_working_sets, slots.lend());
-            match prepared {
-                Ok(restored) => {
-                    pin_ops.extend(restored.pin_ops);
-                    Some((restored.slots, restored.pages, restored.wpages))
-                }
-                Err(error) => {
-                    if !resumed_kv.is_empty() {
-                        crate::store::registry::with_kv_lock(
-                            &stores.kv,
-                            "planner-vm-abort",
-                            |kv| {
-                                kv.vm_abort_restore(&resumed_kv);
-                            },
-                        );
+            loop {
+                let notified = ended.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                let prepared =
+                    crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-restore", |kv| {
+                        kv.vm_prepare_restore(&working_sets, pages.lend())
+                    });
+                match prepared {
+                    Ok((txn, ops)) => {
+                        pin_ops.extend(ops);
+                        resumed.kv = Some(txn);
+                        break;
                     }
-                    if error.contains("grant mismatch") {
+                    // Another restore brings pages it shares: it waits for
+                    // that one to end.
+                    Err(KvStoreError::MoveInFlight) => notified.await,
+                    Err(KvStoreError::GrantMismatch { .. }) => {
                         planner.requeue_restore(pid);
-                    } else {
-                        planner.restore_faulted(pid, &format!("rs vm restore prepare: {error}"));
+                        return;
                     }
-                    return;
+                    Err(error) => {
+                        planner.restore_faulted(pid, &format!("kv vm restore prepare: {error}"));
+                        return;
+                    }
                 }
             }
-        } else {
-            None
-        };
+        }
+        drop(pages);
+        if !rs_working_sets.is_empty() {
+            use crate::store::rs::RsError;
+            let ended = stores.rs.lock().unwrap().moves_ended();
+            loop {
+                let notified = ended.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                let prepared = stores
+                    .rs
+                    .lock()
+                    .unwrap()
+                    .vm_prepare_restore(&rs_working_sets, slots.lend());
+                match prepared {
+                    Ok((given, ops)) => {
+                        pin_ops.extend(ops);
+                        resumed.rs = Some(given);
+                        break;
+                    }
+                    // That one has all it wants, and waits for no one.
+                    Err(RsError::MoveInFlight) => notified.await,
+                    Err(error) => {
+                        drop(resumed);
+                        if matches!(error, RsError::GrantMismatch { .. }) {
+                            planner.requeue_restore(pid);
+                        } else {
+                            let why = format!("rs vm restore prepare: {error}");
+                            planner.restore_faulted(pid, &why);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         drop(slots);
         if !pin_ops.is_empty()
             && let Err(error) = crate::scheduler::pin_vm(engine, pin_ops).await
         {
-            if !resumed_kv.is_empty() {
-                crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-abort", |kv| {
-                    kv.vm_abort_restore(&resumed_kv);
-                });
-            }
-            if let Some((s, p, w)) = resumed_rs {
-                stores.rs.lock().unwrap().vm_abort_restore(&s, &p, &w);
-            }
+            let pages = resumed.kv.as_ref().map_or(0, KvResidencyTxn::moved);
+            drop(resumed);
             let is_exhausted = error.chain().any(|cause| {
                 matches!(
                     cause.downcast_ref::<::engine::Error>(),
@@ -1460,7 +1544,7 @@ async fn restore(
                 )
             });
             if is_exhausted {
-                let needed = (resumed_kv.len() as u32).max(1);
+                let needed = (pages as u32).max(1);
                 tracing::warn!(
                     pid = %pid,
                     %error,
@@ -1470,24 +1554,19 @@ async fn restore(
                 let _ = planner.preempt_for_pin_debt(needed);
                 crate::scheduler::flush_vm_nonblocking(engine);
                 planner.requeue_restore_after_pin_exhausted(pid);
+            } else if not_resident(&error) && any_let_go(&stores, &working_sets, &rs_working_sets) {
+                // Let go since its pages were named here, a set's went to
+                // the shard ahead of the pins: the rest is asked anew. Each
+                // such try has a set fewer.
+                tracing::debug!(%pid, %error, "planner: a restore's set was let go under it");
+                planner.requeue_restore(pid);
             } else {
                 tracing::error!(pid = %pid, %error, "planner: vm restore pin fatal error; faulting restore");
                 planner.restore_faulted(pid, &format!("vm restore pin: {error}"));
             }
             return;
         }
-        if !working_sets.is_empty() {
-            crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-commit", |kv| {
-                kv.vm_commit_restore(&working_sets);
-            });
-        }
-        if !rs_working_sets.is_empty() {
-            stores
-                .rs
-                .lock()
-                .unwrap()
-                .vm_commit_restore(&rs_working_sets);
-        }
+        resumed.commit();
         tracing::debug!(
             "vm-restore-done pid={} ms={}",
             pid,
@@ -1510,7 +1589,14 @@ async fn restore(
             notified.as_mut().enable();
             let prepared =
                 crate::store::registry::with_kv_lock(&stores.kv, "planner-restore", |kv| {
-                    kv.prepare_restore(&working_sets, pages.lend())
+                    // A set let go meanwhile has nothing to bring back, as
+                    // an eviction passes one over.
+                    let live = working_sets
+                        .iter()
+                        .copied()
+                        .filter(|&ws| kv.page_len(ws).is_ok())
+                        .collect();
+                    kv.prepare_restore(&live, pages.lend())
                 });
             match prepared {
                 Ok(txn) => {

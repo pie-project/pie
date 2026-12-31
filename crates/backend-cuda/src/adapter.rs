@@ -17,6 +17,8 @@ pub struct Sink {
     pub stage: usize,
     pub planes: Vec<(Role, u32)>,
     pub sites: u32,
+    /// The rank its planes are stated at; 0 of a scale's.
+    pub rank: u32,
 }
 
 impl Sink {
@@ -25,6 +27,7 @@ impl Sink {
             stage: self.stage,
             planes: self.planes.clone(),
             sites: self.sites,
+            rank: self.rank,
         };
         inner.site().map_err(map_err)
     }
@@ -37,6 +40,7 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>> {
                 stage: s.stage,
                 planes: s.planes,
                 sites: s.sites,
+                rank: s.rank,
             })
         })
         .map_err(map_err)
@@ -44,11 +48,12 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>> {
 
 pub fn planes_of(
     role: Role,
+    stated: u32,
     site: Option<Site>,
     wire: &[u8],
     seats: &[BankSeat],
 ) -> Result<Vec<(String, Vec<u8>)>> {
-    poem_exec::adapter::planes_of(role, site, wire, seats).map_err(map_err)
+    poem_exec::adapter::planes_of(role, stated, site, wire, seats).map_err(map_err)
 }
 
 pub fn banks_for(role: Role, site: Option<Site>, seats: &[BankSeat]) -> Result<Vec<&BankSeat>> {

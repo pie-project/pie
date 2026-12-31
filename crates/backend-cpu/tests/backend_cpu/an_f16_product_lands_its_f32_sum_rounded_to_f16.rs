@@ -16,7 +16,7 @@ const N: usize = 8;
 
 const PROGRAM: &str = r#"
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 16).cast(dtype.f16)
+    x = inputs.input("x", "row", 16, dtype.f32).cast(dtype.f16)
     output("y", s.proj(x).cast(dtype.f32))
 
 def model():

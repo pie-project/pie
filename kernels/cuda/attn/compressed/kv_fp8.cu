@@ -1,4 +1,5 @@
 #include "prim/kv_rows.cuh"
+#include "window.cuh"
 
 // DeepSeek-V4's fp8 key/value rows, as FlashMLA's `fp8_ds_mla` (V4) lays
 // them: a page of `ps` positions is `ps` 576-byte rows (448 e4m3 codes of
@@ -75,28 +76,31 @@ __device__ __forceinline__ void rows_store_warp(const bf16* __restrict__ src, Ds
 // The window's plane in format F: row b of `plane_rows` at its page and
 // offset (`kv_append_shared`). A warp a row.
 template <int F>
-__global__ __launch_bounds__(128) void rows_append(
-    const bf16* __restrict__ plane_rows,
-    std::uint8_t* __restrict__ pages,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int B,
-    int page_size,
-    long long page_stride,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void rows_append_rows(
+    Live live, const bf16* __restrict__ plane_rows, std::uint8_t* __restrict__ pages,
+    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
+    int B, int page_size, long long page_stride) {
     const int b = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     if (b >= B) return;
-    if (win != nullptr && b >= static_cast<int>(win[0])) return;
-    const int b_row = win != nullptr ? b + static_cast<int>(win[1]) : b;
-    if (row_valid != nullptr && row_valid[b_row] == 0) return;
-    const int page = static_cast<int>(w_page[b_row]);
-    const int off = static_cast<int>(w_off[b_row]);
+    if (live.past(b)) return;
+    if (row_valid != nullptr && row_valid[b] == 0) return;
+    const int page = static_cast<int>(w_page[b]);
+    const int off = static_cast<int>(w_off[b]);
     if (off < 0 || off >= page_size) return;
-    rows_store_warp<F>(plane_rows + static_cast<long long>(b_row) * kDsDim,
+    rows_store_warp<F>(plane_rows + static_cast<long long>(b) * kDsDim,
                        rows_at<F>(pages, page, off, page_size, page_stride), lane);
+}
+
+template <int F>
+__global__ __launch_bounds__(128) void rows_append(
+        const bf16* __restrict__ plane_rows, std::uint8_t* __restrict__ pages,
+        const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, int B, int page_size, long long page_stride,
+        FireWindow win) {
+    windowed<&rows_append_rows<F>>(
+        win, by_rows(plane_rows, kDsDim), pages, by_rows(w_page, 1), by_rows(w_off, 1),
+        by_rows(row_valid, 1), B, page_size, page_stride);
 }
 
 // The compressed rows in format F: entry c at its boundary's position in its

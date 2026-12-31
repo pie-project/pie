@@ -34,29 +34,35 @@ def read_phases(reads, up, name, ch, ratio, taps):
         expr = src(name).transmute([1, k], held).gather(1, idx).gather(0, [0] * ch)
         reads.read_expr(up.phases[j], expr, names = name)
 
-def read_aa_filters(reads, f, stem, ch, ratio, taps):
+def read_aa_filters(reads, f, stem, ch, ratio, taps, down = "downsample.filter"):
     """`aa_filters`' from the anti-aliased activation at `stem` (its
-    `upsample.filter` and `downsample.filter`)."""
+    `upsample.filter` and its downsample's, `down`)."""
     read_phases(reads, f.up, stem + ".upsample.filter", ch, ratio, taps // ratio)
-    down = stem + ".downsample.filter"
+    down = stem + "." + down
     held = stored(down)
     reads.read_expr(f.down, src(down).transmute([1, taps], held).gather(0, [0] * ch), names = down)
 
-def read_aa_generator(reads, b, g, stem, hidden, factors, kernels, res_kernels, ratio = 2, taps = 12):
-    """`g` (`aa_generator`) from the `LTX2Vocoder` at `stem`."""
-    read_conv1d(reads, g.conv_in, stem + ".conv_in")
+def read_aa_generator(reads, b, g, stem, hidden, factors, kernels, res_kernels, ratio = 2, taps = 12, makers = False):
+    """`g` (`aa_generator`) from the `LTX2Vocoder` at `stem`, or (`makers`)
+    under the names BigVGAN's makers give its parts."""
+    conv_in, conv_out, act_out, ups, resnets, down = [
+        "conv_pre", "conv_post", "act_post", "ups", "resblocks", "downsample.lowpass.filter",
+    ] if makers else [
+        "conv_in", "conv_out", "act_out", "upsamplers", "resnets", "downsample.filter",
+    ]
+    read_conv1d(reads, g.conv_in, "{}.{}".format(stem, conv_in))
     per = len(res_kernels)
     for i, (r, k) in enumerate(zip(factors, kernels)):
         c_in = hidden >> i
         ch = c_in // 2
-        read_conv_transpose(b, g.ups[i], "{}.upsamplers.{}".format(stem, i), c_in, ch, k, r, (k - r) // 2)
-        read_aa_filters(reads, g.filters[i], "{}.resnets.{}.acts1.0".format(stem, per * i), ch, ratio, taps)
+        read_conv_transpose(b, g.ups[i], "{}.{}.{}".format(stem, ups, i), c_in, ch, k, r, (k - r) // 2)
+        read_aa_filters(reads, g.filters[i], "{}.{}.{}.acts1.0".format(stem, resnets, per * i), ch, ratio, taps, down)
         for j, rb in enumerate(g.resnets[i]):
-            at = "{}.resnets.{}".format(stem, per * i + j)
+            at = "{}.{}.{}".format(stem, resnets, per * i + j)
             for d in range(len(rb.convs1)):
                 read_snake(reads, rb.acts1[d], "{}.acts1.{}.act".format(at, d))
                 read_conv1d(reads, rb.convs1[d], "{}.convs1.{}".format(at, d))
                 read_snake(reads, rb.acts2[d], "{}.acts2.{}.act".format(at, d))
                 read_conv1d(reads, rb.convs2[d], "{}.convs2.{}".format(at, d))
-    read_snake(reads, g.act_out, stem + ".act_out.act")
-    read_conv1d(reads, g.conv_out, stem + ".conv_out")
+    read_snake(reads, g.act_out, "{}.{}.act".format(stem, act_out))
+    read_conv1d(reads, g.conv_out, "{}.{}".format(stem, conv_out))

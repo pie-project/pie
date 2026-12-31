@@ -15,6 +15,8 @@ use crate::request::ChatRequest;
 
 /// The most bytes a fetched picture may hold.
 pub const LIMIT: usize = 20 << 20;
+/// The most a fetched video may, about what a request's body holds of one.
+pub const VIDEO_LIMIT: usize = 64 << 20;
 /// The whole fetch, its body read included, in nanoseconds.
 pub const DEADLINE: u64 = 60_000_000_000;
 /// The host's own timeouts on the connection: to connect, and to the first
@@ -73,10 +75,13 @@ pub fn target(url: &str) -> Result<Target, String> {
 pub async fn media(req: &mut ChatRequest) -> Result<(), String> {
     for message in &mut req.messages {
         for (image, url) in std::mem::take(&mut message.remote) {
-            message.images[image] = get(&url).await?;
+            message.images[image] = get(&url).await?.into();
         }
         for (clip, url) in std::mem::take(&mut message.remote_clips) {
             message.clips[clip] = get(&url).await?;
+        }
+        for (video, url) in std::mem::take(&mut message.remote_videos) {
+            message.videos[video].bytes = get_within(&url, VIDEO_LIMIT).await?;
         }
     }
     Ok(())
@@ -84,9 +89,14 @@ pub async fn media(req: &mut ChatRequest) -> Result<(), String> {
 
 /// The body `url` answers with.
 pub async fn get(url: &str) -> Result<Vec<u8>, String> {
+    get_within(url, LIMIT).await
+}
+
+/// The body `url` answers with, of at most `limit` bytes.
+async fn get_within(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let target = target(url)?;
     let deadline = inferlet::wasi::clocks::monotonic_clock::wait_for(DEADLINE);
-    match race(fetch(&target), deadline).await {
+    match race(fetch(&target, limit), deadline).await {
         Some(got) => got.map_err(|why| format!("fetching `{url}`: {why}")),
         None => Err(format!(
             "fetching `{url}` took over {}s",
@@ -223,7 +233,7 @@ pub async fn post(
     })
 }
 
-async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
+async fn fetch(target: &Target, limit: usize) -> Result<Vec<u8>, String> {
     let (request, _sent) = request(target, types::Fields::new(), None, FIRST_BYTE)?;
     let response = client::send(request).await.map_err(|e| format!("{e:?}"))?;
     let status = response.get_status_code();
@@ -235,9 +245,9 @@ async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
         .first()
         .and_then(|v| std::str::from_utf8(v).ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
-        && n > LIMIT as u64
+        && n > limit as u64
     {
-        return Err(format!("{n} bytes, past the {LIMIT}-byte limit"));
+        return Err(format!("{n} bytes, past the {limit}-byte limit"));
     }
     let (_done, done) = inferlet::wit_future::new::<Result<(), types::ErrorCode>>(|| Ok(()));
     let (mut body, ended) = types::Response::consume_body(response, done);
@@ -245,8 +255,8 @@ async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
     loop {
         let (result, chunk) = body.read(Vec::with_capacity(64 << 10)).await;
         bytes.extend_from_slice(&chunk);
-        if bytes.len() > LIMIT {
-            return Err(format!("past the {LIMIT}-byte limit"));
+        if bytes.len() > limit {
+            return Err(format!("past the {limit}-byte limit"));
         }
         if !matches!(result, StreamResult::Complete(_)) {
             break;

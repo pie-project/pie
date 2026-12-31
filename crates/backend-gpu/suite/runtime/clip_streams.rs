@@ -83,7 +83,7 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
         shape: None,
     };
     let mut ticket = engine
-        .submit(&FrameSubmission::of(step))
+        .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     // Each lane's last token: its clip's last square of voxels.

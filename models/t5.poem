@@ -6,11 +6,8 @@
 # memory and an untied head. One program reads both halves: `switch("reading",
 # ["encode", "decode"])`, the decoder given the memory as its `"memory"`
 # stream's input rows.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; `table` the shared token table and `head` the
-# LM head, at the compute dtype whatever an import's target.
 
+load("./lib/attn.poem", "attend_memory", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm")
@@ -23,8 +20,9 @@ T5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 2,
     specials = {"<pad>": 0, "</s>": 1, "<unk>": 2, "<extra_id_0>": 32099},
-    # The token its release's post-processor ends a text with.
-    roles = {"eos": "</s>"},
+    # The token its release's post-processor ends a text with, and the one its
+    # decoder opens on (`decoder_start_token_id`).
+    roles = {"eos": "</s>", "start": "<pad>"},
 )
 
 # UMT5's: 256000 pieces and 300 sentinels, `<s>` before `<unk>`.
@@ -33,8 +31,9 @@ UMT5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 3,
     specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3, "<extra_id_0>": 256299},
-    # The token its release's post-processor ends a text with.
-    roles = {"eos": "</s>"},
+    # The token its release's post-processor ends a text with, and the one its
+    # decoder opens on (`decoder_start_token_id`).
+    roles = {"eos": "</s>", "start": "<pad>"},
 )
 
 def t5_encoder(c, n_layers):
@@ -57,79 +56,81 @@ def t5_encoder(c, n_layers):
     )
 
     def forward(s, arm, shared):
-        rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         table = (
             None
             if s.rel_bias == None
             else ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), True)
         )
-        y = shared(arm.tokens(lanes = 1, most = c.max_len))
+        y = shared(arm.tokens(default = c.max_len))
         for layer in s.layers:
-            y = layer(y, arm, rows, table)
+            y = layer(y, arm, table)
         out = s.final_norm(y)
         output("hidden", out)
         return out
 
     return module(s, forward)
 
-def causal(table, max_len):
-    """`table`, a decoder's relative bias `[heads, 2 * max_len - 1]` (a key
-    `d` rows past its query reads column `d + max_len - 1`), with every key
-    past its query masked out: the decoder attends only what it has written."""
-    past = iota_like(table, 2 * max_len - 1).gt(float(max_len - 1))
-    return past.select(-1e30, table)
+def token_bias(table, arm, first, heads, max_len, extent):
+    """Each token row's relative bias by a key's distance behind it, `extent`
+    f32 a head (`ops.attention`'s `bias`), from `table`, a decoder's bias
+    `[heads, 2 * max_len - 1]` (a key `d` rows past its query reads column
+    `d + max_len - 1`). A key past the row's own tokens lies in the memory
+    before them (its kv's slots below `first`): its bias of -1e30 leaves it
+    unread, so the bias bounds the row below as a floor would."""
+    width = 2 * max_len - 1
+    zero = ops.elemwise.sub(first, first).cast(dtype.f32)
+    # The table, one row a token row: each head's beside the next.
+    rows = ops.gather.concat_cols([
+        ops.gather.rows(table, (zero + float(h)).cast(dtype.i32))
+        for h in range(heads)
+    ])
+    col = ops.elemwise.iota(zero, heads * extent)
+    head = col // float(extent)
+    behind = col - head * float(extent)
+    # The row's own tokens before it, beside each column.
+    own = ops.elemwise.peer(token_positions(arm, first).cast(dtype.f32), col * 0.0)
+    at = head * float(width) + float(max_len - 1) - behind.min(float(max_len - 1))
+    return behind.gt(own).select(-1e30, ops.elemwise.peer(rows, at))
 
 def t5_decoder_layer(c):
     inner = c.heads * c.d_kv
     s = struct(
         self_norm = rmsnorm(c.d_model, eps = c.eps),
-        self_q = linear(c.d_model, inner, group = "proj"),
-        self_k = linear(c.d_model, inner, group = "proj"),
-        self_v = linear(c.d_model, inner, group = "proj"),
-        self_o = linear(inner, c.d_model, group = "proj"),
+        self_q = linear(c.d_model, inner),
+        self_k = linear(c.d_model, inner),
+        self_v = linear(c.d_model, inner),
+        self_o = linear(inner, c.d_model),
         rel_bias = weight([c.rel_buckets, c.heads]) if c.per_layer_bias else None,
+        kv = state([tokens, 2, c.heads, c.d_kv], getattr(c, "kv", None)),
         cross_norm = rmsnorm(c.d_model, eps = c.eps),
-        cross_q = linear(c.d_model, inner, group = "proj"),
-        cross_k = linear(c.d_model, inner, group = "proj"),
-        cross_v = linear(c.d_model, inner, group = "proj"),
-        cross_o = linear(inner, c.d_model, group = "proj"),
+        cross_q = linear(c.d_model, inner),
+        cross_k = linear(c.d_model, inner),
+        cross_v = linear(c.d_model, inner),
+        cross_o = linear(inner, c.d_model),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi_0 = linear(c.d_model, c.d_ff, group = "proj"),
-        wi_1 = linear(c.d_model, c.d_ff, group = "proj"),
-        wo = linear(c.d_ff, c.d_model, group = "proj"),
+        wi_0 = linear(c.d_model, c.d_ff),
+        wi_1 = linear(c.d_model, c.d_ff),
+        wo = linear(c.d_ff, c.d_model),
     )
 
-    def forward(s, y, dec_arm, mem, dec_g, mem_g, shared_table):
-        table = (
-            causal(ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False), c.max_len)
+    def forward(s, y, dec_arm, mem, first, last, shared_bias):
+        # The memory's cross keys and values, once, at the lane's first slots.
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
+
+        bias = (
+            token_bias(bucket_bias(c, dec_arm, s.rel_bias), dec_arm, first, c.heads, c.max_len, 2 * c.max_len)
             if s.rel_bias != None
-            else shared_table
+            else shared_bias
         )
         n1 = s.self_norm(y)
-        so = ops.attn.ragged(
-            ops.gather.pack_rows(s.self_q(n1), dec_g.perm),
-            ops.gather.pack_rows(s.self_k(n1), dec_g.perm),
-            ops.gather.pack_rows(s.self_v(n1), dec_g.perm),
-            dec_g.csr,
-            dec_g.csr,
-            c.d_kv,
-            1.0,
-            ops.attn.relative_bias(table, c.max_len),
-        )
-        y = residual_add(s.self_o(ops.gather.unpack_rows(so, dec_g.perm)), y)
+        k, v = s.kv.append(s.self_k(n1), s.self_v(n1))
+        # Unscaled, the tokens' own keys alone by the bias.
+        so = ops.attention(s.self_q(n1), k, v, c.d_kv, 1.0, bias = bias, extent = 2 * c.max_len)
+        y = residual_add(s.self_o(so), y)
 
         n2 = s.cross_norm(y)
-        co = ops.attn.ragged(
-            ops.gather.pack_rows(s.cross_q(n2), dec_g.perm),
-            ops.gather.pack_rows(s.cross_k(mem), mem_g.perm),
-            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
-            dec_g.csr,
-            mem_g.csr,
-            c.d_kv,
-            1.0,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+        co = attend_memory(s.cross_q(n2), k, v, c.d_kv, 1.0, first, last)
+        y = residual_add(s.cross_o(co), y)
 
         n3 = s.ffn_norm(y)
         act = glu(s.wi_0(n3), gating.geglu_tanh(), up = s.wi_1(n3))
@@ -137,12 +138,17 @@ def t5_decoder_layer(c):
 
     return module(s, forward)
 
+def bucket_bias(c, arm, weights):
+    """A decoder's relative bias `[heads, 2 * max_len - 1]` of its bucket
+    embedding `weights`, one way: a key behind its query."""
+    return ops.elemwise.relative_bucket_bias(arm, weights, c.max_len, c.rel_buckets, float(c.rel_max_dist), False)
+
 def t5_decoder(c, n_layers):
     s = struct(
         rel_bias = None if c.per_layer_bias else weight([c.rel_buckets, c.heads]),
         layers = [t5_decoder_layer(c) for _ in range(n_layers)],
         final_norm = rmsnorm(c.d_model, eps = c.eps),
-        lm_head = linear(c.d_model, c.vocab, group = "head"),
+        lm_head = linear(c.d_model, c.vocab),
     )
 
     def forward(s, arm, shared):
@@ -150,21 +156,18 @@ def t5_decoder(c, n_layers):
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         # The memory comes in at the compute dtype, which a weight stating
         # none (the final norm's) is held at.
-        mem = mem_arm.input("memory", s.final_norm.w.dtype, "row", c.d_model)
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
-        table = (
+        mem = mem_arm.input("memory", "row", c.d_model, s.final_norm.w.dtype)
+        first, last = memory_rows(dec_arm)
+        bias = (
             None
             if s.rel_bias == None
-            else causal(ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False), c.max_len)
+            else token_bias(bucket_bias(c, dec_arm, s.rel_bias), dec_arm, first, c.heads, c.max_len, 2 * c.max_len)
         )
 
-        # no kv cache: each step reads its decoded tokens whole, beside the
-        # memory lane its cross attention reads in the same pass
-        y = shared(dec_arm.tokens(lanes = 2, most = c.max_len))
+        y = shared(dec_arm.tokens())
         for layer in s.layers:
-            y = layer(y, dec_arm, mem, dec_g, mem_g, table)
-        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+            y = layer(y, dec_arm, mem, first, last, bias)
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.lm_head))
 
     return module(s, forward)
@@ -173,7 +176,7 @@ def t5(c, layers = None):
     """The T5 model of dimensions `c`, its encoder and decoder each `layers`
     deep (`c.layers` and `c.dec_layers` if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         encoder = t5_encoder(c, layers or c.layers),
         decoder = t5_decoder(c, layers or c.dec_layers),
         tokenizer = getattr(c, "tokenizer", None) or T5_TOKENIZER,
@@ -185,13 +188,14 @@ def t5(c, layers = None):
         s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
-    # The decoder opens on `<pad>`, the release's `decoder_start_token_id`. It
-    # keeps no rows: a decode fire holds the whole memory beside every token
-    # so far, each at most the `max_len` its bias table reaches.
-    return program(s, forward, precisions = precisions, meta = {"decoder_start": [0], "fire_rows": 2 * c.max_len})
+    # A lane holds the encoder's rows (the memory) and then the decoder's
+    # tokens, each `max_len` at the default size: its bias table's last bucket
+    # holds every distance past it.
+    return program(
+        s,
+        forward,
+        meta = {"context": 2 * c.max_len},
+    )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -276,7 +280,7 @@ SIZES = {
 
 def config(size = "flan_base", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("T5", SIZES, size, layers = layers, overrides = overrides)
 

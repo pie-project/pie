@@ -125,7 +125,6 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         logits,
         bias,
         scale,
-        hint,
         experts,
         top_k,
         score,
@@ -136,8 +135,8 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     else {
         return Err(refuse("is no route"));
     };
-    if ids.is_some() || table.is_some() || hint.is_some() {
-        return Err(refuse("by ids, a table or a hint"));
+    if ids.is_some() || table.is_some() {
+        return Err(refuse("by ids or a table"));
     }
     if groups.is_some() {
         return Err(refuse("limited to its best groups"));
@@ -412,11 +411,14 @@ pub fn ty(trace: &Trace, v: ValueId) -> Option<(u32, Dtype)> {
     })
 }
 
-fn input(value: ValueId, dtype: Dtype, shared: bool) -> In {
+/// `value` as a region reads it: each row its own, or (`every` past 0) one row
+/// of `every` elements every row reads.
+fn input(value: ValueId, dtype: Dtype, every: u32) -> In {
     In {
         value,
         dtype,
-        shared,
+        shared: every > 0,
+        every,
         one: false,
         each: false,
         by: None,
@@ -494,10 +496,10 @@ pub fn router(trace: &Trace, g: &Group) -> R<Chain> {
         Some(_) => b.push(Op::Binary(Binary::Mul, gate, gain)),
         None => gate,
     };
-    let mut ins = vec![input(g.logits, dtype(trace, g.logits), false)];
+    let mut ins = vec![input(g.logits, dtype(trace, g.logits), 0)];
     let mut params = vec![Shape::Row];
     for w in [g.bias, g.scale].into_iter().flatten() {
-        ins.push(input(w, dtype(trace, w), true));
+        ins.push(input(w, dtype(trace, w), g.experts));
         params.push(Shape::Row);
     }
     let region = Region {
@@ -579,10 +581,10 @@ pub fn activation(g: &Group, narrow: Dtype) -> R<Chain> {
         .map_err(|e| format!("node {}: the experts' activation: {e:?}", g.route))?;
     let mut ins = Vec::new();
     if gated {
-        ins.push(input(synth(g.route, Kind::Gates), narrow, false));
+        ins.push(input(synth(g.route, Kind::Gates), narrow, 0));
     }
-    ins.push(input(synth(g.route, Kind::Ups), narrow, false));
-    ins.push(input(synth(g.route, Kind::Spread), Dtype::F32, false));
+    ins.push(input(synth(g.route, Kind::Ups), narrow, 0));
+    ins.push(input(synth(g.route, Kind::Spread), Dtype::F32, 0));
     Ok(Chain {
         nodes: vec![g.route],
         ins,

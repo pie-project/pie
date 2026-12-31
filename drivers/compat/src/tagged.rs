@@ -18,7 +18,7 @@ use crate::{ApiError, ChatProtocol, ChatRequest, Host};
 pub type Parse = fn(&str) -> Option<(String, String)>;
 
 /// How a family's answer spells its calls.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum CallSyntax {
     /// Each call between `open` and `close`, its name and arguments read by
     /// `parse`.
@@ -38,6 +38,17 @@ pub trait Family: Clone + 'static {
     const DRIVER: &'static str;
     /// The literals of the tokens that end the model's turn.
     const STOPS: &'static [&'static str];
+
+    /// [`Self::STOPS`], where every release of the family spells them so.
+    fn stops(&self) -> &'static [&'static str] {
+        Self::STOPS
+    }
+
+    /// The literal of the token that opens its calls, where one ends the
+    /// thinking block it stands in.
+    fn calls_end_thinking(&self) -> Option<&'static str> {
+        None
+    }
     /// The template places a system message's and a tool result's pictures
     /// too, not a user's alone.
     const PICTURED: bool = false;
@@ -68,7 +79,7 @@ pub trait Family: Clone + 'static {
     /// # Errors
     ///
     /// What the template cannot hold.
-    fn write(&self, req: &ChatRequest, images: &mut Vec<media::Image>) -> Result<Pieces, String>;
+    fn write(&self, req: &ChatRequest, images: &mut Vec<media::Picture>) -> Result<Pieces, String>;
 
     /// The grammar a forced call is held to: calls to the tools named.
     fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String>;
@@ -106,6 +117,8 @@ pub struct Model<F> {
     pub stops: Vec<u32>,
     /// The tokens that open and close a thinking block, where it thinks.
     pub think: Option<(u32, u32)>,
+    /// The token that opens its calls, and ends its thinking.
+    pub calls_open: Option<u32>,
     /// The token a completion's text opens on, where it opens on one.
     pub bos: Option<u32>,
 }
@@ -148,8 +161,9 @@ impl<F: Family> Model<F> {
             None => None,
         };
         Ok(Self {
-            stops: F::STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
+            stops: (family.stops().iter().map(|s| id(s))).collect::<Result<_, _>>()?,
             think,
+            calls_open: family.calls_end_thinking().map(id).transpose()?,
             family,
             bos: None,
         })
@@ -230,6 +244,9 @@ impl<F: Family> Model<F> {
         let mut demux = Demux::new(text, protocol, tools);
         if let CallSyntax::Turn(calls) = syntax {
             demux.turn_calls(calls);
+        }
+        if let Some(token) = self.calls_open.filter(|_| tools) {
+            demux.calls_end_thinking(token);
         }
         demux
     }

@@ -1,8 +1,7 @@
 # How a release of the Moonshine family is read onto the program
 # `models/moonshine.poem` makes: Transformers' safetensors.
 
-load("../models/moonshine.poem", "config")
-load("./lib/codec.poem", "read_expr", "told")
+load("./lib/codec.poem", "read_expr")
 load("./lib/rope.poem", "turns_at")
 
 def halved(heads, head_dim, rotary_dim):
@@ -72,19 +71,20 @@ def read_hf(b, s, c):
         biased(layer.fc2, p("mlp.fc2"))
     b.read(s.decoder.final_norm.w, "model.decoder.norm.weight")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = turns_at(c.theta)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+# The file that answers for it.
+serves = "asr.wasm"

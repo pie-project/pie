@@ -4,11 +4,7 @@
 # table tiled), and a narrow masked-latent predictor with learned mask tokens,
 # read from Hugging Face `VJEPA2Model` safetensors.
 #
-# Its weights state no dtype: the deployment's precisions hold them. The
-# blocks' projections are the group `proj`; the patch embedding and the
-# predictor's in and out projections are `dense`, held at the compute dtype
-# whatever the import's target. It is given video voxels; it states
-# no media.
+# It is given video voxels; it states no media.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -20,28 +16,25 @@ def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
     thetas = [theta] * 4
     s = struct(
         norm1 = layernorm(dim, eps = eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        proj = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        proj = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = eps),
-        fc1 = linear(dim, inter, bias = True, group = "proj"),
-        fc2 = linear(inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, inter, bias = True),
+        fc2 = linear(inter, dim, bias = True),
     )
 
-    def forward(s, y, positions, g):
+    def forward(s, y, positions):
         n = s.norm1(y)
         q = ops.elemwise.rope_axes(s.q(n), positions, rope_dims, thetas, "interleaved_tiled", rotary_dim, head_dim)
         k = ops.elemwise.rope_axes(s.k(n), positions, rope_dims, thetas, "interleaved_tiled", rotary_dim, head_dim)
         v = s.v(n)
-        pq = ops.gather.pack_rows(q, g.perm)
-        pk = ops.gather.pack_rows(k, g.perm)
-        pv = ops.gather.pack_rows(v, g.perm)
         if head_dim in (64, 128, 256):
-            o = ops.attn.ragged(pq, pk, pv, g.csr, g.csr, head_dim, sm_scale, group_block_diagonal())
+            o = ops.attention(q, k, v, head_dim, sm_scale)
         else:
-            o = ops.attn.dense(pq, pk, pv, g.csr, head_dim, sm_scale)
-        y = residual_add(s.proj(ops.gather.unpack_rows(o, g.perm)), y)
+            o = ops.attn.dense(q, k, v, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)
@@ -51,7 +44,7 @@ def video_encoder(c, n_layers):
     patch = [c.tubelet_size, c.patch_size, c.patch_size]
     patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
     s = struct(
-        patch_embed = linear(patch_w, c.hidden, bias = True, group = "dense"),
+        patch_embed = linear(patch_w, c.hidden, bias = True),
         layers = [
             vit_block(c.hidden, c.head_dim, c.inter, c.rope_dims, c.rotary_dim, c.rope_theta, c.eps)
             for _ in range(n_layers)
@@ -62,20 +55,28 @@ def video_encoder(c, n_layers):
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         positions, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), 3)
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        video = arm.input("video", dtype.bf16, "voxel", c.in_chans, rows = unbounded())
+        video = arm.input("video", "voxel", c.in_chans, default = [c.frames_per_clip, c.image_size, c.image_size])
         y = s.patch_embed(ops.conv.patchify(video, grid, patch, tgrid))
         for blk in s.layers:
-            y = blk(y, positions, g)
+            y = blk(y, positions)
         output("hidden", s.norm(y))
 
     return module(s, forward)
 
+def clip_tokens(c):
+    """The tokens of the longest clip."""
+    side = c.image_size // c.patch_size
+    return c.frames_per_clip // c.tubelet_size * side * side
+
 def latent_predictor(c, n_layers):
-    """Narrow masked-latent ViT predictor mapping context + mask tokens to target latents."""
+    """A narrow ViT that predicts a clip's tokens from others of it. A row is
+    a token of the clip and its `[time, row, column, mask]` of `places`:
+    `mask` -1 for one given, its `context` as `encode` writes it, else the
+    mask token (of ten) that stands for one to predict, which `predicted`
+    answers beside the rest."""
     s = struct(
         mask_tokens = weight([c.pred_mask_tokens, c.pred_hidden]),
-        in_proj = linear(c.hidden, c.pred_hidden, bias = True, group = "dense"),
+        in_proj = linear(c.hidden, c.pred_hidden, bias = True),
         layers = [
             vit_block(
                 c.pred_hidden,
@@ -89,20 +90,19 @@ def latent_predictor(c, n_layers):
             for _ in range(n_layers)
         ],
         norm = layernorm(c.pred_hidden, eps = c.eps),
-        out_proj = linear(c.pred_hidden, c.hidden, bias = True, group = "dense"),
+        out_proj = linear(c.pred_hidden, c.hidden, bias = True),
     )
 
     def forward(s, arm):
-        positions = arm.input("positions", dtype.f32, "row", 3)
-        is_mask = arm.input("is_mask", dtype.f32, "row", 1)
-        ctx = s.in_proj(arm.input("context", dtype.bf16, "row", c.hidden))
-        msk = ops.gather.embed(arm.tokens(lanes = 1), s.mask_tokens, c.pred_mask_tokens)
-        y = is_mask.select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast(dtype.bf16)
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        positions, mask = ops.gather.split_cols(arm.input("places", "row", 4, dtype.f32), 3)
+        # (a clip's tokens read one another in one pass, never cut)
+        context = arm.input("context", "row", c.hidden, rows = most(clip_tokens(c)))
+        ctx = s.in_proj(context)
+        msk = ops.gather.embed(mask.max(0.0).cast(dtype.i32), s.mask_tokens, c.pred_mask_tokens)
+        y = mask.ge(0.0).select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast()
         for blk in s.layers:
-            y = blk(y, positions, g)
-        out = ops.gather.rows(s.out_proj(s.norm(y)), arm.readout_rows())
-        output("predicted", out)
+            y = blk(y, positions)
+        output("predicted", s.out_proj(s.norm(y)))
 
     return module(s, forward)
 
@@ -118,9 +118,6 @@ def vjepa2(c, layers = None):
         switch("reading", ["encode", "predict"])
         s.encoder(inputs.on(fact.switch("reading", "encode")))
         s.predictor(inputs.on(fact.switch("reading", "predict")))
-
-    def precisions(target):
-        return {"dense": compute(target)}
 
     # How a clip is read, as the release's processor does: each frame's
     # shorter side scaled to 256/224 of the model's, then its square cut from
@@ -140,13 +137,14 @@ def vjepa2(c, layers = None):
                 },
             },
             "steps": [{"reading": "encode", "input": "video", "output": "hidden"}],
+            # The mask token the release's code predicts with.
+            "predict": {"reading": "predict", "input": "context", "places": "places", "output": "predicted", "mask": 1},
         },
     }
 
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 
@@ -208,7 +206,7 @@ SIZES = {
 
 def config(size = "vitl", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("vjepa2", SIZES, size, layers = layers, overrides = overrides)
 

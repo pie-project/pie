@@ -15,6 +15,11 @@ pub(super) struct WorkingSet {
     pub(super) programs: u64,
     pub(super) room: u64,
     pub(super) limit: u64,
+    /// The claim is one sequence and the weights held, both whole.
+    pub(super) both: bool,
+    /// What the room lacks to hold the weights beside it ([`unheld`]); none
+    /// where it holds them, or a budget states the pool.
+    pub(super) unheld: u64,
 }
 
 /// The bodies' hold on a load that has not yet armed them: everything the
@@ -46,6 +51,30 @@ pub fn holds(
         bodies => bodies,
     };
     Ok((bodies, programs.min(spare - bodies)))
+}
+
+/// What bodies `held` by [`holds`] keep where those still to arm (`asked`
+/// [`MEASURING`]) take `most` at the most ([`Pools::price_bodies`]): the rest
+/// is the pool's, its weights' and its state's.
+pub(super) const fn priced(asked: u64, held: u64, most: u64) -> u64 {
+    if asked == MEASURING && most < held {
+        most
+    } else {
+        held
+    }
+}
+
+/// What a fit holds the `bodies` where backing the claim takes `lacks` bytes
+/// more of the card than is left beside them: those still to arm (`asked`
+/// [`MEASURING`]) were held every byte past the claim, the activation counted
+/// in it by its chunks, and give what its whole map units take past those;
+/// ones measured do not. `None` where they cannot.
+pub(super) fn yielded(asked: u64, bodies: u64, lacks: u64) -> Option<u64> {
+    match (lacks, asked) {
+        (0, _) => Some(bodies),
+        (_, MEASURING) => bodies.checked_sub(lacks),
+        _ => None,
+    }
 }
 
 /// The pool's claim where no budget states it: one working set (`need`)
@@ -87,6 +116,59 @@ pub(super) fn claim(
     }
 }
 
+/// Refuses a load whose `weights` that lie on the card for its life pass the
+/// `room` it has of the bytes `free` there ([`engine::fit::weights_lie`]).
+pub fn weights_lie(weights: u64, room: u64, budget: Option<u64>, free: u64) -> Result<()> {
+    let free = free.saturating_sub(elastic::safety_floor_bytes());
+    engine::fit::weights_lie(weights, room, budget, Some(free))
+        .map_err(|short| Fault::Card(short.to_string()))
+}
+
+/// Refuses a load told its weights are never streamed (`stay`) where `weights`
+/// bytes of them do not lie in the `room` they have, with what they lack.
+pub fn stays(stay: bool, weights: u64, room: u64) -> Result<()> {
+    let lacks = weights.saturating_sub(room);
+    if !stay || lacks == 0 {
+        return Ok(());
+    }
+    Err(Fault::Residency(format!(
+        "this load would stream its weights, and `[engine.memory] stream_weights = false` has it \
+         hold them: they lack {} MiB of the card. Raise `budget_device`, serve a smaller size of \
+         the model or a quantized one, or omit the key.",
+        lacks.div_ceil(1 << 20)
+    )))
+}
+
+/// What `live` lacks for [`claim`] to seat the `weights` whole beside `need`
+/// and the `programs`; none where it does, or there are none.
+pub(super) fn unheld(
+    need: u64,
+    weights: u64,
+    seated: Option<u64>,
+    live: u64,
+    programs: u64,
+    bodies: u64,
+) -> u64 {
+    if weights == 0 || claim(need, weights, seated, live, programs, bodies) > need {
+        return 0;
+    }
+    let bytes = need.saturating_add(weights);
+    let least = match seated {
+        Some(seated) if bodies == MEASURING => seated.max(need).min(bytes),
+        _ => bytes,
+    };
+    least.saturating_add(programs).saturating_sub(live)
+}
+
+/// The bytes a fit lacks of a card that `holds` so many, for a claim of
+/// `need` beside what it has `taken` already: the activation and what it
+/// keeps for programs and bodies, which may pass all there is by
+/// themselves. The fit after it is cut by all of them, not by the claim's
+/// alone.
+const fn shortfall(need: u64, taken: u64, holds: u64) -> u64 {
+    need.saturating_add(taken).saturating_sub(holds)
+}
+
 /// The bytes `chunks` chunks of `chunk` bytes take backed: the last map
 /// unit of `unit` bytes whole.
 fn backed(chunks: u64, chunk: u64, unit: u64) -> u64 {
@@ -108,6 +190,27 @@ pub(super) fn weights_claim(least: u32, weight_chunks: u64, chunk: u64, unit: u6
     let least = u64::from(least);
     backed(least.saturating_add(weight_chunks), chunk, unit)
         .saturating_sub(backed(least, chunk, unit))
+}
+
+/// What a load the card is short of can be served by, as its refusal says
+/// it: one reading voxels (a picture's or a clip's) takes its room by their
+/// rows, and the context is only its text's.
+pub(crate) const fn shorter(voxels: bool) -> &'static str {
+    if voxels {
+        "Raise `[engine.memory] budget_device`, serve a smaller size of the model or a \
+         quantized one (pictures and clips of fewer pixels or frames take less room), or free \
+         what else holds the device; a lower `[engine] max_context` shortens only the text it \
+         reads."
+    } else {
+        "Lower `[engine] max_context`, raise `[engine.memory] budget_device`, serve a \
+         quantized deployment of the model, or free what else holds the device."
+    }
+}
+
+/// Whether backing `boundary` bytes of the pool from the load leaves enough of
+/// the `room` it and its load's bodies share: half of it.
+const fn states_whole(boundary: u64, room: u64) -> bool {
+    boundary <= room / 2
 }
 
 /// What the card has left to grow the pool's range by, in whole pages of
@@ -232,7 +335,7 @@ pub fn declared_context_within(
     let window = window_of(trace)?;
     // A sequence as it is held between fires: a windowed row its window
     // alone; a fire's rows past it are the activations' half, weighed per
-    // rung once the rung is ruled (`window_fire_bytes`).
+    // rung once the rung is ruled (`PoolTables::own_rows`).
     let one = |pages: u32| -> Result<u64> {
         let paging = Paging::of(page_size, pages.saturating_mul(page_size), 1, 1)?.held(window);
         one_slot_bytes(trace, paging)
@@ -273,6 +376,31 @@ pub(super) fn longest(mut fits: u64, mut over: u64, seats: impl FnMut(u64) -> bo
 
 /// The line a load states when it serves a model's declared context cut
 /// to `serving` tokens, `why` the room that cut it.
+/// The most pages from `shortest` under `whole` one sequence is seated at
+/// beside the bodies' `floor`, and whether it is beside it: where that would
+/// be under half of what is seated without it, the context goes first.
+/// `None` where `whole` is seated beside it, or nothing is.
+pub(super) fn context_beside(
+    shortest: u64,
+    whole: u64,
+    floor: u64,
+    seats: impl Fn(u64, u64) -> bool,
+) -> Option<(u64, bool)> {
+    let most = |floor: u64| {
+        if seats(whole, floor) {
+            return Some(whole);
+        }
+        (shortest < whole && seats(shortest, floor))
+            .then(|| longest(shortest, whole, |pages| seats(pages, floor)))
+    };
+    let alone = most(0)?;
+    let (fits, beside) = match most(floor) {
+        Some(fits) if fits >= alone.div_ceil(2) => (fits, true),
+        _ => (alone, false),
+    };
+    (fits < whole).then_some((fits, beside))
+}
+
 pub(crate) fn say_context_cut(declared: u32, serving: u32, why: &str) {
     tracing::info!(
         "the model declares a {declared}-token context and {why}; serving \
@@ -323,42 +451,24 @@ pub fn one_slot_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
                     bytes = bytes.saturating_add(cells * width * element);
                 }
             }
-            CacheRow::State {
-                name, slab, dtype, ..
-            } => {
-                let stride: u64 = slab.iter().product();
-                bytes = bytes.saturating_add(stride * elem_bytes(name, *dtype)?);
-            }
+            CacheRow::State { .. } => {}
         }
     }
-    Ok(bytes)
+    Ok(bytes.saturating_add(state_bytes(trace)?))
 }
 
-/// What one fire's rows take in the windowed kv rows past the windows they
-/// land in: every row a fire writes is resident there at once, so this
-/// grows with `max_forward_tokens` as the activation arena does.
-pub fn window_fire_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
-    let Some(window) = paging.window else {
-        return Ok(0);
-    };
-    let cells = u64::from(window.fire_pages) * u64::from(paging.page_size);
-    let mut bytes: u64 = 0;
+/// What the state rows of a record hold ([`poem_compiler::frames`]).
+pub(crate) fn state_bytes(trace: &Trace) -> Result<u64> {
+    let mut rows = Vec::with_capacity(trace.caches.len());
     for row in &trace.caches {
-        if let CacheRow::Kv {
-            name,
-            planes,
-            dtype,
-            window: Some(_),
-            ..
-        } = row
-        {
-            let element = elem_bytes(name, *dtype)?;
-            for width in planes {
-                bytes = bytes.saturating_add(cells * width * element);
-            }
-        }
+        rows.push(match row {
+            CacheRow::State {
+                name, slab, dtype, ..
+            } => slab.iter().product::<u64>() * elem_bytes(name, *dtype)?,
+            CacheRow::Kv { .. } => 0,
+        });
     }
-    Ok(bytes)
+    Ok(poem_compiler::frames::record_bytes(trace, |row| rows[row]))
 }
 
 /// One working set's cache rows: its kv pages at the declared context and
@@ -369,12 +479,11 @@ pub fn least_sequence_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
 }
 
 /// What the fires' voxel classes may take of the `after_weights` bytes the
-/// card has past the weights: `percent` of them, less than what one
-/// sequence's cache leaves. A windowed kv row holds its window of that
-/// sequence, not the context.
-pub fn voxel_room(trace: &Trace, paging: Paging, after_weights: u64, percent: u32) -> Result<u64> {
-    let cache = least_sequence_bytes(trace, paging.held(window_of(trace)?))?;
-    Ok((after_weights / 100 * u64::from(percent)).min(after_weights.saturating_sub(cache)))
+/// card has past the weights: `percent` of them, and never what one
+/// `sequence` takes of the pool to start.
+#[must_use]
+pub fn voxel_room(after_weights: u64, percent: u32, sequence: u64) -> u64 {
+    (after_weights / 100 * u64::from(percent)).min(after_weights.saturating_sub(sequence))
 }
 
 pub fn admit_the_card(
@@ -540,6 +649,21 @@ impl Pools {
             .max(live.min(room)))
     }
 
+    /// What the load's ceiling still leaves past the chunks fitted and the
+    /// activation's span, counted as the fit that settles them counts it: in
+    /// whole map units, and one more where the pool parts. At the fit the
+    /// bodies arm after it is what they are allowed; whatever else arming
+    /// takes of the card (kernels a walk loads, what the driver keeps of a
+    /// body given back) comes out of it.
+    pub fn spare_past_pool(&self) -> Result<u64> {
+        let live = (self.pool.spare_bytes(0)?)
+            .saturating_add(self.chunks.backed_bytes())
+            .saturating_sub(self.chunks.activation_bytes());
+        let unit = self.chunks.map_unit().max(1);
+        let pool = self.chunk_bytes(self.fitted_chunks());
+        Ok(live.saturating_sub(pool.next_multiple_of(unit).saturating_add(unit)))
+    }
+
     /// The kv pages `chunks` chunks hold beside the weights they seat
     /// whole, as the fit counts them.
     pub(super) fn pages_within(&self, chunks: u32) -> u64 {
@@ -660,6 +784,113 @@ impl Pools {
         self.declared = true;
     }
 
+    /// What the program's default request decodes, its room claimed beside
+    /// its decoder's record where `claims` ([`claimed_at`]).
+    pub fn claim_decode(&mut self, decode: Option<poem_ir::Decode>, claims: bool) {
+        self.decode = decode;
+        self.claims_decode = claims;
+        // (its largest item lies in one run, past the null chunk)
+        if let Some(decode) = decode {
+            let ring = ring_chunks(self.chunks.layout().chunk_bytes, decode);
+            self.chunks
+                .keep_runs(u32::try_from(ring + 2).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Claims `chunks` for one guest's pass over the longest clip the load seats,
+    /// the most of them in a run of `run`.
+    pub fn claim_guest(&mut self, chunks: u64, run: u64) {
+        self.guest = u32::try_from(chunks).unwrap_or(u32::MAX);
+        let run = u32::try_from(run + 2).unwrap_or(u32::MAX);
+        if run > self.chunks.run_chunks() {
+            self.chunks.keep_runs(run);
+        }
+    }
+
+    /// The bytes of the pool a guest's state may take: its chunks but those of
+    /// weights held.
+    #[must_use]
+    pub fn state_room(&self) -> u64 {
+        let fitted = self.fitted_chunks();
+        self.chunk_bytes(fitted.saturating_sub(self.weights_within(fitted)))
+    }
+
+    /// Says how far a run of the pool's chunks may lie, then
+    /// whether the pool, as last fitted, decodes what the program's
+    /// default request draws where its decoder keeps a record or makes a clip
+    /// in one pass, and where it
+    /// does not, the largest frame it decodes a clip of the default length at.
+    pub fn say_decode(&self) {
+        if let Some(decode) = self.decode {
+            let layout = self.chunks.layout();
+            tracing::info!(
+                "the largest value of the default request's widest decode pass lies in a run of {} \
+                 chunks; a run of up to {} chunks may cross {} segments of the pool",
+                ring_chunks(layout.chunk_bytes, decode),
+                self.chunks.run_chunks(),
+                self.chunks.run_chunks() / layout.segment_chunks.max(1),
+            );
+        }
+        let record = self.has_record();
+        let Some(decode) = self.decode.filter(|at| record || at.in_one_pass()) else {
+            return;
+        };
+        let layout = self.chunks.layout();
+        let fitted = self.fitted_chunks();
+        let have = fitted.saturating_sub(self.weights_within(fitted));
+        let at = |frame: u64| {
+            let whole = u64::from(decode.frame.max(1));
+            let of = |bytes: u64| (bytes.saturating_mul(frame)).div_ceil(whole);
+            let (latent, beside) = (of(decode.latent), of(decode.beside));
+            let frame = u32::try_from(frame).unwrap_or(u32::MAX);
+            decoded_at(
+                layout,
+                &self.paging,
+                poem_ir::Decode {
+                    frame,
+                    latent,
+                    beside,
+                    ..decode
+                },
+            )
+        };
+        let need = at(u64::from(decode.frame));
+        if need <= have {
+            tracing::info!(
+                "a request at the program's default size is decoded in the pool: {need} of its \
+                 {have} chunks, its decoder's state and what the decode holds beside it"
+            );
+            return;
+        }
+        let most = longest(0, u64::from(decode.frame), |frame| at(frame) <= have);
+        let serves = if at(most) <= have && most > 0 {
+            format!("the largest frame it decodes at the default length is {most} pixels")
+        } else {
+            "it decodes a frame of no size".to_string()
+        };
+        tracing::warn!(
+            "a request at the program's default size, {} pixels a frame, is not decoded by this \
+             deployment: its decoder's state and what the decode holds beside it take {need} \
+             chunks of {} MiB, and the pool has {have}; {serves}. Raise `[engine.memory] \
+             budget_device`, or serve a quantized deployment of the model",
+            decode.frame,
+            layout.chunk_bytes >> 20,
+        );
+    }
+
+    /// Leaves the bodies still to arm at least `bytes`, where a declared
+    /// context would take them: a context is cut a little shorter for them,
+    /// one the operator stated is not.
+    pub fn floor_bodies(&mut self, bytes: u64) {
+        self.bodies_floor = bytes;
+    }
+
+    /// Holds the bodies still to arm no more than `most` bytes, where no fit
+    /// follows their arming to give the pool what they leave.
+    pub fn price_bodies(&mut self, most: u64) {
+        self.bodies_most = most;
+    }
+
     /// What the fit takes of `live` for one working set of `pages` kv pages
     /// beside the null chunk (its kv pages, its windowed pages and its
     /// recurrent record), and what it holds for the bodies and the guests'
@@ -678,7 +909,9 @@ impl Pools {
         seated: Option<u64>,
     ) -> core::result::Result<WorkingSet, u64> {
         let slots = u32::from(self.has_record());
-        let least = chunks_at(self.chunks.layout(), &self.paging, pages, slots);
+        let decode = self.decode.filter(|_| self.claims_decode);
+        let least = claimed_at(self.chunks.layout(), &self.paging, pages, slots, decode)
+            .saturating_add(self.guest);
         let need = self.chunk_bytes(least);
         // A stated budget is the pool's before the bodies and programs are
         // held anything; with none, one working set is, and beside it every
@@ -694,14 +927,32 @@ impl Pools {
             chunk,
             self.chunks.map_unit(),
         );
-        let claim = stated
-            .or(self.budget)
-            .unwrap_or_else(|| claim(need, weights, seated, live, programs, bodies));
-        let (bodies, programs) = holds(claim, live, bodies, programs)?;
+        let stated = stated.or(self.budget);
+        let unheld = match stated {
+            Some(_) => 0,
+            None => unheld(need, weights, seated, live, programs, bodies),
+        };
+        // (weights that stream pass through slots of their own, which the
+        // runtime keeps out of the cache rows' for the load's life)
+        let (least, need) = match unheld {
+            0 => (least, need),
+            _ => {
+                let least = least.saturating_add(self.staging_chunks());
+                (least, self.chunk_bytes(least))
+            }
+        };
+        let claim = stated.unwrap_or_else(|| match unheld {
+            0 => claim(need, weights, seated, live, programs, bodies),
+            _ => need,
+        });
+        let both = claim >= need.saturating_add(weights);
+        let (held, programs) = holds(claim, live, bodies, programs)?;
+        let bodies = priced(bodies, held, self.bodies_most);
         let room = live.saturating_sub(programs.saturating_add(bodies));
         // Whole map units of the room, in whole chunks, of the range's.
         let unit = self.chunks.map_unit().max(1);
         Ok(WorkingSet {
+            unheld,
             least,
             need,
             bodies,
@@ -713,6 +964,7 @@ impl Pools {
                 (Some(_), Some(budget)) => budget,
                 (_, budget) => budget.unwrap_or(room) / unit * unit,
             },
+            both,
         })
     }
 
@@ -747,6 +999,16 @@ impl Pools {
         self.fit(bodies, programs, settled, false, whole, resident)
     }
 
+    /// Whether the range may be stated whole ([`Pools::state_whole`]): the
+    /// state's chunks of the segment its activation starts in are backed from
+    /// the load then, whatever the fit takes, and a pool of less than a segment
+    /// would leave the bodies still to arm nothing.
+    pub fn may_state_whole(&self) -> Result<bool> {
+        let free = self.pool.spare_bytes(0)?;
+        let room = free.saturating_sub(self.chunks.activation_unbacked_bytes());
+        Ok(states_whole(self.chunks.boundary_unbacked_bytes(0), room))
+    }
+
     /// [`Pools::fit_the_card`] for a pool then stated whole
     /// ([`Pools::state_whole`]): the fit leaves the card room to back the
     /// state's chunks in the segment the activation starts in beside the
@@ -758,7 +1020,7 @@ impl Pools {
         programs: u64,
         resident: &dyn core::fmt::Display,
     ) -> Result<Fitted> {
-        let fitted = self.fit(bodies, programs, false, false, true, resident)?;
+        let fitted = self.last_fit((bodies, programs), (false, false, true), resident)?;
         self.state_whole();
         Ok(fitted)
     }
@@ -787,10 +1049,33 @@ impl Pools {
         // back first: the fit reads the card without it.
         self.chunks
             .clear_past_parting(&mut self.pool, self.contiguous)?;
-        let fitted = self.fit(bodies, programs, settled, true, false, resident)?;
+        let fitted = self.last_fit((bodies, programs), (settled, true, false), resident)?;
         self.chunks
             .state_fitted(self.fitted_chunks(), self.contiguous)?;
         Ok(fitted)
+    }
+
+    /// [`Pools::fit`] with everything else down, where no narrower plan is
+    /// left to try: a card short by what arming took beside its bodies gives
+    /// up the default request's decode, which [`Pools::say_decode`] then says
+    /// it does or does not hold, never the load.
+    fn last_fit(
+        &mut self,
+        (bodies, programs): (u64, u64),
+        (settled, placed, whole): (bool, bool, bool),
+        resident: &dyn core::fmt::Display,
+    ) -> Result<Fitted> {
+        match self.fit(bodies, programs, settled, placed, whole, resident) {
+            Err(why) if self.claims_decode => {
+                tracing::warn!(
+                    "what the load put down since leaves the pool short of the room a request \
+                     at the program's default size is decoded in ({why}): it is fitted without it"
+                );
+                self.claims_decode = false;
+                self.fit(bodies, programs, settled, placed, whole, resident)
+            }
+            fitted => fitted,
+        }
     }
 
     /// The pool's chunks stay in one run from the range's base, where
@@ -799,6 +1084,40 @@ impl Pools {
     /// and no rung lends its span to state.
     pub fn keep_contiguous(&mut self) {
         self.contiguous = true;
+    }
+
+    /// The bytes the last fit lacked of the card, where it refused for them.
+    #[must_use]
+    pub fn short(&self) -> u64 {
+        self.lacked
+    }
+
+    /// The bytes of a chunk, the least the pool is seated in.
+    #[must_use]
+    pub fn chunk(&self) -> u64 {
+        self.chunks.layout().chunk_bytes
+    }
+
+    /// The bytes the last fit lacked to hold the weight cache's weights whole
+    /// ([`unheld`]): it seats what they stream through in their stead.
+    #[must_use]
+    pub const fn unheld(&self) -> u64 {
+        self.unheld
+    }
+
+    /// The pages backing the pool's first `chunks` chunks takes of the card,
+    /// as [`Pools::fit`] places them.
+    fn grows(&self, chunks: u32, placed: bool, whole: bool) -> Result<u64> {
+        let boundary = if whole {
+            let page = self.pool.page_bytes().max(1);
+            self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
+        } else {
+            0
+        };
+        Ok(self
+            .chunks
+            .growth_for(chunks, placed.then_some(self.contiguous))?
+            .saturating_add(boundary))
     }
 
     /// `whole`: the pool is stated whole past this fit, so the state's
@@ -836,9 +1155,8 @@ impl Pools {
         // The card's free bytes, read once: the room and what backing the
         // chunks fitted may grow by are counted from the same figure.
         let free = self.pool.spare_bytes(0)?;
-        let live = free
-            .saturating_add(self.chunks.backed_bytes())
-            .saturating_sub(activation);
+        let holds = free.saturating_add(self.chunks.backed_bytes());
+        let live = holds.saturating_sub(activation);
         // The activation's span no fire has backed yet, still to come out
         // of what the card has free while the bodies arm.
         let unbacked = if settled {
@@ -860,13 +1178,13 @@ impl Pools {
         };
         // What backing the chunks a held load's weights seat in takes of
         // the card, counted as the growth below counts it: the pool's first
-        // chunk, which seats none, the weights' and the widest fire's rows'
+        // chunk, which seats none, the weights' and what comes before them
         // ([`Pools::preseat_plan`]). A range that cannot grow to them has
         // none, and the weights stream.
         let weight_seats = self.weight_pool_bytes() / chunk.max(1);
         let seated = (weight_seats > 0)
             .then(|| {
-                let beside = u64::from(self.fire_chunks().max(1));
+                let beside = u64::from(self.kept_beside_held().max(1));
                 let chunks = u32::try_from(weight_seats + 1 + beside).ok()?;
                 self.backing_bytes(chunks, placed, activation.saturating_sub(unbacked))
                     .ok()
@@ -883,20 +1201,46 @@ impl Pools {
         // operator-stated `[engine] max_context` (`!self.declared`) is never
         // shortened and is refused by name below.
         if can_shorten_declared_context(self.declared, self.stated.is_some()) {
-            let seats = |pages: u64| {
+            // Weights that fit beside a shorter context but not beside this one
+            // are held all the same, and the bodies still to arm offered all
+            // that is past them: one sequence would reach what they leave. The
+            // context is cut to where it sits beside both, if any does.
+            let both = |pages: u64| {
+                self.working_set(pages, bodies, programs, live, stated, seated)
+                    .is_ok_and(|set| set.both)
+            };
+            let seats = |pages: u64, floor: u64, beside: bool| {
                 let Ok(set) = self.working_set(pages, bodies, programs, live, stated, seated)
                 else {
                     return false;
                 };
+                let page = self.pool.page_bytes().max(1);
+                let held = set.programs.saturating_add(set.bodies);
+                let have = growth_room(free, unbacked, held, page);
+                let backs = |grows: u64| {
+                    let lacks = grows.saturating_sub(have).saturating_mul(page);
+                    yielded(bodies, set.bodies, lacks).is_some_and(|left| left >= floor)
+                };
                 set.programs >= programs
+                    && set.bodies >= floor
+                    && (set.both || !beside)
                     && engine::chunk::fit(set.limit, chunk, 0, set.least).is_ok()
+                    && (!elastic::mapped_on_demand()
+                        || self.grows(set.least, placed, whole).is_ok_and(backs))
             };
             // Never down to a window the rows are read through.
             let shortest = self.paging.window.map_or(1, |window| {
                 u64::from(window.tokens / self.paging.page_size.max(1)) + 1
             });
-            if shortest < one_slot && !seats(one_slot) && seats(shortest) {
-                let fits = longest(shortest, one_slot, seats);
+            // (what the bodies took is known once they are armed)
+            let floor = if bodies == MEASURING && !settled {
+                self.bodies_floor
+            } else {
+                0
+            };
+            let weights = !settled && stated.is_none() && self.budget.is_none() && both(shortest);
+            let seats = |pages: u64, floor: u64| seats(pages, floor, weights);
+            if let Some((fits, beside)) = context_beside(shortest, one_slot, floor, seats) {
                 let declared = self.paging.context();
                 one_slot = fits;
                 self.paging.pages_per_slot = u32::try_from(fits).unwrap_or(u32::MAX);
@@ -905,10 +1249,18 @@ impl Pools {
                      sequence at it"
                 } else {
                     "with everything else this load puts on the device resident, the card does \
-                     not seat one sequence at it beside the guests' programs and the graph \
-                     bodies' record"
+                     not seat one sequence at it beside the weights it holds, the guests' \
+                     programs and the graph bodies"
                 };
                 say_context_cut(declared, self.paging.context(), why);
+                if floor > 0 && !beside {
+                    tracing::warn!(
+                        "no context leaves its graph bodies the {} MiB the smallest of each kind \
+                         take without halving it: they arm in what is left, and fires with no \
+                         body run slower",
+                        floor >> 20
+                    );
+                }
             }
         }
         // A declared context the fit cannot seat even shortened is the
@@ -922,13 +1274,16 @@ impl Pools {
                 Fault::Residency(why)
             }
         };
+        let asked = bodies;
         let WorkingSet {
+            unheld,
             least,
             need,
-            bodies,
+            mut bodies,
             programs,
             room,
             limit,
+            ..
         } = self
             .working_set(one_slot, bodies, programs, live, stated, seated)
             .map_err(|spare| {
@@ -936,10 +1291,11 @@ impl Pools {
                     "the card does not hold this deployment's graph bodies: {resident}; past \
                      one working set at the declared context and the weights the pool seats it \
                      has {spare} bytes, and the bodies took {bodies} when this deployment last \
-                     armed whole. Lower `[engine] max_context`, raise `[engine.memory] \
-                     budget_device`, or free what else holds the device."
+                     armed whole. {}",
+                    shorter(self.voxels)
                 ))
             })?;
+        self.unheld = unheld;
         let held = programs.saturating_add(bodies);
         if let (Some(kv), Some(backing)) = (self.stated_kv, stated) {
             kv.admit(room, backing, self.chunks.map_unit())?;
@@ -968,12 +1324,13 @@ impl Pools {
                 ));
             }
             Err(_) => {
+                self.lacked = shortfall(need, activation.saturating_add(held), holds)
+                    .max(self.chunks.map_unit());
                 return Err(short(format!(
                     "the card does not hold this deployment: {resident}; under the load's \
                      allowance that leaves {room} bytes for the state pool, and one working set \
-                     at the declared context needs {need}. Lower `[engine] max_context`, raise \
-                     `[engine.memory] budget_device`, serve a quantized deployment of the \
-                     model, or free what else holds the device."
+                     at the declared context needs {need}. {}",
+                    shorter(self.voxels)
                 )));
             }
         };
@@ -989,18 +1346,29 @@ impl Pools {
             // part rounded apart would come a page short of a claim that
             // is exactly its growth.
             let have = growth_room(free, unbacked, held, page);
-            let growth = |chunks: u32| -> Result<u64> {
-                let boundary = if whole {
-                    self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
+            let growth = |chunks: u32| self.grows(chunks, placed, whole);
+            let fitted = most_grown(least, fitted, have, page, chunk, growth)?;
+            let lacks = (growth(fitted)?.saturating_sub(have)).saturating_mul(page);
+            if let Some(left) = yielded(asked, bodies, lacks) {
+                bodies = left;
+            } else {
+                // (past what the bodies still to arm could give)
+                self.lacked = if asked == MEASURING {
+                    lacks - bodies
                 } else {
-                    0
+                    lacks
                 };
-                Ok(self
-                    .chunks
-                    .growth_for(chunks, placed.then_some(self.contiguous))?
-                    .saturating_add(boundary))
-            };
-            most_grown(least, fitted, have, page, chunk, growth)?
+                return Err(short(format!(
+                    "the card does not hold this deployment: {resident}; one working set at the \
+                     declared context is {need} bytes of the state pool, and backing it beside a \
+                     fire's activation, in map units of {} bytes, takes {} bytes more of the card \
+                     than the load has left. {}",
+                    self.chunks.map_unit(),
+                    self.lacked,
+                    shorter(self.voxels),
+                )));
+            }
+            fitted
         } else {
             fitted
         };
@@ -1203,13 +1571,7 @@ impl Pools {
 
     #[must_use]
     pub fn state_slot_bytes(&self) -> u64 {
-        self.shapes
-            .iter()
-            .map(|shape| match *shape {
-                Shape::State { stride, dtype, .. } => stride * u64::from(elem_size(dtype)),
-                Shape::Kv { .. } => 0,
-            })
-            .sum::<u64>()
+        self.state_bytes
     }
 }
 
@@ -1243,6 +1605,124 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    /// A load whose kernels' workspaces came 3 GiB past the card lacks those
+    /// and its claim, not the claim alone.
+    #[test]
+    fn a_fit_lacks_what_was_laid_past_the_card_with_its_claim() {
+        let (holds, claim) = (9500 * MIB, 64 * MIB);
+        let lacks = |taken: u64| shortfall(claim, taken * MIB, holds) / MIB;
+        assert_eq!(lacks(12_572), 3072 + 64);
+        assert_eq!(lacks(9480), 44);
+        assert_eq!(lacks(4000), 0);
+    }
+
+    /// MOSS-TTS Realtime alone at 20 GiB: 6216 MiB past its weights, fires
+    /// and staged runs, a page of 16 tokens at 4 MiB. Its declared 32768
+    /// tokens are cut to what one sequence takes all of, and no body armed.
+    #[test]
+    fn a_declared_context_leaves_the_smallest_bodies_their_room() {
+        let (whole, live) = (2048, 6216 * MIB);
+        let seats = |live: u64| move |pages: u64, floor: u64| pages * 4 * MIB + floor <= live;
+        let cut = |floor| context_beside(1, whole, floor * MIB, seats(live));
+        assert_eq!(cut(0), Some((1554, true)));
+        assert_eq!(cut(200), Some((1504, true)));
+        // past half of the context, the context goes first
+        assert_eq!(cut(4000), Some((1554, false)));
+        // a card that seats the whole of it beside them cuts nothing
+        assert_eq!(context_beside(1, whole, 200 * MIB, seats(8400 * MIB)), None);
+        // one that seats nothing is refused by the fit, not here
+        assert_eq!(context_beside(1, whole, 200 * MIB, seats(MIB)), None);
+    }
+
+    /// A tower at 1700 MiB streams its experts: its bodies were held all 635
+    /// MiB past its claim and took 174, and a guest's three chunks were never
+    /// found in a pool of one. Priced, they leave the pool the rest.
+    #[test]
+    fn a_streamed_load_holds_its_bodies_their_price_and_no_more() {
+        let (chunk, claim, most) = (19_464_192, 80 * MIB, 300 * MIB);
+        let live = claim + 635 * MIB;
+        let (all, _) = holds(claim, live, MEASURING, 0).expect("held");
+        assert_eq!(all, 635 * MIB);
+        let held = priced(MEASURING, all, most);
+        assert!((live - claim - held) / chunk >= 3, "{held}");
+        assert_eq!(priced(MEASURING, 174 * MIB, most), 174 * MIB);
+        assert_eq!(priced(500 * MIB, 500 * MIB, most), 500 * MIB, "a record's");
+    }
+
+    /// A tower at 1500 MiB has 509 MiB for its pool and its bodies, under one
+    /// segment of 1024: stated whole it backed them all and was refused. Of a
+    /// room of 8 GiB no segment is more than an eighth.
+    #[test]
+    fn a_pool_of_less_than_a_segment_is_not_stated_whole() {
+        assert!(!states_whole(509 * MIB, 509 * MIB));
+        assert!(states_whole(1024 * MIB, 8192 * MIB));
+    }
+
+    /// A thinker at 26 GiB: its weights held leave 1769 MiB, where one
+    /// sequence at the context asked takes 2624. The claim is the weights'
+    /// alone there, so the bodies were offered it all and a sequence reached
+    /// 12672 tokens of 99680. Cut to where both sit, it keeps over half.
+    #[test]
+    fn a_declared_context_is_cut_to_sit_beside_the_weights_held() {
+        let (weights, whole, floor) = (17_712 * MIB, 6230, 300 * MIB);
+        let live = weights + 1769 * MIB;
+        let need = |pages: u64| pages * 2624 * MIB / whole;
+        let seats = |beside: bool| {
+            move |pages: u64, floor: u64| {
+                let need = need(pages);
+                let seated = Some(weights + 32 * MIB);
+                let claim = claim(need, weights, seated, live, 0, MEASURING);
+                live - claim >= floor && (claim >= need + weights || !beside)
+            }
+        };
+        assert_eq!(context_beside(1, whole, floor, seats(false)), None);
+        let (fits, beside) = context_beside(1, whole, floor, seats(true)).expect("a cut");
+        assert!(beside && fits > whole / 2, "{fits}");
+        assert!(need(fits) + weights + floor <= live);
+        assert!(need(fits + 1) + weights + floor > live);
+    }
+
+    /// A load told never to stream is refused by the key, with what its weights
+    /// lack, and one told nothing is not.
+    #[test]
+    fn a_load_told_to_hold_its_weights_says_what_they_lack() {
+        assert!(stays(true, 100 * MIB, 100 * MIB).is_ok());
+        assert!(stays(false, 168 * MIB, 100 * MIB).is_ok());
+        let why = stays(true, 168 * MIB, 100 * MIB).expect_err("refused");
+        let why = why.to_string();
+        assert!(why.contains("they lack 68 MiB"), "{why}");
+        assert!(why.contains("stream_weights = false"), "{why}");
+    }
+
+    /// GLM-5.3-Flash of ten layers on 37 GiB: 1053 chunks of weights in the
+    /// 31400 MiB past its weight tier. Laid with 3000 MiB of activation the
+    /// pool was left its working set alone, 6 chunks past the first, where the
+    /// weights stream through 9. What it lacked, given back, holds them.
+    #[test]
+    fn a_plan_that_loses_its_held_weights_says_what_holds_them() {
+        const CHUNK: u64 = 28_557_312;
+        const PAGE: u64 = 2 * MIB;
+        let (need, programs) = (7 * CHUNK, 96 * MIB);
+        let weights = weights_claim(7, 1053, CHUNK, PAGE);
+        let seated = Some(backed(1 + 1053 + 6, CHUNK, PAGE));
+        for bodies in [MEASURING, 512 * MIB] {
+            let lacks = |live| unheld(need, weights, seated, live, programs, bodies);
+            let claims = |live| claim(need, weights, seated, live, programs, bodies);
+            let live = (31_400 - 3000) * MIB;
+            assert_eq!(claims(live), need, "the working set alone");
+            let lacked = lacks(live);
+            assert!(lacked > 0 && lacked < 1000 * MIB, "{lacked}");
+            assert!(claims(live + lacked) >= weights, "held");
+            assert_eq!(claims(live + lacked - 1), need);
+            assert_eq!(lacks(live + lacked), 0);
+        }
+        assert_eq!(
+            unheld(need, 0, None, 0, programs, MEASURING),
+            0,
+            "none to hold"
+        );
+    }
+
     /// Two layers read through a window of 4096 tokens leave the voxel
     /// classes the same room at a context of 262144 as at 32768; counted
     /// whole, their rows would take all of it.
@@ -1253,7 +1733,11 @@ mod tests {
                 .trace(poem_ir::Platform::Cuda);
         let paging = |context| Paging::of(16, context, 4, 1).expect("the paging");
         let whole = least_sequence_bytes(&trace, paging(262_144)).expect("its rows");
-        let room = |context| voxel_room(&trace, paging(context), whole, 90).expect("the room");
+        let window = window_of(&trace).expect("its window");
+        let room = |context| {
+            let sequence = least_sequence_bytes(&trace, paging(context).held(window));
+            voxel_room(whole, 90, sequence.expect("its rows"))
+        };
         assert_eq!(room(262_144), whole / 100 * 90);
         assert_eq!(room(262_144), room(32_768));
     }
@@ -1403,5 +1887,53 @@ mod tests {
             need
         );
         assert_eq!(claim(need, weights, None, live, programs, MEASURING), need);
+    }
+
+    /// What the fit counts of a plan, one working set and its activation, is
+    /// no less than the pool backs to start on it: of 24 MiB chunks, wherever
+    /// the state's range ends and whichever unit it is mapped in, the units
+    /// either touches. A video model's fit under 20 GiB counted its set in
+    /// units of 26 MiB where the pool mapped 32, and was refused for 16 MiB.
+    #[test]
+    fn a_plan_is_counted_no_less_than_the_pool_backs_of_it() {
+        use crate::store::{most_backed, span_backed};
+        const MIB: u64 = 1 << 20;
+        let (chunk, units) = (24 * MIB, (24 * MIB, 32 * MIB));
+        for (set, act) in [(123, 131), (123, 139), (3, 1)] {
+            let counted =
+                most_backed(set * chunk, units) + span_backed(act * chunk - MIB, chunk, units);
+            for unit in (24..=32).step_by(2).map(|unit| unit * MIB) {
+                for total in set..set + 64 {
+                    let state = (set * chunk).div_ceil(unit);
+                    let (from, to) = (total * chunk / unit, ((total + act) * chunk).div_ceil(unit));
+                    let backed = (state + (to - from.max(state))) * unit;
+                    assert!(backed <= counted, "{unit} {total}: {backed} of {counted}");
+                }
+            }
+        }
+        assert_eq!(super::backed(123, chunk, 30 * MIB), 2970 * MIB);
+        assert!(most_backed(123 * chunk, units) >= 2976 * MIB);
+    }
+
+    /// A video model's load under 20 GiB on an L40S: 182 chunks of 24 MiB lie
+    /// under its activation of 126, so the arena's prefix is backed from the
+    /// middle of a 32 MiB unit, 16 MiB of it none of the span's. The bodies,
+    /// held all the card had past the claim, left backing it those 16 short,
+    /// and the load was refused with 150 to spare: they give them. Bodies
+    /// measured, or a card with less than that, do not.
+    #[test]
+    fn bodies_still_to_arm_give_what_backing_the_claim_takes_past_it() {
+        const MIB: u64 = 1 << 20;
+        let (chunk, unit) = (24 * MIB, 32 * MIB);
+        let lacks = 182 * chunk % unit;
+        assert_eq!(lacks, 16 * MIB);
+        let claim = super::backed(123, chunk, unit);
+        let live = 6150 * MIB - 126 * chunk;
+        let (bodies, _) = holds(claim, live, MEASURING, 0).expect("held");
+        assert_eq!(bodies, 150 * MIB);
+        assert_eq!(yielded(MEASURING, bodies, lacks), Some(134 * MIB));
+        assert_eq!(yielded(MEASURING, 8 * MIB, lacks), None);
+        assert_eq!(yielded(512 * MIB, 512 * MIB, lacks), None);
+        assert_eq!(yielded(512 * MIB, 512 * MIB, 0), Some(512 * MIB));
     }
 }

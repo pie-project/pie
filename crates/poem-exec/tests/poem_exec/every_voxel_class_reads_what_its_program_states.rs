@@ -1,21 +1,87 @@
-use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, VoxelLadder, compile_axes};
-use poem_exec::feeds::{VoxelNeed, voxel_needs};
+use std::collections::BTreeSet;
 
-/// Each voxel class of `name` by its input, with what a fire of it reads.
-fn needs(name: &str) -> Vec<(String, Option<VoxelNeed>)> {
-    let trace = (poem_compiler::catalog::deployment(name).cloned())
+use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, VoxelLadder, compile_axes};
+use poem_exec::feeds::{ClassNeed, VoxelNeed, voxel_needs};
+use poem_ir::{Def, Fact, Guard, InputAxis, Operands, RowCount, RuntimeInput, Trace};
+
+/// The trace of the deployment `name`.
+fn traced(name: &str) -> Trace {
+    (poem_compiler::catalog::deployment(name).cloned())
         .or_else(|| poem_compiler::catalog::parse(name))
         .unwrap_or_else(|| panic!("no program serves `{name}`"))
-        .trace(poem_ir::Platform::Cuda);
+        .trace(poem_ir::Platform::Cuda)
+}
+
+/// What a fire of each voxel class of `trace` reads.
+fn classes(trace: &Trace) -> Vec<ClassNeed> {
     let budgets = Budgets::of(Budget::new(4, 4096))
         .with_patches(PatchLadder::new(4096, 4))
         .with_voxels(VoxelLadder::new(65536, 4));
-    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
-        .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
-    voxel_needs(&trace, &compiled)
-        .into_iter()
+    let compiled = compile_axes(trace, &budgets, &DeviceProfile::default())
+        .unwrap_or_else(|why| panic!("`{}` bakes: {why}", trace.name));
+    voxel_needs(trace, &compiled)
+}
+
+/// `trace`, its voxel input `name` of the lanes that read `reading` stating
+/// `pass` of the largest it states: what a load writes where the model's
+/// driver asks a tile or a run of it.
+pub fn asked(
+    mut trace: Trace,
+    [reading, name]: [&str; 2],
+    pass: impl Fn(u32) -> RowCount,
+) -> Trace {
+    let on = (trace.facts.table.iter())
+        .position(|fact| {
+            matches!(fact, Fact::Switch { name, value } if name == "reading" && value == reading)
+        })
+        .unwrap_or_else(|| panic!("`{}` has a reading `{reading}`", trace.name));
+    let on = Guard::Fact(u8::try_from(on).expect("a fact's bit"));
+    let mut values = Vec::new();
+    for node in trace.nodes.iter().filter(|node| node.guard.implies(&on)) {
+        node.op.inputs(&mut values);
+    }
+    let read: BTreeSet<u32> = (values.into_iter())
+        .filter_map(|value| match trace.values[value.0 as usize].def {
+            Def::Input(RuntimeInput::Guest {
+                id,
+                axis: InputAxis::Voxel,
+                ..
+            }) => Some(id),
+            _ => None,
+        })
+        .filter(|&id| trace.inputs[id as usize].name == name)
+        .collect();
+    assert!(
+        !read.is_empty(),
+        "`{}` reads `{name}` in `{reading}`",
+        trace.name
+    );
+    for id in read {
+        let input = &mut trace.inputs[id as usize];
+        let most = input.rows.and_then(RowCount::most);
+        input.rows = Some(pass(most.expect("it states its largest")));
+    }
+    trace
+}
+
+/// A model's decode, and its encode, by its reading and what it reads.
+pub const DECODE: [&str; 2] = ["vae.decode", "latents"];
+const ENCODE: [&str; 2] = ["vae.encode", "pixels"];
+
+/// A tile of `tile` voxels, of an input's largest ([`asked`]).
+pub fn tile(tile: u32) -> impl Fn(u32) -> RowCount {
+    move |most| RowCount::Tiled { most, tile }
+}
+
+/// Each voxel class of `trace` by its input, with what a fire of it reads.
+fn needs_of(trace: &Trace) -> Vec<(String, Option<VoxelNeed>)> {
+    (classes(trace).into_iter())
         .map(|class| (class.input, class.need))
         .collect()
+}
+
+fn needs(name: &str) -> Vec<(String, Option<VoxelNeed>)> {
+    needs_of(&traced(name))
 }
 
 /// A video model's decode reads the latents its denoiser's patches are, at
@@ -57,8 +123,7 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
 
 /// A model whose voxel inputs state the most a lane reads (`most(n)`) reads
 /// that many a lane, its encode as many pixels as the decode makes; its
-/// denoiser, whose guided pair is one pass that is never cut (`lanes = 2`),
-/// a fire of both.
+/// denoiser, of a token row a latent, as many as a fire has tokens.
 #[test]
 fn a_stated_most_is_what_a_lane_reads() {
     let sdxl = needs("sdxl-bf16-kv-bf16");
@@ -70,7 +135,7 @@ fn a_stated_most_is_what_a_lane_reads() {
         .filter(|(input, _)| input == "latents")
         .map(|(_, need)| need.unwrap().voxels(4096, 1))
         .collect();
-    assert_eq!(latents, [2 * 16384, 16384], "{sdxl:?}");
+    assert_eq!(latents, [4096, 16384], "{sdxl:?}");
     let pixels: Vec<u64> = (sdxl.iter())
         .filter(|(input, _)| input == "pixels")
         .map(|(_, need)| need.unwrap().voxels(4096, 1))
@@ -110,18 +175,20 @@ fn a_picture_vae_reads_its_largest_picture() {
     }
 }
 
-/// A model whose meta states its release's tiled decode reads a picture or
-/// a frame past what one fire seats a tile a fire: its decode states the
-/// tile, in latents, whatever a fire's tokens, beside the whole it reads.
+/// A decode asked for its release's tile reads a picture or a frame past what
+/// one fire seats a tile a fire: that tile, in latents, whatever a fire's
+/// tokens, beside the whole it reads.
 #[test]
-fn a_tiled_decode_states_its_tile() {
-    for (name, tile) in [
+fn a_tiled_decode_reads_the_tile_asked_of_it() {
+    for (name, side) in [
         ("qwen_image-bf16-kv-bf16", 16 * 16),
         ("krea2-bf16-kv-bf16", 32 * 32),
         ("z_image-bf16-kv-bf16", 128 * 128),
         ("wan2-bf16-kv-bf16", 32 * 32),
+        // (a run of 7 latent frames of a 256-pixel tile, 16 pixels a latent)
+        ("minimax_h3-bf16-kv-bf16", 7 * 16 * 16),
     ] {
-        let classes = needs(name);
+        let classes = needs_of(&asked(traced(name), DECODE, tile(side)));
         let tiles: Vec<u64> = (classes.iter())
             .filter_map(|(input, need)| match need {
                 Some(VoxelNeed::Tiled { tile, .. }) if input == "latents" => Some(*tile),
@@ -129,58 +196,10 @@ fn a_tiled_decode_states_its_tile() {
             })
             .collect();
         assert!(
-            !tiles.is_empty() && tiles.iter().all(|&t| t == tile),
-            "{name}: its decode reads {tile}-latent tiles: {classes:?}"
+            !tiles.is_empty() && tiles.iter().all(|&t| t == u64::from(side)),
+            "{name}: its decode reads {side}-latent tiles: {classes:?}"
         );
     }
-}
-
-/// The voxel inputs `trace` reads that state no rows a lane: neither a
-/// bound nor `unbounded()`, by name.
-fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
-    let mut silent: Vec<String> = (trace.values.iter())
-        .filter_map(|decl| match decl.def {
-            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
-                id,
-                axis: poem_ir::InputAxis::Voxel,
-                ..
-            }) => trace.inputs.get(id as usize),
-            _ => None,
-        })
-        .filter(|input| input.rows.is_none())
-        .map(|input| input.name.clone())
-        .collect();
-    silent.sort();
-    silent.dedup();
-    silent
-}
-
-/// Families whose programs still read a voxel input stating nothing: each
-/// branch stating one takes it off. A family not listed reads none, and a
-/// listed one still does.
-const SILENT: &[&str] = &["flux3", "minimax_h3"];
-
-/// Every voxel input a program reads states the most a lane reads of it,
-/// or that its release states none (`rows = unbounded()`): none is bound
-/// by another input's statement of its name. Those families that state
-/// nothing yet are listed, exactly.
-#[test]
-fn every_voxel_input_states_its_bound_or_none() {
-    let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-    let silent: Vec<(String, Vec<String>)> =
-        poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
-            (family(&row.name).to_string(), silent_voxel_inputs(trace))
-        })
-        .into_iter()
-        .filter(|(_, inputs)| !inputs.is_empty())
-        .collect();
-    let families: Vec<&str> = silent.iter().map(|(stem, _)| stem.as_str()).collect();
-    assert_eq!(families, SILENT, "voxel inputs stating nothing: {silent:?}");
-}
-
-/// The family a deployment's name spells (`wan2` of `wan2(size=...)-bf16-kv-bf16`).
-fn family(name: &str) -> &str {
-    name.split(['(', '-']).next().unwrap_or(name)
 }
 
 /// The voxel inputs a program reads by one name under different
@@ -211,19 +230,22 @@ fn shared_names(trace: &poem_ir::Trace) -> Vec<String> {
 
 /// A class reads each input by the input as stated (its id), never another
 /// of its name: one reading an input stating its bound reads that bound,
-/// and one reading an input whose release states none (`unbounded()`)
+/// and one reading an input that states none
 /// takes no bound of a same-named input another reading states (Wan2's
 /// denoiser took its decode's frame); one attending patches is read a
 /// token at a time, whatever most its input states. Every family reading
-/// one name under different statements is checked, and those this states
-/// every input of read none stating nothing.
+/// one name under different statements is checked.
 #[test]
 fn a_class_reads_no_bound_through_another_inputs_name() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-    // (flux2 states its denoiser's and its decode's `latents` alike, so it
-    // shares no name under different statements; its classes are still read,
-    // as a release's other size and sdxl's)
-    let also = ["sdxl-bf16-kv-bf16", "flux2-bf16-kv-bf16"];
+    // (flux2 and flux3 state their denoiser's and their decode's `latents`
+    // alike, so they share no name under different statements; their classes
+    // are still read, as a release's other size and sdxl's)
+    let also = [
+        "sdxl-bf16-kv-bf16",
+        "flux2-bf16-kv-bf16",
+        "flux3-bf16-kv-bf16",
+    ];
     let sizes = ["wan2(size=t2v_a14b)-bf16-kv-bf16"];
     let check = |row: &poem_compiler::catalog::Deployment, trace: &poem_ir::Trace| {
         let shared = !shared_names(trace).is_empty();
@@ -241,19 +263,19 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
         poem_ir::Platform::Cuda,
         |row, trace| check(row, &trace),
     ));
-    // (the picture and video families: a release's every size, and one
-    // reading a guided pair whole)
-    for name in [
-        "qwen_image-bf16-kv-bf16",
-        "krea2-bf16-kv-bf16",
-        "z_image-bf16-kv-bf16",
-        "flux3-bf16-kv-bf16",
-        "wan2-bf16-kv-bf16",
+    // (the picture and video families, a tile asked of their decode alone)
+    for (name, side) in [
+        ("qwen_image-bf16-kv-bf16", 16 * 16),
+        ("krea2-bf16-kv-bf16", 32 * 32),
+        ("z_image-bf16-kv-bf16", 128 * 128),
+        ("wan2-bf16-kv-bf16", 32 * 32),
     ] {
+        let trace = asked(traced(name), DECODE, tile(side));
         assert!(
-            checked.iter().any(|(n, shared, _)| n == name && *shared),
-            "{name} reads one name under different statements"
+            shared_names(&trace).contains(&"latents".to_string()),
+            "{name} reads `latents` under different statements"
         );
+        checked.push((name.to_string(), true, Some(misread(name, &trace))));
     }
     let misread: Vec<String> = (checked.into_iter())
         .filter_map(|(_, _, found)| found)
@@ -262,16 +284,9 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
     assert!(misread.is_empty(), "{misread:#?}");
 }
 
-/// Each class of `name` that reads a bound its inputs do not state, or an
-/// input stating nothing where its family is not [`SILENT`], by name.
+/// Each class of `name` that reads a bound its inputs do not state, by name.
 fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
     let mut found = Vec::new();
-    if !SILENT.contains(&family(name)) {
-        let silent = silent_voxel_inputs(trace);
-        if !silent.is_empty() {
-            found.push(format!("{name}: its voxel inputs {silent:?} state nothing"));
-        }
-    }
     let budgets = Budgets::of(Budget::new(4, 4096))
         .with_patches(PatchLadder::new(4096, 4))
         .with_voxels(VoxelLadder::new(65536, 4));
@@ -294,13 +309,10 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         match class.need {
             Some(VoxelNeed::PerToken(..)) | None => {}
             Some(VoxelNeed::PerLane(n, _)) => {
-                // (an exact count, that many times over its lanes)
                 if !class.read.iter().any(|&id| {
                     let input = &trace.inputs[id as usize];
                     let stated = match input.rows {
-                        Some(poem_ir::RowCount::Exact(rows)) => {
-                            Some(rows * input.lanes.unwrap_or(1))
-                        }
+                        Some(poem_ir::RowCount::Exact(rows)) => Some(rows),
                         rows => rows.and_then(poem_ir::RowCount::most),
                     };
                     stated.is_some_and(|most| n % u64::from(most) == 0)
@@ -327,13 +339,44 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
     found
 }
 
+/// MiniMax H3's decode reads, a lane, the latents of the largest clip its
+/// release generates, 15 s (345 frames, 102 latent frames) on its 768x1344
+/// canvas of 48x84 latents, a run of one tile a fire; its denoiser, which
+/// attends their patches (and its frames'), reads them a token at a time, 2x2 a patch.
+#[test]
+fn a_clip_decode_reads_its_largest_clip_a_run_a_fire() {
+    let classes = needs_of(&asked(
+        traced("minimax_h3-bf16-kv-bf16"),
+        DECODE,
+        tile(7 * 16 * 16),
+    ));
+    let of = |input: &str| -> Vec<VoxelNeed> {
+        (classes.iter())
+            .filter(|(at, _)| at == input)
+            .filter_map(|(_, need)| *need)
+            .collect()
+    };
+    let latents = of("latents");
+    assert!(
+        latents.contains(&VoxelNeed::Tiled {
+            most: 102 * 48 * 84,
+            tile: 7 * 16 * 16,
+        }),
+        "{classes:?}"
+    );
+    assert!(latents.contains(&VoxelNeed::PerToken(4, 1)), "{classes:?}");
+}
+
 /// A clip model's VAE reads, a lane, the latents and pixels of the largest
-/// clip its release documents, a run of its maker's at a time, whatever a
+/// clip its release documents, the run asked of it at a time, whatever a
 /// fire's tokens: hunyuan_video's decode a run of 17 latent frames of 32x32,
 /// its encode one of 65 frames of 256x256.
 #[test]
 fn a_clip_vae_reads_its_largest_clip() {
-    let classes = needs("hunyuan_video-bf16-kv-bf16");
+    let run = |most| move |of| RowCount::Sized { most, of: Some(of) };
+    let trace = traced("hunyuan_video-bf16-kv-bf16");
+    let trace = asked(trace, DECODE, run(17 * 32 * 32));
+    let classes = needs_of(&asked(trace, ENCODE, run(65 * 256 * 256)));
     let read = |input: &str, tokens| -> Vec<(u64, Option<u64>)> {
         (classes.iter())
             .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(..))))
@@ -355,4 +398,17 @@ fn a_clip_vae_reads_its_largest_clip() {
             "{classes:?}"
         );
     }
+}
+
+/// An input whose program states nothing of it and token rows make, a
+/// lane's in one fire, is that fire's tokens: depth_anything2's head reads
+/// the features its backbone makes of a picture's patches.
+#[test]
+fn what_whole_token_rows_make_is_read_a_voxel_a_token() {
+    let classes = needs("depth_anything2-bf16-kv-bf16");
+    let head = classes.iter().find(|(input, _)| input == "features");
+    assert_eq!(
+        head.map(|(_, need)| *need),
+        Some(Some(VoxelNeed::PerToken(1, 1)))
+    );
 }

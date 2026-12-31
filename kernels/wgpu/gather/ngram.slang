@@ -15,6 +15,8 @@
 // the extended rows), its own rows hashed into the CSR's rows of
 // `ngram_ids`, and the window kept as of row `commit[lane0 + r]` (left as it
 // was when that is zero; no slot when `slots[lane0 + r] < 0`).
+// `PIE_MAP` (with any): each id of a cut window is read through the i64 table
+// `map` before it is hashed; the state keeps the ids as they came.
 
 #define MAX_NGRAM 4
 #define MAX_HEADS 32
@@ -25,7 +27,7 @@
 [[vk::binding(1)]] StructuredBuffer<uint> slots;
 [[vk::binding(2)]] StructuredBuffer<uint> hash;
 [[vk::binding(3)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 4
+#define NGRAM_BOUND 4
 #elif defined(PIE_COMMITTED)
 [[vk::binding(1)]] StructuredBuffer<int> indptr;
 [[vk::binding(2)]] StructuredBuffer<int> replay;
@@ -33,15 +35,21 @@
 [[vk::binding(4)]] StructuredBuffer<int> slots;
 [[vk::binding(5)]] StructuredBuffer<uint> hash;
 [[vk::binding(6)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 7
+#define NGRAM_BOUND 7
 #elif defined(PIE_CHUNKED)
 [[vk::binding(1)]] StructuredBuffer<int> indptr;
 [[vk::binding(2)]] StructuredBuffer<uint> slots;
 [[vk::binding(3)]] StructuredBuffer<uint> hash;
 [[vk::binding(4)]] RWStructuredBuffer<int> ngram_ids;
-#define NGRAM_SEGMENTS_AT 5
+#define NGRAM_BOUND 5
 #else
 #error "gather/ngram.slang: no kernel selected"
+#endif
+#if defined(PIE_MAP)
+[[vk::binding(NGRAM_BOUND)]] StructuredBuffer<uint> map;
+#define NGRAM_SEGMENTS_AT (NGRAM_BOUND + 1)
+#else
+#define NGRAM_SEGMENTS_AT NGRAM_BOUND
 #endif
 // The id windows, in the chunk pool's segments (`prim/pool.slang`).
 PIE_POOL_SEGMENTS(RWStructuredBuffer, int, NGRAM_SEGMENTS_AT)
@@ -63,10 +71,11 @@ struct Params {
     int eos;
     int lanes;
 #if !defined(PIE_COMMITTED)
-    // The row of the bound slot table the window's row 0 is: the table is
-    // the fire's whole, the ids and rows the window's own.
+    // The row of the bound slot table the window's row 0 is.
     uint row0;
 #endif
+    // The window's first row in the bound rows (the fire's whole).
+    uint first;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(int, params.seg_words)
@@ -97,6 +106,11 @@ void mask_window(inout int window[MAX_NGRAM]) {
 
 // Hash `window` into row `row` of the ids.
 void hash_row(int window[MAX_NGRAM], uint row) {
+#if defined(PIE_MAP)
+    for (int p = 0; p < params.ngram; p++) {
+        window[p] = int(map[2u * uint(window[p])]);
+    }
+#endif
     for (int order = 2; order <= params.ngram; order++) {
         U64 mixed = u64_mul(u64_from_i32(window[0]), hash_at(0u));
         for (int p = 1; p < order; p++) {
@@ -107,7 +121,7 @@ void hash_row(int window[MAX_NGRAM], uint row) {
             int head = base + k;
             U64 prime = hash_at(uint(params.ngram + head));
             U64 offset = hash_at(uint(params.ngram + params.heads + head));
-            ngram_ids[row * uint(params.heads) + uint(head)] = int(u64_add(u64_mod(mixed, prime), offset).lo);
+            ngram_ids[(PIE_FIRE(first) + row) * uint(params.heads) + uint(head)] = int(u64_add(u64_mod(mixed, prime), offset).lo);
         }
     }
 }
@@ -123,7 +137,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #if defined(PIE_UPDATE)
     uint slab = pie_piece_unit(PIE_FIRE(row0) + r, 0u) * params.slot_stride;
     int window[MAX_NGRAM] = { 0, 0, 0, 0 };
-    int fresh = ids[r];
+    int fresh = ids[PIE_FIRE(first) + r];
     window[0] = fresh;
     for (int p = 1; p <= span; p++) {
         window[p] = cell(state[slab + uint(span - p)]);
@@ -173,12 +187,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (rows <= 0) {
         return;
     }
+    uint own = PIE_FIRE(first) + uint(begin);
     uint slab = pie_piece_unit(PIE_FIRE(row0) + uint(begin), 0u) * params.slot_stride;
     for (int t = 0; t < rows; t++) {
         int window[MAX_NGRAM] = { 0, 0, 0, 0 };
-        window[0] = ids[uint(begin + t)];
+        window[0] = ids[own + uint(t)];
         for (int p = 1; p <= span; p++) {
-            window[p] = t >= p ? ids[uint(begin + t - p)] : cell(state[slab + uint(span - (p - t))]);
+            window[p] = t >= p ? ids[own + uint(t - p)] : cell(state[slab + uint(span - (p - t))]);
         }
         mask_window(window);
         hash_row(window, uint(begin + t));
@@ -186,7 +201,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     int next[MAX_NGRAM] = { 0, 0, 0, 0 };
     for (int p = 0; p < span; p++) {
         int src = rows - span + p;
-        next[p] = src >= 0 ? ids[uint(begin + src)] + 1 : state[slab + uint(p + rows)];
+        next[p] = src >= 0 ? ids[own + uint(src)] + 1 : state[slab + uint(p + rows)];
     }
     for (int p = 0; p < span; p++) {
         state[slab + uint(p)] = next[p];
@@ -197,3 +212,6 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_ngram_update PIE_UPDATE=1 PIE_GROUP_X=64
 // pie:instantiate gather_ngram_chunked PIE_CHUNKED=1 PIE_GROUP_X=64
 // pie:instantiate gather_ngram_committed PIE_COMMITTED=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_update_mapped PIE_UPDATE=1 PIE_MAP=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_chunked_mapped PIE_CHUNKED=1 PIE_MAP=1 PIE_GROUP_X=64
+// pie:instantiate gather_ngram_committed_mapped PIE_COMMITTED=1 PIE_MAP=1 PIE_GROUP_X=64

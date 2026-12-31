@@ -9,9 +9,12 @@
 // (but for 0x80, fnuz's NaN and OCP's −0, and 0x7f / 0xff, OCP's NaNs). The
 // writer stores fnuz(x / 2) saturated to OCP's 448, so −0 lands as 0x00 and
 // no NaN is made; a reader converts in registers to bf16 of half the value
-// and folds `kE4m3Unit` into its scales.
+// and folds `kE4m3Unit` into its scales. gfx90a has no converters: the same
+// codes and halves in software.
 
 #include "prim/device.hip"
+#include "include/window.h"
+#include "prim/e4m3.hip"
 #include "prim/mfma.hip"
 
 namespace pie::attn {
@@ -31,19 +34,37 @@ constexpr float kE4m3Unit = 2.f;
 
 // Four values as OCP e4m3fn codes, round to nearest even, saturated.
 __device__ __forceinline__ u32 e4m3x4(float a, float b, float c, float d) {
+#if defined(__gfx90a__)
+    return u32{e4m3fn_code(a)} | u32{e4m3fn_code(b)} << 8 | u32{e4m3fn_code(c)} << 16 | u32{e4m3fn_code(d)} << 24;
+#else
     auto half = [](float x) { return fminf(fmaxf(x * 0.5f, -224.f), 224.f); };
     const u32 lo = __builtin_amdgcn_cvt_pk_fp8_f32(half(a), half(b), 0, false);
     return __builtin_amdgcn_cvt_pk_fp8_f32(half(c), half(d), lo, true);
+#endif
 }
 
 // Four e4m3fn codes as bf16 of half their value (exact: bf16 holds e4m3).
 __device__ __forceinline__ mfma_ab e4m3x4_bf16(u32 w) {
+#if defined(__gfx90a__)
+    const u32 a = e4m3fn_half_bf16(w & 0xffu) | e4m3fn_half_bf16((w >> 8) & 0xffu) << 16;
+    const u32 b = e4m3fn_half_bf16((w >> 16) & 0xffu) | e4m3fn_half_bf16(w >> 24) << 16;
+#else
     const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
     const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
     constexpr u32 kHighs = 0x07060302u;  // the high halves of two f32
     const u32 a = __builtin_amdgcn_perm(__float_as_uint(lo[1]), __float_as_uint(lo[0]), kHighs);
     const u32 b = __builtin_amdgcn_perm(__float_as_uint(hi[1]), __float_as_uint(hi[0]), kHighs);
+#endif
     return __builtin_bit_cast(mfma_ab, (u64{b} << 32) | a);
+}
+
+// Half the value of the code in `w`'s low byte.
+__device__ __forceinline__ float e4m3_half(u32 w) {
+#if defined(__gfx90a__)
+    return __uint_as_float(e4m3fn_half_bf16(w & 0xffu) << 16);
+#else
+    return __builtin_amdgcn_cvt_f32_fp8(w, 0);
+#endif
 }
 
 __device__ __forceinline__ mfma_ab2 e4m3x8_bf16(u64 w) {
@@ -88,8 +109,8 @@ struct Kv<true> {
     __device__ static Raw4 raw4(const bf16* base, long long at) { return *reinterpret_cast<const Raw4*>(bytes(base) + at); }
     __device__ static Pack8<bf16> wide(Raw r) { return __builtin_bit_cast(Pack8<bf16>, e4m3x8_bf16(r)); }
     __device__ static mfma_ab2 ab2(Raw r) { return e4m3x8_bf16(r); }
-    __device__ static float f(Raw4 r, int c) { return __builtin_amdgcn_cvt_f32_fp8(r >> (8 * c), 0); }
-    __device__ static float one(const bf16* base, long long at) { return __builtin_amdgcn_cvt_f32_fp8(bytes(base)[at], 0); }
+    __device__ static float f(Raw4 r, int c) { return e4m3_half(r >> (8 * c)); }
+    __device__ static float one(const bf16* base, long long at) { return e4m3_half(bytes(base)[at]); }
     __device__ static int col(int st, int quad) { return 64 * (st >> 1) + 16 * quad + 8 * (st & 1); }
     template <int N>
     __device__ static void keys(const bf16* base, long long row, int quad, int st0, Raw (&out)[N]) {
@@ -110,15 +131,13 @@ struct Kv<true> {
 // `row_valid` marks dead, is skipped. One block per token row; 8 elements a
 // thread when d allows.
 template <bool HND, bool FP8>
-__global__ void kv_append_explicit(const bf16* __restrict__ k, const bf16* __restrict__ v,
-                                   bf16* __restrict__ k_pages, bf16* __restrict__ v_pages,
-                                   const u32* __restrict__ w_page, const u32* __restrict__ w_off,
-                                   const u8* __restrict__ row_valid, int B, int page_size,
-                                   int h_kv, int d, long long k_stride, long long v_stride,
-                                   const u32* __restrict__ win) {
-    const Window window{win};
-    if (static_cast<int>(blockIdx.x) >= B || !window.live(blockIdx.x)) return;
-    const long long b = window.plane(blockIdx.x);
+__device__ __forceinline__ void kv_append_explicit_rows(
+    Live live, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ k_pages,
+    bf16* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+    const u8* __restrict__ row_valid, int B, int page_size, int h_kv, int d, long long k_stride,
+    long long v_stride) {
+    if (static_cast<int>(blockIdx.x) >= B || live.past<long long>(blockIdx.x)) return;
+    const long long b = blockIdx.x;
     if (row_valid != nullptr && row_valid[b] == 0) return;
     const long long page = w_page[b];
     const int slot = static_cast<int>(w_off[b]);
@@ -164,6 +183,18 @@ __global__ void kv_append_explicit(const bf16* __restrict__ k, const bf16* __res
         k_pages[kv_at<HND>(page, slot, i / d, i % d, page_size, h_kv, d, k_stride)] = ks[i];
         v_pages[kv_at<HND>(page, slot, i / d, i % d, page_size, h_kv, d, v_stride)] = vs[i];
     }
+}
+
+template <bool HND, bool FP8>
+__global__ void kv_append_explicit(
+        const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ k_pages,
+        bf16* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, int B, int page_size, int h_kv, int d, long long k_stride,
+        long long v_stride, FireWindow win) {
+    windowed<&kv_append_explicit_rows<HND, FP8>>(
+        win, by_rows(k, 1ull * h_kv * d), by_rows(v, 1ull * h_kv * d), k_pages, v_pages,
+        by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), B, page_size, h_kv, d,
+        k_stride, v_stride);
 }
 
 }  // namespace pie::attn

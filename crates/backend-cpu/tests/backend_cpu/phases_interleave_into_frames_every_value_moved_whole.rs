@@ -13,7 +13,7 @@ const T: usize = 7;
 
 fn program(n: usize, dt: &str) -> String {
     let phases: Vec<String> = (0..n)
-        .map(|j| format!("arm.input(\"p{j}\", dtype.{dt}, \"voxel\", {CH}, rows = most(64))"))
+        .map(|j| format!("arm.input(\"p{j}\", \"voxel\", {CH}, dtype.{dt}, rows = most(64))"))
         .collect();
     format!(
         r#"load("./lib/bigvgan.poem", "interleaved")

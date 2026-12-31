@@ -1,0 +1,94 @@
+# How the parts speech models share (`models/lib/speech.poem`) are read off
+# Transformers' safetensors, each under the prefix its release keeps it at.
+
+load("./codec.poem", "mapped", "read_expr", "read_wb")
+load("./qwen3.poem", "read_qwen3_stack")
+
+def _under(prefix, rows):
+    return [(prefix + names, path) for names, path in rows]
+
+def _conv(b, cv, stem):
+    name = stem + ".weight"
+    read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
+    b.read(cv.bias, stem + ".bias")
+
+def read_whisper_encoder(b, conv, encoder, prefix):
+    """Whisper's stem and encoder (`mel_stem`, `whisper_encoder`)."""
+    _conv(b, conv.conv1, prefix + "conv1")
+    _conv(b, conv.conv2, prefix + "conv2")
+    b.read(encoder.pos_embed, prefix + "embed_positions.weight")
+    for l, layer in enumerate(encoder.layers):
+        p = lambda leaf: "{}layers.{}.{}".format(prefix, l, leaf)
+        read_wb(b, layer.ln1, p("self_attn_layer_norm"))
+        read_wb(b, layer.q, p("self_attn.q_proj"))
+        b.read(layer.k, p("self_attn.k_proj.weight"))
+        read_wb(b, layer.v, p("self_attn.v_proj"))
+        read_wb(b, layer.out, p("self_attn.out_proj"))
+        read_wb(b, layer.ln2, p("final_layer_norm"))
+        read_wb(b, layer.fc1, p("fc1"))
+        read_wb(b, layer.fc2, p("fc2"))
+    read_wb(b, encoder.final_norm, prefix + "layer_norm")
+
+_LAYER_ROWS = [
+    ("layers.{l}.self_attn_layer_norm.weight", "layers.{l}.attn_norm.w"),
+    ("layers.{l}.self_attn_layer_norm.bias", "layers.{l}.attn_norm.bias"),
+    ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q.w"),
+    ("layers.{l}.self_attn.q_proj.bias", "layers.{l}.q.bias"),
+    ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v.w"),
+    ("layers.{l}.self_attn.v_proj.bias", "layers.{l}.v.bias"),
+    ("layers.{l}.self_attn.out_proj.bias", "layers.{l}.out_bias"),
+    ("layers.{l}.final_layer_norm.weight", "layers.{l}.mlp_norm.w"),
+    ("layers.{l}.final_layer_norm.bias", "layers.{l}.mlp_norm.bias"),
+    ("layers.{l}.fc1.weight", "layers.{l}.fc1.w"),
+    ("layers.{l}.fc1.bias", "layers.{l}.fc1.bias"),
+    ("layers.{l}.fc2.weight", "layers.{l}.fc2.w"),
+    ("layers.{l}.fc2.bias", "layers.{l}.fc2.bias"),
+]
+
+_POST_ROWS = [
+    ("ln_post.weight", "norm_out.w"),
+    ("ln_post.bias", "norm_out.bias"),
+    ("proj1.weight", "proj1.w"),
+    ("proj1.bias", "proj1.bias"),
+    ("proj2.weight", "proj2.w"),
+    ("proj2.bias", "proj2.bias"),
+]
+
+def read_tower_layers(b, encoder, c, prefix, k_bias = True):
+    """The layers of an encoder of windows (`tower_layer`), each head's
+    output projection its columns of the release's one."""
+    keys = "layers.{l}.self_attn.k_proj."
+    if k_bias:
+        k = [(keys + "weight", "layers.{l}.k.w"), (keys + "bias", "layers.{l}.k.bias")]
+    else:
+        k = [(keys + "weight", "layers.{l}.k")]
+    mapped(b, encoder, _under(prefix, _LAYER_ROWS + k))
+    hd = c.audio_width // c.audio_heads
+    for l, w in enumerate(encoder.layers):
+        out = prefix + "layers.{}.self_attn.out_proj.weight".format(l)
+        for h, part in enumerate(w.out):
+            read_expr(b, part, out, lambda: src(out).slice(1, h * hd, hd))
+
+def read_convolver(b, conv, stems):
+    """The strided convolutions (`audio_convolver`), `stems` their names."""
+    for cv, stem in zip([conv.conv1, conv.conv2, conv.conv3], stems):
+        _conv(b, cv, stem)
+
+def read_audio_tower(b, audio, c, prefix):
+    """The convolutions and windowed encoder of `audio_tower`."""
+    read_convolver(b, audio.conv, [prefix + "conv2d{}".format(i) for i in [1, 2, 3]])
+    b.read(audio.conv.conv_out, prefix + "conv_out.weight")
+    mapped(b, audio.encoder, _under(prefix, _POST_ROWS))
+    read_tower_layers(b, audio.encoder, c, prefix)
+
+def read_thinker(b, text, prefix, head = "lm_head.weight"):
+    """The Qwen3 of `thinker`, its head at `head` where it has its own."""
+    b.read(text.embed, prefix + "embed_tokens.weight")
+    read_qwen3_stack(b, text, prefix)
+    if text.head != None:
+        b.read(text.head, head)
+
+def read_gated(b, mlp, stem):
+    """A gated MLP under `stem`."""
+    for w, leaf in [(mlp.gate, "gate_proj"), (mlp.up, "up_proj"), (mlp.down, "down_proj")]:
+        b.read(w, "{}.{}.weight".format(stem, leaf))

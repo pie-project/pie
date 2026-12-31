@@ -65,6 +65,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, n, hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
         )
     });
     close(&gpu.down(y, n * hidden), &want, "embed");
@@ -92,6 +93,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, 2, 3 * hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, 3 * hidden)),
         )
     });
     close(&gpu.down(y, n * hidden), &want, "embed concat");
@@ -127,6 +129,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, 2, hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, hidden)),
         )
     });
     close(&gpu.down(y, 2 * hidden), &want, "embed weighted");
@@ -180,6 +183,7 @@ fn the_embeddings_answer_the_reference() {
                 sb(bank),
                 VOCAB as u32,
                 yt(y, n, hidden),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
             )
         });
         close(
@@ -195,6 +199,7 @@ fn the_embeddings_answer_the_reference() {
                 sb(bank),
                 VOCAB as u32,
                 yt(y, 2, 3 * hidden),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, 3 * hidden)),
             )
         });
         close(
@@ -250,6 +255,7 @@ fn the_embeddings_answer_the_reference() {
                     first,
                     bank.codes.rows,
                     yt(y, n, hidden),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
                 )?;
             }
             Ok(())
@@ -259,5 +265,91 @@ fn the_embeddings_answer_the_reference() {
             &want,
             &format!("embed bank {shape} in two runs"),
         );
+    }
+}
+
+/// An f32 table of an odd width lands its rows as they are.
+#[test]
+fn an_f32_table_gathers_its_rows() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (hidden, ids) = (33usize, [3usize, 0, 9]);
+    let rows = noise(6, VOCAB * hidden);
+    let table = Tensor::new(gpu.up_f32(&rows), VOCAB as u32, hidden as u32, Dtype::F32);
+    let at = gpu.up_i32(&ids.map(|id| id as i32));
+    let y = gpu.up_f32(&vec![0.0; ids.len() * hidden]);
+    let landed = Tensor::new(y, ids.len() as u32, hidden as u32, Dtype::F32);
+    let ids_t = Tensor::new(at, ids.len() as u32, 1, Dtype::I32);
+    gpu.run(|c| {
+        backend_gpu::kernels_slang::gather::embed::embed(
+            c,
+            ids_t,
+            table,
+            VOCAB as u32,
+            landed,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(landed),
+        )
+    });
+    let want: Vec<f32> = (ids.iter())
+        .flat_map(|id| rows[id * hidden..][..hidden].to_vec())
+        .collect();
+    assert_eq!(gpu.down_f32(y, want.len()), want);
+}
+
+/// Rows bound whole and landed from a row past their first: what the same
+/// ids land from row 0, and no row before them or after.
+#[test]
+fn a_gather_lands_its_window_s_rows_and_no_other() {
+    use backend_gpu::kernels_slang::gather::embed::{embed, embed_concat, embed_weighted};
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HIDDEN: usize = 8;
+    let (table, values) = gpu.up(&noise(17, VOCAB * HIDDEN));
+    let table = Tensor::new(table, VOCAB as u32, HIDDEN as u32, Dtype::Bf16);
+    let ids = [3i32, 0, 9, 1, 7, 2, 5, 4, 8, 6];
+    for per in [1usize, 2] {
+        let rows = ids.len() / per;
+        let of = |buf, width: usize, dtype| Tensor::new(buf, rows as u32, width as u32, dtype);
+        let taps = of(gpu.up_i32(&ids), per, Dtype::I32);
+        let ones = of(gpu.up_f32(&vec![1.0; ids.len()]), per, Dtype::F32);
+        for (row0, count) in [(0, rows), (1, 3), (3, rows - 3)] {
+            let window = RowSpan {
+                row0: row0 as u32,
+                rows: count as u32,
+            };
+            let inside = |row: usize| (row0..row0 + count).contains(&row);
+            let side: Vec<f64> = (0..ids.len() * HIDDEN)
+                .map(|at| {
+                    let taken = values[ids[at / HIDDEN] as usize * HIDDEN + at % HIDDEN];
+                    f64::from(if inside(at / HIDDEN / per) {
+                        taken
+                    } else {
+                        0.0
+                    })
+                })
+                .collect();
+            let y = gpu.zeros(side.len());
+            let landed = of(y, per * HIDDEN, Dtype::Bf16);
+            gpu.run(|c| match per {
+                1 => embed(c, taps, table, VOCAB as u32, landed, window),
+                _ => embed_concat(c, taps, table, VOCAB as u32, landed, window),
+            });
+            close(&gpu.down(y, side.len()), &side, "a window's rows");
+            let sum: Vec<f64> = (0..rows * HIDDEN)
+                .map(|at| {
+                    let of_tap = |tap| side[(at / HIDDEN * per + tap) * HIDDEN + at % HIDDEN];
+                    (0..per).map(of_tap).sum()
+                })
+                .collect();
+            let y = gpu.zeros(sum.len());
+            let landed = of(y, HIDDEN, Dtype::Bf16);
+            gpu.run(|c| embed_weighted(c, taps, ones, table, VOCAB as u32, landed, window));
+            close(&gpu.down(y, sum.len()), &sum, "a window's weighted rows");
+        }
     }
 }

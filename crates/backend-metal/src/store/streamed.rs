@@ -841,6 +841,8 @@ impl Shape {
             name: self.name.clone(),
             seated: None,
             lendable: 0,
+            reclaimable: false,
+            staged: 0,
         }
     }
 }

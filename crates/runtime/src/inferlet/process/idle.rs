@@ -1,5 +1,6 @@
 //! When every task of a guest waits: the fires it waits on, told to their
-//! schedulers as it reads them ([`GuestWaits::tell`]), and the poll of its
+//! schedulers as it reads them ([`GuestWaits::tell`]), its waits on input
+//! from outside the runtime ([`GuestWaits::outside`]), and the poll of its
 //! call that sees none of its tasks runnable ([`idling`]).
 //!
 //! A guest runs only inside a poll of its call's future: wasmtime runs its
@@ -25,11 +26,45 @@ struct Told {
     completion: WorkItemCompletion,
 }
 
-/// The fires a guest waits on, kept while not settled.
+/// What a guest waits on: fires, kept while not settled, and how many of
+/// its tasks wait on the outside.
 #[derive(Clone, Default)]
-pub(crate) struct GuestWaits(Arc<Mutex<Vec<Told>>>);
+pub(crate) struct GuestWaits(Arc<Mutex<Waits>>);
+
+#[derive(Default)]
+struct Waits {
+    fires: Vec<Told>,
+    outside: usize,
+}
+
+/// What a guest whose every task waits waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Idle {
+    /// A fire of its own.
+    Fires,
+    /// Input from outside the runtime, and no fire.
+    Outside,
+}
 
 impl GuestWaits {
+    /// Awaits `wait`, input from outside the runtime (its client's stream,
+    /// a timer, an HTTP response). Another task of the guest may compute or
+    /// wait on a pass meanwhile, so the wait alone tells its schedulers
+    /// nothing: the poll that leaves every task waiting does ([`idling`]),
+    /// each time one does. A guest that keeps a read of its client open
+    /// while it submits passes is away again after each.
+    pub(crate) async fn outside<F: Future>(&self, wait: F) -> F::Output {
+        struct Waiting<'a>(&'a GuestWaits);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.0.lock().unwrap().outside -= 1;
+            }
+        }
+        self.0.lock().unwrap().outside += 1;
+        let _waiting = Waiting(self);
+        wait.await
+    }
+
     /// Tells `engine`'s scheduler that `lane`'s guest waits on the fire
     /// `completion` settles, its whole guest (`suspended`) or a task of it
     /// ([`crate::scheduler::frame::FramePolicy::on_lane_waits`]), and keeps
@@ -45,7 +80,7 @@ impl GuestWaits {
             return;
         }
         crate::scheduler::worker::notify_lane_waits(engine, lane, completion.clone(), suspended);
-        let mut told = self.0.lock().unwrap();
+        let told = &mut self.0.lock().unwrap().fires;
         told.retain(|told| !told.completion.is_settled());
         if !told
             .iter()
@@ -59,12 +94,13 @@ impl GuestWaits {
         }
     }
 
-    /// Every task of the guest waits: each fire it waits on, not settled,
-    /// told again as its whole guest's wait. Whether any was.
-    fn all_wait(&self) -> bool {
-        let mut told = self.0.lock().unwrap();
-        told.retain(|told| !told.completion.is_settled());
-        for told in told.iter() {
+    /// Every task of the guest waits: on what, where that is a fire not
+    /// settled or the outside. Each such fire is told again as its whole
+    /// guest's wait.
+    fn all_wait(&self) -> Option<Idle> {
+        let waits = &mut *self.0.lock().unwrap();
+        waits.fires.retain(|told| !told.completion.is_settled());
+        for told in &waits.fires {
             crate::scheduler::worker::notify_lane_waits(
                 told.engine,
                 told.lane,
@@ -72,7 +108,11 @@ impl GuestWaits {
                 true,
             );
         }
-        !told.is_empty()
+        match (waits.fires.is_empty(), waits.outside) {
+            (false, _) => Some(Idle::Fires),
+            (true, 0) => None,
+            (true, _) => Some(Idle::Outside),
+        }
     }
 }
 
@@ -95,12 +135,19 @@ impl Wake for Woke {
 
 /// `call`, the future of `pid`'s guest call, polled so that each poll
 /// leaving every task of the guest waiting tells the fires it waits on as
-/// its whole guest's ([`GuestWaits::tell`]), and the next poll, before any
-/// guest code runs, tells its schedulers it runs again.
+/// its whole guest's ([`GuestWaits::tell`]), or, where it waits on none but
+/// on the outside, that it is away; and the next poll, before any guest
+/// code runs, tells its schedulers it runs again.
 pub(crate) async fn idling<F: Future>(pid: ProcessId, waits: GuestWaits, call: F) -> F::Output {
     watched(
         call,
-        || waits.all_wait(),
+        || {
+            let idle = waits.all_wait();
+            if idle == Some(Idle::Outside) {
+                crate::scheduler::worker::notify_owner_away(pid);
+            }
+            idle.is_some()
+        },
         || crate::scheduler::worker::notify_guest_runs(pid),
     )
     .await
@@ -170,6 +217,28 @@ mod tests {
         assert!(call.as_mut().poll(&mut cx).is_pending());
         assert!(call.as_mut().poll(&mut cx).is_ready());
         (idle.get(), ran.get())
+    }
+
+    /// A guest that keeps a read of its client open while its other tasks
+    /// submit passes and wait on them: away whenever no pass is left to
+    /// wait on, not only as the read begins.
+    #[test]
+    fn a_guest_reading_its_client_is_away_whenever_it_waits_on_no_fire() {
+        let waits = GuestWaits::default();
+        assert_eq!(waits.all_wait(), None, "it waits on nothing told");
+        let mut read = Box::pin(waits.outside(std::future::pending::<()>()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        for pass in 1..3 {
+            assert_eq!(waits.all_wait(), Some(Idle::Outside), "before pass {pass}");
+            let fire = WorkItemCompletion::new(pass, 0);
+            waits.tell(usize::MAX, ProcessId::new_v4(), &fire, false);
+            assert_eq!(waits.all_wait(), Some(Idle::Fires), "pass {pass} in flight");
+            fire.reject("landed");
+        }
+        assert_eq!(waits.all_wait(), Some(Idle::Outside), "its passes landed");
+        drop(read);
+        assert_eq!(waits.all_wait(), None, "it gave the read up");
     }
 
     #[test]

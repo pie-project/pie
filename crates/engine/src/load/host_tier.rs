@@ -4,6 +4,7 @@
 //! memory. It frees nothing physical and only moves bytes between two
 //! budgets of one ledger, so such a device states no host tier (neither
 //! for kv nor for role slots) and suspended kv goes straight to the disk.
+//! The cpu engine's device is the host itself.
 //! The only lending within one memory left there is the activation rungs'
 //! to the range. Discrete devices are unchanged.
 
@@ -45,7 +46,8 @@ impl DeviceMemory {
             (DeviceMemory::Hosts, Some(bytes)) => Err(format!(
                 "`[engine.memory] budget_host` ({} MiB) states a host tier, and this device's \
                  memory is the host's: a move to the host would copy within the same memory \
-                 and free nothing; omit budget_host (suspended kv goes to the disk)",
+                 and free nothing; omit budget_host (suspended kv goes to the disk). What the \
+                 load may take of it in all is `budget_device`",
                 bytes >> 20
             )),
         }
@@ -68,6 +70,7 @@ mod tests {
         let refused = DeviceMemory::Hosts.host_tier(Some(8 << 30)).unwrap_err();
         assert!(refused.contains("budget_host"), "{refused}");
         assert!(refused.contains("the host's"), "{refused}");
+        assert!(refused.contains("budget_device"), "{refused}");
         assert!(DeviceMemory::Hosts.unified());
     }
 

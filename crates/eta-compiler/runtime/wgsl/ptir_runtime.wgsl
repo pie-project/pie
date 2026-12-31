@@ -484,43 +484,31 @@ fn unary_of(which : u32, x : f32) -> f32 {
   return x;
 }
 
+// (exp, log, the roots and the rest take floats alone: what comes here is
+// neg, abs, sign and a cast, of a value loaded in the one place, as a driver
+// copies the load, a chain's interpreter with it, wherever one is written)
 fn unary_i(which : u32, a : u32, j : u32) -> i32 {
-
+  let v = ld_i(a, j);
   switch (which) {
-    case 0u: { return i32(exp(ld_f(a, j))); }
-    case 1u: { return i32(log(ld_f(a, j))); }
-    case 3u: { return i32(1.0 / ld_f(a, j)); }
-    case 2u: { return -ld_i(a, j); }
+    case 2u: { return -v; }
     case 4u: {
-      let v = ld_i(a, j);
       if (v == -2147483647 - 1) { return v; }
       return abs(v);
     }
-    case 5u: { return sign(ld_i(a, j)); }
-    case 7u: { return i32(sin(ld_f(a, j))); }
-    case 8u: { return i32(cos(ld_f(a, j))); }
-    case 9u: { return i32(sqrt(ld_f(a, j))); }
-    case 10u: { return i32(1.0 / sqrt(ld_f(a, j))); }
+    case 5u: { return sign(v); }
     default: {}
   }
-  return ld_i(a, j);
+  return v;
 }
 
 fn unary_u(which : u32, a : u32, j : u32) -> u32 {
+  let v = ld_u(a, j);
   switch (which) {
-    case 0u: { return u32(exp(ld_f(a, j))); }
-    case 1u: { return u32(log(ld_f(a, j))); }
-    case 3u: { return u32(1.0 / ld_f(a, j)); }
-    case 2u: { return 0u - ld_u(a, j); }
-    case 4u: { return ld_u(a, j); }
-    case 5u: { return select(0u, 1u, ld_u(a, j) != 0u); }
-    case 7u: { return u32(sin(ld_f(a, j))); }
-    case 8u: { return u32(cos(ld_f(a, j))); }
-    case 9u: { return u32(sqrt(ld_f(a, j))); }
-    case 10u: { return u32(1.0 / sqrt(ld_f(a, j))); }
+    case 2u: { return 0u - v; }
+    case 5u: { return select(0u, 1u, v != 0u); }
     default: {}
   }
-  return ld_u(a, j);
+  return v;
 }
 
 fn unary_b(which : u32, a : u32, j : u32) -> bool {
@@ -692,6 +680,9 @@ fn logic_op(p : u32, which : u32) {
 }
 
 
+// The cells of a word of o at a time, in one loop for every dtype: each value
+// is read in one place, as a driver copies the load, a chain's interpreter
+// with it, wherever one is written, and once more a round it unrolls.
 fn op_select(p : u32) {
   let c = p_a0(p);
   let x = p_a1(p);
@@ -699,52 +690,24 @@ fn op_select(p : u32) {
   let o = p_o0(p);
   let n = d_len(o);
   let odt = d_dtype(o);
-  if (odt == DT_BOOL) {
-    let words = (n + 3u) / 4u;
-    for (var w : u32 = tid; w < words; w = w + lanes) {
-      var bits : array<bool, 4>;
-      for (var k : u32 = 0u; k < 4u; k = k + 1u) {
-        let i = w * 4u + k;
-        var v = false;
-        if (i < n) {
-          if (ld_b(c, pick(d_len(c), i))) { v = ld_b(x, pick(d_len(x), i)); }
-          else { v = ld_b(y, pick(d_len(y), i)); }
-        }
-        bits[k] = v;
-      }
-      st_b_word(o, w, n, bits[0], bits[1], bits[2], bits[3]);
+  let cells = select(select(1u, 2u, odt == DT_BF16), 4u, odt == DT_BOOL);
+  for (var w : u32 = tid; w * cells < n; w = w + lanes) {
+    var b : array<bool, 4>;
+    var h = array<f32, 2>(0.0, 0.0);
+    for (var q : u32 = 0u; q < cells; q = q + 1u) {
+      let i = w * cells + q;
+      if (i >= n) { break; }
+      // The value taken alone is read.
+      let v = select(y, x, ld_b(c, pick(d_len(c), i)));
+      let j = pick(d_len(v), i);
+      if (odt == DT_BOOL) { b[q] = ld_b(v, j); }
+      else if (is_float_dt(odt)) { h[q] = ld_f(v, j); }
+      else if (odt == DT_I32) { st_i(o, i, ld_i(v, j)); }
+      else { st_u(o, i, ld_u(v, j)); }
     }
-    return;
-  }
-  if (odt == DT_BF16) {
-    for (var w : u32 = tid; w < h_words(n); w = w + lanes) {
-      var xs = array<f32, 2>(0.0, 0.0);
-      for (var k : u32 = 0u; k < 2u; k = k + 1u) {
-        let i = w * 2u + k;
-        if (i < n) {
-          if (ld_b(c, pick(d_len(c), i))) { xs[k] = ld_f(x, pick(d_len(x), i)); }
-          else { xs[k] = ld_f(y, pick(d_len(y), i)); }
-        }
-      }
-      st_h_word(o, w, n, xs[0], xs[1]);
-    }
-    return;
-  }
-  for (var i : u32 = tid; i < n; i = i + lanes) {
-    let take = ld_b(c, pick(d_len(c), i));
-    if (odt == DT_F32) {
-      var v = ld_f(y, pick(d_len(y), i));
-      if (take) { v = ld_f(x, pick(d_len(x), i)); }
-      st_f(o, i, v);
-    } else if (odt == DT_I32) {
-      var v = ld_i(y, pick(d_len(y), i));
-      if (take) { v = ld_i(x, pick(d_len(x), i)); }
-      st_i(o, i, v);
-    } else {
-      var v = ld_u(y, pick(d_len(y), i));
-      if (take) { v = ld_u(x, pick(d_len(x), i)); }
-      st_u(o, i, v);
-    }
+    if (odt == DT_BOOL) { st_b_word(o, w, n, b[0], b[1], b[2], b[3]); }
+    else if (odt == DT_BF16) { st_h_word(o, w, n, h[0], h[1]); }
+    else if (odt == DT_F32) { st_f(o, w, h[0]); }
   }
 }
 
@@ -1207,6 +1170,8 @@ fn op_transpose(p : u32) {
 }
 
 
+// The cells of a word of o at a time, in one loop for every dtype, each value
+// read in one place: a driver copies a load wherever one is written.
 fn op_gather(p : u32) {
   let a = p_a0(p);
   let ix = p_a1(p);
@@ -1215,46 +1180,32 @@ fn op_gather(p : u32) {
   let rest = gather_rest(a);
   let n0 = gather_first(a);
   let odt = d_dtype(o);
-  if (odt == DT_BOOL) {
-    let words = (n + 3u) / 4u;
-    for (var w : u32 = tid; w < words; w = w + lanes) {
-      var b : array<bool, 4>;
-      for (var k : u32 = 0u; k < 4u; k = k + 1u) {
-        let at = w * 4u + k;
-        var v = false;
-        if (at < n) {
-          let want = ld_i(ix, pick(d_len(ix), at / rest));
-          if (want >= 0 && u32(want) < n0) { v = ld_b(a, u32(want) * rest + at % rest); }
-        }
-        b[k] = v;
+  let cells = select(select(1u, 2u, odt == DT_BF16), 4u, odt == DT_BOOL);
+  for (var w : u32 = tid; w * cells < n; w = w + lanes) {
+    var b : array<bool, 4>;
+    var h = array<f32, 2>(0.0, 0.0);
+    for (var q : u32 = 0u; q < cells; q = q + 1u) {
+      let at = w * cells + q;
+      if (at >= n) { break; }
+      // (a place past the source's reads nothing: false, or zero)
+      let want = ld_i(ix, pick(d_len(ix), at / rest));
+      let ok = want >= 0 && u32(want) < n0;
+      let j = u32(want) * rest + at % rest;
+      if (odt == DT_BOOL) { if (ok) { b[q] = ld_b(a, j); } }
+      else if (is_float_dt(odt)) { if (ok) { h[q] = ld_f(a, j); } }
+      else if (odt == DT_I32) {
+        var v = 0;
+        if (ok) { v = ld_i(a, j); }
+        st_i(o, at, v);
+      } else {
+        var v = 0u;
+        if (ok) { v = ld_u(a, j); }
+        st_u(o, at, v);
       }
-      st_b_word(o, w, n, b[0], b[1], b[2], b[3]);
     }
-    return;
-  }
-  if (odt == DT_BF16) {
-    for (var w : u32 = tid; w < h_words(n); w = w + lanes) {
-      var xs = array<f32, 2>(0.0, 0.0);
-      for (var k : u32 = 0u; k < 2u; k = k + 1u) {
-        let at = w * 2u + k;
-        if (at < n) {
-          let want = ld_i(ix, pick(d_len(ix), at / rest));
-          if (want >= 0 && u32(want) < n0) { xs[k] = ld_f(a, u32(want) * rest + at % rest); }
-        }
-      }
-      st_h_word(o, w, n, xs[0], xs[1]);
-    }
-    return;
-  }
-  for (var at : u32 = tid; at < n; at = at + lanes) {
-    let slot = at / rest;
-    let within = at % rest;
-    let want = ld_i(ix, pick(d_len(ix), slot));
-    let ok = want >= 0 && u32(want) < n0;
-    let j = select(0u, u32(want) * rest + within, ok);
-    if (odt == DT_F32) { st_f(o, at, select(0.0, ld_f(a, j), ok)); }
-    else if (odt == DT_I32) { st_i(o, at, select(0, ld_i(a, j), ok)); }
-    else if (odt == DT_U32) { st_u(o, at, select(0u, ld_u(a, j), ok)); }
+    if (odt == DT_BOOL) { st_b_word(o, w, n, b[0], b[1], b[2], b[3]); }
+    else if (odt == DT_BF16) { st_h_word(o, w, n, h[0], h[1]); }
+    else if (odt == DT_F32) { st_f(o, w, h[0]); }
   }
 }
 
@@ -1278,44 +1229,32 @@ fn op_gather_row(p : u32) {
   let m = d_dim(a, 0u);
   let n2 = d_dim(a, 1u);
   let odt = d_dtype(o);
-  if (odt == DT_BOOL) {
-    let words = (m + 3u) / 4u;
-    for (var w : u32 = tid; w < words; w = w + lanes) {
-      var b : array<bool, 4>;
-      for (var k : u32 = 0u; k < 4u; k = k + 1u) {
-        let i = w * 4u + k;
-        var v = false;
-        if (i < m) {
-          let c = ld_i(ix, pick(d_len(ix), i));
-          if (c >= 0 && u32(c) < n2) { v = ld_b(a, i * n2 + u32(c)); }
-        }
-        b[k] = v;
+  let cells = select(select(1u, 2u, odt == DT_BF16), 4u, odt == DT_BOOL);
+  for (var w : u32 = tid; w * cells < m; w = w + lanes) {
+    var b : array<bool, 4>;
+    var h = array<f32, 2>(0.0, 0.0);
+    for (var q : u32 = 0u; q < cells; q = q + 1u) {
+      let at = w * cells + q;
+      if (at >= m) { break; }
+      // (a place past the source's reads nothing: false, or zero)
+      let want = ld_i(ix, pick(d_len(ix), at));
+      let ok = want >= 0 && u32(want) < n2;
+      let j = at * n2 + u32(want);
+      if (odt == DT_BOOL) { if (ok) { b[q] = ld_b(a, j); } }
+      else if (is_float_dt(odt)) { if (ok) { h[q] = ld_f(a, j); } }
+      else if (odt == DT_I32) {
+        var v = 0;
+        if (ok) { v = ld_i(a, j); }
+        st_i(o, at, v);
+      } else {
+        var v = 0u;
+        if (ok) { v = ld_u(a, j); }
+        st_u(o, at, v);
       }
-      st_b_word(o, w, m, b[0], b[1], b[2], b[3]);
     }
-    return;
-  }
-  if (odt == DT_BF16) {
-    for (var w : u32 = tid; w < h_words(m); w = w + lanes) {
-      var xs = array<f32, 2>(0.0, 0.0);
-      for (var k : u32 = 0u; k < 2u; k = k + 1u) {
-        let i = w * 2u + k;
-        if (i < m) {
-          let c = ld_i(ix, pick(d_len(ix), i));
-          if (c >= 0 && u32(c) < n2) { xs[k] = ld_f(a, i * n2 + u32(c)); }
-        }
-      }
-      st_h_word(o, w, m, xs[0], xs[1]);
-    }
-    return;
-  }
-  for (var i : u32 = tid; i < m; i = i + lanes) {
-    let c = ld_i(ix, pick(d_len(ix), i));
-    let ok = c >= 0 && u32(c) < n2;
-    let j = select(0u, i * n2 + u32(c), ok);
-    if (odt == DT_F32) { st_f(o, i, select(0.0, ld_f(a, j), ok)); }
-    else if (odt == DT_I32) { st_i(o, i, select(0, ld_i(a, j), ok)); }
-    else if (odt == DT_U32) { st_u(o, i, select(0u, ld_u(a, j), ok)); }
+    if (odt == DT_BOOL) { st_b_word(o, w, m, b[0], b[1], b[2], b[3]); }
+    else if (odt == DT_BF16) { st_h_word(o, w, m, h[0], h[1]); }
+    else if (odt == DT_F32) { st_f(o, w, h[0]); }
   }
 }
 
@@ -1330,77 +1269,44 @@ fn op_scatter(p : u32, is_add : bool) {
   let slots = d_len(ix);
   let scalar = d_len(src) == 1u && slots * rest != 1u;
   let odt = d_dtype(o);
-  if (odt == DT_BOOL) {
-    // Four cells a word: a thread owns the word it writes. An add is an or.
-    let words = (n + 3u) / 4u;
-    for (var w : u32 = tid; w < words; w = w + lanes) {
-      var b : array<bool, 4>;
-      for (var q : u32 = 0u; q < 4u; q = q + 1u) {
-        let at = w * 4u + q;
-        var v = false;
-        if (at < n) {
-          v = ld_b(a, at);
-          let dest = at / rest;
-          let within = at % rest;
-          for (var k : u32 = 0u; k < slots; k = k + 1u) {
-            let want = ld_i(ix, k);
-            if (want < 0 || u32(want) >= n0 || u32(want) != dest) { continue; }
-            var lane = k * rest + within;
-            if (scalar) { lane = 0u; }
-            let x = ld_b(src, lane);
-            if (is_add) { v = v || x; } else { v = x; }
-          }
+  let cells = select(select(1u, 2u, odt == DT_BF16), 4u, odt == DT_BOOL);
+  for (var w : u32 = tid; w * cells < n; w = w + lanes) {
+    var b : array<bool, 4>;
+    var h = array<f32, 2>(0.0, 0.0);
+    for (var q : u32 = 0u; q < cells; q = q + 1u) {
+      let at = w * cells + q;
+      if (at >= n) { break; }
+      let dest = at / rest;
+      let within = at % rest;
+      var t = false;
+      var f = 0.0;
+      var i = 0;
+      if (odt == DT_BOOL) { t = ld_b(a, at); }
+      else if (is_float_dt(odt)) { f = ld_f(a, at); }
+      else { i = ld_i(a, at); }
+      for (var k : u32 = 0u; k < slots; k = k + 1u) {
+        let want = ld_i(ix, k);
+        if (want < 0 || u32(want) >= n0 || u32(want) != dest) { continue; }
+        var lane = k * rest + within;
+        if (scalar) { lane = 0u; }
+        // (an add of bools is an or; one of bf16 is summed in f32 and
+        // rounded once, at the store)
+        if (odt == DT_BOOL) { t = ld_b(src, lane) || (is_add && t); }
+        else if (is_float_dt(odt)) {
+          let v = ld_f(src, lane);
+          if (is_add) { f = f + v; } else { f = v; }
+        } else {
+          let v = ld_i(src, lane);
+          if (is_add) { i = i + v; } else { i = v; }
         }
-        b[q] = v;
       }
-      st_b_word(o, w, n, b[0], b[1], b[2], b[3]);
+      b[q] = t;
+      if (is_float_dt(odt)) { h[q] = f; }
+      if (cells == 1u && odt != DT_F32) { st_as_i(o, at, i); }
     }
-    return;
-  }
-  if (odt == DT_BF16) {
-    // Two cells a word, each summed in f32 and rounded once.
-    for (var w : u32 = tid; w < h_words(n); w = w + lanes) {
-      var xs = array<f32, 2>(0.0, 0.0);
-      for (var q : u32 = 0u; q < 2u; q = q + 1u) {
-        let at = w * 2u + q;
-        if (at >= n) { continue; }
-        var acc = ld_f(a, at);
-        let dest = at / rest;
-        let within = at % rest;
-        for (var k : u32 = 0u; k < slots; k = k + 1u) {
-          let want = ld_i(ix, k);
-          if (want < 0 || u32(want) >= n0 || u32(want) != dest) { continue; }
-          var lane = k * rest + within;
-          if (scalar) { lane = 0u; }
-          let x = ld_f(src, lane);
-          if (is_add) { acc = acc + x; } else { acc = x; }
-        }
-        xs[q] = acc;
-      }
-      st_h_word(o, w, n, xs[0], xs[1]);
-    }
-    return;
-  }
-  for (var at : u32 = tid; at < n; at = at + lanes) {
-    var acc_f = ld_f(a, at);
-    var acc_i = ld_i(a, at);
-    let dest = at / rest;
-    let within = at % rest;
-    for (var k : u32 = 0u; k < slots; k = k + 1u) {
-      let want = ld_i(ix, k);
-      if (want < 0 || u32(want) >= n0) { continue; }
-      if (u32(want) != dest) { continue; }
-      var lane = k * rest + within;
-      if (scalar) { lane = 0u; }
-      if (odt == DT_F32) {
-        let v = ld_f(src, lane);
-        if (is_add) { acc_f = acc_f + v; } else { acc_f = v; }
-      } else {
-        let v = ld_i(src, lane);
-        if (is_add) { acc_i = acc_i + v; } else { acc_i = v; }
-      }
-    }
-    if (odt == DT_F32) { st_f(o, at, acc_f); } else { st_as_i(o, at, acc_i); }
+    if (odt == DT_BOOL) { st_b_word(o, w, n, b[0], b[1], b[2], b[3]); }
+    else if (odt == DT_BF16) { st_h_word(o, w, n, h[0], h[1]); }
+    else if (odt == DT_F32) { st_f(o, w, h[0]); }
   }
 }
 

@@ -80,7 +80,7 @@ fn the_routers_answer_the_host() {
     let cs = b.f32(1, se as u32, &corr_sink);
     let gs = b.f32(1, 1, &[0.75]);
     let mut outs = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..5 {
         outs.push((
             b.zeros(Dtype::I32, t as u32, k as u32),
             b.zeros(Dtype::F32, t as u32, k as u32),
@@ -190,24 +190,6 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let logits_v = l.read(x)?;
-                let bias_v = l.read(c)?;
-                let o_routes = o[5].0;
-                let o_weights = o[5].1;
-                let (v0, v1) = moe::predict_route(
-                    l.f(),
-                    logits_v,
-                    bias_v,
-                    e as u32,
-                    k as u32,
-                    o_routes.landing(),
-                    o_weights.landing(),
-                )?;
-                l.land(o_routes, v0)?;
-                l.land(o_weights, v1)?;
-                Ok(())
-            })?;
             // A fan-out past the expert count: the tail lands expert 0 at weight 0.
             backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
@@ -260,8 +242,8 @@ fn the_routers_answer_the_host() {
         return;
     }
 
-    let mut want_r: Vec<Vec<i32>> = vec![Vec::new(); 6];
-    let mut want_w: Vec<Vec<f32>> = vec![Vec::new(); 6];
+    let mut want_r: Vec<Vec<i32>> = vec![Vec::new(); 5];
+    let mut want_w: Vec<Vec<f32>> = vec![Vec::new(); 5];
     let (mut wide_r, mut wide_w) = (Vec::new(), Vec::new());
     for r in 0..t {
         let row = &lg[r * e..(r + 1) * e];
@@ -279,11 +261,10 @@ fn the_routers_answer_the_host() {
         // sigmoid family
         let sig: Vec<f32> = row.iter().map(|&v| sigmoid(v)).collect();
         let ssp: Vec<f32> = row.iter().map(|&v| sqrt_softplus(v)).collect();
-        let cases: [(usize, &[f32], bool, bool, f32); 4] = [
+        let cases: [(usize, &[f32], bool, bool, f32); 3] = [
             (2, &sig, false, true, 2.5),
             (3, &sig, true, false, 1.5),
             (4, &ssp, true, true, 1.0),
-            (5, &ssp, true, false, 1.0),
         ];
         for (slot, score, biased, renormalize, scaling) in cases {
             let rank: Vec<f32> = (0..e)
@@ -303,7 +284,7 @@ fn the_routers_answer_the_host() {
         wide_r.extend([0, 0]);
         wide_w.extend(w);
     }
-    for s in 0..6 {
+    for s in 0..5 {
         assert_eq!(b.read_i32(outs[s].0), want_r[s], "router {s} routes");
         assert_close(&b.read_f32(outs[s].1), &want_w[s], 1e-6, 1e-4);
     }

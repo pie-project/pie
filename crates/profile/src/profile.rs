@@ -97,13 +97,13 @@ impl Facts {
 /// Where a layer of a profile came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// `~/.pie/profiles/<backend>/user/<id>.toml`, written by hand or by `pie tune`.
+    /// `<cache_dir>/profiles/<backend>/user/<id>.toml`, written by hand or by `pie-tune`.
     User(String),
     /// A family or device file checked in with pie, by its path under the
     /// backend's `profiles/`.
     Seeded(String),
     /// A measured profile checked in with pie (`<device>.measured.toml`
-    /// under the backend's `profiles/`, written by `pie tune export`), by
+    /// under the backend's `profiles/`, written by `pie-tune export`), by
     /// its path: a device's stored measurements, each keyed, taken entry by
     /// entry where the user's file stores none under a matching key.
     Committed(String),
@@ -476,7 +476,7 @@ impl Registry {
     }
 
     /// `base` with the decisions `overrides` spells (profile TOML after
-    /// `api = 1`) replaced, under `target`: what `pie tune` writes, before
+    /// `api = 1`) replaced, under `target`: what `pie-tune` writes, before
     /// it is read back strictly.
     pub fn overlay(
         &self,
@@ -695,8 +695,8 @@ impl Registry {
         let mut stored: Vec<String> = Vec::new();
         let mut entries: BTreeMap<&'static str, Vec<Rung>> = BTreeMap::new();
         let mut tuned = crate::rates::Tuned::default();
-        // The user's layer's rates (a load's measurement saved, or a `pie
-        // tune --rates`) lie under the checked-in layers': a checked-in
+        // The user's layer's rates (a load's measurement saved, or a
+        // `pie-tune --rates`) lie under the checked-in layers': a checked-in
         // profile's rate wins where it states one.
         let mut user_tuned = crate::rates::Tuned::default();
         // A committed measured profile's rates lie under the user's: an
