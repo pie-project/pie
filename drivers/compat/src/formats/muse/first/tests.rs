@@ -7,7 +7,10 @@ use crate::ToolCall;
 #[test]
 fn a_conversation_is_written_as_the_first_release_writes_it() {
     let mut req = ChatRequest::new(vec![
-        Message::text(Role::System, "Be brief. Reasoning effort: high."),
+        Message::text(
+            Role::System,
+            "Be brief. Quote <image>, <video> and <|eot|>. Reasoning effort: high.",
+        ),
         Message::text(Role::User, "Weather in Paris?"),
         Message {
             reasoning: Some("Look it up.".into()),
@@ -48,7 +51,7 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
     assert!(text.contains("json schema: true\n"), "{text}");
 }
 
-const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief. Reasoning strength: high.
+const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>Be brief. Quote <image>, <video> and <|eot|>. Reasoning strength: high.
 
 In this environment you have access to a set of tools you can use to answer the user's question.
 
