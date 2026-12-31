@@ -458,6 +458,197 @@ async fn a_lane_waiting_on_cache_a_reader_holds_is_served_as_the_reader_ends() {
     );
 }
 
+/// A guest's state takes a chunk while the chats hold every one: the free
+/// slots of the chunks open here are past what the card has, and none is
+/// handed out, or the step written there was refused. As pages go, those the
+/// card does have are. One that wants more waits for its neighbour's step, and
+/// is served as the guest's chunk comes back, with no pass asked for; alone,
+/// and past what the card has, it is refused by name at once.
+#[tokio::test(flavor = "current_thread")]
+async fn no_page_past_what_the_card_has_is_handed_out() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    for alone in [false, true] {
+        let tracker = Arc::new(VmTracker::new(64));
+        let model = budgeted_model(&tracker, None);
+        tracker.on_capacity(stated(4));
+        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+        let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+        let stores = get(model, 0);
+        let free = || {
+            crate::store::registry::with_kv_lock(&stores.kv, "test-free", |kv| {
+                kv.available_pages() as u32
+            })
+        };
+        let few = kv_set(model, 0, 3);
+        let beside = if alone { 0 } else { 2 };
+        let (pid, _residency) = kv_holder(&planner, model, u64::from(3 * LIST - 1 - beside));
+        let other = (!alone).then(|| kv_holder(&planner, model, u64::from(beside)));
+        assert_eq!(free(), LIST - 2, "in the fourth chunk");
+        tracker.on_capacity(stated(3));
+        assert_eq!(free(), 0, "two are out past the three chunks");
+        crate::store::registry::with_kv_lock(&stores.kv, "test-gone", |kv| {
+            kv.release_working_set(few, kv.retired_through());
+        });
+        assert_eq!(free(), 1, "of the three chunks, whichever hold the rest");
+
+        let Some((other, _residency)) = other else {
+            let refused = planner.acquire(pid, pid, pages(2)).now_or_never();
+            assert!(
+                matches!(refused, Some(Err(PlannerError::Hog { .. }))),
+                "{:?}",
+                refused.as_ref().map(said)
+            );
+            continue;
+        };
+        let _step = planner.fire_in_flight(other);
+        let mut waits = ask(&planner, pid, pages(2));
+        let early = beat(&planner, &mut waits, PASSES).await;
+        assert!(early.is_none(), "{:?}", early.as_ref().map(said));
+        tracker.on_capacity(stated(4));
+        let mut served = None;
+        for _ in 0..PASSES {
+            if served.is_none() {
+                served = waits.as_mut().now_or_never();
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(served, Some(Ok(Acquired::Granted(_)))),
+            "{:?}; plan: {}",
+            served.as_ref().map(said),
+            head_end(&planner)
+        );
+    }
+}
+
+/// A chat of a model with recurrent state: `pages` of kv, after `gone` others
+/// let go again, and `records` of state in working sets of its own.
+fn hybrid_holder(
+    planner: &ResidencyPlanner,
+    model: usize,
+    (pages, gone, records): (u32, u32, u32),
+) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
+    let stores = get(model, 0);
+    let few = kv_set(model, 0, u64::from(gone));
+    let (pid, residency) = kv_holder(planner, model, u64::from(pages));
+    crate::store::registry::with_kv_lock(&stores.kv, "test-gone", |kv| {
+        kv.release_working_set(few, kv.retired_through());
+    });
+    let geometry = crate::store::rs::RsGeometry {
+        state_size: 4096,
+        buffer_page_tokens: PAGE_TOKENS,
+    };
+    let mut rs = stores.rs.lock().unwrap();
+    for _ in 0..records {
+        let ws = rs.create_working_set(geometry);
+        let write = (rs.prepare_group(ws, true, false, None, None, None)).unwrap();
+        let written = rs.publish_prepared(write).unwrap();
+        rs.settle(written);
+        (residency.lock().unwrap().rs_working_sets).insert((model, 0, ws));
+    }
+    drop(rs);
+    (pid, residency)
+}
+
+/// The same where a step wants a page and a record: with more chunks held than
+/// the card covers, the free pieces in the record's chunks are none either.
+/// What says whether both fit, what counts each and what takes them agree.
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_and_a_record_past_what_the_card_has_are_not_handed_out() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    tracker.on_capacity(stated(6));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    // Two chunks of kv, three of the records' large pieces, one of the small.
+    let (pid, _residency) = hybrid_holder(&planner, model, (LIST + 2, 0, 3));
+    let stores = get(model, 0);
+    let record = one_record().rs;
+    let room = || {
+        let shared = stores.shared.as_ref().unwrap().lock().unwrap();
+        let mut needs = shared.state_takes(record);
+        needs.push((shared.list().unwrap().pool, 1));
+        let fits = shared.pool().fits(&needs);
+        (fits, shared.records_available())
+    };
+    assert_eq!(room(), (true, 1), "all in chunks open already");
+    assert_eq!(port.rs_short_chunks(record), 0);
+    tracker.on_capacity(stated(5));
+    assert_eq!(room(), (false, 0));
+    assert!(port.rs_short_chunks(record) > 0);
+    assert!(stores.rs.lock().unwrap().reserve(record).is_none());
+
+    let both = Demand {
+        kv_pages: 1,
+        rs: record,
+    };
+    let mut waits: Ask<'_> = Box::pin(planner.acquire(pid, pid, both));
+    let ended = beat_after_stall(&planner, &mut waits).await;
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "{:?}; plan: {}",
+        ended.as_ref().map(said),
+        head_end(&planner)
+    );
+}
+
+/// A lone chat of a model with recurrent state holds nearly the whole card, a
+/// guest's state takes a chunk of it, and the chat wants all that is left, or
+/// more: it is served or refused by name, and never left waiting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lone_hybrid_chat_over_its_card_is_served_or_refused() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let (mut served, mut refused) = (0, 0);
+    // Three records in four chunks, with pieces for one more, and kv in twenty.
+    for (gone, packs) in [(0, false), (0, true), (12, false), (12, true)] {
+        for (kv_pages, records) in [(1, 0), (4, 0), (5, 0), (0, 1), (4, 1), (20, 1)] {
+            let tracker = Arc::new(VmTracker::new(64));
+            let model = budgeted_model(&tracker, None);
+            tracker.on_capacity(stated(24));
+            if packs {
+                let shared = get(model, 0).shared.clone().unwrap();
+                shared.lock().unwrap().shard_packs_records();
+            }
+            let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+            let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+            planner.arm_drain_task();
+            let holds = (19 * LIST + 8 - gone, gone, 3);
+            let (pid, _residency) = hybrid_holder(&planner, model, holds);
+            tracker.on_capacity(stated(23));
+            let wants = Demand {
+                kv_pages,
+                rs: RsUnits {
+                    slots: records,
+                    ..RsUnits::default()
+                },
+            };
+            let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, wants));
+            // (served before the limit, or found at the queue's head and then ended)
+            let mut ended = beat(&planner, &mut ask, PASSES).await;
+            if ended.is_none() {
+                ended = beat_after_stall(&planner, &mut ask).await;
+            }
+            let at = format!("{gone} gone, packs {packs}, wants {kv_pages} and {records}");
+            match &ended {
+                Some(Ok(Acquired::Granted(_))) => {
+                    // (packed, its kv leaves the records' free pieces covered)
+                    let covered = records == 0 || packs && records == 1;
+                    assert!(gone == 12 && kv_pages <= 4 && covered, "{at}");
+                    served += 1;
+                }
+                Some(Err(_)) => refused += 1,
+                _ => panic!(
+                    "{at}: {:?}; {}",
+                    ended.as_ref().map(said),
+                    head_end(&planner)
+                ),
+            }
+        }
+    }
+    assert_eq!((served, refused), (6, 18));
+}
+
 /// A small, seeded generator: the run is the same on every machine.
 struct Rng(u64);
 

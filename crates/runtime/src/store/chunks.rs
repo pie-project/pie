@@ -708,7 +708,7 @@ impl<I: PoolId> ShapePool<I> {
     }
 
     /// Free ids. A shared pool's are bound by the device budget the shard
-    /// states in the pool itself ([`super::slots::SlotPool::headroom`]), the
+    /// states in the pool itself ([`super::slots::SlotPool::available`]), the
     /// one figure kv, records and buffers share, so they cannot overcommit
     /// together; a pool of its own is bound here by the kv target.
     pub fn available(&self) -> usize {
