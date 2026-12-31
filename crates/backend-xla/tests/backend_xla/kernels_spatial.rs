@@ -746,7 +746,11 @@ fn a_long_clip_scores_its_distances_through_several_chunks() {
             let r = at as f64 - (held - 1) as f64;
             let wave = |i: usize| {
                 let angle = r / f64::from(BASE).powf((i / 2 * 2) as f64 / c as f64);
-                if i % 2 == 0 { angle.sin() } else { angle.cos() }
+                if i.is_multiple_of(2) {
+                    angle.sin()
+                } else {
+                    angle.cos()
+                }
             };
             (proj.chunks(c))
                 .map(|row| (0..c).map(|i| f64::from(row[i]) * wave(i)).sum())

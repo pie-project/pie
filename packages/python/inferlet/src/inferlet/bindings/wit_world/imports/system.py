@@ -8,6 +8,7 @@ from abc import abstractmethod
 import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
+from ..imports import blob
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
@@ -35,5 +36,26 @@ def declare_restartable() -> None:
     position in the FCFS admission clock, so a restart is never a
     demotion and cannot repeat indefinitely: an aging process eventually
     becomes the queue head, and the head is never chosen as a victim.
+    """
+    raise NotImplementedError
+async def shared(name: str) -> Optional[blob.Blob]:
+    """
+    A file this program ships: the bytes of `name` in the folder beside
+    its module named after it (`tts.wasm`'s is `tts.share/`), read when
+    asked. None where it ships none of that name; an error where it does
+    and the file is not to be read (a link out of the folder, more than
+    64 MiB, a disk or a fetch that failed). `name` is one file's name, no
+    path. Only a driver a route mounts has a module that lies anywhere: a
+    program a client installed or sent ships none.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
+def shared_blocking(name: str) -> Optional[blob.Blob]:
+    """
+    `shared` for a guest that cannot lower an `async func` (see
+    `channel.take-blocking`): the guest's task blocks until it is read.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
     """
     raise NotImplementedError

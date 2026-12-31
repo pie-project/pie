@@ -156,7 +156,7 @@ impl Ends {
             };
             let put = put.map_err(|why| video::invalid(why, name))?;
             stills.push(Image::from_frames(&put).map_err(|why| video::invalid(why, name))?);
-            if let Some(refused) = reference::refusal(i, &put)? {
+            if let Some(refused) = reference::refusal(i, (put.width(), put.height()))? {
                 return Err(refused.into());
             }
             frames.push((*end, put));
@@ -229,7 +229,7 @@ fn laid(end: f32, latent: Channel) -> std::result::Result<sampler::Stream, Faile
 }
 
 /// `error`, a picture's, naming the request's `param`.
-fn renamed(mut error: ApiError, param: &str) -> ApiError {
+pub fn renamed(mut error: ApiError, param: &str) -> ApiError {
     if let Some(at) = error.body.pointer_mut("/error/param") {
         *at = param.into();
     }

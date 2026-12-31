@@ -118,7 +118,6 @@ fn load_request(trace: Trace, checkpoint: std::path::PathBuf) -> LoadRequest {
             max_lanes: 4,
             max_tokens: 64,
             buckets: vec![1, 16, 64],
-            max_adapters: 0,
             page_size: PAGE,
             max_context: 128,
             context_from: Default::default(),
@@ -178,24 +177,27 @@ fn step_logits<E: StepRunner>(
     pages: Vec<u32>,
 ) -> Vec<f32> {
     let write_end = held + tokens.len() as u32;
-    let sub = FrameSubmission::of(Step {
-        lanes: vec![Lane {
-            slot,
-            tokens,
-            positions,
-            kv: KvDelta {
-                held,
-                folded: held,
-                write_end,
-                readable: held,
-                set: 0,
-            },
-            readout: Readout::Last,
-            tables: vec![(kv_shape, pages)],
-            ..Lane::default()
-        }],
-        ..Step::default()
-    });
+    let sub = FrameSubmission::of(
+        engine::fire::TOP_RUNG,
+        Step {
+            lanes: vec![Lane {
+                slot,
+                tokens,
+                positions,
+                kv: KvDelta {
+                    held,
+                    folded: held,
+                    write_end,
+                    readable: held,
+                    set: 0,
+                },
+                readout: Readout::Last,
+                tables: vec![(kv_shape, pages)],
+                ..Lane::default()
+            }],
+            ..Step::default()
+        },
+    );
     let ticket = eng.submit_and_settle(&sub);
     ticket.steps[0].readouts[0].values.clone()
 }
@@ -291,24 +293,27 @@ fn run_vm_shard_check(
         .unpin_pages(PageKind::Kv, &pages, UnpinMode::Droppable)
         .expect("unpin droppable");
     if !use_loopback {
-        let refused = shard.submit(&FrameSubmission::of(Step {
-            lanes: vec![Lane {
-                slot: 0,
-                tokens: vec![next_tok],
-                positions: vec![held],
-                kv: KvDelta {
-                    held,
-                    folded: held,
-                    write_end: held + 1,
-                    readable: held,
-                    set: 0,
-                },
-                readout: Readout::Last,
-                tables: vec![(kv_shape, pages.clone())],
-                ..Lane::default()
-            }],
-            ..Step::default()
-        }));
+        let refused = shard.submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: vec![Lane {
+                    slot: 0,
+                    tokens: vec![next_tok],
+                    positions: vec![held],
+                    kv: KvDelta {
+                        held,
+                        folded: held,
+                        write_end: held + 1,
+                        readable: held,
+                        set: 0,
+                    },
+                    readout: Readout::Last,
+                    tables: vec![(kv_shape, pages.clone())],
+                    ..Lane::default()
+                }],
+                ..Step::default()
+            },
+        ));
         assert!(
             refused.is_err(),
             "Fire on unpinned wgpu pages must be refused"

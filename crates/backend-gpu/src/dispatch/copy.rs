@@ -83,7 +83,7 @@ impl<B: GpuApi> Run<'_, B> {
             };
 
             // The mask plane is no row's: the window carries its rows'
-            // entries into it (`window::Gathered::mask_words`).
+            // entries into it (`window::Gathered::row_table`).
             if matches!(
                 decl.def,
                 Def::Cache(_) | Def::Input(poem_ir::RuntimeInput::Mask)

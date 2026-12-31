@@ -5,7 +5,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const GROUP: u32 = 128;
 
@@ -14,11 +14,11 @@ const GROUP: u32 = 128;
 /// each of `[q, k, v]` lands its heads `head_dim` wide.
 pub fn split_qkv_padded(
     ctx: &Ctx<'_>,
-    packed: Tensor,
+    packed: Placed,
     heads: [u32; 2],
     widths: [u32; 2],
     head_dim: u32,
-    [q, k, v]: [Tensor; 3],
+    [q, k, v]: [Placed; 3],
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_qkv_padded";
     if let Some(t) = [packed, q, k, v].iter().find(|t| t.dtype != Dtype::Bf16) {
@@ -62,6 +62,10 @@ pub fn split_qkv_padded(
             stated(OP, vw)?.arg(),
             stated(OP, head_dim)?.arg(),
             stated(OP, rows)?.arg(),
+            packed.at.arg(),
+            q.at.arg(),
+            k.at.arg(),
+            v.at.arg(),
         ],
     )
 }

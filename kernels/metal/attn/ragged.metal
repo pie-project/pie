@@ -366,7 +366,8 @@ template <typename T, int D, int KT, int MASK>
           simdgroup_multiply_accumulate(PV[n], S[c], Bv, PV[n]);
         }
       }
-      if (MASK == kDense && !mine) continue;
+      // (a row takes its own run's sums alone)
+      if (!mine) continue;
       for (int n = 0; n < DF; n++) {
         thread auto& e = PV[n].thread_elements();
         Ov[n * 2 + 0] += float(e[0]);

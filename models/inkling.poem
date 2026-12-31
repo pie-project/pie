@@ -1,20 +1,17 @@
-# Inkling: `def model(size, layers, experts, packed, kv_dtype)` is the program its
-# arguments name (`-a size=small`), `inkling(c)` the model of dimensions
-# `c`. Attention with a relative
-# bias over a local window, every `c.global_every`th layer over a longer
-# reach; short convolutions on its keys, values and both residual branches;
-# leading dense layers, then routed experts with sink experts always taken.
-# Its weights state no dtype: the deployment's precisions hold them; its kv
-# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
-# dtype. A deployment importing to
-# 4-bit codes lays them on the MLPs (the group `mlp`: dense, routed and
-# shared) alone, the rest at the compute dtype. A miniature reads the first
-# layers and experts of the whole model's checkpoint.
+# Inkling: `def model(size, layers, experts, packed, vision, audio, kv_dtype)`
+# is the program its arguments name (`-a size=small`), `inkling(c)` the model
+# of dimensions `c`. Attention with a relative bias over a local window, every
+# `c.global_every`th layer over a longer reach; short convolutions on its
+# keys, values and both residual branches; leading dense layers, then routed
+# experts with sink experts always taken. A picture's patches come in through
+# an MLP over each patch alone (the part `vision`), and a clip's frames
+# through a table of their bands' levels (the part `audio`). A miniature reads the first layers and experts of the whole model's
+# checkpoint.
 
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/heard.poem", "hears")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/peft.poem", "lora")
 load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Inkling's tokenizer: byte-level BPE under its split, its 199998 merges'
@@ -58,20 +55,20 @@ TOKENIZER = tokenizer.byte_bpe(
 def short_conv(channels, width):
     s = struct(
         w = weight([channels, width]),
-        state = state([width, channels], dtype.bf16),
+        state = state([width, channels]),
     )
 
-    def forward(s, x, inputs):
-        return ops.ssm.causal_conv1d(x, s.w, inputs.state(s.state), width, residual = True)
+    def forward(s, x):
+        return ops.ssm.causal_conv1d(x, s.w, s.state, width, residual = True)
 
     return module(s, forward)
 
 def dense_mlp(c):
     iw = c.dense_inter
     s = struct(
-        gate = linear(c.hidden, iw, group = "mlp"),
-        up = linear(c.hidden, iw, group = "mlp"),
-        down = linear(iw, c.hidden, group = "mlp"),
+        gate = linear(c.hidden, iw),
+        up = linear(c.hidden, iw),
+        down = linear(iw, c.hidden),
         scale = weight([1]),
     )
 
@@ -86,12 +83,12 @@ def moe_mlp(c):
     mi = c.moe_inter
     fan = c.top_k + c.sink
     s = struct(
-        router = linear(c.hidden, bank, group = "router"),
+        router = linear(c.hidden, bank),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
         # Each expert's gate rows, then its up rows.
-        gate_up = expert_bank(bank, 2 * mi, c.hidden, None, group = "mlp"),
-        down = expert_bank(bank, c.hidden, mi, None, group = "mlp"),
+        gate_up = expert_bank(bank, 2 * mi, c.hidden),
+        down = expert_bank(bank, c.hidden, mi),
     )
 
     def forward(s, x):
@@ -117,17 +114,16 @@ def decoder_layer(l, c):
     sm_scale = f32(1.0 / f32(hd))
     log_scaling = (c.log_floor, c.log_alpha)
     is_global = (l + 1) % c.global_every == 0
-    reading = 1 if is_global else 0
     kv_heads = c.global_kv_heads if is_global else c.local_kv_heads
     extent = c.global_extent if is_global else c.window
     kv_w = kv_heads * hd
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        q_proj = linear(c.hidden, q_w, group = "proj"),
-        k_proj = linear(c.hidden, kv_w, group = "proj"),
-        v_proj = linear(c.hidden, kv_w, group = "proj"),
-        r_proj = linear(c.hidden, r_w, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        q_proj = linear(c.hidden, q_w),
+        k_proj = linear(c.hidden, kv_w),
+        v_proj = linear(c.hidden, kv_w),
+        r_proj = linear(c.hidden, r_w),
+        o_proj = linear(q_w, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         rel_proj = weight([c.d_rel, extent]),
@@ -141,38 +137,35 @@ def decoder_layer(l, c):
         mlp = dense_mlp(c) if l < c.dense_layers else packed_moe(c) if c.packed and l >= c.packed_from else moe_mlp(c),
     )
 
-    def forward(s, y, inputs, geometry, plans):
-        win = geometry[reading][1]
+    def forward(s, y):
         x = s.attn_norm(y)
-        pages = inputs.kv(s.kv)
 
         q = s.q_proj(x)
-        k = s.k_conv(s.k_proj(x), inputs)
-        v = s.v_conv(s.v_proj(x), inputs)
+        k = s.k_conv(s.k_proj(x))
+        v = s.v_conv(s.v_proj(x))
         r = s.r_proj(x)
         q = s.q_norm(q)
         k = s.k_norm(k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        k, v = s.kv.append(k, v)
 
         bias = ops.linear.rel_bias(r, s.rel_proj, c.heads, c.d_rel, extent)
-        a = ops.attn.paged(
+        a = ops.attention(
             q,
-            plans[reading],
-            pages,
-            win,
+            k,
+            v,
             hd,
-            kv_heads,
             sm_scale,
+            window = None if is_global else c.window,
             bias = bias,
             extent = extent,
             log_scaling = log_scaling if is_global else None,
         )
         o = s.o_proj(a)
-        o = s.attn_conv(o, inputs)
+        o = s.attn_conv(o)
         y = residual_add(o, y)
 
         x = s.mlp_norm(y)
-        f = s.mlp_conv(s.mlp(x), inputs)
+        f = s.mlp_conv(s.mlp(x))
         return residual_add(f, y)
 
     return module(s, forward)
@@ -182,12 +175,12 @@ def packed_moe(c):
     them: the sinks, bf16, are dense MLPs of their own, each times its share."""
     mi = c.moe_inter
     s = struct(
-        router = linear(c.hidden, c.experts + c.sink, group = "router"),
+        router = linear(c.hidden, c.experts + c.sink),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
-        gate_up = expert_bank(c.experts, 2 * mi, c.hidden, dtype.nvfp4, group = "experts"),
-        down = expert_bank(c.experts, c.hidden, mi, dtype.nvfp4, group = "experts"),
-        sinks = [swiglu(c.hidden, mi, group = "mlp") for _ in range(c.sink)],
+        gate_up = expert_bank(c.experts, 2 * mi, c.hidden),
+        down = expert_bank(c.experts, c.hidden, mi),
+        sinks = [swiglu(c.hidden, mi) for _ in range(c.sink)],
     )
 
     def forward(s, x):
@@ -204,55 +197,157 @@ def packed_moe(c):
 
     return module(s, forward)
 
+# The release's normalization of a picture's channels (CLIP's).
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
+
+# A 40-pixel patch, a token, is folded from 5-pixel cells to 10-pixel ones to
+# the whole, then with itself, the second frame of a still's pair. The host
+# cuts it in 10-pixel tiles.
+CELL = 5
+TILE = 10
+TILES = 4
+
+# The release fills a picture's last patch with -1 of 255; pixels travel as
+# bytes, so a guest fills it with 0. It moves that column's rows alone, by a
+# fifth of what bf16 does.
+# How a picture is read: at its own size, a token a block. (Its release pads
+# with -1 of 255, and a canvas holds no less than 0.)
+PICTURE = {
+    "frame": {"past": {"factor": 40}},
+    "filter": "bicubic",
+    "span": ["", "<|unused_200054|>", ""],
+}
+
+def picture_tower(v, out):
+    """Each patch through four projections, a norm and GELU after each but
+    the last: no patch reads another."""
+    cell, tile, patch = v.widths
+    s = struct(
+        proj0 = linear(3 * CELL * CELL, cell),
+        norm0 = rmsnorm(cell, eps = v.norm_eps),
+        proj1 = linear(4 * cell, tile),
+        norm1 = rmsnorm(tile, eps = v.norm_eps),
+        proj2 = linear(TILES * TILES * tile, patch),
+        norm2 = rmsnorm(patch, eps = v.norm_eps),
+        proj3 = linear(2 * patch, out),
+        final_norm = rmsnorm(out, eps = v.norm_eps),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * TILE * TILE), MEAN, STD, "hwc", 1)
+        # A tile's four cells, each its rows of pixels.
+        at = iota_like(x, 3 * CELL * CELL)
+        row = at // float(3 * CELL)
+        at = at + row * float(3 * (TILE - CELL))
+        cells = []
+        for corner in [0, CELL, TILE * CELL, TILE * CELL + CELL]:
+            h = s.norm0(s.proj0(x.gather_cols(at + float(3 * corner))))
+            cells.append(ops.elemwise.gelu(h, False))
+        y = ops.elemwise.gelu(s.norm1(s.proj1(ops.gather.concat_cols(cells))), False)
+        y = ops.elemwise.gelu(s.norm2(s.proj2(ops.gather.merge_rows(y, TILES))), False)
+        return s.final_norm(s.proj3(ops.gather.concat_cols([y, y])))
+
+    return module(s, forward)
+
+def sound_tower(a, out):
+    """Each frame of a clip's log-mel, its bands' levels looked up in a table
+    of `a.levels` a band and summed, then normed: no frame reads another."""
+    s = struct(
+        table = weight([a.mels * a.levels, out]),
+        norm = rmsnorm(out, eps = a.norm_eps),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", "voxel", 1, dtype.f32, rows = most([1, a.mels, a.seconds * a.frames_a_second]))
+        bands, grid = ops.conv.pixel_unshuffle(x, grid, [1, a.mels, 1])
+        # The nearest of the levels, evenly spaced from the least to the most.
+        lo, hi = a.range
+        level = ((bands.max(lo).min(hi) - lo) * ((a.levels - 1) / (hi - lo)) + 0.5).floor()
+        ids = (level + iota_like(level, a.mels) * float(a.levels)).cast(dtype.i32)
+        y = s.norm(ops.gather.embed_weighted(ids, iota_like(level, a.mels) * 0.0 + 1.0, s.table, a.mels * a.levels))
+        output("hidden", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def hearing(a):
+    """What the sound tower `a` hears (`meta.audio`): the release's log-mel, a
+    frame every 50 ms, each over the 50 ms before it too."""
+    return {
+        "rate": 16000,
+        "mels": a.mels,
+        "n_fft": 1600,
+        "hop": 800,
+        "pad_to": 800,
+        "edge": "zeros",
+        "spectrum": "magnitude",
+        "spectrum_least": 1e-10,
+        "scale": "log10",
+        "least": 1e-10,
+        "convs": [],
+        "span": ["", "<|unused_200053|>", "<|audio_end|>"],
+        # No row hears another: a clip past a pass goes on in the next, which
+        # takes a row before it to be told so.
+        "lead": 1,
+    }
+
 def inkling(c):
     """The Inkling model of dimensions `c`."""
     head_scale = f32(1.0 / f32(c.mup))
     n_layers = c.layers
-    has_local = n_layers > 0 and c.global_every > 1
-    has_global = n_layers >= c.global_every
-    geometry = [
-        (c.local_kv_heads if has_local else 0, c.window),
-        (c.global_kv_heads if has_global else 0, None),
-    ]
-
     s = struct(
-        embed = embed(c.embed_vocab, c.hidden, group = "table"),
+        embed = embed(c.embed_vocab, c.hidden),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         layers = [decoder_layer(l, c) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        unembed = linear(c.hidden, c.vocab, group = "head"),
+        unembed = linear(c.hidden, c.vocab),
+        tower = picture_tower(c.vision, c.hidden) if c.vision != None else None,
+        ear = sound_tower(c.audio, c.hidden) if c.audio != None else None,
         tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
-        plans = [
-            ops.attn.plan(inputs, c.heads, kv_heads, c.head_dim, win) if kv_heads > 0 else None
-            for kv_heads, win in geometry
-        ]
-        y = s.embed_norm(s.embed(inputs.tokens()))
+        towered = s.tower(inputs) if s.tower != None else None
+        if s.ear != None:
+            text = hears(inputs, s.ear, c.hidden)
+            y = s.embed_norm(s.embed(text.spoken.tokens()))
+            if towered != None:
+                y = text.seat(y, towered)
+            y = merge([text.heard, y])
+        else:
+            y = s.embed_norm(s.embed(inputs.tokens()))
+            if towered != None:
+                y = y.on(fact.media).place(towered).everywhere()
 
         for layer in s.layers:
-            y = layer(y, inputs, geometry, plans)
-        x = s.final_norm(y) * head_scale
-        x = ops.gather.rows(x, inputs.readout_rows())
+            y = layer(y)
+        x = (s.final_norm(y) * head_scale).read()
         output("logits", ops.linear.lm_head(x, s.unembed))
-
-    # Imported to `target`: 4-bit codes on the MLPs (dense, routed and shared)
-    # alone; attention, the router and the tables at the compute dtype.
-    def precisions(target):
-        if target in [dtype.u4g64]:
-            held = compute(target)
-            stated = {"proj": held, "router": held, "table": held, "head": held}
-            # Packed banks keep the format they are declared in.
-            return dict(stated, experts = held) if c.packed else stated
-        return {}
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = published(c),
+        parts = dict({"vision": "tower"} if c.vision != None else {}, **({"audio": "ear"} if c.audio != None else {})),
+        media = {"vision": media.image(patch = TILE, block = TILES, mrope = False, mean = MEAN, std = STD)} if c.vision != None else {},
+        # Whether it takes pictures: a program built without its tower takes
+        # none.
+        meta = published(c, dict({"picture": PICTURE} if c.vision != None else {}, **({"audio": hearing(c.audio)} if c.audio != None else {}))),
     )
+
+# The towers both sizes release.
+VISION = struct(widths = [128, 320, 4800], norm_eps = 1e-6)
+
+AUDIO = struct(
+    mels = 80,
+    levels = 16,
+    range = [-7.0, 2.0],
+    frames_a_second = 20,
+    norm_eps = 1e-6,
+    # The most one pass hears; a longer clip takes more.
+    seconds = 600,
+)
 
 # The sizes of the releases, each its dimensions.
 SIZES = {
@@ -284,6 +379,8 @@ SIZES = {
         norm_eps = 1e-6,
         log_floor = 128000,
         log_alpha = 0.1,
+        vision = VISION,
+        audio = AUDIO,
     ),
     # Inkling-Small (thinkingmachines/Inkling-Small): 42 layers, every sixth
     # global; two dense layers, then 256 routed experts, six a token, beside two
@@ -314,23 +411,31 @@ SIZES = {
         norm_eps = 1e-6,
         log_floor = 128000,
         log_alpha = 0.1,
+        vision = VISION,
+        audio = AUDIO,
     ),
 }
 
-# Its routed experts follow the release: packed where it holds them so.
+# Its routed experts follow the release: packed where it holds them so, and as
+# values where an import recodes them.
 FORMS = {"packed": [True, False]}
 
-def config(size = "small", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+def config(size = "small", layers = None, experts = None, packed = False, vision = True, audio = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling")
+    c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling", context = 1048576)
+    if not vision:
+        c = amended(c, vision = None)
+    if not audio:
+        c = amended(c, audio = None)
     return amended(c, packed = packed, **({"experts": experts} if experts != None else {}))
 
-def model(size = "small", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+def model(size = "small", layers = None, experts = None, packed = False, vision = True, audio = True, kv_dtype = None, **overrides):
     """Inkling of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading a prefix
     of the whole checkpoint: `layers = 7, experts = 8`), kept as the NVFP4
-    release packs them where `packed`, else widened; its kv rows at the
-    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return inkling(config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides))
+    release packs them where `packed`, else widened; reading pictures unless `vision` is
+    false and hearing clips unless `audio` is; its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return inkling(config(size = size, layers = layers, experts = experts, packed = packed, vision = vision, audio = audio, kv_dtype = kv_dtype, **overrides))

@@ -52,3 +52,4 @@ template <typename T>
       const constant float&, const constant float&, uint2);
 
 instantiate_pixels(bfloat16, bfloat)
+instantiate_pixels(float32, float)

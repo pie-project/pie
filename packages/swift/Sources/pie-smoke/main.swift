@@ -4,7 +4,7 @@
 // which boots the model in this process and runs that inferlet once with
 // {"prompt", "max_tokens"} as its input, or
 //   swift run pie-smoke <http://host:port> ["prompt"]
-// which streams one chat turn from a `pie serve` whose `/` route mounts a
+// which streams one chat turn from a `pie-server` whose `/` route mounts a
 // driver (`chatml.wasm`).
 
 import Foundation

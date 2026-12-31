@@ -1,9 +1,11 @@
 #include "ssm/tile_sm80.cuh"
 #include "prim/state_rows.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
 __device__ __forceinline__ void kda_chunk_prep_impl(
+    Live live,
     const bf16* __restrict__ mixed,
     float eps,
     const bf16* __restrict__ raw_g,
@@ -21,8 +23,7 @@ __device__ __forceinline__ void kda_chunk_prep_impl(
     bf16* __restrict__ tb_out,
     bf16* __restrict__ p_out,
     float* __restrict__ gl_out,
-    int lanes, int H,
-    const u32* __restrict__ win)
+    int lanes, int H)
 {
     constexpr int D = 128;
     constexpr int R = KDA_CH / 2;  // a warp's rows
@@ -32,16 +33,15 @@ __device__ __forceinline__ void kda_chunk_prep_impl(
     const int hw = warp & 1;
     const int h = blockIdx.x * KDA16_TASKS + task;
     const int s = blockIdx.y;
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (lanes <= 0 || h >= H) return;
-    const int r = gdn_slot_lane<KDA_CH>(s, lanes, qo_indptr, begin_at, win);
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const int r = gdn_slot_lane<KDA_CH>(s, lanes, qo_indptr, begin_at);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
     const int j = s - (lane.t0 / KDA_CH + r);
     if (j < 0 || j * KDA_CH >= lane.T) return;
     const int ta = lane.t0 + j * KDA_CH;
     const int L = min(KDA_CH, lane.t0 + lane.T - ta);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const long long width = static_cast<long long>(H) * D;
     const int c = 4 * l;
     const int i0 = hw * R;
@@ -59,7 +59,7 @@ __device__ __forceinline__ void kda_chunk_prep_impl(
     auto store4 = [&](bf16* at, float a, float b, float cc, float d) {
         *reinterpret_cast<uint2*>(at) = make_uint2(pack_bf16x2(a, b), pack_bf16x2(cc, d));
     };
-    auto row_at = [&](int i) { return static_cast<long long>(ta + (i < L ? i : 0) + row0); };
+    auto row_at = [&](int i) { return static_cast<long long>(ta + (i < L ? i : 0)); };
     // The task's rows land in shared memory at once, each in the tile it
     // turns into: the gates in the scaled keys', the keys in their twins',
     // the queries in the scaled queries'. A lane reads back only its own
@@ -228,12 +228,12 @@ __device__ __forceinline__ void kda_chunk_prep_impl(
             const int i = g + 8 * half;
             const int jj = hw * 8 + 2 * t;
             const float bi = __shfl_sync(0xffffffffu, beta, i);
-            const bool live = i < L;
-            const float p0 = live && jj <= i ? qkc[2 * half] : 0.f;
-            const float p1 = live && jj + 1 <= i ? qkc[2 * half + 1] : 0.f;
+            const bool inside = i < L;
+            const float p0 = inside && jj <= i ? qkc[2 * half] : 0.f;
+            const float p1 = inside && jj + 1 <= i ? qkc[2 * half + 1] : 0.f;
             *reinterpret_cast<unsigned*>(pd + i * KDA_CH + jj) = pack_bf16x2(p0, p1);
-            As[i * (KDA_CH + 1) + jj] = live && jj < i ? acc[2 * half] * bi : 0.f;
-            As[i * (KDA_CH + 1) + jj + 1] = live && jj + 1 < i ? acc[2 * half + 1] * bi : 0.f;
+            As[i * (KDA_CH + 1) + jj] = inside && jj < i ? acc[2 * half] * bi : 0.f;
+            As[i * (KDA_CH + 1) + jj + 1] = inside && jj + 1 < i ? acc[2 * half + 1] * bi : 0.f;
         }
     }
     pair();
@@ -276,12 +276,12 @@ __global__ void __launch_bounds__(KDA16_TASKS * 64, 4) kda_chunk_prep(
     bf16* __restrict__ p_out,
     float* __restrict__ gl_out,
     int lanes, int H,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    kda_chunk_prep_impl(
-        mixed, eps, raw_g, raw_beta, A_log, dt_bias, lower_bound,
-        rows, qo_indptr, commit_len, begin_at,
-        qg_out, kg_out, ke_out, tb_out, p_out, gl_out, lanes, H, win);
+    windowed<&kda_chunk_prep_impl>(
+        win, by_rows(mixed, 3 * H * 128), eps, by_rows(raw_g, H * 128), by_rows(raw_beta, H), A_log,
+        dt_bias, lower_bound, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at), qg_out,
+        kg_out, ke_out, tb_out, p_out, gl_out, lanes, H);
 }
 
 // The sequential half: a block per (request, head, `64 NB` value columns)
@@ -349,8 +349,7 @@ __device__ __forceinline__ void kda16_walk(
     bool write_state,
     const u8* __restrict__ write_state_mask,
     float* __restrict__ out,
-    int H, int r, int h, int vt,
-    const u32* __restrict__ win)
+    int H, int r, int h, int vt)
 {
     constexpr int BK = 128;
     constexpr int V = 128;
@@ -369,9 +368,8 @@ __device__ __forceinline__ void kda16_walk(
         sg = reinterpret_cast<float*>(st + KDA_CH * KDA16_LDT);
     };
 
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int base = lane.t0 / KDA_CH + r;
     const int tid = threadIdx.x;
     const int l = tid & 31;
@@ -380,7 +378,7 @@ __device__ __forceinline__ void kda16_walk(
     // The warp's value columns, within the block's and overall.
     const int cw = (tid >> 5) * 16 * NB;
     const int c0 = vt * BV + cw;
-    float* state = rows.atom<float>(rows.row(lane.rl), h, static_cast<long long>(BK) * V);
+    float* state = rows.atom<float>(rows.row(r), h, static_cast<long long>(BK) * V);
 
     // The state fragments: per sixteen value rows, sixteen eight-wide key
     // tiles.
@@ -434,7 +432,7 @@ __device__ __forceinline__ void kda16_walk(
                 const int c = (e % (BV / 8)) * 8;
                 const bool in = i < L;
                 gdn_cp16(su + i * LDV + c,
-                         mixed + static_cast<long long>(ta + (in ? i : 0) + row0) * 3 * H * V + 2 * H * V + h * V +
+                         mixed + static_cast<long long>(ta + (in ? i : 0)) * 3 * H * V + 2 * H * V + h * V +
                              vt * BV + c,
                          in);
             }
@@ -533,7 +531,7 @@ __device__ __forceinline__ void kda16_walk(
                     for (int e = 0; e < 4; ++e) {
                         const int i = nt * 8 + 2 * t + (e & 1);
                         if (i < L) {
-                            out[(static_cast<long long>(ta + i + row0) * H + h) * V + c0 + 16 * nb + g + 8 * (e >> 1)] =
+                            out[(static_cast<long long>(ta + i) * H + h) * V + c0 + 16 * nb + g + 8 * (e >> 1)] =
                                 oh[nb][nt][e];
                         }
                     }
@@ -562,7 +560,7 @@ __device__ __forceinline__ void kda16_walk(
         load(jc + 2);
     }
 
-    if (write_state && row_persists(write_state_mask, lane.rl)) {
+    if (write_state && row_persists(write_state_mask, r)) {
         #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
             #pragma unroll
@@ -575,6 +573,30 @@ __device__ __forceinline__ void kda16_walk(
                 }
             }
         }
+    }
+}
+
+__device__ __forceinline__ void kda_chunk_scan_rows(
+    Live live, const float* __restrict__ decay, const bf16* __restrict__ mixed,
+    const bf16* __restrict__ qg, const bf16* __restrict__ kg, const bf16* __restrict__ ke,
+    const bf16* __restrict__ tb, const bf16* __restrict__ pm, StateRows rows,
+    const u32* __restrict__ qo_indptr, const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at, bool write_state, const u8* __restrict__ write_state_mask,
+    float* __restrict__ out, int lanes, int H, int wide_at) {
+    lanes = static_cast<int>(live.lanes(lanes));
+    const int b = static_cast<int>(blockIdx.x);
+    if (lanes * H > wide_at) {
+        if (b < lanes * H) {
+            kda16_walk<2>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
+                          commit_len, begin_at, write_state, write_state_mask, out, H, b / H, b % H, 0);
+        }
+    } else {
+        const int vt = b & 1;
+        const int h = (b >> 1) % H;
+        const int r = b / (2 * H);
+        if (r >= lanes) return;
+        kda16_walk<1>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
+                      commit_len, begin_at, write_state, write_state_mask, out, H, r, h, vt);
     }
 }
 
@@ -594,23 +616,11 @@ __global__ void __launch_bounds__(128) kda_chunk_scan(
     const u8* __restrict__ write_state_mask,
     float* __restrict__ out,
     int lanes, int H, int wide_at,
-    const u32* __restrict__ win)
-{
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
-    const int b = static_cast<int>(blockIdx.x);
-    if (lanes * H > wide_at) {
-        if (b < lanes * H) {
-            kda16_walk<2>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
-                          commit_len, begin_at, write_state, write_state_mask, out, H, b / H, b % H, 0, win);
-        }
-    } else {
-        const int vt = b & 1;
-        const int h = (b >> 1) % H;
-        const int r = b / (2 * H);
-        if (r >= lanes) return;
-        kda16_walk<1>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
-                      commit_len, begin_at, write_state, write_state_mask, out, H, r, h, vt, win);
-    }
+    FireWindow win) {
+    windowed<&kda_chunk_scan_rows>(
+        win, decay, by_rows(mixed, 3 * H * 128), qg, kg, ke, tb, pm, rows, qo_indptr,
+        by_lanes(commit_len), by_lanes(begin_at), write_state, by_lanes(write_state_mask),
+        by_rows(out, H * 128), lanes, H, wide_at);
 }
 
 }
@@ -628,7 +638,7 @@ extern "C" __global__ __launch_bounds__(::pie::ssm::KDA16_TASKS * 64, 4) void pi
     unsigned char* __restrict__ scratch,
     int off_qg, int off_kg, int off_ke, int off_tb, int off_pm, int off_gl,
     int lanes, int H,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     ::pie::bf16* qg_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_qg));
     ::pie::bf16* kg_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_kg));
@@ -636,10 +646,10 @@ extern "C" __global__ __launch_bounds__(::pie::ssm::KDA16_TASKS * 64, 4) void pi
     ::pie::bf16* tb_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_tb));
     ::pie::bf16* p_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_pm));
     float* gl_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gl));
-    ::pie::ssm::kda_chunk_prep_impl(
-        mixed, eps, raw_g, raw_beta, A_log, dt_bias, lower_bound,
-        rows, qo_indptr, nullptr, nullptr,
-        qg_out, kg_out, ke_out, tb_out, p_out, gl_out, lanes, H, win);
+    ::pie::windowed<&::pie::ssm::kda_chunk_prep_impl>(
+        win, ::pie::by_rows(mixed, 3 * H * 128), eps, ::pie::by_rows(raw_g, H * 128),
+        ::pie::by_rows(raw_beta, H), A_log, dt_bias, lower_bound, rows, qo_indptr, nullptr, nullptr,
+        qg_out, kg_out, ke_out, tb_out, p_out, gl_out, lanes, H);
 }
 
 extern "C" __global__ __launch_bounds__(128) void pie_kda_chunk_scan(
@@ -651,7 +661,7 @@ extern "C" __global__ __launch_bounds__(128) void pie_kda_chunk_scan(
     int write_state,
     float* __restrict__ out,
     int lanes, int H, int wide_at,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* decay = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gl));
     const ::pie::bf16* qg = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_qg));
@@ -659,19 +669,7 @@ extern "C" __global__ __launch_bounds__(128) void pie_kda_chunk_scan(
     const ::pie::bf16* ke = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_ke));
     const ::pie::bf16* tb = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_tb));
     const ::pie::bf16* pm = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_pm));
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
-    const int b = static_cast<int>(blockIdx.x);
-    if (lanes * H > wide_at) {
-        if (b < lanes * H) {
-            ::pie::ssm::kda16_walk<2>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
-                                      nullptr, nullptr, write_state != 0, nullptr, out, H, b / H, b % H, 0, win);
-        }
-    } else {
-        const int vt = b & 1;
-        const int h = (b >> 1) % H;
-        const int r = b / (2 * H);
-        if (r >= lanes) return;
-        ::pie::ssm::kda16_walk<1>(decay, mixed, qg, kg, ke, tb, pm, rows, qo_indptr,
-                                  nullptr, nullptr, write_state != 0, nullptr, out, H, r, h, vt, win);
-    }
+    ::pie::windowed<&::pie::ssm::kda_chunk_scan_rows>(
+        win, decay, ::pie::by_rows(mixed, 3 * H * 128), qg, kg, ke, tb, pm, rows, qo_indptr, nullptr, nullptr,
+        write_state != 0, nullptr, ::pie::by_rows(out, H * 128), lanes, H, wide_at);
 }

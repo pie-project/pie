@@ -1,7 +1,9 @@
 mod concat;
 mod embed;
 mod grid_taps;
+mod grouped;
 mod ngram;
+mod pixels;
 mod qkv_padded;
 mod rows;
 mod segment_pool;

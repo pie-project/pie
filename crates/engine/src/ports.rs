@@ -35,15 +35,21 @@ type Result<T> = std::result::Result<T, PortError>;
 /// lane by name, naming the skip.
 pub const SKIP_TOKEN: u32 = u32::MAX;
 
-/// The rows of the widest table `trace` gathers by id: a token id at or past
-/// it names no row ([`out_of_range`]). `None` where it gathers none.
+/// The rows of the widest table `trace` gathers by its tokens themselves: a
+/// token id at or past it names no row ([`out_of_range`]). A table gathered
+/// by ids the program works out (an n-gram's row, a code within its book)
+/// bounds no token. `None` where the tokens gather none.
 #[must_use]
 pub fn token_rows(trace: &poem_ir::Trace) -> Option<u32> {
+    use poem_ir::{Def, Gather, Operation, RuntimeInput};
     trace
         .nodes
         .iter()
         .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(poem_ir::Gather::Embed { vocab, .. }) => Some(*vocab),
+            Operation::Gather(Gather::Embed { ids, vocab, .. }) => {
+                let ids = &trace.values[ids.0 as usize].def;
+                matches!(ids, Def::Input(RuntimeInput::Tokens)).then_some(*vocab)
+            }
             _ => None,
         })
         .max()

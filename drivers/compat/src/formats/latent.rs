@@ -53,6 +53,14 @@ const FORMATS: &[(&str, (&str, u32))] = &[
             14,
         ),
     ),
+    // (its release's chat, thinking: pipeline_moss_image.py `encode_prompt`)
+    (
+        "moss_image",
+        (
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            0,
+        ),
+    ),
     (
         "z_image",
         ("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", 0),

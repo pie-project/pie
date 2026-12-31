@@ -4,6 +4,7 @@
 //! the probed facts and applied whole or not at all.
 
 pub mod curves;
+pub mod files;
 pub mod ladder;
 pub mod profile;
 pub mod rates;
@@ -30,7 +31,7 @@ pub use shelf::{
 pub use spec::{Alternative, Constant, Domain, Kind, Shape, Sort, Spec, Tune, Value, Var};
 pub use when::When;
 
-/// The backends `pie tune` can measure.
+/// The backends `pie-tune` can measure.
 const TUNABLE: &[&str] = &["metal", "cuda", "vulkan"];
 
 /// What `pie` prints when a device runs without a profile measured on it.

@@ -34,7 +34,7 @@ def forward(s, inputs):
     scores = ops.linear.matmul_f32(x, s.router)
     routes, weights = ops.linear.moe_route(scores, 8, 2, routing.softmax())
     x = ops.linear.weighted_sum(ops.linear.indexed_matmul(x, s.bank, routes, 2), weights)
-    x = ops.gather.rows(x, inputs.readout_rows())
+    x = x.read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():

@@ -86,8 +86,8 @@ fn a_weight_served_as_stored_is_held_at_the_dtype_its_read_yields() {
     let stored = program(LAID).stored_precisions(&src).unwrap();
     // Its stored tensors spell 128-square tiles; its read lays a row each.
     assert_eq!(stored["proj"].dtype, Dtype::E4m3g128);
-    // The table states its dtype, and holds it whatever is stored.
-    assert!(!stored.contains_key("embed"), "{stored:?}");
+    // What the table is stored at is the checkpoint's to say.
+    assert_eq!(stored["embed"].dtype, Dtype::Bf16);
     let knobs = Knobs {
         precisions: stored,
         ..Knobs::default()

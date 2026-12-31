@@ -1,11 +1,11 @@
 #![allow(unsafe_code)]
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ztensor::Term;
 use ztensor::format::cbor::Value;
 
 use crate::error::Error;
+use crate::file::serve::Pointers;
 use crate::layout::Records;
 use crate::term::blob_planes;
 
@@ -74,12 +74,12 @@ impl<'a> Object<'a> {
     }
 }
 
-/// Writes `objects` to `path` as a serving artifact, its attributes the
-/// `provenance` alone.
+/// Writes `objects` to `path` as a serving artifact, naming what
+/// `pointers` names.
 pub fn write(
     path: &Path,
     _records: &Records,
-    provenance: &BTreeMap<String, String>,
+    pointers: &Pointers,
     align: u64,
     objects: &[Object<'_>],
     fill: impl FnMut(&str, usize, &mut Chunks<'_>) -> Result<(), Error>,
@@ -91,7 +91,7 @@ pub fn write(
     refuse_for_space(directory, path, objects)?;
 
     let temp = partial_path(path);
-    if let Err(why) = emit(&temp, provenance, align, objects, fill) {
+    if let Err(why) = emit(&temp, pointers, align, objects, fill) {
         let _ = std::fs::remove_file(&temp);
         return Err(why);
     }
@@ -108,7 +108,7 @@ pub fn write(
 
 fn emit(
     target: &Path,
-    provenance: &BTreeMap<String, String>,
+    pointers: &Pointers,
     align: u64,
     objects: &[Object<'_>],
     mut fill: impl FnMut(&str, usize, &mut Chunks<'_>) -> Result<(), Error>,
@@ -130,7 +130,7 @@ fn emit(
             return Err(why);
         }
     }
-    writer.set_attributes(super::write::serving_attributes(provenance));
+    writer.set_attributes(pointers.attributes());
     writer.finish().map_err(Error::from)?;
     // Flushing a file asks for write access on Windows; unix takes either.
     std::fs::OpenOptions::new()

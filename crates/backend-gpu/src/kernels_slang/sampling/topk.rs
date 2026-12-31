@@ -6,7 +6,7 @@ use dtype::Dtype;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, dtype_dispatch, nonzero, refuse};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::sampling::fold;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const TOPK: &str = "sampling/topk.slang";
 
@@ -18,16 +18,16 @@ const MOST: u32 = 16;
 
 /// `values[r]` and `indices[r]`: the `k` largest of `x[r]` and their columns,
 /// best first, the earlier column of two equal, NaNs skipped, a slot past the
-/// row's values 0 at column 0. `x`'s first value is half `skip` of its
-/// binding.
+/// row's values 0 at column 0.
 pub fn top_k(
     ctx: &Ctx<'_>,
-    (x, skip): (Tensor, u32),
+    x: impl Into<Placed>,
     k: u32,
-    values: Tensor,
-    indices: Tensor,
+    values: impl Into<Placed>,
+    indices: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "sampling.top_k";
+    let (x, values, indices): (Placed, Placed, Placed) = (x.into(), values.into(), indices.into());
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "sampling_topk_bf16",
         F32 => "sampling_topk_f32",
@@ -57,7 +57,9 @@ pub fn top_k(
             x.width.arg(),
             k.arg(),
             rows.arg(),
-            skip.arg(),
+            x.at.arg(),
+            values.at.arg(),
+            indices.at.arg(),
         ],
     )
 }

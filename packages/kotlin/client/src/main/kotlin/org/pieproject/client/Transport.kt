@@ -23,7 +23,7 @@ public interface PieTransport : AutoCloseable {
 }
 
 /**
- * A `pie serve` gateway at `ws://host:port` (its `/_pie/ws` route when the URL
+ * A `pie-server` gateway at `ws://host:port` (its `/_pie/ws` route when the URL
  * names no path). [identity] is the `x-pie-identity` header (`tenant/user`)
  * the gateway requires of a client no edge proxy fronts.
  */

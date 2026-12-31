@@ -2,9 +2,14 @@
 
 use daemon::ui;
 
+mod bands;
+mod beside;
 mod check;
 mod facts;
 mod import;
+mod left_out;
+mod misnamed;
+mod runs;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +18,6 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use checkpoint::executor::Progress;
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve::{SOURCE_KEY, VERSION_KEY};
 use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
@@ -50,7 +54,7 @@ enum Command {
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and what its model publishes.
+    /// Inspect a `.zt` serving artifact: its layout, entry, driver, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
@@ -61,52 +65,70 @@ enum Command {
         #[arg(long, value_name = "FILE|PATH")]
         arch: Option<String>,
 
-        /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+        /// One of the architecture's arguments (`-a size=d4b`). Repeatable.
         #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
         args: Vec<String>,
     },
 
-    /// Check whether a local checkpoint or adapter directory is supported by the catalog.
+    /// Check whether a local checkpoint or adapter directory is supported by the catalog: exits 1
+    /// where nothing serves it.
     Check(CheckArgs),
 
     /// List every model architecture family supported by the catalog.
     Families,
+
+    /// List the words a model file and its importer are written in, each with what it does.
+    Words {
+        /// Only the words that hold this text (`ops.linear`, `x.`, `rope`).
+        part: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
 pub struct ImportArgs {
-    /// Local checkpoint directory (`config.json` + `*.safetensors`) or `.gguf` / `.zt` file.
+    /// The checkpoint: a release's directory as it was downloaded (safetensors, torch files or a
+    /// diffusers pipeline), or one `.gguf` file.
     pub source: String,
 
-    /// Output `.zt` file or target directory (defaults to `./<specialized>.zt`).
+    /// Output `.zt` file or target directory. None named, a file here named by the model entry and
+    /// its arguments (`qwen35(size=d4b).zt`).
     #[arg(long, short = 'o', value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
+    /// The directory of a draft head released apart from its model, imported with it: the drafter
+    /// is named too, with the size it drafts for (`--arch qwen35.poem -a size=d9b
+    /// -a drafter=dflash`).
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
     /// The architecture the checkpoint is imported for: a model file
-    /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
-    /// named, the entry that reads the checkpoint as it is stored.
+    /// (`qwen35.poem`, one of those `ztensor families` lists) or a path to
+    /// one. None named, the entry that reads the checkpoint as it is stored;
+    /// `-a`, `--precision` and `--importer` need it named.
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
 
-    /// One of the arguments the architecture's `def model(...)` takes
-    /// (`-a size=4b`): a TOML scalar, else the text as written. Repeatable.
-    /// An import writes the canonical artifact, each weight as the program
-    /// declares it, at `--precision` where one is named: it takes no
-    /// deployment's parts or kv.
+    /// One of the arguments the architecture's `def model(...)` takes (`-a size=d4b`, `-a
+    /// drafter=mtp`): a TOML scalar, else the text as written. Repeatable. An import writes the
+    /// canonical artifact, each weight as the program declares it, at `--precision` where one
+    /// is named: it takes no deployment's parts or kv. `-a dtype=f32`, of any architecture,
+    /// keeps what the release stores in f32 so, and computes in it where served with it too.
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
-    /// The target its weights are imported to (`u4g64`): each group at the
-    /// dtype the model's `precisions(target)` states, else at it; a weight
-    /// the release stores quantized is kept as stored. None named, each as
-    /// the release stores it. The artifact holds them so: serving it names
-    /// none.
+    /// The quantized target its weights are imported to (`u4g64`): the products
+    /// of its repeated layers at it, what the importer's `precisions` names
+    /// as that says, the rest as the model computes; one the release stores
+    /// quantized is kept as stored (see `--recode`). None named, each as the
+    /// release stores it.
     #[arg(long, value_name = "DTYPE", requires = "arch", value_parser = parse_precision)]
     pub precision: Option<poem::Dtype>,
+
+    /// Also import to `--precision` the weights the release stores quantized
+    /// (FP8, NVFP4), projections and experts alike: each is decoded and
+    /// quantized again, rounded a second time.
+    #[arg(long, requires = "precision")]
+    pub recode: bool,
 
     /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.poem`,
     /// loading its family's `../models/<family>.poem` for its `config`);
@@ -115,11 +137,22 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH", requires = "arch")]
     pub importer: Option<PathBuf>,
 
+    /// Import the model without this part of it (`vision`, `audio`), where the release holds
+    /// none of it, or not all: refused otherwise, as an argument (`-a vision=false`) leaves
+    /// out one it holds. An import that misses a part names it. Repeatable.
+    #[arg(long, value_name = "PART")]
+    pub without: Vec<String>,
+
+    /// Fetch nothing. Without it, a file the model reads and another release holds (a vocoder,
+    /// a tokenizer) is taken from Hugging Face's cache, or fetched into it by your `hf`.
+    #[arg(long)]
+    pub offline: bool,
+
     /// Plan and report peak disk without writing an artifact.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Overwrite an existing artifact even when up-to-date.
+    /// Write over an existing artifact, which is kept otherwise.
     #[arg(long)]
     pub force: bool,
 
@@ -163,11 +196,12 @@ pub struct CheckArgs {
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
 
-    /// The architecture serving a `.zt` (`qwen35.poem`), as `[model] arch`.
+    /// The architecture serving a `.zt`, reading a checkpoint in place of whichever does, or
+    /// taking an adapter (`qwen35.poem`), as `[model] arch`.
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
 
-    /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+    /// One of the architecture's arguments (`-a size=d4b`). Repeatable.
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 }
@@ -226,6 +260,34 @@ impl ui::Report for FamiliesReport {
     }
 }
 
+/// The words of the language, each how it is called and what it does.
+#[derive(serde::Serialize)]
+#[serde(transparent)]
+struct WordsReport(Vec<(String, String)>);
+
+impl WordsReport {
+    fn holding(part: Option<&str>) -> Self {
+        let words = poem::star::words().into_iter();
+        Self(
+            words
+                .filter(|word| part.is_none_or(|part| word.call.contains(part)))
+                .map(|word| (word.call, word.about))
+                .collect(),
+        )
+    }
+}
+
+impl ui::Report for WordsReport {
+    fn render(&self, palette: &Palette) {
+        for (call, about) in &self.0 {
+            println!("{}", palette.bold(call));
+            if !about.is_empty() {
+                println!("    {about}");
+            }
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(transparent)]
 struct CheckedReport(Checked);
@@ -269,8 +331,7 @@ struct ArtifactInfo {
     bytes: u64,
     tensors: usize,
     entry: Option<String>,
-    written_by: Option<String>,
-    source: Option<String>,
+    driver: Option<String>,
     served: Option<facts::ServedFacts>,
 }
 
@@ -282,6 +343,9 @@ impl ui::Report for ArtifactInfo {
         if let Some(entry) = &self.entry {
             row("entry", entry.clone());
         }
+        if let Some(driver) = &self.driver {
+            row("driver", driver.clone());
+        }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
         row(
@@ -291,12 +355,6 @@ impl ui::Report for ArtifactInfo {
                 n => format!("root + {n} shards"),
             },
         );
-        if let Some(source) = &self.source {
-            row("source", source.clone());
-        }
-        if let Some(written_by) = &self.written_by {
-            row("written by", format!("pie {written_by}"));
-        }
         table.print(palette);
 
         if let Some(served) = &self.served {
@@ -376,9 +434,18 @@ fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<A
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let attributes = checkpoint::file::zt::read_attributes(&root)?;
-    let written_by = attributes.get(VERSION_KEY).cloned();
-    let source = attributes.get(SOURCE_KEY).cloned();
+    let (named, driver) = match runtime::arch::Arch::of_artifact(&root) {
+        Ok((named, driver)) => (Some(named), driver.map(|driver| driver.file)),
+        Err(why) => {
+            eprintln!("{}", why.0);
+            (None, None)
+        }
+    };
+    let arch = match (named, arch) {
+        (Some(named), Some(stated)) => Some(named.restated(stated.clone())),
+        (named, stated) => named.or(stated.cloned()),
+    };
+    let arch = arch.as_ref();
     let trace_platform = import::default_host_platform();
     let served = facts::of_artifact(&root, arch, trace_platform);
     let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
@@ -390,8 +457,7 @@ fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<A
         bytes,
         tensors,
         entry,
-        written_by,
-        source,
+        driver,
         served,
     })
 }
@@ -421,7 +487,15 @@ fn main() -> ExitCode {
 
 /// The dtype `--precision` spells (`u4g64`).
 fn parse_precision(spelled: &str) -> Result<poem::Dtype, String> {
-    poem::star::dtype_of(spelled).ok_or_else(|| format!("`{spelled}` names no dtype"))
+    poem::star::dtype_of(spelled).ok_or_else(|| {
+        let targets = poem::Dtype::ALL.iter().copied();
+        let targets = targets.filter(|at| poem::import::encoded_on_import(*at));
+        let targets: Vec<String> = targets.map(poem::star::word).collect();
+        format!(
+            "`{spelled}` names no dtype; those an import quantizes to are {}",
+            targets.join(", ")
+        )
+    })
 }
 
 /// The program `--arch` and `-a` name, whose canonical artifact the import
@@ -465,8 +539,11 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 aux: args.aux,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,
+                recode: args.recode,
                 out: args.out,
                 dry_run: args.dry_run,
+                offline: args.offline,
+                without: args.without,
                 force: args.force,
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
@@ -484,13 +561,18 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             Answer::report(inspect_artifact(&path, arch.as_ref())?)
         }
         Command::Families => Answer::report(FamiliesReport(check::families())),
+        Command::Words { part } => Answer::report(WordsReport::holding(part.as_deref())),
         Command::Check(args) => {
             let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
             let arch = arch_of(args.arch.as_deref(), &args.args)?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
                 let checked = check::check(source, platform, arch.as_ref())?;
-                Answer::report(CheckedReport(checked))
+                let code = match checked.verdict {
+                    Verdict::Unsupported => ExitCode::FAILURE,
+                    Verdict::Ready | Verdict::Convert => ExitCode::SUCCESS,
+                };
+                Answer::report(CheckedReport(checked)).with_code(code)
             } else {
                 let lines: Vec<String> = std::io::stdin()
                     .lock()

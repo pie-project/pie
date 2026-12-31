@@ -38,13 +38,18 @@ pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, E
     }
 
     Err(Error::Checkpoint(format!(
-        "no model.safetensors[.index.json] in {}",
+        "no weights in {}: they are its `.safetensors`, torch or GGUF files, or a diffusers \
+         pipeline's, whose `model_index.json` lies beside its folders; where a folder of it holds \
+         them, import that one",
         snapshot_dir.display()
     )))
 }
 
+/// How the name of a file listing a release's shards ends.
+pub const INDEX: &str = ".index.json";
+
 /// The shards `index` (a `model.safetensors.index.json`) names, in `snapshot_dir`.
-fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Error> {
+pub fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Error> {
     let text = std::fs::read_to_string(index)
         .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
@@ -68,6 +73,45 @@ fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Err
         .into_iter()
         .map(|s| snapshot_dir.join(s))
         .collect())
+}
+
+/// The torch files a release holding no other weights is read from: its
+/// `pytorch_model.bin`, else the shards its index names, else the one torch
+/// file it holds. Their tensors alone are read, no pickle run; `None` where
+/// it holds no torch file.
+#[cfg(feature = "import")]
+pub fn torch_files(snapshot_dir: &Path) -> Result<Option<Vec<PathBuf>>, Error> {
+    let single = snapshot_dir.join("pytorch_model.bin");
+    if single.is_file() {
+        return Ok(Some(vec![single]));
+    }
+    let index = snapshot_dir.join("pytorch_model.bin.index.json");
+    if index.is_file() {
+        return indexed_shards(snapshot_dir, &index).map(Some);
+    }
+    let Ok(entries) = std::fs::read_dir(snapshot_dir) else {
+        return Ok(None);
+    };
+    let mut found: Vec<PathBuf> = (entries.flatten().map(|entry| entry.path()))
+        .filter(|path| {
+            let torch = |ext| ["pth", "pt", "bin"].iter().any(|t| ext == *t);
+            path.is_file() && path.extension().is_some_and(torch)
+        })
+        .collect();
+    if found.len() > 1 {
+        found.sort();
+        let names: Vec<String> = (found.iter().filter_map(|path| path.file_name()))
+            .map(|name| format!("`{}`", name.to_string_lossy()))
+            .collect();
+        return Err(Error::Checkpoint(format!(
+            "{} holds {} torch files and no other weights, and nothing says which are the \
+             model's: {}",
+            snapshot_dir.display(),
+            names.len(),
+            names.join(", ")
+        )));
+    }
+    Ok((!found.is_empty()).then_some(found))
 }
 
 /// `paths`, containers of one folder, parted into the release's own weight
@@ -154,16 +198,21 @@ fn named_safetensors_files(snapshot_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn discover_gguf_files(snapshot_dir: &Path) -> Result<Option<Vec<PathBuf>>, Error> {
+pub(crate) fn discover_gguf_files(snapshot_dir: &Path) -> Result<Option<Vec<PathBuf>>, Error> {
     let named = snapshot_dir.join("model.gguf");
     if named.is_file() {
         return Ok(Some(vec![named]));
     }
-    let Ok(entries) = std::fs::read_dir(snapshot_dir) else {
-        return Ok(None);
-    };
+    match gguf_files(snapshot_dir).first() {
+        Some(first) => gguf_shard_set(first).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The GGUF files of `dir`, by name.
+pub(crate) fn gguf_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     let mut ggufs: Vec<PathBuf> = entries
-        .flatten()
         .map(|e| e.path())
         .filter(|p| {
             p.extension()
@@ -171,13 +220,16 @@ fn discover_gguf_files(snapshot_dir: &Path) -> Result<Option<Vec<PathBuf>>, Erro
         })
         .collect();
     ggufs.sort();
-    match ggufs.first() {
-        Some(first) => gguf_shard_set(first).map(Some),
-        None => Ok(None),
-    }
+    ggufs
 }
 
-fn gguf_shard_set(path: &Path) -> Result<Vec<PathBuf>, Error> {
+/// The parts of the split GGUF `path` is one of (`name-00001-of-00003.gguf`),
+/// in order; `path` alone where its name is no part's.
+///
+/// # Errors
+///
+/// A part is not beside it.
+pub fn gguf_shard_set(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let Some((prefix, own, count)) = split_shard_name(path) else {
         return Ok(vec![path.to_path_buf()]);
     };
@@ -200,7 +252,12 @@ fn gguf_shard_set(path: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(shards)
 }
 
-fn split_shard_name(path: &Path) -> Option<(String, u32, u32)> {
+/// What the parts of the split GGUF `path` is one of are named by, the part it
+/// is, and how many there are.
+pub fn split_shard_name(path: &Path) -> Option<(String, u32, u32)> {
+    if !path.extension()?.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
     let stem = path.file_stem()?.to_str()?;
     let (head, count) = stem.rsplit_once("-of-")?;
     let (prefix, index) = head.rsplit_once('-')?;
@@ -338,6 +395,11 @@ fn discover(snapshot_dir: &Path) -> Result<Discovered, Error> {
         Ok(files) => Ok(Discovered::Set(files)),
         Err(safetensors_err) => match discover_gguf_files(snapshot_dir)? {
             Some(files) => Ok(one_or_set(files)),
+            #[cfg(feature = "import")]
+            None => torch_files(snapshot_dir)?
+                .map(one_or_set)
+                .ok_or(safetensors_err),
+            #[cfg(not(feature = "import"))]
             None => Err(safetensors_err),
         },
     }
@@ -364,7 +426,7 @@ pub fn parse_metadata(snapshot_dir: &Path) -> Result<Metadata, Error> {
 
 /// The metadata of the files `files` under `dir` alone: the checkpoint an
 /// import naming the files it reads reads ([`crate::file::snapshot::open_files`]).
-pub fn parse_metadata_files(dir: &Path, files: &[String]) -> Result<Metadata, Error> {
+pub fn parse_metadata_files(dir: &Path, files: &[Vec<String>]) -> Result<Metadata, Error> {
     zt::describe(&crate::file::snapshot::open_files(dir, files)?)
 }
 

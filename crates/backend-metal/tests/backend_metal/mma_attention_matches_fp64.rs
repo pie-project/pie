@@ -14,7 +14,13 @@ fn mma_attention_matches_fp64() {
     };
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    let tuning = backend_metal::chip::tuning("[kernel]\nsdpa.prefill = \"tiled\"", false);
+    // The simdgroup-matrix form, and where the chip has the tensor ops the
+    // register-fed one.
+    let form = |own: &str| backend_metal::chip::tuning(&format!("[kernel]\n{own}"), false);
+    let mut forms = vec![form("sdpa.prefill = \"tiled\"")];
+    if form("").with_family(dev.family()).tensor_ops() {
+        forms.push(form("sdpa.prefill = \"mpp\"\nsdpa.register = true"));
+    }
     // (head dim, rows, query heads, kv heads, requests, pages per request, first position)
     // Interleaved owners bring a request's rows back in later runs of a tile.
     for (d, m, qh, kh, requests, np, base) in [
@@ -45,6 +51,18 @@ fn mma_attention_matches_fp64() {
         };
         let kp = upload(&bytes(&k));
         let vp = upload(&bytes(&v));
+        // Cells no row reads, holding what no row may take a trace of: the last
+        // three of a request's pages, and the one before a 19-key window's first.
+        let unread = |t: usize| t + 3 >= np * page || t + 19 == base;
+        let (mut kn, mut vn) = (k.clone(), v.clone());
+        for (at, &slot) in pages.iter().enumerate() {
+            for t in (0..page).filter(|t| unread(at % np * page + t)) {
+                let cell = (slot as usize * page + t) * kh * d;
+                kn[cell..cell + kh * d].fill(f32::NAN);
+                vn[cell..cell + kh * d].fill(f32::NAN);
+            }
+        }
+        let (kn, vn) = (upload(&bytes(&kn)), upload(&bytes(&vn)));
         let qb = upload(&bytes(&q));
         let y = upload(&vec![0xa5; q.len() * 2 + 64]);
         let pb = upload(&u32s(&pages));
@@ -69,19 +87,39 @@ fn mma_attention_matches_fp64() {
         .paged_densely();
         // mode 0 is plain causal, 1 a sparse mask, 2 a mask that also admits later keys,
         // 3 a sparse mask past a committed boundary: every key below `base` is read
-        // whatever the plane says, and the plane's column `c` is key `base + c`.
-        for (window, mode) in [
-            (None, 0u8),
-            (Some(19u32), 1),
-            (None, 1),
-            (None, 2),
-            (None, 3),
-            (Some(19u32), 3),
-        ] {
+        // whatever the plane says, and the plane's column `c` is key `base + c`;
+        // 4 a mask that drops the cells no row reads, over planes that hold NaN there.
+        use attn::Front::{Causal, Keys};
+        for ((window, mode, front), tuning) in [
+            (None, 0u8, Causal),
+            (Some(19u32), 1, Causal),
+            (None, 1, Causal),
+            (None, 2, Causal),
+            (None, 3, Causal),
+            (Some(19u32), 3, Causal),
+            (Some(19u32), 4, Causal),
+            (None, 0, Keys(None)),
+            (Some(19), 1, Keys(None)),
+            (Some(19), 4, Keys(None)),
+            (Some(19), 4, Keys(Some(5))),
+        ]
+        .into_iter()
+        .flat_map(|case| forms.iter().map(move |tuning| (case, tuning)))
+        {
+            let mut pool = pool;
+            if mode == 4 {
+                pool.keys = tensor(&kn, slots, kh * d, Dtype::Bf16);
+                pool.values = tensor(&vn, slots, kh * d, Dtype::Bf16);
+            }
             let origin = if mode == 3 { base } else { 0 };
-            let mask: Vec<u8> = (0..m * np * page).map(|i| u8::from(i % 7 != 0)).collect();
+            let mask: Vec<u8> = (0..m * np * page)
+                .map(|i| match mode {
+                    4 => u8::from(!unread(i % (np * page))),
+                    _ => u8::from(i % 7 != 0),
+                })
+                .collect();
             let mb = upload(&mask_bits(&mask, np * page));
-            let flag = if mode == 3 { 1 } else { u32::from(mode) };
+            let flag = if mode >= 3 { 1 } else { u32::from(mode) };
             let eb = upload(&mask_words(&vec![flag | ((origin as u32) << 2); m]));
             let plan = PrefillPlan {
                 positions: tensor(&po, m, 1, Dtype::I32),
@@ -96,10 +134,12 @@ fn mma_attention_matches_fp64() {
             let mut reference_lse = vec![0f64; m * qh];
             for row in 0..m {
                 for head in 0..qh {
-                    let last = if mode == 2 {
-                        np * page - 1
-                    } else {
-                        pos[row] as usize
+                    let held = np * page - 1;
+                    let last = match front {
+                        Keys(None) => held,
+                        Keys(Some(ahead)) => held.min((pos[row] + ahead) as usize),
+                        Causal if mode == 2 => held,
+                        Causal => pos[row] as usize,
                     };
                     let mut scores = vec![];
                     for t in 0..=last {
@@ -142,12 +182,12 @@ fn mma_attention_matches_fp64() {
                 plan.mask,
                 &pool,
                 window,
-                attn::Front::Causal,
+                front,
                 d as u32,
                 scale,
                 tensor(&y, m, qh * d, Dtype::Bf16),
                 requests as u32,
-                &tuning,
+                tuning,
             )
             .unwrap();
             frame.commit().unwrap();
@@ -164,7 +204,7 @@ fn mma_attention_matches_fp64() {
                 .sum::<f64>()
                 / reference.iter().map(|b| b * b).sum::<f64>().max(1e-30))
             .sqrt();
-            if mode == 0 {
+            if mode == 0 && front == Causal {
                 let l = upload(&vec![0u8; m * qh * 4]);
                 let y2 = upload(&vec![0u8; q.len() * 2]);
                 let frame = dev.frame().unwrap();
@@ -183,14 +223,14 @@ fn mma_attention_matches_fp64() {
                     tensor(&y2, m, qh * d, Dtype::Bf16),
                     tensor(&l, m, qh, Dtype::F32),
                     requests as u32,
-                    &tuning,
+                    tuning,
                 )
                 .unwrap();
                 frame.commit().unwrap();
                 let same = handles.read(bind(&y2), y2.bytes()).unwrap();
-                assert_eq!(
-                    same,
-                    raw[..q.len() * 2],
+                // (wide heads' lse stays on the simdgroup-matrix form)
+                assert!(
+                    same == raw[..q.len() * 2] || (d > 64 && tuning.sdpa_mpp()),
                     "d={d}: the lse kernel lands the plain kernel's rows"
                 );
                 let lse: Vec<f32> = handles
@@ -210,7 +250,7 @@ fn mma_attention_matches_fp64() {
             }
             assert!(
                 rms < 0.008,
-                "d={d} rows={m} window={window:?} mode={mode}: relative rms {rms}"
+                "d={d} rows={m} window={window:?} mode={mode} {front:?}: relative rms {rms}"
             );
         }
     }

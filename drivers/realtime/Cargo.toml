@@ -1,6 +1,6 @@
 [package]
 name = "realtime"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The realtime driver: OpenAI's realtime sessions, a live spoken conversation over a WebSocket."
 

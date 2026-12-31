@@ -153,8 +153,6 @@ pub struct RecurrentPool {
 
     pub begin_at: Tensor,
 
-    pub fused_decay: bool,
-
     pub snapshots: Snapshots,
 
     /// Where the rows `slot_ids` names live: `slot_ids` holds `pieces`

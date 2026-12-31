@@ -8,10 +8,12 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Target, Tier, dtype_dispatch, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Target, Tier, asked, distinct, dtype_dispatch, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::ssm::RowSpan;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const GEMM: &str = "linear/gemm.slang";
 
@@ -40,7 +42,7 @@ const REGISTER: &str = "linear/gemm_register.slang";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tactic {
     /// The highest tier the family may use: SPIR-V tiles at
-    /// `Tier::Coopmat`, WGSL's vector kernel folds by shuffles at
+    /// `Tier::Coopmat` or `Tier::Bf16Matrix`, WGSL's vector kernel folds by shuffles at
     /// `Tier::Subgroup`.
     pub tier: Tier,
     /// The vector kernels, a workgroup carrying this many activation rows
@@ -90,7 +92,7 @@ pub enum Kernel {
     GemvV { rows: u32 },
     /// SPIR-V's vector kernel.
     Gemv,
-    /// SPIR-V's cooperative-matrix tile, 64 rows.
+    /// SPIR-V's cooperative-matrix tile, 64 rows, of bf16 or of halves.
     Coopmat,
     /// SPIR-V's register tile: `cols` columns at `per` a lane, 256 lanes'
     /// rows of 8 (`256 / (cols / per) · 8` rows a tile).
@@ -159,7 +161,7 @@ pub fn tile_for(target: Target, tactic: Tactic, n: u32, k: u32) -> Kernel {
             rows: vector_rows(tactic.vector),
         },
         Target::Spirv if tactic.vector > 0 => Kernel::Gemv,
-        Target::Spirv if tactic.tier == Tier::Coopmat => Kernel::Coopmat,
+        Target::Spirv if tactic.tier.multiplies() => Kernel::Coopmat,
         // Sixty-four columns a tile at eight a lane, or thirty-two at four
         // when that leaves none idle.
         Target::Spirv if tactic.wide && k.is_multiple_of(16) => {
@@ -204,7 +206,12 @@ pub fn act_x_wt(
     let (_, n, k) = extent(op, act, w, y)?;
     let target = ctx.target();
     if let Some(names) = ctx.naming() {
-        return names.either(&kernels(target, tactic, op, n, k)?);
+        // (at any rows: `y` holds the walk's fire's, and a served one may be
+        // wider)
+        return names.either(
+            &kernels(target, tactic, op, n, k, u32::MAX)?,
+            &[act.arg(), w.arg(), y.arg_mut()],
+        );
     }
     // The rows are bound whole and the window's first row is the fire's
     // data (each kernel's `row0`): one body serves every window of a fire.
@@ -245,31 +252,48 @@ pub fn act_x_wt(
     ctx.fire(fire, &args)
 }
 
-/// Every kernel a projection of `n` columns over a contraction of `k`
-/// takes under `tactic`'s tier, vector, narrow or wide: which a rung takes
-/// is the load's choice, made after its kernels are named.
+/// The row counts at which [`kernel`]'s answer changes for a projection of
+/// `n` columns over a contraction of `k`.
+pub(crate) fn turns(target: Target, tactic: Tactic, n: u32, k: u32) -> Vec<u32> {
+    match target {
+        Target::Spirv
+            if tactic.vector == 0 && tactic.tier == Tier::Bf16Matrix && k.is_multiple_of(8) =>
+        {
+            vec![columns_first(n)]
+        }
+        Target::Spirv | Target::Wgsl => Vec::new(),
+    }
+}
+
+/// The fewest rows whose tiles of bf16 matrices run down `n` columns first.
+/// The shorter side is walked first: the rows where fewer than the columns,
+/// past one tile of those.
+fn columns_first(n: u32) -> u32 {
+    if n > 64 { n } else { 1 }
+}
+
+/// Every kernel a projection of 1 to `capacity` rows, `n` columns and a
+/// contraction of `k` takes under `tactic`'s tier, vector, narrow or wide:
+/// which a rung takes is the load's choice, made after its kernels are named.
 pub fn kernels(
     target: Target,
     tactic: Tactic,
     op: &'static str,
     n: u32,
     k: u32,
+    capacity: u32,
 ) -> Result<Vec<Fire>, Error> {
+    let tiled = [false, true].map(|wide| Tactic {
+        vector: 0,
+        wide,
+        ..tactic
+    });
+    let vector = VECTOR_ROWS.map(|vector| Tactic { vector, ..tactic });
     let mut all = Vec::new();
-    for wide in [false, true] {
-        let tiled = Tactic {
-            vector: 0,
-            wide,
-            ..tactic
-        };
-        crate::kernels_slang::encode::distinct(&mut all, kernel(target, tiled, op, 1, n, k)?);
-    }
-    for rows in VECTOR_ROWS {
-        let vector = Tactic {
-            vector: rows,
-            ..tactic
-        };
-        crate::kernels_slang::encode::distinct(&mut all, kernel(target, vector, op, 1, n, k)?);
+    for tactic in tiled.into_iter().chain(vector) {
+        for m in asked(&turns(target, tactic, n, k), capacity) {
+            distinct(&mut all, kernel(target, tactic, op, m, n, k)?);
+        }
     }
     Ok(all)
 }
@@ -288,7 +312,7 @@ pub fn workgroups(target: Target, tactic: Tactic, m: u32, n: u32, k: u32) -> Res
 }
 
 /// The kernel a projection of `m` rows takes, at its grid.
-fn kernel(
+pub(crate) fn kernel(
     target: Target,
     tactic: Tactic,
     op: &'static str,
@@ -312,12 +336,24 @@ fn kernel(
         Target::Spirv if tactic.vector > 0 => Fire::at(GEMM, "linear_gemm_gemv_bf16")
             .groups([1, n.div_ceil(8), m])
             .group([32, 8, 1]),
-        Target::Spirv if tactic.tier == Tier::Coopmat => {
-            Fire::at(GEMM, "linear_gemm_tiled_bm_64_bf16")
-                .tier(Tier::Coopmat)
-                .groups([n.div_ceil(64), m.div_ceil(64), 1])
+        // (its rows are copied 128 bits at a time, whole: another contraction
+        // takes the matrices of halves)
+        Target::Spirv if tactic.tier == Tier::Bf16Matrix && k.is_multiple_of(8) => {
+            let (rows, columns) = (m.div_ceil(64), n.div_ceil(64));
+            let (entry, groups) = if m < columns_first(n) {
+                ("linear_gemm_tiled_bm_64_rows_bf16", [rows, columns, 1])
+            } else {
+                ("linear_gemm_tiled_bm_64_bf16", [columns, rows, 1])
+            };
+            Fire::at(GEMM, entry)
+                .tier(Tier::Bf16Matrix)
+                .groups(groups)
                 .group([32, 4, 1])
         }
+        Target::Spirv if tactic.tier.multiplies() => Fire::at(GEMM, "linear_gemm_tiled_bm_64_bf16")
+            .tier(Tier::Coopmat)
+            .groups([n.div_ceil(64), m.div_ceil(64), 1])
+            .group([32, 4, 1]),
         // Sixty-four columns a tile at eight a lane, or thirty-two at four
         // when that leaves none idle.
         Target::Spirv if tactic.wide && k.is_multiple_of(16) => {
@@ -384,11 +420,12 @@ fn kernel(
 pub fn lane(
     ctx: &Ctx<'_>,
     op: &'static str,
-    act: Tensor,
+    act: impl Into<Placed>,
     w: Tensor,
-    y: Tensor,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
-    let (m, n, k) = extent(op, act, w, y)?;
+    let (act, y): (Placed, Placed) = (act.into(), y.into());
+    let (m, n, k) = extent(op, act.of, w, y.of)?;
     debug_assert_eq!(
         act.rows, y.rows,
         "the activation's rows are the rows the result lands"
@@ -423,6 +460,8 @@ pub fn lane(
             stated(op, m)?.arg(),
             stated(op, n)?.arg(),
             stated(op, k)?.arg(),
+            act.at.arg(),
+            y.at.arg(),
         ],
     )
 }

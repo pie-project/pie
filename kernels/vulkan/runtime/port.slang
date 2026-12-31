@@ -2,8 +2,9 @@
 #include "prim/flat.slang"
 #include "prim/params.slang"
 
-// A port fed from a device cell: the cell's `n` f32 values cast into the
-// port's bf16 seat, which starts at element `at` of the input store. A seat
+// A port fed from a device cell: the cell's `n` f32 values, `x`'s from
+// element `from` on, cast into the port's bf16 seat, which starts at element
+// `at` of the input store. A seat
 // may start and end mid-word, so the store binds whole from its start and a
 // lane owns one word of it: a whole word is stored, an edge word's half
 // outside the seat is left alone, through atomics, since another port's
@@ -16,12 +17,17 @@
 struct Params {
     uint at;
     uint n;
+    uint from;
 };
 PIE_PARAMS(2, Params, params);
 
 void put_half(uint w, uint shift, float v) {
     store[w].and(~(0xffffu << shift));
     store[w].or(f32_to_bf16(v) << shift);
+}
+
+float cell(uint i) {
+    return x[params.from + i];
 }
 
 [shader("compute")]
@@ -36,11 +42,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
     bool has_lo = lo >= params.at;
     bool has_hi = lo + 1u < end;
     if (has_lo && has_hi) {
-        store[w].store(pack_bf16(x[lo - params.at], x[lo + 1u - params.at]));
+        store[w].store(pack_bf16(cell(lo - params.at), cell(lo + 1u - params.at)));
     } else if (has_lo) {
-        put_half(w, 0u, x[lo - params.at]);
+        put_half(w, 0u, cell(lo - params.at));
     } else {
-        put_half(w, 16u, x[lo + 1u - params.at]);
+        put_half(w, 16u, cell(lo + 1u - params.at));
     }
 }
 

@@ -18,6 +18,13 @@ async function open(path, log) {
   let done;
   const finished = new Promise((r) => (done = r));
   await page.exposeFunction("__pie_done", (status) => done(status));
+  // Ends the GPU process, which the browser starts anew: by its pid, as one deep
+  // in a compile, or in swap, may not hear a request.
+  await page.exposeFunction("__pie_end_gpu", async () => {
+    const session = await browser.newBrowserCDPSession();
+    const { processInfo } = await session.send("SystemInfo.getProcessInfo").finally(() => session.detach());
+    for (const { type, id } of processInfo) if (type === "GPU") process.kill(id, "SIGKILL");
+  });
   page.on("console", (m) => log(m.text()));
   page.on("pageerror", (e) => log(`pageerror: ${e.message}`));
   page.on("crash", () => done(-99));

@@ -71,7 +71,7 @@ fn write_adapter(mount: &Path, name: &str, rank: u64, site: Option<&str>) {
 
 fn mounted(what: &str) -> (PathBuf, Adapters) {
     let mount = scratch(what);
-    let mut adapters = Adapters::new(4);
+    let mut adapters = Adapters::new(4, 0);
     adapters.mount(Some(mount.clone()));
     (mount, adapters)
 }

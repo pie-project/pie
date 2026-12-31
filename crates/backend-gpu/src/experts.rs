@@ -1,5 +1,4 @@
 #![allow(unsafe_code)]
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use checkpoint::file::serve::Piece;
@@ -13,14 +12,7 @@ use crate::backend::{Buffer as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::kernels_slang::Tensor;
-
-/// Staging slots a gather cycles through: one filled on the host while the
-/// other's copy is in flight; a third would wait on the same flush.
-const RING: usize = 2;
-
-/// Route entries one gather writes at most: an i32 table of 1 MiB, a
-/// 16384-token fire at top-16 routing.
-const MAX_ROUTES: u64 = 1 << 18;
+use crate::run::WeightRow;
 
 /// The host threads a gather's rows are copied by: the cores this process
 /// may run on.
@@ -56,7 +48,7 @@ pub struct Mapping {
     maps: BTreeMap<u32, Held>,
     /// What checks the bytes the weight cache's slots are filled with, of
     /// the file that states its blocks' digests (a `.zt` artifact).
-    reads: Option<(u32, std::sync::Mutex<FirstReads>)>,
+    reads: Option<(u32, FirstReads)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -108,6 +100,10 @@ impl Mapping {
     pub fn missed(&self, _pieces: &[(u32, Piece)]) -> Result<()> {
         match self.never {}
     }
+
+    pub fn scattered(&self, _plane: &HostPlane) {
+        match self.never {}
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -142,8 +138,7 @@ impl Mapping {
             if is_artifact(&path) {
                 let artifact = std::sync::Arc::new(Artifact::open(&path)?);
                 // Its reads are named by their places in the file.
-                let first = FirstReads::of(artifact, 0);
-                reads = Some((decl.id.0, std::sync::Mutex::new(first)));
+                reads = Some((decl.id.0, FirstReads::of(artifact, 0)));
             }
         }
         Ok(Mapping { maps, reads })
@@ -161,11 +156,7 @@ impl Mapping {
             return read();
         };
         let mine = pieces.iter().filter(|(of, ..)| of == file);
-        first.lock().expect("lock poisoned").beside(
-            mine.map(|&(_, piece)| piece),
-            read,
-            Fault::Residency,
-        )
+        first.beside(mine.map(|&(_, piece)| piece), read, Fault::Residency)
     }
 
     /// Checks the artifact's blocks `pieces` lie in that were not yet, before
@@ -176,8 +167,6 @@ impl Mapping {
         };
         let mine = pieces.iter().filter(|(of, _)| of == file);
         first
-            .lock()
-            .expect("lock poisoned")
             .missed(mine.map(|&(_, piece)| piece))
             .map_err(Fault::Residency)
     }
@@ -206,6 +195,25 @@ impl Mapping {
             call: "mmap",
             why: format!("{}: {e}", path.display()),
         })
+    }
+
+    /// Tells the system that `plane`'s rows are read here and there: a page
+    /// faulted in brings none of those after it.
+    pub fn scattered(&self, plane: &HostPlane) {
+        #[cfg(unix)]
+        for run in &plane.runs {
+            let (Some(Held::Mapped(map)), Ok(at), Ok(len)) = (
+                self.maps.get(&run.file),
+                usize::try_from(run.offset),
+                usize::try_from(run.len),
+            ) else {
+                continue;
+            };
+            // Advice: a refusal costs reads alone.
+            let _ = map.advise_range(memmap2::Advice::Random, at, len);
+        }
+        #[cfg(not(unix))]
+        let _ = plane;
     }
 
     #[must_use]
@@ -238,7 +246,7 @@ impl Mapping {
             let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
         }
         if let Some((_, first)) = &self.reads {
-            first.lock().expect("lock poisoned").let_go();
+            first.let_go();
         }
     }
 }
@@ -560,7 +568,7 @@ impl<B: GpuApi> HostTier<B> {
         device: &B::Context,
         handles: &Handles<B>,
         map: Mapping,
-        planes: Vec<HostPlane>,
+        planes: Vec<(&str, HostPlane)>,
     ) -> Result<(HostTier<B>, Vec<u32>)> {
         // Each plane's handle a view of its own on the phantom buffer, at the
         // binding alignment every device accepts.
@@ -573,8 +581,8 @@ impl<B: GpuApi> HostTier<B> {
         let mut minted = Vec::with_capacity(planes.len());
         let mut table = BTreeMap::new();
         let mut bytes = 0u64;
-        for (at, plane) in planes.into_iter().enumerate() {
-            let handle = handles.bind(&phantom, at as u64 * STRIDE, STRIDE)?;
+        for (at, (weight, plane)) in planes.into_iter().enumerate() {
+            let handle = handles.name(&phantom, at as u64 * STRIDE, STRIDE, weight)?;
             bytes += plane.bytes;
             table.insert(handle, plane);
             minted.push(handle);
@@ -634,10 +642,19 @@ pub struct Seats<B: GpuApi> {
     routes: B::Buffer,
     routes_handle: u32,
 
-    staging: Vec<B::Buffer>,
+    staging: B::Buffer,
     kind_off: [u64; 3],
-    ring: Cell<usize>,
-    pending: Cell<usize>,
+}
+
+/// The bytes the seats of `capacity` rows of each of the `widest` take: of the
+/// device, and of the staging they are written through ([`Seats::reserve`]).
+#[must_use]
+pub fn seats_room(widest: [u64; 3], capacity: u32) -> [u64; 2] {
+    let rows = widest.iter().sum::<u64>().saturating_mul(capacity.into());
+    match rows {
+        0 => [0, 0],
+        rows => [rows.saturating_add(u64::from(capacity) * 4), rows],
+    }
 }
 
 impl<B: GpuApi> Seats<B> {
@@ -667,17 +684,15 @@ impl<B: GpuApi> Seats<B> {
             kind_off[kind.at()] = slot_bytes;
             slot_bytes += cap;
         }
-        let mut staging = Vec::with_capacity(RING);
-        for _ in 0..RING {
-            staging.push(B::Buffer::with(
-                device,
-                slot_bytes,
-                crate::backend::Memory::Staging,
-                crate::books::owners::EXPERT_SEATS,
-            )?);
-        }
-        let routes = B::Buffer::zeroed(device, MAX_ROUTES * 4, crate::books::owners::EXPERT_SEATS)?;
-        let routes_handle = handles.bind(&routes, 0, MAX_ROUTES * 4)?;
+        let staging = B::Buffer::with(
+            device,
+            slot_bytes,
+            crate::backend::Memory::Staging,
+            crate::books::owners::EXPERT_SEATS,
+        )?;
+        let ids = u64::from(capacity) * 4;
+        let routes = B::Buffer::zeroed(device, ids, crate::books::owners::EXPERT_SEATS)?;
+        let routes_handle = handles.bind(&routes, 0, ids)?;
         Ok(Some(Seats {
             slabs,
             seat,
@@ -686,8 +701,6 @@ impl<B: GpuApi> Seats<B> {
             routes_handle,
             staging,
             kind_off,
-            ring: Cell::new(0),
-            pending: Cell::new(0),
         }))
     }
 
@@ -712,11 +725,11 @@ impl<B: GpuApi> Seats<B> {
     }
 
     pub fn write_routes(&self, seat_of: &[i32]) -> Result<()> {
-        if seat_of.len() as u64 > MAX_ROUTES {
+        if seat_of.len() as u64 > u64::from(self.capacity) {
             return Err(Fault::Ceiling {
-                what: "route entries in one gather",
+                what: "ids in one gather of a table the host keeps",
                 need: seat_of.len() as u64,
-                have: MAX_ROUTES,
+                have: u64::from(self.capacity),
             });
         }
         let mut bytes = Vec::with_capacity(seat_of.len() * 4);
@@ -726,6 +739,8 @@ impl<B: GpuApi> Seats<B> {
         self.routes.write_shared(0, &bytes)
     }
 
+    /// Copies `unique`'s rows of each of `planes` to the seats, no fire in
+    /// flight reading them.
     pub fn gather(
         &self,
         frame: &B::Frame,
@@ -735,19 +750,12 @@ impl<B: GpuApi> Seats<B> {
     ) -> Result<Vec<Tensor>> {
         if unique.len() as u32 > self.capacity {
             return Err(Fault::Ceiling {
-                what: "distinct experts one gather seats",
+                what: "distinct rows one gather seats",
                 need: unique.len() as u64,
                 have: u64::from(self.capacity),
             });
         }
-        if self.pending.get() >= RING {
-            frame.flush()?;
-            self.pending.set(0);
-        }
-        let slot = self.ring.get();
-        self.ring.set((slot + 1) % RING);
-        self.pending.set(self.pending.get() + 1);
-        let staging = &self.staging[slot];
+        let staging = &self.staging;
         let mut out = Vec::with_capacity(planes.len());
         for &(kind, like, plane) in planes {
             let (handle, per) = self.seat[kind.at()].ok_or(Fault::Device {
@@ -756,12 +764,16 @@ impl<B: GpuApi> Seats<B> {
             })?;
             if plane.per > per {
                 return Err(Fault::Ceiling {
-                    what: "bytes of one expert row against the seat slab",
+                    what: "bytes of one table row against the seat slab",
                     need: plane.per,
                     have: per,
                 });
             }
             let len = plane.per * unique.len() as u64;
+            out.push(Tensor::new(handle, self.capacity, like.width, like.dtype));
+            if len == 0 {
+                continue;
+            }
             let at = self.kind_off[kind.at()];
 
             B::stage_rows(staging, at, len.next_multiple_of(B::COPY_GRAIN), |base| {
@@ -780,7 +792,6 @@ impl<B: GpuApi> Seats<B> {
                 0,
                 len.next_multiple_of(B::COPY_GRAIN),
             )?;
-            out.push(Tensor::new(handle, self.capacity, like.width, like.dtype));
         }
         Ok(out)
     }
@@ -862,13 +873,14 @@ pub enum Tier {
 pub struct Plan {
     gathered: BTreeMap<usize, u32>,
 
-    rows_per_token: u32,
+    /// The most ids a token gathers of one table.
+    ids_per_token: u32,
 }
 
 impl Plan {
     pub fn of(trace: &Trace) -> Result<Plan> {
         let mut gathered = BTreeMap::new();
-        let mut rows_per_token = 0u32;
+        let mut ids_per_token = 0u32;
         for node in &trace.nodes {
             if let Operation::Gather(poem_ir::Gather::Embed {
                 ids,
@@ -880,18 +892,17 @@ impl Plan {
                 && let Ok(at) = weight_of(trace, *table)
             {
                 gathered.insert(at, ids.0);
-            }
-
-            if let Operation::Gather(poem_ir::Gather::NgramIds {
-                heads_per_ngram, ..
-            }) = &node.op
-            {
-                rows_per_token = rows_per_token.max(*heads_per_ngram);
+                let ids = &trace.values[ids.0 as usize].ty;
+                if let poem_ir::Ty::Tensor { shape, .. } = ids
+                    && let [_, poem_ir::Dim::Const(ids)] = shape.as_slice()
+                {
+                    ids_per_token = ids_per_token.max(u32::try_from(*ids).unwrap_or(u32::MAX));
+                }
             }
         }
         Ok(Plan {
             gathered,
-            rows_per_token,
+            ids_per_token,
         })
     }
 
@@ -905,12 +916,47 @@ impl Plan {
         if self.gathered.is_empty() {
             return 0;
         }
-        max_tokens.saturating_mul(self.rows_per_token.max(1))
+        max_tokens.saturating_mul(self.ids_per_token.max(1))
+    }
+
+    /// The widest row of a gathered table, its scales and its biases, of the
+    /// tables `on_host`: what a fire's rows of them are seated in.
+    #[must_use]
+    pub fn gathered_widest(&self, trace: &Trace, on_host: impl Fn(usize) -> bool) -> [u64; 3] {
+        let lead = poem_ir::residency::leads(trace);
+        let mut widest = [0u64; 3];
+        for at in self.gathered().into_iter().filter(|&at| on_host(at)) {
+            // (a table's planes in the order it states them, its codes first)
+            let planes = (0..lead.len()).filter(|&plane| lead[plane] == at);
+            for (most, plane) in widest.iter_mut().zip(planes) {
+                let param = &trace.params[plane];
+                let width = u32::try_from(param.shape.iter().skip(1).product::<u64>());
+                *most = (*most).max(row_bytes(param.dtype, width.unwrap_or(u32::MAX)));
+            }
+        }
+        widest
+    }
+
+    /// The gathered tables the host keeps whatever the budget, each with its
+    /// scales and biases: those with a plane past one binding of `ceiling`
+    /// bytes, which no gather of several ids a token reads in pieces.
+    pub fn past_one_binding(trace: &Trace, ceiling: u64) -> Result<Vec<usize>> {
+        let bytes = crate::weights::plane_bytes(trace)?;
+        let lead = poem_ir::residency::leads(trace);
+        let mut kept = Vec::new();
+        for at in Plan::of(trace)?.gathered() {
+            let planes = || (0..lead.len()).filter(|&plane| lead[plane] == at);
+            if planes().any(|plane| bytes[plane] > ceiling) {
+                kept.extend(planes());
+            }
+        }
+        Ok(kept)
     }
 
     /// Where each plane lies; `streamed` (the tables and routed banks the
     /// weight cache takes, [`crate::store::rows`],
-    /// [`crate::store::experts`]) off the dense device planes: their host
+    /// [`crate::store::experts`], and those of [`Plan::past_one_binding`])
+    /// off the dense device planes: their host
     /// copy is the checkpoint's mapped files, and the budget decides which
     /// of their rows and experts the pool seats (`Shell::preseat_weights`:
     /// every one, where the pool holds them, for a held load).
@@ -965,6 +1011,9 @@ impl Plan {
         let mut device = dense;
         let mut host: u64 = streamed.iter().map(|&at| bytes[at]).sum();
         for members in &groups {
+            if members.iter().all(|m| streamed.contains(m)) {
+                continue;
+            }
             let group: u64 = members.iter().map(|&m| bytes[m]).sum();
             if device + group <= cap {
                 device += group;
@@ -999,12 +1048,10 @@ fn admit_streaming(tiers: Tiers) -> Result<()> {
     )))
 }
 
+/// The seats a fire's rows of the gathered tables the host keeps are laid in,
+/// each distinct row once.
 pub struct Gathered<B: GpuApi> {
     seats: Seats<B>,
-
-    key: Cell<Option<(u32, u32, u32)>>,
-
-    unique: RefCell<Vec<i32>>,
 }
 
 impl<B: GpuApi> std::fmt::Debug for Gathered<B> {
@@ -1022,13 +1069,7 @@ impl<B: GpuApi> Gathered<B> {
         widest: [u64; 3],
         capacity: u32,
     ) -> Result<Option<Gathered<B>>> {
-        Ok(
-            Seats::reserve(device, handles, widest, capacity)?.map(|seats| Gathered {
-                seats,
-                key: Cell::new(None),
-                unique: RefCell::new(Vec::new()),
-            }),
-        )
+        Ok(Seats::reserve(device, handles, widest, capacity)?.map(|seats| Gathered { seats }))
     }
 
     #[must_use]
@@ -1041,67 +1082,80 @@ impl<B: GpuApi> Gathered<B> {
         self.seats.capacity()
     }
 
+    /// `table`'s rows that `ids` name, laid in the seats, and each id's seat:
+    /// what a gather of `ids` reads in place of the table. `None` where the
+    /// device holds `table`. The ids are the device's own, so the frame lands
+    /// before they are read; one outside the table names no seat, and lands the
+    /// zeros it lands of the table whole.
     pub fn stage(
         &self,
         handles: &Handles<B>,
         host: &HostTier<B>,
-        bank: crate::kernels_slang::Bank,
+        table: WeightRow,
         ids: Tensor,
-    ) -> Result<Option<(crate::kernels_slang::Bank, Tensor)>> {
-        if host.plane(bank.codes.buf).is_none() {
+    ) -> Result<Option<(WeightRow, Tensor)>> {
+        let (codes, scales, biases) = match table {
+            WeightRow::Dense(rows) => (rows, None, None),
+            WeightRow::Planes(bank) => (bank.codes, Some(bank.scales), bank.biases),
+        };
+        if host.plane(codes.buf).is_none() {
             return Ok(None);
         }
-        let key = (ids.buf, ids.rows, ids.width);
-        if self.key.get() != Some(key) {
-            let n = u64::from(ids.rows) * u64::from(ids.width);
-            B::with_frame(B::Frame::flush)
-                .ok_or_else(|| Fault::Residency("no frame is recording on this thread".into()))??;
-            let raw = handles.read(ids.buf, n * 4)?;
-            let mut unique: Vec<i32> = Vec::new();
-            let mut seat_of: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
-            let mut seated = Vec::with_capacity(raw.len() / 4);
-            for word in raw.as_chunks::<4>().0 {
-                let row = i32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-
-                if row < 0 {
-                    seated.push(-1);
-                    continue;
-                }
-                let seat = *seat_of.entry(row).or_insert_with(|| {
-                    unique.push(row);
-                    unique.len() as i32 - 1
-                });
-                seated.push(seat);
-            }
-            self.seats.write_routes(&seated)?;
-            self.key.set(Some(key));
-            *self.unique.borrow_mut() = unique;
-        }
-        let unique = self.unique.borrow();
-        let codes = host.plane(bank.codes.buf).expect("checked above");
-        let scales = host.plane(bank.scales.buf).ok_or_else(|| {
-            Fault::Residency("a gathered bank's scales are not on the host tier".into())
-        })?;
-        let mut wanted: Vec<(Kind, Tensor, &HostPlane)> = vec![
-            (Kind::Codes, bank.codes, codes),
-            (Kind::Scales, bank.scales, scales),
-        ];
-        if let Some(b) = bank.biases {
-            let biases = host.plane(b.buf).ok_or_else(|| {
-                Fault::Residency("a gathered bank's zero points are not on the host tier".into())
+        let mut wanted = Vec::with_capacity(3);
+        for (kind, plane) in [
+            (Kind::Codes, Some(codes)),
+            (Kind::Scales, scales),
+            (Kind::Biases, biases),
+        ] {
+            let Some(plane) = plane else { continue };
+            let held = host.plane(plane.buf).ok_or_else(|| {
+                Fault::Residency(format!(
+                    "a gathered table's {kind:?} are not on the host tier"
+                ))
             })?;
-            wanted.push((Kind::Biases, b, biases));
+            wanted.push((kind, plane, held));
         }
-        let seated = B::with_frame(|frame| self.seats.gather(frame, host.map(), &wanted, &unique))
-            .ok_or_else(|| Fault::Residency("no frame is recording on this thread".into()))??;
-        let mut out = bank;
-        let mut seated = seated.into_iter();
-        out.codes = seated.next().expect("the codes seat");
-        out.scales = seated.next().expect("the scales seat");
-        if bank.biases.is_some() {
-            out.biases = seated.next();
+        let recording = || Fault::Residency("no frame is recording on this thread".into());
+        // (past it no fire reads the seats an earlier gather laid either)
+        B::with_frame(B::Frame::flush_settled).ok_or_else(recording)??;
+        let raw = handles.read(ids.buf, u64::from(ids.rows) * u64::from(ids.width) * 4)?;
+        let mut unique: Vec<i32> = Vec::new();
+        let mut seat_of: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+        let mut seated = Vec::with_capacity(raw.len() / 4);
+        for word in raw.as_chunks::<4>().0 {
+            let id = i32::from_le_bytes(*word);
+            seated.push(match u32::try_from(id) {
+                Ok(at) if at < codes.rows => *seat_of.entry(id).or_insert_with(|| {
+                    unique.push(id);
+                    unique.len() as i32 - 1
+                }),
+                _ => -1,
+            });
         }
-        Ok(Some((out, self.seats.routes(ids))))
+        self.seats.write_routes(&seated)?;
+        let mut pieces = Vec::with_capacity(unique.len() * wanted.len());
+        for (_, _, plane) in &wanted {
+            for &row in &unique {
+                let row = u64::from(row.unsigned_abs());
+                plane.locate(row..row + 1, &mut pieces)?;
+            }
+        }
+        host.map().missed(&pieces)?;
+        let laid = B::with_frame(|frame| self.seats.gather(frame, host.map(), &wanted, &unique))
+            .ok_or_else(recording)??;
+        let table = match (table, laid.as_slice()) {
+            (WeightRow::Dense(_), &[rows]) => WeightRow::Dense(rows),
+            (WeightRow::Planes(bank), &[codes, scales, ref biases @ ..]) => {
+                WeightRow::Planes(crate::kernels_slang::Bank {
+                    codes,
+                    scales,
+                    biases: biases.first().copied(),
+                    ..bank
+                })
+            }
+            _ => unreachable!("a seat a plane"),
+        };
+        Ok(Some((table, self.seats.routes(ids))))
     }
 }
 

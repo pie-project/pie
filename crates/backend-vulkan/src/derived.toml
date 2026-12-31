@@ -5,6 +5,7 @@ api = 1
 [kernel]
 gemm.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
 moe.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
+attn.dense.path = [{ when = "coopmat_bf16", use = "coopmat" }, { use = "tiled" }]
 qmm = [
   { when = "coopmat and rows >= 12", use = "coopmat" },
   { when = "rows >= 12", use = "tiled", crossover_tg = 160 },

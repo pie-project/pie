@@ -5,8 +5,7 @@
 # exponents), and the DFlash drafter's weights under `aux.`. Each weight is
 # read under its canonical name, the path of its field in the model's state.
 
-load("../models/gpt_oss.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "notes_leaf", "told")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb")
 load("./lib/rope.poem", "computes")
 
 # How it is laid out. Transformers banks each layer's
@@ -90,58 +89,60 @@ def read_dflash(b, s):
 def read_experts(b, mlp, ck, codes):
     """A layer's experts and their biases: Transformers' one bank of bytes,
     gate and up rows interleaved, or mlx_lm's split words."""
-    if not b.reads_weights:
-        # While probed, each bank's planes noted.
-        if codes == HF_CODES:
-            gate_up = ck("mlp.experts.gate_up_proj_blocks")
-            notes_leaf(b, mlp.gate, gate_up)
-            notes_leaf(b, mlp.up, gate_up)
-            notes_leaf(b, mlp.gate_bias, ck("mlp.experts.gate_up_proj_bias"))
-            notes_leaf(b, mlp.up_bias, ck("mlp.experts.gate_up_proj_bias"))
-            notes_leaf(b, mlp.down, ck("mlp.experts.down_proj_blocks"))
-            notes_leaf(b, mlp.down_bias, ck("mlp.experts.down_proj_bias"))
-        else:
-            for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj"), (mlp.down, mlp.down_bias, "down_proj")]:
-                stem = ck("mlp.experts." + leg)
-                notes_leaf(b, bank, stem + ".weight")
-                notes_leaf(b, bias, stem + ".bias")
-        return
     if codes == HF_CODES:
-        # Each expert's gate and up rows interleaved, a gate row first.
-        rows = mlp.gate.shape[1]
-        legs = joined(mlp.gate.name)
-        blocks, scales = ck("mlp.experts.gate_up_proj_blocks"), ck("mlp.experts.gate_up_proj_scales")
-        if legs == None:
-            # Not joined (an import naming no deployment): each leg its rows.
-            b.extend(bank_planes(mlp.gate, blocks, scales, codes, lambda e: e.stride(BANK_ROWS, 0, rows, 2)))
-            b.extend(bank_planes(mlp.up, blocks, scales, codes, lambda e: e.stride(BANK_ROWS, 1, rows, 2)))
-        elif legs.legs != [mlp.gate.name, mlp.up.name]:
-            fail("`{}` interleaves the gate and up rows, and the compiler joins `{}` as {}".format(blocks, mlp.gate.name, legs.legs))
-        else:
-            b.extend(bank_planes(
-                join([mlp.gate, mlp.up], legs.name, axis = BANK_ROWS),
-                blocks,
-                scales,
-                codes,
-                lambda e: deinterleaved(e, rows),
-            ))
-        bias = src(ck("mlp.experts.gate_up_proj_bias"))
-        b.read_expr(mlp.gate_bias, bias.stride(BANK_ROWS, 0, rows, 2))
-        b.read_expr(mlp.up_bias, bias.stride(BANK_ROWS, 1, rows, 2))
-        b.extend(bank_planes(
-            mlp.down,
-            ck("mlp.experts.down_proj_blocks"),
-            ck("mlp.experts.down_proj_scales"),
-            codes,
-            lambda e: e,
-        ))
-        b.read(mlp.down_bias, ck("mlp.experts.down_proj_bias"))
+        gate_up, down = ck("mlp.experts.gate_up_proj_"), ck("mlp.experts.down_proj_")
+        planes = [
+            (mlp.gate, gate_up + "blocks"),
+            (mlp.up, gate_up + "blocks"),
+            (mlp.gate_bias, gate_up + "bias"),
+            (mlp.up_bias, gate_up + "bias"),
+            (mlp.down, down + "blocks"),
+            (mlp.down_bias, down + "bias"),
+        ]
     else:
-        for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj")]:
-            b.extend(banked_split(bank, ck("mlp.experts." + leg), codes))
-            b.read(bias, ck("mlp.experts.{}.bias".format(leg)))
-        b.extend(banked_split(mlp.down, ck("mlp.experts.down_proj"), codes))
-        b.read(mlp.down_bias, ck("mlp.experts.down_proj.bias"))
+        planes = []
+        for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj"), (mlp.down, mlp.down_bias, "down_proj")]:
+            planes += [(bank, ck("mlp.experts." + leg + ".weight")), (bias, ck("mlp.experts." + leg + ".bias"))]
+
+    def lay():
+        if codes == HF_CODES:
+            # Each expert's gate and up rows interleaved, a gate row first.
+            rows = mlp.gate.shape[1]
+            legs = joined(mlp.gate.name)
+            blocks, scales = ck("mlp.experts.gate_up_proj_blocks"), ck("mlp.experts.gate_up_proj_scales")
+            if legs == None:
+                # Not joined (an import naming no deployment): each leg its rows.
+                b.extend(bank_planes(mlp.gate, blocks, scales, codes, lambda e: e.stride(BANK_ROWS, 0, rows, 2)))
+                b.extend(bank_planes(mlp.up, blocks, scales, codes, lambda e: e.stride(BANK_ROWS, 1, rows, 2)))
+            elif legs.legs != [mlp.gate.name, mlp.up.name]:
+                fail("`{}` interleaves the gate and up rows, and the compiler joins `{}` as {}".format(blocks, mlp.gate.name, legs.legs))
+            else:
+                b.extend(bank_planes(
+                    join([mlp.gate, mlp.up], legs.name, axis = BANK_ROWS),
+                    blocks,
+                    scales,
+                    codes,
+                    lambda e: deinterleaved(e, rows),
+                ))
+            bias = src(ck("mlp.experts.gate_up_proj_bias"))
+            b.read_expr(mlp.gate_bias, bias.stride(BANK_ROWS, 0, rows, 2))
+            b.read_expr(mlp.up_bias, bias.stride(BANK_ROWS, 1, rows, 2))
+            b.extend(bank_planes(
+                mlp.down,
+                ck("mlp.experts.down_proj_blocks"),
+                ck("mlp.experts.down_proj_scales"),
+                codes,
+                lambda e: e,
+            ))
+            b.read(mlp.down_bias, ck("mlp.experts.down_proj_bias"))
+        else:
+            for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj")]:
+                b.extend(banked_split(bank, ck("mlp.experts." + leg), codes))
+                b.read(bias, ck("mlp.experts.{}.bias".format(leg)))
+            b.extend(banked_split(mlp.down, ck("mlp.experts.down_proj"), codes))
+            b.read(mlp.down_bias, ck("mlp.experts.down_proj.bias"))
+
+    read_from(b, planes, lay)
 
 def read_release(b, s, codes):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
@@ -162,24 +163,35 @@ def read_release(b, s, codes):
         read_experts(b, mlp, ck, codes)
     read_dflash(b, s)
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     codes = lambda probe, want: lambda ckpt: has(probe) and stored(probe) == raw(want)
     states = computes(c.theta, c.norm_eps, c.yarn_factor)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", HF_CODES),
             extra = lambda b, s: read_release(b, s, HF_CODES),
         ),
         checkpoint(
             "mlx",
-            told = told,
             states = states,
             recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX_CODES),
             extra = lambda b, s: read_release(b, s, MLX_CODES),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router.w": dtype.u8g64 if target in [dtype.u4g32, dtype.u4g64] else target,
+        "layers.*.mlp.gate": dtype.mxfp4,
+        "layers.*.mlp.up": dtype.mxfp4,
+        "layers.*.mlp.down": dtype.mxfp4,
+    }
+
+# The file that answers for it.
+serves = "harmony.wasm"

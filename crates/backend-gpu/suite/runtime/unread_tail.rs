@@ -48,19 +48,22 @@ fn a_program_with_an_unread_tail_loads_and_answers() {
         "the tail is a region of no class"
     );
     let mut ticket = engine
-        .submit(&FrameSubmission::of(Step {
-            lanes: vec![Lane {
-                word: trace.facts.word(&Request::new(ROWS, false)),
-                tokens: vec![0; ROWS as usize],
-                readout: Readout::Rows((0..ROWS).collect()),
-                kv_less: true,
-                ..Lane::default()
-            }],
-            attachments: Vec::new(),
-            media: Vec::new(),
-            voxels: Vec::new(),
-            shape: None,
-        }))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: vec![Lane {
+                    word: trace.facts.word(&Request::new(ROWS, false)),
+                    tokens: vec![0; ROWS as usize],
+                    readout: Readout::Rows((0..ROWS).collect()),
+                    kv_less: true,
+                    ..Lane::default()
+                }],
+                attachments: Vec::new(),
+                media: Vec::new(),
+                voxels: Vec::new(),
+                shape: None,
+            },
+        ))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     let want: Vec<f32> = (0..ROWS).map(|row| 2.0 * row as f32).collect();

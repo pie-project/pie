@@ -25,7 +25,7 @@ pub fn selector_walk(
     picks: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "sampling.selector_walk";
-    dtype_dispatch!(OP, pred.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, pred.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     if succ.dtype != pred.dtype || hp.is_some_and(|h| h.dtype != pred.dtype) {
         return Err(refuse(
             OP,
@@ -117,7 +117,8 @@ pub fn selector_walk(
     let hp_arg = hp.map_or_else(|| pred.arg(), |h| h.arg());
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::selector_walk")).apply(Launch::per_row(lanes, THREADS)),
+        Fire::at(kernel(FILE, &format!("::pie::attn::selector_walk<{t}>")))
+            .apply(Launch::per_row(lanes, THREADS)),
         &[
             cand.data.arg(),
             cand.indptr.arg(),

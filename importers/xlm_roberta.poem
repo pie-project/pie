@@ -2,8 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("../models/xlm_roberta.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def read_linear(b, w, stem, part = None):
     read_weight(b, w.w if w != None else None, stem + ".weight", part = part)
@@ -43,28 +42,28 @@ def read_hf(b, s, c, p):
     if hasattr(s, "sparse"):
         read_linear(b, s.sparse, "sparse_linear", part = "sparse")
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     """A bare `XLMRobertaModel`, or `XLMRobertaForSequenceClassification`
     under `roberta.`."""
-    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    if m.args.get("size") == "bge_m3":
+    if c.args.get("size") == "bge_m3":
         # Its two heads are saved apart, each a `weight` and a `bias`.
         b.read_files(["pytorch_model.bin", "colbert_linear.pt", "sparse_linear.pt"])
     states = {"layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"),
             extra = lambda b, s: read_hf(b, s, c, ""),
         ),
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("roberta.embeddings.word_embeddings.weight") and has("roberta.encoder.layer.0.attention.self.query.weight"),
             extra = lambda b, s: read_hf(b, s, c, "roberta."),
         ),
     ]
+
+# The file that answers for it.
+serves = "embed.wasm"

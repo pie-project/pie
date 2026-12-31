@@ -35,12 +35,6 @@ pub fn has(what: Builtin) -> Predicate {
     Predicate::Builtin(what)
 }
 
-/// The rows of lanes that query one token.
-#[must_use]
-pub fn single_token() -> Predicate {
-    Predicate::Builtin(Builtin::SingleToken)
-}
-
 #[must_use]
 pub fn drafts() -> Predicate {
     Predicate::Builtin(Builtin::Drafts)

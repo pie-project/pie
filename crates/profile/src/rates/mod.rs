@@ -3,7 +3,7 @@
 //! short curves a fire's time is estimated from (`engine::load::
 //! FireEstimate`, over `engine::roofline`). They live in the backend's
 //! device file (or the user's layer above it); a higher layer replaces a
-//! lower one's key by key. `pie tune --rates` (or a load on a device whose
+//! lower one's key by key. `pie-tune --rates` (or a load on a device whose
 //! profile lacks them) measures them through the backend's own paths, at the
 //! shapes `engine::rates` states; a vendor's peak, where one is cited, is a
 //! bound in a comment, not a rate.
@@ -737,5 +737,31 @@ mod tests {
             rates.missing(&["gemm_tflops_by_rows", "launch_ns"]),
             ["gemm_tflops_by_rows"]
         );
+    }
+
+    /// Rates timed on a busy device come back from the file as estimates
+    /// alone, told apart from a changed kernel's.
+    #[test]
+    fn a_busy_device_s_rates_are_read_back_as_estimates() {
+        let now = build();
+        let before = stored(&now);
+        let keys = ["gemm_tflops_by_rows", "launch_ns"];
+        let read = |rates: Rates| {
+            let file = format!("api = 1\n{}", rates.only(&keys).toml());
+            let file = crate::Registry::new("rates", &[], &[])
+                .parse(&file, "the user's", crate::Strict::User)
+                .expect("the file reads");
+            let mut rates = file.tuned.rates;
+            rates.sift(&now);
+            rates
+        };
+        let calm = read(before.clone());
+        assert_eq!((calm.launch_ns, calm.stale), (before.launch_ns, None));
+        let busy = read(before.clone().as_busy());
+        assert_eq!(busy.missing(&keys), keys);
+        let estimates = busy.stale.expect("they serve as estimates");
+        assert!(estimates.busy());
+        assert_eq!(estimates.launch_ns, before.launch_ns);
+        assert_eq!(estimates.gemm_tflops_by_rows, before.gemm_tflops_by_rows);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,8 @@ pub struct ChannelState {
     cell_bytes: usize,
     cap1: usize,
     cells: Mutex<Vec<u8>>,
+    /// The cells put with no value ([`ChannelState::holds`]), by sequence.
+    absent: Mutex<BTreeSet<u64>>,
     words: [AtomicU64; 4],
 }
 
@@ -49,6 +51,7 @@ impl ChannelState {
             cell_bytes,
             cap1,
             cells: Mutex::new(vec![0u8; cell_bytes * cap1]),
+            absent: Mutex::default(),
             words: Default::default(),
         }
     }
@@ -148,10 +151,27 @@ impl ChannelState {
             .unwrap_or_else(|| Value::zeros(self.dtype, self.numel))
     }
 
+    /// Puts `value` in cell `sequence`. An empty one is a value the device
+    /// holds: the cell stands for it until its pass lands it here, if it does.
     pub fn encode_sequence(&self, sequence: u64, value: &Value) {
         let range = self.slot_range(sequence);
         let mut cells = self.cells.lock().expect(POISONED);
         encode_wire(value, &mut cells[range]);
+        let mut absent = self.absent.lock().expect(POISONED);
+        if value.is_empty() && self.numel > 0 {
+            let kept = sequence.saturating_sub(self.capacity as u64);
+            absent.retain(|&at| at >= kept);
+            absent.insert(sequence);
+        } else {
+            absent.remove(&sequence);
+        }
+    }
+
+    /// Whether cell `sequence` holds its value here, not zeros in the place
+    /// of one the device holds.
+    #[must_use]
+    pub fn holds(&self, sequence: u64) -> bool {
+        !(self.absent.lock().expect(POISONED)).contains(&sequence)
     }
 
     #[must_use]

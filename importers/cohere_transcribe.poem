@@ -1,7 +1,6 @@
 # How a release of the Cohere Transcribe family is read onto the program
 # `models/cohere_transcribe.poem` makes: its safetensors under NeMo's names.
 
-load("./lib/codec.poem", "told")
 load("./lib/conformer.poem", "ATTN_NEMO", "read_biased", "read_conformer_layer", "read_subsampler")
 
 # The subsampler's convolutions, by the field names
@@ -41,15 +40,18 @@ def read_hf(b, s):
     read_biased(b, d.final_norm, "transf_decoder._decoder.final_layer_norm")
     read_biased(b, d.head, "log_softmax.mlp.layer0")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("encoder_decoder_proj.weight") and has("transf_decoder._embedding.token_embedding.weight"),
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "asr.wasm"

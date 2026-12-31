@@ -36,7 +36,6 @@ fn shell(name: &str) -> Shell {
                 max_lanes: 2,
                 max_tokens: 32,
                 buckets: Vec::new(),
-                max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
                 lane_readouts: 0,
             },

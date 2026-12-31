@@ -57,6 +57,7 @@ mod tests {
             let kernels: Vec<&str> = source
                 .split("kernel void ")
                 .skip(1)
+                .chain(source.split("_kernel(\"").skip(1))
                 .filter_map(|rest| {
                     rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .next()

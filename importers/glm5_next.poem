@@ -2,12 +2,12 @@
 # `models/glm5_next.poem` makes: Transformers' names
 # (`model.language_model.`, the tower under `model.visual.`, the draft head
 # the layer after the last), the release's FP8 (128-square blocks beside
-# `*_scale_inv`) or mlx's codes. An artifact's overlay (`aux.`) is no source
+# `*_scale_inv`, or its trunk's experts packed to NVFP4 by
+# compressed-tensors) or mlx's codes. An artifact's overlay (`aux.`) is no source
 # a program reads: such an artifact is refused. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("../models/glm5_next.poem", "config")
-load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
+load("./lib/codec.poem", "cuts_layers", "dequantized", "kept", "land", "layer_after", "read_experts", "read_expr", "read_from", "read_tensor", "read_weight", "squeezed")
 load("./lib/glm_vision.poem", "read_tower")
 load("./lib/rope.poem", "computes")
 
@@ -21,51 +21,29 @@ def reader(hf):
 
 def one(b, r, w, name, part = None):
     """A weight as stored, or as its codec reads another encoding."""
-    read_weight(b, w, name, quantized = "read", part = part)
+    read_weight(b, w, name, part = part)
 
 def leg(b, r, w, name, part = None):
     """A projection: from the release, as stored where `w` keeps its
     encoding, else dequantized to bf16 and encoded to `w`'s dtype; from mlx,
     as stored."""
-    if not b.reads_weights:
-        notes_leaf(b, w, name)
-        if part != None:
-            b.reads_part(part, name)
-        return
-    if w == None:
-        return
-    if r.hf and kept(w):
-        read_weight(b, w, name)
-    elif r.hf and not (stored(name) == raw(dtype.bf16) and w.dtype == dtype.bf16):
-        land(b, w, dequantized(b, name))
+    def lay():
+        if r.hf and kept(w):
+            read_weight(b, w, name)
+        elif r.hf and not (stored(name) == raw(dtype.bf16) and w.dtype == dtype.bf16):
+            land(b, w, dequantized(b, name))
+        else:
+            b.read(w, name)
+
+    read_from(b, [(w, name, lambda: src(name))], lay, part = part)
+
+def bank_of(b, r, w, names, part = None):
+    """A routed bank `w`, an expert a tensor of `names`: from the release,
+    `read_experts`; from mlx, its codes stacked."""
+    if r.hf:
+        read_experts(b, w, names, part = part)
     else:
-        b.read(w, name)
-
-def bank_of(b, r, w, rows, part = None):
-    """A routed bank `w`, an expert a row of `rows` (each the names its rows
-    join from): as stored where it keeps the release's encoding, else each
-    expert dequantized and stacked; mlx's codes stacked."""
-    names = [n for row in rows for n in row]
-    if not b.reads_weights:
-        notes_leaf(b, w, names)
-        if part != None:
-            b.reads_part(part, names)
-        return
-    if w == None:
-        return
-    if not r.hf:
-        # The importer's own: each expert's codes, scales and biases.
-        b.read_stack(w, rows)
-    elif kept(w):
-        bank(b, w, rows)
-    else:
-        each = product(w.shape) // w.shape[0]
-
-        def expert(names):
-            legs = [dequantized(b, name) for name in names]
-            return (concat(0, legs) if len(legs) > 1 else legs[0]).transmute([1, each], raw(dtype.bf16))
-
-        land(b, w, concat(0, [expert(names) for names in rows]).transmute(w.shape, raw(dtype.bf16)))
+        read_from(b, [(w, names)], lambda: b.read_stack(w, [[name] for name in names]), part = part)
 
 def read_mla(b, r, n, a, part = None):
     for w, name in [
@@ -101,7 +79,7 @@ def read_kda(b, r, n, k, c):
     for w, name in [(k.f_a, "f_a_proj"), (k.f_b, "f_b_proj"), (k.g_a, "g_a_proj"), (k.g_b, "g_b_proj"), (k.b, "b_proj"), (k.o_proj, "o_proj")]:
         one(b, r, w, n("self_attn.{}.weight".format(name)))
     dt = n("self_attn.dt_bias")
-    read_expr(b, k.dt_bias, dt, lambda: src(dt).transmute([c.kda_heads, c.kda_head_dim], encoding(dtype.f32)))
+    read_expr(b, k.dt_bias, dt, lambda: src(dt).transmute([c.kda_heads, c.kda_head_dim], stored(dt)))
     read_tensor(b, k.a_log, n("self_attn.A_log"))
     read_tensor(b, k.o_norm, n("self_attn.o_norm.weight"))
 
@@ -110,7 +88,7 @@ def read_moe(b, r, n, f, part = None):
     read_tensor(b, f.router, n("mlp.gate.weight"), part = part)
     read_tensor(b, f.bias, n("mlp.gate.e_score_correction_bias"), part = part)
     for w, which in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
-        bank_of(b, r, w, [[n("mlp.experts.{}.{}_proj.weight".format(e, which))] for e in range(count)], part)
+        bank_of(b, r, w, [n("mlp.experts.{}.{}_proj.weight".format(e, which)) for e in range(count)], part)
     leg(b, r, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"), part)
     leg(b, r, f.shared.up, n("mlp.shared_experts.up_proj.weight"), part)
     one(b, r, f.shared.down, n("mlp.shared_experts.down_proj.weight"), part)
@@ -169,31 +147,44 @@ def read(b, s, c, r, cut):
         read_mtp(b, r, s, c, cut)
 
 def released():
-    """Whether the checkpoint is the release's: its projections FP8 beside
-    their block factors, not mlx's codes beside `.scales`."""
-    return has("model.language_model.layers.0.mlp.gate_proj.weight_scale_inv")
+    """Whether the checkpoint is a release's: its streams' mix is its own
+    (every multimodal release under `model.language_model.` holds the
+    table), and its projections are no mlx codes beside `.scales`."""
+    first = "model.language_model.layers.0."
+    return has(first + "hc_attn_base") and not has(first + "mlp.gate_proj.scales")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = computes(c.theta, c.norm_eps)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: released(),
-            extra = lambda b, s: read(b, s, c, reader(True), cuts_layers(m)),
+            extra = lambda b, s: read(b, s, c, reader(True), cuts_layers(c)),
         ),
         checkpoint(
             "mlx",
-            told = told,
             states = states,
-            # Its streams' mix is its own: every multimodal release under
-            # `model.language_model.` holds the table.
             recognizes = lambda ckpt: has("model.language_model.layers.0.hc_attn_base") and not released(),
-            extra = lambda b, s: read(b, s, c, reader(False), cuts_layers(m)),
+            extra = lambda b, s: read(b, s, c, reader(False), cuts_layers(c)),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # mlx's codes, whatever the target quantizes to.
+    ends = dtype.u4g64 if target != compute(target) else target
+    return {
+        "embed": ends,
+        "head": ends,
+        "**.indexer.kpool_gate": dtype.bf16,
+        "**.mlp.router": dtype.bf16,
+        "mtp.fc_*": dtype.bf16,
+        "tower.**": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "glm.wasm"

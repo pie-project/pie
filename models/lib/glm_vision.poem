@@ -3,6 +3,7 @@
 # a 2x2 convolution to the trunk's width and a merger. Its dimensions are the
 # family's `vision_*` fields.
 
+load("//lib/clips.poem", "paired")
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
@@ -11,13 +12,52 @@ load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
+# The blocks of the largest still their image processor makes.
+LARGEST = 8000
+
+# How they read a picture (their `Glm5NextImageProcessor`): whole blocks, 16
+# of them to the largest, the still at the top left of a black canvas.
+PICTURE = {
+    "frame": {"ceil": {
+        "factor": 28,
+        "min_pixels": 16 * 28 * 28,
+        "max_pixels": LARGEST * 28 * 28,
+        "padded": True,
+    }},
+    "filter": "bicubic",
+    "span": ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
+}
+
+# What its releases make of a clip (their `Glm5NextVideoProcessor`): two
+# frames a second, each two a still of their own before their time, a clip's
+# frames within 16 to 240000 pairs of blocks together, at the top left of a
+# black canvas.
+VIDEO = {
+    "sampled": {"paced": {"fps": 2.0, "most": 2048}},
+    "together": 2,
+    "frame": {"ceil": {
+        "factor": 28,
+        "min_pixels": 16 * 2 * 28 * 28,
+        "max_pixels": 240000 * 2 * 28 * 28,
+        "padded": True,
+    }},
+    "whole": True,
+    "filter": "bicubic",
+    "open": "<|begin_of_video|>",
+    "close": "<|end_of_video|>",
+    "stamp": {"text": "{s} seconds", "after": True},
+    "span": ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
+}
+
 def image(c, mrope = False):
-    """How a still is cut: into `c.vision_patch`-pixel patches merged
+    """How a still is cut: into `c.vision_patch`-pixel patches, each holding
+    two frames of a clip, merged
     `c.vision_merge` x `c.vision_merge`, its tokens placed by M-RoPE where
     `mrope`."""
     return media.image(
         patch = c.vision_patch,
         block = c.vision_merge,
+        frames = c.vision_temporal,
         mrope = mrope,
         mean = MEAN,
         std = STD,
@@ -29,32 +69,31 @@ def tower_block(c, limit):
     vh = c.vision_hidden
     head_dim = vh // c.vision_heads
     inter = c.vision_inter
-    bf = dtype.bf16
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
-        norm1 = rmsnorm(vh, bf, eps = c.norm_eps),
-        qkv = linear(vh, 3 * vh, bf, bias = bf),
-        q_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
-        k_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
-        proj = linear(vh, vh, bf, bias = bf),
-        norm2 = rmsnorm(vh, bf, eps = c.norm_eps),
+        norm1 = rmsnorm(vh, eps = c.norm_eps),
+        qkv = linear(vh, 3 * vh, bias = True),
+        q_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
+        k_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
+        proj = linear(vh, vh, bias = True),
+        norm2 = rmsnorm(vh, eps = c.norm_eps),
         # Keep `gate`, `up`, and `down` unbiased so leg-joining preserves the
         # canonical `tower.blocks.<i>.gate_up` and `tower.blocks.<i>.down` paths.
-        gate = linear(vh, inter, bf),
-        gate_bias = weight([inter], bf),
-        up = linear(vh, inter, bf),
-        up_bias = weight([inter], bf),
-        down = linear(inter, vh, bf),
-        down_bias = weight([vh], bf),
+        gate = linear(vh, inter),
+        gate_bias = weight([inter]),
+        up = linear(vh, inter),
+        up_bias = weight([inter]),
+        down = linear(inter, vh),
+        down_bias = weight([vh]),
     )
 
-    def forward(s, y, segments, grid):
+    def forward(s, y, grid):
         n = s.norm1(y)
         q, k, v = ops.gather.split_qkv(s.qkv(n), vh, vh)
         q = s.q_norm(q)
         k = s.k_norm(k)
         q, k = ops.elemwise.rope(q, grid, head_dim, c.vision_theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim), k = k)
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        o = ops.attention(q, k, v, head_dim, sm_scale)
         y = residual_add(s.proj(o), y)
         n = s.norm2(y)
         gate = add_bias(s.gate_bias, s.gate(n))
@@ -68,13 +107,12 @@ def tower_merger(c, limit):
     """Vision-to-language projection, LayerNorm + exact GELU, and a
     SwiGLU clamped at `limit` where one is given."""
     out = c.hidden
-    bf = dtype.bf16
     s = struct(
-        proj = linear(out, out, bf),
-        norm = layernorm(out, bf, eps = c.norm_eps),
-        gate = linear(out, c.vision_merger_inter, bf),
-        up = linear(out, c.vision_merger_inter, bf),
-        down = linear(c.vision_merger_inter, out, bf),
+        proj = linear(out, out),
+        norm = layernorm(out, eps = c.norm_eps),
+        gate = linear(out, c.vision_merger_inter),
+        up = linear(out, c.vision_merger_inter),
+        down = linear(c.vision_merger_inter, out),
     )
 
     def forward(s, y):
@@ -91,22 +129,21 @@ def vision_tower(c, limit = None):
     patch = c.vision_patch
     temporal = c.vision_temporal
     merge = c.vision_merge
-    bf = dtype.bf16
     s = struct(
-        patch_embed = linear(3 * temporal * patch * patch, vh, bf, bias = bf),
+        patch_embed = linear(3 * temporal * patch * patch, vh, bias = True),
         blocks = [tower_block(c, limit) for _ in range(c.vision_depth)],
-        post_norm = rmsnorm(vh, bf, eps = c.norm_eps),
-        downsample = linear(merge * merge * vh, c.hidden, bf, bias = bf),
+        post_norm = rmsnorm(vh, eps = c.norm_eps),
+        downsample = linear(merge * merge * vh, c.hidden, bias = True),
         merger = tower_merger(c, limit),
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), MEAN, STD, "chw", temporal)
-        segments = inputs.patch_segments()
+        rows = made_for(LARGEST * merge * merge)
+        x = paired(inputs.pixels(3 * temporal * patch * patch, rows = rows), patch, MEAN, STD)
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
         for b in s.blocks:
-            y = b(y, segments, grid)
+            y = b(y, grid)
         y = s.post_norm(y)
         folded = ops.gather.merge_rows(y, merge)
         y = s.downsample(folded)

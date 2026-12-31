@@ -1,6 +1,7 @@
 #include <cuda_fp8.h>
 
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::attn {
 
@@ -42,48 +43,29 @@ struct HeadDst {
     }
 };
 
-template <int BLOCK, bool USE_ROPE_TABLE, class KV = bf16>
-__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv(
-    const bf16* __restrict__ packed,
-    bf16* __restrict__ q_out,
-    KV* __restrict__ k_pages,
-    KV* __restrict__ v_pages,
-    const bf16* __restrict__ q_weight,
-    const bf16* __restrict__ k_weight,
-    const i32* __restrict__ positions,
-    const float* __restrict__ rope_table,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    const u32* __restrict__ win,
-    int num_q_heads,
-    int num_kv_heads,
-    int head_dim,
-    int page_size,
-    long long stride_page,
-    bool hnd_layout,
-    float theta,
-    float eps,
-    bool v_norm,
-    int rotary_dim)
-{
+template <int BLOCK, bool USE_ROPE_TABLE, class KV>
+__device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_rows(
+    Live live, const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+    KV* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
+    const i32* __restrict__ positions, const float* __restrict__ rope_table,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const u32* __restrict__ w_page,
+    const u32* __restrict__ w_off, const u8* __restrict__ row_valid, int num_q_heads,
+    int num_kv_heads, int head_dim, int page_size, long long stride_page, bool hnd_layout,
+    float theta, float eps, bool v_norm, int rotary_dim) {
     const int r = blockIdx.x;
 
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    if (live.past(r)) return;
 
-    const int row = win != nullptr ? r + static_cast<int>(win[1]) : r;
     const int head_idx = blockIdx.y;
     const bool is_q = head_idx < num_q_heads;
-    if (!is_q && row_valid != nullptr && row_valid[row] == 0) return;
+    if (!is_q && row_valid != nullptr && row_valid[r] == 0) return;
     const int local_head = is_q ? head_idx : (head_idx - num_q_heads);
     const int q_dim = num_q_heads * head_dim;
     const int kv_dim = num_kv_heads * head_dim;
     const int packed_stride = q_dim + 2 * kv_dim;
     const bf16* src_row =
-        packed + static_cast<long long>(row) * packed_stride;
+        packed + static_cast<long long>(r) * packed_stride;
     const bf16* src = is_q
         ? src_row + local_head * head_dim
         : src_row + q_dim + local_head * head_dim;
@@ -118,14 +100,14 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv(
     HeadDst<KV> dst;
     HeadDst<KV> v_dst;
     if (is_q) {
-        dst.q = q_out + (static_cast<long long>(row) * num_q_heads + local_head) *
+        dst.q = q_out + (static_cast<long long>(r) * num_q_heads + local_head) *
                       head_dim;
     } else {
         int actual_page;
         int offset_in_page;
         if (w_page != nullptr && w_off != nullptr) {
-            actual_page = static_cast<int>(w_page[row]);
-            offset_in_page = static_cast<int>(w_off[row]);
+            actual_page = static_cast<int>(w_page[r]);
+            offset_in_page = static_cast<int>(w_off[r]);
         } else {
             const int pages_first = kv_page_indptr[r];
             const int pages_last = kv_page_indptr[r + 1];
@@ -165,9 +147,9 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv(
     const float* rope_row = nullptr;
     int pos = 0;
     if constexpr (USE_ROPE_TABLE) {
-        rope_row = rope_table + static_cast<long long>(row) * head_dim;
+        rope_row = rope_table + static_cast<long long>(r) * head_dim;
     } else {
-        pos = positions != nullptr ? positions[row] : 0;
+        pos = positions != nullptr ? positions[r] : 0;
     }
     for (int dim_pair = threadIdx.x; dim_pair < half; dim_pair += BLOCK) {
         const float a = bf16_to_f32(src[dim_pair]) *
@@ -196,39 +178,37 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv(
     }
 }
 
-template <int HEAD_DIM, bool USE_ROPE_TABLE, class KV = bf16>
-__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
-    const bf16* __restrict__ packed,
-    bf16* __restrict__ q_out,
-    KV* __restrict__ k_pages,
-    KV* __restrict__ v_pages,
-    const bf16* __restrict__ q_weight,
-    const bf16* __restrict__ k_weight,
-    const i32* __restrict__ positions,
-    const float* __restrict__ rope_table,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    const u32* __restrict__ win,
-    int num_requests,
-    int num_q_heads,
-    int num_kv_heads,
-    int page_size,
-    long long stride_page,
-    bool hnd_layout,
-    float theta,
-    float eps,
-    bool v_norm,
-    int rotary_dim,
-    int span,
-    bool qk_norm,
-    float v_scale,
-    int qk_width,
-    int v_width)
-{
+template <int BLOCK, bool USE_ROPE_TABLE, class KV = bf16>
+__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv(
+        const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+        KV* __restrict__ v_pages, const bf16* __restrict__ q_weight,
+        const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
+        const float* __restrict__ rope_table, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, FireWindow win, int num_q_heads, int num_kv_heads,
+        int head_dim, int page_size, long long stride_page, bool hnd_layout, float theta, float eps,
+        bool v_norm, int rotary_dim) {
+    windowed<&qkv_decode_qk_norm_rope_vnorm_write_kv_rows<BLOCK, USE_ROPE_TABLE, KV>>(
+        win, by_rows(packed, (1ull * num_q_heads + 2ull * num_kv_heads) * head_dim),
+        by_rows(q_out, 1ull * num_q_heads * head_dim), k_pages, v_pages, q_weight, k_weight,
+        by_rows(positions, 1), by_rows(rope_table, head_dim), kv_page_indices, kv_page_indptr,
+        kv_last_page_lens, by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1),
+        num_q_heads, num_kv_heads, head_dim, page_size, stride_page, hnd_layout, theta, eps, v_norm,
+        rotary_dim);
+}
+
+template <int HEAD_DIM, bool USE_ROPE_TABLE, class KV>
+__device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp_rows(
+    Live live, const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+    KV* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
+    const i32* __restrict__ positions, const float* __restrict__ rope_table,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const u32* __restrict__ w_page,
+    const u32* __restrict__ w_off, const u8* __restrict__ row_valid, int num_requests,
+    int num_q_heads, int num_kv_heads, int page_size, long long stride_page, bool hnd_layout,
+    float theta, float eps, bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale,
+    int qk_width, int v_width) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
@@ -249,20 +229,18 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
 
     const int r = unit / total_qk_heads;
 
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
 
     const int head_idx = unit - r * total_qk_heads;
     const bool is_q = head_idx < num_q_heads;
-    if (!is_q && row_valid != nullptr && row_valid[row] == 0) return;
+    if (!is_q && row_valid != nullptr && row_valid[r] == 0) return;
     const int local_head = is_q ? head_idx : (head_idx - num_q_heads);
-    // The packed row's heads at their own widths (`qk_width`, `v_width`),
+    // The packed r's heads at their own widths (`qk_width`, `v_width`),
     // each landing HEAD_DIM wide, zero past its width.
     const int kv_dim = num_kv_heads * HEAD_DIM;
     const int qkv_width = num_q_heads * qk_width + num_kv_heads * (qk_width + v_width);
     const bf16* src_row =
-        packed + static_cast<long long>(row) * qkv_width;
+        packed + static_cast<long long>(r) * qkv_width;
     const bf16* src = is_q
         ? src_row + local_head * qk_width
         : src_row + num_q_heads * qk_width + local_head * qk_width;
@@ -304,9 +282,9 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
     const float* rope_row = nullptr;
     int pos = 0;
     if constexpr (USE_ROPE_TABLE) {
-        rope_row = rope_table + static_cast<long long>(row) * HEAD_DIM;
+        rope_row = rope_table + static_cast<long long>(r) * HEAD_DIM;
     } else {
-        pos = positions != nullptr ? positions[row] : 0;
+        pos = positions != nullptr ? positions[r] : 0;
     }
 #pragma unroll
     for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
@@ -337,14 +315,14 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
     HeadDst<KV> dst;
     HeadDst<KV> v_dst;
     if (is_q) {
-        dst.q = q_out + (static_cast<long long>(row) * num_q_heads + local_head) *
+        dst.q = q_out + (static_cast<long long>(r) * num_q_heads + local_head) *
                       HEAD_DIM;
     } else {
         int actual_page;
         int offset_in_page;
         if (w_page != nullptr && w_off != nullptr) {
-            actual_page = static_cast<int>(w_page[row]);
-            offset_in_page = static_cast<int>(w_off[row]);
+            actual_page = static_cast<int>(w_page[r]);
+            offset_in_page = static_cast<int>(w_off[r]);
         } else {
             const int pages_first = kv_page_indptr[r];
             const int pages_last = kv_page_indptr[r + 1];
@@ -385,6 +363,28 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
             v_dst.put(dim, v_vals[i] * inv_v * v_scale);
         }
     }
+}
+
+template <int HEAD_DIM, bool USE_ROPE_TABLE, class KV = bf16>
+__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
+        const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+        KV* __restrict__ v_pages, const bf16* __restrict__ q_weight,
+        const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
+        const float* __restrict__ rope_table, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, FireWindow win, int num_requests, int num_q_heads,
+        int num_kv_heads, int page_size, long long stride_page, bool hnd_layout, float theta,
+        float eps, bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale, int qk_width,
+        int v_width) {
+    windowed<&qkv_decode_qk_norm_rope_vnorm_write_kv_warp_rows<HEAD_DIM, USE_ROPE_TABLE, KV>>(
+        win,
+        by_rows(packed, (1ull * num_q_heads * qk_width + 1ull * num_kv_heads * (qk_width + v_width))),
+        by_rows(q_out, 1ull * num_q_heads * HEAD_DIM), k_pages, v_pages, q_weight, k_weight,
+        by_rows(positions, 1), by_rows(rope_table, HEAD_DIM), kv_page_indices, kv_page_indptr,
+        kv_last_page_lens, by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1),
+        num_requests, num_q_heads, num_kv_heads, page_size, stride_page, hnd_layout, theta, eps,
+        v_norm, rotary_dim, span, qk_norm, v_scale, qk_width, v_width);
 }
 
 template <int E>
@@ -445,6 +445,16 @@ __device__ __forceinline__ void store_bf16_run(bf16* __restrict__ at, const floa
     }
 }
 
+// The block's own shared memory as a bulk copy names it. sm_120 has no copy
+// into a cluster's: the compiler calls a routine for it, and at the first
+// launch of a kernel that calls one the driver lays a stack for every thread
+// of the card (1.6 GiB). The block's own is PTX 8.6's, past sm_90's toolkits.
+#if __CUDA_ARCH__ >= 1000
+#define PIE_OWN_SHARED "cta"
+#else
+#define PIE_OWN_SHARED "cluster"
+#endif
+
 // The warp kernel above, a block a row: the row's rotation is computed once
 // into shared memory rather than once a head, and each head's run moves in
 // whole 16-byte words. With E = 8 entries a lane (a 64- or 128-wide head's
@@ -452,37 +462,16 @@ __device__ __forceinline__ void store_bf16_run(bf16* __restrict__ at, const floa
 // its sums adding in another order than the warp kernel's. With STAGE
 // (sm_90 on) the whole packed row lands in shared memory by one bulk copy,
 // so a head's loads wait no round trip each.
-template <int HEAD_DIM, int E = HEAD_DIM / 32, class KV = bf16, bool STAGE = false>
-__global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
-    const bf16* __restrict__ packed,
-    bf16* __restrict__ q_out,
-    KV* __restrict__ k_pages,
-    KV* __restrict__ v_pages,
-    const bf16* __restrict__ q_weight,
-    const bf16* __restrict__ k_weight,
-    const i32* __restrict__ positions,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    const u32* __restrict__ win,
-    int num_q_heads,
-    int num_kv_heads,
-    int page_size,
-    long long stride_page,
-    bool hnd_layout,
-    float theta,
-    float eps,
-    bool v_norm,
-    int rotary_dim,
-    int span,
-    bool qk_norm,
-    float v_scale,
-    int qk_width,
-    int v_width)
-{
+template <int HEAD_DIM, int E = HEAD_DIM / 32, class KV, bool STAGE>
+__device__ __forceinline__ void qkv_qk_norm_rope_vnorm_write_kv_rows_rows(
+    Live live, const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+    KV* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
+    const i32* __restrict__ positions, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
+    int num_q_heads, int num_kv_heads, int page_size, long long stride_page, bool hnd_layout,
+    float theta, float eps, bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale,
+    int qk_width, int v_width) {
     constexpr unsigned FULL_MASK = 0xffffffffu;
     constexpr int ELEMS_PER_THREAD = E;
     constexpr int L = HEAD_DIM / E;  // lanes a head
@@ -494,8 +483,7 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
     __shared__ float rotation[HEAD_DIM];
 
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
     extern __shared__ __align__(16) unsigned char qkv_stage[];
     const int row_bytes =
         (num_q_heads * qk_width + num_kv_heads * (qk_width + v_width)) * 2;
@@ -509,23 +497,23 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(staged_at), "r"(row_bytes)
                      : "memory");
         asm volatile(
-            "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+            "cp.async.bulk.shared::" PIE_OWN_SHARED ".global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
                 stage_at),
-            "l"(packed + static_cast<long long>(row) * (row_bytes / 2)), "r"(row_bytes), "r"(staged_at)
+            "l"(packed + static_cast<long long>(r) * (row_bytes / 2)), "r"(row_bytes), "r"(staged_at)
             : "memory");
 #endif
     } else if (threadIdx.x == 0) {
 #if __CUDA_ARCH__ >= 900
-        // The packed row on its way into L2 under the rotation's setup (the
-        // bulk prefetch is sm_90's; below it the row is read as it comes).
+        // The packed r on its way into L2 under the rotation's setup (the
+        // bulk prefetch is sm_90's; below it the r is read as it comes).
         const int width = num_q_heads * qk_width + num_kv_heads * (qk_width + v_width);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(
-                         packed + static_cast<long long>(row) * width),
+                         packed + static_cast<long long>(r) * width),
                      "r"(static_cast<unsigned>(width) * 2u)
                      : "memory");
 #endif
     }
-    const int pos = positions != nullptr ? positions[row] : 0;
+    const int pos = positions != nullptr ? positions[r] : 0;
     for (int dim_pair = threadIdx.x; dim_pair < span; dim_pair += blockDim.x) {
         const float freq = powf(theta, -static_cast<float>(dim_pair) / static_cast<float>(span));
         const float ang = static_cast<float>(pos) * freq;
@@ -544,12 +532,12 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
     const int lane = threadIdx.x & 31;
     const int warps_per_block = blockDim.x >> 5;
     const int total_qk_heads = num_q_heads + num_kv_heads;
-    // The packed row's heads at their own widths, landing HEAD_DIM wide.
+    // The packed r's heads at their own widths, landing HEAD_DIM wide.
     const int kv_dim = num_kv_heads * HEAD_DIM;
     const int q_src = num_q_heads * qk_width;
     const int qkv_width = q_src + num_kv_heads * (qk_width + v_width);
     const bf16* src_row = STAGE ? reinterpret_cast<const bf16*>(qkv_stage)
-                                : packed + static_cast<long long>(row) * qkv_width;
+                                : packed + static_cast<long long>(r) * qkv_width;
     if constexpr (STAGE) {
 #if __CUDA_ARCH__ >= 900
         unsigned done = 0;
@@ -564,14 +552,14 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
         }
 #endif
     }
-    const bool kv_valid = row_valid == nullptr || row_valid[row] != 0;
+    const bool kv_valid = row_valid == nullptr || row_valid[r] != 0;
 
     int actual_page = 0;
     int offset_in_page = 0;
     if (kv_valid) {
         if (w_page != nullptr && w_off != nullptr) {
-            actual_page = static_cast<int>(w_page[row]);
-            offset_in_page = static_cast<int>(w_off[row]);
+            actual_page = static_cast<int>(w_page[r]);
+            offset_in_page = static_cast<int>(w_off[r]);
         } else {
             const int pages_first = kv_page_indptr[r];
             const int pages_last = kv_page_indptr[r + 1];
@@ -657,7 +645,7 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
                     x[4 + k] = v * cs[k] + u * sn[k];
                 }
                 if (is_q) {
-                    st8(q_out + (static_cast<long long>(row) * num_q_heads + local_head) * HEAD_DIM, x);
+                    st8(q_out + (static_cast<long long>(r) * num_q_heads + local_head) * HEAD_DIM, x);
                     continue;
                 }
                 const long long page_row = hnd_layout
@@ -732,7 +720,7 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
                 HeadDst<KV> dst;
                 HeadDst<KV> v_dst;
                 if (is_q) {
-                    dst.q = q_out + (static_cast<long long>(row) * num_q_heads + local_head) * HEAD_DIM;
+                    dst.q = q_out + (static_cast<long long>(r) * num_q_heads + local_head) * HEAD_DIM;
                 } else {
                     const long long page_row = hnd_layout
                         ? static_cast<long long>(actual_page) * stride_page + (static_cast<long long>(local_head) * page_size +
@@ -754,7 +742,7 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
     }
     for (int head0 = walked ? total_qk_heads : warp_id * G; head0 < total_qk_heads; head0 += warps_per_block * G) {
         // A part of the warp a head: every lane joins the shuffles, a lane
-        // past the heads (or on an invalid row's kv) loading and storing nothing.
+        // past the heads (or on an invalid r's kv) loading and storing nothing.
         const int head_idx = head0 + sub;
         const bool is_q = head_idx < num_q_heads;
         const bool on = head_idx < total_qk_heads && (is_q || kv_valid);
@@ -819,7 +807,7 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
         HeadDst<KV> dst;
         HeadDst<KV> v_dst;
         if (is_q) {
-            dst.q = q_out + (static_cast<long long>(row) * num_q_heads + local_head) * HEAD_DIM;
+            dst.q = q_out + (static_cast<long long>(r) * num_q_heads + local_head) * HEAD_DIM;
         } else if (hnd_layout) {
             const long long page_row =
                 static_cast<long long>(actual_page) * stride_page +
@@ -843,6 +831,27 @@ __global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
             v_dst.template run<ELEMS_PER_THREAD>(run, v_vals);
         }
     }
+}
+
+template <int HEAD_DIM, int E = HEAD_DIM / 32, class KV = bf16, bool STAGE = false>
+__global__ void qkv_qk_norm_rope_vnorm_write_kv_rows(
+        const bf16* __restrict__ packed, bf16* __restrict__ q_out, KV* __restrict__ k_pages,
+        KV* __restrict__ v_pages, const bf16* __restrict__ q_weight,
+        const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        const u32* __restrict__ kv_last_page_lens, const u32* __restrict__ w_page,
+        const u32* __restrict__ w_off, const u8* __restrict__ row_valid, FireWindow win,
+        int num_q_heads, int num_kv_heads, int page_size, long long stride_page, bool hnd_layout,
+        float theta, float eps, bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale,
+        int qk_width, int v_width) {
+    windowed<&qkv_qk_norm_rope_vnorm_write_kv_rows_rows<HEAD_DIM, E, KV, STAGE>>(
+        win,
+        by_rows(packed, (1ull * num_q_heads * qk_width + 1ull * num_kv_heads * (qk_width + v_width))),
+        by_rows(q_out, 1ull * num_q_heads * HEAD_DIM), k_pages, v_pages, q_weight, k_weight,
+        by_rows(positions, 1), kv_page_indices, kv_page_indptr, kv_last_page_lens,
+        by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), num_q_heads, num_kv_heads,
+        page_size, stride_page, hnd_layout, theta, eps, v_norm, rotary_dim, span, qk_norm, v_scale,
+        qk_width, v_width);
 }
 
 }

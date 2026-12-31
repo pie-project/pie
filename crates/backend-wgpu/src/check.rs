@@ -1,4 +1,4 @@
-//! `pie tune wgpu --check-estimate` and `--rates`: the check's loads of a
+//! `pie-tune wgpu --check-estimate` and `--rates`: the check's loads of a
 //! model ([`backend_gpu::check::Bench`]) and the rates step alone.
 
 use crate::device::host::Instant;
@@ -30,7 +30,7 @@ pub fn bench(
     )
 }
 
-/// `pie tune wgpu --rates`: adapter 0's `[rates]` measured, every one, and
+/// `pie-tune wgpu --rates`: adapter 0's `[rates]` measured, every one, and
 /// its user file under `profiles` with them in place of its own.
 pub fn rated(profiles: &Path, say: &mut dyn FnMut(&str)) -> Result<engine::rates::Rated, String> {
     let began = Instant::now();

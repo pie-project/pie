@@ -4,8 +4,7 @@
 # `[Q | K | V]`. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("../models/gpt_neox.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
 
 def read_hf(b, s, c):
     def uninterleaved(name):
@@ -26,16 +25,15 @@ def read_hf(b, s, c):
         read_wb(b, w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h"))
         read_wb(b, w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h"))
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     """Hugging Face's safetensors under `gpt_neox.`, the head `embed_out`,
-    onto the model `m`."""
-    c = config(**m.args)
+    onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = {"rotary_emb_base": c.theta, "layer_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: (
                 has("gpt_neox.embed_in.weight") and
@@ -45,3 +43,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+# The file that answers for it.
+serves = "turns.wasm"

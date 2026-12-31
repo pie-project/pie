@@ -2,8 +2,7 @@
 # `models/dino3.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/dino3.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 def read_timm(b, s, c):
     """timm's DINOv3: `patch_embed.proj`, `cls_token`, `reg_token`,
@@ -22,26 +21,54 @@ def read_timm(b, s, c):
         read_wb(b, w.proj, bp + "attn.proj")
         b.read(w.gamma_1, bp + "gamma_1")
         read_wb(b, w.norm2, bp + "norm2")
-        # While probed, every spelling: the checkpoint holds one.
-        probing = not b.reads_weights
         w12 = has(bp + "mlp.w12.weight")
         apart = not w12 and has(bp + "mlp.fc1_g.weight")
-        if probing or w12:
+        if w12:
             read_wb(b, w.mlp.fc1, bp + "mlp.w12")
             read_wb(b, w.mlp.fc2, bp + "mlp.w3")
-        if probing or apart:
+        elif apart:
             # timm's own SwiGLU: the gate and the value apart.
             legs = [bp + "mlp.fc1_g", bp + "mlp.fc1_x"]
             b.read_concat(w.mlp.fc1.w, [leg + ".weight" for leg in legs])
             b.read_concat(w.mlp.fc1.bias, [leg + ".bias" for leg in legs])
             read_wb(b, w.mlp.fc2, bp + "mlp.fc2")
-        if probing or not (w12 or apart):
+        else:
             read_wb(b, w.mlp.fc1, bp + "mlp.fc1")
             read_wb(b, w.mlp.fc2, bp + "mlp.fc2")
         b.read(w.gamma_2, bp + "gamma_2")
     read_wb(b, enc.norm, "norm")
 
-def recognizes(c):
+def read_hf(b, s, c):
+    """Transformers' `DINOv3ViTModel`, as the makers publish it:
+    `embeddings.*`, `layer.{l}`, `norm`; the attention's projections apart, a
+    SwiGLU MLP as `mlp.gate_proj`/`mlp.up_proj`/`mlp.down_proj`, a plain one
+    without the gate. The biases of its queries and values are zeros in every
+    release, and the program holds none: they are not read, nor is the mask's
+    token."""
+    enc = s.encoder
+    pw = "embeddings.patch_embeddings.weight"
+    b.read_expr(enc.stem.proj.w, src(pw).transmute(enc.stem.proj.w.shape, stored(pw)))
+    b.read(enc.stem.proj.bias, "embeddings.patch_embeddings.bias")
+    b.read_expr(enc.cls_token, flattened("embeddings.cls_token", [c.hidden]))
+    b.read_expr(enc.reg_token, flattened("embeddings.register_tokens", [c.num_register_tokens, c.hidden]))
+    for l, w in enumerate(enc.blocks):
+        n = lambda leaf: "layer.{}.{}".format(l, leaf)
+        read_wb(b, w.norm1, n("norm1"))
+        b.read_concat(w.qkv, [n("attention.{}_proj.weight".format(leg)) for leg in ["q", "k", "v"]])
+        read_wb(b, w.proj, n("attention.o_proj"))
+        b.read(w.gamma_1, n("layer_scale1.lambda1"))
+        read_wb(b, w.norm2, n("norm2"))
+        if c.use_swiglu:
+            legs = [n("mlp.gate_proj"), n("mlp.up_proj")]
+            b.read_concat(w.mlp.fc1.w, [leg + ".weight" for leg in legs])
+            b.read_concat(w.mlp.fc1.bias, [leg + ".bias" for leg in legs])
+        else:
+            read_wb(b, w.mlp.fc1, n("mlp.up_proj"))
+        read_wb(b, w.mlp.fc2, n("mlp.down_proj"))
+        b.read(w.gamma_2, n("layer_scale2.lambda1"))
+    read_wb(b, enc.norm, "norm")
+
+def recognizes_timm(c):
     """Whether the checkpoint holds timm's DINOv3, its MLP's kind as `c`
     states it."""
     if not (has("patch_embed.proj.weight") and has("blocks.0.gamma_1") and has("blocks.0.attn.qkv.weight") and has("reg_token")):
@@ -51,15 +78,28 @@ def recognizes(c):
     )
     return c.use_swiglu == swi
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def recognizes_hf(c):
+    """Whether the checkpoint holds Transformers' DINOv3, its MLP's kind as
+    `c` states it."""
+    if not (has("embeddings.register_tokens") and has("layer.0.attention.q_proj.weight") and has("layer.0.layer_scale1.lambda1")):
+        return False
+    return c.use_swiglu == has("layer.0.mlp.gate_proj.weight")
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     return [
         checkpoint(
             "hf",
-            told = told,
-            recognizes = lambda ckpt: recognizes(c),
+            recognizes = lambda ckpt: recognizes_timm(c),
             extra = lambda b, s: read_timm(b, s, c),
         ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: recognizes_hf(c),
+            extra = lambda b, s: read_hf(b, s, c),
+        ),
     ]
+
+# The file that answers for it.
+serves = "embed.wasm"

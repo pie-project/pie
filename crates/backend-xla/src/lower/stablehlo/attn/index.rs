@@ -2,7 +2,8 @@
 //! The sparse-attention indexer (DeepSeek DSA / V4): a small per-token key,
 //! layer-normed and roped, cached in its own paged pool; per query, a
 //! ReLU-gated multi-head score against every cached key (or every
-//! `ratio`-th), and the `top_k` keys by a bisected threshold.
+//! `ratio`-th), and the `top_k` keys above the k-th largest score, ties at
+//! it by index.
 //!
 //! kernels-slang's counterpart is `attn::index`.
 
@@ -22,9 +23,6 @@ use crate::lower::stablehlo::tensor::{KvPool, Landing, Operand, Stored};
 
 /// Keys per step of the scoring loop.
 const KEY_BLOCK: i64 = 512;
-
-/// Bisection steps of the top-k threshold, as the GPU kernels take them.
-const BISECT: i64 = 40;
 
 fn rotated(op: &'static str, rope_dim: u32, head_dim: u32) -> Result<(), Error> {
     if !rope_dim.is_multiple_of(2) {
@@ -287,8 +285,8 @@ pub fn block_mean(
 /// Per query row: scores `Σ_h max(q_h · k_j, 0) · w_h` against the cached
 /// keys `j < (pos + 1) / ratio` (key `j` at position `(j + 1) · ratio − 1`),
 /// then the `top_k` keys: every key when there are no more than `top_k`,
-/// else, in key order, those scoring at or above a threshold bisected 40
-/// times between the row's min and max (as the GPU kernels pick them);
+/// else, in key order, every key above the k-th largest score and the
+/// earliest of its equals until `top_k` are taken ([`ranked_select`]);
 /// unfilled slots are -1. The GPU's `scores` scratch plane is not an
 /// operand: the score row's bound is the pool's `max_pages · page_size /
 /// ratio`. `planes` are the index pool's (`keys` gives its paging).
@@ -380,7 +378,7 @@ pub fn topk(
         let scores = index_scores(
             f, qv, w, table, indices, indptr, req, nkeys, nk, stride, ps, div,
         )?;
-        Ok(bisect_select(f, scores, nkeys, kk)?)
+        Ok(ranked_select(f, scores, nkeys, kk)?)
     }
 }
 
@@ -729,36 +727,45 @@ fn index_scores(
     f.slice_axis(out[0], 1, 0, nk)
 }
 
-/// The GPU's bisected top-k over `[n, nk]` scores with `nkeys` live per row.
-fn bisect_select(f: &mut Func, s: Val, nkeys: Val, k: i64) -> Built<Val> {
+/// The top-k of `[n, nk]` scores with `nkeys` live per row, as every engine
+/// picks them: the k-th largest score found exactly, then every key above
+/// it and the earliest of those equal to it until `k` are taken (a tie at
+/// the cut broken by index); an unordered score (NaN) is never taken. A row
+/// of no more than `k` keys takes every one.
+fn ranked_select(f: &mut Func, s: Val, nkeys: Val, k: i64) -> Built<Val> {
     let d = f.dims(s).to_vec();
     let (n, nk) = (d[0], d[1]);
     let j = f.iota(Elem::I32, &[n, nk], 1);
     let nkb = f.broadcast(nkeys, &[n, nk], &[0])?;
     let valid = f.compare(Cmp::Lt, j, nkb)?;
-    let big = f.const_f(Elem::F32, 3.0e38, &[n, nk]);
-    let small = f.const_f(Elem::F32, -3.0e38, &[n, nk]);
-    let lo_in = f.select(valid, s, big)?;
-    let hi_in = f.select(valid, s, small)?;
-    let lo = f.reduce(lo_in, &[1], Fold::Min)?;
-    let hi = f.reduce(hi_in, &[1], Fold::Max)?;
-    let out = f.for_loop(BISECT, &[lo, hi], |f, _, a| {
-        let (lo, hi) = (a[0], a[1]);
-        let sum = f.add(lo, hi)?;
-        let mid = f.scale(sum, 0.5)?;
-        let mb = f.broadcast(mid, &[n, nk], &[0])?;
-        let ge = f.compare(Cmp::Ge, s, mb)?;
-        let ge = f.and(ge, valid)?;
-        let c = f.convert(ge, Elem::I32);
-        let cnt = f.reduce(c, &[1], Fold::Sum)?;
-        let over = cmp_i(f, Cmp::Gt, cnt, k)?;
-        let lo = f.select(over, mid, lo)?;
-        let hi = f.select(over, hi, mid)?;
-        Ok(vec![lo, hi])
-    })?;
-    let thr = out[1];
-    let tb = f.broadcast(thr, &[n, nk], &[0])?;
-    let ge = f.compare(Cmp::Ge, s, tb)?;
+    let ordered = f.compare(Cmp::Eq, s, s)?;
+    let live = f.and(valid, ordered)?;
+    let floor = f.const_f(Elem::F32, f64::NEG_INFINITY, &[n, nk]);
+    let ranked = f.select(live, s, floor)?;
+    // (the k-th largest: `chlo.top_k`'s last, equal elements in index order)
+    let kth = if k <= nk {
+        let (top, _) = f.top_k(ranked, k)?;
+        let kth = f.slice_axis(top, 1, k - 1, k)?;
+        f.reshape(kth, &[n])?
+    } else {
+        f.const_f(Elem::F32, f64::NEG_INFINITY, &[n])
+    };
+    let kb = f.broadcast(kth, &[n, nk], &[0])?;
+    let above = f.compare(Cmp::Gt, s, kb)?;
+    let above = f.and(above, live)?;
+    let tied = f.compare(Cmp::Eq, s, kb)?;
+    let tied = f.and(tied, live)?;
+    let above_i = f.convert(above, Elem::I32);
+    let held = f.reduce(above_i, &[1], Fold::Sum)?;
+    let budget = f.like_i(held, k);
+    let room = f.sub(budget, held)?;
+    let room = f.broadcast(room, &[n, nk], &[0])?;
+    let tied_i = f.convert(tied, Elem::I32);
+    let tie_rank = f.scan(tied_i, 1, Fold::Sum)?;
+    let tie_rank = f.sub(tie_rank, tied_i)?;
+    let fits = f.compare(Cmp::Lt, tie_rank, room)?;
+    let tied = f.and(tied, fits)?;
+    let ge = f.or(above, tied)?;
     let few = cmp_i(f, Cmp::Le, nkeys, k)?;
     let few = f.broadcast(few, &[n, nk], &[0])?;
     let take = f.or(few, ge)?;

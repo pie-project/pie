@@ -170,11 +170,7 @@ fn routed_breaks(
 }
 
 pub(crate) fn is_router(node: &poem_ir::Node) -> bool {
-    matches!(
-        node.op,
-        Operation::Linear(Linear::MoeRoute { score, .. })
-            if score != poem_ir::RouteScore::Predict
-    )
+    matches!(node.op, Operation::Linear(Linear::MoeRoute { .. }))
 }
 
 pub(crate) fn hoist(trace: &Trace, regions: &mut Vec<Region>) -> Result<(), Error> {

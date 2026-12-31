@@ -26,7 +26,9 @@ fn no_shell_reads_the_environment() {
             let text = std::fs::read_to_string(&file)
                 .unwrap_or_else(|error| panic!("read {file:?}: {error}"));
             scanned += 1;
-            for (at, line) in text.lines().enumerate() {
+            // (a file's own tests, at its end, are compiled into no shell)
+            let shell = text.lines().take_while(|line| *line != "mod tests {");
+            for (at, line) in shell.enumerate() {
                 if line.contains(FORBIDDEN)
                     && !line.trim_start().starts_with("//")
                     && !line.contains("\"PIE_TEST_")

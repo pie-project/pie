@@ -4,6 +4,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::conv::windows;
+use backend_gpu::kernels_slang::tensor::Placed;
 use poem::ops::{attn, conv, elemwise};
 use poem::{ForwardHybrid, Input, InputAxis, Request, StateRows, trace_hybrid};
 use poem_compiler::VoxelLadder;
@@ -73,18 +74,55 @@ fn windows_and_their_inverse_answer_the_layout() {
             windows::windows(c, t(x, raster), grid, tiles, y, ends, BEFORE as u32)?;
             windows::unwindows(c, y, grid, tiles, t(back, raster), BEFORE as u32)
         });
-        let want: Vec<f32> = (rows.iter())
+        let moved: Vec<f32> = (rows.iter())
             .flat_map(|row| match row {
                 Some(row) => held[row * C..][..C].to_vec(),
                 None => vec![0.0; C],
             })
             .collect();
-        assert_eq!(gpu.down(y, rows.len() * C), want, "windows of {size:?}");
+        assert_eq!(gpu.down(y, rows.len() * C), moved, "windows of {size:?}");
         let ends = gpu.down_u32(ends, entries);
         let last = bounds[bounds.len() - 1];
         let want: Vec<u32> = (bounds.iter().chain([&last])).map(|&b| b as u32).collect();
         assert_eq!(ends, want, "bounds of {size:?}");
         assert_eq!(gpu.down(back, raster * C), held, "the inverse of {size:?}");
+
+        // A clip a window: the second's rows, its clip and its bounds behind
+        // the first's, over planes bound whole.
+        let (y, back) = (gpu.zeros(rows.len() * C), gpu.zeros(raster * C));
+        let own = CLIPS.map(|[t, h, w]| {
+            let [wh, ww] =
+                [[size[0], h], [size[1], w]].map(|[of, all]| if of == 0 { all } else { of });
+            let held = t * h.div_ceil(wh) * w.div_ceil(ww);
+            (t * h * w, held * wh * ww, held + 1)
+        });
+        let bounds_of = own.map(|(_, _, bounds)| bounds);
+        let ends = gpu.up_i32(&vec![-1; bounds_of.iter().sum()]);
+        let (mut raw, mut tiled, mut bound) = (0, 0, 0);
+        for (clip, (raw_rows, tiled_rows, bounds)) in own.into_iter().enumerate() {
+            let from =
+                |of: Tensor, first: usize| -> Placed { (of, first as u32 * of.width).into() };
+            let grid = from(Tensor::new(grid.buf, 1, 4, Dtype::I32), clip);
+            let ends = from(Tensor::new(ends, bounds as u32, 1, Dtype::I32), bound);
+            let base = (BEFORE + raw) as u32;
+            let y = from(t(y, tiled_rows), tiled);
+            gpu.run(|c| windows::windows(c, from(t(x, raw_rows), raw), grid, tiles, y, ends, base));
+            gpu.run(|c| windows::unwindows(c, y, grid, tiles, from(t(back, raw_rows), raw), base));
+            (raw, tiled, bound) = (raw + raw_rows, tiled + tiled_rows, bound + bounds);
+        }
+        assert_eq!(
+            gpu.down(y, rows.len() * C),
+            moved,
+            "a clip a window of {size:?}"
+        );
+        assert_eq!(gpu.down(back, raster * C), held, "its inverse of {size:?}");
+        let got = gpu.down_u32(ends, bound);
+        let (first, second) = got.split_at(bounds_of[0]);
+        let whole: Vec<u32> = laid(size).1.iter().map(|&b| b as u32).collect();
+        let (one, two) = (&whole[..bounds_of[0]], &whole[bounds_of[0] - 1..]);
+        assert_eq!(first, one, "the first clip's bounds of {size:?}");
+        let two: Vec<u32> = two.iter().map(|b| b - two[0]).collect();
+        assert_eq!(second, two, "the second clip's bounds of {size:?}");
     }
 }
 

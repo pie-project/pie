@@ -138,9 +138,9 @@ pub(crate) fn at_load(
             fresh.push(c.clone());
             Some(c)
         };
-        if let Some(costs) = found(GdnPrompt::Sequential)
-            .and_then(|sequential| costs(&sequential, &found(GdnPrompt::Chunked)?))
-        {
+        let (sequential, chunked) = (found(GdnPrompt::Sequential), found(GdnPrompt::Chunked));
+        let costed = sequential.zip(chunked).and_then(|(s, c)| costs(&s, &c));
+        if let Some(costs) = costed {
             tracing::info!(
                 ?shape,
                 ?costs,

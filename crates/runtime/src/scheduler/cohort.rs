@@ -459,6 +459,7 @@ impl CohortScheduler {
         readouts: usize,
         rung_rows: usize,
         program: u64,
+        kv_less: bool,
     ) {
         if let Some(o) = owner {
             self.lane_owner.insert(stamp.lane, o);
@@ -469,7 +470,7 @@ impl CohortScheduler {
             self.admit_lane(stamp.lane).0 as usize
         };
         self.cohorts[idx].on_fire_reading(
-            stamp, owner, fire_id, tokens, rows, readouts, rung_rows, program,
+            stamp, owner, fire_id, tokens, rows, readouts, rung_rows, program, kv_less,
         );
     }
 
@@ -572,29 +573,18 @@ impl CohortScheduler {
     pub(crate) fn plan_dispatch_wave(
         &mut self,
         queued: &QueuedFireIds,
-        blocked_lanes: &HashSet<ProcessId>,
         executing: bool,
         now: Instant,
     ) -> (WaveSlot, FramePlan) {
         if self.wave_depth <= 1 {
             return (
                 WaveSlot(0),
-                self.cohorts[0].plan_dispatch(queued, blocked_lanes, executing, now),
+                self.cohorts[0].plan_dispatch(queued, &HashSet::new(), executing, now),
             );
         }
         // Enforce `F_lane = 1` for autoregressive decode under `P > 1`: lanes with
         // an in-flight decode step cannot be dispatched again until Stage `P-1` settles.
-        let combined_blocked;
-        let effective_blocked = if self.decode_in_flight.is_empty() {
-            blocked_lanes
-        } else {
-            combined_blocked = blocked_lanes
-                .iter()
-                .copied()
-                .chain(self.decode_in_flight.iter().copied())
-                .collect();
-            &combined_blocked
-        };
+        let decoding: HashSet<ProcessId> = self.decode_in_flight.iter().copied().collect();
         let w = self.cohorts.len();
         let mut min_hold: Option<Duration> = None;
         for offset in 0..w {
@@ -602,7 +592,7 @@ impl CohortScheduler {
             if self.cohort_in_flight[c] {
                 continue;
             }
-            match self.cohorts[c].plan_dispatch(queued, effective_blocked, executing, now) {
+            match self.cohorts[c].plan_dispatch(queued, &decoding, executing, now) {
                 FramePlan::Dispatch(waves) => {
                     self.dispatch_cursor = (c + 1) % w;
                     return (WaveSlot(c as u32), FramePlan::Dispatch(waves));

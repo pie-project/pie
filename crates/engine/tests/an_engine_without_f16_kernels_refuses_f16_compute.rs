@@ -9,7 +9,7 @@ fn trace(dt: &str) -> poem_ir::Trace {
     let entry = format!(
         r#"
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 16).cast(dtype.{dt})
+    x = inputs.input("x", "row", 16, dtype.f32).cast(dtype.{dt})
     output("y", s.proj(x).cast(dtype.f32))
 
 def model():

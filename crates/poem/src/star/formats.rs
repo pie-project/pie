@@ -12,10 +12,12 @@ use std::sync::Arc;
 use crate::Weight;
 use crate::import::format::{Stated, attribute, config};
 use allocative::Allocative;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{GlobalsBuilder, Methods, MethodsBuilder};
 use starlark::starlark_simple_value;
 use starlark::values::ValueLike;
+use starlark::values::dict::UnpackDictEntries;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::UnpackList;
 use starlark::values::none::{NoneOr, NoneType};
@@ -294,6 +296,30 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         )?))
     }
 
+    /// This `[rows, cols]` tensor turned, `[cols, rows]`, element by element.
+    fn turned(
+        this: &ExprValue,
+        #[starlark(require = pos)] shape: UnpackList<i64>,
+        #[starlark(require = pos)] encoding: &EncodingValue,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().repack(
+            checkpoint::types::RepackLayout::Transposed,
+            TensorType::new(shape.items, encoding.0.clone()),
+        )))
+    }
+
+    /// These `[rows, cols / 8]` words, each eight 4-bit values along its row,
+    /// the low one first, as a byte each, turned: `shape`, `[cols, rows]`.
+    fn turned_nibbles(
+        this: &ExprValue,
+        #[starlark(require = pos)] shape: UnpackList<i64>,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().repack(
+            checkpoint::types::RepackLayout::GptqU4Zeros,
+            TensorType::new(shape.items, crate::import::encoding(crate::Dtype::U8)),
+        )))
+    }
+
     /// The values re-encoded as `encoding`. A release's block-scaled FP8
     /// source states the block `factors` its codes are scaled by (the
     /// checkpoint's tensor of that name), and the `chunks` its rows are
@@ -377,7 +403,9 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         let encoding = match encoding {
             NoneOr::Other(encoding) => encoding.0.clone(),
             NoneOr::None => stored("encoding")?.1.map_err(|why| {
-                anyhow::anyhow!("a resize reads a tensor stored in terms no reader names ({why})")
+                anyhow::Error::new(Unlike(format!(
+                    "a resize reads a tensor stored in terms no reader names ({why})"
+                )))
             })?,
         };
         Ok(ExprValue(resized_bicubic(
@@ -586,9 +614,10 @@ pub(crate) fn resized_bicubic(
 ) -> anyhow::Result<Expr> {
     use checkpoint::types::{DType, RepackLayout};
     let ([.., h, w], [to_h, to_w]) = (shape, size) else {
-        anyhow::bail!(
+        return Err(Unlike(format!(
             "a bicubic resize reads [.., h, w] into [h', w'], not {shape:?} into {size:?}"
-        );
+        ))
+        .into());
     };
     anyhow::ensure!(
         shape.iter().chain(size).all(|&n| n > 0),
@@ -596,7 +625,10 @@ pub(crate) fn resized_bicubic(
     );
     let from = match encoding {
         Encoding::Raw(dtype @ (DType::F32 | DType::Bf16 | DType::F16)) => *dtype,
-        other => anyhow::bail!("a bicubic resize reads f32, bf16 or f16 values, not {other:?}"),
+        other => {
+            let why = format!("a bicubic resize reads f32, bf16 or f16 values, not {other:?}");
+            return Err(Unlike(why).into());
+        }
     };
     let batch: i64 = shape[..shape.len() - 2].iter().product();
     let planes = vec![batch, *h, *w];
@@ -625,7 +657,77 @@ pub(crate) struct Snapshot {
     stated_by: std::collections::HashMap<String, usize>,
 }
 
+/// What a survey for adapters tells of a program's weights ([`ADAPTING`]).
+#[derive(Default)]
+pub(crate) struct Adapting {
+    /// The released tensors the adapters correct, all the survey knows of the
+    /// checkpoint.
+    pub(crate) shapes: crate::import::lay::Shapes,
+    /// Whether every plain weight asked after is taken to be there too: what a
+    /// release may hold and need not.
+    pub(crate) whole: bool,
+    /// How each weight reading any of them reads it, where its reader says.
+    pub(crate) laid: std::collections::BTreeMap<String, Expr>,
+    /// The program's `linear`s and `expert_bank`s, by their weights' names: the
+    /// path of each, its experts (1 of a `linear`), and its rows, every
+    /// expert's under the last one's, by its columns.
+    pub(crate) linears: std::collections::BTreeMap<String, (String, usize, [usize; 2])>,
+    /// Whether any format told all it reads.
+    pub(crate) told: bool,
+    /// The formats that did not, each with why.
+    pub(crate) failed: Vec<String>,
+}
+
+impl Adapting {
+    fn corrects(&self, names: &[String]) -> bool {
+        names.iter().any(|name| self.shapes.contains_key(name))
+    }
+}
+
+/// Notes that the `linear` or `expert_bank` at `path` holds the weight `w`,
+/// where a survey for adapters asks.
+pub(crate) fn note_linear(path: &str, w: &Weight) {
+    ADAPTING.with(|a| {
+        let (experts, rows, cols) = match w.shape[..] {
+            [rows, cols] => (1, rows, cols),
+            [experts, rows, cols] => (experts, experts * rows, cols),
+            _ => return,
+        };
+        if let Some(adapting) = a.borrow_mut().as_mut() {
+            let site = (
+                path.to_string(),
+                experts as usize,
+                [rows as usize, cols as usize],
+            );
+            adapting.linears.insert(w.name.clone(), site);
+        }
+    });
+}
+
 impl Snapshot {
+    /// The checkpoint a survey for adapters knows of: the tensors they
+    /// correct, where one runs.
+    pub(crate) fn assumed() -> Option<Arc<Snapshot>> {
+        ADAPTING.with(|a| {
+            let a = a.borrow();
+            let shapes = &a.as_ref()?.shapes;
+            let plain = Ok(Encoding::Raw(checkpoint::types::DType::Bf16));
+            let tensors = (shapes.iter())
+                .map(|(name, shape)| {
+                    let shape = shape.iter().map(|&n| n as u64).collect();
+                    (name.clone(), (shape, plain.clone()))
+                })
+                .collect();
+            Some(Arc::new(Snapshot {
+                names: shapes.keys().cloned().collect(),
+                tensors,
+                attributes: None,
+                stated: Vec::new(),
+                stated_by: std::collections::HashMap::new(),
+            }))
+        })
+    }
+
     /// A checkpoint holding nothing: what a program's formats are probed
     /// over before one is at hand.
     pub(crate) fn empty() -> Arc<Snapshot> {
@@ -773,10 +875,51 @@ fn state(read: Read) -> anyhow::Result<NoneType> {
         None => false,
     });
     if stop {
-        anyhow::bail!("the checkpoint is another model's");
+        return Err(Unlike("the checkpoint is another model's".into()).into());
     }
     READS.with(|r| r.borrow_mut().push(read));
     Ok(NoneType)
+}
+
+/// What a checkpoint holds otherwise than its reader asks: no fault of the
+/// reader's, where any other error out of a word it calls is.
+#[derive(Debug)]
+struct Unlike(String);
+
+impl std::fmt::Display for Unlike {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unlike {}
+
+/// An importer that stopped by a fault of its own.
+#[derive(Debug)]
+pub(crate) struct Broken(String);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// `said` of an importer stopped by `e`: a [`Broken`] one, but where it
+/// refuses the checkpoint in its own words (`fail`), or the checkpoint holds
+/// otherwise than it asks ([`Unlike`]).
+pub(crate) fn stopped(e: &starlark::Error, said: String) -> anyhow::Error {
+    use starlark::ErrorKind::{Fail, Native, Other};
+    let of_the_checkpoint = match e.kind() {
+        Fail(_) => true,
+        Native(why) | Other(why) => why.downcast_ref::<Unlike>().is_some(),
+        _ => false,
+    };
+    match of_the_checkpoint {
+        true => anyhow::anyhow!(said),
+        false => anyhow::Error::new(Broken(said)),
+    }
 }
 
 /// A tensor a format asked of a checkpoint that does not hold it.
@@ -790,8 +933,21 @@ fn tensor<R>(
 ) -> anyhow::Result<R> {
     source(|src| src.tensors.get(name).map(f))?.ok_or_else(|| {
         MISSED.with(|m| *m.borrow_mut() = Some(name.to_string()));
-        anyhow::anyhow!("the checkpoint holds no tensor `{name}`")
+        anyhow::Error::new(Unlike(format!("the checkpoint holds no tensor `{name}`")))
     })
+}
+
+/// Whether the reads are surveyed of a release taken to hold what they ask
+/// after ([`Adapting::whole`]).
+fn taken_whole() -> bool {
+    ADAPTING.with(|a| a.borrow().as_ref().is_some_and(|a| a.whole))
+}
+
+/// Whether the reads are surveyed with no checkpoint at hand, `name` a tensor
+/// nothing is known of.
+fn unknown(name: &str) -> anyhow::Result<bool> {
+    let surveyed = ADAPTING.with(|a| a.borrow().is_some());
+    Ok(surveyed && source(|src| !src.tensors.contains_key(name))?)
 }
 
 /// The tensors each part of a program reads, by part: a name, or a prefix
@@ -803,6 +959,18 @@ pub(crate) type PartReads = std::collections::BTreeMap<String, Vec<(String, bool
 /// yields, where it states one.
 pub(crate) type LeafReads =
     std::collections::BTreeMap<String, (Weight, Vec<String>, Option<crate::Dtype>)>;
+
+/// Notes, where a survey for adapters asks of one of `names`, that `expr`
+/// reads `w` of them.
+fn note_lay(w: &Weight, names: &[String], expr: Expr) {
+    ADAPTING.with(|a| {
+        if let Some(adapting) = a.borrow_mut().as_mut()
+            && adapting.corrects(names)
+        {
+            adapting.laid.insert(w.name.clone(), expr);
+        }
+    });
+}
 
 /// Notes, where the weights' reads are surveyed, that `w` reads `names`.
 pub(crate) fn note_leaf(w: &Weight, names: impl IntoIterator<Item = String>) {
@@ -839,6 +1007,14 @@ pub(crate) fn note_reads() {
     let reads = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
     for read in &reads {
         if let Some((w, names)) = read.sources() {
+            let expr = match read {
+                Read::One(_, name) => Some(Expr::src(name.clone())),
+                Read::Expr(_, expr) => Some(expr.clone()),
+                _ => None,
+            };
+            if let Some(expr) = expr {
+                note_lay(w, &names, expr);
+            }
             note_leaf(w, names);
         }
     }
@@ -1020,6 +1196,8 @@ thread_local! {
     pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
     /// How the names of the tensors the model's reader passes over begin.
     pub(crate) static PASSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// What a survey for the adapters a deployment loads asks and is told.
+    pub(crate) static ADAPTING: RefCell<Option<Adapting>> = const { RefCell::new(None) };
     /// While a program's `checkpoints(b, s)` is probed for the dtypes its
     /// checkpoint stores its weights at: the tensors each weight reads, by
     /// the weight's name.
@@ -1298,13 +1476,40 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
+    /// Whether a survey asks how a weight is read of any of `names` (a name,
+    /// or lists of them): of the tensors a deployment's adapters correct.
+    fn asks_lay<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] names: Value<'v>,
+    ) -> anyhow::Result<bool> {
+        let mut read = Vec::new();
+        flat_names(names, &mut read)?;
+        Ok(ADAPTING.with(|a| a.borrow().as_ref().is_some_and(|a| a.corrects(&read))))
+    }
+
+    /// Note that `expr` reads the weight `w` of the tensors `asks_lay` asked
+    /// of.
+    fn lays<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] expr: &ExprValue,
+    ) -> anyhow::Result<NoneType> {
+        let names: Vec<String> = expr.0.sources().into_iter().map(str::to_string).collect();
+        note_lay(&weight(w)?, &names, expr.0.clone());
+        Ok(NoneType)
+    }
+
     /// Read a program's tokenizer `field` from the first of `paths` the
     /// checkpoint holds: each a path relative to its directory, or
     /// `"gguf:tokenizer.ggml"` for the tables in a GGUF checkpoint's metadata.
+    /// `elsewhere` names the release that holds the first of them where this
+    /// one does not, at a commit (`"org/repo@commit"`, or
+    /// `"org/repo@commit:file"` where it is `file` there): an import fetches it.
     fn read_tokenizer<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] field: Value<'v>,
         #[starlark(require = pos)] paths: UnpackList<String>,
+        #[starlark(require = named, default = NoneOr::None)] elsewhere: NoneOr<String>,
     ) -> anyhow::Result<NoneType> {
         crate::star::tokenizers::IMPORTING.with(|i| {
             let mut i = i.borrow_mut();
@@ -1313,35 +1518,64 @@ fn reads_methods(builder: &mut MethodsBuilder) {
                     "`read_tokenizer` reads a program's tokenizer, and none is imported"
                 )
             })?;
-            crate::star::tokenizers::record(
-                &importing.fields,
-                &mut importing.read,
-                field,
-                paths.items,
-            )
+            crate::star::tokenizers::record(importing, field, paths.items, elsewhere.into_option())
         })?;
+        Ok(NoneType)
+    }
+
+    /// The program is served without `what` of the release, in words that follow
+    /// "left out: " (`"what the model hears with"`): `at`, how the names of
+    /// its tensors begin, or its files, or folders (`"drafter/"`). An import
+    /// says so of a release that holds any it reads none of.
+    fn leaves_out(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] what: String,
+        #[starlark(require = pos)] at: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            if let Some(importing) = i.borrow_mut().as_mut() {
+                importing.left_out.push((what, at.items));
+            }
+        });
         Ok(NoneType)
     }
 
     /// The files of the checkpoint the import reads, each a path relative
     /// to its directory (a release shipping several checkpoints beside each
-    /// other, their tensors named alike, read by the one this model is):
+    /// other, their tensors named alike, read by the one this model is), a
+    /// `*.index.json` for the shards it names:
     /// any other container beside them is not read. Those of `paths` that
     /// name a tensor alike are each read under their stem (`head.pt`'s
-    /// `weight` is `head.weight`).
+    /// `weight` is `head.weight`), a tensor saved alone as its stem. One that
+    /// releases hold under several names is a list of them, the first the
+    /// checkpoint holds read. `elsewhere` names, by one of a file's names, the
+    /// release that holds it so where this one does not, as `read_tokenizer`'s
+    /// does; an index, the shards beside it too. `or_whole`: a checkpoint holding none
+    /// of `paths` is another layout of the release, all of it read. `refused`
+    /// says, by its path, why a file the release holds beside them is not
+    /// read: a checkpoint is refused in those words where it stands in the
+    /// place of the first of `paths`.
     fn read_files(
         #[starlark(this)] _this: &ReadsHandle,
-        #[starlark(require = pos)] paths: UnpackList<String>,
+        #[starlark(require = pos)] paths: UnpackList<Either<String, UnpackList<String>>>,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        elsewhere: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = false)] or_whole: bool,
+        #[starlark(require = named, default = UnpackDictEntries::default())]
+        refused: UnpackDictEntries<String, String>,
     ) -> anyhow::Result<NoneType> {
+        let files: Vec<Vec<String>> = (paths.items.into_iter())
+            .map(|file| file.either(|one| vec![one], |names| names.items))
+            .collect();
         crate::star::tokenizers::IMPORTING.with(|i| {
             let mut i = i.borrow_mut();
             let importing = i.as_mut().ok_or_else(|| {
                 anyhow::anyhow!("`read_files` names a checkpoint's files, and none is imported")
             })?;
-            if paths.items.is_empty() {
+            if files.is_empty() || files.iter().any(Vec::is_empty) {
                 anyhow::bail!("`b.read_files(paths)`: name at least one file");
             }
-            if let Some(bad) = (paths.items.iter())
+            if let Some(bad) = (files.iter().flatten())
                 .find(|p| p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == ".."))
             {
                 anyhow::bail!(
@@ -1351,7 +1585,19 @@ fn reads_methods(builder: &mut MethodsBuilder) {
             if importing.files.is_some() {
                 anyhow::bail!("`b.read_files` names the checkpoint's files once");
             }
-            importing.files = Some(paths.items);
+            if let Some((other, _)) = (elsewhere.entries.iter())
+                .find(|(path, _)| !files.iter().flatten().any(|name| name == path))
+            {
+                anyhow::bail!("`b.read_files`: `{other}` lies elsewhere, and is none it reads");
+            }
+            for (path, repo) in &elsewhere.entries {
+                crate::star::tokenizers::lies(repo, path)
+                    .map_err(|why| anyhow::anyhow!("`b.read_files`: {why}"))?;
+            }
+            importing.elsewhere.extend(elsewhere.entries);
+            importing.files = Some(files);
+            importing.or_whole = or_whole;
+            importing.refused = refused.entries.into_iter().collect();
             Ok(())
         })?;
         Ok(NoneType)
@@ -1678,11 +1924,18 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// asserts one number and is not held against a checkpoint silent on it,
     /// it gives the value itself, for the caller to refuse by name where it
     /// is absent or not what it reads; unlike `attribute_value`, it reads
-    /// into the configuration, not the container's own attributes.
+    /// into the configuration, not the container's own attributes. Where the
+    /// reads are surveyed with no checkpoint at hand, `assumed`.
     fn config_value<'v>(
         #[starlark(require = pos)] path: &str,
+        #[starlark(require = named, default = NoneOr::None)] assumed: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        if let NoneOr::Other(assumed) = assumed
+            && unknown(path)?
+        {
+            return Ok(assumed);
+        }
         let found = source(|src| {
             (src.attributes.as_ref())
                 .and_then(|a| crate::import::format::configured(a, path))
@@ -1690,7 +1943,9 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         })?;
         match found {
             Some(v) => cbor(&v, heap).map_err(|why| {
-                anyhow::anyhow!("the configuration's `{path}` is no value read here: {why}")
+                anyhow::Error::new(Unlike(format!(
+                    "the configuration's `{path}` is no value read here: {why}"
+                )))
             }),
             None => Ok(Value::new_none()),
         }
@@ -1708,6 +1963,13 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         crate::import::constant(name, &values, shape.items, dtype.0)
             .map(ExprValue)
             .map_err(|why| anyhow::anyhow!("{why}"))
+    }
+
+    /// Whether this import decodes the weights its release stores in codes and
+    /// quantizes them again (`ztensor import --recode`): a reader then takes a
+    /// quantized leg for a weight held at another format, else it refuses one.
+    fn recoding() -> anyhow::Result<bool> {
+        Ok(crate::star::layout::RECODES.with(std::cell::Cell::get))
     }
 
     /// The join leg `path` is one of: the joined weight's name, its legs'
@@ -1775,25 +2037,51 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
 
     /// Whether the checkpoint holds a tensor named `name`.
     fn has(#[starlark(require = pos)] name: &str) -> anyhow::Result<bool> {
-        source(|src| src.names.contains(name))
+        Ok(source(|src| src.names.contains(name))? || (taken_whole() && name.ends_with(".weight")))
     }
 
     /// Whether the checkpoint holds a tensor whose name begins with `prefix`.
     fn has_prefix(#[starlark(require = pos)] prefix: &str) -> anyhow::Result<bool> {
-        source(|src| src.names.iter().any(|name| name.starts_with(prefix)))
+        Ok(taken_whole() || source(|src| src.names.iter().any(|name| name.starts_with(prefix)))?)
     }
 
-    /// The shape the checkpoint stores its tensor `name` in.
-    fn shape(#[starlark(require = pos)] name: &str) -> anyhow::Result<Vec<u64>> {
-        tensor(name, |(shape, _)| shape.clone())
+    /// The checkpoint's scale of the weight stored as `name`, a tensor of its
+    /// own that is called one, or None: FP8 codes beside none are plain float8,
+    /// as the plan of their import judges too.
+    fn scale_beside(#[starlark(require = pos)] name: &str) -> anyhow::Result<NoneOr<String>> {
+        source(|src| {
+            let names = src.names.iter().map(|name| name.as_ref());
+            match checkpoint::file::scale_beside(names, name) {
+                Some(scale) => NoneOr::Other(scale.to_string()),
+                None => NoneOr::None,
+            }
+        })
     }
 
-    /// How the checkpoint stores its tensor `name`.
+    /// The shape the checkpoint stores its tensor `name` in: where the reads
+    /// are surveyed with no checkpoint at hand, `assumed`.
+    fn shape(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = named, default = NoneOr::None)] assumed: NoneOr<UnpackList<u64>>,
+    ) -> anyhow::Result<Vec<u64>> {
+        match assumed.into_option() {
+            Some(assumed) if unknown(name)? => Ok(assumed.items),
+            _ => tensor(name, |(shape, _)| shape.clone()),
+        }
+    }
+
+    /// How the checkpoint stores its tensor `name`: where the reads are
+    /// surveyed with no checkpoint at hand, plain.
     fn stored(#[starlark(require = pos)] name: &str) -> anyhow::Result<EncodingValue> {
+        if unknown(name)? {
+            return Ok(EncodingValue(Encoding::Raw(checkpoint::types::DType::Bf16)));
+        }
         tensor(name, |(_, encoding)| encoding.clone())?
             .map(EncodingValue)
             .map_err(|why| {
-                anyhow::anyhow!("`{name}` is stored in terms no reader here can name ({why})")
+                anyhow::Error::new(Unlike(format!(
+                    "`{name}` is stored in terms no reader here can name ({why})"
+                )))
             })
     }
 
@@ -1889,10 +2177,10 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
 
     /// A release's quantized leg as its format states it (what its `told`
     /// returns): its codes stored in `scheme` (`"affine"`, `"fp8"`,
-    /// `"mxfp8"`, `"mxfp4"`, `"nvfp4"`, `"int4"`), making `dtype` served as
+    /// `"mxfp8"`, `"mxfp4"`, `"nvfp4"`, `"int4"`, `"int8"`), making `dtype` served as
     /// stored, and the planes beside them by what each is (`scales`,
-    /// `biases`, `factors`, `exponents`, `global_scale`, `input_scale`,
-    /// `codes`, `zeros`, `order`), each the checkpoint's tensor of that name.
+    /// `biases`, `factors`, `exponents`, `global_scale`, `input_scale`
+    /// (or `global_divisor`, `input_divisor`, their reciprocals), `codes`, `zeros`, `order`), each the checkpoint's tensor of that name.
     fn layout<'v>(
         #[starlark(require = pos)] scheme: &str,
         #[starlark(require = pos)] dtype: &DtypeValue,
@@ -1901,8 +2189,8 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         use crate::import::layout::{Layout, Plane, Scheme};
         let scheme = Scheme::named(scheme).ok_or_else(|| {
             anyhow::anyhow!(
-                "a layout's scheme is \"affine\", \"fp8\", \"mxfp8\", \"mxfp4\", \"nvfp4\" or \
-                 \"int4\", not {scheme:?}"
+                "a layout's scheme is \"affine\", \"fp8\", \"mxfp8\", \"mxfp4\", \"nvfp4\", \
+                 \"int4\" or \"int8\", not {scheme:?}"
             )
         })?;
         let mut stated = std::collections::BTreeMap::new();
@@ -1911,7 +2199,8 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             let plane = Plane::named(key).ok_or_else(|| {
                 anyhow::anyhow!(
                     "a layout's planes are `scales`, `biases`, `factors`, `exponents`, \
-                     `global_scale`, `input_scale`, `codes`, `zeros` and `order`, not `{key}`"
+                     `global_scale`, `input_scale`, `global_divisor`, `input_divisor`, \
+                     `codes`, `zeros` and `order`, not `{key}`"
                 )
             })?;
             if name.is_none() {

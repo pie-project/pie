@@ -5,7 +5,8 @@
 //! host. A model is spoken this way where its meta states a `reference`
 //! ([`Meta`]).
 
-use crate::reference::{Reference, ReferenceMeta};
+use crate::clip::seated;
+use crate::reference::{Reference, ReferenceMeta, Steady};
 use crate::sample::Rng;
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
@@ -125,6 +126,16 @@ impl Voiced {
         if binds > 0 && rows > binds {
             return Err(format!("a fire binds {binds} rows"));
         }
+        // (a step's two lanes ride one pass, as the text's do)
+        for (lane, lanes) in [(&self.text, 2), (&self.velocity, 2), (&self.vocoder, 1)] {
+            let most = seated(&lane.reading, lanes)?;
+            if frames > most {
+                return Err(format!(
+                    "a fire of `{}` holds {most} frames a lane",
+                    lane.reading
+                ));
+            }
+        }
         for (lane, name) in [(&self.text, "text_feat"), (&self.velocity, "velocity")] {
             let most = (lane.decl.outputs.iter())
                 .find(|o| o.name == name)
@@ -183,16 +194,15 @@ impl Voiced {
         Ok(r.chunks.joined(waves, rate))
     }
 
-    /// The frames sampled from noise beside each lane's `steady` columns
-    /// (`frames` rows each; the guided lane's, then the guidance's): each
-    /// step fires the velocity of both lanes in one pass, each its own
-    /// group, at the frames, their steady columns and the time side by
-    /// side, and steps the frames `by` the sampling over `times`.
-    /// `[frames][mels]`.
+    /// The frames sampled from noise beside what each lane reads of its
+    /// prompt (`steady`; the guided lane's, then the guidance's): each step
+    /// fires the velocity of both lanes in one pass, each its own group, at
+    /// the frames, their prompt and the time, and steps the frames `by` the
+    /// sampling over `times`. `[frames][mels]`.
     #[allow(clippy::too_many_arguments)]
     async fn integrate(
         &self,
-        steady: &[Vec<f32>; 2],
+        steady: &[Steady; 2],
         frames: usize,
         mels: usize,
         by: &Sampling,
@@ -200,15 +210,6 @@ impl Voiced {
         rng: &mut Rng,
         pipe: &Pipeline,
     ) -> Result<Vec<f32>> {
-        let width = self.velocity.input("features")?.width as usize;
-        let cols = steady[0].len() / frames.max(1);
-        if width != mels + cols + 1 {
-            return Err(format!(
-                "`{}` reads {width} columns a frame, not the frame's {mels}, its prompt's {cols} \
-                 and the time",
-                self.velocity.reading
-            ));
-        }
         let n = frames as u32;
         // The noise and the time the model reads land as the sampling holds
         // them: drawn at its dtype, and the time cast to the state's.
@@ -224,19 +225,21 @@ impl Voiced {
             pass.release_on_drop();
             let velocity: [Channel; 2] =
                 std::array::from_fn(|_| Channel::new([n, mels as u32], dtype::f32));
+            let time = vec![held.round(w[0]); frames];
             for (lane, s) in steady.iter().enumerate() {
-                let mut row = vec![0f32; frames * width];
-                for f in 0..frames {
-                    let at = &mut row[f * width..(f + 1) * width];
-                    at[..mels].copy_from_slice(&x[f * mels..(f + 1) * mels]);
-                    at[mels..mels + cols].copy_from_slice(&s[f * cols..(f + 1) * cols]);
-                    at[width - 1] = held.round(w[0]);
-                }
                 let lane = lane as u32;
                 self.velocity.switch(&pass, lane)?;
                 pass.group(lane, lane)?;
-                let features = Channel::from_shaped([n, 1, 1, width as u32], row.as_slice());
-                pass.input(lane, "features", &features)?;
+                let frame = [
+                    ("mel", &x),
+                    ("reference", &s.mel),
+                    ("text_feat", &s.text),
+                    ("time", &time),
+                ];
+                for (name, rows) in frame {
+                    let shape = self.velocity.clip_shape(n, name, rows.len())?;
+                    pass.input(lane, name, &Channel::from_shaped(shape, rows.as_slice()))?;
+                }
             }
             let out = velocity;
             pass.epilogue(move || {

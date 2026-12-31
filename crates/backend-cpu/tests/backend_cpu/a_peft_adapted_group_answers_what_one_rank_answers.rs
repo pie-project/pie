@@ -1,7 +1,6 @@
-//! Multi-site PEFT (`lora` with `alpha != rank`, `dora`, and `ia3`) across
-//! both Column-Parallel (`q`, `up`) and Row-Parallel (`o`, `down`) projections:
-//! verifies TP=1 vs TP=2 parity in FP32, bit-exact plain lane invariance, and
-//! zero extra `AllReduce` collectives introduced by PEFT.
+//! Adapters at both column-parallel (`q`, `up`) and row-parallel (`o`, `down`)
+//! projections: one rank and two answer the same in f32, a plain lane answers
+//! bit for bit what the model without them does, and they add no `AllReduce`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,20 +16,8 @@ const HIDDEN: usize = 32;
 const INTER: usize = 64;
 const RANK: usize = 4;
 
-fn package(with_peft: bool) -> Program {
-    let body = if with_peft {
-        r#"
-load("./lib/peft.poem", "lora", "dora", "ia3")
-
-def make_layer(hidden, inter):
-    return struct(
-        q = dora(linear(hidden, hidden, dtype.bf16), rank = 4, alpha = 8),
-        o = lora(linear(hidden, hidden, dtype.bf16), rank = 4, alpha = 6),
-        up = ia3(linear(hidden, inter, dtype.bf16)),
-        down = dora(linear(inter, hidden, dtype.bf16), rank = 4),
-    )
-"#
-    } else {
+fn package() -> Program {
+    let src = format!(
         r#"
 def make_layer(hidden, inter):
     return struct(
@@ -39,10 +26,7 @@ def make_layer(hidden, inter):
         up = linear(hidden, inter, dtype.bf16),
         down = linear(inter, hidden, dtype.bf16),
     )
-"#
-    };
-    let src = format!(
-        r#"{body}
+
 s = struct(
     embed = embed(64, {HIDDEN}, dtype.bf16),
     layers = [make_layer({HIDDEN}, {INTER})],
@@ -64,28 +48,26 @@ def model():
     return program(s, forward)
 "#
     );
-    let files = [
-        (
-            "lib/elemwise.poem",
-            include_str!("../../../../models/lib/elemwise.poem"),
-        ),
-        (
-            "lib/peft.poem",
-            include_str!("../../../../models/lib/peft.poem"),
-        ),
-        ("peft_tp.poem", src.as_str()),
-    ];
-    let source = Source::files(files).unwrap();
+    let source = Source::files([("peft_tp.poem", src.as_str())]).unwrap();
     Program::open(&source, "peft_tp.poem").unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-fn lowered(pkg: &Program, tp: u32) -> Trace {
+/// The projections an adapter corrects.
+const SITES: [&str; 4] = ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"];
+
+fn lowered(sites: &[&str], tp: u32) -> Trace {
     let deploy = Deploy {
         tp,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    let trace = pkg
-        .trace(MODEL, Platform::Cuda, &Knobs::default())
+    let knobs = Knobs {
+        adapters: (sites.iter())
+            .map(|path| ((*path).to_string(), RANK as u32))
+            .collect(),
+        ..Knobs::default()
+    };
+    let trace = package()
+        .trace(MODEL, Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{e:#}"));
     let mut trace = poem_compiler::catalog::lowered(trace, &deploy).expect("peft micro lowers");
     for decl in &mut trace.values {
@@ -118,27 +100,22 @@ fn plane(name: &str, count: usize) -> Vec<f32> {
 }
 
 fn adapter_planes(tag: &str) -> BTreeMap<String, Vec<f32>> {
-    let specs: &[(&str, usize, bool)] = &[
-        ("layers.0.q.lora_a", RANK * HIDDEN, false),
-        ("layers.0.q.lora_b", HIDDEN * RANK, false),
-        ("layers.0.q.scale", HIDDEN, true),
-        ("layers.0.o.lora_a", RANK * HIDDEN, false),
-        ("layers.0.o.lora_b", HIDDEN * RANK, false),
-        ("layers.0.up.scale", INTER, true),
-        ("layers.0.down.lora_a", RANK * INTER, false),
-        ("layers.0.down.lora_b", HIDDEN * RANK, false),
-        ("layers.0.down.scale", HIDDEN, true),
+    let specs = [
+        ("layers.0.q", HIDDEN, HIDDEN),
+        ("layers.0.o", HIDDEN, HIDDEN),
+        ("layers.0.up", HIDDEN, INTER),
+        ("layers.0.down", INTER, HIDDEN),
     ];
-    specs
-        .iter()
-        .map(|&(name, count, is_scale)| {
-            let mut vals = plane(&format!("{tag}:{name}"), count);
-            if is_scale {
-                for v in &mut vals {
-                    *v += 1.0;
-                }
-            }
-            (name.to_string(), vals)
+    let seeded = |name: String, count| {
+        let values = plane(&format!("{tag}:{name}"), count);
+        (name, values)
+    };
+    (specs.into_iter())
+        .flat_map(|(path, width, out)| {
+            [
+                seeded(format!("{path}.lora_a"), RANK * width),
+                seeded(format!("{path}.lora_b"), out * RANK),
+            ]
         })
         .collect()
 }
@@ -203,13 +180,10 @@ fn run_tp(
 }
 
 #[test]
-fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
-    let plain_pkg = package(false);
-    let peft_pkg = package(true);
-
-    let plain_tp2 = lowered(&plain_pkg, 2);
-    let peft_tp1 = lowered(&peft_pkg, 1);
-    let peft_tp2 = lowered(&peft_pkg, 2);
+fn adapters_at_four_projections_match_across_tp_with_no_extra_allreduce() {
+    let plain_tp2 = lowered(&[], 2);
+    let peft_tp1 = lowered(&SITES, 1);
+    let peft_tp2 = lowered(&SITES, 2);
 
     // Zero extra AllReduce collectives compared to the unadapted model.
     let count_allreduce = |t: &Trace| {
@@ -221,14 +195,14 @@ fn multi_site_lora_dora_and_ia3_match_across_tp_with_zero_extra_allreduce() {
     assert_eq!(
         count_allreduce(&peft_tp2),
         count_allreduce(&plain_tp2),
-        "PEFT wrappers over col/row-parallel projections must add 0 extra AllReduce collectives"
+        "adapters over col/row-parallel projections add no AllReduce collectives"
     );
 
     let adapters = [adapter_planes("adp0"), adapter_planes("adp1")];
     let tokens = [3u32, 17, 42, 9];
 
     // Plain lane matches unadapted model bit-for-bit and TP=1 == TP=2 within FP32 rounding.
-    let plain_ref = run_one(&lowered(&plain_pkg, 1), None, &tokens, None, &[]);
+    let plain_ref = run_one(&lowered(&[], 1), None, &tokens, None, &[]);
     let peft_plain_tp1 = run_one(&peft_tp1, None, &tokens, None, &adapters);
     assert_eq!(
         plain_ref, peft_plain_tp1,

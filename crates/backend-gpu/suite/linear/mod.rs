@@ -1,3 +1,4 @@
+mod flat;
 mod gemm;
 mod glu;
 mod heads;

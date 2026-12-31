@@ -137,7 +137,8 @@ fn planes_of_a_sink(shell: &Shell) -> Vec<(String, Vec<u8>)> {
     sink.planes
         .iter()
         .flat_map(|(role, channel)| {
-            planes_of(*role, site, &seeds[*channel as usize], &seats).expect("a plane fits")
+            planes_of(*role, sink.rank, site, &seeds[*channel as usize], &seats)
+                .expect("a plane fits")
         })
         .collect()
 }

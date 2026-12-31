@@ -38,6 +38,7 @@ impl Done {
             faulted: self.faulted.clone(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: None,
         };
         match &self.fed {
             Some(fed) => engine::StepOutcome {
@@ -60,6 +61,7 @@ impl Done {
             faulted: self.faulted.clone(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: None,
         };
         match self.fed.clone() {
             None => then(self, outcome),
@@ -85,6 +87,7 @@ impl Done {
             None => self.settled(),
             Some(why) => engine::StepOutcome::lost(
                 self.lanes,
+                engine::LostBy::Device,
                 format!(
                     "{what} for frame {} step {}: {why}",
                     self.at.frame, self.at.step

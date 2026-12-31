@@ -1,5 +1,5 @@
 #![allow(unsafe_code)]
-//! A walked fire dissected by node (`pie tune --check-estimate`): while on,
+//! A walked fire dissected by node (`pie-tune --check-estimate`): while on,
 //! the device is drained before and after each node the walk dispatches and
 //! the time between is the node's, summed by its op's name. Only a walk
 //! (no capture: `engine.graphs = "off"`) may be dissected, since a drain

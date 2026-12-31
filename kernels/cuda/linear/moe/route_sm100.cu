@@ -1,5 +1,6 @@
 #include "prim/device.cuh"
 #include "prim/mma_sm100.cuh"
+#include "window.cuh"
 
 // The router's product and its top-k in one launch on tcgen05 (sm_100a): a
 // row's logits never leave the chip. The shape is DeepGEMM's mega gate
@@ -57,14 +58,29 @@ struct Params {
     const bf16* gain;   // the softmax's per-expert gain, or null
     i32* routes;        // [rows][top_k]
     float* weights;     // [rows][top_k]
-    const u32* win;     // the fire's live window (rows, first row), or null
+    FireWindow win;     // the fire's live window
     int rows;           // x's rows
     int k;              // the router's contraction (hidden)
     int experts;
     int top_k;          // at most 32
     int renormalize;
     float scaling;
+
+    __device__ __forceinline__ struct Fired cut(const Cut& at) const;
 };
+
+// A window's arguments, and its first row: a tensor map takes a row as a
+// number.
+struct Fired : Params {
+    int first;
+};
+
+__device__ __forceinline__ Fired Params::cut(const Cut& at) const {
+    Fired own{*this, static_cast<int>(at.first_row())};
+    own.routes = at(by_rows(routes, top_k));
+    own.weights = at(by_rows(weights, top_k));
+    return own;
+}
 
 __host__ __device__ constexpr u32 stride_cols(u32 bn) { return bn < 32 ? 32 : bn; }
 
@@ -137,8 +153,8 @@ __device__ __forceinline__ unsigned key_of(float v) {
 // unfused path lands. The host splits K no finer than its 64-wide blocks.
 template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
 __device__ __forceinline__ void moe_gate_tc5_body(
-    const tc5::TmaMap& map_w, const tc5::TmaMap& map_x,
-    const gate_tc5::Params& p) {
+    Live live, const tc5::TmaMap* map_w, const tc5::TmaMap* map_x,
+    const gate_tc5::Fired& p) {
     using namespace tc5;
     using namespace gate_tc5;
     static_assert(kGroups >= 1 && kGroups <= 4, "512 experts at most: four 128-lane accumulators");
@@ -177,8 +193,8 @@ __device__ __forceinline__ void moe_gate_tc5_body(
     const int steps = (static_cast<int>(rank) + 1) * nb / static_cast<int>(kS) - kb0;
 
     if (warp == 0 && lane == 0) {
-        tma_prefetch(&map_w);
-        tma_prefetch(&map_x);
+        tma_prefetch(map_w);
+        tma_prefetch(map_x);
         for (u32 s = 0; s < static_cast<u32>(kStages); ++s) {
             bar_init(&full[s], 1);
             bar_init(&empty[s], 1);
@@ -207,7 +223,7 @@ __device__ __forceinline__ void moe_gate_tc5_body(
         bar_arrive_expect_tx(&full[s], kStage);
 #pragma unroll
         for (u32 g = 0; g < kG; ++g)
-            tma_load_2d(stage + g * kTileW, &full[s], &map_w, (kb0 + i) * static_cast<int>(kBoxK),
+            tma_load_2d(stage + g * kTileW, &full[s], map_w, (kb0 + i) * static_cast<int>(kBoxK),
                         static_cast<int>(128 * g));
     };
     const int ahead = steps < kStages ? steps : kStages;
@@ -216,18 +232,17 @@ __device__ __forceinline__ void moe_gate_tc5_body(
     }
     pdl_wait();
     pdl_launch();
-    const int live = p.win != nullptr ? static_cast<int>(p.win[0]) : p.rows;
-    const int first = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
+    const int rows = static_cast<int>(live.rows_or(p.rows));
     // The block's live tokens, and the slots of them this CTA ranks: every
     // rank's partials of those land here, counted in bytes on `landed`.
-    const int held = min(kBN, live - t0);
+    const int held = min(kBN, rows - t0);
     const u32 ranked = held > static_cast<int>(rank) ? (static_cast<u32>(held) - rank + kS - 1) / kS : 0u;
     if (threadIdx.x == 0 && ranked > 0) bar_arrive_expect_tx(landed, ranked * kS * kE * 4);
 
     if (warp == 0) {
         // A block past the window streams as any other, its rows unranked.
         if (lane == 0) {
-            const int row = first + t0;
+            const int row = p.first + t0;
             for (int i = 0; i < steps; ++i) {
                 const u32 s = static_cast<u32>(i) % kStages;
                 const u32 round = static_cast<u32>(i) / kStages;
@@ -235,7 +250,7 @@ __device__ __forceinline__ void moe_gate_tc5_body(
                     bar_wait(&empty[s], (round - 1) & 1);
                     weight(i);
                 }
-                tma_load_2d(ring + s * kStage + kG * kTileW, &full[s], &map_x,
+                tma_load_2d(ring + s * kStage + kG * kTileW, &full[s], map_x,
                             (kb0 + i) * static_cast<int>(kBoxK), row);
             }
         }
@@ -298,7 +313,7 @@ __device__ __forceinline__ void moe_gate_tc5_body(
 #pragma unroll
                 for (u32 c = 0; c < 32; ++c) {
                     const u32 t = c0 + c;
-                    if (t < static_cast<u32>(kBN) && t0 + static_cast<int>(t) < live)
+                    if (t < static_cast<u32>(kBN) && t0 + static_cast<int>(t) < rows)
                         st_async_f32(mine + ((t / kS) * kE + g * 128) * 4, bar, t % kS, __uint_as_float(v[c]));
                 }
             }
@@ -336,8 +351,8 @@ __device__ __forceinline__ void moe_gate_tc5_body(
     const int K = p.top_k;
     for (u32 slot = warp; slot < kSlots; slot += kWarps) {
         const int t = static_cast<int>(slot * kS + rank);
-        if (t >= kBN || t0 + t >= live) break;
-        const int row = first + t0 + t;
+        if (t >= kBN || t0 + t >= rows) break;
+        const int row = t0 + t;
         // A lane's experts, 4 lane + 128 m + j (j < 4), sorted once: the
         // best key first, the lower expert first on a tie. A pick is then
         // the best of the lanes' heads, the lowest expert on a tie, and its
@@ -436,13 +451,13 @@ template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound
 __global__ __launch_bounds__(gate_tc5::kThreads, 1) void moe_gate_tc5(
     const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
     const gate_tc5::Params p) {
-    moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>(map_w, map_x, p);
+    windowed<&moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>>(p.win, &map_w, &map_x, p);
 }
 
 template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
 __global__ __launch_bounds__(gate_tc5::kThreads, 1) void pie_moe_gate_tc5(
     const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
-    const float* bias, const bf16* gain, i32* routes, float* weights, const u32* win,
+    const float* bias, const bf16* gain, i32* routes, float* weights, FireWindow win,
     int rows, int k, int experts, int top_k, int renormalize, float scaling) {
     gate_tc5::Params p;
     p.bias = bias;
@@ -456,7 +471,7 @@ __global__ __launch_bounds__(gate_tc5::kThreads, 1) void pie_moe_gate_tc5(
     p.top_k = top_k;
     p.renormalize = renormalize;
     p.scaling = scaling;
-    moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>(map_w, map_x, p);
+    windowed<&moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>>(p.win, &map_w, &map_x, p);
 }
 
 }  // namespace pie::linear

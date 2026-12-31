@@ -381,18 +381,6 @@ impl BoundCall {
             .unwrap_or_else(|| panic!("`{}` missing attr slot {slot}", self.symbol))
     }
 
-    /// Reads 4 contiguous `Yarn` attribute slots `(factor, beta_fast, beta_slow, original_max_position)`.
-    #[must_use]
-    pub fn yarn_at(&self, base: usize) -> Option<crate::Yarn> {
-        let factor = self.attr(base).as_opt_f32()?;
-        Some(crate::Yarn {
-            factor,
-            beta_fast: self.attr(base + 1).as_f32(),
-            beta_slow: self.attr(base + 2).as_f32(),
-            original_max_position: self.attr(base + 3).as_u32(),
-        })
-    }
-
     /// Nulls out any output slot whose SSA value was proven dead (`Placement::Elided`).
     pub fn elide_outputs(&mut self, elided: &[bool]) {
         for slot in &mut self.outs {
@@ -1163,10 +1151,9 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![],
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }

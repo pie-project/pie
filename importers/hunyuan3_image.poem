@@ -2,8 +2,6 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told")
-load("../models/hunyuan3_image.poem", "config")
 load("./lib/staged.poem", "via")
 
 def checkpoints_of(c):
@@ -36,9 +34,6 @@ def checkpoints_of(c):
     def swap_halves(e, inter):
         return concat(0, [e.slice(0, inter, inter), e.slice(0, 0, inter)])
 
-    def doubled(e):
-        return concat(0, [e, e])
-
     def read_biased(reads, proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
@@ -64,6 +59,85 @@ def checkpoints_of(c):
         read_conv(reads, r.conv_out, prefix + ".out_layers.3")
         if r.skip != None:
             read_conv(reads, r.skip, prefix + ".skip_connection")
+
+    def read_resnet(reads, r, prefix):
+        read_group_norm(reads, r.norm1, prefix + ".norm1")
+        read_conv(reads, r.conv1, prefix + ".conv1")
+        read_group_norm(reads, r.norm2, prefix + ".norm2")
+        read_conv(reads, r.conv2, prefix + ".conv2")
+        if r.shortcut != None:
+            read_conv(reads, r.shortcut, prefix + ".nin_shortcut")
+
+    def read_mid(reads, m, stem):
+        read_resnet(reads, m.res0, stem + ".block_1")
+        read_group_norm(reads, m.norm, stem + ".attn_1.norm")
+        for proj, leaf in [(m.q, "q"), (m.k, "k"), (m.v, "v"), (m.out, "proj_out")]:
+            read_conv(reads, proj, stem + ".attn_1." + leaf)
+        read_resnet(reads, m.res1, stem + ".block_2")
+
+    def read_vae(reads, v):
+        at = lambda tail: "vae.decoder." + tail
+        read_conv(reads, v.conv_in, at("conv_in"))
+        read_mid(reads, v.mid, at("mid"))
+        for i, stage in enumerate(v.stages):
+            for j, r in enumerate(stage.resnets):
+                read_resnet(reads, r, at("up.{}.block.{}".format(i, j)))
+            if stage.up != None:
+                # The release's rows are a block's pixels, each its channels;
+                # the shuffle's a channel's, each its block's pixels.
+                stem, up = at("up.{}.upsample.conv".format(i)), stage.up
+                cells = up.box[0] * 4
+                rows = [cell * up.out + ch for ch in range(up.out) for cell in range(cells)]
+                name = stem + ".weight"
+                reads.read_expr(up.conv.w, src(name).gather(0, rows).transmute(up.conv.w.shape, stored(name)), names = name)
+                reads.read_expr(up.conv.bias, src(stem + ".bias").gather(0, rows), names = stem + ".bias")
+        read_group_norm(reads, v.norm_out, at("norm_out"))
+        # The kernel's frames before, at and after the last: the last of its four
+        # taps in time are the first two, the clip having none after.
+        name, wide = at("conv_out.weight"), c.vae_blocks[-1]
+        held = stored(name)
+        taps = src(name).permute([3, wide, 3, 3, 3], [2, 0, 1, 3, 4], held)
+        reads.read_expr(v.conv_out.w, concat(0, [
+            fill(0.0, [2, 3, wide, 3, 3], held),
+            taps.slice(0, 0, 2),
+        ]).permute([4, 3, wide, 3, 3], [1, 2, 0, 3, 4], held).transmute(v.conv_out.w.shape, held), names = name)
+        reads.read(v.conv_out.bias, at("conv_out.bias"))
+
+    def read_encoder(reads, v):
+        at = lambda tail: "vae.encoder." + tail
+        read_conv(reads, v.conv_in, at("conv_in"))
+        for i, stage in enumerate(v.stages):
+            for j, r in enumerate(stage.resnets):
+                read_resnet(reads, r, at("down.{}.block.{}".format(i, j)))
+            if stage.down != None:
+                read_conv(reads, stage.down.conv, at("down.{}.downsample.conv".format(i)))
+        read_mid(reads, v.mid, at("mid"))
+        read_group_norm(reads, v.norm_out, at("norm_out"))
+        read_conv(reads, v.conv_out, at("conv_out"))
+
+    def read_tower(reads, t):
+        # The release's patch runs a pixel's channels together; a patch here,
+        # a channel's pixels.
+        cells = c.vision.patch * c.vision.patch
+        columns = [cell * 3 + ch for ch in range(3) for cell in range(cells)]
+        embeddings = "vision_model.embeddings."
+        name = embeddings + "patch_embedding.weight"
+        reads.read_expr(t.patch_embed.w, src(name).gather(1, columns), names = name)
+        reads.read(t.patch_embed.bias, embeddings + "patch_embedding.bias")
+        reads.read(t.pos_embed, embeddings + "position_embedding.weight")
+        for l, w in enumerate(t.layers):
+            layer = "vision_model.encoder.layers.{}.".format(l)
+            read_biased(reads, w.ln1, layer + "layer_norm1")
+            read_biased(reads, w.q, layer + "self_attn.q_proj")
+            read_biased(reads, w.k, layer + "self_attn.k_proj")
+            read_biased(reads, w.v, layer + "self_attn.v_proj")
+            read_biased(reads, w.o, layer + "self_attn.out_proj")
+            read_biased(reads, w.ln2, layer + "layer_norm2")
+            read_biased(reads, w.fc1, layer + "mlp.fc1")
+            read_biased(reads, w.fc2, layer + "mlp.fc2")
+        read_biased(reads, t.post_ln, "vision_model.post_layernorm")
+        read_biased(reads, t.align_in, "vision_aligner.layers.0")
+        read_biased(reads, t.align_out, "vision_aligner.layers.2")
 
     def read_rest(reads, m):
         hd = c.head_dim
@@ -102,17 +176,19 @@ def checkpoints_of(c):
                 for e in range(c.experts)
             ]), names = [at("mlp.experts.{}.down_proj.weight".format(e)) for e in range(c.experts)])
 
-        read_biased(reads, m.trunk.canvas.timestep_emb.mlp_in, "timestep_emb.mlp.0")
-        reads.read_expr(m.trunk.canvas.timestep_emb.mlp_out.w, doubled(src("timestep_emb.mlp.2.weight")), names = "timestep_emb.mlp.2.weight")
-        reads.read_expr(m.trunk.canvas.timestep_emb.mlp_out.bias, doubled(src("timestep_emb.mlp.2.bias")), names = "timestep_emb.mlp.2.bias")
-        read_embedder(reads, m.image_in.time_embed, "time_embed")
-        read_embedder(reads, m.image_out.time_embed, "time_embed_2")
+        read_embedder(reads, m.trunk.timestep, "timestep_emb")
+        read_embedder(reads, m.latents_in.time_embed, "time_embed")
+        read_embedder(reads, m.velocity_out.time_embed, "time_embed_2")
 
-        read_conv(reads, m.image_in.conv_in, "patch_embed.model.0")
-        read_resblock(reads, m.image_in.res, "patch_embed.model.1")
-        read_resblock(reads, m.image_out.res, "final_layer.model.0")
-        read_group_norm(reads, m.image_out.norm_out, "final_layer.model.1.0")
-        read_conv(reads, m.image_out.conv_out, "final_layer.model.1.2")
+        read_conv(reads, m.latents_in.conv_in, "patch_embed.model.0")
+        read_resblock(reads, m.latents_in.res, "patch_embed.model.1")
+        read_resblock(reads, m.velocity_out.res, "final_layer.model.0")
+        read_group_norm(reads, m.velocity_out.norm_out, "final_layer.model.1.0")
+        read_conv(reads, m.velocity_out.conv_out, "final_layer.model.1.2")
+        read_vae(reads, m.vae)
+        if c.edit:
+            read_encoder(reads, m.encoder)
+            read_tower(reads, m.tower)
 
     def read(reads, m):
         reads.read(m.trunk.embed, "model.wte.weight")
@@ -120,11 +196,26 @@ def checkpoints_of(c):
         reads.read(m.trunk.final_norm.w, "model.ln_f.weight")
         read_rest(reads, m)
 
-    return [checkpoint("hf", told = told, recognizes = lambda checkpoint: has("model.wte.weight"), extra = via(read))]
+    return [checkpoint("hf", recognizes = lambda checkpoint: has("model.wte.weight"), extra = via(read))]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "trunk.**": dtype.bf16,
+        "trunk.layers.*.mlp.router": compute(target),
+        "tower.**": dtype.bf16,
+    }
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its VAE has tiles of its own where it is asked for them
+    # (autoencoder_kl_3d.py: `tile_sample_min_size` 384, `tile_overlap_factor`
+    # 0.25): 384 pixels a side, 288 apart, each blended over the 96 they
+    # overlap into those above and left of it.
+    return ("latent.wasm", {"decode": {"tile": 384, "stride": 288, "blend": 96}})

@@ -52,7 +52,7 @@ fn measure(doc: &toml::Table) -> Result<engine::rates::Measuring, String> {
     }
 }
 
-/// `[metal] <key>`, a directory path; unstated or empty is `None`.
+/// `[metal] <key>`, a path; unstated or empty is `None`.
 fn dir(doc: &toml::Table, key: &str) -> Result<Option<std::path::PathBuf>, String> {
     let Some(metal) = doc.get("metal").and_then(toml::Value::as_table) else {
         return Ok(None);
@@ -61,7 +61,7 @@ fn dir(doc: &toml::Table, key: &str) -> Result<Option<std::path::PathBuf>, Strin
         None => Ok(None),
         Some(toml::Value::String(dir)) if dir.trim().is_empty() => Ok(None),
         Some(toml::Value::String(dir)) => Ok(Some(std::path::PathBuf::from(dir))),
-        Some(other) => Err(format!("[metal] {key} is a directory path, not {other}")),
+        Some(other) => Err(format!("[metal] {key} is a path, not {other}")),
     }
 }
 

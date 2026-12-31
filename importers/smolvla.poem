@@ -4,7 +4,7 @@
 # is read under its canonical name, the path of its field in the model's
 # state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -43,7 +43,7 @@ def read_tower(b, t):
         biased(blk.fc2, bn("mlp.fc2"))
 
 def read_hf(b, s):
-    biased = lambda m, stem: read_wb(b, m, stem, quantized = "refuse")
+    biased = lambda m, stem: read_wb(b, m, stem)
     v = s.vlm
     v_pfx = "model.vlm_with_expert.vlm.model.text_model."
     read_weight(b, v.embed, v_pfx + "embed_tokens.weight")
@@ -80,14 +80,22 @@ def read_hf(b, s):
         read_weight(b, layer.mlp.up, en("mlp.up_proj.weight"))
         read_weight(b, layer.mlp.down, en("mlp.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(
+        s.tokenizer,
+        ["tokenizer.json"],
+        elsewhere = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct@4cde9d208e19519c36917aa170fffc7e381aa0ad",
+    )
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.action_in_proj.weight"),
             extra = read_hf,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"expert.**": compute(target)}

@@ -86,6 +86,60 @@ fn a_qwen4_miniature_s_ngram_window_reads_the_rows_a_lane_holds() {
     miniature::forks(&mut shell, &trace, TOLERANCE);
 }
 
+/// The miniature's hashed table in pinned host memory answers, bit for bit,
+/// what it does on the device: plain, and coded with its scales beside it.
+#[test]
+fn a_hashed_table_off_the_device_answers_as_on_it() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let from = "\n# The chat format each size's release writes its prompts in";
+    // The mixers' rank and the table's rows a whole group of 4-bit codes wide.
+    let micro = (MICRO.replace("lowrank = 16", "lowrank = 32"))
+        .replace("ple_heads_per_ngram = 2", "ple_heads_per_ngram = 1");
+    let to = format!("\n{micro}{from}");
+    for stored in [Dtype::Bf16, Dtype::U4g32] {
+        let trace = miniature::traced(
+            "qwen4.poem",
+            "qwen4(size=micro).poem",
+            &[(from, to.as_str())],
+            poem_compiler::catalog::one_rank(stored, Dtype::Bf16),
+        );
+        let answers = [0, 1].map(|off| {
+            let tag = format!("qwen4-table-{stored:?}-{off}");
+            let knobs = backend_cuda::Knobs::default();
+            let (mut shell, _scratch) = miniature::load_placed(&trace, &tag, 2, knobs, off);
+            let prompts = [0, 1].map(|lane| miniature::steps(lane, 37));
+            for lane in 0..2 {
+                shell.open(lane).expect("the slot opens");
+            }
+            let lanes = [(0, &prompts[0][..]), (1, &prompts[1][..])];
+            let mut rows = miniature::fire(&mut shell, &trace, &lanes);
+            let mut said = rows.clone();
+            let began = std::time::Instant::now();
+            for _ in 0..64 {
+                let next = [0, 1].map(|lane| {
+                    let best = |a: &(usize, &f32), b: &(usize, &f32)| a.1.total_cmp(b.1);
+                    let row: &Vec<f32> = &rows[lane];
+                    [row.iter().enumerate().max_by(best).expect("a logit").0 as u32]
+                });
+                rows = miniature::fire(&mut shell, &trace, &[(0, &next[0]), (1, &next[1])]);
+                said.extend(rows.iter().cloned());
+            }
+            eprintln!(
+                "table {} the device, {stored:?}: {:.0} tokens a second",
+                ["on", "off"][off],
+                128.0 / began.elapsed().as_secs_f64()
+            );
+            said
+        });
+        assert!(
+            answers[0] == answers[1],
+            "{stored:?}: the placement moved a logit"
+        );
+    }
+}
+
 /// The miniature with its n-gram layer's conv a short one, its input added
 /// back (ZONOS3's vocoder has such convs beside a recurrence): its state
 /// waits for the rows a lane holds back as the SiLU conv's does.
@@ -102,8 +156,8 @@ fn a_short_conv_beside_a_recurrence_waits_for_the_rows_a_lane_holds() {
         &[
             (from, to.as_str()),
             (
-                "s.conv(normed, conv_state, dilation = c.ple_ngram)",
-                "ops.ssm.causal_conv1d(normed, s.conv.w, conv_state, c.ple_conv_kernel, residual = True)",
+                "s.conv(normed, s.conv_state, dilation = c.ple_ngram)",
+                "ops.ssm.causal_conv1d(normed, s.conv.w, s.conv_state, c.ple_conv_kernel, residual = True)",
             ),
             (
                 "state([(c.ple_conv_kernel - 1) * c.ple_ngram + 1, sh]",
@@ -148,7 +202,6 @@ fn a_beam_group_s_fold_leaves_the_window_its_rows_make() {
         write_state_mask: Tensor::ABSENT,
         commit_len: Tensor::ABSENT,
         begin_at: Tensor::ABSENT,
-        fused_decay: false,
         snapshots: Snapshots::NONE,
         segments: Segments::ONE,
     };

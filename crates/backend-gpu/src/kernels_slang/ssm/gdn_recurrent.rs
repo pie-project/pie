@@ -236,26 +236,27 @@ pub fn gated_delta_chunked(
             heads.entry(OP, "ssm_gdn_recurrent_chunked_bf16")?,
         )
     };
+    let args = [
+        &[
+            qkv.arg(),
+            csr.table.arg(),
+            gates.arg(),
+            state.slots.arg(),
+            y.arg_mut(),
+        ][..],
+        &state.snap_table(),
+        &state.piece_args(true),
+        &heads.args(OP)?,
+        &[span.row0.arg(), csr.at.arg()],
+        &state.snap_lane0(OP)?,
+    ]
+    .concat();
     if let Some(names) = ctx.naming() {
-        return names.either(&every(&scan_breaks(tactic), kernel)?);
+        return names.either(&every(&scan_breaks(tactic), kernel)?, &args);
     }
     ctx.fire(
         kernel(span.rows(OP, &[qkv, gates, y])?)?.apply(heads.grid(csr.lanes(OP)?)),
-        &[
-            &[
-                qkv.arg(),
-                csr.table.arg(),
-                gates.arg(),
-                state.slots.arg(),
-                y.arg_mut(),
-            ][..],
-            &state.snap_table(),
-            &state.piece_args(true),
-            &heads.args(OP)?,
-            &[span.row0.arg(), csr.at.arg()],
-            &state.snap_lane0(OP)?,
-        ]
-        .concat(),
+        &args,
     )
 }
 
@@ -295,35 +296,33 @@ pub fn gated_delta_committed(
             heads.entry(OP, "ssm_gdn_recurrent_committed_bf16")?,
         )
     };
-    if let Some(names) = ctx.naming() {
-        return names.either(&every(&scan_breaks(tactic), kernel)?);
-    }
-    ctx.fire(
-        kernel(qkv.rows)?.apply(heads.grid(csr.lanes(OP)?)),
+    let args = [
         &[
-            &[
-                qkv.arg(),
-                csr.table.arg(),
-                committed.replay.arg(),
-                committed.commit.arg(),
-                committed.slots.arg(),
-                gates.arg(),
-                work.arg_mut(),
-                y.arg_mut(),
-                carry.table.arg(),
-            ][..],
-            &state.snap_table(),
-            &state.piece_args(true),
-            &[stated(OP, committed.lane0)?.arg()],
-            &heads.args(OP)?,
-            &[row0.arg(), csr.at.arg()],
-            &state.snap_lane0(OP)?,
-            &carry.page_args(OP)?,
-            &k_plane.args(),
-            &u_plane.args(),
-        ]
-        .concat(),
-    )
+            qkv.arg(),
+            csr.table.arg(),
+            committed.replay.arg(),
+            committed.commit.arg(),
+            committed.slots.arg(),
+            gates.arg(),
+            work.arg_mut(),
+            y.arg_mut(),
+            carry.table.arg(),
+        ][..],
+        &state.snap_table(),
+        &state.piece_args(true),
+        &[stated(OP, committed.lane0)?.arg()],
+        &heads.args(OP)?,
+        &[row0.arg(), csr.at.arg()],
+        &state.snap_lane0(OP)?,
+        &carry.page_args(OP)?,
+        &k_plane.args(OP)?,
+        &u_plane.args(OP)?,
+    ]
+    .concat();
+    if let Some(names) = ctx.naming() {
+        return names.either(&every(&scan_breaks(tactic), kernel)?, &args);
+    }
+    ctx.fire(kernel(qkv.rows)?.apply(heads.grid(csr.lanes(OP)?)), &args)
 }
 
 /// A gated-delta layer's gate prep: its `[b | a]` rows (bf16), `dt_bias`
@@ -484,9 +483,9 @@ fn gated_delta_carried_as(
             &heads.args(OP)?,
             &[span.row0.arg()],
             &carry.page_args(OP)?,
-            &ba_plane.args(),
-            &k_plane.args(),
-            &u_plane.args(),
+            &ba_plane.args(OP)?,
+            &k_plane.args(OP)?,
+            &u_plane.args(OP)?,
         ]
         .concat(),
     )

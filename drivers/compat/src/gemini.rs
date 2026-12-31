@@ -28,8 +28,11 @@ use serde_json::{Value, json};
 use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::image::Picture;
+use crate::numbers;
 use crate::reply::{Finish, Finished, Host};
-use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{
+    ChatRequest, Message, Pace, ResponseFormat, Role, Thinking, ToolCall, ToolChoice,
+};
 use crate::sse::SseEvent;
 
 fn error(code: u16, status: &str, message: impl Into<String>) -> ApiError {
@@ -70,6 +73,49 @@ fn push_texts(message: &mut Message, content: &Value, what: &str) -> Result<(), 
     Ok(())
 }
 
+/// Appends the picture or the video `data` is of, that of an `inlineData`
+/// `part` or of a `fileData` one, a video looked at as often as the part's
+/// `videoMetadata` asks.
+fn push(
+    message: &mut Message,
+    part: &Value,
+    data: &Value,
+    inline: bool,
+    pictures: Pictures,
+    what: &str,
+) -> Result<(), ApiError> {
+    let mime = field(data, "mimeType", "mime_type").and_then(Value::as_str);
+    if !mime.is_some_and(|mime| mime.starts_with("video/")) {
+        let image = image_of(data, inline, message.role, pictures, what)?;
+        message.push_picture(image);
+        return Ok(());
+    }
+    if message.role != Role::User {
+        return Err(invalid(format!(
+            "{what}: only user messages may carry videos"
+        )));
+    }
+    let asked = field(part, "videoMetadata", "video_metadata").unwrap_or(&Value::Null);
+    let cut =
+        field(asked, "startOffset", "start_offset").or(field(asked, "endOffset", "end_offset"));
+    if cut.is_some() {
+        return Err(invalid(format!(
+            "{what}: `videoMetadata` offsets are not supported; send the part of the video alone"
+        )));
+    }
+    let fps = asked.get("fps").map(|fps| {
+        let held = |fps| numbers::held("fps", fps, &(0.0..=numbers::LARGEST)).is_ok();
+        let fps = fps.as_f64().filter(|&fps| fps > 0.0 && held(fps));
+        fps.ok_or_else(|| invalid(format!("{what}: `fps` is a number above 0")))
+    });
+    let pace = Pace {
+        fps: fps.transpose()?,
+        frames: None,
+    };
+    message.push_video(held(data, inline, what)?, pace);
+    Ok(())
+}
+
 /// The picture of an `inlineData` part, its base64 bytes, or of a
 /// `fileData` part, its http(s) `fileUri` fetched, on a turn of `role`.
 fn image_of(
@@ -87,13 +133,18 @@ fn image_of(
         .starts_with("image/")
     {
         return Err(invalid(format!(
-            "{what}: {kind} of type `{}` is not supported; only images are",
+            "{what}: {kind} of type `{}` is not supported; only images and videos are",
             mime.unwrap_or("")
         )));
     }
     if let Some(why) = pictures.refuse(role) {
         return Err(invalid(format!("{what}: {why}")));
     }
+    held(data, inline, what)
+}
+
+/// The bytes `data` holds, or where they are fetched from.
+fn held(data: &Value, inline: bool, what: &str) -> Result<Picture, ApiError> {
     if !inline {
         let uri = field(data, "fileUri", "file_uri")
             .and_then(Value::as_str)
@@ -168,9 +219,9 @@ pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, Api
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 message.push_text(t);
             } else if let Some(data) = field(part, "inlineData", "inline_data") {
-                message.push_picture(image_of(data, true, role, pictures, &what)?);
+                push(&mut message, part, data, true, pictures, &what)?;
             } else if let Some(data) = field(part, "fileData", "file_data") {
-                message.push_picture(image_of(data, false, role, pictures, &what)?);
+                push(&mut message, part, data, false, pictures, &what)?;
             } else if let Some(call) = field(part, "functionCall", "function_call") {
                 message.tool_calls.push(ToolCall {
                     id: String::new(),
@@ -203,6 +254,7 @@ pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, Api
         }
         if !message.content.is_empty()
             || !message.images.is_empty()
+            || !message.videos.is_empty()
             || !message.tool_calls.is_empty()
         {
             messages.push(message);
@@ -542,7 +594,7 @@ mod tests {
         )
         .expect("an inline image parses");
         let user = req.messages.last().expect("a user turn");
-        assert_eq!(user.images, vec![b"hello".to_vec()]);
+        assert_eq!(user.images, vec![crate::Still::Encoded(b"hello".to_vec())]);
         assert_eq!(
             user.parts,
             [Part::Image(0), Part::Text("What is this?".into())]
@@ -553,7 +605,10 @@ mod tests {
             Pictures::User,
         )
         .expect("an image alone is a turn");
-        assert_eq!(alone.messages.last().unwrap().images, vec![b"hi".to_vec()]);
+        assert_eq!(
+            alone.messages.last().unwrap().images,
+            vec![crate::Still::Encoded(b"hi".to_vec())]
+        );
     }
 
     #[test]
@@ -598,10 +653,18 @@ mod tests {
             user.parts,
             [Part::Text("What is this?".into()), Part::Image(0)]
         );
-        let video = json!([{"parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "https://example.com/a.mp4"}}]}]);
+        let video = json!([{"fileData": {"mimeType": "video/mp4", "fileUri": "https://example.com/a.mp4"},
+            "videoMetadata": {"fps": 0.5}}]);
         refused(
-            &contents(video, Pictures::User).unwrap_err(),
-            "`video/mp4` is not supported",
+            &contents(json!([{"role": "model", "parts": video}]), Pictures::User).unwrap_err(),
+            "only user messages",
         );
+        let req = contents(json!([{"parts": video}]), Pictures::User).expect("a video parses");
+        let user = req.messages.last().unwrap();
+        assert_eq!(
+            user.remote_videos,
+            [(0, "https://example.com/a.mp4".to_string())]
+        );
+        assert_eq!(user.videos[0].pace.fps, Some(0.5));
     }
 }

@@ -5,6 +5,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::rel_pos::{Weights, attention, table_rows};
+use backend_gpu::kernels_slang::tensor::Placed;
 use poem_ir::{Chunks, Dtype};
 
 use crate::gpu::{Gpu, close, noise};
@@ -125,14 +126,8 @@ fn attends(gpu: &mut Gpu, form: Form) {
     let rows: usize = clips.iter().sum();
     let [one, two] = clips.map(|n| n as i32);
     let boxes = gpu.up_i32(&[one, 1, 1, 0, two, 1, 1, one]);
-    let second = gpu.up_i32(&[two, 1, 1, one]);
-    let mut plane = |seed: u64| {
-        let values = noise(seed, rows * c);
-        let (whole, held) = gpu.up(&values);
-        let (cut, _) = gpu.up(&values[clips[0] * c..]);
-        (whole, cut, held)
-    };
-    let ((q, qc, qr), (k, kc, kr), (v, vc, vr)) = (plane(1), plane(2), plane(3));
+    let mut plane = |seed: u64| gpu.up(&noise(seed, rows * c));
+    let ((q, qr), (k, kr), (v, vr)) = (plane(1), plane(2), plane(3));
     let (kb, rel_k) = gpu.up(&noise(4, c * c));
     let (u, w) = (noise(5, c), noise(6, c));
     let t = |b: u32, r: usize, w: usize, of: Dtype| Tensor::new(b, r as u32, w as u32, of);
@@ -152,31 +147,36 @@ fn attends(gpu: &mut Gpu, form: Form) {
     };
     for chunks in [None, Some(Chunks { size: 8, left: 2 })] {
         let want = host.answer(chunks);
-        for (planes, grid, held, first) in [
-            ([q, k, v], boxes, 2usize, 0usize),
-            ([qc, kc, vc], second, 1, clips[0]),
-        ] {
+        // Both clips in one window, then the second alone, its rows and its
+        // clip behind the first's.
+        for (clip, first) in [(0usize, 0usize), (1, clips[0])] {
             let n = rows - first;
-            let o = gpu.zeros(n * c);
+            let own = |b: u32| -> Placed { (t(b, n, c, Dtype::Bf16), (first * c) as u32).into() };
+            let boxes = t(boxes, 2 - clip, 4, Dtype::I32);
+            let o = gpu.zeros(rows * c);
             let reach = table_rows(n as u32, chunks) as usize;
             let table = t(gpu.up_f32(&vec![0.0; reach * c]), reach, c, Dtype::F32);
             gpu.run(|ctx| {
                 attention(
                     ctx,
-                    planes.map(|b| t(b, n, c, Dtype::Bf16)),
-                    t(grid, held, 4, Dtype::I32),
+                    [q, k, v].map(own),
+                    (boxes, 4 * clip as u32).into(),
                     weights,
                     heads as u32,
                     SCALE as f32,
                     BASE as f32,
                     chunks,
                     table,
-                    t(o, n, c, Dtype::Bf16),
+                    own(o),
                     first as u32,
                 )
             });
             let label = format!("rel_pos, {form:?}, {chunks:?}, from row {first}");
-            close(&gpu.down(o, n * c), &want[first * c..], &label);
+            close(
+                &gpu.down(o, rows * c)[first * c..],
+                &want[first * c..],
+                &label,
+            );
         }
     }
 }

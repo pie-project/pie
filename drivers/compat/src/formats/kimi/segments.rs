@@ -2,12 +2,16 @@
 //! by its id, and each stretch of text by itself, as text, whatever it
 //! spells. A message that spells `<|sep|>` is not one.
 
+use inferlet::pieces::Span;
+
 /// One segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Segment {
     /// A control token's literal.
     Control(&'static str),
     Text(String),
+    /// A picture's span.
+    Span(Span),
     /// A message ended here: a checkpoint of the prefill.
     End,
 }
@@ -30,6 +34,8 @@ pub struct Vocabulary {
 pub struct Encoded {
     pub tokens: Vec<u32>,
     pub ends: Vec<u32>,
+    /// Where each picture's run starts.
+    pub media: Vec<u32>,
 }
 
 impl Segments {
@@ -45,6 +51,11 @@ impl Segments {
         self
     }
 
+    pub fn span(&mut self, span: Span) -> &mut Self {
+        self.0.push(Segment::Span(span));
+        self
+    }
+
     pub fn end(&mut self) -> &mut Self {
         self.0.push(Segment::End);
         self
@@ -57,7 +68,7 @@ impl Segments {
             .map(|segment| match segment {
                 Segment::Control(literal) => literal,
                 Segment::Text(text) => text.as_str(),
-                Segment::End => "",
+                Segment::Span(_) | Segment::End => "",
             })
             .collect()
     }
@@ -71,6 +82,10 @@ impl Segments {
                         .ok_or_else(|| format!("this tokenizer has no `{literal}`"))?,
                 ),
                 Segment::Text(text) => out.tokens.extend(ordinary(text, v)),
+                Segment::Span(span) => {
+                    out.media.push(out.tokens.len() as u32 + span.run);
+                    out.tokens.extend(&span.tokens);
+                }
                 Segment::End => out.ends.push(out.tokens.len() as u32),
             }
         }

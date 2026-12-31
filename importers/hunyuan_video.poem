@@ -2,10 +2,9 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told")
 load("./lib/configured.poem", "configured_number")
-load("../models/hunyuan_video.poem", "config")
 load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "text_encoder")
 
 def checkpoints_of(c):
 
@@ -40,7 +39,7 @@ def checkpoints_of(c):
         want = encoding(cv.bias.dtype)
         head = cv.bias.name + ".head"
         reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
+        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
 
     def read_gn(reads, n, stem):
         reads.read(n.w, stem + ".weight")
@@ -214,7 +213,6 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("dit.context_embedder.proj_in.weight")
                 or has("transformer.context_embedder.proj_in.weight")
@@ -224,10 +222,35 @@ def checkpoints_of(c):
         ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
     return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "clip.**": compute(target),
+        "dit.refiner.**": compute(target),
+        "te.**": text_encoder(target),
+    }
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its maker reads a clip in runs, each of `sample_tsize` frames past its
+    # first, 3/4 of that apart and blended over it, and a frame in tiles of
+    # `sample_size` a side, 3/4 of it apart, blended over the quarter they
+    # overlap: on by default, encode and decode (its vae/config.json: 64 and
+    # 256; Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/vae/
+    # autoencoder_kl_causal_3d.py:122-132, :361-531, hyvideo/config.py:75-79).
+    # Where a card seats not one of those, its diffusers port's (0.43.0
+    # models/autoencoders/autoencoder_kl_hunyuan_video.py:717, :722,
+    # `_temporal_tiled_decode`): 4 latent frames past the first, every 3,
+    # blended over 4 frames. They draw another clip, and its reply says so.
+    side = config_value("vae.sample_size") or 256
+    run = (config_value("vae.sample_tsize") or 64) // 4
+    tiles = {"tile": side, "stride": side * 3 // 4, "blend": side // 4}
+    runs = {"latents": run, "stride": run * 3 // 4, "blend": run, "shorter": {"latents": 4, "stride": 3, "blend": 4}}
+    return ("latent.wasm", {"decode": tiles, "encode": tiles, "runs": runs})

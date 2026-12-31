@@ -10,13 +10,15 @@ use starlark::values::Value as Star;
 
 use crate::star::forward::{TRAIL, Trail, hold_input};
 
-/// How a deployment cuts a still: into `patch` × `patch` patches in
+/// How a deployment cuts a still: into `patch` × `patch` patches, of
+/// `frames` frames each (a still's its one as often), in
 /// `block` × `block` blocks, its tokens placed by mrope or in sequence, one
 /// a block, `row_end` more after each row of blocks and `end` more after the
 /// last.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpec {
     pub patch: u32,
+    pub frames: u32,
     pub block: u32,
     pub mrope: bool,
     pub row_end: u32,
@@ -51,7 +53,13 @@ pub struct Deploy {
 impl Deploy {}
 
 fn error(e: starlark::Error) -> anyhow::Error {
-    anyhow::anyhow!("{e}")
+    let said = e.to_string();
+    if said.contains("Object of type `weight` has no attribute") {
+        return anyhow::anyhow!(
+            "{said}\n(a weight has a value's methods once it is one: `w.cast(dtype.f32).max(0.0)`)"
+        );
+    }
+    anyhow::anyhow!("{said}")
 }
 
 /// The trace of the root module `m`, its states `states`: over their rows as
@@ -132,9 +140,10 @@ impl ForwardHybrid for Model<'_, '_, '_> {
             t.inputs.clear();
         });
         if let Err(why) = out {
-            let said = why.to_string();
+            // Past the recorder to `traced`, which returns it: no fault of
+            // this build's for a panic hook to print.
             *self.failed.borrow_mut() = Some(why);
-            panic!("{said}")
+            std::panic::resume_unwind(Box::new("the forward failed"))
         }
     }
 }

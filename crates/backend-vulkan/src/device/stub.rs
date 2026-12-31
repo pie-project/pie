@@ -22,6 +22,7 @@ pub struct Enabled {
     pub subgroup_size_control: bool,
     pub memory_budget: bool,
     pub coopmat: bool,
+    pub coopmat_bf16: bool,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,11 @@ impl Context {
 
     #[must_use]
     pub fn whose_memory(&self) -> engine::DeviceMemory {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn max_groups(&self) -> [u32; 3] {
         match self.never {}
     }
 
@@ -109,6 +115,11 @@ impl Context {
 
     #[must_use]
     pub fn api_version(&self) -> u32 {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn pools_of(&self, _sets: usize, _layouts: usize) -> usize {
         match self.never {}
     }
 
@@ -172,6 +183,11 @@ impl Context {
 
     #[must_use]
     pub fn idle(&self) -> bool {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn ended(&self) -> backend_gpu::ended::Ended {
         match self.never {}
     }
 
@@ -294,6 +310,10 @@ impl Frame {
 
     #[must_use]
     pub fn dispatches(&self) -> u64 {
+        match self.never {}
+    }
+
+    pub(crate) fn uniform_room(&self) -> Option<(u64, u64)> {
         match self.never {}
     }
 

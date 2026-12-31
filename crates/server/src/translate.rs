@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use runtime::inferlet::routes::Routed;
+use runtime::inferlet::shared::Files;
 
 use crate::backend::ModelEngines;
 use crate::config;
@@ -85,16 +86,22 @@ pub fn configured_policy(user: &config::Config) -> Result<Option<Policy>> {
 /// A route names no driver there is, or what it names is no component, or
 /// its args have no JSON spelling.
 pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
-    let mut read: Vec<(String, (&'static [u8], &'static str))> = Vec::new();
+    let mut read: Vec<(String, Held)> = Vec::new();
     let mut routes = Vec::new();
+    // The artifact's driver, whose arguments a route mounting it states over:
+    // the same file, by its name or by a path to it.
+    let own = own_driver(user);
+    let is_own = |own: &&runtime::arch::Driver, spec: &str| {
+        std::path::Path::new(spec).file_name() == Some(own.file.as_ref())
+    };
     for (prefix, route) in &user.routes {
         let spec = route.driver().trim();
         let held = match read.iter().find(|(named, _)| named == spec) {
-            Some((_, held)) => *held,
+            Some((_, held)) => held.clone(),
             None => {
                 let held = driver(spec)?;
                 tracing::info!(driver = spec, route = %prefix, "a driver is mounted");
-                read.push((spec.to_string(), held));
+                read.push((spec.to_string(), held.clone()));
                 held
             }
         };
@@ -103,8 +110,18 @@ pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
             driver: spec.to_string(),
             component: held.0,
             source: held.1,
-            args: route.args_json(&format!("routes.{prefix:?}.args"))?,
+            shared: held.2,
+            args: {
+                let stated = route.args_json(&format!("routes.{prefix:?}.args"))?;
+                match own.as_ref().filter(|own| is_own(own, spec)) {
+                    Some(own) => own.args_under(&stated),
+                    None => stated,
+                }
+            },
         });
+    }
+    if routes.is_empty() {
+        routes.extend(own.and_then(mounted));
     }
     if routes.is_empty() {
         tracing::info!(
@@ -115,55 +132,117 @@ pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
     Ok(routes)
 }
 
+/// The driver the model's artifact names, where it reads and names one.
+fn own_driver(user: &config::Config) -> Option<runtime::arch::Driver> {
+    let model = crate::weights::resolve(&user.model.weights, None).ok()?;
+    runtime::arch::Arch::of_artifact(model.path()).ok()?.1
+}
+
+/// `own`, the artifact's driver, at `/`: what a configuration mounting none
+/// serves. Where it is not here, that is said, and none is mounted.
+fn mounted(own: runtime::arch::Driver) -> Option<Routed> {
+    match driver(&own.file) {
+        Ok((component, source, shared)) => {
+            tracing::info!(
+                driver = own.file,
+                "the artifact's own driver is mounted at `/`"
+            );
+            Some(Routed {
+                prefix: "/".to_string(),
+                driver: own.file,
+                component,
+                source,
+                shared,
+                args: own.args,
+            })
+        }
+        Err(why) => {
+            tracing::warn!("the artifact's own driver is not mounted: {why:#}");
+            None
+        }
+    }
+}
+
+/// Has the load to come ask each driver `routes` mount what passes it makes
+/// of the model.
+///
+/// # Errors
+///
+/// The sandbox does not start.
+pub fn ask_drivers(user: &config::Config, routes: &[Routed]) -> Result<()> {
+    let drivers = (routes.iter())
+        .map(|route| runtime::inferlet::passes::Asked {
+            driver: route.driver.clone(),
+            component: route.component,
+            args: route.args.clone(),
+        })
+        .collect();
+    runtime::bootstrap::ask_drivers(drivers, &sandbox(user))
+}
+
+/// A driver's component, held for the process, its digest, and the files it
+/// ships beside it.
+type Held = (&'static [u8], &'static str, Files);
+
 /// The driver `spec` names: a path's component, or a stock driver's, from
 /// where pie's drivers lie ([`daemon::paths::driver_component`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
+fn driver(spec: &str) -> Result<Held> {
     let (path, component) = daemon::paths::driver_component(spec)?;
-    held(spec, component, &path.display())
+    held(spec, component, &path.display(), Files::beside(&path))
 }
 
 /// `component`, read from `from` for the driver `spec`, held for the process
-/// with its digest.
+/// with its digest and its `files`.
 fn held(
     spec: &str,
     component: Vec<u8>,
     from: &dyn std::fmt::Display,
-) -> Result<(&'static [u8], &'static str)> {
+    files: Files,
+) -> Result<Held> {
     anyhow::ensure!(
         component.starts_with(b"\0asm\x0d\0\x01\0"),
         "driver `{spec}`: {from} is not a WebAssembly component"
     );
     let source = blake3::hash(&component).to_hex().to_string();
-    Ok((component.leak(), source.leak()))
+    Ok((component.leak(), source.leak(), files))
 }
 
 /// The drivers a browser's bundle ships as files beside it, by name, and
-/// what fetches one of them for a boot that binds it.
+/// what fetches one of them for a boot that binds it, and one of its files for
+/// a request that asks it.
 #[cfg(target_arch = "wasm32")]
-type Shipped = (Vec<String>, fn(&str) -> Result<Vec<u8>, String>);
+type Shipped = (
+    Vec<String>,
+    fn(&str) -> Result<Vec<u8>, String>,
+    runtime::inferlet::shared::Fetch,
+);
 
 #[cfg(target_arch = "wasm32")]
 static SHIPPED: std::sync::Mutex<Option<Shipped>> = std::sync::Mutex::new(None);
 
 /// The browser's drivers: `names`, each fetched by `fetch` once a boot binds
-/// it, and only then.
+/// it, and only then; and `shared`, what fetches a file one ships beside it.
 #[cfg(target_arch = "wasm32")]
-pub fn ship_drivers(names: Vec<String>, fetch: fn(&str) -> Result<Vec<u8>, String>) {
-    *SHIPPED.lock().expect("the drivers' lock is poisoned") = Some((names, fetch));
+pub fn ship_drivers(
+    names: Vec<String>,
+    fetch: fn(&str) -> Result<Vec<u8>, String>,
+    shared: runtime::inferlet::shared::Fetch,
+) {
+    *SHIPPED.lock().expect("the drivers' lock is poisoned") = Some((names, fetch, shared));
 }
 
 /// The driver the bundle ships as the file `spec`, fetched the first time a
 /// boot mounts it.
 #[cfg(target_arch = "wasm32")]
-fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
-    type Fetched = std::collections::BTreeMap<String, (&'static [u8], &'static str)>;
+fn driver(spec: &str) -> Result<Held> {
+    type Fetched = std::collections::BTreeMap<String, Held>;
     static FETCHED: std::sync::Mutex<Fetched> = std::sync::Mutex::new(Fetched::new());
     // The page ships stock drivers alone, each named by its file.
     let name = spec.strip_suffix(".wasm").ok_or_else(|| {
         anyhow::anyhow!("driver `{spec}`: a driver is named by its file, `{spec}.wasm`")
     })?;
-    let (names, fetch) = SHIPPED
+    let (names, fetch, shared) = SHIPPED
         .lock()
         .expect("the drivers' lock is poisoned")
         .clone()
@@ -181,16 +260,20 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
         .lock()
         .expect("the drivers' lock is poisoned")
         .get(name)
-        .copied();
+        .cloned();
     match known {
         Some(held) => Ok(held),
         None => {
             let component = fetch(name).map_err(|why| anyhow::anyhow!("driver `{spec}`: {why}"))?;
-            let fetched = held(spec, component, &format_args!("{spec}"))?;
+            let files = Files::Fetched {
+                module: name.to_string(),
+                fetch: shared,
+            };
+            let fetched = held(spec, component, &format_args!("{spec}"), files)?;
             FETCHED
                 .lock()
                 .expect("the drivers' lock is poisoned")
-                .insert(name.to_string(), fetched);
+                .insert(name.to_string(), fetched.clone());
             Ok(fetched)
         }
     }
@@ -212,7 +295,7 @@ pub const RUNTIME_INFERLETS: [(&str, &[u8]); 2] = [
     ),
 ];
 
-/// Every built-in inferlet, as `pie serve` registers them: the runtime's own
+/// Every built-in inferlet, as `pie-server` registers them: the runtime's own
 /// ([`RUNTIME_INFERLETS`]), each digested once a process. The browser
 /// registers none, so a wasm32 build carries none.
 #[cfg(not(target_arch = "wasm32"))]
@@ -242,15 +325,6 @@ fn runtime_config(
 ) -> Result<runtime::bootstrap::Config> {
     let (builtin_programs, routes) = runtime::inferlet::routes::install(builtin_programs, &routes);
 
-    let cache_dir = user.effective_cache_dir();
-    #[cfg(not(target_arch = "wasm32"))]
-    let compile_cache_dir = Some(cache_dir.join("wasmtime"));
-    #[cfg(target_arch = "wasm32")]
-    let compile_cache_dir = {
-        let _ = cache_dir;
-        None
-    };
-
     Ok(runtime::bootstrap::Config {
         host: user.server.listen.ip().to_string(),
         port: user.server.listen.port(),
@@ -269,27 +343,41 @@ fn runtime_config(
             endpoint: user.telemetry.endpoint.clone().unwrap_or_default(),
             service_name: user.telemetry.service_name.clone(),
         },
-        runtime: runtime::bootstrap::RuntimeConfig {
-            wasm_max_instances: user.sandbox.max_instances,
-            wasm_max_memory_mb: user.sandbox.max_memory.as_mib() as usize,
-            wasm_warm_memory_mb: user.sandbox.warm_memory.as_mib() as usize,
-            wasm_warm_slots: user.sandbox.warm_slots,
-            allow_fs: user.sandbox.allow_fs,
-            fs_scratch_dir: user.sandbox.scratch_dir.clone(),
-            allow_network: user.sandbox.allow_network,
-            network_allowed_hosts: user.sandbox.network_allowed_hosts.clone(),
-            max_upload_mb: user.server.max_upload.as_mib() as usize,
-            allow_upload: user.server.allow_upload,
-            allow_weight_reload: user.server.allow_weight_reload,
-            prefix_caching: user.runtime.prefix_caching,
-            languages_dir: user.runtime.languages_dir.clone(),
-            compile_cache_dir,
-        },
+        runtime: sandbox(user),
         model,
         skip_tracing: true,
         max_concurrent_processes: user.runtime.max_concurrent_processes,
         policy,
     })
+}
+
+/// The sandbox inferlets run in, as `user` configures it.
+fn sandbox(user: &config::Config) -> runtime::bootstrap::RuntimeConfig {
+    let cache_dir = user.effective_cache_dir();
+    #[cfg(not(target_arch = "wasm32"))]
+    let compile_cache_dir = Some(cache_dir.join("wasmtime"));
+    #[cfg(target_arch = "wasm32")]
+    let compile_cache_dir = {
+        let _ = cache_dir;
+        None
+    };
+
+    runtime::bootstrap::RuntimeConfig {
+        wasm_max_instances: user.sandbox.max_instances,
+        wasm_max_memory_mb: user.sandbox.max_memory.as_mib() as usize,
+        wasm_warm_memory_mb: user.sandbox.warm_memory.as_mib() as usize,
+        wasm_warm_slots: user.sandbox.warm_slots,
+        allow_fs: user.sandbox.allow_fs,
+        fs_scratch_dir: user.sandbox.scratch_dir.clone(),
+        allow_network: user.sandbox.allow_network,
+        network_allowed_hosts: user.sandbox.network_allowed_hosts.clone(),
+        max_upload_mb: user.server.max_upload.as_mib() as usize,
+        allow_upload: user.server.allow_upload,
+        allow_weight_reload: user.server.allow_weight_reload,
+        prefix_caching: user.runtime.prefix_caching,
+        languages_dir: user.runtime.languages_dir.clone(),
+        compile_cache_dir,
+    }
 }
 
 /// The runtime's scheduler knobs; `engine_depth`: the engine's preferred dispatch depth (0: none).
@@ -441,6 +529,50 @@ mod tests {
             why.to_string().contains("not a WebAssembly component"),
             "{why}"
         );
+    }
+
+    /// An artifact says how its driver reads it (a VAE's tiles): a route or a
+    /// `--driver` naming that driver by hand keeps what it does not state
+    /// itself, and another driver takes none of it.
+    #[test]
+    fn a_route_naming_the_artifact_s_own_driver_keeps_its_args() {
+        use checkpoint::file::serve::Pointers;
+        use runtime::arch::{Arch, Driver};
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let tiles = serde_json::json!({"tile": 256, "always": true});
+        let own = Driver {
+            file: "latent.wasm".into(),
+            args: serde_json::json!({"decode": tiles, "encode": tiles}),
+        };
+        let pointers = Pointers {
+            poem: Some(Arch::new("qwen3.poem", Default::default()).pointer()),
+            driver: Some(own.pointer()),
+        };
+        let records = checkpoint::layout::Records::canonical();
+        (checkpoint::file::write::Writer::create_serving(&file("m.zt"), &pointers, records))
+            .and_then(|writer| writer.finish())
+            .unwrap();
+        for name in ["latent.wasm", "other.wasm"] {
+            std::fs::write(file(name), b"\0asm\x0d\0\x01\0").unwrap();
+        }
+        let (latent, other) = (file("latent.wasm"), file("other.wasm"));
+        let mut config = config(&format!(
+            "\"/\" = {latent:?}\n\"/none\" = {{ driver = {latent:?}, args = {{}} }}\n\
+             \"/one\" = {{ driver = {latent:?}, args = {{ encode = 1 }} }}\n\"/other\" = {other:?}"
+        ));
+        config.model.weights = file("m.zt").display().to_string();
+        let args: std::collections::BTreeMap<_, _> = (configured_routes(&config).unwrap())
+            .into_iter()
+            .map(|route| (route.prefix, route.args))
+            .collect();
+        assert_eq!(args["/"], own.args);
+        assert_eq!(args["/none"], own.args);
+        assert_eq!(
+            args["/one"],
+            serde_json::json!({"decode": tiles, "encode": 1})
+        );
+        assert_eq!(args["/other"], serde_json::json!({}));
     }
 
     #[test]

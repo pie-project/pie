@@ -146,7 +146,6 @@ fn frame_cache(device: &Context) {
         write_state_mask: Tensor::ABSENT,
         commit_len: Tensor::ABSENT,
         begin_at: Tensor::ABSENT,
-        fused_decay: false,
         segments: Segments::ONE,
         snapshots: Snapshots::NONE,
     };

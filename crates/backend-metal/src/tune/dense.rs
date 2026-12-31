@@ -13,7 +13,7 @@ use profile::search::Line;
 use profile::tune::{Candidate, Options, Sample};
 use profile::{Decision, Profile, Source};
 
-use super::{Depth, Watch, bf16, noise, seen, time_rounds, to_f32};
+use super::{Depth, Watch, bf16, noise, seen, time_rounds, to_f32, warm_for};
 use crate::device::{Buffer, Context, Handles, Pipelines};
 use crate::encode::Sink;
 
@@ -120,7 +120,7 @@ pub(super) struct Measured {
 
 impl Measured {
     pub(super) fn to_text(&self, device: &str) -> String {
-        let mut out = format!("# pie tune measurements, kernel.dense, {device}\n");
+        let mut out = format!("# pie-tune measurements, kernel.dense, {device}\n");
         for d in &self.candidates {
             let _ = writeln!(out, "candidate {}", body(*d));
         }
@@ -220,6 +220,10 @@ pub(crate) const ROUNDS: usize = 7;
 /// deviations over `sqrt(ROUNDS)` ([`profile::tune::median_and_error`]).
 const RANGE_TO_ERROR: f64 = 1.253_314 / (2.704 * 2.645_751);
 const RETIME_ROUNDS: usize = 21;
+
+/// How long a shape's first launches run before one is timed: an M5's clock,
+/// idle a second, is up within it.
+const RISE_S: f64 = 0.1;
 
 /// More than any Apple GPU's system-level cache.
 const STREAM_BYTES: u64 = 256 << 20;
@@ -344,6 +348,9 @@ fn measure_at(
                 )
             }
         };
+        // The widest rows' product, on today's kernel, keeps the clock up.
+        let widest_at = launch_at(widest);
+        let warm = |sink: &dyn Encode, copy: usize| widest_at(sink, &today, copy);
         let first = out.points.len();
         for &m in grid {
             let launch = launch_at(m);
@@ -375,6 +382,11 @@ fn measure_at(
                 }
                 live.push(c);
             }
+            // Filling the shape's buffers and compiling its kernels left the
+            // GPU idle.
+            if m == grid[0] {
+                warm_for(device, &pipelines, &handles, RISE_S, &warm)?;
+            }
             // Each point the fastest of its rounds: noise only slows a
             // launch, so the fastest is the kernel's, and two measuring
             // boots agree on it where a median moves with the device's
@@ -385,6 +397,7 @@ fn measure_at(
                 &handles,
                 &live,
                 ROUNDS,
+                Some(&warm),
                 |sink, c, copy| launch(sink, &forced[c], copy),
             )?;
             let mut row = vec![None; candidates.len()];
@@ -430,6 +443,7 @@ fn measure_at(
                     &handles,
                     &[c],
                     RETIME_ROUNDS,
+                    Some(&warm),
                     |sink, c, copy| launch(sink, &forced[c], copy),
                 )?;
                 if let (Some(&(t, lo, hi, _)), Some(old)) = (again.first(), out.points[at].times[c])
@@ -928,7 +942,7 @@ pub(crate) fn at_load(
     let mut curves = stated;
     // A shape whose curves are stored under a stale key (the measuring method
     // changed) serves by those figures, a fair estimate, until the next export
-    // round or `pie tune` refreshes them (`engine::rates::StaleRates::Served`):
+    // round or `pie-tune` refreshes them (`engine::rates::StaleRates::Served`):
     // nothing is timed before ready that a figure exists for, and nothing
     // behind serving (a timing lays buffers of its own, and nothing is laid
     // after ready). Only a shape no layer states is timed here, as is one whose

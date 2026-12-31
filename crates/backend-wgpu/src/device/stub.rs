@@ -76,6 +76,11 @@ impl Context {
     }
 
     #[must_use]
+    pub fn max_groups(&self) -> [u32; 3] {
+        match self.never {}
+    }
+
+    #[must_use]
     pub fn max_buffer(&self) -> u64 {
         match self.never {}
     }
@@ -95,6 +100,10 @@ impl Context {
     }
 
     pub(crate) fn hold_resident(&self, _workgroups: u32) {
+        match self.never {}
+    }
+
+    pub(crate) fn hold_matmul_peak(&self, _flops_per_ns: f64) {
         match self.never {}
     }
 
@@ -179,6 +188,11 @@ impl Context {
 
     #[must_use]
     pub fn idle(&self) -> bool {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn ended(&self) -> backend_gpu::ended::Ended {
         match self.never {}
     }
 

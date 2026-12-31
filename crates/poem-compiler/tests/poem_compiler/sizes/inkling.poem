@@ -1,0 +1,17 @@
+# Inkling's miniature, the tests' own: narrow, two dense layers deep.
+SIZES["mini"] = amended(
+    SIZES["l66"],
+    layers = 2,
+    hidden = 64,
+    heads = 2,
+    local_kv_heads = 1,
+    global_kv_heads = 1,
+    dense_inter = 64,
+    vocab = 96,
+    embed_vocab = 96,
+    head_dim = 32,
+    window = 8,
+    global_extent = 16,
+    vision = struct(widths = [8, 16, 32], norm_eps = 1e-6),
+    audio = amended(AUDIO, seconds = 2),
+)

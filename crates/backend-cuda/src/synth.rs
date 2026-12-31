@@ -113,7 +113,7 @@ pub fn serves_region(
                 } else if input.one {
                     In::One(input.dtype)
                 } else if input.shared {
-                    In::Shared(input.dtype)
+                    In::shared(input.dtype, input.every)
                 } else if input.each || is_by {
                     In::Each(input.dtype)
                 } else {
@@ -456,8 +456,8 @@ pub(crate) fn forms(
                 In::Gathered(dtype)
             } else if one(decl) {
                 In::One(dtype)
-            } else if shared(decl) {
-                In::Shared(dtype)
+            } else if let Some(n) = shared(decl) {
+                In::shared(dtype, n)
             } else if each(decl) || is_by {
                 In::Each(dtype)
             } else {
@@ -493,20 +493,21 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
     })
 }
 
-/// Whether `decl` is one row every row reads: a 1D `[W]` or `[1, W]` weight
+/// The elements of `decl` where it is one row every row reads: a 1D `[W]` or `[1, W]` weight
 /// or constant-shape 1D intermediate (e.g. `weight.cast(dtype.f32)` in
 /// `layernorm` / `rmsnorm_gated`), or a `[G, D]` one read whole, its rows
 /// one after another (a grouped norm's gain; one a row picks by id is
 /// gathered, not shared).
-pub(crate) fn shared(decl: &ValueDecl) -> bool {
-    matches!(
-        &decl.ty,
-        Ty::Tensor { shape, .. }
-            if matches!(
-                shape.as_slice(),
-                [poem_ir::Dim::Const(_)] | [poem_ir::Dim::Const(_), poem_ir::Dim::Const(_)]
-            )
-    )
+pub(crate) fn shared(decl: &ValueDecl) -> Option<u32> {
+    let Ty::Tensor { shape, .. } = &decl.ty else {
+        return None;
+    };
+    let held = match shape.as_slice() {
+        [poem_ir::Dim::Const(w)] => Some(*w),
+        [poem_ir::Dim::Const(g), poem_ir::Dim::Const(w)] => g.checked_mul(*w),
+        _ => None,
+    };
+    held.and_then(|n| u32::try_from(n).ok())
 }
 
 /// Whether `decl` is one element every row reads: a `[1]` weight or
@@ -600,10 +601,9 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![site(0, 0, 2), site(1, 1, 3)],
-            cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: vec![],
         };

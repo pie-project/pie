@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -6,36 +7,24 @@ namespace pie::attn {
 
 // A row's key and value landed at its explicit page and offset, as bf16 or,
 // into an e4m3 pool, rounded to e4m3 (saturating, under a unit scale).
-template <bool HND_LAYOUT, class KV = bf16>
-__global__ void kv_append_explicit(
-    const bf16* __restrict__ k_curr,
-    const bf16* __restrict__ v_curr,
-    KV* __restrict__ k_pages,
-    KV* __restrict__ v_pages,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int B,
-    int page_size,
-    int h_kv,
-    int d,
-    long long k_stride_page,
-    long long v_stride_page,
-    const u32* __restrict__ win)
-{
+template <bool HND_LAYOUT, class KV>
+__device__ __forceinline__ void kv_append_explicit_rows(
+    Live live, const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+    KV* __restrict__ k_pages, KV* __restrict__ v_pages, const u32* __restrict__ w_page,
+    const u32* __restrict__ w_off, const u8* __restrict__ row_valid, int B, int page_size, int h_kv,
+    int d, long long k_stride_page, long long v_stride_page) {
     const int b = blockIdx.x;
     if (b >= B) return;
 
-    if (win != nullptr && b >= static_cast<int>(win[0])) return;
+    if (live.past(b)) return;
 
-    const int b_row = win != nullptr ? b + static_cast<int>(win[1]) : b;
-    if (row_valid != nullptr && row_valid[b_row] == 0) return;
-    const int actual_page = static_cast<int>(w_page[b_row]);
-    const int offset_in_page = static_cast<int>(w_off[b_row]);
+    if (row_valid != nullptr && row_valid[b] == 0) return;
+    const int actual_page = static_cast<int>(w_page[b]);
+    const int offset_in_page = static_cast<int>(w_off[b]);
     if (offset_in_page < 0 || offset_in_page >= page_size) return;
 
     const long long row = static_cast<long long>(h_kv) * d;
-    const long long src = static_cast<long long>(b_row) * row;
+    const long long src = static_cast<long long>(b) * row;
     // The row within its page; each plane steps to the page by its own stride.
     const long long k_page = static_cast<long long>(actual_page) * k_stride_page;
     const long long v_page = static_cast<long long>(actual_page) * v_stride_page;
@@ -58,33 +47,35 @@ __global__ void kv_append_explicit(
     }
 }
 
-__global__ void kv_append_fp8_per_tensor(
-    const bf16* __restrict__ k_curr,
-    const bf16* __restrict__ v_curr,
-    __nv_fp8_storage_t*  __restrict__ k_pages,
-    __nv_fp8_storage_t*  __restrict__ v_pages,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int page_size,
-    int h_kv,
-    int d,
-    __nv_fp8_interpretation_t fp8_kind,
-    const u32* __restrict__ win)
-{
+template <bool HND_LAYOUT, class KV = bf16>
+__global__ void kv_append_explicit(
+        const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr, KV* __restrict__ k_pages,
+        KV* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, int B, int page_size, int h_kv, int d,
+        long long k_stride_page, long long v_stride_page, FireWindow win) {
+    windowed<&kv_append_explicit_rows<HND_LAYOUT, KV>>(
+        win, by_rows(k_curr, 1ull * h_kv * d), by_rows(v_curr, 1ull * h_kv * d), k_pages, v_pages,
+        by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), B, page_size, h_kv, d,
+        k_stride_page, v_stride_page);
+}
+
+__device__ __forceinline__ void kv_append_fp8_per_tensor_rows(
+    Live live, const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+    __nv_fp8_storage_t* __restrict__ k_pages, __nv_fp8_storage_t* __restrict__ v_pages,
+    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
+    int page_size, int h_kv, int d, __nv_fp8_interpretation_t fp8_kind) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (row_valid != nullptr && row_valid[t_row] == 0) return;
+    if (row_valid != nullptr && row_valid[t] == 0) return;
 
-    const int actual_page = static_cast<int>(w_page[t_row]);
-    const int offset_in_page = static_cast<int>(w_off[t_row]);
+    const int actual_page = static_cast<int>(w_page[t]);
+    const int offset_in_page = static_cast<int>(w_off[t]);
     if (offset_in_page < 0 || offset_in_page >= page_size) return;
 
     const long long row = h_kv * d;
-    const long long src = static_cast<long long>(t_row) * row;
+    const long long src = static_cast<long long>(t) * row;
     const long long dst =
         ((static_cast<long long>(actual_page) * page_size) + offset_in_page) * row;
 
@@ -96,31 +87,31 @@ __global__ void kv_append_fp8_per_tensor(
     }
 }
 
+__global__ void kv_append_fp8_per_tensor(
+        const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+        __nv_fp8_storage_t* __restrict__ k_pages, __nv_fp8_storage_t* __restrict__ v_pages,
+        const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, int page_size, int h_kv, int d,
+        __nv_fp8_interpretation_t fp8_kind, FireWindow win) {
+    windowed<&kv_append_fp8_per_tensor_rows>(
+        win, by_rows(k_curr, 1ull * h_kv * d), by_rows(v_curr, 1ull * h_kv * d), k_pages, v_pages,
+        by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), page_size, h_kv, d, fp8_kind);
+}
+
 template <bool UseFp8>
-__global__ void kv_append_per_token_head(
-    const bf16* __restrict__ k_curr,
-    const bf16* __restrict__ v_curr,
-    void*                __restrict__ k_pages_raw,
-    void*                __restrict__ v_pages_raw,
-    float*               __restrict__ k_scales,
-    float*               __restrict__ v_scales,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int page_size,
-    int h_kv,
-    int d,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void kv_append_per_token_head_rows(
+    Live live, const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+    void* __restrict__ k_pages_raw, void* __restrict__ v_pages_raw, float* __restrict__ k_scales,
+    float* __restrict__ v_scales, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+    const u8* __restrict__ row_valid, int page_size, int h_kv, int d) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (row_valid != nullptr && row_valid[t_row] == 0) return;
+    if (row_valid != nullptr && row_valid[t] == 0) return;
 
-    const int actual_page = static_cast<int>(w_page[t_row]);
-    const int offset_in_page = static_cast<int>(w_off[t_row]);
+    const int actual_page = static_cast<int>(w_page[t]);
+    const int offset_in_page = static_cast<int>(w_off[t]);
     if (offset_in_page < 0 || offset_in_page >= page_size) return;
     const int h = blockIdx.y;
     const int tid = threadIdx.x;
@@ -129,7 +120,7 @@ __global__ void kv_append_per_token_head(
     float* v_warp = shmem + blockDim.x / 32;
 
     const long long src_base =
-        (static_cast<long long>(t_row) * h_kv + h) * d;
+        (static_cast<long long>(t) * h_kv + h) * d;
     float k_abs = 0.f;
     float v_abs = 0.f;
     for (int j = tid; j < d; j += blockDim.x) {
@@ -205,6 +196,19 @@ __global__ void kv_append_per_token_head(
     }
 }
 
+template <bool UseFp8>
+__global__ void kv_append_per_token_head(
+        const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+        void* __restrict__ k_pages_raw, void* __restrict__ v_pages_raw,
+        float* __restrict__ k_scales, float* __restrict__ v_scales, const u32* __restrict__ w_page,
+        const u32* __restrict__ w_off, const u8* __restrict__ row_valid, int page_size, int h_kv,
+        int d, FireWindow win) {
+    windowed<&kv_append_per_token_head_rows<UseFp8>>(
+        win, by_rows(k_curr, 1ull * h_kv * d), by_rows(v_curr, 1ull * h_kv * d), k_pages_raw,
+        v_pages_raw, k_scales, v_scales, by_rows(w_page, 1), by_rows(w_off, 1),
+        by_rows(row_valid, 1), page_size, h_kv, d);
+}
+
 __device__ __forceinline__ u8 quant_fp4_e2m1(float x) {
     const bool neg = x < 0.f;
     float ax = fabsf(x);
@@ -221,31 +225,19 @@ __device__ __forceinline__ u8 quant_fp4_e2m1(float x) {
     return static_cast<u8>((neg ? 0x8 : 0) | best);
 }
 
-__global__ void kv_append_fp4_block(
-    const bf16* __restrict__ k_curr,
-    const bf16* __restrict__ v_curr,
-    u8*        __restrict__ k_pages,
-    u8*        __restrict__ v_pages,
-    float*               __restrict__ k_scales,
-    float*               __restrict__ v_scales,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int page_size,
-    int h_kv,
-    int d,
-    int block_size,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void kv_append_fp4_block_rows(
+    Live live, const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr,
+    u8* __restrict__ k_pages, u8* __restrict__ v_pages, float* __restrict__ k_scales,
+    float* __restrict__ v_scales, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+    const u8* __restrict__ row_valid, int page_size, int h_kv, int d, int block_size) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (row_valid != nullptr && row_valid[t_row] == 0) return;
+    if (row_valid != nullptr && row_valid[t] == 0) return;
 
-    const int actual_page = static_cast<int>(w_page[t_row]);
-    const int offset_in_page = static_cast<int>(w_off[t_row]);
+    const int actual_page = static_cast<int>(w_page[t]);
+    const int offset_in_page = static_cast<int>(w_off[t]);
     if (offset_in_page < 0 || offset_in_page >= page_size) return;
     const int h = blockIdx.y;
     const int b = blockIdx.z;
@@ -260,7 +252,7 @@ __global__ void kv_append_fp4_block(
     __syncthreads();
 
     const long long src_base =
-        (static_cast<long long>(t_row) * h_kv + h) * d;
+        (static_cast<long long>(t) * h_kv + h) * d;
     float k_abs = 0.f;
     float v_abs = 0.f;
     for (int j = start + tid; j < end; j += blockDim.x) {
@@ -315,6 +307,18 @@ __global__ void kv_append_fp4_block(
         k_pages[packed_base + byte_j] = static_cast<u8>(k0 | (k1 << 4));
         v_pages[packed_base + byte_j] = static_cast<u8>(v0 | (v1 << 4));
     }
+}
+
+__global__ void kv_append_fp4_block(
+        const bf16* __restrict__ k_curr, const bf16* __restrict__ v_curr, u8* __restrict__ k_pages,
+        u8* __restrict__ v_pages, float* __restrict__ k_scales, float* __restrict__ v_scales,
+        const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+        const u8* __restrict__ row_valid, int page_size, int h_kv, int d, int block_size,
+        FireWindow win) {
+    windowed<&kv_append_fp4_block_rows>(
+        win, by_rows(k_curr, 1ull * h_kv * d), by_rows(v_curr, 1ull * h_kv * d), k_pages, v_pages,
+        k_scales, v_scales, by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), page_size,
+        h_kv, d, block_size);
 }
 
 }

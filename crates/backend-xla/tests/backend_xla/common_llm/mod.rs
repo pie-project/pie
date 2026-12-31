@@ -258,7 +258,16 @@ impl Model {
             (Some(l), None) => format!("{name}-l{l}"),
             (None, _) => name.to_string(),
         };
+        // (`CORRECTED`: the rank of a place at each attention's output)
+        let corrected = knob("CORRECTED", 0);
         let trace = match poem_compiler::testing::mixed(&cut) {
+            _ if corrected > 0 => {
+                (poem_compiler::catalog::deployment(&format!("{model_id}-{deploy}")))
+                    .expect("the catalog's")
+                    .with_places([("attn.o", corrected)], Platform::Xla)
+                    .expect("a place a layer")
+                    .trace(Platform::Xla)
+            }
             Some(mixed) => mixed.trace(Platform::Xla),
             None => poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)
                 .unwrap_or_else(|why| panic!("`{name}` traces: {}", why.0)),
@@ -347,7 +356,6 @@ impl Model {
                     max_lanes: knob("LANES", 8),
                     max_tokens: knob("TOKENS", 128),
                     buckets: Vec::new(),
-                    max_adapters: 0,
                     page_size: PAGE,
                     max_context: context,
                     context_from: Default::default(),
@@ -386,13 +394,16 @@ impl Model {
     pub fn fire(&mut self, lanes: Vec<Lane>) -> Vec<Vec<f32>> {
         let mut ticket = self
             .engine
-            .submit(&FrameSubmission::of(Step {
-                lanes,
-                attachments: Vec::new(),
-                media: Vec::new(),
-                voxels: Vec::new(),
-                shape: None,
-            }))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                Step {
+                    lanes,
+                    attachments: Vec::new(),
+                    media: Vec::new(),
+                    voxels: Vec::new(),
+                    shape: None,
+                },
+            ))
             .expect("the frame fires");
         self.engine
             .settle_frame(&mut ticket)

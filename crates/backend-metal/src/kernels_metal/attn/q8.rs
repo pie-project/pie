@@ -37,7 +37,8 @@ pub(super) fn mpp_fits(
     lse: bool,
     rows: SdpaMppRows,
 ) -> bool {
-    front.causal()
+    // (rows that read past their own key too: the register-fed kernel's)
+    (front.causal() || rows.register)
         && (!lse || dim == 64)
         && q.rows >= rows.from
         && (mpp_serves(dim, pool.page_size) || register_only(dim, pool.page_size, rows.register))
@@ -74,7 +75,7 @@ pub(super) fn attention(
     } = rows;
     let wide = !q8 && register_only(dim, pool.page_size, register);
     let mpp = allow_mpp
-        && front.causal()
+        && (front.causal() || (register && !q8))
         && (lse.is_none() || (dim == 64 && !q8))
         // A q8 pool's kernels read 32-token pages; a bf16 pool's, 32 or 16.
         && (pool.page_size == 32 || (!q8 && mpp_serves(dim, pool.page_size)) || wide)

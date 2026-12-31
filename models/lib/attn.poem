@@ -1,9 +1,15 @@
 # Attention primitives shared across decoder families:
-# paged attention (`attend`, `attend_mla`, `merge_lse`, `logit_softcap`),
+# paged attention (`attend`, `attend_latent`, `merge_lse`, `logit_softcap`),
 # an encoder-decoder's memory held in its decoder's kv (`memory_rows`,
 # `token_positions`, `attend_tokens`, `attend_memory`)
 # and MLA/indexer helpers (`mla_latents`, `mla_latents_rope`,
 # `index_layernorm_rope`, `index_rope`).
+#
+# An attention no state keeps rows for is `ops.attention(q, k, v, ...)`: each
+# row reads its request's rows of `k`. `within = "stream"` where a request
+# brings several streams that do not read one another (each frame of a scene,
+# a prompt beside its picture in a text encoder); `within = "run"`, a
+# picture's tiles together.
 
 load("//lib/norm.poem", "layernorm", "rmsnorm")
 
@@ -24,8 +30,8 @@ def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     w1, w2 = ((lse1 - mx) * ln2).exp(), ((lse2 - mx) * ln2).exp()
     total = w1 + w2
     inv = total.recip()
-    merged = a * (w1 * inv) + b * (w2 * inv)
-    o = f2.select(f1.select(merged, b), a).cast(o1.dtype)
+    merged = a * (w1 * inv).spread(head_dim) + b * (w2 * inv).spread(head_dim)
+    o = f2.spread(head_dim).select(f1.spread(head_dim).select(merged, b), a).cast(o1.dtype)
     lm = mx + total.log() * fill_like(lse1, _LOG2_E)
     lse = f2.select(f1.select(lm, lse2), lse1)
     return (o, lse)
@@ -36,7 +42,7 @@ def sink(o, lse, sink_w, head_dim):
     finite = lse.abs().lt(big)
     diff = lse * fill_like(lse, _LN_2) - sink_w
     r = finite.select(diff.sigmoid(), fill_like(lse, 1.0))
-    return (o.cast(dtype.f32) * r).cast(o.dtype)
+    return (o.cast(dtype.f32) * r.spread(head_dim)).cast(o.dtype)
 
 def logit_softcap(x, cap):
     """Softcaps logits via `cap * tanh(x / cap)`."""
@@ -122,29 +128,18 @@ def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
     normed = layernorm(k, norm, bias, eps)
     return index_rope(normed, positions, 1, k.width, rope_dim, theta)
 
-def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head, ceiling = None):
-    use_lse = sinks != None and selection == None
-    res = ops.attn.paged(
-        q, p, pages, window, head_dim, kv_heads, sm_scale,
-        lse = use_lse,
-        mask = mask,
-        causal = causal,
-        ceiling = ceiling,
-        selection = selection,
-        ratio = ratio if selection != None else None,
-        per_head = per_head and selection != None,
-    )
-    if use_lse:
-        o, lse = res
-        return sink(o, lse, sinks, head_dim)
-    return res
+def _sunk(q, k, v, head_dim, sm_scale, sinks, **reads):
+    """An attention over kept rows, its output rescaled by its sinks where it
+    has them; one over a selection's has none."""
+    if sinks == None or reads.get("selection") != None:
+        return ops.attention(q, k, v, head_dim, sm_scale, **reads)
+    o, lse = ops.attention(q, k, v, head_dim, sm_scale, lse = True, **reads)
+    return sink(o, lse, sinks, head_dim)
 
 def attend(
         q,
-        inputs,
-        kv,
-        q_heads,
-        kv_heads,
+        k,
+        v,
         head_dim,
         sm_scale,
         window = None,
@@ -156,101 +151,91 @@ def attend(
         per_head = False,
         scores = False,
         pictures = False):
-    """Unified paged attention with optional non-causal arm, sinks, selection, and score capture.
-    With `pictures`, a picture's rows read one another both ways: each row on
-    to its picture's last (`inputs.picture_ends()`), its window still behind it."""
-    if pictures and (causal != None or selection != None):
-        fail("attend: a picture's rows read on to its last among causal rows, unselected")
+    """Attention over a state's kept rows `k` and `v`, each row's own request's:
+    causal, within the last `window` rows where given. (An attention over
+    rows no state keeps is `ops.attention`'s, which says by `within` whose.)
+
+    `causal`: a fact; the rows it does not hold for read every row their
+    sequence keeps, ahead of them too.
+    `sinks`: a learned logit a head for reading nothing.
+    `mask`: the rows also obey the mask a request may state of its own
+    (a padded prompt's, a tree of drafts'); without it none is read.
+    `selection`: the rows read only the key blocks an indexer picked, each
+    `ratio` keys long; `per_head`, one pick a kv head, else one for all.
+    `scores`: what the rows attend to is kept for a request that asks.
+    `pictures`: a picture's rows read one another both ways: each row on to
+    its picture's last, its window still behind it (with `causal`, the rows
+    it holds for)."""
+    if pictures and selection != None:
+        fail("attend: a picture's rows read on to its last unselected")
+    if causal != None and selection != None:
+        fail("attend: a selection is picked for causal rows; the rows `causal` does not hold for read every row")
+    if selection == None and (ratio != None or per_head):
+        fail("attend: `ratio` and `per_head` say how a `selection` picks, and none is given")
     if selection != None and sinks != None:
         fail("attend: attends a selection without sinks; no kernel folds both")
     if selection != None and ratio == None:
         fail("attend: `selection` requires `ratio`")
-    pages = inputs.kv(kv)
-    wide = (~causal) if causal != None else None
-    arms = []
-    if wide != None:
-        q_arms, q_rest = q.partition([wide])
-        q_wide = q_arms[0]
-        in_arms, in_rest = inputs.partition([wide])
-        in_wide = in_arms[0]
-        if q_wide.possible():
-            p = ops.attn.plan(in_wide, q_heads, kv_heads, head_dim, window)
-            arms.append(_paged_sunk(q_wide, p, pages, window, head_dim, kv_heads, sm_scale, sinks, None, False, None, None, False))
-        masks = inputs.whole_mask() if mask else None
-        if q_rest.possible():
-            p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
-            sel = selection.partition([wide])[1] if selection != None else None
-            arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, sel, ratio, per_head))
-    elif pictures:
+    chosen = {} if selection == None else {"selection": selection, "ratio": ratio, "per_head": per_head}
+    arms, rest = [], q
+    if causal != None:
+        (wide,), rest = q.partition([~causal])
+        if wide.possible():
+            arms.append(_sunk(wide, k, v, head_dim, sm_scale, sinks, window = window, mask = mask, causal = False))
+    if pictures and rest.possible():
         # Only a lane with a picture reads its ceilings: text lanes keep their kernels.
-        masks = inputs.whole_mask() if mask else None
-        q_arms, q_rest = q.partition([fact.media])
-        in_arms, in_rest = inputs.partition([fact.media])
-        if q_arms[0].possible():
-            p = ops.attn.plan(in_arms[0], q_heads, kv_heads, head_dim, window)
-            arms.append(_paged_sunk(q_arms[0], p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, None, None, False, in_arms[0].picture_ends()))
-        if q_rest.possible():
-            p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
-            arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, None, None, False))
-    else:
-        masks = inputs.whole_mask() if mask else None
-        if q.possible():
-            p = ops.attn.plan(inputs, q_heads, kv_heads, head_dim, window)
-            arms.append(_paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, selection, ratio, per_head))
+        (seen,), rest = rest.partition([fact.media])
+        if seen.possible():
+            arms.append(_sunk(seen, k, v, head_dim, sm_scale, sinks, window = window, mask = mask, pictures = True))
+    if rest.possible():
+        arms.append(_sunk(rest, k, v, head_dim, sm_scale, sinks, window = window, mask = mask, **chosen))
     o = arms[0] if len(arms) == 1 else merge(arms)
     if scores:
-        ops.attn.capture_scores(q, inputs, kv, q_heads, kv_heads, head_dim, sm_scale, 32)
+        ops.attn.capture(q, k, head_dim, sm_scale, 32)
     return o
 
 def memory_rows(arm):
     """`(first, last)` of an encoder-decoder's token rows, given a lane: the
     lane's first token slot past its memory (its memory's rows) and the
     memory's last slot. A lane's kv holds its memory's keys and values at
-    slots `0..first` (its `memory` stream's pass, `ops.attn.kv_append` of its
+    slots `0..first` (its `memory` stream's pass, `append` of its
     cross projections), and its tokens' own after them."""
-    return (arm.input("memory_rows", dtype.i32, "row", 1), arm.input("memory_last", dtype.i32, "row", 1))
+    return (arm.input("memory_rows", "row", 1, dtype.i32), arm.input("memory_last", "row", 1, dtype.i32, behind = True))
 
 def token_positions(arm, first):
     """A token row's own count, for a learned position table: its position
     (its kv slot, past the memory's `first` rows) less `first`."""
     return (arm.positions().cast(dtype.f32) - first.cast(dtype.f32)).cast(dtype.i32)
 
-def attend_tokens(q, p, pages, heads, head_dim, sm_scale, first, mask = None):
-    """A token row's self-attention over the lane's tokens alone, by the plan
-    `p` over `pages`: its kv's slots from `first` (past the memory) to its
-    own."""
-    return ops.attn.paged(q, p, pages, None, head_dim, heads, sm_scale, mask = mask, floor = first)
+def attend_tokens(q, k, v, head_dim, sm_scale, first):
+    """A token row's self-attention over the lane's tokens alone: the kept
+    rows from slot `first` (past the memory) to its own."""
+    return ops.attention(q, k, v, head_dim, sm_scale, mask = True, floor = first)
 
-def attend_memory(q, p, pages, heads, head_dim, sm_scale, first, last):
-    """A token row's cross-attention over the lane's memory, by the plan `p`
-    over `pages`: its kv's slots from 0 to `last`, the memory's last."""
-    return ops.attn.paged(q, p, pages, None, head_dim, heads, sm_scale, floor = ops.elemwise.sub(first, first), ceiling = last)
+def attend_memory(q, k, v, head_dim, sm_scale, first, last):
+    """A token row's cross-attention over the lane's memory: the kept rows
+    from slot 0 to `last`, the memory's last."""
+    return ops.attention(q, k, v, head_dim, sm_scale, floor = ops.elemwise.sub(first, first), ceiling = last)
 
-def attend_mla(
+def attend_latent(q, q_pe, kv, heads, kv_lora_rank, sm_scale, window = None, selection = None, sinks = None):
+    """Latent attention over the rows the state `kv` keeps: those a
+    `selection` picked, or the last `window`, or all; with its sinks."""
+    if selection != None and window != None:
+        fail("attend_latent: reads what a selection picked or a window, not both")
+    if selection == None and window == None and sinks != None:
+        fail("attend_latent: sinks require a selection or a window")
+    scored = ops.attn.latent_attention(
         q,
         q_pe,
-        inputs,
         kv,
         heads,
         kv_lora_rank,
         sm_scale,
-        window = None,
-        selection = None,
-        sinks = None,
-        prefill_only = False):
-    """Unified absorbed MLA paged attention (backend/regime chooses decode vs. prefill)."""
-    pages = inputs.kv(kv)
-    if selection == None and window == None and sinks != None:
-        fail("attend_mla: sinks require a selection or a window")
-    eff_window = None if selection != None else window
-    p = ops.attn.mla_plan(inputs, heads, kv_lora_rank)
-    res = ops.attn.mla_paged(
-        q, p, q_pe, pages, heads, kv_lora_rank, sm_scale,
-        window = eff_window,
+        window = window,
         lse = sinks != None,
         selection = selection,
     )
-    if sinks != None:
-        scored, lse = res
-        return sink(scored, lse, sinks, kv_lora_rank)
-    return res
+    if sinks == None:
+        return scored
+    o, lse = scored
+    return sink(o, lse, sinks, kv_lora_rank)

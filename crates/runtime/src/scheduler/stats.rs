@@ -138,9 +138,7 @@ pub struct QuorumStats {
     pub frames_past_waiting_lane: u64,
     pub device_idle_us: u64,
     pub device_idle_gaps: u64,
-    pub idle_break_control: u64,
     pub idle_break_depth: u64,
-    pub idle_park_control_us: u64,
     pub idle_park_other_us: u64,
     pub accept_us: u64,
     pub accept_calls: u64,
@@ -212,9 +210,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
     let mut q_frames_past_waiting_lane = 0u64;
     let mut q_device_idle_us = 0u64;
     let mut q_device_idle_gaps = 0u64;
-    let mut q_idle_break_control = 0u64;
     let mut q_idle_break_depth = 0u64;
-    let mut q_idle_park_control_us = 0u64;
     let mut q_idle_park_other_us = 0u64;
     let mut q_accept_us = 0u64;
     let mut q_accept_calls = 0u64;
@@ -260,9 +256,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
         q_frames_past_waiting_lane += f.quorum.frames_past_waiting_lane.load(Relaxed);
         q_device_idle_us += f.quorum.device_idle_us.load(Relaxed);
         q_device_idle_gaps += f.quorum.device_idle_gaps.load(Relaxed);
-        q_idle_break_control += f.quorum.idle_break_control.load(Relaxed);
         q_idle_break_depth += f.quorum.idle_break_depth.load(Relaxed);
-        q_idle_park_control_us += f.quorum.idle_park_control_us.load(Relaxed);
         q_idle_park_other_us += f.quorum.idle_park_other_us.load(Relaxed);
         q_accept_us += f.quorum.accept_us.load(Relaxed);
         q_accept_calls += f.quorum.accept_calls.load(Relaxed);
@@ -340,9 +334,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
                 frames_past_waiting_lane: q_frames_past_waiting_lane,
                 device_idle_us: q_device_idle_us,
                 device_idle_gaps: q_device_idle_gaps,
-                idle_break_control: q_idle_break_control,
                 idle_break_depth: q_idle_break_depth,
-                idle_park_control_us: q_idle_park_control_us,
                 idle_park_other_us: q_idle_park_other_us,
                 accept_us: q_accept_us,
                 accept_calls: q_accept_calls,

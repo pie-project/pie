@@ -3,8 +3,9 @@
 //! (`spirv`, backend-vulkan's) and WGSL (`wgsl`, backend-wgpu's, with
 //! `PIE_WGSL` defined). An instantiation naming `PIE_TARGET=spirv` (or
 //! `wgsl`) is built for that target alone. `PIE_TIER=<tier>` builds it at an
-//! architecture tier (`subgroup`, `fp16`, `coopmat`; `baseline` without
-//! one), defining `PIE_SUBGROUP`, `PIE_FP16` or `PIE_COOPMAT`: one name may
+//! architecture tier (`subgroup`, `fp16`, `coopmat`, `bf16matrix`; `baseline` without
+//! one), defining `PIE_SUBGROUP`, `PIE_FP16`, `PIE_COOPMAT` or
+//! `PIE_BF16_MATRIX`: one name may
 //! be instantiated once a tier, and a tier never shows in a name. The tables
 //! land in OUT_DIR as `census.rs`, `spirv.rs` and `wgsl.rs`, keyed by
 //! `name` at the baseline and `name.tier` above it; a target not asked for
@@ -29,10 +30,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The architecture tiers above the baseline, and the define each sets.
-const TIERS: [(&str, &str); 3] = [
+const TIERS: [(&str, &str); 4] = [
     ("subgroup", "PIE_SUBGROUP"),
     ("fp16", "PIE_FP16"),
     ("coopmat", "PIE_COOPMAT"),
+    ("bf16matrix", "PIE_BF16_MATRIX"),
 ];
 
 #[derive(Clone)]
@@ -93,13 +95,17 @@ impl Target {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../kernels/vulkan");
-    println!("cargo:rerun-if-changed=../../kernels/wgpu");
     println!("cargo:rerun-if-env-changed=PIE_SLANGC");
 
     let root = manifest_dir();
     let vulkan_kernels = root.join("../../kernels/vulkan");
     let wgpu_kernels = root.join("../../kernels/wgpu");
+    // Absolute, through the package's root: a relative path is the same in
+    // every checkout, and one's kernels would stand for another's in a target
+    // directory they share.
+    for kernels in [&vulkan_kernels, &wgpu_kernels] {
+        println!("cargo:rerun-if-changed={}", kernels.display());
+    }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let vulkan_variants = collect(&vulkan_kernels);
     let wgpu_variants = collect(&wgpu_kernels);
@@ -166,6 +172,7 @@ fn main() {
             Vec::new()
         };
         emit_table(&out, table, ty, target, &rows);
+        emit_elements(&out, table, target, &rows);
         if let Target::Wgsl = target {
             let own_max = rows
                 .iter()
@@ -271,6 +278,7 @@ fn compile(
             .expect("collect checks the tier");
         cmd.arg(format!("-D{define}=1"));
     }
+    cmd.arg("-reflection-json").arg(dst.with_extension("json"));
     cmd.arg("-o").arg(&dst).arg(&src);
     let output = cmd.output().map_err(|e| {
         format!(
@@ -330,6 +338,100 @@ fn emit_table(
     }
     text.push_str("];\n");
     std::fs::write(out.join(table), text).expect("OUT_DIR is writable");
+}
+
+/// Each instantiation's storage bindings by number, its name and the element
+/// the module reads there, appended to its target's table: `Any` where it
+/// reads none, or words of any (`[Words]`; `prim/params.slang`'s marks).
+fn emit_elements(out: &Path, table: &str, target: Target, rows: &[(String, String, PathBuf)]) {
+    let konst = table.trim_end_matches(".rs").to_uppercase();
+    let mut text = format!(
+        "/// Every compiled instantiation's storage bindings in {}, by key.\n\
+         pub static {konst}_ELEMENTS: &[(&str, &[(&str, super::Element)])] = &[\n",
+        target.slang()
+    );
+    for (key, _, path) in rows {
+        text.push_str(&format!("    ({key:?}, &["));
+        for (name, element) in elements(&path.with_extension("json")) {
+            text.push_str(&format!("({name:?}, super::Element::{element}), "));
+        }
+        text.push_str("]),\n");
+    }
+    text.push_str(&format!(
+        "];\n/// The fewest lanes a subgroup may hold for each instantiation that states them.\n\
+         pub static {konst}_LANES: &[(&str, u32)] = &[\n"
+    ));
+    for (key, _, path) in rows {
+        if let Some(least) = lanes(&path.with_extension("json")) {
+            text.push_str(&format!("    ({key:?}, {least}),\n"));
+        }
+    }
+    text.push_str("];\n");
+    let mut table = std::fs::OpenOptions::new()
+        .append(true)
+        .open(out.join(table))
+        .expect("emit_table wrote it");
+    std::io::Write::write_all(&mut table, text.as_bytes()).expect("OUT_DIR is writable");
+}
+
+/// The lanes the entry slangc reflected at `path` asks of a subgroup
+/// (`[Lanes]`, `prim/params.slang`), where it states them.
+fn lanes(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).expect("slangc wrote it");
+    let module: serde_json::Value = serde_json::from_str(&text).expect("slangc writes JSON");
+    let marks = module["entryPoints"][0]["userAttribs"].as_array()?;
+    let mark = marks.iter().find(|held| held["name"] == "Lanes")?;
+    Some(
+        mark["arguments"][0]
+            .as_u64()
+            .expect("`[Lanes]` states a count"),
+    )
+}
+
+/// The storage bindings slangc's reflection at `path` states, by number.
+fn elements(path: &Path) -> Vec<(String, &'static str)> {
+    let text = std::fs::read_to_string(path).expect("slangc wrote it");
+    let module: serde_json::Value = serde_json::from_str(&text).expect("slangc writes JSON");
+    let list = |of: &serde_json::Value| of.as_array().cloned().unwrap_or_default();
+    let at = |of: &serde_json::Value| {
+        (of["binding"]["kind"] == "descriptorTableSlot")
+            .then(|| of["binding"]["index"].as_u64())
+            .flatten()
+            .map(|at| at as usize)
+    };
+    let read: Vec<usize> = (list(&module["entryPoints"][0]["bindings"]).iter())
+        .filter(|bound| bound["binding"]["used"] == 1)
+        .filter_map(at)
+        .collect();
+    let mut held: Vec<(String, &'static str)> = Vec::new();
+    for bound in list(&module["parameters"]) {
+        let (Some(at), "structuredBuffer") = (
+            at(&bound),
+            bound["type"]["baseShape"].as_str().unwrap_or(""),
+        ) else {
+            continue;
+        };
+        let name = bound["name"].as_str().expect("a binding is named");
+        let of = &bound["type"]["resultType"];
+        let scalar = (of["scalarType"].as_str())
+            .or_else(|| of["elementType"]["scalarType"].as_str())
+            .unwrap_or_else(|| panic!("{}: `{name}` holds no scalars", path.display()));
+        let marks = list(&bound["userAttribs"]);
+        let marked = |mark: &str| marks.iter().any(|held| held["name"] == mark);
+        let element = match scalar {
+            _ if marked("Words") || !read.contains(&at) => "Any",
+            _ if marked("Floats") => "Float",
+            "float32" => "Float",
+            "int32" => "Int",
+            "uint32" | "uint16" | "uint8" | "bfloat16" => "Uint",
+            _ => panic!("{}: `{name}` holds {scalar}", path.display()),
+        };
+        if held.len() <= at {
+            held.resize(at + 1, (String::new(), "Any"));
+        }
+        held[at] = (name.to_string(), element);
+    }
+    held
 }
 
 fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
@@ -414,7 +516,7 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
             if let Some(t) = &tier {
                 assert!(
                     TIERS.iter().any(|(name, _)| name == t),
-                    "{at}: `PIE_TIER={t}` names no tier (subgroup, fp16, coopmat)"
+                    "{at}: `PIE_TIER={t}` names no tier (subgroup, fp16, coopmat, bf16matrix)"
                 );
             }
             for (key, _) in &defines {

@@ -304,16 +304,8 @@ impl Session {
                         serde_json::Value::from(inf.fire.quorum.device_idle_gaps),
                     );
                     stats.insert(
-                        format!("{}.fire.quorum.idle_break_control", model_name),
-                        serde_json::Value::from(inf.fire.quorum.idle_break_control),
-                    );
-                    stats.insert(
                         format!("{}.fire.quorum.idle_break_depth", model_name),
                         serde_json::Value::from(inf.fire.quorum.idle_break_depth),
-                    );
-                    stats.insert(
-                        format!("{}.fire.quorum.idle_park_control_us", model_name),
-                        serde_json::Value::from(inf.fire.quorum.idle_park_control_us),
                     );
                     stats.insert(
                         format!("{}.fire.quorum.idle_park_other_us", model_name),
@@ -1127,26 +1119,22 @@ enum Unended {
 /// follows the code, in one error shape whatever API the route speaks
 /// (the handler knows none): the request's own (`never_fits`,
 /// `context_length_exceeded`, `invalid_request`) a 400 naming its code, the
-/// planner's shortage (`admission_refused`, `tiers_full`, `starved`) a 503,
+/// planner's shortage (`admission_refused`, `tiers_full`, `starved`) and the
+/// device's own failure (`device_lost`) a 503,
 /// what this load serves none of (`unserved`) a 501.
 /// Its counterpart on a driver's side, for the same codes, is
 /// `drivers/compat/src/error.rs`. What else the process ended by (a guest's
 /// trap, which can name the paths of its build) goes to the log alone, and
 /// the client is told the driver ended without a response.
 fn unended(headed: bool, ended: Option<Result<String, String>>) -> Unended {
-    use crate::planner::{ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, STARVED, TIERS_FULL};
+    use crate::planner::{CONTEXT_EXCEEDED, NEVER_FITS};
     const BARE: &str = "the driver ended without a response";
     const OWN: [&str; 3] = [NEVER_FITS, CONTEXT_EXCEEDED, ::engine::REQUEST_REFUSED];
-    const SHORT: [&str; 3] = [ADMISSION_REFUSED, TIERS_FULL, STARVED];
     let reason = match ended {
         Some(Err(reason)) => reason,
         _ => String::new(),
     };
-    let mut codes = OWN.into_iter().chain(SHORT).chain([::engine::UNSERVED]);
-    let coded = codes.find_map(|code| {
-        let marker = format!("[{code}] ");
-        (reason.find(&marker)).map(|at| (code, reason[at + marker.len()..].to_string()))
-    });
+    let coded = crate::planner::coded(&reason).map(|(code, said)| (code, said.to_string()));
     if coded.is_none() && !reason.is_empty() {
         tracing::warn!(%reason, "a served driver ended without a response");
     }
@@ -1320,6 +1308,15 @@ mod tests {
                 body: r#"{"error":{"message":"1 page","type":"overloaded_error","param":null,"code":null}}"#
                     .into(),
             }
+        );
+        let lost = ::engine::device_lost("lane 0 faulted: DeviceLost: its driver's words");
+        let Unended::Answer { status, body, .. } = unended(false, Some(Err(lost))) else {
+            panic!("no answer");
+        };
+        assert_eq!(status, 503);
+        assert!(
+            !body.contains("DeviceLost") && body.contains("may be sent again"),
+            "{body}"
         );
         let unserved = Some(Err(format!("[{}] no kernel", ::engine::UNSERVED)));
         let Unended::Answer { status, body, .. } = unended(false, unserved) else {

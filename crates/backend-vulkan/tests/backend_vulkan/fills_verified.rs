@@ -111,7 +111,7 @@ fn placed_experts(shell: &crate::backend::Shell) -> engine::chunk::WeightShape {
 }
 
 /// Fires a prompt of `rows` rows on both shells: the same answer.
-fn answer_alike(
+pub(crate) fn answer_alike(
     fixture: &crate::model_logits::Fixture,
     what: &str,
     rows: u32,

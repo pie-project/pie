@@ -88,7 +88,7 @@ pub use window::{Copies, Gathered, GatheredTable, Window, Windows};
 ///
 /// What `trace` asks that this backend does not serve, by name.
 pub fn admit(trace: poem_ir::Trace) -> Result<()> {
-    dispatch::admit(&poem_exec::metal::a16(trace))
+    dispatch::admit(&poem_exec::a16(trace))
 }
 
 /// The built-in kernel specs this backend implements (`kernels/metal/optim.star`).
@@ -97,7 +97,7 @@ pub fn specs() -> &'static [poem_ir::KernelSpec] {
     poem_compiler::kernels::builtin_specs("metal")
 }
 
-/// The compiled kernel catalog for Metal (built-ins + `$PIE_HOME/kernels/` overlay).
+/// The compiled kernel catalog for Metal (built-ins + `<kernels_dir>/` overlay).
 #[must_use]
 pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog("metal")

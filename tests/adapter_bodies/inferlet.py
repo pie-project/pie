@@ -34,12 +34,13 @@ async def read(pipe, sets, seqs, lora):
 
 
 async def main(inp):
-    layers, rank, hidden, scale = inp["layers"], inp["rank"], inp["hidden"], inp["scale"]
+    layers, rank, scale = inp["layers"], inp["rank"], inp["scale"]
+    wide, hidden = inp["wide"], inp["hidden"]
     lora = None
     if inp["adapter"]:
-        n = layers * rank * hidden
-        lora = (E.Channel.from_shaped([layers, rank, hidden], plane(n, 0, scale), E.dtype.f32),
-                E.Channel.from_shaped([layers, hidden, rank], plane(n, n, scale), E.dtype.f32))
+        a, b = layers * rank * wide, layers * hidden * rank
+        lora = (E.Channel.from_shaped([layers, rank, wide], plane(a, 0, scale), E.dtype.f32),
+                E.Channel.from_shaped([layers, hidden, rank], plane(b, a, scale), E.dtype.f32))
     pipe = E.Pipeline()
     sets = [E.WorkingSet() for _ in inp["prompts"]]
     toks, lps = [[] for _ in sets], [[] for _ in sets]

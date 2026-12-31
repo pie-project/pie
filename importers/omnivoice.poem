@@ -1,24 +1,74 @@
 # How a release of OmniVoice is read onto the program
 # `models/omnivoice.poem` makes: Hugging Face's `llm.` backbone,
-# `audio_embeddings` / `audio_heads`, and the audio tokenizer's `quantizer.`
-# and `acoustic_decoder.`. Each weight is read under its canonical name, the
+# `audio_embeddings` / `audio_heads`, and the audio tokenizer's `quantizer.`,
+# `acoustic_decoder.` and what hears a clip: `acoustic_encoder.`,
+# `semantic_model.` and `encoder_semantic.`. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("../models/omnivoice.poem", "config", "dac_up")
-load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("../models/omnivoice.poem", "HEARS", "dac_up")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor")
 load("./lib/vocoder.poem", "read_conv_transpose")
+load("./wav2vec2.poem", "read_hf")
 
 def read_b(b, proj, stem, part = None):
     read_tensor(b, proj.w, stem + ".weight", part = part)
     read_tensor(b, proj.bias, stem + ".bias", part = part)
 
-def read_conv(b, cv, stem):
+def read_conv(b, cv, stem, part = "audio"):
     name = stem + ".weight"
-    read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)), part = "audio")
-    read_tensor(b, cv.bias, stem + ".bias", part = "audio")
+    read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)), part = part)
+    if cv.bias != None:
+        read_tensor(b, cv.bias, stem + ".bias", part = part)
 
-def read_snake(b, sn, name):
-    read_expr(b, sn.alpha, name, lambda: src(name).transmute(sn.alpha.shape, stored(name)), part = "audio")
+def read_snake(b, sn, name, part = "audio"):
+    read_expr(b, sn.alpha, name, lambda: src(name).transmute(sn.alpha.shape, stored(name)), part = part)
+
+def read_unit(b, u, up, part = "audio"):
+    read_snake(b, u.snake1, up + "snake1.alpha", part = part)
+    read_conv(b, u.conv1, up + "conv1", part = part)
+    read_snake(b, u.snake2, up + "snake2.alpha", part = part)
+    read_conv(b, u.conv2, up + "conv2", part = part)
+
+def read_clip(b, s, q, c):
+    """What hears a clip (`clip_encoder` of `c`), the part `clip`; `q`, the
+    quantizer whose books it finds its codes in."""
+    read_hf(b, s, HEARS, "semantic_model.")
+    if not b.reads_weights:
+        b.reads_part("clip", "semantic_model.", prefix = True)
+    e = s.acoustic
+    read_conv(b, e.conv1, "acoustic_encoder.conv1", part = "clip")
+    for i, block in enumerate(e.blocks):
+        at = "acoustic_encoder.block.{}.".format(i)
+        for j, u in enumerate(block.units):
+            read_unit(b, u, "{}res_unit{}.".format(at, j + 1), part = "clip")
+        read_snake(b, block.snake, at + "snake1.alpha", part = "clip")
+        read_conv(b, block.down, at + "conv1", part = "clip")
+    read_snake(b, e.snake, "acoustic_encoder.snake1.alpha", part = "clip")
+    read_conv(b, e.conv2, "acoustic_encoder.conv2", part = "clip")
+    read_conv(b, s.semantic, "encoder_semantic.conv", part = "clip")
+    for i, block in enumerate(s.blocks):
+        at = "encoder_semantic.conv_blocks.{}.".format(i)
+        for j, u in enumerate(block.units):
+            read_conv(b, u.conv1, "{}res_units.{}.conv1".format(at, j), part = "clip")
+            name = "{}res_units.{}.conv2.weight".format(at, j)
+            read_expr(b, u.conv2, name, lambda: src(name).transmute(u.conv2.shape, stored(name)), part = "clip")
+        read_conv(b, block.conv, at + "conv", part = "clip")
+    read_b(b, s.fc, "fc", part = "clip")
+    for i, (proj, norms) in enumerate(zip(s.proj_in, s.norms)):
+        at = "quantizer.quantizers.{}.".format(i)
+        read_b(b, proj, at + "project_in", part = "clip")
+
+        def squared():
+            f32, book = encoding(dtype.f32), q.books[i]
+            rows, squares, sums = [norms.name + of for of in [".rows", ".squares", ".sums"]]
+            if encoding(book.dtype) != f32:
+                b.push(tensor(rows, out(book.name).cast(f32), f32, shape = book.shape, internal = True))
+                book = struct(name = rows, shape = book.shape)
+            b.push(tensor(squares, out(book.name).unary("square"), f32, shape = book.shape, internal = True))
+            b.push(tensor(sums, out(squares).sum([1]), f32, shape = [c.codec_book, 1], internal = True))
+            b.push(tensor(norms.name, out(sums).transmute(norms.shape, f32), f32, shape = norms.shape))
+
+        read_from(b, [(norms, [at + "codebook.embed"])], squared, held = dtype.f32)
 
 def read_release(b, s, c):
     read_tensor(b, s.text_embed, "llm.embed_tokens.weight")
@@ -58,26 +108,28 @@ def read_release(b, s, c):
             read_conv_transpose(b, blk.up, bp + "conv_t1", ch, c_out, kernel, stride, pad)
             for j, u in enumerate(blk.units):
                 up = bp + "res_unit{}.".format(j + 1)
-                read_snake(b, u.snake1, up + "snake1.alpha")
-                read_conv(b, u.conv1, up + "conv1")
-                read_snake(b, u.snake2, up + "snake2.alpha")
-                read_conv(b, u.conv2, up + "conv2")
+                read_unit(b, u, up)
             ch = c_out
         read_snake(b, d.snake, "acoustic_decoder.snake1.alpha")
         read_conv(b, d.conv2, "acoustic_decoder.conv2")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+    if s.clip != None and s.codec_q != None:
+        read_clip(b, s.clip, s.codec_q, c)
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what a voice is cloned from a clip with", ["acoustic_encoder."])
     states = {"llm_config.rope_parameters.rope_theta": c.theta, "llm_config.rms_norm_eps": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("audio_embeddings.weight") and has("audio_heads.weight") and has("llm.embed_tokens.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+# The file that answers for it.
+serves = "tts.wasm"

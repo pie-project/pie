@@ -133,10 +133,11 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                         .from
                         .is_some_and(|scheme| scheme.is_self_contained()))
                 || (*kind == TileMapKind::Transcode
-                    && transform
-                        .from
-                        .zip(transform.to)
-                        .is_some_and(|(from, to)| from.transcodes_to(to)))
+                    && (transform.code_bits.is_some()
+                        || transform
+                            .from
+                            .zip(transform.to)
+                            .is_some_and(|(from, to)| from.transcodes_to(to))))
                 || (*kind == TileMapKind::Split
                     && transform
                         .from
@@ -181,15 +182,6 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     transform.from, transform.to
                 )));
             }
-            if *kind == TileMapKind::Sum {
-                return Err(Error::Unsupported(format!(
-                    "this load would sum a weight over axes {:?} on the way in, and this \
-                     target's loader runs no Sum. Run `ztensor import` on the source \
-                     checkpoint — the sum runs there, and the artifact it writes holds \
-                     the values this load reads.",
-                    transform.sum.as_ref().map(|s| &s.axes)
-                )));
-            }
             if *kind == TileMapKind::Coded {
                 return Err(Error::Unsupported(
                     "this load would read a release's own codes on the way in, and a serving \
@@ -198,23 +190,13 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                         .to_string(),
                 ));
             }
-            if *kind == TileMapKind::Unary {
-                return Err(Error::Unsupported(format!(
-                    "this load would apply {:?} on the way in, and a serving plan does \
-                     not: the function is of the checkpoint's values, so it is paid once \
-                     per weight rather than once per boot. Run `ztensor import` on the \
-                     source checkpoint — the function runs there, and the artifact it \
-                     writes holds the values this load reads.",
-                    transform.unary
-                )));
-            }
             if *kind == TileMapKind::Repack {
-                return Err(Error::Unsupported(format!(
-                    "this load would relayout a weight plane on the way in ({:?}), and the \
-                     {:?} target lands no repack",
-                    transform.repack.map(|repack| repack.layout),
-                    program.target.backend
-                )));
+                return Err(Error::Unsupported(
+                    "this artifact holds a weight's codes in an order this engine does not \
+                     read, and its loader reorders none: serve it on another engine, or \
+                     import its release without `--precision` to serve it on this one"
+                        .to_string(),
+                ));
             }
             return Err(Error::Unsupported(format!(
                 "{:?} target does not support {:?} TileMap ({:?}->{:?})",

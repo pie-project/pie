@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/blob@0.3.0 **/
+/** @module Interface pie:inferlet/blob@0.7.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 
 /**

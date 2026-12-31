@@ -2,6 +2,7 @@
 //! the generation cue. A user turn's pictures stand where the client
 //! put them among its texts, each as the span Qwen's vision spells.
 
+use crate::request::Still;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
 use inferlet::pieces::{Mark, Span};
@@ -52,8 +53,13 @@ fn effort(req: &ChatRequest) -> Result<&'static str, String> {
 }
 
 pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
-    let vision = crate::vision::Vision::qwen();
+    let pictured = req.messages.iter().any(|m| !m.images.is_empty());
+    let vision = match pictured {
+        true => crate::vision::Vision::of_model()?,
+        false => None,
+    };
     build_with(req, encode, |bytes| {
+        let vision = vision.as_ref().ok_or("this model reads no pictures")?;
         let (span, image) = vision.picture(bytes)?;
         Ok((span, image.into()))
     })
@@ -63,7 +69,7 @@ pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
 fn texts(m: &Message) -> impl Iterator<Item = &str> {
     m.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image(_) | Part::Audio(_) => None,
+        _ => None,
     })
 }
 
@@ -71,7 +77,7 @@ fn texts(m: &Message) -> impl Iterator<Item = &str> {
 pub fn build_with<P>(
     req: &ChatRequest,
     encode: Encode,
-    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    see: impl Fn(&Still) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut out = Prompt {
         tokens: Vec::new(),
@@ -104,13 +110,20 @@ pub fn build_with<P>(
                     for part in &m.parts {
                         match part {
                             Part::Text(text) => out.push(&[template::text(text)], encode)?,
+                            Part::Said(mark, text) => {
+                                let said = match mark {
+                                    Mark::Control => Piece::Control(text.clone()),
+                                    Mark::Data => template::text(text),
+                                };
+                                out.push(&[said], encode)?;
+                            }
                             Part::Image(i) => {
                                 let (span, image) = see(&m.images[*i])?;
                                 out.at.push(out.tokens.len() as u32 + span.run);
                                 out.tokens.extend(span.tokens);
                                 out.images.push(image);
                             }
-                            Part::Audio(_) => {}
+                            Part::Audio(_) | Part::Video(_) => {}
                         }
                     }
                     out.push(&[end], encode)?;

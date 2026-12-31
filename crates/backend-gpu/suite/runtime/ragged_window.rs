@@ -43,7 +43,11 @@ impl ForwardHybrid for Attend {
             let segments = own.lane_indptr();
             let scale = 1.0 / (d as f32).sqrt();
             let mask = poem_ir::RaggedMask::None;
-            attn::ragged(&q, &k, &v, &segments, &segments, d, scale, mask).expect("the heads group")
+            let perm = own.row_permutation();
+            let [q, k, v] = [q, k, v].map(|rows| gather::pack_rows(&rows, &perm));
+            let o = attn::ragged(&q, &k, &v, &segments, &segments, d, scale, mask)
+                .expect("the heads group");
+            gather::unpack_rows(&o, &perm)
         });
         let rows = Value::merge(vec![text, attend]);
         poem::output(
@@ -130,7 +134,7 @@ fn fire(
         shape: None,
     };
     let mut ticket = engine
-        .submit(&FrameSubmission::of(step))
+        .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     let readouts = &ticket.steps[0].readouts;

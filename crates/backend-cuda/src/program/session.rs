@@ -1124,7 +1124,7 @@ impl Session {
             };
             let cells = self
                 .rings
-                .cell_address(channel, 0)
+                .ticket_cells(channel, cursor.tail)
                 .map_err(|why| format!("channel {channel}: {why}"))?;
             validate_ticket_cells(channel, cells, native_bytes, flags)?;
             tickets.push(Ticket {

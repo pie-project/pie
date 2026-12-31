@@ -23,17 +23,13 @@
 # columns `COLUMNS` as a .ply of Gaussians holds them.
 #
 # LiTo's mesh and point decoders are not read.
-#
-# Its weights state no dtype but the convolutions', the blocks' scales and the
-# tables of frequencies: the deployment's precisions hold the rest, the
-# projections of DINOv2 and the generator the group `proj`, the decoders'
-# `dense`, held at the compute dtype whatever the import's target.
 
 load("./dino2.poem", "MEAN", "STD", "dinov2_layer", "patch_stem")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "widened_heads", "windowed_dense", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "pixels_normalized")
+load("./lib/positions.poem", "table_start")
 load("./lib/sizes.poem", "sized")
 
 # A Gaussian's columns: its center, its colour's spherical harmonics to degree
@@ -48,23 +44,9 @@ COLUMNS = (
     ["rot_{}".format(i) for i in range(4)]
 )
 
-def rows_of(arm):
-    """A lane's rows packed by its group."""
-    return struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-
-def attend(q, k, v, q_g, kv_g, hd):
-    """Every row of a group's queries over its keys."""
-    o = ops.attn.ragged(
-        ops.gather.pack_rows(q, q_g.perm),
-        ops.gather.pack_rows(k, kv_g.perm),
-        ops.gather.pack_rows(v, kv_g.perm),
-        q_g.csr,
-        kv_g.csr,
-        hd,
-        f32(1.0 / f32(sqrt(hd))),
-        group_block_diagonal(),
-    )
-    return ops.gather.unpack_rows(o, q_g.perm)
+def attend(q, k, v, hd):
+    """Every row of a request's queries over its keys."""
+    return ops.attention(q, k, v, hd, f32(1.0 / f32(sqrt(hd))))
 
 def fourier(x, freqs, dims, n):
     """The sines, then the cosines, of each of `x`'s `dims` columns times
@@ -91,42 +73,34 @@ def picture_encoder(c):
         layernorm = None,
         # The learned embedding of a patch's RGB and alpha, and of the class
         # token and the registers, in that order.
-        rgba = conv_3d(4, v.hidden, v.patch * v.patch, dtype.bf16, bias = dtype.f32),
+        rgba = conv_3d(4, v.hidden, v.patch * v.patch, bias = dtype.f32),
         rgba_extra = weight([1 + r, v.hidden]),
     )
 
     def forward(s, arm):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         grid, tgrid = arm.grid(), arm.token_grid([1, v.patch, v.patch])
         side = v.grid_side * v.patch
-        x = arm.input("pixels", dtype.f32, "voxel", 4, rows = patches_plus(1 + r, patches = n), grid = [side, side])
+        x = arm.input("pixels", "voxel", 4, dtype.f32, grid = [side, side])
         rgb, alpha = ops.gather.split_cols(x, [3, 1])
         rgb = rgb * 2.0 - 1.0
         h, hgrid = s.stem(rgb, grid)
         y = ops.conv.patchify(h, hgrid, [1, 1, 1], tgrid)
-        own = ops.gather.concat_cols([pixels_normalized(rgb, MEAN, STD), alpha]).cast(dtype.bf16)
+        own = ops.gather.concat_cols([pixels_normalized(rgb, MEAN, STD), alpha]).cast()
         h, hgrid = s.rgba(own, grid, shape_p)
         own = ops.conv.patchify(h, hgrid, [1, 1, 1], tgrid)
 
         # A lane's rows: its patches in order, the registers, the class token.
         at = ops.gather.reshape(arm.positions().cast(dtype.f32) + 0.0, [1])
-        is_patch = at.lt(float(n))
-        past = (at - float(n)).max(0.0)
-        is_cls = past.ge(float(r))
-        extra = (past + 1.0) % float(1 + r)
-        place = is_cls.select(fill_like(at, 0.0), at + 1.0).min(float(n))
         cls = fill_like(y.cast(dtype.f32), 0.0) + s.cls_token.cast(dtype.f32)
-        reg = ops.gather.embed(past.min(float(r - 1)).cast(dtype.i32), s.register_tokens, r)
-        pos = ops.gather.embed(place.cast(dtype.i32), s.pos_embed, 1 + n).cast(dtype.f32)
+        cls = cls + table_start(s.pos_embed, 1 + n, at).cast(dtype.f32)
+        pos = ops.gather.embed((at + 1.0).min(float(n)).cast(dtype.i32), s.pos_embed, 1 + n).cast(dtype.f32)
         # (a register holds no position)
-        lead = is_cls.select(cls + pos, reg.cast(dtype.f32))
-        y = is_patch.select(y.cast(dtype.f32) + pos, lead).cast(y.dtype)
-        learned = ops.gather.embed(extra.cast(dtype.i32), s.rgba_extra, 1 + r)
-        own = is_patch.select(own.cast(dtype.f32), learned.cast(dtype.f32))
+        y = (y.cast(dtype.f32) + pos).append([s.register_tokens, cls]).cast(y.dtype)
+        own = own.cast(dtype.f32).append([(s.rgba_extra, 1, r), (s.rgba_extra, 0, 1)])
 
         taps = []
         for i, layer in enumerate(s.layers):
-            y = layer(y, g)
+            y = layer(y)
             if i in c.taps:
                 taps.append(y)
         seen = layernorm_no_scale(ops.gather.concat_cols(taps), 1e-5)
@@ -138,51 +112,49 @@ def picture_encoder(c):
 # picture in its own rows (`joint`), the other across (`cross`). Their residual
 # stream is f32, as LiTo's autocast keeps it.
 
-def self_attention(dim, qkv_dim, heads, group):
+def self_attention(dim, qkv_dim, heads):
     """A row's query, key and value of one projection, its query and key
     normed over all their heads."""
     s = struct(
-        qkv = linear(dim, 3 * qkv_dim, bias = True, group = group),
+        qkv = linear(dim, 3 * qkv_dim, bias = True),
         q_norm = rmsnorm(qkv_dim, eps = 1e-8),
         k_norm = rmsnorm(qkv_dim, eps = 1e-8),
-        o = linear(qkv_dim, dim, bias = True, group = group),
+        o = linear(qkv_dim, dim, bias = True),
     )
     hd = qkv_dim // heads
 
-    def forward(s, x, g, windows = None):
+    def forward(s, x, windows = None):
         q, k, v = ops.gather.split_qkv(s.qkv(x), qkv_dim, qkv_dim)
         q, k = s.q_norm(q), s.k_norm(k)
         if windows == None:
-            return s.o(attend(q, k, v, g, g, hd))
-        q, k, v = [ops.gather.pack_rows(t, g.perm) for t in [q, k, v]]
-        o = windowed_dense(q, k, v, g.csr, hd, f32(1.0 / f32(sqrt(hd))), windows)
-        return s.o(ops.gather.unpack_rows(o, g.perm))
+            return s.o(attend(q, k, v, hd))
+        return s.o(windowed_dense(q, k, v, hd, f32(1.0 / f32(sqrt(hd))), windows, by = ops.attn.dense))
 
     return module(s, forward)
 
-def cross_attention(dim, kv_dim, qkv_dim, heads, group):
+def cross_attention(dim, kv_dim, qkv_dim, heads):
     s = struct(
         norm = layernorm(dim, eps = 1e-5),
         kv_norm = layernorm(kv_dim, eps = 1e-5),
-        q = linear(dim, qkv_dim, bias = True, group = group),
-        kv = linear(kv_dim, 2 * qkv_dim, bias = True, group = group),
+        q = linear(dim, qkv_dim, bias = True),
+        kv = linear(kv_dim, 2 * qkv_dim, bias = True),
         q_norm = rmsnorm(qkv_dim, eps = 1e-8),
         k_norm = rmsnorm(qkv_dim, eps = 1e-8),
-        o = linear(qkv_dim, dim, bias = True, group = group),
+        o = linear(qkv_dim, dim, bias = True),
     )
 
-    def forward(s, x, kv, q_g, kv_g):
+    def forward(s, x, kv):
         k, v = ops.gather.split_cols(s.kv(s.kv_norm(kv)), qkv_dim)
-        q = s.q_norm(s.q(s.norm(x).cast(dtype.bf16)))
-        return s.o(attend(q, s.k_norm(k), v, q_g, kv_g, qkv_dim // heads))
+        q = s.q_norm(s.q(s.norm(x).cast()))
+        return s.o(attend(q, s.k_norm(k), v, qkv_dim // heads))
 
     return module(s, forward)
 
 def generator_mlp(dim, inter):
     s = struct(
-        gate = linear(dim, inter, group = "proj"),
-        up = linear(dim, inter, group = "proj"),
-        down = linear(inter, dim, bias = True, group = "proj"),
+        gate = linear(dim, inter),
+        up = linear(dim, inter),
+        down = linear(inter, dim, bias = True),
     )
 
     def forward(s, x):
@@ -193,8 +165,8 @@ def generator_mlp(dim, inter):
 def two_layers(dim_in, dim, act):
     """A projection, `act` and a projection."""
     s = struct(
-        fc1 = linear(dim_in, dim, bias = True, group = "proj"),
-        fc2 = linear(dim, dim, bias = True, group = "proj"),
+        fc1 = linear(dim_in, dim, bias = True),
+        fc2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -205,16 +177,16 @@ def two_layers(dim_in, dim, act):
 def joint_block(c):
     s = struct(
         norm1 = rmsnorm(c.dim, eps = 1e-6),
-        attn = self_attention(c.dim, c.dim, c.heads, "proj"),
+        attn = self_attention(c.dim, c.dim, c.heads),
         attn_scale = weight([c.dim], dtype.f32),
         norm2 = rmsnorm(c.dim, eps = 1e-6),
         mlp = generator_mlp(c.dim, c.inter),
         mlp_scale = weight([c.dim], dtype.f32),
     )
 
-    def forward(s, x, g):
-        x = x + s.attn(s.norm1(x).cast(dtype.bf16), g).cast(dtype.f32) * s.attn_scale
-        return x + s.mlp(s.norm2(x).cast(dtype.bf16)).cast(dtype.f32) * s.mlp_scale
+    def forward(s, x):
+        x = x + s.attn(s.norm1(x).cast()).cast(dtype.f32) * s.attn_scale
+        return x + s.mlp(s.norm2(x).cast()).cast(dtype.f32) * s.mlp_scale
 
     return module(s, forward)
 
@@ -225,41 +197,39 @@ def joint_generator(c, layers):
     dim, n = c.dim, c.latents
     each = c.lead // 3
     s = struct(
-        x_embed = linear(c.latent_dim, dim, bias = True, group = "proj"),
+        x_embed = linear(c.latent_dim, dim, bias = True),
         pos = weight([n, dim]),
         context_embed = two_layers(c.context, dim, lambda x: ops.elemwise.gelu(x, True)),
         t_embeds = [two_layers(256, dim, ops.elemwise.silu) for _ in range(3)],
         t_pos = weight([c.lead, dim]),
         blocks = [joint_block(c) for _ in range(layers)],
         norm_out = rmsnorm(dim, eps = 1e-6),
-        out = linear(dim, c.latent_dim, bias = True, group = "proj"),
+        out = linear(dim, c.latent_dim, bias = True),
     )
 
     def forward(s, arm):
         ctx = fact.switch("stream", "context")
         ctx_in, lat_in = arm.on(ctx), arm.on(~ctx)
-        lanes = lat_in.request_of_token()
-        start, end = ops.gather.split_cols(lat_in.input("times", dtype.f32, "lane", 2), [1, 1])
+        start, end = ops.gather.split_cols(lat_in.input("times", "lane", 2, dtype.f32), [1, 1])
         at = ops.gather.reshape(lat_in.positions().cast(dtype.f32) + 0.0, [1])
         is_time = at.lt(float(c.lead))
         lead = at.min(float(c.lead - 1))
         kind = (lead / float(each)).floor()
         t1, t2, t3 = [
-            ops.gather.rows(e(sinusoid(t, 256, 10000.0, True).cast(dtype.bf16)), lanes).cast(dtype.f32)
+            e(sinusoid(t, 256, 10000.0, True).cast()).expand_as(lat_in).cast(dtype.f32)
             for e, t in zip(s.t_embeds, [start, end, end - start])
         ]
         times = kind.eq(0.0).select(t1, kind.eq(1.0).select(t2, t3))
         times = times + ops.gather.embed(lead.cast(dtype.i32), s.t_pos, c.lead).cast(dtype.f32)
-        x = s.x_embed(lat_in.input("latents", dtype.f32, "row", c.latent_dim, rows = c.lead + n).cast(dtype.bf16))
+        x = s.x_embed(lat_in.input("latents", "row", c.latent_dim, dtype.f32, rows = c.lead + n).cast())
         place = (at - float(c.lead)).max(0.0).cast(dtype.i32)
         x = x.cast(dtype.f32) + ops.gather.embed(place, s.pos, n).cast(dtype.f32)
         x = is_time.select(times, x)
-        y = s.context_embed(ctx_in.input("context", dtype.bf16, "row", c.context, rows = c.tokens))
+        y = s.context_embed(ctx_in.input("context", "row", c.context, rows = c.tokens))
         y = merge([y.cast(dtype.f32), x])
-        g = rows_of(arm)
         for block in s.blocks:
-            y = block(y, g)
-        output("velocity", s.out(s.norm_out(y.on(~ctx)).cast(dtype.bf16)).cast(dtype.f32))
+            y = block(y)
+        output("velocity", s.out(s.norm_out(y.on(~ctx)).cast()).cast(dtype.f32))
 
     return module(s, forward)
 
@@ -267,24 +237,24 @@ def cross_block(c):
     s = struct(
         # (the shift, scale and gate of the attention, then of the MLP)
         table = weight([6, c.dim], dtype.f32),
-        attn = self_attention(c.dim, c.dim, c.heads, "proj"),
-        cross = cross_attention(c.dim, c.dim, c.dim, c.heads, "proj"),
+        attn = self_attention(c.dim, c.dim, c.heads),
+        cross = cross_attention(c.dim, c.dim, c.dim, c.heads),
         mlp = generator_mlp(c.dim, c.inter),
     )
 
-    def forward(s, x, y, t0, lanes, g, ctx_g):
+    def forward(s, x, y, t0):
         dim = c.dim
         row = lambda i: ops.gather.embed(fill_like(iota_like(t0, 1), float(i)).cast(dtype.i32), s.table, 6)
         m = [
             part.cast(dtype.f32) + ops.gather.reshape(row(i), [dim])
             for i, part in enumerate(ops.gather.split_cols(t0, [dim] * 6))
         ]
-        h = modulate(layernorm_no_scale(x, 1e-6), ops.gather.concat_cols(m[0:2]), lanes, "shift_scale")
-        x = gated_residual_add(x, m[2], s.attn(h.cast(dtype.bf16), g), lanes)
-        x = residual_add(s.cross(x, y, g, ctx_g), x)
+        h = modulate(layernorm_no_scale(x, 1e-6), ops.gather.concat_cols(m[0:2]), "shift_scale")
+        x = gated_residual_add(x, m[2], s.attn(h.cast()))
+        x = residual_add(s.cross(x, y), x)
         x = layernorm_no_scale(x, 1e-6)
-        h = modulate(x, ops.gather.concat_cols(m[3:5]), lanes, "shift_scale")
-        return gated_residual_add(x, m[5], s.mlp(h.cast(dtype.bf16)), lanes)
+        h = modulate(x, ops.gather.concat_cols(m[3:5]), "shift_scale")
+        return gated_residual_add(x, m[5], s.mlp(h.cast()))
 
     return module(s, forward)
 
@@ -294,41 +264,39 @@ def cross_generator(c, layers):
     half of a guided pair."""
     dim, n = c.dim, c.latents
     s = struct(
-        x_embed = linear(c.latent_dim, dim, bias = True, group = "proj"),
+        x_embed = linear(c.latent_dim, dim, bias = True),
         x_norm = layernorm(dim, eps = 1e-6),
         pos = weight([n, dim]),
-        pos_proj = linear(dim, dim, bias = True, group = "proj"),
+        pos_proj = linear(dim, dim, bias = True),
         t_freqs = weight([c.t_freqs], dtype.f32),
         t_embed = two_layers(2 * c.t_freqs, dim, ops.elemwise.silu),
-        t0 = linear(dim, 6 * dim, bias = True, group = "proj"),
+        t0 = linear(dim, 6 * dim, bias = True),
         empty = weight([c.context]),
         context_embed = two_layers(c.context, dim, lambda x: ops.elemwise.gelu(x, True)),
         blocks = [cross_block(c) for _ in range(layers)],
-        t_out = linear(dim, dim, bias = True, group = "proj"),
-        mod_out = linear(dim, 2 * dim, bias = True, group = "proj"),
-        out = linear(dim, c.latent_dim, bias = True, group = "proj"),
+        t_out = linear(dim, dim, bias = True),
+        mod_out = linear(dim, 2 * dim, bias = True),
+        out = linear(dim, c.latent_dim, bias = True),
     )
 
     def forward(s, arm):
         ctx = fact.switch("stream", "context")
         ctx_in, lat_in = arm.on(ctx), arm.on(~ctx)
-        lanes = lat_in.request_of_token()
-        start, _ = ops.gather.split_cols(lat_in.input("times", dtype.f32, "lane", 2), [1, 1])
-        temb = s.t_embed(fourier(start, s.t_freqs, 1, c.t_freqs).cast(dtype.bf16))
+        start, _ = ops.gather.split_cols(lat_in.input("times", "lane", 2, dtype.f32), [1, 1])
+        temb = s.t_embed(fourier(start, s.t_freqs, 1, c.t_freqs).cast())
         t0 = s.t0(ops.elemwise.silu(temb))
-        x = s.x_embed(lat_in.input("latents", dtype.f32, "row", c.latent_dim, rows = n).cast(dtype.bf16))
+        x = s.x_embed(lat_in.input("latents", "row", c.latent_dim, dtype.f32, rows = n).cast())
         x = s.x_norm(x.cast(dtype.f32))
-        x = residual_add(s.pos_proj(ops.gather.embed(lat_in.positions(), s.pos, n).cast(dtype.bf16)), x)
-        y = ctx_in.input("context", dtype.bf16, "row", c.context, rows = c.tokens).cast(dtype.f32)
-        keep = ops.gather.rows(ctx_in.input("keep", dtype.f32, "lane", 1), ctx_in.request_of_token())
+        x = residual_add(s.pos_proj(ops.gather.embed(lat_in.positions(), s.pos, n).cast()), x)
+        y = ctx_in.input("context", "row", c.context, rows = c.tokens).cast(dtype.f32)
+        keep = ctx_in.input("keep", "lane", 1, dtype.f32).expand_as(ctx_in)
         y = keep.ge(0.5).select(y, fill_like(y, 0.0) + s.empty.cast(dtype.f32))
-        y = s.context_embed(y.cast(dtype.bf16))
-        g, ctx_g = rows_of(lat_in), rows_of(ctx_in)
+        y = s.context_embed(y.cast())
         for block in s.blocks:
-            x = block(x, y, t0, lanes, g, ctx_g)
+            x = block(x, y, t0)
         mod = s.mod_out(ops.elemwise.silu(s.t_out(temb)))
-        x = modulate(layernorm_no_scale(x, 1e-6), mod, lanes, "shift_scale")
-        output("velocity", s.out(x.cast(dtype.bf16)).cast(dtype.f32))
+        x = modulate(layernorm_no_scale(x, 1e-6), mod, "shift_scale")
+        output("velocity", s.out(x.cast()).cast(dtype.f32))
 
     return module(s, forward)
 
@@ -336,8 +304,8 @@ def cross_generator(c, layers):
 
 def decoder_mlp(dim, inter, out, gated):
     s = struct(
-        fc1 = linear(dim, (2 if gated else 1) * inter, bias = not gated, group = "dense"),
-        fc2 = linear(inter, out, bias = not gated, group = "dense"),
+        fc1 = linear(dim, (2 if gated else 1) * inter, bias = not gated),
+        fc2 = linear(inter, out, bias = not gated),
     )
 
     def forward(s, x):
@@ -352,7 +320,7 @@ def decoder_head(dim, out):
         norm = layernorm(dim, eps = 1e-6),
         mlp = decoder_mlp(dim, dim, dim, True),
         norm_out = layernorm(dim, eps = 1e-6),
-        out = linear(dim, out, bias = True, group = "dense"),
+        out = linear(dim, out, bias = True),
     )
 
     def forward(s, x):
@@ -365,14 +333,14 @@ def decoder_block(dim, kv_dim, qkv_dim, heads, gated, selves):
     i-th within the windows `windows[i]`."""
     s = struct(
         # (the Gaussians' decoder turns the latents once more each block)
-        turn = linear(kv_dim, kv_dim, group = "dense") if gated else None,
-        cross = cross_attention(dim, kv_dim, qkv_dim, heads, "dense"),
+        turn = linear(kv_dim, kv_dim) if gated else None,
+        cross = cross_attention(dim, kv_dim, qkv_dim, heads),
         norm = layernorm(dim, eps = 1e-6),
         mlp = decoder_mlp(dim, 4 * dim, dim, gated),
         selves = [
             struct(
                 norm1 = layernorm(dim, eps = 1e-6),
-                attn = self_attention(dim, qkv_dim, heads, "dense"),
+                attn = self_attention(dim, qkv_dim, heads),
                 norm2 = layernorm(dim, eps = 1e-6),
                 mlp = decoder_mlp(dim, 4 * dim, dim, gated),
             )
@@ -380,27 +348,27 @@ def decoder_block(dim, kv_dim, qkv_dim, heads, gated, selves):
         ],
     )
 
-    def forward(s, x, kv, g, kv_g, windows):
+    def forward(s, x, kv, windows):
         if s.turn != None:
             kv = s.turn(kv)
-        x = residual_add(s.cross(x, kv, g, kv_g), x)
+        x = residual_add(s.cross(x, kv), x)
         x = residual_add(s.mlp(s.norm(x)), x)
         for l, w in zip(s.selves, windows):
-            x = residual_add(l.attn(l.norm1(x), g, w), x)
+            x = residual_add(l.attn(l.norm1(x), w), x)
             x = residual_add(l.mlp(l.norm2(x)), x)
         return x
 
     return module(s, forward)
 
-def sampled(c, arm, lanes = None):
+def sampled(c, arm):
     """The latents as LiTo made them, of those sampled."""
-    x = arm.input("latents", dtype.f32, "row", c.latent_dim, rows = c.latents, lanes = lanes)
-    return (x * c.latent_std + c.latent_mean).cast(dtype.bf16)
+    x = arm.input("latents", "row", c.latent_dim, dtype.f32, rows = c.latents)
+    return (x * c.latent_std + c.latent_mean).cast()
 
 CUBE = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1])
 
 def cube_conv(c_in, c_out):
-    s = struct(conv = conv_3d(c_in, c_out, 27, dtype.bf16, bias = dtype.f32))
+    s = struct(conv = conv_3d(c_in, c_out, 27, bias = dtype.f32))
 
     def forward(s, x, grid):
         return s.conv(x, grid, CUBE)[0]
@@ -426,13 +394,13 @@ def structure_decoder(c):
     dim, side = c.dec_dim, c.side
     n = side * side * side
     s = struct(
-        latents_embed = linear(c.latent_dim, dim, bias = True, group = "dense"),
+        latents_embed = linear(c.latent_dim, dim, bias = True),
         queries = weight([n, dim]),
         freqs = weight([c.structure_freqs], dtype.f32),
-        place = linear(3 + 6 * c.structure_freqs, dim, bias = True, group = "dense"),
+        place = linear(3 + 6 * c.structure_freqs, dim, bias = True),
         blocks = [decoder_block(dim, dim, 2 * dim, c.dec_heads, False, 2) for _ in range(c.structure_blocks)],
         norm = layernorm(dim, eps = 1e-6),
-        out = linear(dim, c.cube_latent, bias = True, group = "dense"),
+        out = linear(dim, c.cube_latent, bias = True),
         cube_in = cube_conv(c.cube_latent, c.cube[0]),
         middle = [cube_block(c.cube[0]) for _ in range(2)],
         stages = [[cube_block(ch) for _ in range(2)] for ch in c.cube],
@@ -447,14 +415,13 @@ def structure_decoder(c):
         lat_in, q_in = arm.on(lat), arm.on(~lat)
         kv = s.latents_embed(sampled(c, lat_in))
         grid, tgrid = q_in.grid(), q_in.token_grid([1, 1, 1])
-        centers = q_in.input("centers", dtype.f32, "voxel", 3, rows = most(n))
+        centers = q_in.input("centers", "voxel", 3, dtype.f32, rows = most(n))
         cx, cy, cz = ops.gather.split_cols(ops.conv.patchify(centers, grid, [1, 1, 1], tgrid), [1, 1, 1])
         zyx = ops.gather.concat_cols([cz, cy, cx])
-        x = s.place(ops.gather.concat_cols([zyx, fourier(zyx, s.freqs, 3, c.structure_freqs)]).cast(dtype.bf16))
+        x = s.place(ops.gather.concat_cols([zyx, fourier(zyx, s.freqs, 3, c.structure_freqs)]).cast())
         x = residual_add(ops.gather.embed(q_in.positions(), s.queries, n).cast(x.dtype), x)
-        g, kv_g = rows_of(q_in), rows_of(lat_in)
         for block in s.blocks:
-            x = block(x, kv, g, kv_g, [None, None])
+            x = block(x, kv, [None, None])
         x = ops.conv.unpatchify(s.out(s.norm(x)), tgrid, [1, 1, 1], grid)
 
         x = s.cube_in(x, grid)
@@ -489,7 +456,7 @@ def gaussian_decoder(c):
     dim, each = c.dec_dim, c.gaussians
     s = struct(
         freqs = weight([c.point_freqs], dtype.f32),
-        point = linear(3 + 6 * c.point_freqs, dim, bias = True, group = "dense"),
+        point = linear(3 + 6 * c.point_freqs, dim, bias = True),
         point_mlp = decoder_head(dim, dim),
         blocks = [decoder_block(dim, c.latent_dim, dim, c.dec_heads, True, 2) for _ in range(c.gaussian_blocks)],
         # A Gaussian's offset, rotation and scales; its opacity and its
@@ -503,15 +470,13 @@ def gaussian_decoder(c):
         lat_in, q_in = arm.on(lat), arm.on(~lat)
         # The widest pass, never cut: every cell reads the latents and the
         # cells of its windows.
-        kv = sampled(c, lat_in, lanes = 1)
-        centers = q_in.input("centers", dtype.f32, "row", 3, rows = most(c.cells), lanes = 1)
+        kv = sampled(c, lat_in)
+        centers = q_in.input("centers", "row", 3, dtype.f32, rows = most(c.cells))
         x = ops.gather.concat_cols([centers, fourier(centers, s.freqs, 3, c.point_freqs)])
-        x = s.point_mlp(s.point(x.cast(dtype.bf16)))
-        g, kv_g = rows_of(q_in), rows_of(lat_in)
-        packed = ops.gather.pack_rows(centers, g.perm)
-        windows = [cube_windows(packed, shift, c.window, dim, c.dec_heads) for shift in [0.0, c.window / 2.0]]
+        x = s.point_mlp(s.point(x.cast()))
+        windows = [cube_windows(centers, shift, c.window, dim, c.dec_heads) for shift in [0.0, c.window / 2.0]]
         for block in s.blocks:
-            x = block(x, kv, g, kv_g, windows)
+            x = block(x, kv, windows)
 
         # Each column's values of the `each` Gaussians together, as `COLUMNS`
         # orders them, then a Gaussian's columns together.
@@ -549,9 +514,6 @@ def flito(c, layers = None):
         s.structure(reading("structure"))
         s.gaussians(reading("gaussians"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # How a picture becomes Gaussians, as the release's demo does: the square
     # about the picture's center that the object, where its alpha is past
     # `solid`, fills `fill` of; a state of noise taken from `start` to 1 by
@@ -573,7 +535,7 @@ def flito(c, layers = None):
         },
     }
 
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 
@@ -659,7 +621,7 @@ SIZES = {
 
 def config(size = "1step", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name."""
     return sized("flito", SIZES, size, layers = layers, overrides = overrides)
 
