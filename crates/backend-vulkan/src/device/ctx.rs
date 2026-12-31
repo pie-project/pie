@@ -435,6 +435,7 @@ impl Core {
         Ok(())
     }
 
+    /// Runs `record`'s commands behind every submission before, and waits.
     pub(crate) fn submit_once(
         &self,
         transfer: &Transfer,
@@ -453,6 +454,7 @@ impl Core {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| self.fault("vkBeginCommandBuffer", e))?;
+            after_all(d, transfer.cmd);
             record(d, transfer.cmd);
             d.end_command_buffer(transfer.cmd)
                 .map_err(|e| self.fault("vkEndCommandBuffer", e))?;
@@ -481,6 +483,31 @@ impl Core {
             )?);
         }
         Ok(transfer.staging.as_ref().expect("just made"))
+    }
+}
+
+/// Holds what `cmd` records next behind every command submitted before it,
+/// whose writes it sees: submissions run beside one another otherwise.
+///
+/// # Safety
+///
+/// `cmd` is recording, outside a render pass, and the caller's alone.
+unsafe fn after_all(d: &ash::Device, cmd: vk::CommandBuffer) {
+    let all = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    // SAFETY: the caller's contract; a global memory barrier across all
+    // stages is valid on any queue.
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[all],
+            &[],
+            &[],
+        );
     }
 }
 
@@ -2629,18 +2656,7 @@ impl Context {
         // SAFETY: `cmd` is recording and owned here; a global memory barrier
         // across all stages is valid on any queue.
         unsafe {
-            let all = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[all],
-                &[],
-                &[],
-            );
+            after_all(d, cmd);
         }
         let timing = if crate::encode::profiling() && core.limits.timestamp_period > 0.0 {
             // SAFETY: `d` is live; a nonzero `timestampPeriod` means the
@@ -4198,18 +4214,7 @@ impl Frame {
             )
             .map_err(|e| core.fault("vkBeginCommandBuffer", e))?;
             self.inner.begun();
-            let all = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                next,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[all],
-                &[],
-                &[],
-            );
+            after_all(d, next);
         }
         self.hazards_settled();
         Ok(())

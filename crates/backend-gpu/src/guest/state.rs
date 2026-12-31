@@ -410,9 +410,9 @@ impl<B: GpuApi> Placed<B> {
     /// owner's until then: the pool hands back slots and chunks as their
     /// last owner left them, and a guest's stages may read heap bytes no
     /// launch of its own wrote. Called when the room changes owner (a bind,
-    /// a pair's new taking), never per fire; ordered
-    /// as the tables the bind writes are, after the work of the room's last
-    /// owner, which the runtime retired before it handed the room on.
+    /// a pair's new taking), never per fire; ordered as the tables the bind
+    /// writes are, behind every frame on the queue, so no late write of the
+    /// room's last owner lands over it.
     pub fn clear(&self) -> Result<()> {
         let Some((buffer, at)) = &self.span else {
             return Ok(());
