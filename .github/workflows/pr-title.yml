@@ -1,0 +1,66 @@
+name: PR Title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  check-title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title convention
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          title = os.environ["PR_TITLE"].strip()
+          errors = []
+
+          if not title:
+              errors.append("PR title must not be empty.")
+
+          if len(title) > 72:
+              errors.append(
+                  f"PR title is {len(title)} characters (max 72; prefer <= 64 so ' (#NNNN)' fits in 72)."
+              )
+
+          if title.endswith("."):
+              errors.append("PR title must not end with a trailing period.")
+
+          if re.search(r"\(#\d+\)\s*$", title):
+              errors.append("PR title must not include a '(#NNNN)' suffix.")
+
+          if re.match(r"^(feat|fix|chore|docs|style|refactor|perf|test|build|ci)\([^)]+\):", title):
+              errors.append(
+                  "Use subsystem-prefix format '<scope>: <summary>' instead of Conventional Commits 'type(scope):'."
+              )
+
+          if ":" in title:
+              prefix, rest = title.split(":", 1)
+              # Validate scope prefix if it looks like a scope (no spaces except after commas)
+              if re.match(r"^[A-Za-z0-9_/, -]+$", prefix) and len(prefix) <= 32:
+                  scopes = [s.strip() for s in prefix.split(",")]
+                  if len(scopes) > 2:
+                      errors.append(f"Use at most two comma-separated scopes (got {len(scopes)}): '{prefix}'.")
+                  for s in scopes:
+                      if not re.match(r"^[a-z0-9][a-z0-9/-]*$", s):
+                          errors.append(
+                              f"Scope '{s}' must be lowercase alphanumeric/hyphen (see CONTRIBUTING.md)."
+                          )
+              if not rest.startswith(" ") or not rest.strip():
+                  errors.append("Include a single space and non-empty summary after ':'.")
+
+          if errors:
+              print(f"Invalid PR title: {title!r}\n", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              print("\nSee CONTRIBUTING.md for the commit & PR title convention.", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"PR title OK ({len(title)} chars): {title}")
+          PY
