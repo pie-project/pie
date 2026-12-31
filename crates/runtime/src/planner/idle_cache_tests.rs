@@ -9,7 +9,7 @@ use crate::store::kv::write::PageCommit;
 const ROOM: u32 = 24;
 
 /// A set of `pages` whole pages no other has, sealed: let go, it is cache.
-fn shared_set(kv: &mut KvStore, token: u32, pages: u32) -> WorkingSetId {
+pub(super) fn shared_set(kv: &mut KvStore, token: u32, pages: u32) -> WorkingSetId {
     let ws = kv.create_shared_working_set();
     let indexes: Vec<u64> = kv.reserve(ws, u64::from(pages)).unwrap().collect();
     let mut granted = kv.reserve_device_pages(pages as usize).expect("it fits");

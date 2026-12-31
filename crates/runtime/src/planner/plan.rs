@@ -703,7 +703,9 @@ impl ResidencyPlanner {
         if !expired && (!holds || !self.alone_on_device(pid)) {
             return;
         }
-        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
+        // Pages on their way back are no room yet: whatever brings them wakes
+        // the planner, and here nothing is in flight to bring any.
+        if self.reclaim_idle_once(short) == IdleOutcome::Freed {
             self.poke();
             return;
         }
