@@ -194,13 +194,18 @@ pub(super) fn weights_claim(least: u32, weight_chunks: u64, chunk: u64, unit: u6
 
 /// What a load the card is short of can be served by, as its refusal says
 /// it: one reading voxels (a picture's or a clip's) takes its room by their
-/// rows, and the context is only its text's.
-pub(crate) const fn shorter(voxels: bool) -> &'static str {
+/// rows, and the context is only its text's; one whose fires hold a still whole
+/// (`stills`) may serve without it.
+pub(crate) const fn shorter(voxels: bool, stills: bool) -> &'static str {
     if voxels {
         "Raise `[engine.memory] budget_device`, serve a smaller size of the model or a \
          quantized one (pictures and clips of fewer pixels or frames take less room), or free \
          what else holds the device; a lower `[engine] max_context` shortens only the text it \
          reads."
+    } else if stills {
+        "Lower `[engine] max_context`, raise `[engine.memory] budget_device`, serve a \
+         quantized deployment of the model or, where it can be, the model without its pictures, \
+         or free what else holds the device."
     } else {
         "Lower `[engine] max_context`, raise `[engine.memory] budget_device`, serve a \
          quantized deployment of the model, or free what else holds the device."
@@ -1292,7 +1297,7 @@ impl Pools {
                      one working set at the declared context and the weights the pool seats it \
                      has {spare} bytes, and the bodies took {bodies} when this deployment last \
                      armed whole. {}",
-                    shorter(self.voxels)
+                    shorter(self.voxels, self.stills)
                 ))
             })?;
         self.unheld = unheld;
@@ -1330,7 +1335,7 @@ impl Pools {
                     "the card does not hold this deployment: {resident}; under the load's \
                      allowance that leaves {room} bytes for the state pool, and one working set \
                      at the declared context needs {need}. {}",
-                    shorter(self.voxels)
+                    shorter(self.voxels, self.stills)
                 )));
             }
         };
@@ -1365,7 +1370,7 @@ impl Pools {
                      than the load has left. {}",
                     self.chunks.map_unit(),
                     self.lacked,
-                    shorter(self.voxels),
+                    shorter(self.voxels, self.stills),
                 )));
             }
             fitted

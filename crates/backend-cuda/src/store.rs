@@ -452,6 +452,8 @@ pub struct Pools {
     fitted: u32,
     /// The load reads voxels: what a refusal advises ([`fit::shorter`]).
     voxels: bool,
+    /// Its fires hold the model's largest still whole: that refusal's too.
+    stills: bool,
     /// What the last fit lacked of the card, where it refused ([`Pools::short`]).
     lacked: u64,
     /// What it lacked to hold the weights whole ([`Pools::unheld`]).
@@ -724,6 +726,7 @@ impl Pools {
             pool,
             chunks,
             voxels: budgets.voxels.is_some(),
+            stills: trace.facts.picture_rows.is_some(),
             lacked: 0,
             unheld: 0,
             stay: false,

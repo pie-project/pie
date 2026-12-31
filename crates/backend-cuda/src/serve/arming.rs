@@ -2077,7 +2077,10 @@ impl Shell {
                     ),
                     None => String::new(),
                 },
-                crate::store::shorter(self.voxels.is_some()),
+                crate::store::shorter(
+                    self.voxels.is_some(),
+                    self.trace.facts.picture_rows.is_some(),
+                ),
             )));
         }
         if super::diag::on().arm_trace {
