@@ -25,6 +25,9 @@ load("./lib/codec.poem", "conv_rows", "flattened", "kernel_rows")
 def second(name, want):
     return conv_rows(src(name), name, want)
 
+def timed(name, want):
+    return conv_rows(src(name), name, want, taps = want[1] // 3)
+
 def read(b, s):
     b.read(s.e, "e")
     b.read_expr(s.still, {reader}("still", [2, 12]))
@@ -66,6 +69,7 @@ fn a_kernel_lands_alike_from_either_layout() {
     assert_eq!(kernels("kernel_rows", false), rows);
     assert_eq!(kernels("kernel_rows", true), rows);
     assert_eq!(kernels("second", false), rows);
+    assert_eq!(kernels("timed", false), rows);
 }
 
 #[test]
@@ -78,4 +82,10 @@ fn a_kernel_with_its_channels_last_is_not_read_flat() {
 #[should_panic(expected = "channels are read second")]
 fn a_convolution_with_its_channels_last_is_refused() {
     kernels("second", true);
+}
+
+#[test]
+#[should_panic(expected = "channels are read second")]
+fn a_convolution_along_time_tells_its_channels_by_its_taps() {
+    kernels("timed", true);
 }

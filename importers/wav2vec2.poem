@@ -2,7 +2,7 @@
 # `models/wav2vec2.poem` makes: Transformers' safetensors, the model under its
 # base model's name or at the root.
 
-load("./lib/codec.poem", "read_expr", "read_from", "read_wb")
+load("./lib/codec.poem", "conv_rows", "read_expr", "read_from", "read_time_conv", "read_wb")
 
 def prefix():
     """Where a checkpoint keeps the model: under its base model's name, or at
@@ -35,16 +35,10 @@ def push_weight_norm(b, v, g, name, shape, want):
 def read_hf(b, s, c, p):
     """The model of dimensions `c` from the tensors under `p`."""
 
-    def conv1d(cv, stem, with_bias):
-        name = stem + ".weight"
-        read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
-        if with_bias:
-            b.read(cv.bias, stem + ".bias")
-
     fe = s.frontend
     for i, cv in enumerate(fe.convs):
         cp = "{}feature_extractor.conv_layers.{}.".format(p, i)
-        conv1d(cv, cp + "conv", c.conv_bias)
+        read_time_conv(b, cv, cp + "conv")
         if c.feat_norm == "layer":
             read_wb(b, fe.lns[i], cp + "layer_norm")
         elif i == 0:
@@ -76,6 +70,7 @@ def read_hf(b, s, c, p):
         # convolution's weight.
         kernel = "wav2vec2.pos_conv.kernel"
         want = encoding(convs[0].w.dtype)
+        conv_rows(src(pos_v), pos_v, [c.hidden, g_ch * c.conv_pos_kernel], c.conv_pos_kernel)
         push_weight_norm(b, pos_v, pos_g, kernel, [c.hidden, g_ch, c.conv_pos_kernel], want)
         for i, cv in enumerate(convs):
             b.push(tensor(cv.w.name, out(kernel).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, want), want, shape = cv.w.shape))
@@ -84,7 +79,7 @@ def read_hf(b, s, c, p):
         read_from(b, [(cv.w, [pos_v, pos_g]) for cv in convs], normed)
     for i, cv in enumerate(convs):
         if pos_g == None:
-            read_expr(b, cv.w, pos_v, lambda: src(pos_v).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_v)))
+            read_expr(b, cv.w, pos_v, lambda: conv_rows(src(pos_v).slice(0, i * g_ch, g_ch), pos_v, cv.w.shape, cv.taps))
         read_expr(b, cv.bias, pos_b, lambda: src(pos_b).slice(0, i * g_ch, g_ch))
 
     enc = s.encoder

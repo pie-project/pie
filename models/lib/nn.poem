@@ -252,12 +252,15 @@ def attention(
     return module(s, forward)
 
 def conv3d(in_ch, out_ch, taps, dtype = None, bias = False, cache = None):
-    """2D/3D convolution (`s.w`, optional `s.bias`, optional `s.cache`) via `ops.conv.conv3d`."""
+    """2D/3D convolution (`s.w`, optional `s.bias`, optional `s.cache`) via
+    `ops.conv.conv3d`; `s.taps`, by which an importer tells its kernel's
+    channels from them."""
     bias_dt = dtype if bias == True else bias
     s = struct(
         w = weight([out_ch, in_ch * taps], dtype),
         bias = weight([out_ch], bias_dt) if bias else None,
         cache = cache,
+        taps = taps,
     )
 
     def forward(s, x, grid, shape, cache = None):

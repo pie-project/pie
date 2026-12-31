@@ -8,7 +8,7 @@
 # weight's own dtype.
 
 load("../../models/lib/vocoder.poem", "transpose_reach")
-load("./codec.poem", "notes_leaf")
+load("./codec.poem", "conv_rows", "notes_leaf", "stored_as")
 
 F32 = raw(dtype.f32)
 
@@ -82,13 +82,13 @@ def read_weight_normed(b, w, stem, dims, dim = 0):
         return
     v, g = weight_norm_legs(stem)
     if g == None:
-        b.read_expr(w, src(v).transmute(w.shape, stored(v)))
+        b.read_expr(w, conv_rows(src(v), v, w.shape, dims[2]))
         return
     if dim != 0:
         fail("a weight norm over axis {} of `{}` is not folded here".format(dim, stem))
     flat = [dims[0], w.shape[1]]
     by = _scale(b, w.name + ".wn", stem, dims, 0, [dims[0], 1])
-    _land(b, w, (src(v).transmute(flat, stored(v)), v), flat, by)
+    _land(b, w, (conv_rows(src(v), v, flat, dims[2]), v), flat, by)
 
 def weight_normed(b, at, stem, dims):
     """The kernel at `stem` as [`read_weight_normed`] folds it, `[out, in ·
@@ -96,6 +96,7 @@ def weight_normed(b, at, stem, dims):
     for what is composed of several."""
     flat = [dims[0], dims[1] * dims[2]]
     v, g = weight_norm_legs(stem)
+    conv_rows(src(v), v, flat, dims[2])
     x = _push(b, at + ".held", _f32(v, flat), flat)
     if g != None:
         for i, f in enumerate(_scale(b, at + ".wn", stem, dims, 0, [dims[0], 1])):
@@ -150,7 +151,7 @@ def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 
         # taken whole, its taps picked, and its axes laid, each a gather
         # over the import's own buffer.
         held = [c_in, c_out, kernel]
-        whole = _push(b, at + ".src", src(v) if [int(d) for d in shape(v)] == held else src(v).transmute(held, enc), held, enc)
+        whole = _push(b, at + ".src", stored_as(v, held), held, enc)
         picked = _push(b, at + ".taps", whole.gather(2, idx), [c_in, c_out, u * taps], enc)
         laid = picked.permute([c_in, c_out, u, taps], [1, 2, 0, 3], enc)
         if g != None:
@@ -161,7 +162,7 @@ def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 
         # them block by block.
         c = c_in
         own = [c, u, 1, taps]
-        k = _push(b, at + ".own", src(v).gather(2, idx).transmute(own, enc), own, enc)
+        k = _push(b, at + ".own", stored_as(v, [c, 1, kernel]).gather(2, idx).transmute(own, enc), own, enc)
         if enc != F32:
             k = _push(b, at + ".own32", k.cast(F32), own)
         k = _push(b, at + ".reached", k.scale_by(factors[0]), own)

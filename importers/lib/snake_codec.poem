@@ -2,7 +2,7 @@
 # projection with its layer scale folded in, a bias negated, and an
 # upsampler and a decoder of DAC's own names.
 
-load("./codec.poem", "notes_leaf", "read_expr", "read_tensor")
+load("./codec.poem", "notes_leaf", "read_expr", "read_tensor", "stored_as")
 load("./vocoder.poem", "read_conv_transpose", "read_weight_normed")
 
 def cast_to(expr, held, want):
@@ -40,7 +40,7 @@ def read_upsampler(b, u, stem, dim, r):
     phase, and its ConvNeXt block (`1`)."""
     n = lambda leaf: stem + "." + leaf
     w = n("0.conv.weight")
-    read_expr(b, u.w.w, w, lambda: src(w).permute([dim, dim, r], [1, 2, 0], stored(w)).transmute([r * dim, dim], stored(w)))
+    read_expr(b, u.w.w, w, lambda: stored_as(w, [dim, dim, r]).permute([dim, dim, r], [1, 2, 0], stored(w)).transmute([r * dim, dim], stored(w)))
     read_expr(b, u.w.bias, n("0.conv.bias"), lambda: src(n("0.conv.bias")).gather(0, [o // r for o in range(r * dim)]))
     dw = n("1.dwconv.conv.weight")
     read_expr(b, u.dw.w, dw, lambda: src(dw).transmute([dim, 7], stored(dw)))

@@ -5,7 +5,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb", "stored_as")
 
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
@@ -44,6 +44,7 @@ def checkpoints(b, s, c):
         dtype."""
         v, g = stem + ".weight_v", stem + ".weight_g"
         def normed():
+            stored_as(v, shape)
             k = "voxcpm2.wn." + w.name
             rows = [shape[0], 1, 1]
             reads.push(tensor(k + ".sq", f32_of(v).unary("square"), F32, shape = shape, internal = True))

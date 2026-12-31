@@ -15,6 +15,7 @@ def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
     s = struct(
         w = weight([c_out, per * taps]),
         bias = weight([c_out], dtype.f32),
+        taps = taps,
     )
 
     def forward(s, x, grid):

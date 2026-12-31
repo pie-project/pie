@@ -1679,20 +1679,26 @@ def kernel_rows(name, want, channels = 3):
     kernel, each channel's cells together: as it lies where its channels are
     stored second (torch's), turned where they are last (mlx's)."""
     held = shape(name, assumed = want)
-    if len(held) < 4 or held[1] == channels:
+    if len(held) < 3 or held[1] == channels:
         return flattened(name, want, broadcast = True)
     if held[-1] != channels:
         fail("`{}` is stored {}: a kernel over {} channels holds them second or last".format(name, held, channels))
     last = len(held) - 1
     return src(name).permute(held, [0, last] + list(range(1, last)), stored(name)).transmute(want, stored(name))
 
-def conv_rows(e, name, want):
+def conv_rows(e, name, want, taps = None):
     """`e`, the convolution stored as `name` or rows of it, as `want`, a row
     an output's kernel. Its channels are stored second; one that holds them
     last is refused, and with it its release: a kernel of 3 x 3 over three
-    channels looks the same either way."""
+    channels looks the same either way. A picture's tells by its square taps,
+    one along time by its `taps`; of one tap or one channel, both are one."""
     held = shape(name, assumed = want)
-    if len(held) in [4, 5] and held[-1] != held[-2]:
+    if taps == None:
+        last = len(held) in [4, 5] and held[-1] != held[-2]
+    else:
+        channels = want[1] // taps
+        last = len(held) > 2 and channels != 1 and taps != 1 and held[1] != channels
+    if last:
         fail("`{}` is stored {}: a convolution's channels are read second, before its taps".format(name, held))
     return e.transmute(want, stored(name))
 
@@ -1708,6 +1714,14 @@ def read_conv(b, cv, stem, rows = None):
     b.read_over(cv.w, name, lambda e: conv_rows(e.gather(0, rows), name, cv.w.shape))
     b.read_over(cv.bias, stem + ".bias", lambda e: e.gather(0, rows))
 
+def read_time_conv(b, cv, stem, part = None):
+    """The convolution `cv` along time (`models/lib/nn.poem`'s `conv3d`) from
+    `stem`, its bias where it has one beside, of the part `part`."""
+    name = stem + ".weight"
+    read_expr(b, cv.w, name, lambda: conv_rows(src(name), name, cv.w.shape, cv.taps), part = part)
+    if cv.bias != None:
+        read_tensor(b, cv.bias, stem + ".bias", part = part)
+
 def read_conv_head(b, cv, stem, held):
     """`cv` from the first of the `held` rows of the convolution at `stem`."""
     name, rows = stem + ".weight", cv.w.shape[0]
@@ -1722,13 +1736,18 @@ def _read_kernel(b, w, name, e):
     else:
         b.read_expr(w, e, names = name)
 
+def stored_as(name, dims):
+    """The tensor `name`, refused where it is not stored `dims`: a kernel
+    whose axes move by their places."""
+    if list(shape(name, assumed = dims)) != dims:
+        fail("`{}` is stored {} and read {}, its taps last".format(name, shape(name), dims))
+    return src(name)
+
 def read_deconv(b, w, bias, stem, c_in, c_out, factor):
     """A transposed convolution of `factor` squared taps, `factor` apart, as
     the product `w` to `c_out` channels of as many cells, and its `bias`."""
     name, dims = stem + ".weight", [c_in, c_out, factor, factor]
-    if list(shape(name, assumed = dims)) != dims:
-        fail("`{}` is stored {} and read {}, in by out by its taps".format(name, shape(name), dims))
-    b.read_expr(w, src(name).permute(dims, [1, 2, 3, 0], stored(name)).transmute([c_out * factor * factor, c_in], stored(name)))
+    b.read_expr(w, stored_as(name, dims).permute(dims, [1, 2, 3, 0], stored(name)).transmute([c_out * factor * factor, c_in], stored(name)))
     b.read(bias, stem + ".bias")
 
 def squeezed(name):

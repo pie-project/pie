@@ -2,7 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_time_conv")
 load("./lib/vocoder.poem", "read_conv_transpose")
 
 # How a Haru checkpoint is laid out (Hugging Face `lm.*`, `head.*`,
@@ -13,17 +13,12 @@ def read_b(b, proj, stem, part):
     read_tensor(b, proj.w, stem + ".weight", part = part)
     read_tensor(b, proj.bias, stem + ".bias", part = part)
 
-def read_conv(b, cv, stem, part):
-    name = stem + ".weight"
-    read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)), part = part)
-    read_tensor(b, cv.bias, stem + ".bias", part = part)
-
 def read_scalar(b, w, name, part):
     """A scalar buffer, the same across `w`'s width, f32."""
     read_expr(b, w, name, lambda: src(name).transmute([1], stored(name)).gather(0, [0] * w.shape[0]), part = part)
 
 def read_cn(b, blk, stem, part):
-    read_conv(b, blk.conv, stem + ".conv", part)
+    read_time_conv(b, blk.conv, stem + ".conv", part)
     read_tensor(b, blk.norm.w, stem + ".norm.weight", part = part)
     read_tensor(b, blk.gamma, stem + ".gamma", part = part)
     read_tensor(b, blk.ffn_norm.w, stem + ".ffn_norm.weight", part = part)
@@ -88,7 +83,7 @@ def read_audio(b, s, c):
     cd = s.codec
     if cd == None:
         return
-    read_conv(b, cd.dec_stem, "codec.decoder.stem", part)
+    read_time_conv(b, cd.dec_stem, "codec.decoder.stem", part)
     for si, st in enumerate(cd.dec_stages):
         for bi, blk in enumerate(st):
             read_cn(b, blk, "codec.decoder.stages.{}.{}".format(si, bi), part)
@@ -96,14 +91,14 @@ def read_audio(b, s, c):
     for ui, up in enumerate(cd.dec_ups):
         st = a.strides[ui]
         read_conv_transpose(b, up, "codec.decoder.up.{}".format(ui), a.codec_dims[ui], a.codec_dims[ui + 1], 2 * st, st, 0, causal = True, part = part)
-    read_conv(b, cd.dec_head, "codec.decoder.head", part)
-    read_conv(b, cd.enc_stem, "codec.encoder.stem", part)
+    read_time_conv(b, cd.dec_head, "codec.decoder.head", part)
+    read_time_conv(b, cd.enc_stem, "codec.encoder.stem", part)
     for si, st in enumerate(cd.enc_stages):
         for bi, blk in enumerate(st):
             read_cn(b, blk, "codec.encoder.stages.{}.{}".format(si, bi), part)
     for di, dn in enumerate(cd.enc_dns):
-        read_conv(b, dn, "codec.encoder.down.{}".format(di), part)
-    read_conv(b, cd.enc_head, "codec.encoder.head", part)
+        read_time_conv(b, dn, "codec.encoder.down.{}".format(di), part)
+    read_time_conv(b, cd.enc_head, "codec.encoder.head", part)
 
 def checkpoints(b, s, c):
     if s.tokenizer != None:

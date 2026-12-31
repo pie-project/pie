@@ -9,7 +9,7 @@
 # Each weight is read under its canonical name, the path of its field in
 # the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb", "shared_table")
+load("./lib/codec.poem", "conv_rows", "read_expr", "read_from", "read_tensor", "read_wb", "shared_table", "stored_as")
 
 F32 = raw(dtype.f32)
 
@@ -29,7 +29,7 @@ def kernel_legs(stem):
             return pair
     return pairs[-1]
 
-def read_kernel(b, w, stem, laid = None):
+def read_kernel(b, w, stem, taps = None, laid = None):
     """The weight `w` from `stem`'s kernel: stored whole, or `g * v / ‖v‖`,
     the norm over all but the kernel's leading axis (torch's
     `weight_norm(dim = 0)`), computed in f32. `laid`, where given, lays the
@@ -40,6 +40,8 @@ def read_kernel(b, w, stem, laid = None):
     v, g = kernel_legs(stem)
     def lay():
         held = shape(v)
+        if taps != None:
+            conv_rows(src(v), v, w.shape, taps)
         shaped = laid if laid != None else lambda e, enc: (e, held, [held[0]] + [1 for _ in held[1:]])
         if g == None:
             e, _, _ = shaped(src(v), stored(v))
@@ -89,7 +91,7 @@ def checkpoints(b, s, c):
             read_expr(reads, leg, name, lambda: src(name).transmute(leg.shape, stored(name)))
 
     def read_conv(reads, cv, stem, biased = True):
-        read_kernel(reads, cv.w, stem)
+        read_kernel(reads, cv.w, stem, cv.taps)
         if biased:
             read_tensor(reads, cv.bias, stem + ".bias")
 
@@ -104,6 +106,7 @@ def checkpoints(b, s, c):
         taps = up.w.name + ".taps"
 
         def laid(e, enc):
+            stored_as(kernel_legs(stem)[0], [c_in, c_out, 2 * r])
             # Taps leading (one whole gather), padded along them (a few
             # stretches), then laid out (one whole gather), each its own step.
             reads.push(tensor(taps + ".k", e.permute([c_in, c_out, 2 * r], [2, 1, 0], enc), enc, shape = [2 * r, c_out, c_in], internal = True))
@@ -112,7 +115,7 @@ def checkpoints(b, s, c):
             reads.push(tensor(taps + ".laid", out(taps).permute([3, r, c_out, c_in], [2, 1, 3, 0], enc, flip = [3]), enc, shape = [c_out, r, c_in, 3], internal = True))
             return (out(taps + ".laid"), [c_out, r, c_in, 3], [1, 1, c_in, 1])
 
-        read_kernel(reads, up.w, stem, laid)
+        read_kernel(reads, up.w, stem, laid = laid)
         bias = stem + ".bias"
         read_expr(reads, up.bias, bias, lambda: src(bias).gather(0, [o // r for o in range(r * c_out)]))
 
