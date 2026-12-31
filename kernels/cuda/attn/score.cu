@@ -9,11 +9,11 @@ namespace pie::attn {
 // block a lane walks its heads in order, so each key's sum is the heads' in
 // order and no two blocks touch a row. A lane's row is found through
 // `keys_at`, one address a fire lane; 0: no reader, no row.
-template <int HEAD_DIM_MAX, int WARPS, bool HND_LAYOUT>
+template <class T, class KV, int HEAD_DIM_MAX, int WARPS, bool HND_LAYOUT>
 __global__ void score_capture(
-    const bf16* __restrict__ q,
+    const T* __restrict__ q,
     const i32* __restrict__ qo_indptr,
-    const bf16* __restrict__ k_pages,
+    const KV* __restrict__ k_pages,
     const i32* __restrict__ kv_page_indices,
     const i32* __restrict__ kv_page_indptr,
     const i32* __restrict__ kv_last_page_lens,
@@ -84,10 +84,10 @@ __global__ void score_capture(
                 continue;
             }
 
-            const bf16* q_row =
+            const T* q_row =
                 q + (static_cast<long long>(q_index) * num_q_heads + head) * head_dim;
             for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += threads) {
-                q_s[d] = bf16_to_f32(q_row[d]);
+                q_s[d] = Elem<T>::to_f32(q_row[d]);
             }
             __syncthreads();
 
@@ -98,7 +98,7 @@ __global__ void score_capture(
                 KvSlot slot;
                 slot.page = static_cast<int>(kv_page_indices[page_first + page_in_req]);
                 slot.offset_in_page = j - page_in_req * page_size;
-                const bf16* k_row =
+                const KV* k_row =
                     k_pages + kv_dst_index<HND_LAYOUT>(slot, kv_head * head_dim, page_size,
                                                        num_kv_heads, head_dim, stride_page);
                 float dot = 0.f;
@@ -106,7 +106,7 @@ __global__ void score_capture(
                 for (int u = 0; u < VPT; ++u) {
                     const int d = lane + u * 32;
                     if (d < head_dim) {
-                        dot += q_s[d] * bf16_to_f32(k_row[d]);
+                        dot += q_s[d] * Elem<KV>::to_f32(k_row[d]);
                     }
                 }
 
@@ -140,7 +140,7 @@ __global__ void score_capture(
                 KvSlot slot;
                 slot.page = static_cast<int>(kv_page_indices[page_first + page_in_req]);
                 slot.offset_in_page = j - page_in_req * page_size;
-                const bf16* k_row =
+                const KV* k_row =
                     k_pages + kv_dst_index<HND_LAYOUT>(slot, kv_head * head_dim, page_size,
                                                        num_kv_heads, head_dim, stride_page);
                 float dot = 0.f;
@@ -148,7 +148,7 @@ __global__ void score_capture(
                 for (int u = 0; u < VPT; ++u) {
                     const int d = lane + u * 32;
                     if (d < head_dim) {
-                        dot += q_s[d] * bf16_to_f32(k_row[d]);
+                        dot += q_s[d] * Elem<KV>::to_f32(k_row[d]);
                     }
                 }
                 dot = ::pie::warp_sum(dot);

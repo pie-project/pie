@@ -22,6 +22,7 @@ pub mod clock;
 pub mod decoded;
 pub mod dense;
 mod dispatch;
+pub mod ended;
 pub mod error;
 pub mod experts;
 pub mod floor;
@@ -34,6 +35,7 @@ pub mod kernel_profile;
 pub mod kernels_slang;
 pub mod layout_abi;
 pub mod mask;
+pub mod matrices;
 pub mod named;
 pub mod naming;
 pub mod plugins;
@@ -59,8 +61,8 @@ pub mod window;
 
 pub use backend::{Buffer, GpuApi, Memory};
 pub use books::{Books, Owner};
-pub use error::{Fault, Result, kernel, storage_buffers, workgroups};
-pub use handles::{Binding, Handles, NIL};
+pub use error::{Fault, Result, kernel, storage_buffers, workgroup_memory, workgroups};
+pub use handles::{Binding, Handles, NIL, view_start};
 pub use settle::{Airborne, Arms, Done};
 
 /// In the tab, a turn given up while a wait's condition does not hold: the

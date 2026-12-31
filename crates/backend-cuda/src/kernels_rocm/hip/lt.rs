@@ -555,6 +555,10 @@ pub unsafe fn matmul(
     stream: Stream,
 ) -> Result<bool, Refused> {
     const CALL: &str = "hipblasLtMatmul";
+    if crate::kernels_cuda::jit::device::cardless() {
+        crate::kernels_cuda::sizing::counted();
+        return Ok(true);
+    }
     let lt = library(CALL)?;
     let mut devices = registry().lock().expect("lock poisoned");
     let dev = device_of(lt, &mut devices)?;

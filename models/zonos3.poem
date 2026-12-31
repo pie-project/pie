@@ -3,15 +3,12 @@
 # (AttnRes) and latent MoE layers, and its audio front end (codebook, speaker
 # and conditioning embeddings), the part `audio`, which a deployment may serve
 # without; its codec's decoder (`codec`), a part of its own; and, where the
-# release speaks in the voice of a clip, what hears one (`clip`), another. The mixers'
-# projections are the group `proj`, the routed banks `experts`, the rest
-# `dense`: under 4-bit targets the dense group stays at the compute dtype.
+# release speaks in the voice of a clip, what hears one (`clip`), another.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "res_blend", "residual_add")
-load("./lib/peft.poem", "residual_lora")
 load("./lib/mect.poem", "mect")
-load("./lib/mimi.poem", "mimi_tf_layer")
+load("./lib/mimi.poem", "codec_dims", "codec_stage", "rows_input")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_no_scale")
@@ -77,6 +74,15 @@ VOICES = [
 # RMS-normalized per head, the queries then scaled by each head's |temperature|,
 # latent SwiGLU MoE, and hybrid decoder layer.
 
+# The languages a request names, each by the grammar its release writes a text
+# out by (`registries/languages.json`).
+LANGUAGES = {code: code for code in [
+    "de", "es", "it", "ja", "ko", "ar", "bn", "bg", "cs", "da", "nl", "fi",
+    "ka", "el", "gu", "he", "hi", "hu", "id", "kn", "ms", "ml", "mr", "or",
+    "pl", "pa", "ro", "ru", "sk", "sv", "tl", "ta", "te", "th", "tr", "uk",
+    "ur", "vi",
+]} | {"en_us": "en", "en_gb": "en", "fr_fr": "fr", "pt_br": "pt", "cmn": "zh", "no": "nb"}
+
 def attn_res(history, query, ones, eps):
     """The softmax blend of every sublayer's output so far, each weighed by
     its RMS-normed dot with `query` (`ones` the norm's gain: the release's
@@ -107,20 +113,20 @@ def audio_frontend(c):
     for n in a.cond_buckets:
         rows += n
     s = struct(
-        table = embed(rows, c.hidden, dtype.bf16),
-        speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True) if a.speaker_dim != None else None,
+        table = embed(rows, c.hidden),
+        speaker_proj = linear(a.speaker_dim, c.hidden, bias = True) if a.speaker_dim != None else None,
     )
 
     def forward(s, arm, y):
-        scale = arm.input("embed_scale", dtype.f32, "row", 1)
-        codes = arm.input("codes", dtype.i32, "row", a.n_codebooks)
-        weights = arm.input("code_weights", dtype.f32, "row", a.n_codebooks)
+        scale = arm.input("embed_scale", "row", 1, dtype.f32)
+        codes = arm.input("codes", "row", a.n_codebooks, dtype.i32)
+        weights = arm.input("code_weights", "row", a.n_codebooks, dtype.f32)
         wide = y.cast(dtype.f32) * scale
         if s.speaker_proj != None:
-            speaker = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
-            wide = wide + speaker.cast(dtype.f32) * arm.input("speaker_weight", dtype.f32, "row", 1)
+            speaker = s.speaker_proj(arm.input("speaker", "row", a.speaker_dim))
+            wide = wide + speaker.cast(dtype.f32) * arm.input("speaker_weight", "row", 1, dtype.f32)
         if c.clip != None:
-            wide = wide + arm.input("clip", dtype.bf16, "row", c.hidden).cast(dtype.f32)
+            wide = wide + arm.input("clip", "row", c.hidden).cast(dtype.f32)
         return residual_add(wide.cast(y.dtype), ops.gather.embed_weighted(codes, weights, s.table, rows))
 
     return module(s, forward)
@@ -130,23 +136,23 @@ def gdn_mixer(c):
     qkv = 2 * k_w + v_w
     in_w = qkv + v_w + 2 * c.gdn_v_heads
     s = struct(
-        gdn_in = linear(c.hidden, in_w, group = "proj"),
+        gdn_in = linear(c.hidden, in_w),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.gdn_v_heads]),
         a_log = weight([c.gdn_v_heads], dtype.f32),
         norm = weight([c.gdn_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, group = "proj"),
-        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
-        delta_state = state([c.gdn_v_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
+        out_proj = linear(v_w, c.hidden),
+        conv_state = state([c.conv_kernel, qkv]),
+        delta_state = state([c.gdn_v_heads, c.gdn_dim, c.gdn_dim], dtype.f32),
     )
 
-    def forward(s, x, inputs, _positions = None):
+    def forward(s, x, _positions = None):
         raw = s.gdn_in(x)
         qkv_raw, rem = ops.gather.split_cols(raw, qkv)
         z, ba = ops.gather.split_cols(rem, v_w)
-        qkv_v = s.conv(qkv_raw, inputs.state(s.conv_state))
+        qkv_v = s.conv(qkv_raw, s.conv_state)
         gates = gdn_gates(ba, s.dt_bias, s.a_log)
-        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.gdn_heads, c.gdn_v_heads, c.gdn_dim, c.gdn_dim)
+        core = ops.ssm.gated_delta(qkv_v, gates, s.delta_state, c.gdn_heads, c.gdn_v_heads, c.gdn_dim, c.gdn_dim)
         return s.out_proj(rmsnorm_gated(core, z, s.norm, c.gdn_dim, c.eps, "silu"))
 
     return module(s, forward)
@@ -156,20 +162,20 @@ def gated_gqa(c):
     phd = c.pad_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
         temp = weight([c.q_heads], dtype.f32),
-        gate = linear(c.hidden, c.q_heads, group = "dense"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        gate = linear(c.hidden, c.q_heads),
+        o_proj = linear(c.q_heads * hd, c.hidden),
         kv = state([tokens, 2, c.kv_heads, phd], getattr(c, "kv", None)),
     )
 
-    def forward(s, x, inputs, positions):
+    def forward(s, x, positions):
         gate = s.gate(x)
         temp = (fill_like(gate.cast(dtype.f32), 0.0) + s.temp).abs()
         q_raw = rmsnorm_no_scale(s.q_proj(x), hd, c.qk_eps)
-        q_scaled = (q_raw.cast(dtype.f32) * temp).cast(q_raw.dtype)
+        q_scaled = (q_raw.cast(dtype.f32) * temp.spread(hd)).cast(q_raw.dtype)
         k = rmsnorm_no_scale(s.k_proj(x), hd, c.qk_eps)
         qkv = ops.gather.concat_cols([q_scaled, k, s.v_proj(x)])
         if phd == hd:
@@ -177,9 +183,8 @@ def gated_gqa(c):
         else:
             q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
-        pages = inputs.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, phd, sm_scale, mask = True)
         if phd != hd:
             o, _ = ops.gather.split_q_gate(o, hd)
         return s.o_proj(gate_sigmoid_mul_heads(o, gate, hd, 1.0))
@@ -189,13 +194,13 @@ def gated_gqa(c):
 def latent_moe(c, n_experts, top_k):
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.eps),
-        router = linear(c.hidden, n_experts, group = "dense"),
+        router = linear(c.hidden, n_experts),
         bias = weight([n_experts], dtype.f32),
-        latent_down = linear(c.hidden, c.moe_latent, group = "dense"),
-        latent_up = linear(c.moe_latent, c.hidden, group = "dense"),
-        gate = expert_bank(n_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        up = expert_bank(n_experts, c.moe_inter, c.moe_latent, group = "experts"),
-        down = expert_bank(n_experts, c.moe_latent, c.moe_inter, group = "experts"),
+        latent_down = linear(c.hidden, c.moe_latent),
+        latent_up = linear(c.moe_latent, c.hidden),
+        gate = expert_bank(n_experts, c.moe_inter, c.moe_latent),
+        up = expert_bank(n_experts, c.moe_inter, c.moe_latent),
+        down = expert_bank(n_experts, c.moe_latent, c.moe_inter),
     )
 
     # The `top_k` are picked by their logit less the expert's balancing
@@ -217,26 +222,22 @@ def latent_moe(c, n_experts, top_k):
 def decoder_layer(l, c, n_experts, top_k):
     is_attn = (l + 1) % c.attn_every == 0
     s = struct(
-        attn_q = weight([c.hidden], dtype.bf16),
+        attn_q = weight([c.hidden]),
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         mixer = gated_gqa(c) if is_attn else gdn_mixer(c),
-        mlp_q = weight([c.hidden], dtype.bf16),
+        mlp_q = weight([c.hidden]),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = (
-            swiglu(c.hidden, c.dense_inter, group = "proj")
+            swiglu(c.hidden, c.dense_inter)
             if l < c.dense_layers
             else latent_moe(c, n_experts, top_k)
         ),
-        # A request's adapter, held only where the audio part is cut.
-        lora = unless_part("audio", residual_lora(c.hidden)),
     )
 
     def forward(s, history, inputs, positions, ones):
         h_in = attn_res(history, s.attn_q, ones, c.eps)
         x = s.attn_norm(h_in)
-        o = s.mixer(x, inputs, positions)
-        if s.lora != None:
-            o = s.lora(x, o)
+        o = s.mixer(x, positions)
         history = grown(history, o, 2 * l, c.res_block)
         m_in = attn_res(history, s.mlp_q, ones, c.eps)
         m = s.mlp(s.mlp_norm(m_in))
@@ -252,43 +253,21 @@ def codec_books(c):
     k = c.codec
     later = k.books - 1
     s = struct(
-        first = embed(k.book_size, k.book_dim, dtype.bf16),
-        first_proj = linear(k.book_dim, k.semantic, dtype.bf16, bias = True),
+        first = embed(k.book_size, k.book_dim),
+        first_proj = linear(k.book_dim, k.semantic, bias = True),
         blocks = [convnext_rows(k.semantic, k.semantic_ffn, k.eps) for _ in range(k.semantic_layers)],
-        out = linear(k.semantic, k.latent, dtype.bf16, bias = True),
-        books = [embed(k.book_size, k.book_dim, dtype.bf16) for _ in range(later)],
-        books_proj = linear(later * k.book_dim, k.latent, dtype.bf16, bias = dtype.f32),
+        out = linear(k.semantic, k.latent, bias = True),
+        books = [embed(k.book_size, k.book_dim) for _ in range(later)],
+        books_proj = linear(later * k.book_dim, k.latent, bias = dtype.f32),
     )
 
     def forward(s, arm):
-        codes = ops.gather.split_cols(arm.input("codes", dtype.i32, "row", k.books), [1] * k.books)
+        codes = ops.gather.split_cols(arm.input("codes", "row", k.books, dtype.i32), [1] * k.books)
         x = s.first_proj(s.first(codes[0]))
         for blk in s.blocks:
-            x = blk(x, arm)
+            x = blk(x)
         rest = ops.gather.concat_cols([book(code) for book, code in zip(s.books, codes[1:])])
         return residual_add(s.books_proj(rest), s.out(x))
-
-    return module(s, forward)
-
-def codec_stage(d, width_in, width_out):
-    """One of the codec's transformers (`mimi_tf_layer`) between its
-    projections, or one that reads its rows as they come (`width_in` none).
-    Where `width_out` is stated, a row's columns are two rows of the next
-    stage's, the earlier first: each stage of the decoder runs at twice the
-    rate of the one before it."""
-    s = struct(
-        input = linear(width_in, d.hidden, group = "proj") if width_in != None else None,
-        layers = [mimi_tf_layer(d) for _ in range(d.layers)],
-        output = linear(d.hidden, width_out, group = "proj") if width_out != None else None,
-    )
-
-    def forward(s, x, arm):
-        positions = arm.positions()
-        if s.input != None:
-            x = s.input(x)
-        for layer in s.layers:
-            x = layer(x, arm, positions)
-        return s.output(x) if s.output != None else x
 
     return module(s, forward)
 
@@ -298,24 +277,19 @@ def codec_bins(k):
     side."""
     s = struct(
         blocks = [convnext_rows(k.head, k.head_ffn, k.eps) for _ in range(k.head_layers)],
-        norm = layernorm(k.head, dtype.bf16, eps = k.eps),
-        outs = [linear(k.head, n + 2, dtype.bf16, bias = True) for n in k.n_ffts],
+        norm = layernorm(k.head, eps = k.eps),
+        outs = [linear(k.head, n + 2, bias = True) for n in k.n_ffts],
     )
 
-    def forward(s, x, arm):
+    def forward(s, x):
         for blk in s.blocks:
-            x = blk(x, arm)
-        x = ops.gather.rows(s.norm(x), arm.readout_rows())
+            x = blk(x)
+        x = s.norm(x).read()
         bins = [istft_head(out(x), n, most = 100.0, phase = "angle") for out, n in zip(s.outs, k.n_ffts)]
         output("magnitude", ops.gather.concat_cols([m for m, _ in bins]))
         output("phase", ops.gather.concat_cols([p for _, p in bins]))
 
     return module(s, forward)
-
-def rows_input(arm, width):
-    """The rows a stage reads of the one before it, named by their width: an
-    input is one width under a name."""
-    return arm.input("frames.{}".format(width), dtype.bf16, "row", width)
 
 def codec_reading(i):
     """The reading of the codec's stage `i`."""
@@ -331,15 +305,15 @@ def codec_host(c):
     wide = len(k.n_ffts) * k.mix_taps
     s = struct(
         mix = weight([wide], dtype.f32),
-        voices = embed(sum_of([frames for _, frames in c.voices]), 4 * k.books, dtype.bf16) if c.voices else None,
+        voices = embed(sum_of([frames for _, frames in c.voices]), 4 * k.books) if c.voices else None,
     )
 
     def forward(s, mix, voice):
-        row = ops.gather.rows(mix.tokens(), mix.readout_rows()).cast(dtype.f32)
+        row = mix.tokens().read().cast(dtype.f32)
         output("taps", iota_like(row, wide) * 0.0 + s.mix)
         if s.voices == None:
             return
-        held = ops.gather.rows(s.voices(voice.tokens()), voice.readout_rows()).cast(dtype.f32)
+        held = s.voices(voice.tokens()).read().cast(dtype.f32)
         first = iota_like(held, k.books) * 4.0
         output("codes", held.gather_cols(first) + held.gather_cols(first + 1.0) * 256.0)
 
@@ -368,9 +342,9 @@ def codec_decoder(c):
             x = s.books(arm) if i == 0 else rows_input(arm, k.stages[i][1])
             x = stage(x, arm)
             if i < last:
-                output("hidden", ops.gather.rows(x, arm.readout_rows()))
+                output("hidden", x.read())
             else:
-                s.bins(x, arm)
+                s.bins(x)
 
     return module(s, forward)
 
@@ -391,26 +365,25 @@ def clip_layer(d):
     wide = d.heads * hd
     s = struct(
         attn_norm = rmsnorm(d.hidden, eps = d.eps),
-        q = linear(d.hidden, wide, group = "proj"),
-        k = linear(d.hidden, wide, group = "proj"),
-        v = linear(d.hidden, wide, group = "proj"),
+        q = linear(d.hidden, wide),
+        k = linear(d.hidden, wide),
+        v = linear(d.hidden, wide),
         temp = weight([d.heads], dtype.f32),
-        o = linear(wide, d.hidden, group = "proj"),
+        o = linear(wide, d.hidden),
         mlp_norm = rmsnorm(d.hidden, eps = d.eps),
-        mlp = swiglu(d.hidden, d.inter, group = "proj"),
+        mlp = swiglu(d.hidden, d.inter),
         kv = state([tokens, 2, d.heads, hd]),
     )
 
-    def forward(s, y, arm, positions):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q = rmsnorm_no_scale(s.q(x), hd, d.qk_eps)
         temp = (iota_like(q.cast(dtype.f32), d.heads) * 0.0 + s.temp).abs()
-        q = (q.cast(dtype.f32) * temp).cast(q.dtype)
+        q = (q.cast(dtype.f32) * temp.spread(hd)).cast(q.dtype)
         k = rmsnorm_no_scale(s.k(x), hd, d.qk_eps)
         q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, s.v(x), s.kv)
-        plan = ops.attn.plan(arm, d.heads, d.heads, hd, None)
-        o = ops.attn.paged(q, plan, arm.kv(s.kv), None, hd, d.heads, f32(1.0 / f32(sqrt(hd))), causal = False)
+        k, v = s.kv.append(k, s.v(x))
+        o = ops.attention(q, k, v, hd, f32(1.0 / f32(sqrt(hd))), causal = False)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -427,25 +400,26 @@ def clip_encoder(c):
     s = struct(
         stages = [codec_stage(dims, width_in, width_out) for dims, width_in, width_out in k.stages],
         in_norm = rmsnorm(d.hidden, eps = d.eps),
-        input = linear(d.hidden, d.hidden, group = "proj"),
+        input = linear(d.hidden, d.hidden),
         frames = [clip_layer(d) for _ in range(d.layers)],
         out_norm = rmsnorm(d.hidden, eps = d.eps),
-        latents = linear(k.group * d.hidden, c.hidden, group = "proj", bias = dtype.f32),
-        proj1 = linear(k.group * d.hidden, c.hidden, group = "proj"),
-        proj2 = linear(c.hidden, c.hidden, group = "proj"),
+        latents = linear(k.group * d.hidden, c.hidden, bias = dtype.f32),
+        proj1 = linear(k.group * d.hidden, c.hidden),
+        proj2 = linear(c.hidden, c.hidden),
     )
 
     def forward(s, stages, frames, rows):
         for stage, arm, (dims, width_in, _) in zip(s.stages, stages, k.stages):
             x = rows_input(arm, width_in if width_in != None else dims.hidden)
-            output("hidden", ops.gather.rows(stage(x, arm), arm.readout_rows()))
+            output("hidden", stage(x, arm).read())
         positions = frames.positions()
-        x = s.input(s.in_norm(rows_input(frames, d.hidden)))
+        # (a clip of 30 s, 15 frames a second)
+        x = s.input(s.in_norm(rows_input(frames, d.hidden, min(clip_frames(c), 30 * 15))))
         for layer in s.frames:
-            x = layer(x, frames, positions)
-        output("hidden", ops.gather.rows(s.out_norm(x), frames.readout_rows()))
-        latents = s.latents(rows.input("latents", dtype.bf16, "row", k.group * d.hidden))
-        heard = s.proj1(rows.input("heard", dtype.bf16, "row", k.group * d.hidden))
+            x = layer(x, positions)
+        output("hidden", s.out_norm(x).read())
+        latents = s.latents(rows.input("latents", "row", k.group * d.hidden))
+        heard = s.proj1(rows.input("heard", "row", k.group * d.hidden))
         heard = s.proj2(ops.elemwise.gelu(heard, False))
         output("hidden", residual_add(heard, latents))
 
@@ -457,11 +431,11 @@ def zonos3(c):
     top_k = min(c.top_k, n_experts)
     s = struct(
         tokenizer = c.tokenizer,
-        embed = embed(c.vocab, c.hidden, group = "dense"),
-        head = linear(c.hidden, c.out_vocab, group = "dense"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.out_vocab),
         layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
-        final_q = weight([c.hidden], dtype.bf16),
-        ones = weight([c.hidden], dtype.bf16, values = [1.0] * c.hidden),
+        final_q = weight([c.hidden]),
+        ones = weight([c.hidden], values = [1.0] * c.hidden),
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         audio_in = audio_frontend(c),
         codec = codec_decoder(c),
@@ -500,29 +474,18 @@ def zonos3(c):
         for layer in s.layers:
             history = layer(history, lm_in, positions, s.ones)
         y = attn_res(history, s.final_q, s.ones, c.eps)
-        x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
     # The rows a request's sequences hold: the speech model's own reach.
     meta = {"context": c.context}
     if s.codec != None:
         meta = dict(meta, **speech_meta(c, s.clip != None))
-    if s.clip != None and c.clip != None:
-        # Every frame of a clip reads every other (`clip.frames`), 15 a
-        # second: no fire cuts one of 30 s. A deployment whose fires are
-        # wider hears a longer one, up to `most_frames`.
-        meta["fire_rows"] = min(clip_frames(c), 30 * 15)
-
-    # Imported to `target`: under 4-bit codes the dense group stays at the
-    # compute dtype.
-    def precisions(target):
-        return {"dense": compute(target) if target == dtype.u4g64 else target}
 
     return program(
         s,
         forward,
         parts = dict({"audio": "audio_in", "codec": ["codec", "host"]}, **({"clip": "clip"} if c.clip != None or c.speaker != None else {})),
-        precisions = precisions,
         meta = meta,
     )
 
@@ -554,6 +517,10 @@ def speech_meta(c, hears):
         # The codec's last stage runs `2^(stages - 1)` rows a frame.
         "max_frames": c.context >> (len(k.stages) - 1),
         "end": {"code": k.book_size},
+        # Its release makes a line's end a space, then writes the text out as it
+        # is spoken, by the grammar of the request's language (Zyphra/ZONOS3@9d9dfaae
+        # model/src/zonos3/tokenizer/textnorm.py:50-53).
+        "text": {"clean": ["lines"], "spoken": {"language": "en_us", "languages": LANGUAGES}},
         "sampling": {
             "temperature": 0.75,
             "top_k": 80,
@@ -642,22 +609,6 @@ def speech_meta(c, hears):
     if c.budget != None:
         meta["budget"] = c.budget
     return meta
-
-def codec_dims(layers, hidden, heads, inter, window, ahead = None):
-    """A codec stage's transformer: rotary over every head, its keys those of
-    the last `window` rows and of the `ahead` after it."""
-    return struct(
-        layers = layers,
-        hidden = hidden,
-        heads = heads,
-        kv_heads = heads,
-        head_dim = hidden // heads,
-        inter = inter,
-        window = window,
-        ahead = ahead,
-        theta = 10000.0,
-        eps = 1e-5,
-    )
 
 def zac1(depths, release):
     """The ZAC-1 codec's decoder, its stages `depths` deep, as `release`
@@ -841,7 +792,7 @@ SIZES = {
 
 def config(size = "mini", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("ZONOS3", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 

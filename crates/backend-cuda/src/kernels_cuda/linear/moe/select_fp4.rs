@@ -276,6 +276,7 @@ pub(super) fn select_mxfp4_mma(
             Share::Take
         },
     )?;
+    let table = stage_misses(ctx, op, offsets, experts, 8 * nb, fan.route_count, table)?;
     // A fire of a few routes splits K across a cluster of two CTAs
     // (`kernel.moe.mxfp4_cvt_ksplit_until`), each streaming half the codes.
     let ksplit = if cvt && fan.route_count <= ctx.tuning().mxfp4_cvt_ksplit_until() {
@@ -532,6 +533,15 @@ pub fn select_mxfp4_w4a8(
             Share::Take
         },
     )?;
+    let table = stage_misses(
+        ctx,
+        op,
+        offsets,
+        experts,
+        64 * W4A8_GROUPS,
+        fan.route_count,
+        table,
+    )?;
     let tiles = y.width.div_ceil(if glu { 128 } else { 256 });
     let fire = Fire::at(kernel(
         SELECT_FP4_SM120,
@@ -657,6 +667,15 @@ pub fn select_nvfp4_w4a4(
             Share::Take
         },
     )?;
+    let table = stage_misses(
+        ctx,
+        OP,
+        offsets,
+        experts,
+        64 * W4A4_GROUPS,
+        fan.route_count,
+        table,
+    )?;
     let tiles = y.width.div_ceil(256);
     let fire = Fire::at(kernel(
         SELECT_FP4_SM120,
@@ -741,6 +760,7 @@ fn select_mxfp4_w4a8_tma(
             Share::Take
         },
     )?;
+    let table = stage_misses(ctx, OP, offsets, experts, 128, fan.route_count, table)?;
     let (count, kw) = (fan.route_count as usize, x.width as usize);
     let ws = ctx.tuning().mxfp4_w4a8_ws()
         && x.width.is_multiple_of(256)
@@ -899,11 +919,7 @@ pub(super) fn matmul_select_mxfp4(
 ) -> Result<(), Error> {
     const MXFP4_BLOCK: u32 = 32;
 
-    const ROWS_PER_WARP: u32 = 4;
-
-    const DECODE_BLOCK: u32 = 128;
-
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
     debug_assert!(
@@ -957,10 +973,6 @@ pub(super) fn matmul_select_mxfp4(
     }
     let k = stated(op, x.width)?;
     let n = stated(op, nonzero(op, "N, the bank's output width", y.width)?)?;
-    // A lean select (`kernel.moe.mxfp4_select_lean`) runs blocks of two warps.
-    let lean = ctx.tuning().mxfp4_select_lean();
-    let block = if lean { 2 * WARP } else { DECODE_BLOCK };
-    let tile = (block / WARP) * ROWS_PER_WARP;
     let act_div = if fan.by_token { fan.top_k } else { 1 };
 
     let experts = codes.rows.clamp(1, EXPERT_CAP);
@@ -975,6 +987,15 @@ pub(super) fn matmul_select_mxfp4(
             work,
             work_cap,
         } = route_order(ctx, op, routes, &fan, experts)?;
+        let table = stage_misses(
+            ctx,
+            op,
+            offsets,
+            experts,
+            WMMA_ROUTES,
+            fan.route_count,
+            table,
+        )?;
         let wmma = x.dtype == Dtype::Bf16 && ctx.tuning().mxfp4_wmma();
         let entry = if wmma {
             "::pie::linear::moe_matmul_select_mxfp4_wmma".to_string()
@@ -1011,12 +1032,59 @@ pub(super) fn matmul_select_mxfp4(
             &args,
         );
     }
+    select_mxfp4_routed(
+        ctx,
+        op,
+        t,
+        x,
+        Some(routes),
+        codes,
+        scales,
+        bias,
+        y,
+        seat,
+        table,
+        fan.route_count,
+        fan.top_k,
+        act_div,
+    )
+}
+
+/// An MXFP4 bank's per-route launch: each route's expert against its row, or,
+/// with no routes, one expert against every row (the dense product).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_mxfp4_routed(
+    ctx: &Ctx,
+    op: &'static str,
+    t: &str,
+    x: Tensor,
+    routes: Option<Tensor>,
+    codes: Tensor,
+    scales: Tensor,
+    bias: Option<Tensor>,
+    y: &mut Tensor,
+    seat: GroupSeat,
+    table: ExpertTable,
+    route_count: u32,
+    top_k: i32,
+    act_div: i32,
+) -> Result<(), Error> {
+    const ROWS_PER_WARP: u32 = 4;
+    const DECODE_BLOCK: u32 = 128;
+    // A lean select (`kernel.moe.mxfp4_select_lean`) runs blocks of two warps;
+    // its headroom, and the converts' reads, are of 16-bit rows.
+    let wide = x.dtype == Dtype::F32;
+    let lean = !wide && ctx.tuning().mxfp4_select_lean();
+    let block = if lean { 2 * WARP } else { DECODE_BLOCK };
+    let tile = (block / WARP) * ROWS_PER_WARP;
     // The tcgen05 Blackwells widen the codes with their e2m1 converts: the
     // same bits at fewer ALU slots a code.
     #[cfg(feature = "cuda")]
-    let cvt =
-        (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
-            .then_some(SELECT_FP4_SM100);
+    let cvt = (!lean
+        && !wide
+        && ctx.tuning().mxfp4_cvt()
+        && crate::kernels_cuda::linear::gemm_sm100::supported())
+    .then_some(SELECT_FP4_SM100);
     #[cfg(not(feature = "cuda"))]
     let cvt: Option<&'static str> = None;
     let (file, entry) = if let Some(file) = cvt {
@@ -1036,20 +1104,20 @@ pub(super) fn matmul_select_mxfp4(
     ctx.fire(
         op,
         Fire::at(kernel(file, &entry)).apply(Launch::grid(
-            [fan.route_count, y.width.div_ceil(tile), 1],
+            [route_count, y.width.div_ceil(tile), 1],
             [block, 1, 1],
         )),
         &[
             x.arg(),
-            routes.arg(),
+            routes.map_or(ArgValue::ABSENT, |routes| routes.arg()),
             codes.arg(),
             scales.arg(),
             bias.map_or(ArgValue::ABSENT, |bias| bias.arg()),
             y.arg(),
-            fan.top_k.arg(),
+            top_k.arg(),
             act_div.arg(),
-            n.arg(),
-            k.arg(),
+            stated(op, y.width)?.arg(),
+            stated(op, x.width)?.arg(),
             ArgValue::Ptr(seat.cell),
             ArgValue::Ptr(seat.hits),
             ctx.stage(),
@@ -1077,7 +1145,7 @@ pub(super) fn matmul_select_mlxu4(
 
     const DECODE_BLOCK: u32 = 128;
 
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let f = dtype_dispatch!(op, factor, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     debug_assert_eq!(
         scales.dtype,
@@ -1173,13 +1241,24 @@ pub(super) fn matmul_select_mlxu4(
 
     let experts = codes.rows.clamp(1, EXPERT_CAP);
     let tuning = ctx.tuning();
-    if tuning.affine_grouped() && fan.route_count >= tuning.affine_grouped_from() {
+    if tuning.affine_grouped()
+        && fan.route_count > tuning.affine_grouped_reuse().saturating_mul(experts)
+    {
         let RouteOrder {
             order,
             offsets,
             work,
             work_cap,
         } = route_order(ctx, op, routes, &fan, experts)?;
+        let table = stage_misses(
+            ctx,
+            op,
+            offsets,
+            experts,
+            WMMA_ROUTES,
+            fan.route_count,
+            table,
+        )?;
         // The WMMA kernel widens a quad of code words (four u32s) under one
         // factor: a group of fewer codes (2-bit codes in groups of 32) takes
         // the CUDA-core kernel.
@@ -1284,7 +1363,7 @@ pub fn select_nvfp4(
     table: ExpertTable,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let fan = selected(OP, x, routes, y)?;
     let Planes { n, k } = planes(OP, codes, scales, tensor_scales, y.width, x.width)?;
     // A narrow fire on the register-dequant MMA kernel where the profile
@@ -1403,6 +1482,15 @@ pub(crate) fn select_nvfp4_grouped(
         work,
         work_cap,
     } = route_order(ctx, op, routes, fan, experts)?;
+    let table = stage_misses(
+        ctx,
+        op,
+        offsets,
+        experts,
+        WMMA_ROUTES,
+        fan.route_count,
+        table,
+    )?;
     let act_div = if fan.by_token { fan.top_k } else { 1 };
     ctx.fire(
         op,
@@ -1451,8 +1539,10 @@ pub(crate) fn select_nvfp4_routed(
     top_k: i32,
     act_div: i32,
 ) -> Result<(), Error> {
-    // A lean select (`kernel.moe.mxfp4_select_lean`) runs blocks of two warps.
-    let lean = ctx.tuning().mxfp4_select_lean();
+    // A lean select (`kernel.moe.mxfp4_select_lean`) runs blocks of two warps;
+    // its headroom, and the converts' reads, are of 16-bit rows.
+    let wide = x.dtype == Dtype::F32;
+    let lean = !wide && ctx.tuning().mxfp4_select_lean();
     let block = if lean {
         2 * NVFP4_WARP
     } else {
@@ -1465,9 +1555,11 @@ pub(crate) fn select_nvfp4_routed(
     // The tcgen05 Blackwells widen the codes with their e2m1 converts, as
     // the MXFP4 select does: the same bits.
     #[cfg(feature = "cuda")]
-    let cvt =
-        (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
-            .then_some(SELECT_FP4_SM100);
+    let cvt = (!lean
+        && !wide
+        && ctx.tuning().mxfp4_cvt()
+        && crate::kernels_cuda::linear::gemm_sm100::supported())
+    .then_some(SELECT_FP4_SM100);
     #[cfg(not(feature = "cuda"))]
     let cvt: Option<&'static str> = None;
     let (file, entry) = if let Some(file) = cvt {

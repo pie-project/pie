@@ -41,6 +41,9 @@ pub enum Fault {
         why: String,
     },
 
+    /// The device is waited for no longer ([`engine::silence`]).
+    GivenUp(engine::silence::GivenUp),
+
     NoDevice {
         detail: String,
     },
@@ -59,6 +62,14 @@ pub enum Fault {
         need: u64,
 
         have: u64,
+    },
+
+    /// Memory of the host's the device maps, refused by the driver, and what
+    /// the host held then, where it could be read.
+    HostMemory {
+        need: u64,
+
+        host: Option<engine::reclaim::Host>,
     },
 
     /// One dispatch asks more workgroups on an axis than the device takes.
@@ -93,6 +104,15 @@ pub enum Fault {
 
         /// The storage buffers its layout declares.
         binds: u32,
+
+        limit: u32,
+    },
+
+    /// A kernel shares more memory in a workgroup than the device gives one.
+    WorkgroupMemory {
+        kernel: String,
+
+        bytes: u32,
 
         limit: u32,
     },
@@ -170,6 +190,27 @@ pub enum Fault {
         word: u64,
     },
 
+    /// More of `what` than a load keeps for one fire, which the device has no
+    /// room for: the lane that asks for the most of it, and whether there is
+    /// none for what it asks alone.
+    LaneRoom {
+        lane: u32,
+        what: &'static str,
+        bytes: u64,
+        alone: bool,
+        why: String,
+    },
+
+    /// A fire's mask plane past the room its inputs keep for one, which the
+    /// device has no more room for: the lane whose mask is the longest, and
+    /// whether there is none for its mask alone.
+    LongMask {
+        lane: u32,
+        bytes: u64,
+        alone: bool,
+        why: String,
+    },
+
     Adapterless {
         lane: u32,
     },
@@ -230,6 +271,15 @@ pub enum Fault {
     },
 
     Residency(String),
+    /// No fire of the load lies beside its weights: what is said of it, and
+    /// how they were weighed.
+    NoRoom {
+        why: String,
+
+        weighed: Box<crate::store::pool::Weighed>,
+    },
+    /// What the trace asks that no kernel here serves (`poem_exec::slang`).
+    Unserved(String),
 
     Backing {
         step: &'static str,
@@ -264,6 +314,8 @@ impl Fault {
             | Self::MaskRows { lane, .. }
             | Self::Positions { lane, .. }
             | Self::MaskUnread { lane, .. }
+            | Self::LongMask { lane, .. }
+            | Self::LaneRoom { lane, .. }
             | Self::Adapterless { lane, .. }
             | Self::AdapterWord { lane, .. } => Some(*lane),
             Self::Fire(error) => error.lane(),
@@ -271,14 +323,33 @@ impl Fault {
         }
     }
 
+    /// A device's refusal of room for `what` of a fire, `bytes` of it, as that
+    /// of `lane`, which asks for the most: of what it asks `alone` too, or of
+    /// that beside the others'.
+    #[must_use]
+    pub fn of_lane(self, lane: Option<(u32, bool)>, what: &'static str, bytes: u64) -> Fault {
+        match (self, lane) {
+            (fault @ Self::DeviceLost { .. }, _) | (fault, None) => fault,
+            (fault, Some((lane, alone))) => Self::LaneRoom {
+                lane,
+                what,
+                bytes,
+                alone,
+                why: fault.to_string(),
+            },
+        }
+    }
+
     /// Whether the fault is a number its lane's request states: a mask of
-    /// rows its pass does not hold, or a fire fault the request's own
+    /// rows its pass does not hold, more than a fire of it alone has room
+    /// for, or a fire fault the request's own
     /// ([`poem_exec::Error::requests_own`]). Every other lane fault is this
     /// load's.
     #[must_use]
     pub fn requests_own(&self) -> bool {
         match self {
             Self::MaskRows { .. } => true,
+            Self::LongMask { alone, .. } | Self::LaneRoom { alone, .. } => *alone,
             Self::Fire(error) => error.requests_own(),
             _ => false,
         }
@@ -314,6 +385,7 @@ impl fmt::Display for Fault {
                 "DeviceLost: the device was lost (seen at `{what}`: {why}); every call on it fails \
                  from here, and it is not recovered"
             ),
+            Self::GivenUp(why) => write!(f, "{why}"),
             Self::NoDevice { detail } => write!(f, "no GPU device to bind: {detail}"),
             Self::Device { call, why } => write!(f, "`{call}` refused: {why}"),
             Self::TierFull(why) => write!(f, "the disk tier's slot file is full: {why}"),
@@ -322,10 +394,23 @@ impl fmt::Display for Fault {
                 entrypoint,
                 why,
             } => write!(f, "`{entrypoint}` of `{file}`: {why}"),
+            // The device refused what the load's own books had room for.
+            Self::Ceiling { what, need, have } if need <= have => write!(
+                f,
+                "the device refused {need} bytes of {what}, though the load's own budget leaves \
+                 {have}: something else holds the device's memory"
+            ),
             Self::Ceiling { what, need, have } => write!(
                 f,
                 "this fire asks for {need} {what} and the load reserved {have}"
             ),
+            Self::HostMemory { need, host } => {
+                write!(
+                    f,
+                    "the driver refused {need} bytes of host memory for the device to map"
+                )?;
+                host.map_or(Ok(()), |host| write!(f, ": {host}"))
+            }
             Self::Workgroups {
                 kernel,
                 axis,
@@ -357,6 +442,16 @@ impl fmt::Display for Fault {
                 f,
                 "`{kernel}`'s layout declares {binds} storage buffers and this device binds a \
                  shader stage {limit} (`maxPerStageDescriptorStorageBuffers`)"
+            ),
+            Self::WorkgroupMemory {
+                kernel,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "`{kernel}` takes {bytes} bytes of workgroup memory and this device gives a \
+                 workgroup {limit} (Vulkan's `maxComputeSharedMemorySize`, WebGPU's \
+                 `maxComputeWorkgroupStorageSize`)"
             ),
             Self::PatchPayload {
                 lane,
@@ -434,6 +529,54 @@ impl fmt::Display for Fault {
                  arm this engine applies a mask in: here a relative bias's and a per-head \
                  selection's arms read no per-lane mask"
             ),
+            Self::LaneRoom {
+                lane,
+                what,
+                bytes,
+                alone,
+                why,
+            } if *alone => write!(
+                f,
+                "lane {lane} asks for more {what} than this device has room for beside the \
+                 load, of the {bytes} bytes of its step: {why}. Ask for fewer, or lower \
+                 `[engine.memory] budget_device`"
+            ),
+            // (worded as every pool short of room just now: sent again, the
+            // request may land)
+            Self::LaneRoom {
+                lane,
+                what,
+                bytes,
+                why,
+                ..
+            } => write!(
+                f,
+                "room for {what} exhausted: a step's lanes ask for {bytes} bytes together, \
+                 lane {lane} for the most of them, and this device has none left beside the \
+                 load ({why}); each may be served apart"
+            ),
+            Self::LongMask {
+                lane,
+                bytes,
+                alone: true,
+                why,
+            } => write!(
+                f,
+                "lane {lane}'s attention mask makes a plane past what a fire's inputs keep for \
+                 one, of the {bytes} bytes of its step, and this device has no room for it \
+                 beside the load: {why}. Mask fewer keys, or lower `[engine.memory] \
+                 budget_device`"
+            ),
+            // (worded as every pool short of room just now: sent again, the
+            // request may land)
+            Self::LongMask {
+                lane, bytes, why, ..
+            } => write!(
+                f,
+                "room for attention masks exhausted: a step's lanes ask for {bytes} bytes \
+                 together, lane {lane} for the most of them, and this device has none left \
+                 beside the load ({why}); each may be served apart"
+            ),
             Self::Adapterless { lane } => write!(
                 f,
                 "lane {lane} routes to an adapter bank and this load's artifact bakes \
@@ -504,7 +647,8 @@ impl fmt::Display for Fault {
                 f,
                 "the plan names {what}, which this shell binds no seat for"
             ),
-            Self::Residency(why) => write!(f, "{why}"),
+            Self::Residency(why) | Self::NoRoom { why, .. } => write!(f, "{why}"),
+            Self::Unserved(why) => write!(f, "this model asks for what no kernel runs: {why}"),
             Self::Blocking { call } => write!(
                 f,
                 "`{call}` would wait on the GPU, and this host never waits: a browser \
@@ -537,6 +681,20 @@ impl From<poem_exec::Error> for Fault {
 impl From<poem_exec::KernelError> for Fault {
     fn from(error: poem_exec::KernelError) -> Self {
         Self::Fire(poem_exec::Error::from(error))
+    }
+}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::Program {
+                at: "serve::prepare",
+                why,
+            },
+            Refused::Held(fault) => fault.into(),
+        }
     }
 }
 
@@ -596,6 +754,20 @@ pub fn storage_buffers(kernel: &str, own: u32, pool: u32, limit: u32) -> Result<
             kernel: kernel.to_string(),
             own,
             pool,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+/// The workgroup memory `kernel` takes, as its module states it, held to
+/// `limit`, what the device gives a workgroup: a kernel past it is refused by
+/// its name and both numbers.
+pub fn workgroup_memory(kernel: &str, bytes: u32, limit: u32) -> Result<()> {
+    if bytes > limit {
+        return Err(Fault::WorkgroupMemory {
+            kernel: kernel.to_string(),
+            bytes,
             limit,
         });
     }

@@ -1,6 +1,7 @@
 //! Embedding lookups (`gather.embed`, `gather.embed`,
 //! `gather.embed`) from `kernels/gather/embed.slang`, into bf16 rows
-//! a word a lane: from a bf16 table or an affine-quantized bank.
+//! a word a lane: from a bf16 table or an affine-quantized bank. The ids and
+//! the landed rows are bound whole, a launch's rows of them its `window`'s.
 
 use dtype::Dtype;
 
@@ -8,7 +9,8 @@ use crate::kernels_slang::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::{Bank, Tensor};
+use crate::kernels_slang::ssm::RowSpan;
+use crate::kernels_slang::tensor::{Bank, Placed, Tensor};
 
 const EMBED: &str = "gather/embed.slang";
 
@@ -33,36 +35,76 @@ pub fn embed(
     table: Tensor,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
+) -> Result<(), Error> {
+    embedded(ctx, ids, table, None, vocab, y, window)
+}
+
+/// [`embed`] from one run of a table's rows: `table` holds its rows
+/// `first ..`, and only the ids whose row (row 0 for one outside `vocab`)
+/// the run holds land, so a table's runs land what the whole table would.
+pub fn embed_rows(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    table: Tensor,
+    first: u32,
+    vocab: u32,
+    y: Tensor,
+    window: RowSpan,
+) -> Result<(), Error> {
+    embedded(ctx, ids, table, Some(first), vocab, y, window)
+}
+
+fn embedded(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    table: Tensor,
+    first: Option<u32>,
+    vocab: u32,
+    y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     // The gather moves words: an f32 column is one, two bf16 columns are one.
     let halves = dtype_dispatch!(OP, table.dtype, { Bf16 => y.width, F32 => 2 * y.width });
-    debug_assert_eq!(
-        table.dtype, y.dtype,
-        "`{OP}` lands the table's rows as they are"
-    );
+    // The table's rows land as they are.
+    if table.dtype != y.dtype {
+        let dtype = table.dtype;
+        return Err(Error::DtypeUnsupported { op: OP, dtype });
+    }
     nonzero(OP, "the row count this embedding table states", vocab)?;
-    // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
-    debug_assert_eq!(
-        ids.rows * ids.width.max(1),
-        y.rows,
-        "the token ids handed over are the rows this gather lands"
-    );
     let words = words(OP, "embedding row", halves)?;
-    ctx.fire(
-        Fire::at(EMBED, "gather_embed_bf16").apply(Grid::of(
-            elementwise_rows(OP, words, y.rows)?,
-            [GROUP, 1, 1],
-        )),
-        &[
-            ids.arg(),
-            table.arg(),
-            y.arg_mut(),
-            stated(OP, halves)?.arg(),
-            stated(OP, vocab)?.arg(),
-        ],
-    )
+    let grid = Grid::of(elementwise_rows(OP, words, window.rows)?, [GROUP, 1, 1]);
+    let (halves, vocab) = (stated(OP, halves)?, stated(OP, vocab)?);
+    match first {
+        None => ctx.fire(
+            Fire::at(EMBED, "gather_embed_bf16").apply(grid),
+            &[
+                ids.arg(),
+                table.arg(),
+                y.arg_mut(),
+                halves.arg(),
+                vocab.arg(),
+                window.row0.arg(),
+                1u32.arg(),
+            ],
+        ),
+        Some(first) => ctx.fire(
+            Fire::at(EMBED, "gather_embed_rows_bf16").apply(grid),
+            &[
+                ids.arg(),
+                table.arg(),
+                y.arg_mut(),
+                halves.arg(),
+                vocab.arg(),
+                stated(OP, first)?.arg(),
+                stated(OP, table.rows)?.arg(),
+                window.row0.arg(),
+                1u32.arg(),
+            ],
+        ),
+    }
 }
 
 /// A table the weight cache streams by its rows, as [`embed_tabled`] reads
@@ -89,27 +131,24 @@ pub struct RowTable {
 /// `y[n] = table[ids[n]]` through a row table: each row from the pool slot
 /// its block lies in, or from the rows staged for this fire; an id outside
 /// `vocab` reads row 0. Lands the bits [`embed`] lands from the whole table.
+/// `ids` lie in rows of a token's, `window` counts the landed rows, one an id.
 pub fn embed_tabled(
     ctx: &Ctx<'_>,
-    ids: Tensor,
+    ids: impl Into<Placed>,
     table: &RowTable,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
+    let ids: Placed = ids.into();
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     nonzero(OP, "the row count this embedding table states", vocab)?;
     nonzero(OP, "the rows a block of this table holds", table.block_rows)?;
-    // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
-    debug_assert_eq!(
-        ids.rows * ids.width.max(1),
-        y.rows,
-        "the token ids handed over are the rows this gather lands"
-    );
     let words = words(OP, "embedding row", y.width)?;
     ctx.fire(
         Fire::at(EMBED, "gather_embed_tabled_bf16").apply(Grid::of(
-            elementwise_rows(OP, words, y.rows)?,
+            elementwise_rows(OP, words, window.rows)?,
             [GROUP, 1, 1],
         )),
         &[
@@ -131,6 +170,8 @@ pub fn embed_tabled(
                 table.origin.arg(),
                 table.atom_words.arg(),
                 table.first.arg(),
+                window.row0.arg(),
+                ids.at.arg(),
             ],
         ]
         .concat(),
@@ -139,7 +180,12 @@ pub fn embed_tabled(
 
 /// The ids of each row and the width of one table row, for `ids.width`
 /// table rows side by side in each landed row.
-fn concat_slices(op: &'static str, ids: Tensor, y: Tensor) -> Result<(u32, u32), Error> {
+fn concat_slices(
+    op: &'static str,
+    ids: Tensor,
+    y: Tensor,
+    window: RowSpan,
+) -> Result<(u32, u32), Error> {
     let heads = nonzero(op, "the ids per row", ids.width)?;
     if y.width == 0 || !y.width.is_multiple_of(heads) {
         return Err(refuse(
@@ -150,14 +196,13 @@ fn concat_slices(op: &'static str, ids: Tensor, y: Tensor) -> Result<(u32, u32),
             ),
         ));
     }
-    debug_assert_eq!(
-        ids.rows, y.rows,
-        "the token rows handed over are the rows this gather lands"
-    );
-    let slices = ids.rows.checked_mul(heads).ok_or_else(|| {
+    let slices = window.rows.checked_mul(heads).ok_or_else(|| {
         refuse(
             op,
-            format!("the grid will not launch: {} rows x {heads} ids", ids.rows),
+            format!(
+                "the grid will not launch: {} rows x {heads} ids",
+                window.rows
+            ),
         )
     })?;
     Ok((slices, y.width / heads))
@@ -171,12 +216,13 @@ pub fn embed_concat(
     table: Tensor,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "gather_embed_concat_bf16" });
     nonzero(OP, "the row count this embedding table states", vocab)?;
-    let (slices, width) = concat_slices(OP, ids, y)?;
+    let (slices, width) = concat_slices(OP, ids, y, window)?;
     let words = words(OP, "table row", width)?;
     ctx.fire(
         Fire::at(EMBED, entry).apply(Grid::of(
@@ -189,6 +235,8 @@ pub fn embed_concat(
             y.arg_mut(),
             stated(OP, width)?.arg(),
             stated(OP, vocab)?.arg(),
+            window.row0.arg(),
+            ids.width.arg(),
         ],
     )
 }
@@ -201,13 +249,20 @@ pub fn embed_banked(
     table: Bank,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    debug_assert_eq!(
-        ids.rows, y.rows,
-        "the token ids handed over are the rows this gather lands"
-    );
-    banked(ctx, OP, ids, table, 0, vocab, y, y.rows, y.width)
+    banked(
+        ctx,
+        OP,
+        ids,
+        table,
+        0,
+        vocab,
+        y,
+        (window.rows, y.width),
+        (window, 1),
+    )
 }
 
 /// [`embed_banked`] from one run of a table's rows: `table` holds its rows
@@ -221,13 +276,20 @@ pub fn embed_banked_rows(
     first: u32,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    debug_assert_eq!(
-        ids.rows, y.rows,
-        "the token ids handed over are the rows this gather lands"
-    );
-    banked(ctx, OP, ids, table, first, vocab, y, y.rows, y.width)
+    banked(
+        ctx,
+        OP,
+        ids,
+        table,
+        first,
+        vocab,
+        y,
+        (window.rows, y.width),
+        (window, 1),
+    )
 }
 
 /// [`embed_concat`] from an affine-quantized bank.
@@ -237,10 +299,21 @@ pub fn embed_concat_banked(
     table: Bank,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    let (slices, width) = concat_slices(OP, ids, y)?;
-    banked(ctx, OP, ids, table, 0, vocab, y, slices, width)
+    let (slices, width) = concat_slices(OP, ids, y, window)?;
+    banked(
+        ctx,
+        OP,
+        ids,
+        table,
+        0,
+        vocab,
+        y,
+        (slices, width),
+        (window, ids.width),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,8 +325,8 @@ fn banked(
     first: u32,
     vocab: u32,
     y: Tensor,
-    slices: u32,
-    width: u32,
+    (slices, width): (u32, u32),
+    (window, per): (RowSpan, u32),
 ) -> Result<(), Error> {
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{op}` gathers by i32 token ids");
     nonzero(op, "the row count this embedding table states", vocab)?;
@@ -309,6 +382,8 @@ fn banked(
             stated(op, width)?.arg(),
             stated(op, vocab)?.arg(),
             stated(op, first)?.arg(),
+            window.row0.arg(),
+            per.arg(),
         ],
     )
 }
@@ -322,6 +397,7 @@ pub fn embed_weighted(
     table: Tensor,
     vocab: u32,
     y: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "gather_embed_weighted_bf16" });
@@ -356,18 +432,21 @@ pub fn embed_weighted(
             ),
         ));
     }
-    if ids.rows != y.rows {
+    if ids.rows < window.row0 + window.rows || y.rows < window.row0 + window.rows {
         return Err(refuse(
             OP,
             format!(
-                "{} rows of taps land {} rows; a gather answers one row per index row",
-                ids.rows, y.rows
+                "{} rows of taps land {} rows, and the launch is rows {} to {}",
+                ids.rows,
+                y.rows,
+                window.row0,
+                window.row0 + window.rows
             ),
         ));
     }
     let taps = stated(OP, nonzero(OP, "the taps per row", ids.width)?)?;
     let vocab = stated(OP, nonzero(OP, "the table's row count", vocab)?)?;
-    let rows = nonzero(OP, "rows", y.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let words = words(OP, "gathered row", y.width)?;
     ctx.fire(
         Fire::at(EMBED, entry).apply(Grid::of(elementwise_rows(OP, words, rows)?, [GROUP, 1, 1])),
@@ -380,6 +459,7 @@ pub fn embed_weighted(
             vocab.arg(),
             taps.arg(),
             stated(OP, rows)?.arg(),
+            window.row0.arg(),
         ],
     )
 }

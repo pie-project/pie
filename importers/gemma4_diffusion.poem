@@ -2,14 +2,16 @@
 # `models/gemma4_diffusion.poem` makes. Its routed experts are read as Gemma
 # 4's are (`./lib/experts.poem`).
 
-load("../models/gemma4_diffusion.poem", "config")
-load("./lib/codec.poem", "cuts_experts", "read_tensor", "told")
+load("./lib/codec.poem", "cuts_experts", "read_tensor")
 load("./lib/experts.poem", "read_routed")
+load("./lib/gemma_towers.poem", "read_vision")
 
 # A DiffusionGemma checkpoint is laid out as Hugging Face safetensors under
-# `model.decoder.`.
+# `model.decoder.`, its picture tower under `model.encoder.`.
 
 TRUNK = "model.decoder."
+TOWER = "model.encoder.vision_tower."
+EMBED_VISION = "model.encoder.embed_vision.embedding_projection.weight"
 
 def read_hf(b, s, c, cut):
     read = lambda w, name: read_tensor(b, w, name)
@@ -29,11 +31,7 @@ def read_hf(b, s, c, cut):
         read(w.attn.q, n("self_attn.q_proj.weight"))
         read(w.attn.k, k)
         # A layer whose values are its keys stores no `v_proj`.
-        probing = not b.reads_weights
-        if probing or has(v):
-            read(w.attn.v, v)
-        if probing or not has(v):
-            read(w.attn.v, k)
+        read(w.attn.v, v if has(v) else k)
         read(w.attn.o, n("self_attn.o_proj.weight"))
         read(w.mlp.gate, n("mlp.gate_proj.weight"))
         read(w.mlp.up, n("mlp.up_proj.weight"))
@@ -45,17 +43,29 @@ def read_hf(b, s, c, cut):
     read(sc.mlp.gate, at("self_conditioning.gate_proj.weight"))
     read(sc.mlp.up, at("self_conditioning.up_proj.weight"))
     read(sc.mlp.down, at("self_conditioning.down_proj.weight"))
+    if c.vision != None:
+        read_vision(b, s.tower, TOWER, EMBED_VISION)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what the model sees with", ["model.encoder.vision_tower.", "model.encoder.embed_vision."])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has(TRUNK + "self_conditioning.pre_norm.weight"),
-            extra = lambda b, s: read_hf(b, s, c, cuts_experts(m)),
+            extra = lambda b, s: read_hf(b, s, c, cuts_experts(c)),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "layers.*.moe.router": dtype.u8g64 if target == dtype.u4g64 else target,
+        "self_cond.**": target,
+        "tower.projection": target,
+    }
+
+# The file that answers for it.
+serves = "gemma.wasm"

@@ -159,6 +159,19 @@ struct WorkingSetEntry {
     logged: Rows,
     /// One that never settles leaves the log cut there.
     pending: BTreeMap<u64, u64>,
+    /// The page the set ends inside that is not its own ([`Borrowed`]).
+    borrowed: Option<Borrowed>,
+    /// Where the last such page lay, once the set has its own there.
+    lender: Option<NodeId>,
+}
+
+/// A sealed page a set ends inside, at its row `rows`: the rows past them
+/// are another sequence's. To this set the page is not sealed, its later
+/// rows have no hash, and it is not the set's to write.
+#[derive(Debug, Clone, Copy)]
+struct Borrowed {
+    page: u64,
+    rows: usize,
 }
 
 impl WorkingSetEntry {
@@ -175,7 +188,16 @@ impl WorkingSetEntry {
             owner: None,
             logged: Rows::default(),
             pending: BTreeMap::new(),
+            borrowed: None,
+            lender: None,
         }
+    }
+
+    /// The rows of page `index` that are the set's, where it borrows it.
+    fn borrows(&self, index: u64) -> Option<usize> {
+        self.borrowed
+            .filter(|borrowed| borrowed.page == index)
+            .map(|borrowed| borrowed.rows)
     }
 }
 
@@ -247,7 +269,8 @@ impl Segment {
 }
 
 /// Pages sealed apart under one key are copies, and one may be off the
-/// device: the latest few are listed.
+/// device: the latest few are listed. So are the pages a media run ends in,
+/// each with other rows after it.
 const PAGE_COPIES: usize = 4;
 
 #[derive(Default)]
@@ -260,6 +283,10 @@ pub struct KvPageTable {
     /// The nodes that hold a sealed page under each key, latest last. A key
     /// names its page's whole prefix, so any of them serves a lookup of it.
     sealed_nodes: HashMap<Hash256, SmallVec<[NodeId; 1]>>,
+    /// The sealed pages a media run ends inside, by the hash of its last
+    /// row, latest last; and of each such page, those hashes.
+    run_ends: HashMap<Hash256, SmallVec<[Hash256; 1]>>,
+    ends_in: HashMap<Hash256, SmallVec<[Hash256; 1]>>,
     /// Per trie node, the epoch through which a fire may read its pages past
     /// what its live readers hold ([`Self::stamp_path`]): only those not
     /// yet retired.
@@ -301,10 +328,12 @@ impl KvPageTable {
             logged.truncate(cut as usize);
         }
         let (folded, prompt_pages) = (entry.folded, entry.prompt_pages);
+        let borrowed = entry.borrowed;
         let mut child_entry = WorkingSetEntry::new(terminal, page_len, mapped_len);
         child_entry.logged = logged;
         child_entry.folded = folded;
         child_entry.prompt_pages = prompt_pages;
+        child_entry.borrowed = borrowed;
         let child = self.working_sets.insert(child_entry);
         if let Some(terminal) = terminal {
             self.add_anchor(terminal);
@@ -380,7 +409,8 @@ impl KvPageTable {
             open = open || !kept(location);
             pages += u64::from(!open);
         })?;
-        Ok(pages)
+        let borrowed = self.entry(ws)?.borrowed;
+        Ok(borrowed.map_or(pages, |borrowed| pages.min(borrowed.page)))
     }
 
     fn sealed_at(&self, location: TriePageLocation) -> bool {
@@ -503,6 +533,7 @@ impl KvPageTable {
                 page_len,
             });
         }
+        self.repay(ws, from)?;
         if from < mapped_len {
             let segs = self.segments(terminal, mapped_len);
             let new_terminal = if from == 0 {
@@ -517,6 +548,43 @@ impl KvPageTable {
         }
         self.publish_appended(ws, pages)?;
         Ok(Vec::new())
+    }
+
+    /// `ws`, which maps the page row `rows` ends inside and none past it, ends
+    /// there: the page is one it borrows ([`Borrowed`]).
+    pub fn end_inside(
+        &mut self,
+        ws: WorkingSetId,
+        rows: u64,
+        page_size: u32,
+    ) -> Result<(), KvTableError> {
+        let page = u64::from(page_size.max(1));
+        let entry = self.entry_mut(ws)?;
+        debug_assert!(!rows.is_multiple_of(page) && entry.mapped_len == rows / page + 1);
+        entry.prompt_pages = entry.prompt_pages.min(rows / page);
+        entry.borrowed = Some(Borrowed {
+            page: rows / page,
+            rows: (rows % page) as usize,
+        });
+        Ok(())
+    }
+
+    /// The pages of `ws` from `from` on are replaced: one it borrowed among
+    /// them is borrowed no more.
+    fn repay(&mut self, ws: WorkingSetId, from: u64) -> Result<(), KvTableError> {
+        let Some(borrowed) = self.entry(ws)?.borrowed.filter(|page| from <= page.page) else {
+            return Ok(());
+        };
+        let (lender, _) = self.page_owner(ws, borrowed.page)?;
+        let entry = self.entry_mut(ws)?;
+        entry.borrowed = None;
+        entry.lender = Some(lender);
+        Ok(())
+    }
+
+    /// The node of the page `ws` borrowed, once it has its own there.
+    pub fn lender(&self, ws: WorkingSetId) -> Option<NodeId> {
+        self.entry(ws).ok()?.lender
     }
 
     /// `ws` ends at row `rows`: what it holds past them goes, the pages
@@ -543,6 +611,7 @@ impl KvPageTable {
         if !rows.is_multiple_of(page) && rows / page < mapped_len && self.sealed(ws, rows / page)? {
             return Err(KvTableError::SealedPast { rows });
         }
+        self.repay(ws, kept)?;
         let freed = if kept < mapped_len {
             let segs = self.segments(terminal, mapped_len);
             let terminal = (kept > 0).then(|| self.boundary_terminal(&segs, kept));
@@ -558,7 +627,10 @@ impl KvPageTable {
         for cut in entry.pending.values_mut() {
             *cut = (*cut).min(rows);
         }
-        if !rows.is_multiple_of(page) && rows / page < kept {
+        let borrows = entry.borrows(rows / page);
+        if let (Some(held), Some(borrowed)) = (borrows, &mut entry.borrowed) {
+            borrowed.rows = held.min((rows % page) as usize);
+        } else if !rows.is_multiple_of(page) && rows / page < kept {
             let (owner, local) = self.page_owner(ws, rows / page)?;
             let node = self.nodes.get_mut(owner).expect("live node");
             if let Pages::Owned { token_hashes, .. } = &mut node.pages {
@@ -646,9 +718,13 @@ impl KvPageTable {
     /// The furthest one trie path holds `keys` from token 0. A key names its
     /// whole prefix, so the last of them any node holds is as far as any path
     /// agrees; it is looked for from the end, where a prefix that comes back
-    /// ends. What of that path is off the device ends the run there
-    /// (`resident`: or not on it), and another path may then hold more.
-    pub fn sealed_run(&self, keys: &[Hash256], resident: bool) -> Vec<TriePageLocation> {
+    /// ends. A page of that path that does not serve (`serves`, of where it
+    /// lies) ends the run there, and another path may then hold more.
+    pub fn sealed_run(
+        &self,
+        keys: &[Hash256],
+        serves: &dyn Fn(&KvPageBacking) -> bool,
+    ) -> Vec<TriePageLocation> {
         let mut best = Vec::new();
         let mut read: SmallVec<[NodeId; 4]> = SmallVec::new();
         for upto in (1..=keys.len()).rev() {
@@ -661,7 +737,7 @@ impl KvPageTable {
                     continue;
                 }
                 read.push(node);
-                let run = self.run_through(node, &keys[..upto], resident);
+                let run = self.run_through(node, &keys[..upto], serves);
                 if run.len() > best.len() {
                     best = run;
                 }
@@ -671,8 +747,13 @@ impl KvPageTable {
     }
 
     /// The path from token 0 to the page `node` holds under the last of
-    /// `keys`, as far as its pages stand under them on the device.
-    fn run_through(&self, node: NodeId, keys: &[Hash256], resident: bool) -> Vec<TriePageLocation> {
+    /// `keys`, as far as its pages stand under them and serve.
+    fn run_through(
+        &self,
+        node: NodeId,
+        keys: &[Hash256],
+        serves: &dyn Fn(&KvPageBacking) -> bool,
+    ) -> Vec<TriePageLocation> {
         let before = self.path_prefix_len(node, 0) - 1;
         let Some(local) = (keys.len() as u64 - 1).checked_sub(before) else {
             return Vec::new();
@@ -685,8 +766,7 @@ impl KvPageTable {
             .take_while(|&(location, key)| {
                 self.page_key_at(location) == Some(*key)
                     && !self.swap_locations.contains(location)
-                    && (!resident
-                        || matches!(self.backing_at(location), Ok(KvPageBacking::Resident(_))))
+                    && self.backing_at(location).is_ok_and(|at| serves(&at))
             })
             .count();
         path.truncate(stands);
@@ -730,10 +810,13 @@ impl KvPageTable {
     ) -> Result<(), KvTableError> {
         let entry = self.entry(ws)?;
         let end = first + pages.len() as u64;
-        if end > entry.mapped_len {
+        let own = entry
+            .borrowed
+            .map_or(entry.mapped_len, |borrowed| borrowed.page);
+        if end > own {
             return Err(KvTableError::Unwritten {
                 index: end - 1,
-                mapped_len: entry.mapped_len,
+                mapped_len: own,
             });
         }
         let segs = self.segments(entry.terminal, entry.mapped_len);
@@ -789,11 +872,63 @@ impl KvPageTable {
             nodes.retain(|listed| *listed != node);
             if nodes.is_empty() {
                 self.sealed_nodes.remove(&key);
+                for row in self.ends_in.remove(&key).into_iter().flatten() {
+                    if let Some(pages) = self.run_ends.get_mut(&row) {
+                        pages.retain(|page| *page != key);
+                        if pages.is_empty() {
+                            self.run_ends.remove(&row);
+                        }
+                    }
+                }
             }
         }
     }
 
+    /// Lists the page sealed under `key` as one a media run ends inside,
+    /// `row` the hash of the run's last row.
+    pub fn index_run_end(&mut self, row: Hash256, key: Hash256) {
+        if !self.sealed_nodes.contains_key(&key) {
+            return;
+        }
+        let pages = self.run_ends.entry(row).or_default();
+        if pages.contains(&key) {
+            return;
+        }
+        if pages.len() == PAGE_COPIES {
+            pages.remove(0);
+        }
+        pages.push(key);
+        let rows = self.ends_in.entry(key).or_default();
+        if !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+
+    /// The path from token 0 through `keys` to a page the media run whose
+    /// last row hashes to `row` ends inside, whole pages all; none where no
+    /// path holds it so.
+    pub fn sealed_run_end(
+        &self,
+        keys: &[Hash256],
+        row: &Hash256,
+        serves: &dyn Fn(&KvPageBacking) -> bool,
+    ) -> Vec<TriePageLocation> {
+        let mut path = keys.to_vec();
+        for &page in self.run_ends.get(row).into_iter().flatten().rev() {
+            path.truncate(keys.len());
+            path.push(page);
+            let run = self.sealed_run(&path, serves);
+            if run.len() == path.len() {
+                return run;
+            }
+        }
+        Vec::new()
+    }
+
     pub fn privately_writable(&self, ws: WorkingSetId, index: u64) -> Result<bool, KvTableError> {
+        if self.entry(ws)?.borrows(index).is_some() {
+            return Ok(false);
+        }
         let (owner, local) = self.page_owner(ws, index)?;
         Ok(self.page_readers(owner, local) == 1)
     }
@@ -873,8 +1008,9 @@ impl KvPageTable {
         index: u64,
     ) -> Result<Vec<Option<Hash256>>, KvTableError> {
         let (owner, local) = self.page_owner(ws, index)?;
+        let own = self.entry(ws)?.borrows(index).unwrap_or(usize::MAX);
         match &self.nodes.get(owner).expect("live node").pages {
-            Pages::Owned { token_hashes, .. } => Ok(token_hashes[local as usize].clone()),
+            Pages::Owned { token_hashes, .. } => Ok(own_hashes(&token_hashes[local as usize], own)),
             Pages::ParentSelection { .. } => unreachable!("resolved to owner"),
         }
     }
@@ -1006,6 +1142,9 @@ impl KvPageTable {
         index: u64,
     ) -> Result<Option<Hash256>, KvTableError> {
         let (owner, local) = self.page_owner(ws, index)?;
+        if self.entry(ws)?.borrows(index).is_some() {
+            return Ok(None);
+        }
         match &self.nodes.get(owner).expect("live node").pages {
             Pages::Owned { page_hashes, .. } => Ok(page_hashes[local as usize]),
             Pages::ParentSelection { .. } => unreachable!("resolved to owner"),
@@ -2310,6 +2449,31 @@ impl KvPageTable {
             .collect())
     }
 
+    /// How many of the pages `working_sets` map are where `counts` says.
+    pub fn count_pages(
+        &self,
+        working_sets: &HashSet<WorkingSetId>,
+        counts: impl Fn(&KvPageBacking) -> bool,
+    ) -> Result<usize, KvTableError> {
+        let pages = self.locations(working_sets)?;
+        let at = pages.iter().filter_map(|at| self.backing_at(at).ok());
+        Ok(at.filter(counts).count())
+    }
+
+    /// The pages `working_sets` map that have a device page's id.
+    pub fn resident_pages(
+        &self,
+        working_sets: &HashSet<WorkingSetId>,
+    ) -> Result<Vec<(TriePageLocation, PhysicalKvPageId)>, KvTableError> {
+        let pages = self.locations(working_sets)?.into_iter();
+        Ok(pages
+            .filter_map(|at| match self.backing_at(&at) {
+                Ok(KvPageBacking::Resident(id)) => Some((at, id)),
+                _ => None,
+            })
+            .collect())
+    }
+
     pub fn held_pages(&self, working_sets: &HashSet<WorkingSetId>) -> Result<usize, KvTableError> {
         Ok(self.locations(working_sets)?.len())
     }
@@ -2327,11 +2491,13 @@ impl KvPageTable {
         let mut locations = Vec::with_capacity(entry.mapped_len as usize);
         self.visit_working_set_locations(ws, |location| locations.push(location))?;
         let mut pages = Vec::with_capacity(locations.len());
-        for location in locations {
+        for (index, location) in (0..).zip(locations) {
+            let own = self.entry(ws)?.borrows(index);
+            let hashes = self.token_hashes_at(&location).unwrap_or_default();
             pages.push(ExportedPage {
                 backing: self.backing_at(&location)?,
-                key: self.page_key_at(&location),
-                token_hashes: self.token_hashes_at(&location).unwrap_or_default().to_vec(),
+                key: self.page_key_at(&location).filter(|_| own.is_none()),
+                token_hashes: own_hashes(hashes, own.unwrap_or(usize::MAX)),
             });
         }
         let entry = self.entry(ws)?;
@@ -2746,6 +2912,13 @@ impl KvPageTable {
         }
         freed
     }
+}
+
+/// `hashes` of a page, those past its first `own` rows left out.
+fn own_hashes(hashes: &[Option<Hash256>], own: usize) -> Vec<Option<Hash256>> {
+    let mut hashes = hashes.to_vec();
+    hashes.iter_mut().skip(own).for_each(|hash| *hash = None);
+    hashes
 }
 
 fn hold(holds: &mut HashMap<NodeId, u32>, node: NodeId) -> bool {

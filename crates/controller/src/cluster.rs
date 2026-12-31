@@ -5,4 +5,5 @@
 
 mod port;
 
+pub(crate) use port::NO_POLICY;
 pub use port::{Host, LoadError, call_deadline};

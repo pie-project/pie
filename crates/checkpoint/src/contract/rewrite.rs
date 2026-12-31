@@ -3,12 +3,13 @@ use std::collections::HashMap;
 use crate::contract::compile::{Leaf, Lowering, RunSource};
 use crate::contract::infer::Resolver;
 use crate::contract::{
-    Expr, ModelContract, Partition, ScaleFactor, TensorContract, Visibility, local_range,
+    Expr, ModelContract, Partition, ScaleFactor, TensorContract, TensorType, Visibility,
+    local_range,
 };
 use crate::error::{Error, OrOverflow};
 use crate::file::{File, Metadata, RawTensor};
 use crate::plan::StorageTarget;
-use crate::types::{Axis, CheckpointFormat, Encoding, FileId, TensorId};
+use crate::types::{Axis, CheckpointFormat, DType, Encoding, FileId, TensorId};
 
 pub fn coalesce_direct_row_shards(
     contract: &ModelContract,
@@ -250,6 +251,10 @@ fn checked_mul_i64(lhs: i64, rhs: u64, context: &str) -> Result<u64, Error> {
 /// of such planes (a gate and up leg fused) would read the joined codes with
 /// no factors at all. Each leg is cast on its own, into a tensor of its own,
 /// and the legs are joined after; a Cast this cannot split is refused.
+///
+/// So with codes gathered, or taken some rows in several: the plane is cast
+/// whole, into a tensor of its own, and its values are laid as the codes were
+/// to be, through the tensors of codes between.
 pub fn cast_block_scaled_fp8_legs_apart(
     contract: &ModelContract,
     metadata: &Metadata,
@@ -266,9 +271,16 @@ pub fn cast_block_scaled_fp8_legs_apart(
         return Ok(contract.clone());
     }
     let mut tensors = Vec::with_capacity(contract.tensors.len());
+    // The tensors laid of scaled codes alone, as a cast of one reads them.
+    let mut codes: std::collections::BTreeMap<&str, Expr> = Default::default();
     for tensor in &contract.tensors {
         let mut legs = Vec::new();
-        let expr = split_casts(tensor.expr.clone(), &tensor.name, &scaled, &mut legs)?;
+        let expr = through_codes(tensor.expr.clone(), &codes)?;
+        let expr = gathered_values(expr, &tensor.name, &scaled, &mut legs)?;
+        let expr = split_casts(expr, &tensor.name, &scaled, &mut legs)?;
+        if tensor.encoding == Encoding::Raw(DType::E4m3) && lays(&expr) && scaled(&expr) {
+            codes.insert(&tensor.name, expr.clone());
+        }
         tensors.extend(legs);
         tensors.push(TensorContract {
             expr,
@@ -279,6 +291,108 @@ pub fn cast_block_scaled_fp8_legs_apart(
         tensors,
         ..contract.clone()
     })
+}
+
+/// Whether `expr` only lays out what it reads.
+fn lays(expr: &Expr) -> bool {
+    let mut lays = true;
+    expr.visit(&mut |inner| {
+        lays &= matches!(
+            inner,
+            Expr::Src(_)
+                | Expr::Slice { .. }
+                | Expr::Stride { .. }
+                | Expr::Gather { .. }
+                | Expr::Concat { .. }
+                | Expr::Transmute { .. }
+                | Expr::Shard { .. }
+                | Expr::Select { .. }
+        );
+    });
+    lays
+}
+
+/// `expr` with a cast of a tensor of `codes` read through it to the planes it
+/// is laid of.
+fn through_codes(
+    expr: Expr,
+    codes: &std::collections::BTreeMap<&str, Expr>,
+) -> Result<Expr, Error> {
+    fn laid(expr: Expr, codes: &std::collections::BTreeMap<&str, Expr>) -> Result<Expr, Error> {
+        match &expr {
+            Expr::Out(name) if codes.contains_key(name.as_str()) => {
+                Ok(codes[name.as_str()].clone())
+            }
+            _ => expr.map_children(|child| laid(child, codes)),
+        }
+    }
+    match expr {
+        Expr::Cast { src, to, chunks } => Ok(Expr::Cast {
+            src: Box::new(laid(*src, codes)?),
+            to,
+            chunks,
+        }),
+        expr => Ok(expr),
+    }
+}
+
+/// `expr`, where it casts scaled codes a gather or a stride lays out, as that
+/// layout of the planes' values: each plane cast whole in one of `legs`.
+fn gathered_values(
+    expr: Expr,
+    name: &str,
+    scaled: &impl Fn(&Expr) -> bool,
+    legs: &mut Vec<TensorContract>,
+) -> Result<Expr, Error> {
+    let Expr::Cast { src, to, chunks } = expr else {
+        return Ok(expr);
+    };
+    let mut gathers = false;
+    src.visit(&mut |inner| {
+        gathers |= matches!(inner, Expr::Gather { .. } | Expr::Stride { .. }) && scaled(inner);
+    });
+    let every = src
+        .sources()
+        .into_iter()
+        .all(|plane| scaled(&Expr::src(plane)));
+    if !(gathers && lays(&src) && every) {
+        return Ok(Expr::Cast { src, to, chunks });
+    }
+    // an encode reads a plane at its logical float, as a joined leg's does
+    let read = match &to {
+        Encoding::Quant(spec) => Encoding::Raw(spec.logical_dtype),
+        raw => raw.clone(),
+    };
+    let values = values_of(*src, name, &read, chunks, legs)?;
+    Ok(if read == to { values } else { values.cast(to) })
+}
+
+/// The layout `expr` of FP8 codes, of their values at `read`.
+fn values_of(
+    expr: Expr,
+    name: &str,
+    read: &Encoding,
+    chunks: u32,
+    legs: &mut Vec<TensorContract>,
+) -> Result<Expr, Error> {
+    match expr {
+        Expr::Src(plane) => {
+            let values = Expr::src(&plane).cast_chunked(read.clone(), chunks);
+            if let Some(held) = legs.iter().find(|leg| leg.expr == values) {
+                return Ok(Expr::Out(held.name.clone()));
+            }
+            let leg = format!("{name}.fp8_leg{}", legs.len());
+            legs.push(TensorContract::inferred(leg.clone(), values, read.clone()).internal());
+            Ok(Expr::Out(leg))
+        }
+        Expr::Transmute { src, to } => Ok(values_of(*src, name, read, chunks, legs)?.transmute(
+            TensorType {
+                encoding: read.clone(),
+                ..to
+            },
+        )),
+        expr => expr.map_children(|child| values_of(child, name, read, chunks, legs)),
+    }
 }
 
 fn split_casts(

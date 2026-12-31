@@ -42,6 +42,12 @@ struct Params {
     // `x`'s and `y`'s row 0 in the grids' fire-wide rows (a segmented fire's window starts later).
     uint x_base;
     uint y_base;
+    // The first element of the window's rows and clips in `x`, `grid`, `y` and `o_grid`, each
+    // bound whole.
+    uint x0;
+    uint grid0;
+    uint y0;
+    uint o_grid0;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 
@@ -66,7 +72,7 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
 #if defined(PIE_UPSAMPLE)
     int ti = params.p3 != 0u ? (o.t == 0 ? 0 : (o.t - 1) / int(params.r1) + 1) : o.t / int(params.r1);
     int src = ravel(ig, ti, o.h / int(params.r2), o.w / int(params.r3));
-    return act_at(x, uint(src) * params.channels + col);
+    return act_at(x, PIE_FIRE(x0) + uint(src) * params.channels + col);
 #elif defined(PIE_SHUFFLE)
     int r1 = int(params.r1);
     int r2 = int(params.r2);
@@ -75,7 +81,7 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
     int src = ravel(ig, ot / r1, o.h / r2, o.w / r3);
     int block = ((ot % r1) * r2 + (o.h % r2)) * r3 + (o.w % r3);
     uint r = params.r1 * params.r2 * params.r3;
-    return act_at(x, uint(src) * params.channels * r + col * r + uint(block));
+    return act_at(x, PIE_FIRE(x0) + uint(src) * params.channels * r + col * r + uint(block));
 #elif defined(PIE_UNSHUFFLE)
     uint r = params.r1 * params.r2 * params.r3;
     uint cin = col / r;
@@ -84,7 +90,7 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
     uint i2 = (block / params.r3) % params.r2;
     uint i3 = block % params.r3;
     int src = ravel(ig, o.t * int(params.r1) + int(i1), o.h * int(params.r2) + int(i2), o.w * int(params.r3) + int(i3));
-    return act_at(x, uint(src) * params.channels + cin);
+    return act_at(x, PIE_FIRE(x0) + uint(src) * params.channels + cin);
 #elif defined(PIE_AVG_DOWN)
     uint r = params.r1 * params.r2 * params.r3;
     int pad_t = (int(params.r1) - ig.t % int(params.r1)) % int(params.r1);
@@ -101,7 +107,7 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
             continue;
         }
         int src = ravel(ig, ti, o.h * int(params.r2) + int(i2), o.w * int(params.r3) + int(i3));
-        acc += act_at(x, uint(src) * params.channels + cin);
+        acc += act_at(x, PIE_FIRE(x0) + uint(src) * params.channels + cin);
     }
     return acc / float(params.p3);
 #elif defined(PIE_MAX_DOWN)
@@ -113,7 +119,7 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
             for (int i3 = 0; i3 < int(params.r3); ++i3) {
                 int src = ravel(ig, o.t * int(params.r1) + i1 - pad_t, o.h * int(params.r2) + i2,
                                 o.w * int(params.r3) + i3);
-                float v = act_at(x, uint(src) * params.channels + col);
+                float v = act_at(x, PIE_FIRE(x0) + uint(src) * params.channels + col);
                 best = held ? max(best, v) : v;
                 held = true;
             }
@@ -129,10 +135,10 @@ float sample(Clip ig, Clip og, Voxel o, uint col) {
     float a, b;
     taps(ig.h, og.h, o.h, h0, h1, a);
     taps(ig.w, og.w, o.w, w0, w1, b);
-    float x00 = act_at(x, uint(ravel(ig, o.t, h0, w0)) * params.channels + col);
-    float x01 = act_at(x, uint(ravel(ig, o.t, h0, w1)) * params.channels + col);
-    float x10 = act_at(x, uint(ravel(ig, o.t, h1, w0)) * params.channels + col);
-    float x11 = act_at(x, uint(ravel(ig, o.t, h1, w1)) * params.channels + col);
+    float x00 = act_at(x, PIE_FIRE(x0) + uint(ravel(ig, o.t, h0, w0)) * params.channels + col);
+    float x01 = act_at(x, PIE_FIRE(x0) + uint(ravel(ig, o.t, h0, w1)) * params.channels + col);
+    float x10 = act_at(x, PIE_FIRE(x0) + uint(ravel(ig, o.t, h1, w0)) * params.channels + col);
+    float x11 = act_at(x, PIE_FIRE(x0) + uint(ravel(ig, o.t, h1, w1)) * params.channels + col);
     float top = x00 + (x01 - x00) * b;
     float bottom = x10 + (x11 - x10) * b;
     return top + (bottom - top) * a;
@@ -153,15 +159,16 @@ uint width_of() {
 // false where no clip holds it.
 bool voxel_of(uint row, out Clip ig, out Clip og, out Voxel o) {
     int fire_row = int(row) + int(PIE_FIRE(y_base));
-    int l = clip_of(o_grid, int(PIE_FIRE(clips)), fire_row, og);
-    ig = clip_at(grid, max(l, 0));
+    int l = clip_from(o_grid, int(PIE_FIRE(o_grid0) / 4u), int(PIE_FIRE(clips)), fire_row, og);
+    ig = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + max(l, 0));
     ig.off -= int(PIE_FIRE(x_base));
     o = unravel(og, fire_row - og.off);
     return l >= 0;
 }
 
 #if defined(PIE_FLAT)
-// Output value `at` as its 16 bits in the low half, or `was`.
+// Output value `at` as its 16 bits in the low half, or `was`; one before the
+// window's first lies past its last here.
 uint landed(uint at, uint width, uint was) {
     uint row = at / width;
     Clip ig, og;
@@ -179,12 +186,15 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     uint width = width_of();
 #if defined(PIE_FLAT)
     uint lane = PIE_FLAT_LANE(gid);
-    if (2u * lane >= PIE_FIRE(rows) * width) {
+    // The window's first value may be its word's second.
+    uint before = PIE_FIRE(y0) & 1u;
+    if (2u * lane >= PIE_FIRE(rows) * width + before) {
         return;
     }
-    uint was = y[lane];
-    uint low = landed(2u * lane, width, was & 0xffffu);
-    y[lane] = low | (landed(2u * lane + 1u, width, was >> 16) << 16);
+    uint word = (PIE_FIRE(y0) >> 1) + lane;
+    uint was = y[word];
+    uint low = landed(2u * lane - before, width, was & 0xffffu);
+    y[word] = low | (landed(2u * lane + 1u - before, width, was >> 16) << 16);
 #else
     uint col = 2u * gid.x;
     uint row = clip_row(group, PIE_FIRE(row_span));
@@ -198,7 +208,7 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
         return;
     }
     float2 v = float2(sample(ig, og, o, col), both ? sample(ig, og, o, col + 1u) : 0.0);
-    pair_put(y, row * width + col, both, v);
+    pair_put(y, PIE_FIRE(y0) + row * width + col, both, v);
 #endif
 }
 

@@ -2,7 +2,7 @@
 # `models/gemma3.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
 load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder")
 
 # A Gemma 3 checkpoint: Hugging Face safetensors under
@@ -96,22 +96,24 @@ def _ours(trunk):
         not has(n + "layer_scalar")
     )
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and _ours("model."),
             extra = lambda b, s: read_hf(b, s, "model.", False),
         ),
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and _ours("language_model.model."),
             extra = lambda b, s: read_hf(b, s, "language_model.model.", True),
         ),
         # The trunk alone: llama.cpp keeps a tower in a file of its own.
         gguf("gemma3", lambda b, s: read_decoder(b, s, block, plus_one = True)),
     ]
+
+# The file that answers for it.
+serves = "gemma.wasm"

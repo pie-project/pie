@@ -11,6 +11,7 @@ pub mod worker;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -45,6 +46,28 @@ pub struct Config {
     /// Unset, it is this host's address on the route to the controller.
     #[serde(default)]
     pub advertise: Option<IpAddr>,
+    /// The most bytes of a request's body; a larger one is a 413.
+    #[serde(default = "default_max_upload")]
+    pub max_upload: usize,
+    #[serde(skip)]
+    pub beat: Beat,
+}
+
+/// How a WebSocket's client is known to be there: pinged this often, and let
+/// go of once no frame of its, a pong or another, came for so long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Beat {
+    pub every: Duration,
+    pub within: Duration,
+}
+
+impl Default for Beat {
+    fn default() -> Self {
+        Self {
+            every: Duration::from_secs(20),
+            within: Duration::from_secs(60),
+        }
+    }
 }
 
 fn default_listen() -> SocketAddr {
@@ -52,6 +75,9 @@ fn default_listen() -> SocketAddr {
 }
 fn default_worker_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8081))
+}
+fn default_max_upload() -> usize {
+    256 << 20
 }
 fn default_controller() -> String {
     "127.0.0.1:7000".to_string()
@@ -64,6 +90,8 @@ impl Default for Config {
             worker_listen: default_worker_listen(),
             controller: default_controller(),
             advertise: None,
+            max_upload: default_max_upload(),
+            beat: Beat::default(),
         }
     }
 }
@@ -82,6 +110,9 @@ pub struct GatewayState {
     /// The bodies of this replica's in-flight requests too large to send
     /// inline.
     pub blobs: Arc<GatewayOriginStore>,
+    /// The most bytes of a request's body.
+    pub max_upload: usize,
+    pub beat: Beat,
     /// The routing table, for what model a request is for.
     pub routing: RoutingHandle,
 }
@@ -505,6 +536,8 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         workers: workers.clone(),
         router,
         blobs: blobs.clone(),
+        max_upload: config.max_upload,
+        beat: config.beat,
         routing,
     };
 

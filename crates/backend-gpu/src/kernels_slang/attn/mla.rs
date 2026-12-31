@@ -6,8 +6,12 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use super::kv_append::Rows;
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, flat_grid, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::{KvPool, RaggedTensor, Tensor};
 
 const MLA: &str = "attn/mla.slang";
@@ -44,6 +48,7 @@ pub fn latents(
     kv_lora_rank: u32,
     kv_c: Tensor,
     k_pe: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     split_kv_a_norm(
         ctx,
@@ -54,6 +59,7 @@ pub fn latents(
         kv_lora_rank,
         kv_c,
         k_pe,
+        window,
     )
 }
 
@@ -68,6 +74,7 @@ pub fn latents_rope(
     theta: f32,
     kv_c: Tensor,
     k_pe: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     split_kv_a_norm(
         ctx,
@@ -78,13 +85,14 @@ pub fn latents_rope(
         kv_lora_rank,
         kv_c,
         k_pe,
+        window,
     )?;
     crate::kernels_slang::elemwise::rope::partial_q(
         ctx,
         k_pe,
         positions,
-        crate::kernels_slang::ssm::RowSpan::whole(k_pe),
-        0,
+        window,
+        window.row0,
         rope_dim,
         rope_dim,
         theta,
@@ -101,6 +109,7 @@ fn split_kv_a_norm(
     kv_lora_rank: u32,
     kv_c: Tensor,
     k_pe: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     let entry = dtype_dispatch!(op, kv_a.dtype, { Bf16 => "attn_mla_latents_bf16" });
     debug_assert!(
@@ -124,7 +133,7 @@ fn split_kv_a_norm(
             ),
         ));
     }
-    let rows = nonzero(op, "rows", kv_a.rows)?;
+    let rows = nonzero(op, "rows", window.rows)?;
     super::even_lanes(op, "latent rank", kv_lora_rank)?;
     super::even_lanes(op, "source row", kv_a.width)?;
     if k_pe.width != 0 {
@@ -141,6 +150,7 @@ fn split_kv_a_norm(
             rope.arg(),
             src_row_stride.arg(),
             eps.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -153,6 +163,7 @@ pub fn split_q_b(
     rope_dim: u32,
     q_nope: Tensor,
     q_pe: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_split_q_b";
     let entry = dtype_dispatch!(OP, q_b.dtype, { Bf16 => "attn_mla_split_q_b_bf16" });
@@ -160,7 +171,7 @@ pub fn split_q_b(
     let nope = stated(OP, nope_dim)?;
     let rope = stated(OP, rope_dim)?;
     let per = i64::from(nope) + i64::from(rope);
-    let total = i64::from(q_b.rows) * i64::from(heads) * per;
+    let total = i64::from(window.rows) * i64::from(heads) * per;
     let total = i32::try_from(total).map_err(|_| {
         refuse(
             OP,
@@ -181,7 +192,7 @@ pub fn split_q_b(
         "the nope and rope planes are the per-head cut of q_b's row"
     );
     ctx.fire(
-        Fire::at(MLA, entry).apply(Grid::of([lanes, 1, 1], [256, 1, 1])),
+        Fire::at(MLA, entry).apply(flat_grid(lanes)),
         &[
             q_b.arg(),
             q_nope.arg_mut(),
@@ -190,6 +201,7 @@ pub fn split_q_b(
             heads.arg(),
             nope.arg(),
             rope.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -203,6 +215,7 @@ pub fn absorb_q(
     nope_dim: u32,
     v_head_dim: u32,
     q_latent: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_q";
     let entry = dtype_dispatch!(OP, q_nope.dtype, { Bf16 => "attn_mla_absorb_q_bf16" });
@@ -210,7 +223,7 @@ pub fn absorb_q(
     let rank = stated(OP, nonzero(OP, "the latent rank", kv_lora_rank)?)?;
     let nope = stated(OP, nope_dim)?;
     let v_dim = stated(OP, v_head_dim)?;
-    let rows = nonzero(OP, "rows", q_nope.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let pairs = super::even_lanes(OP, "latent rank", kv_lora_rank)?;
     super::even_lanes(OP, "nope width", nope_dim)?;
     debug_assert!(
@@ -227,6 +240,7 @@ pub fn absorb_q(
             rank.arg(),
             nope.arg(),
             v_dim.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -240,6 +254,7 @@ pub fn absorb_out(
     v_head_dim: u32,
     nope_dim: u32,
     o: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_out";
     let entry = dtype_dispatch!(OP, latent.dtype, { Bf16 => "attn_mla_absorb_out_bf16" });
@@ -247,7 +262,7 @@ pub fn absorb_out(
     let rank = stated(OP, nonzero(OP, "the latent rank", kv_lora_rank)?)?;
     let v_dim = stated(OP, nonzero(OP, "the value head dim", v_head_dim)?)?;
     let nope = stated(OP, nope_dim)?;
-    let rows = nonzero(OP, "rows", latent.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let pairs = super::even_lanes(OP, "value head width", v_head_dim)?;
     super::even_lanes(OP, "latent rank", kv_lora_rank)?;
     debug_assert!(
@@ -268,6 +283,7 @@ pub fn absorb_out(
             rank.arg(),
             v_dim.arg(),
             nope.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -279,6 +295,7 @@ pub fn kv_append(
     pool: &KvPool,
     write_page: Tensor,
     write_offset: Tensor,
+    at: Rows,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_kv_append";
     let entry = dtype_dispatch!(OP, kv_c.dtype, { Bf16 => "attn_mla_kv_append_bf16" });
@@ -293,7 +310,7 @@ pub fn kv_append(
         write_page.dtype == Dtype::U32 && write_offset.dtype == Dtype::U32,
         "the write tables are u32: one destination page and one in-page slot per row"
     );
-    let rows = nonzero(OP, "rows", kv_c.rows)?;
+    let rows = nonzero(OP, "rows", at.window.rows)?;
     let width = nonzero(OP, "the appended latent width", kv_c.width.max(k_pe.width))?;
     super::even_lanes(OP, "appended latent", kv_c.width)?;
     if k_pe.width != 0 {
@@ -324,6 +341,8 @@ pub fn kv_append(
                 stated(OP, kv_c.width)?.arg(),
                 stated(OP, k_pe.width)?.arg(),
                 stated(OP, rows)?.arg(),
+                at.window.row0.arg(),
+                at.tables.arg(),
             ],
         ]
         .concat(),
@@ -345,6 +364,7 @@ fn flash(
     o: Tensor,
     lse: Option<Tensor>,
     window: Option<u32>,
+    span: Rows,
 ) -> Result<(), Error> {
     let ring = pool.ring.is_some();
     if ring && selection.is_some() {
@@ -374,7 +394,7 @@ fn flash(
         return Err(refuse(op, "the kv page size is zero"));
     }
     let heads = nonzero(op, "the head count this attention states", heads)?;
-    let rows = nonzero(op, "rows", q.rows)?;
+    let rows = nonzero(op, "rows", span.window.rows)?;
     let ckv = latent_strip(op, "latent rank", kv_lora_rank, MAX_CKV)?;
     if !q_pe.width.is_multiple_of(heads) {
         return Err(refuse(
@@ -458,6 +478,7 @@ fn flash(
         args.push(ring.lanes.arg());
         args.extend(super::sdpa::ring_params(op, pool)?);
     }
+    args.extend([span.window.row0.arg(), span.tables.arg()]);
     // The segments bind after every other buffer.
     args.extend(pool.pool.args(false));
     ctx.fire(
@@ -493,6 +514,7 @@ pub fn attention_decode(
     o: Tensor,
     lse: Option<Tensor>,
     window: Option<u32>,
+    span: Rows,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -509,6 +531,7 @@ pub fn attention_decode(
         o,
         lse,
         window,
+        span,
     )
 }
 
@@ -525,6 +548,7 @@ pub fn attention_prefill(
     o: Tensor,
     lse: Option<Tensor>,
     window: Option<u32>,
+    span: Rows,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -541,6 +565,7 @@ pub fn attention_prefill(
         o,
         lse,
         window,
+        span,
     )
 }
 
@@ -557,6 +582,7 @@ pub fn attention_decode_selected(
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
+    span: Rows,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -573,6 +599,7 @@ pub fn attention_decode_selected(
         o,
         lse,
         None,
+        span,
     )
 }
 
@@ -589,6 +616,7 @@ pub fn attention_prefill_selected(
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
+    span: Rows,
 ) -> Result<(), Error> {
     flash(
         ctx,
@@ -605,5 +633,6 @@ pub fn attention_prefill_selected(
         o,
         lse,
         None,
+        span,
     )
 }

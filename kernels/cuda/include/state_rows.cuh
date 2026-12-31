@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie {
 
@@ -28,6 +29,13 @@ struct StateRows {
     // Whether the fire names a pool at all.
     __device__ __forceinline__ bool live() const {
         return base != 0 || segs != nullptr;
+    }
+
+    // The rows of the window's lanes on.
+    __device__ __forceinline__ StateRows cut(const Cut& at) const {
+        StateRows own = *this;
+        own.ids = at(by_lanes(ids, pieces));
+        return own;
     }
 
     // The ids of row `r`'s pieces.

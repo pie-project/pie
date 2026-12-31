@@ -56,6 +56,15 @@ use crate::error::{Fault, Result};
 use crate::store::Pools;
 use crate::store::layout::INSTANCE;
 
+/// A step of `need` bytes in one piece, past the `have` a piece holds.
+const fn past(need: u64, have: u64) -> Fault {
+    Fault::Ceiling {
+        what: "bytes in one piece for a step of a guest's program",
+        need,
+        have,
+    }
+}
+
 fn refused(why: String) -> Fault {
     Fault::Program {
         at: "guest::state",
@@ -234,16 +243,19 @@ impl GuestLayout {
         plans: &[eta_compiler::codegen::launch::LaunchStagePlan],
         extents: &eta_exec::Extents,
         scores: u64,
-    ) -> std::result::Result<GuestLayout, String> {
+    ) -> Result<GuestLayout> {
         let heaps = plans
             .iter()
             .enumerate()
             .map(|(at, plan)| {
                 super::session::stage_tables(plan, extents)
                     .map(|tables| tables.scratch)
-                    .map_err(|why| format!("stage {at}'s scratch: {why}"))
+                    .map_err(|why| match why {
+                        eta_exec::tables::Unlaid::Past { bytes, limit } => past(bytes, limit),
+                        why => refused(format!("stage {at}'s scratch: {why}")),
+                    })
             })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(GuestLayout::of(&heaps, scores))
     }
 
@@ -271,12 +283,11 @@ impl GuestLayout {
         };
         let run = chunks(self.instance).max(chunks(self.pair));
         if run > u64::from(facts.segment_chunks) {
-            return Err(refused(format!(
-                "a guest's state of {} bytes an instance and {} its pair takes a run of {run} \
-                 chunks of {}, past a segment of {}, and each lies whole in one run of a \
-                 segment's chunks",
-                self.instance, self.pair, facts.chunk, facts.segment_chunks
-            )));
+            // (each side lies whole in one run of a segment's chunks)
+            return Err(past(
+                self.instance.max(self.pair),
+                u64::from(facts.segment_chunks) * facts.chunk,
+            ));
         }
         Ok(GuestState {
             // One place an instance: a beam group's state first, what a later

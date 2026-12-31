@@ -32,13 +32,15 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
     ]
     .map(String::from)
     .to_vec();
-    assert_eq!(write(&req, 0, &[]).unwrap().text(), WANT);
+    assert_eq!(write(&req, 0, &Media::default()).unwrap().text(), WANT);
 
     let mut req = ChatRequest::new(vec![Message::text(Role::User, "Hi")]);
     req.effort = Some(Effort::Medium);
     req.response_format = ResponseFormat::JsonSchema(r#"{"type": "object"}"#.into());
     // 2034-11-25.
-    let text = write(&req, 2_048_025_600, &[]).unwrap().text();
+    let text = write(&req, 2_048_025_600, &Media::default())
+        .unwrap()
+        .text();
     assert_eq!(text, WANT_PLAIN);
 }
 

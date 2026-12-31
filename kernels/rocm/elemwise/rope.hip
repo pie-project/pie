@@ -8,6 +8,7 @@
 // interleaved one turns 2i with 2i + 1.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
 
@@ -65,22 +66,17 @@ __device__ __forceinline__ T* head_at(T* q, T* k, long long row, int head, int n
 // Full rotary over every pair of every head. Grid (rows, head groups): a
 // block turns `heads_per_block` heads of one row, and the row's first
 // `cache_pairs` angles are taken once into LDS (cos then sin) and shared by
-// its heads. The fused page append of the CUDA original is not ported: its
-// arguments stay in the signature, unread, as the launcher passes them.
-template <bool kWriteKv, bool kHnd>
-__global__ void rope_full(bf16* __restrict__ q, bf16* __restrict__ k,
-                          const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
-                          int head_dim, float theta, bool interleaved, int cache_pairs,
-                          int heads_per_block, const bf16* __restrict__ v, bf16* __restrict__ k_pages,
-                          bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
-                          const u32* __restrict__ kv_page_indices,
-                          const u32* __restrict__ kv_page_indptr,
-                          const u32* __restrict__ kv_last_page_lens, const u8* __restrict__ row_valid,
-                          int R, int page_size, const u32* __restrict__ win) {
-    static_assert(!kWriteKv, "the page append is attn/kv.hip's, not fused here");
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+// its heads.
+template <class T>
+__device__ __forceinline__ void rope_full_rows(Live live, T* __restrict__ q,
+                                               T* __restrict__ k,
+                                               const i32* __restrict__ positions, int num_q_heads,
+                                               int num_kv_heads, int head_dim, float theta,
+                                               bool interleaved, int cache_pairs,
+                                               int heads_per_block)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int half = head_dim / 2;
     const int pos = positions[row];
 
@@ -107,17 +103,32 @@ __global__ void rope_full(bf16* __restrict__ q, bf16* __restrict__ k,
     }
 }
 
+template <class T>
+__global__ void rope_full(T* __restrict__ q, T* __restrict__ k,
+                          const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
+                          int head_dim, float theta, bool interleaved, int cache_pairs,
+                          int heads_per_block, FireWindow win)
+{
+    windowed<&rope_full_rows<T>>(win, by_rows(q, num_q_heads * head_dim),
+                              by_rows(k, num_kv_heads * head_dim), by_rows(positions, 1),
+                              num_q_heads, num_kv_heads, head_dim, theta, interleaved, cache_pairs,
+                              heads_per_block);
+}
+
 // Full rotary with YaRN's frequency ramp and its attention factor folded
 // into cos and sin. Laid out as `rope_full`, with (cos, sin) pairs cached.
-__global__ void rope_yarn(bf16* __restrict__ q, bf16* __restrict__ k,
-                          const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
-                          int head_dim, float theta, float factor, float low_dim, float high_dim,
-                          float mscale, bool interleaved, int heads_per_block, int cache_pairs,
-                          const u32* __restrict__ win) {
+template <class T>
+__device__ __forceinline__ void rope_yarn_rows(Live live, T* __restrict__ q,
+                                               T* __restrict__ k,
+                                               const i32* __restrict__ positions, int num_q_heads,
+                                               int num_kv_heads, int head_dim, float theta,
+                                               float factor, float low_dim, float high_dim,
+                                               float mscale, bool interleaved, int heads_per_block,
+                                               int cache_pairs)
+{
     extern __shared__ float2 yarn_cs[];
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int half = head_dim / 2;
     const int pos = positions[row];
 
@@ -140,19 +151,33 @@ __global__ void rope_yarn(bf16* __restrict__ q, bf16* __restrict__ k,
     }
 }
 
+template <class T>
+__global__ void rope_yarn(T* __restrict__ q, T* __restrict__ k,
+                          const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
+                          int head_dim, float theta, float factor, float low_dim, float high_dim,
+                          float mscale, bool interleaved, int heads_per_block, int cache_pairs,
+                          FireWindow win)
+{
+    windowed<&rope_yarn_rows<T>>(win, by_rows(q, num_q_heads * head_dim),
+                              by_rows(k, num_kv_heads * head_dim), by_rows(positions, 1),
+                              num_q_heads, num_kv_heads, head_dim, theta, factor, low_dim, high_dim,
+                              mscale, interleaved, heads_per_block, cache_pairs);
+}
+
 // Partial rotary: the first rotary_dim/2 pairs of every head turn, pair i
 // with i + span (span = rotary_dim/2 for a plain partial rotary, head_dim/2
 // for a proportional one); the rest of the head is left alone. One block
 // per token row, q heads then k heads; the row's first `cache_pairs` angles
 // are taken once into LDS (cos then sin) and shared by its heads.
 template <class T>
-__global__ void rope_partial(T* __restrict__ q, T* __restrict__ k,
-                             const i32* __restrict__ positions, int position_delta,
-                             int num_q_heads, int num_kv_heads, int head_dim, int rotary_dim,
-                             int span, float theta, int cache_pairs, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void rope_partial_rows(Live live, T* __restrict__ q, T* __restrict__ k,
+                                                  const i32* __restrict__ positions,
+                                                  int position_delta, int num_q_heads,
+                                                  int num_kv_heads, int head_dim, int rotary_dim,
+                                                  int span, float theta, int cache_pairs)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int pairs = rotary_dim / 2;
     const int pos = positions[row] + position_delta;
     extern __shared__ float partial_cs[];
@@ -174,21 +199,36 @@ __global__ void rope_partial(T* __restrict__ q, T* __restrict__ k,
     }
 }
 
+template <class T>
+__global__ void rope_partial(T* __restrict__ q, T* __restrict__ k,
+                             const i32* __restrict__ positions, int position_delta, int num_q_heads,
+                             int num_kv_heads, int head_dim, int rotary_dim, int span, float theta,
+                             int cache_pairs, FireWindow win)
+{
+    windowed<&rope_partial_rows<T>>(win, by_rows(q, num_q_heads * head_dim),
+                                    by_rows(k, num_kv_heads * head_dim), by_rows(positions, 1),
+                                    position_delta, num_q_heads, num_kv_heads, head_dim, rotary_dim,
+                                    span, theta, cache_pairs);
+}
+
 // The rotated part is the last rotary_dim entries of every head, its own
 // rotation at theta^(-2i/rotary_dim) (with YaRN's ramp when factor > 1);
 // `inverse` turns it back by the negated angle. One block per token row. A
 // row of at most a block of pairs turns a pair a thread at its own angle;
 // a wider one takes its rotary_dim/2 angles once into LDS (cos then sin)
 // and turns eight entries a lane where the tail allows 16-byte runs.
-__global__ void rope_partial_last(bf16* __restrict__ q, bf16* __restrict__ k,
-                                  const i32* __restrict__ positions, int num_q_heads,
-                                  int num_kv_heads, int head_dim, int rotary_dim, float theta,
-                                  bool inverse, bool interleaved, float yarn_factor,
-                                  float yarn_low_dim, float yarn_high_dim,
-                                  const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+template <class T>
+__device__ __forceinline__ void rope_partial_last_rows(Live live, T* __restrict__ q,
+                                                       T* __restrict__ k,
+                                                       const i32* __restrict__ positions,
+                                                       int num_q_heads, int num_kv_heads,
+                                                       int head_dim, int rotary_dim, float theta,
+                                                       bool inverse, bool interleaved,
+                                                       float yarn_factor, float yarn_low_dim,
+                                                       float yarn_high_dim)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int half = rotary_dim / 2;
     const int offset = head_dim - rotary_dim;
     const int pos = inverse ? -positions[row] : positions[row];
@@ -212,7 +252,7 @@ __global__ void rope_partial_last(bf16* __restrict__ q, bf16* __restrict__ k,
     extern __shared__ float last_cs[];
     for (int i = threadIdx.x; i < half; i += blockDim.x) angle(i, last_cs[i], last_cs[half + i]);
     lds_barrier();
-    const bool packed = offset % 8 == 0 && head_dim % 8 == 0 && aligned16(q) && aligned16(k) &&
+    const bool packed = sizeof(T) == 2 && offset % 8 == 0 && head_dim % 8 == 0 && aligned16(q) && aligned16(k) &&
                         (interleaved ? rotary_dim % 8 == 0 : half % 8 == 0);
     if (!packed) {
         for (int t = threadIdx.x; t < heads * half; t += blockDim.x) {
@@ -221,55 +261,71 @@ __global__ void rope_partial_last(bf16* __restrict__ q, bf16* __restrict__ k,
         }
         return;
     }
-    // A unit is one pack of four interleaved pairs, or a pack of eight
-    // split pairs and its mate `half` on.
-    const int units = interleaved ? rotary_dim / 8 : half / 8;
-    for (int t = threadIdx.x; t < heads * units; t += blockDim.x) {
-        const int u = t % units;
-        bf16* at = tail(t / units);
-        if (interleaved) {
-            Pack8<bf16>& p = *reinterpret_cast<Pack8<bf16>*>(at + 8 * u);
-            Pack8<bf16> o = p;
+    if constexpr (sizeof(T) == 2) {
+        // A unit is one pack of four interleaved pairs, or a pack of eight
+        // split pairs and its mate `half` on.
+        const int units = interleaved ? rotary_dim / 8 : half / 8;
+        for (int t = threadIdx.x; t < heads * units; t += blockDim.x) {
+            const int u = t % units;
+            T* at = tail(t / units);
+            if (interleaved) {
+                Pack8<T>& p = *reinterpret_cast<Pack8<T>*>(at + 8 * u);
+                Pack8<T> o = p;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int i = 4 * u + j;
-                const float c = last_cs[i], sn = last_cs[half + i];
-                const float x = to_f32(o.v[2 * j]), y = to_f32(o.v[2 * j + 1]);
-                o.v[2 * j] = from_f32<bf16>(x * c - y * sn);
-                o.v[2 * j + 1] = from_f32<bf16>(y * c + x * sn);
-            }
-            p = o;
-        } else {
-            Pack8<bf16>& lo = *reinterpret_cast<Pack8<bf16>*>(at + 8 * u);
-            Pack8<bf16>& hi = *reinterpret_cast<Pack8<bf16>*>(at + half + 8 * u);
-            Pack8<bf16> a = lo, b = hi;
+                for (int j = 0; j < 4; ++j) {
+                    const int i = 4 * u + j;
+                    const float c = last_cs[i], sn = last_cs[half + i];
+                    const float x = to_f32(o.v[2 * j]), y = to_f32(o.v[2 * j + 1]);
+                    o.v[2 * j] = from_f32<T>(x * c - y * sn);
+                    o.v[2 * j + 1] = from_f32<T>(y * c + x * sn);
+                }
+                p = o;
+            } else {
+                Pack8<T>& lo = *reinterpret_cast<Pack8<T>*>(at + 8 * u);
+                Pack8<T>& hi = *reinterpret_cast<Pack8<T>*>(at + half + 8 * u);
+                Pack8<T> a = lo, b = hi;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int i = 8 * u + j;
-                const float c = last_cs[i], sn = last_cs[half + i];
-                const float x = to_f32(a.v[j]), y = to_f32(b.v[j]);
-                a.v[j] = from_f32<bf16>(x * c - y * sn);
-                b.v[j] = from_f32<bf16>(y * c + x * sn);
+                for (int j = 0; j < 8; ++j) {
+                    const int i = 8 * u + j;
+                    const float c = last_cs[i], sn = last_cs[half + i];
+                    const float x = to_f32(a.v[j]), y = to_f32(b.v[j]);
+                    a.v[j] = from_f32<T>(x * c - y * sn);
+                    b.v[j] = from_f32<T>(y * c + x * sn);
+                }
+                lo = a;
+                hi = b;
             }
-            lo = a;
-            hi = b;
         }
     }
+}
+
+template <class T>
+__global__ void rope_partial_last(T* __restrict__ q, T* __restrict__ k,
+                                  const i32* __restrict__ positions, int num_q_heads,
+                                  int num_kv_heads, int head_dim, int rotary_dim, float theta,
+                                  bool inverse, bool interleaved, float yarn_factor,
+                                  float yarn_low_dim, float yarn_high_dim, FireWindow win)
+{
+    windowed<&rope_partial_last_rows<T>>(win, by_rows(q, num_q_heads * head_dim),
+                                      by_rows(k, num_kv_heads * head_dim), by_rows(positions, 1),
+                                      num_q_heads, num_kv_heads, head_dim, rotary_dim, theta,
+                                      inverse, interleaved, yarn_factor, yarn_low_dim,
+                                      yarn_high_dim);
 }
 
 // y = rmsnorm(x)·w per head, then the partial rotary of `rope_partial` on
 // the normed values (unrounded between the two). Grid (rows, heads); a
 // thread writes each entry it reads, so x and y may be one plane.
 template <int BLOCK>
-__global__ __launch_bounds__(BLOCK) void q_rmsnorm_rope_partial(
-    const bf16* __restrict__ x, const bf16* __restrict__ weight, const i32* __restrict__ positions,
-    bf16* __restrict__ y, int head_dim, int heads, int rotary_dim, int span, float theta, float eps,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void q_rmsnorm_rope_partial_rows(
+    Live live, const bf16* __restrict__ x, const bf16* __restrict__ weight,
+    const i32* __restrict__ positions, bf16* __restrict__ y, int head_dim, int heads,
+    int rotary_dim, int span, float theta, float eps)
+{
     static_assert(BLOCK % kWave == 0, "whole wavefronts");
     __shared__ float smem[BLOCK / kWave];
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const long long at = (row * heads + blockIdx.y) * head_dim;
     const bf16* xr = x + at;
     bf16* yr = y + at;
@@ -299,6 +355,18 @@ __global__ __launch_bounds__(BLOCK) void q_rmsnorm_rope_partial(
     }
 }
 
+template <int BLOCK>
+__global__ __launch_bounds__(BLOCK) void q_rmsnorm_rope_partial(
+    const bf16* __restrict__ x, const bf16* __restrict__ weight, const i32* __restrict__ positions,
+    bf16* __restrict__ y, int head_dim, int heads, int rotary_dim, int span, float theta, float eps,
+    FireWindow win)
+{
+    windowed<&q_rmsnorm_rope_partial_rows<BLOCK>>(win, by_rows(x, heads * head_dim), weight,
+                                                  by_rows(positions, 1),
+                                                  by_rows(y, heads * head_dim), head_dim, heads,
+                                                  rotary_dim, span, theta, eps);
+}
+
 // The most pairs a stated table turns: a 512-wide head turned whole.
 constexpr int kRopeTablePairs = 256;
 
@@ -316,13 +384,14 @@ struct RopeTable {
 // row. One block per token row; the row's angles are taken once into LDS
 // (cos then sin) and shared by its heads.
 template <class T>
-__global__ void rope_table(T* __restrict__ q, T* __restrict__ k,
-                           const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
-                           int head_dim, int pairs, int span, bool interleaved, int s1, int s2,
-                           const RopeTable table, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+__device__ __forceinline__ void rope_table_rows(Live live, T* __restrict__ q, T* __restrict__ k,
+                                                const i32* __restrict__ positions, int num_q_heads,
+                                                int num_kv_heads, int head_dim, int pairs, int span,
+                                                bool interleaved, int s1, int s2,
+                                                const RopeTable table)
+{
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const bool mrope = s1 > 0 || s2 > 0;
     extern __shared__ float table_cs[];
     for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
@@ -347,6 +416,18 @@ __global__ void rope_table(T* __restrict__ q, T* __restrict__ k,
         rotate_any(head_at(q, k, row, head, num_q_heads, num_kv_heads, head_dim), i, span,
                    interleaved, table_cs[i], table_cs[pairs + i]);
     }
+}
+
+template <class T>
+__global__ void rope_table(T* __restrict__ q, T* __restrict__ k, const i32* __restrict__ positions,
+                           int num_q_heads, int num_kv_heads, int head_dim, int pairs, int span,
+                           bool interleaved, int s1, int s2, const RopeTable table, FireWindow win)
+{
+    windowed<&rope_table_rows<T>>(win, by_rows(q, num_q_heads * head_dim),
+                                  by_rows(k, num_kv_heads * head_dim),
+                                  by_rows(positions, s1 > 0 || s2 > 0 ? 3 : 1), num_q_heads,
+                                  num_kv_heads, head_dim, pairs, span, interleaved, s1, s2,
+                                  whole(table));
 }
 
 }  // namespace pie::elemwise

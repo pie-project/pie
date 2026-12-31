@@ -14,6 +14,6 @@ SIZES["v4p1_flash_mini"] = sized(
     engram_layers = [1],
     engram_base_vocab = 20000,
     decoder = 4,
-    dspark_targets = [5, 6, 7],
+    dspark = struct(targets = [5, 6, 7], block = 5, mask_token = 128799, rank = 256),
     dspark_experts = 16,
 )

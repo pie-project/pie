@@ -39,6 +39,10 @@ struct Params {
     int x_slot_stride;
     int x_row_stride;
     int slots_per_row;
+    // The token row the launch's first is, in the activations and results
+    // bound whole, and in the routes (a pass's own start at 0). Fired.
+    uint row0;
+    uint routes0;
 #if defined(PIE_TABLED)
     uint seg_words;
     uint unit_words;
@@ -71,13 +75,13 @@ PIE_SLOTS_RO(0, x);
 PIE_SLOTS_RW(1, y);
 [[vk::binding(2)]] StructuredBuffer<int> expert_ids;
 PIE_EXPERT_TABLE(3)
-PIE_PARAMS(11, Params, params);
+PIE_PARAMS_FIRED(11, Params, params);
 #elif defined(PIE_DENSE)
 PIE_SLOTS_RO(0, bank);
 PIE_SLOTS_RO(1, x);
 PIE_SLOTS_RW(2, y);
 [[vk::binding(3)]] StructuredBuffer<int> expert_ids;
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 #else
 #if defined(PIE_MXFP4)
 [[vk::binding(0)]] StructuredBuffer<uint4> w4;
@@ -92,7 +96,7 @@ PIE_SLOTS_RO(3, x);
 PIE_SLOTS_RW(4, y);
 PIE_SLOTS_RO(5, bias);
 [[vk::binding(6)]] StructuredBuffer<int> expert_ids;
-PIE_PARAMS(7, Params, params);
+PIE_PARAMS_FIRED(7, Params, params);
 #endif
 
 groupshared float partial[PIE_ROWS][PIE_LANES];
@@ -181,8 +185,9 @@ void main(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
     uint in_size = uint(params.in_vec_size);
     bool active_out = out_row < out_size;
 
+    int expert = expert_ids[(PIE_FIRE(routes0) + row) * uint(params.slots_per_row) + slot];
+    row += PIE_FIRE(row0);
     uint sel = row * uint(params.slots_per_row) + slot;
-    int expert = expert_ids[sel];
 
     if (expert < 0) return;
     uint e = uint(expert);
@@ -233,13 +238,13 @@ void main(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
 [[vk::binding(1)]] RWStructuredBuffer<Atomic<uint>> y;
 [[vk::binding(2)]] StructuredBuffer<int> expert_ids;
 PIE_EXPERT_TABLE(3)
-PIE_PARAMS(11, Params, params);
+PIE_PARAMS_FIRED(11, Params, params);
 #elif defined(PIE_DENSE)
 [[vk::binding(0)]] StructuredBuffer<uint> bank;
 [[vk::binding(1)]] StructuredBuffer<uint> x;
 [[vk::binding(2)]] RWStructuredBuffer<Atomic<uint>> y;
 [[vk::binding(3)]] StructuredBuffer<int> expert_ids;
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 #else
 [[vk::binding(0)]] StructuredBuffer<uint> w;
 [[vk::binding(1)]] StructuredBuffer<uint> scales;
@@ -248,16 +253,19 @@ PIE_PARAMS(4, Params, params);
 [[vk::binding(4)]] RWStructuredBuffer<Atomic<uint>> y;
 [[vk::binding(5)]] StructuredBuffer<uint> bias;
 [[vk::binding(6)]] StructuredBuffer<int> expert_ids;
-PIE_PARAMS(7, Params, params);
+PIE_PARAMS_FIRED(7, Params, params);
 #endif
 
 #if defined(PIE_SUBGROUP)
+// All the workgroup memory WebGPU gives by default (16 KiB): no other
+// variable is shared.
 #define PIE_XS_WORDS 4096u
 groupshared uint xs_shared[PIE_XS_WORDS];
-groupshared uint xs_staged;
+// Whether the route's activations are staged, the same at every lane.
+static bool xs_staged;
 
 float load_x(uint base, uint rel) {
-    if (xs_staged == 1u) {
+    if (xs_staged) {
         uint word = xs_shared[rel >> 1];
         return bf16_to_f32((rel & 1u) != 0u ? (word >> 16) : (word & 0xffffu));
     }
@@ -346,6 +354,9 @@ float chunk_dot(uint e, uint out_row, uint k, uint x_base) {
     return acc;
 }
 
+#if defined(PIE_SUBGROUP)
+[Lanes(PIE_LANES)]
+#endif
 [numthreads(32, 8, 1)]
 void main(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
     uint lane = local.x;
@@ -358,8 +369,9 @@ void main(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
     uint in_size = uint(params.in_vec_size);
     bool active_out = out_row < out_size;
 
+    int expert = expert_ids[(PIE_FIRE(routes0) + row) * uint(params.slots_per_row) + slot];
+    row += PIE_FIRE(row0);
     uint sel = row * uint(params.slots_per_row) + slot;
-    int expert = expert_ids[sel];
 
     bool routed = expert >= 0;
     uint e = uint(max(expert, 0));
@@ -372,14 +384,11 @@ void main(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
 #endif
 #if defined(PIE_SUBGROUP)
     uint x_words = (in_size + 1u) >> 1;
-    bool staged = x_words <= PIE_XS_WORDS && (x_base & 1u) == 0u;
-    if (staged) {
+    xs_staged = x_words <= PIE_XS_WORDS && (x_base & 1u) == 0u;
+    if (xs_staged) {
         for (uint wi = lane + PIE_LANES * local_out; wi < x_words; wi += PIE_LANES * PIE_ROWS) {
             xs_shared[wi] = x[(x_base >> 1) + wi];
         }
-    }
-    if (lane == 0u && local_out == 0u) {
-        xs_staged = staged ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 #endif

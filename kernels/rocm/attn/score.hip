@@ -12,9 +12,9 @@
 
 namespace pie::attn {
 
-template <int HEAD_DIM_MAX, int WAVES, bool HND>
+template <class T, class KV, int HEAD_DIM_MAX, int WAVES, bool HND>
 __global__ __launch_bounds__(WAVES * 64) void score_capture(
-    const bf16* __restrict__ q, const i32* __restrict__ qo_indptr, const bf16* __restrict__ k_pages,
+    const T* __restrict__ q, const i32* __restrict__ qo_indptr, const KV* __restrict__ k_pages,
     const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
     const i32* __restrict__ last_page_lens, const unsigned long long* __restrict__ keys_at,
     int page_size, int num_q_heads, int num_kv_heads, int head_dim, float sm_scale, int observe,
@@ -53,7 +53,7 @@ __global__ __launch_bounds__(WAVES * 64) void score_capture(
         const int kv_head = head / group;
         auto dot = [&](int j) {
             const long long page = page_indices[page_first + j / page_size];
-            const bf16* k_row = k_pages + kv_at<HND>(page, j % page_size, kv_head, 0, page_size, num_kv_heads, head_dim, stride);
+            const KV* k_row = k_pages + kv_at<HND>(page, j % page_size, kv_head, 0, page_size, num_kv_heads, head_dim, stride);
             float acc = 0.f;
 #pragma unroll
             for (int u = 0; u < VPT; ++u) {
@@ -67,7 +67,7 @@ __global__ __launch_bounds__(WAVES * 64) void score_capture(
             const int limit = min(kv_len - rows + w + 1, kv_len);
             if (limit <= 0) continue;
 
-            const bf16* q_row = q + (static_cast<long long>(qo_hi - rows + w) * num_q_heads + head) * head_dim;
+            const T* q_row = q + (static_cast<long long>(qo_hi - rows + w) * num_q_heads + head) * head_dim;
             for (int d = threadIdx.x; d < head_dim; d += blockDim.x) q_s[d] = to_f32(q_row[d]);
             __syncthreads();
 

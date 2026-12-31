@@ -1,0 +1,168 @@
+# The Muse models' vision tower: a ViT of learned and 2D-rotary positions,
+# windowed and full attention, merging 2x2 patches into a GELU adapter whose
+# rows are normed as the trunk's table is. A model takes it as a field, and
+# importers/lib/muse_vision.poem reads a release's onto it.
+
+load("./clips.poem", "paired")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm", "window_geometry", "windowed_dense")
+load("./norm.poem", "rmsnorm_no_scale")
+load("./positions.poem", "still_sides")
+
+# The releases' ViT: 50 layers whose every fourth and last attend the whole
+# still, the rest a 32-patch window.
+TOWER = dict(
+    depth = 50,
+    hidden = 1536,
+    heads = 16,
+    inter = 8960,
+    eps = 1e-5,
+    theta = 10000.0,
+    grid_side = 32,
+    window = 32,
+    full = [i for i in range(50) if i % 4 == 3] + [49],
+    adapter = 4096,
+    out_eps = 1e-5,
+)
+
+# The tower's patches: 14 pixels, two frames deep (a still's one frame twice,
+# frame-major), merged 2x2.
+PATCH = 14
+TEMPORAL = 2
+MERGE = 2
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+# How a still is cut: into 14x14 patches in 2x2 merge blocks, its tokens
+# placed in the sequence as text's are.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    frames = TEMPORAL,
+    mrope = False,
+    mean = MEAN,
+    std = STD,
+)
+
+# How a picture is read: the grid of blocks nearest its aspect.
+PICTURE = {
+    "frame": {"nearest": {"factor": PATCH * MERGE, "max_blocks": 4096}},
+    "filter": "lanczos",
+    "span": ["<|image_start|>", "<|patch|>", "<|image_end|>"],
+}
+
+def video(frames, tokens, time = "{s}"):
+    """What a release makes of a clip (its `MuseGlimmerVideoProcessor`): two
+    frames a second, at most `frames`, each two at most `tokens` rows behind
+    their `time`."""
+    return {
+        "sampled": {"grouped": {"fps": 2.0, "most": frames}},
+        "together": TEMPORAL,
+        "frame": {"nearest": {"factor": PATCH * MERGE, "max_blocks": tokens}},
+        "filter": "lanczos",
+        "open": "<|vid_start|>",
+        "between": "<|vid_frame_separator|>",
+        "close": "<|vid_end|>",
+        "stamp": {"text": "Time: " + time + "s"},
+        "span": ["", "<|video|>", ""],
+    }
+
+def vision_block(v):
+    th = v.hidden
+    hd = th // v.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, eps = v.eps),
+        q = linear(th, th, bias = True),
+        k = linear(th, th, bias = True),
+        v = linear(th, th, bias = True),
+        proj = linear(th, th, bias = True),
+        norm2 = layernorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter, bias = True),
+        fc2 = linear(v.inter, th, bias = True),
+    )
+
+    # Each head turned over its whole width, its first half's quarters by the
+    # patch's column and row (each counted from one).
+    def forward(s, y, turns, windows):
+        x = s.norm1(y)
+        q, k = ops.elemwise.rope(
+            s.q(x),
+            turns,
+            hd,
+            v.theta,
+            rotary.mrope([0, hd // 4, hd // 4], "blocked", hd),
+            k = s.k(x),
+        )
+        o = windowed_dense(q, k, s.v(x), hd, sm_scale, windows)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def swapped_taps(grid, side):
+    """The taps of a release that reads its `side` x `side` table with height
+    and width exchanged: a still's patches, counted row by row, take the cells of a grid
+    whose height and width are exchanged, counted the same."""
+    _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    high, wide = still_sides(grid)
+    count = row * wide + col
+    i = ((count + 0.5) / high).floor()
+    j = count - i * high
+
+    # A centre's two cells along an axis of `size`, one past the table's
+    # edge weighing nothing.
+    def taps(at, size):
+        src = (at + 0.5) * float(side) / size - 0.5
+        low = src.floor()
+        far = src - low
+        near = (far * -1.0 + 1.0) * low.ge(0.0)
+        return low.max(0.0), (low + 1.0).min(float(side - 1)), near, far * low.lt(float(side - 1))
+
+    y0, y1, ny, fy = taps(i, wide)
+    x0, x1, nx, fx = taps(j, high)
+    at = ops.gather.concat_cols([y * float(side) + x for y in [y0, y1] for x in [x0, x1]])
+    return at.cast(dtype.i32), ops.gather.concat_cols([ny * nx, ny * fx, fy * nx, fy * fx])
+
+def vision_tower(v, out):
+    """The tower of dimensions `v`, its merged rows projected to `out` and
+    normed as the trunk's table is."""
+    th = v.hidden
+    table = v.grid_side * v.grid_side
+    merged = MERGE * MERGE * th
+    s = struct(
+        patch_embed = linear(3 * TEMPORAL * PATCH * PATCH, th),
+        pos_embed = weight([table, th]),
+        ln_pre = layernorm(th, eps = v.eps),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        ln_post = layernorm(th, eps = v.eps),
+        # Its input a merged block's four patches side by side, row by row.
+        fc1 = linear(merged, v.adapter),
+        fc2 = linear(v.adapter, v.adapter),
+        projection = linear(v.adapter, out),
+    )
+
+    def forward(s, inputs):
+        x = paired(inputs.pixels(3 * TEMPORAL * PATCH * PATCH), PATCH, MEAN, STD, by_frame = True)
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+
+        # The learned table resampled onto the still's grid at each patch's
+        # centre, as `grid_sample` reads it.
+        if v.swapped:
+            ids, weights = swapped_taps(grid, v.grid_side)
+        else:
+            ids, weights = ops.gather.grid_taps(grid, "centres_zeros", v.grid_side)
+        y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, table), y))
+
+        t, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        turns = ops.gather.concat_cols([t, col + 1.0, row + 1.0]).cast(dtype.i32)
+        windows = window_geometry(grid, th, v.heads, v.window)
+        for i, b in enumerate(s.blocks):
+            y = b(y, turns, None if i in v.full else windows)
+
+        h = ops.gather.merge_rows(s.ln_post(y), MERGE)
+        h = ops.elemwise.gelu(s.fc2(ops.elemwise.gelu(s.fc1(h), False)), False)
+        return rmsnorm_no_scale(s.projection(h), out, v.out_eps)
+
+    return module(s, forward)

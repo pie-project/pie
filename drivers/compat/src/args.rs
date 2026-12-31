@@ -25,6 +25,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::vision::Vision;
+
 /// A driver's `args` as it reads them, beside the model's meta. What it
 /// has not read of the `args` by [`Args::finish`] is refused by name.
 #[derive(Clone, Debug)]
@@ -165,6 +167,27 @@ impl Args {
                 .ok_or_else(|| format!("`args.{key}` is a boolean, not {value}"))?;
         }
         Ok(())
+    }
+
+    /// How the model reads a picture, as its meta states it; `None` where it
+    /// takes none, or a route's `vision = false` turns its pictures off.
+    ///
+    /// # Errors
+    ///
+    /// A `meta.picture` that does not read, or pictures turned on of a model
+    /// that takes none.
+    pub fn vision(&mut self) -> Result<Option<Vision>, String> {
+        let vision = Vision::stated(self.model.get("picture"))?;
+        let mut on = vision.is_some();
+        self.flag("vision", &mut on)?;
+        if on && vision.is_none() {
+            return Err(
+                "`args.vision` may only turn off pictures the model takes, and this model \
+                 takes none"
+                    .into(),
+            );
+        }
+        Ok(vision.filter(|_| on))
     }
 
     /// The string stated for `key`, where one is.

@@ -9,6 +9,7 @@
 // `scale_log2`, the kernels into their output rows.
 
 #include "prim/device.hip"
+#include "include/window.h"
 #include "prim/mfma.hip"
 #include "attn/kv.hip"
 
@@ -1212,22 +1213,19 @@ __global__ __launch_bounds__(512) void paged_prefill_masked(const Paged p, const
 // Folds partials: row `pos`'s parts are rows indptr[pos]..indptr[pos+1] of
 // `parts` (f32, [part][heads][D]) with log2-domain lse `part_lse`. One block
 // of four wavefronts per (row, head): the wavefronts split the parts, each
-// lane owning D/64 columns, and fold through LDS. The window, when staged,
-// caps the rows and offsets them.
+// lane owning D/64 columns, and fold through LDS. The rows land from
+// `row_base` on, `rows` of them.
 template <int D>
 __device__ __forceinline__ void merge_partials_body(const float* __restrict__ parts, const float* __restrict__ part_lse,
                                const i32* __restrict__ indptr, bf16* __restrict__ o,
-                               float* __restrict__ lse, int max_rows, const u32* __restrict__ rows_ptr,
-                               int heads, const u32* __restrict__ win) {
+                               float* __restrict__ lse, int rows, long long row_base, int heads) {
     constexpr int WAVES = 4, C = (D + kWave - 1) / kWave;
     __shared__ float red[WAVES];
     __shared__ float acc_s[WAVES][D];
     const int pos = blockIdx.x / heads;
     const int head = blockIdx.x % heads;
-    const int staged = rows_ptr != nullptr ? static_cast<int>(*rows_ptr) : max_rows;
-    const int rows = win != nullptr ? min(staged, static_cast<int>(win[0])) : staged;
     if (pos >= rows) return;
-    const long long out_row = (win != nullptr ? static_cast<long long>(win[1]) : 0) + pos;
+    const long long out_row = row_base + pos;
     const int first = indptr[pos], last = indptr[pos + 1];
     const int wave = threadIdx.x / kWave, l = lane();
 
@@ -1274,11 +1272,22 @@ __device__ __forceinline__ void merge_partials_body(const float* __restrict__ pa
 }
 
 template <int D>
-__global__ __launch_bounds__(256) void merge_partials(const float* __restrict__ parts, const float* __restrict__ part_lse,
-                               const i32* __restrict__ indptr, bf16* __restrict__ o,
-                               float* __restrict__ lse, int max_rows, const u32* __restrict__ rows_ptr,
-                               int heads, const u32* __restrict__ win) {
-    merge_partials_body<D>(parts, part_lse, indptr, o, lse, max_rows, rows_ptr, heads, win);
+__device__ __forceinline__ void merge_partials_rows(
+    Live live, const float* __restrict__ parts, const float* __restrict__ part_lse,
+    const i32* __restrict__ indptr, bf16* __restrict__ o, float* __restrict__ lse, int max_rows,
+    const u32* __restrict__ rows_ptr, int heads) {
+    const int staged = rows_ptr != nullptr ? static_cast<int>(*rows_ptr) : max_rows;
+    merge_partials_body<D>(parts, part_lse, indptr, o, lse, static_cast<int>(live.rows(staged)), 0, heads);
+}
+
+template <int D>
+__global__ __launch_bounds__(256) void merge_partials(
+        const float* __restrict__ parts, const float* __restrict__ part_lse,
+        const i32* __restrict__ indptr, bf16* __restrict__ o, float* __restrict__ lse, int max_rows,
+        const u32* __restrict__ rows_ptr, int heads, FireWindow win) {
+    windowed<&merge_partials_rows<D>>(
+        win, parts, part_lse, indptr, by_rows(o, 1ull * heads * D), by_rows(lse, heads), max_rows,
+        rows_ptr, heads);
 }
 
 }  // namespace pie::attn

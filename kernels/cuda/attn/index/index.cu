@@ -1,4 +1,5 @@
 #include "attn/index/index.cuh"
+#include "window.cuh"
 #include "prim/mma.cuh"
 
 namespace pie::attn::index {
@@ -81,22 +82,16 @@ __global__ __launch_bounds__(128) void index_store_fp4(
 // The index queries ([rows, heads * 128] bf16) read at FP4 as the reference
 // reads them: each 32-block quantized and read back, `out` the values. A
 // thread eight dims, four threads a block.
-__global__ __launch_bounds__(256) void index_q_fp4(
-    const bf16* __restrict__ q,
-    bf16* __restrict__ out,
-    long long runs,
-    const u32* __restrict__ win,
-    int width)
-{
+__device__ __forceinline__ void index_q_fp4_rows(
+    Live live, const bf16* __restrict__ q, bf16* __restrict__ out, long long runs, int width) {
     using namespace index_fp4;
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     // Every lane reaches the shuffles; a 32-block is four lanes of one row.
-    const bool live = i < runs && (win == nullptr || i / (width / 8) < static_cast<long long>(win[0]));
-    const long long at = (win != nullptr ? static_cast<long long>(win[1]) * (width / 8) : 0) + i;
+    const bool lands = i < runs && !live.past<long long>(i, width / 8);
     float v[8];
     float amax = 0.f;
-    if (live) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(q + at * 8);
+    if (lands) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(q + i * 8);
         const bf16* x = reinterpret_cast<const bf16*>(&raw);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -106,7 +101,7 @@ __global__ __launch_bounds__(256) void index_q_fp4(
     }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    if (!live) return;
+    if (!lands) return;
     const int e = e8m0_ceil6(amax);
     const float s = pow2_of(e);
     const float inv = __uint_as_float(static_cast<unsigned>(254 - e) << 23);
@@ -119,7 +114,13 @@ __global__ __launch_bounds__(256) void index_q_fp4(
         const __nv_bfloat162 pr = __floats2bfloat162_rn(a, b);
         o32[k] = *reinterpret_cast<const std::uint32_t*>(&pr);
     }
-    *reinterpret_cast<uint4*>(out + at * 8) = o;
+    *reinterpret_cast<uint4*>(out + i * 8) = o;
+}
+
+__global__ __launch_bounds__(256) void index_q_fp4(
+        const bf16* __restrict__ q, bf16* __restrict__ out, long long runs, FireWindow win,
+        int width) {
+    windowed<&index_q_fp4_rows>(win, by_rows(q, width), by_rows(out, width), runs, width);
 }
 
 // FP4 index-key pages widened into a bf16 plane in table order: page i of
@@ -169,23 +170,16 @@ __device__ __forceinline__ void rope_interleave_inplace(
 // The rows of `from`, normed and turned into `idx_k`: the same plane, or one
 // apart where an arena kept the two apart.
 template <class T>
-__global__ void index_knorm_rope(
-    T* idx_k,
-    const T* from,
-    const T* __restrict__ w,
-    const T* __restrict__ b,
-    const i32* __restrict__ positions,
-    i32 head_dim, i32 rope_dim, float theta, float eps,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void index_knorm_rope_rows(
+    Live live, T* idx_k, const T* from, const T* __restrict__ w, const T* __restrict__ b,
+    const i32* __restrict__ positions, i32 head_dim, i32 rope_dim, float theta, float eps) {
     const int n = static_cast<int>(blockIdx.x);
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int tid = static_cast<int>(threadIdx.x);
-    T* row = idx_k + static_cast<long long>(n_row) * head_dim;
-    const T* in = from + static_cast<long long>(n_row) * head_dim;
+    T* row = idx_k + static_cast<long long>(n) * head_dim;
+    const T* in = from + static_cast<long long>(n) * head_dim;
 
     __shared__ float red[kBlock];
     float s = 0.f;
@@ -208,58 +202,65 @@ __global__ void index_knorm_rope(
     if (tid == 0) {
         float buf[kMaxRopeDim];
         for (int d = 0; d < rope_dim; ++d) buf[d] = Elem<T>::to_f32(row[d]);
-        rope_interleave_inplace(buf, rope_dim, positions[n_row], theta);
+        rope_interleave_inplace(buf, rope_dim, positions[n], theta);
         for (int d = 0; d < rope_dim; ++d) row[d] = Elem<T>::from_f32(buf[d]);
     }
+}
+
+template <class T>
+__global__ void index_knorm_rope(
+        T* idx_k, const T* from, const T* __restrict__ w, const T* __restrict__ b,
+        const i32* __restrict__ positions, i32 head_dim, i32 rope_dim, float theta, float eps,
+        FireWindow win) {
+    windowed<&index_knorm_rope_rows<T>>(
+        win, by_rows(idx_k, head_dim), by_rows(from, head_dim), w, b, by_rows(positions, 1),
+        head_dim, rope_dim, theta, eps);
 }
 
 // The rows of `from`, each head's first `rope_dim` dims turned, into `idx_q`:
 // the same plane, or one apart, which then takes the dims past them too.
 template <class T>
-__global__ void index_q_rope(
-    T* idx_q,
-    const T* from,
-    const i32* __restrict__ positions,
-    i32 n_heads, i32 head_dim, i32 rope_dim, float theta,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void index_q_rope_rows(
+    Live live, T* idx_q, const T* from, const i32* __restrict__ positions, i32 n_heads,
+    i32 head_dim, i32 rope_dim, float theta) {
     const int n = static_cast<int>(blockIdx.x);
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int h = static_cast<int>(threadIdx.x);
     if (h >= n_heads) return;
-    const long long at = (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+    const long long at = (static_cast<long long>(n) * n_heads + h) * head_dim;
     T* row = idx_q + at;
     const T* in = from + at;
     float buf[kMaxRopeDim];
     for (int d = 0; d < rope_dim; ++d) buf[d] = Elem<T>::to_f32(in[d]);
-    rope_interleave_inplace(buf, rope_dim, positions[n_row], theta);
+    rope_interleave_inplace(buf, rope_dim, positions[n], theta);
     for (int d = 0; d < rope_dim; ++d) row[d] = Elem<T>::from_f32(buf[d]);
     if (idx_q != from)
         for (int d = rope_dim; d < head_dim; ++d) row[d] = in[d];
+}
+
+template <class T>
+__global__ void index_q_rope(
+        T* idx_q, const T* from, const i32* __restrict__ positions, i32 n_heads, i32 head_dim,
+        i32 rope_dim, float theta, FireWindow win) {
+    windowed<&index_q_rope_rows<T>>(
+        win, by_rows(idx_q, 1ull * n_heads * head_dim), by_rows(from, 1ull * n_heads * head_dim),
+        by_rows(positions, 1), n_heads, head_dim, rope_dim, theta);
 }
 
 // `index_knorm_rope` a warp a row (rows_vec): the layer norm's moments by
 // shuffles, the normed row rounded to T as the plane holds it, then the
 // rotated pairs a lane each, every pair's frequency its own.
 template <class T>
-__global__ void index_knorm_rope_warp(
-    T* idx_k,
-    const T* from,
-    const T* __restrict__ w,
-    const T* __restrict__ b,
-    const i32* __restrict__ positions,
-    i32 head_dim, i32 rope_dim, float theta, float eps,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void index_knorm_rope_warp_rows(
+    Live live, T* idx_k, const T* from, const T* __restrict__ w, const T* __restrict__ b,
+    const i32* __restrict__ positions, i32 head_dim, i32 rope_dim, float theta, float eps) {
     const int n = static_cast<int>(blockIdx.x);
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int lane = static_cast<int>(threadIdx.x);
-    T* row = idx_k + static_cast<long long>(n_row) * head_dim;
-    const T* in = from + static_cast<long long>(n_row) * head_dim;
+    T* row = idx_k + static_cast<long long>(n) * head_dim;
+    const T* in = from + static_cast<long long>(n) * head_dim;
     float s = 0.f;
     for (int d = lane; d < head_dim; d += 32) s += Elem<T>::to_f32(in[d]);
     s = ::pie::warp_sum(s);
@@ -277,7 +278,7 @@ __global__ void index_knorm_rope_warp(
         row[d] = Elem<T>::from_f32(x * Elem<T>::to_f32(w[d]) + Elem<T>::to_f32(b[d]));
     }
     __syncwarp();
-    const int pos = positions[n_row];
+    const int pos = positions[n];
     for (int i = lane; i < rope_dim / 2; i += 32) {
         const float freq = powf(theta, -2.f * static_cast<float>(i) / static_cast<float>(rope_dim));
         float c, sn;
@@ -289,27 +290,32 @@ __global__ void index_knorm_rope_warp(
     }
 }
 
+template <class T>
+__global__ void index_knorm_rope_warp(
+        T* idx_k, const T* from, const T* __restrict__ w, const T* __restrict__ b,
+        const i32* __restrict__ positions, i32 head_dim, i32 rope_dim, float theta, float eps,
+        FireWindow win) {
+    windowed<&index_knorm_rope_warp_rows<T>>(
+        win, by_rows(idx_k, head_dim), by_rows(from, head_dim), w, b, by_rows(positions, 1),
+        head_dim, rope_dim, theta, eps);
+}
+
 // `index_q_rope` with a thread a (head, pair) (rows_vec): the same
 // rotation, every pair at once rather than a head's pairs in turn.
 template <class T>
-__global__ void index_q_rope_pairs(
-    T* idx_q,
-    const T* from,
-    const i32* __restrict__ positions,
-    i32 n_heads, i32 head_dim, i32 rope_dim, float theta,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void index_q_rope_pairs_rows(
+    Live live, T* idx_q, const T* from, const i32* __restrict__ positions, i32 n_heads,
+    i32 head_dim, i32 rope_dim, float theta) {
     const int n = static_cast<int>(blockIdx.x);
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past(n)) return;
     const int half = rope_dim / 2;
-    const int pos = positions[n_row];
+    const int pos = positions[n];
     // the pairs a head writes: the turned ones, and apart from its input all
     const int per = idx_q != from ? head_dim / 2 : half;
     for (int it = static_cast<int>(threadIdx.x); it < n_heads * per; it += static_cast<int>(blockDim.x)) {
         const int h = it / per;
         const int i = it % per;
-        const long long at = (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+        const long long at = (static_cast<long long>(n) * n_heads + h) * head_dim;
         T* row = idx_q + at;
         const T* in = from + at;
         if (i >= half) {
@@ -327,23 +333,26 @@ __global__ void index_q_rope_pairs(
     }
 }
 
+template <class T>
+__global__ void index_q_rope_pairs(
+        T* idx_q, const T* from, const i32* __restrict__ positions, i32 n_heads, i32 head_dim,
+        i32 rope_dim, float theta, FireWindow win) {
+    windowed<&index_q_rope_pairs_rows<T>>(
+        win, by_rows(idx_q, 1ull * n_heads * head_dim), by_rows(from, 1ull * n_heads * head_dim),
+        by_rows(positions, 1), n_heads, head_dim, rope_dim, theta);
+}
+
 // A pooled selection read back as tokens: each selected block `b` (of
 // `ratio` rows, -1 none) its rows `b * ratio ..`, then the row's own open
 // block's rows (past its last closed block, up to and with the row), the
 // rest -1; `topk * ratio + ratio - 1` a row.
-__global__ void index_pool_tokens(
-    const i32* __restrict__ blocks,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    i32* __restrict__ tokens,
-    i32 R, i32 page_size, i32 topk, i32 ratio,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void index_pool_tokens_rows(
+    Live live, const i32* __restrict__ blocks, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+    i32* __restrict__ tokens, i32 R, i32 page_size, i32 topk, i32 ratio) {
     const int t = static_cast<int>(blockIdx.x);
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    if (live.past(t)) return;
+    R = static_cast<int>(live.lanes(R));
     int r = 0;
     for (; r < R - 1; ++r) {
         if (t < static_cast<int>(qo_indptr[r + 1])) break;
@@ -354,9 +363,9 @@ __global__ void index_pool_tokens(
     const int kv_len = (num_pages - 1) * page_size + static_cast<int>(kv_last_page_lens[r]);
     const int abs_q = kv_len - new_tokens + (t - qo_lo);
     const int open_from = (abs_q + 1) / ratio * ratio;
-    const i32* brow = blocks + static_cast<long long>(t_row) * topk;
+    const i32* brow = blocks + static_cast<long long>(t) * topk;
     const int width = topk * ratio + ratio - 1;
-    i32* trow = tokens + static_cast<long long>(t_row) * width;
+    i32* trow = tokens + static_cast<long long>(t) * width;
     for (int n = static_cast<int>(threadIdx.x); n < width; n += static_cast<int>(blockDim.x)) {
         int j = -1;
         if (n < topk * ratio) {
@@ -370,31 +379,30 @@ __global__ void index_pool_tokens(
     }
 }
 
-template <class T, bool kRadix = false>
-__global__ void index_topk_paged(
-    const T* __restrict__ idx_q,
-    const T* __restrict__ idx_w,
-    const T* __restrict__ key_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    float* __restrict__ scores,
-    i32* __restrict__ selection,
-    i32 R, i32 H, i32 D, i32 page_size, i64 key_stride, i32 score_stride, i32 topk,
-    i32 ratio,
-    i32 compact,
-    const u32* __restrict__ win)
-{
+__global__ void index_pool_tokens(
+        const i32* __restrict__ blocks, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        i32* __restrict__ tokens, i32 R, i32 page_size, i32 topk, i32 ratio, FireWindow win) {
+    windowed<&index_pool_tokens_rows>(
+        win, by_rows(blocks, topk), qo_indptr, kv_page_indptr, kv_last_page_lens,
+        by_rows(tokens, 1ull * (topk * ratio + ratio - 1)), R, page_size, topk, ratio);
+}
+
+template <class T, class KV>
+__device__ __forceinline__ void index_topk_paged_rows(
+    Live live, const T* __restrict__ idx_q, const T* __restrict__ idx_w,
+    const KV* __restrict__ key_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, float* __restrict__ scores,
+    i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size, i64 key_stride,
+    i32 score_stride, i32 topk, i32 ratio, i32 compact) {
     const int t = static_cast<int>(blockIdx.x);
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    R = static_cast<int>(live.lanes(R));
     const int tid = static_cast<int>(threadIdx.x);
-    i32* srow = selection + static_cast<long long>(t_row) * topk;
+    i32* srow = selection + static_cast<long long>(t) * topk;
 
     int r = 0;
     for (; r < R - 1; ++r) {
@@ -421,8 +429,8 @@ __global__ void index_topk_paged(
     }
 
     float* frow = scores + static_cast<long long>(t) * score_stride;
-    const T* qi = idx_q + static_cast<long long>(t_row) * H * D;
-    const T* wi = (idx_w != nullptr) ? idx_w + static_cast<long long>(t_row) * H : nullptr;
+    const T* qi = idx_q + static_cast<long long>(t) * H * D;
+    const T* wi = (idx_w != nullptr) ? idx_w + static_cast<long long>(t) * H : nullptr;
     // The row's query, read once into shared memory where every key's
     // thread reads it (the same values, in the same order).
     constexpr int kStagedQuery = 1024;
@@ -440,16 +448,16 @@ __global__ void index_topk_paged(
         const int page =
             static_cast<int>(kv_page_indices[pages_first + cell / kps]);
         const int off = cell % kps;
-        const T* kj =
+        const KV* kj =
             key_pages + static_cast<long long>(page) * key_stride + static_cast<long long>(off) * D;
         float acc = 0.f;
         for (int h = 0; h < H; ++h) {
             const T* qh = qi + static_cast<long long>(h) * D;
             float dot = 0.f;
             if (staged) {
-                for (int d = 0; d < D; ++d) dot += q_s[h * D + d] * Elem<T>::to_f32(kj[d]);
+                for (int d = 0; d < D; ++d) dot += q_s[h * D + d] * Elem<KV>::to_f32(kj[d]);
             } else {
-                for (int d = 0; d < D; ++d) dot += Elem<T>::to_f32(qh[d]) * Elem<T>::to_f32(kj[d]);
+                for (int d = 0; d < D; ++d) dot += Elem<T>::to_f32(qh[d]) * Elem<KV>::to_f32(kj[d]);
             }
             acc += fmaxf(dot, 0.f) * (idx_w != nullptr ? Elem<T>::to_f32(wi[h]) : 1.f);
         }
@@ -457,11 +465,20 @@ __global__ void index_topk_paged(
     }
     __syncthreads();
 
-    if constexpr (kRadix) {
-        select_top_radix(frow, nkeys, topk, srow, tid);
-    } else {
-        select_top(frow, nkeys, topk, srow, tid);
-    }
+    select_top(frow, nkeys, topk, srow, tid);
+}
+
+template <class T, class KV = T>
+__global__ void index_topk_paged(
+        const T* __restrict__ idx_q, const T* __restrict__ idx_w, const KV* __restrict__ key_pages,
+        const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        float* __restrict__ scores, i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size,
+        i64 key_stride, i32 score_stride, i32 topk, i32 ratio, i32 compact, FireWindow win) {
+    windowed<&index_topk_paged_rows<T, KV>>(
+        win, by_rows(idx_q, 1ull * H * D), by_rows(idx_w, H), key_pages, qo_indptr, kv_page_indices,
+        kv_page_indptr, kv_last_page_lens, scores, by_rows(selection, topk), R, H, D, page_size,
+        key_stride, score_stride, topk, ratio, compact);
 }
 
 // `index_topk_paged` with the scores on the tensor cores: the row's heads
@@ -481,37 +498,23 @@ constexpr int kNt = kKeys / 8;  // a chunk's 8-key mma column tiles
 
 // namespace index_mma
 
-template <class T, int kTiles = 1, bool kRadix = false, bool kFp4 = false>
-__global__ void index_topk_paged_mma(
-    const T* __restrict__ idx_q,
-    const T* __restrict__ idx_w,
-    const T* __restrict__ key_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    float* __restrict__ scores,
-    i32* __restrict__ selection,
-    i32 R, i32 H, i32 D, i32 page_size, i64 key_stride, i32 score_stride, i32 topk,
-    i32 ratio,
-    i32 compact,
-    const i32* __restrict__ turn_pos,
-    i32 turn_dim,
-    float turn_theta,
-    float turn_factor,
-    float turn_low,
-    float turn_high,
-    const u32* __restrict__ win)
-{
+template <class T, int kTiles, bool kFp4>
+__device__ __forceinline__ void index_topk_paged_mma_rows(
+    Live live, const T* __restrict__ idx_q, const T* __restrict__ idx_w,
+    const T* __restrict__ key_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, float* __restrict__ scores,
+    i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size, i64 key_stride,
+    i32 score_stride, i32 topk, i32 ratio, i32 compact, const i32* __restrict__ turn_pos,
+    i32 turn_dim, float turn_theta, float turn_factor, float turn_low, float turn_high) {
     using namespace index_mma;
     const int t = static_cast<int>(blockIdx.x);
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    if (live.past(t)) return;
+    R = static_cast<int>(live.lanes(R));
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    i32* srow = selection + static_cast<long long>(t_row) * topk;
+    i32* srow = selection + static_cast<long long>(t) * topk;
 
     int r = 0;
     for (; r < R - 1; ++r) {
@@ -536,7 +539,7 @@ __global__ void index_topk_paged_mma(
     }
 
     float* frow = scores + static_cast<long long>(t) * score_stride;
-    const T* qi = idx_q + static_cast<long long>(t_row) * H * kD;
+    const T* qi = idx_q + static_cast<long long>(t) * H * kD;
     // The row's query (16 kTiles rows of kLd) and each warp's key chunk, in
     // dynamic shared memory.
     extern __shared__ __align__(16) unsigned char q_raw[];
@@ -563,7 +566,7 @@ __global__ void index_topk_paged_mma(
         // interleaved, at the row's position), where the ranking holds it.
         if (turn_dim > 0 && d >= kD - turn_dim) {
             T* e = reinterpret_cast<T*>(&v);
-            const float pos = static_cast<float>(turn_pos[t_row]);
+            const float pos = static_cast<float>(turn_pos[t]);
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const int pair = (d - (kD - turn_dim)) / 2 + u;
@@ -579,7 +582,7 @@ __global__ void index_topk_paged_mma(
     }
     for (int h = tid; h < 16 * kTiles; h += kBlock) {
         w_s[h] = h < H
-            ? (idx_w != nullptr ? Elem<T>::to_f32(idx_w[static_cast<long long>(t_row) * H + h]) : 1.f)
+            ? (idx_w != nullptr ? Elem<T>::to_f32(idx_w[static_cast<long long>(t) * H + h]) : 1.f)
             : 0.f;
     }
     __syncthreads();
@@ -680,11 +683,23 @@ __global__ void index_topk_paged_mma(
     }
     __syncthreads();
 
-    if constexpr (kRadix) {
-        select_top_radix(frow, nkeys, topk, srow, tid);
-    } else {
-        select_top(frow, nkeys, topk, srow, tid);
-    }
+    select_top(frow, nkeys, topk, srow, tid);
+}
+
+template <class T, int kTiles = 1, bool kFp4 = false>
+__global__ void index_topk_paged_mma(
+        const T* __restrict__ idx_q, const T* __restrict__ idx_w, const T* __restrict__ key_pages,
+        const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        float* __restrict__ scores, i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size,
+        i64 key_stride, i32 score_stride, i32 topk, i32 ratio, i32 compact,
+        const i32* __restrict__ turn_pos, i32 turn_dim, float turn_theta, float turn_factor,
+        float turn_low, float turn_high, FireWindow win) {
+    windowed<&index_topk_paged_mma_rows<T, kTiles, kFp4>>(
+        win, by_rows(idx_q, 1ull * H * D), by_rows(idx_w, H), key_pages, qo_indptr, kv_page_indices,
+        kv_page_indptr, kv_last_page_lens, scores, by_rows(selection, topk), R, H, D, page_size,
+        key_stride, score_stride, topk, ratio, compact, by_rows(turn_pos, 1), turn_dim, turn_theta,
+        turn_factor, turn_low, turn_high);
 }
 
 constexpr int kMaxIndexHeads = 8;
@@ -696,32 +711,23 @@ constexpr int kMaxIndexPer = 8;
 // always kept, the other `topk - 1` are the best of the rest, and the run is
 // written ascending, `-1` past its end. Warps score the blocks (a lane holds
 // `D / 32` of each head's query); warp `h` then ranks head `h`.
-template <class T>
-__global__ void index_topk_block_max(
-    const T* __restrict__ idx_q,
-    const T* __restrict__ key_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    float* __restrict__ scores,
-    i32* __restrict__ selection,
-    i32 R, i32 H, i32 D, i32 page_size, i64 key_stride, i32 score_stride, i32 topk,
-    i32 block,
-    const u32* __restrict__ win)
-{
+template <class T, class KV>
+__device__ __forceinline__ void index_topk_block_max_rows(
+    Live live, const T* __restrict__ idx_q, const KV* __restrict__ key_pages,
+    const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+    float* __restrict__ scores, i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size,
+    i64 key_stride, i32 score_stride, i32 topk, i32 block) {
     const int t = static_cast<int>(blockIdx.x);
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    R = static_cast<int>(live.lanes(R));
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     constexpr int kWarps = kBlock / 32;
-    i32* srow = selection + static_cast<long long>(t_row) * H * topk;
+    i32* srow = selection + static_cast<long long>(t) * H * topk;
 
     int r = 0;
     for (; r < R - 1; ++r) {
@@ -751,7 +757,7 @@ __global__ void index_topk_block_max(
 
     const int per = D / 32;
     float qreg[kMaxIndexHeads][kMaxIndexPer];
-    const T* qi = idx_q + static_cast<long long>(t_row) * H * D;
+    const T* qi = idx_q + static_cast<long long>(t) * H * D;
     for (int h = 0; h < H; ++h) {
         for (int i = 0; i < per; ++i) {
             qreg[h][i] = Elem<T>::to_f32(qi[h * D + lane + i * 32]);
@@ -767,10 +773,10 @@ __global__ void index_topk_block_max(
         for (int j = lo; j < hi; ++j) {
             const int page =
                 static_cast<int>(kv_page_indices[pages_first + j / page_size]);
-            const T* kj = key_pages + static_cast<long long>(page) * key_stride +
+            const KV* kj = key_pages + static_cast<long long>(page) * key_stride +
                 static_cast<long long>(j % page_size) * D;
             float kv[kMaxIndexPer];
-            for (int i = 0; i < per; ++i) kv[i] = Elem<T>::to_f32(kj[lane + i * 32]);
+            for (int i = 0; i < per; ++i) kv[i] = Elem<KV>::to_f32(kj[lane + i * 32]);
             for (int h = 0; h < H; ++h) {
                 float pd = 0.f;
                 for (int i = 0; i < per; ++i) pd += qreg[h][i] * kv[i];
@@ -823,6 +829,19 @@ __global__ void index_topk_block_max(
             for (int n = picked; n < topk; ++n) out[n] = -1;
         }
     }
+}
+
+template <class T, class KV = T>
+__global__ void index_topk_block_max(
+        const T* __restrict__ idx_q, const KV* __restrict__ key_pages,
+        const u32* __restrict__ qo_indptr, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const u32* __restrict__ kv_last_page_lens,
+        float* __restrict__ scores, i32* __restrict__ selection, i32 R, i32 H, i32 D, i32 page_size,
+        i64 key_stride, i32 score_stride, i32 topk, i32 block, FireWindow win) {
+    windowed<&index_topk_block_max_rows<T, KV>>(
+        win, by_rows(idx_q, 1ull * H * D), key_pages, qo_indptr, kv_page_indices, kv_page_indptr,
+        kv_last_page_lens, scores, by_rows(selection, 1ull * H * topk), R, H, D, page_size,
+        key_stride, score_stride, topk, block);
 }
 
 }

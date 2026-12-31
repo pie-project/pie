@@ -131,6 +131,7 @@ pub(super) fn fire(
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

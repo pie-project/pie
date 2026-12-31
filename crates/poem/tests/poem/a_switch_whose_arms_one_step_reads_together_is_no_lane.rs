@@ -11,21 +11,9 @@ def forward(s, inputs):
     switch("stream", ["tokens", "memory"])
     is_mem = fact.switch("stream", "memory")
     mem_arm, tok_arm = inputs.on(is_mem), inputs.on(~is_mem)
-    mem = mem_arm.input("memory", dtype.bf16, "row", 64)
+    mem = mem_arm.input("memory", "row", 64, dtype.bf16)
     y = s.embed(tok_arm.tokens())
-    tok = struct(perm = tok_arm.row_permutation(), csr = tok_arm.group_indptr())
-    mg = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-    o = ops.attn.ragged(
-        ops.gather.pack_rows(s.q(y), tok.perm),
-        ops.gather.pack_rows(mem, mg.perm),
-        ops.gather.pack_rows(mem, mg.perm),
-        tok.csr,
-        mg.csr,
-        64,
-        0.125,
-        group_block_diagonal(),
-    )
-    output("logits", s.head(ops.gather.unpack_rows(o, tok.perm)))
+    output("logits", s.head(ops.attention(s.q(y), mem, mem, 64, 0.125)))
 
 def model():
     return program(
@@ -39,7 +27,7 @@ def forward(s, inputs):
     switch("stream", ["tokens", "memory"])
     is_mem = fact.switch("stream", "memory")
     mem_arm, tok_arm = inputs.on(is_mem), inputs.on(~is_mem)
-    output("memory", s.q(mem_arm.input("memory", dtype.bf16, "row", 64)))
+    output("memory", s.q(mem_arm.input("memory", "row", 64, dtype.bf16)))
     output("logits", s.head(s.embed(tok_arm.tokens())))
 
 def model():

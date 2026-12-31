@@ -29,6 +29,81 @@ pub(crate) enum Step {
         charsmap: Vec<u8>,
         map: spm_precompiled::Precompiled,
     },
+    /// The same map as SentencePiece itself applies it: from each place, what
+    /// its longest key there is written as.
+    Charsmap(Charsmap),
+}
+
+/// A SentencePiece character map: a double-array trie of keys, each leading to
+/// where what it is written as lies in a text of NUL-ended entries. Its bytes
+/// may be anyone's: what leads outside it matches nothing.
+pub(crate) struct Charsmap {
+    bytes: Vec<u8>,
+    units: Vec<u32>,
+    written: String,
+}
+
+impl Charsmap {
+    pub(crate) fn read(bytes: Vec<u8>) -> Result<Self> {
+        let (size, rest) = bytes
+            .split_first_chunk::<4>()
+            .context("a character map opens with its trie's size")?;
+        let size = u32::from_le_bytes(*size) as usize;
+        ensure!(
+            size > 0 && size.is_multiple_of(4) && size <= rest.len(),
+            "a character map of {} bytes states a trie of {size}",
+            bytes.len()
+        );
+        let (trie, written) = rest.split_at(size);
+        let units = (trie.as_chunks::<4>().0.iter())
+            .map(|unit| u32::from_le_bytes(*unit))
+            .collect();
+        let written = std::str::from_utf8(written)
+            .context("a character map writes text")?
+            .to_string();
+        Ok(Self {
+            units,
+            written,
+            bytes,
+        })
+    }
+
+    /// The longest key `text` begins with: its length, and what it is
+    /// written as.
+    fn longest(&self, text: &str) -> Option<(usize, &str)> {
+        let offset = |unit: u32| (unit >> 10) << ((unit & (1 << 9)) >> 6);
+        let mut at = offset(*self.units.first()?);
+        let mut found = None;
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            at ^= u32::from(byte);
+            let Some(&unit) = self.units.get(at as usize) else {
+                break;
+            };
+            if unit & ((1 << 31) | 0xff) != u32::from(byte) {
+                break;
+            }
+            at ^= offset(unit);
+            if unit & (1 << 8) != 0 && text.is_char_boundary(i + 1) {
+                let leaf = self.units.get(at as usize).map(|leaf| leaf & !(1 << 31));
+                let entry = leaf.and_then(|from| self.written.get(from as usize..));
+                let entry = entry.map(|entry| entry.split('\0').next().unwrap_or(entry));
+                found = entry.map(|entry| (i + 1, entry)).or(found);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn apply(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let (taken, written) =
+                (self.longest(rest)).unwrap_or_else(|| (c.len_utf8(), &rest[..c.len_utf8()]));
+            out.push_str(written);
+            rest = &rest[taken..];
+        }
+        out
+    }
 }
 
 pub(crate) enum Pattern {
@@ -67,6 +142,7 @@ impl Step {
                 s.to_string()
             }
             Self::Precompiled { map, .. } => map.normalize_string(&text),
+            Self::Charsmap(map) => map.apply(&text),
         }
     }
 
@@ -93,6 +169,9 @@ impl Step {
             },
             Self::Precompiled { charsmap, .. } => StepDescriptor::Precompiled {
                 charsmap: BASE64_STANDARD.encode(charsmap),
+            },
+            Self::Charsmap(map) => StepDescriptor::Charsmap {
+                charsmap: BASE64_STANDARD.encode(&map.bytes),
             },
         }
     }
@@ -124,6 +203,12 @@ impl Step {
                     .context("a precompiled character map is base64")?;
                 precompiled(charsmap)?
             }
+            StepDescriptor::Charsmap { charsmap } => {
+                let charsmap = BASE64_STANDARD
+                    .decode(charsmap)
+                    .context("a character map is base64")?;
+                Self::Charsmap(Charsmap::read(charsmap)?)
+            }
         })
     }
 }
@@ -147,6 +232,9 @@ pub(crate) enum StepDescriptor {
         right: bool,
     },
     Precompiled {
+        charsmap: String,
+    },
+    Charsmap {
         charsmap: String,
     },
 }

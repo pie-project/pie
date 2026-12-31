@@ -4,10 +4,7 @@ pub mod arena;
 pub mod check;
 pub mod kv;
 
-pub use kv::{
-    Geometry, Paging, Reader, Seat, SpaceFacts, Windowed, geometry, geometry_with, indptr,
-    window_table,
-};
+pub use kv::{Geometry, Paging, Reader, Seat, SpaceFacts, Windowed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {

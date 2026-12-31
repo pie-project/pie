@@ -7,10 +7,11 @@
 //! the model's lanes; the unmasking, the clip's length, the turn, its voices
 //! and languages are its meta's ([`Meta`]).
 
+use crate::reference::{Split, unsilenced};
 use crate::sample::{Draw, Form, Rng, argmax, draw, guide_log_probs};
 use crate::speech::stated;
 use inferlet::eta::prelude::*;
-use inferlet::lane::Lane;
+use inferlet::lane::{Clip as Cells, Held, Lane};
 use inferlet::model;
 use inferlet::pieces::{Pieces, encode_marked};
 use serde::Deserialize;
@@ -111,7 +112,12 @@ impl Duration {
 
     /// The frames `text` speaks for, one at least.
     pub fn frames(&self, text: &str) -> usize {
-        let per_frame = self.weigh(&self.reference.text) / self.reference.frames;
+        self.beside(text, &self.reference.text, self.reference.frames)
+    }
+
+    /// The frames `text` speaks for at the pace of `said`, spoken in `frames`.
+    fn beside(&self, text: &str, said: &str, frames: f32) -> usize {
+        let per_frame = self.weigh(said) / frames;
         if per_frame <= 0.0 {
             return 1;
         }
@@ -214,7 +220,6 @@ impl Attributes {
         if dialect && accent {
             return Err("a voice takes a Chinese dialect or an English accent, not both".into());
         }
-        let han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
         let zh = dialect || !accent && text.chars().any(han);
         let spelled: Vec<&str> = (held.iter())
             .filter_map(|(_, a)| if zh { &a.zh } else { &a.en }.as_deref())
@@ -236,18 +241,51 @@ pub struct Language {
     pub name: String,
 }
 
+/// How a clip is heard, to speak in its voice: one quieter than `rms` raised
+/// to it; its silences of `split`, sought every `seek_ms`, cut short, and
+/// `lead_ms` and `tail_ms` of quiet left at its ends; the rate its semantic
+/// rows are read at, between `pad` samples of silence, one of `every` a
+/// frame's; the marks what it says ends by, one closing it where it ends in
+/// none (`close`: in English, in Chinese); and the marker that opens its turn.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Clip {
+    pub rate: u32,
+    pub pad: usize,
+    pub every: usize,
+    pub rms: f32,
+    pub split: Split,
+    pub seek_ms: u32,
+    pub lead_ms: u32,
+    pub tail_ms: u32,
+    pub ends: String,
+    pub close: [String; 2],
+    pub open: String,
+}
+
+/// A clip heard: what it says, its frames' codes (a frame's books after
+/// another's) and what it was raised by.
+pub struct Heard {
+    pub said: String,
+    pub codes: Vec<u32>,
+    pub frames: usize,
+    pub raised: f32,
+}
+
+fn han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
 /// What the model states of its speech ([`model::meta`]): the audio's
-/// `rate` and a frame's samples, the frames its codec's decoder reads past
-/// a frame each side (`decode_context`), how it is unmasked, how long a text
+/// `rate` and a frame's samples, how it is unmasked, how long a text
 /// speaks, the positions its backbone reads (`max_positions`: a turn and
 /// its clip together; the decoder's rows stated by the same), its turn,
 /// its voices and languages by meta key, the voice an unnamed one speaks
-/// in, and the peak its audio is scaled to (none: as decoded).
+/// in, the peak its audio is scaled to (none: as decoded), and how it hears a
+/// clip, where it does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub rate: u32,
     pub frame_samples: u32,
-    pub decode_context: u32,
     pub unmask: Unmask,
     pub duration: Duration,
     pub max_positions: usize,
@@ -258,6 +296,7 @@ pub struct Meta {
     pub attributes: Attributes,
     pub languages: BTreeMap<String, Language>,
     pub peak: Option<f32>,
+    pub clip: Option<Clip>,
 }
 
 impl Meta {
@@ -275,7 +314,6 @@ impl Meta {
         Ok(Meta {
             rate: stated(meta, "rate")?,
             frame_samples: stated(meta, "frame_samples")?,
-            decode_context: stated(meta, "decode_context")?,
             unmask: stated(meta, "unmask")?,
             duration: stated(meta, "duration")?,
             max_positions: stated(meta, "max_positions")?,
@@ -285,6 +323,10 @@ impl Meta {
             attributes: stated(meta, "attributes")?,
             languages: stated(meta, "languages")?,
             peak: compat::peak::stated(Some(meta), "meta")?,
+            clip: match meta.get("clip") {
+                Some(_) => Some(stated(meta, "clip")?),
+                None => None,
+            },
         })
     }
 }
@@ -339,6 +381,8 @@ pub fn schedule(total: usize, steps: usize, shift: f32) -> Vec<usize> {
 /// What to say, and how.
 pub struct Speech<'a> {
     pub text: &'a str,
+    /// The clip whose voice it is spoken in, none for one of the model's.
+    pub clip: Option<&'a Heard>,
     /// The voice's description, none for the model's own.
     pub voice: Option<&'a str>,
     /// The language's meta key, none for the model to find.
@@ -446,11 +490,15 @@ impl Unmasker {
     /// A model of no one tokenizer, or nothing to say.
     pub fn turn(&self, speech: &Speech<'_>) -> Result<Vec<u32>> {
         let t = &self.meta.turn;
-        let text = speech.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut text = speech.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
             return Err("nothing to say".into());
         }
         let mut turn = Pieces::new();
+        if let Some((heard, clip)) = speech.clip.zip(self.meta.clip.as_ref()) {
+            text = beside(&heard.said, &text);
+            turn.control(&clip.open);
+        }
         for (marks, said) in [
             (&t.language, speech.language.unwrap_or(&t.unsaid)),
             (&t.voice, speech.voice.unwrap_or(&t.unsaid)),
@@ -461,9 +509,116 @@ impl Unmasker {
         Ok(turn.try_encode(encode_marked)?.tokens)
     }
 
-    /// The frames `text` speaks for, at most `most`.
-    pub fn frames(&self, text: &str, most: usize) -> usize {
-        self.meta.duration.frames(text).min(most).max(1)
+    /// The clip `samples`, at the model's rate, as `clip` says it is heard;
+    /// `said`, what it says.
+    ///
+    /// # Errors
+    ///
+    /// A clip of nothing but silence, one longer than a pass holds, or a fire
+    /// the runtime refuses.
+    pub async fn hear(&self, clip: &Clip, samples: &[f32], said: &str) -> Result<Heard> {
+        let (rate, a_frame) = (self.meta.rate, self.meta.frame_samples as usize);
+        let power = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
+        let raised = match power.sqrt() {
+            rms if rms > 0.0 && rms < clip.rms => clip.rms / rms,
+            _ => 1.0,
+        };
+        let louder: Vec<f32> = samples.iter().map(|x| x * raised).collect();
+        let ends = [clip.lead_ms, clip.tail_ms];
+        let mut audio = unsilenced(&louder, rate, clip.split, clip.seek_ms, ends);
+        let frames = audio.len() / a_frame;
+        audio.truncate(frames * a_frame);
+        if frames == 0 {
+            return Err("the clip holds no speech".into());
+        }
+        let mut wave = vec![0f32; clip.pad];
+        wave.extend(media::clip::resample(&audio, rate, clip.rate));
+        wave.extend(vec![0f32; clip.pad]);
+
+        let pipe = Pipeline::new();
+        // Its semantic rows read every other: they ride one pass.
+        let read = Lane::of("clip.wave")?;
+        let most = model::max_pass_rows();
+        // The semantic rows of `samples` of the wave, where one pass holds them.
+        let rows = |samples: usize| {
+            let cut = read
+                .cut("audio", "features", [samples as u32, 1, 1], 0)
+                .ok()?;
+            let n = cut.extent.0;
+            (cut.pieces.len() == 1 && (most == 0 || n <= most)).then_some(n)
+        };
+        // (in 64 bits: a guest's `usize` holds 11 s of it)
+        let of = |samples: usize| {
+            (samples as u64 * u64::from(clip.rate) / u64::from(rate)) as usize + 2 * clip.pad
+        };
+        let hears = |samples: usize| {
+            Ok(rows(of(samples)).is_some()
+                && crate::clip::holds("clip.acoustic", "acoustic", samples.max(1))?
+                && crate::clip::holds("clip.codes", "codes", samples.div_ceil(a_frame).max(1))?)
+        };
+        if let Some(why) = crate::clip::too_long(audio.len(), rate, hears)? {
+            return Err(format!("the clip is {why}"));
+        }
+        let n = rows(wave.len()).ok_or("the clip's rows are past a pass")?;
+        let features = read
+            .clip(
+                wave.len() as u32,
+                &[("audio", &wave[..])],
+                &[("features", n)],
+                &pipe,
+            )
+            .await?
+            .concat();
+        let read = Lane::of("clip.semantic")?;
+        let semantic = read
+            .clip(n, &[("features", &features[..])], &[("hidden", n)], &pipe)
+            .await?
+            .concat();
+        let width = read.width("hidden")? as usize;
+        let mut semantic: Vec<f32> = (semantic.chunks(width).step_by(clip.every))
+            .flatten()
+            .copied()
+            .collect();
+        semantic.resize(frames * width, 0.0);
+        let cells = Cells {
+            rows: Held::Host(&audio),
+            extent: [audio.len() as u32, 1, 1],
+            made: 0,
+        };
+        let mut acoustic = Vec::new();
+        (Lane::of("clip.acoustic")?)
+            .read("audio", cells, "acoustic", &pipe, |part| {
+                acoustic.extend(part.values);
+                Ok(())
+            })
+            .await?;
+        let t = frames as u32;
+        let inputs = [("semantic", &semantic[..]), ("acoustic", &acoustic[..])];
+        let codes = (Lane::of("clip.codes")?)
+            .clip(t, &inputs, &[("codes", t)], &pipe)
+            .await?;
+        pipe.close();
+        let mut said = said.trim().to_string();
+        if !said.ends_with(|last| clip.ends.contains(last)) {
+            said += &clip.close[usize::from(said.chars().any(han))];
+        }
+        Ok(Heard {
+            said,
+            codes: codes.concat().iter().map(|c| c.round() as u32).collect(),
+            frames,
+            raised,
+        })
+    }
+
+    /// The frames `text` speaks for, in the model's voice or at the pace of a
+    /// `clip`.
+    #[must_use]
+    pub fn reckoned(&self, text: &str, clip: Option<&Heard>) -> usize {
+        let by = &self.meta.duration;
+        clip.map_or_else(
+            || by.frames(text),
+            |heard| by.beside(text, &heard.said, heard.frames as f32),
+        )
     }
 
     /// The meta it was bound by.
@@ -484,9 +639,16 @@ impl Unmasker {
         let (books, vocab, t) = (self.books, self.vocab, frames);
         let n = turn.len() as u32;
         let mut rng = Rng::new(speech.seed);
+        // The clip's own frames, ahead of the speech's.
+        let (before, heard) = speech
+            .clip
+            .map_or((&[][..], 0), |c| (&c.codes[..], c.frames));
+        let before: Vec<i32> = (before.iter().enumerate())
+            .map(|(at, &code)| (at % books * vocab) as i32 + code as i32)
+            .collect();
         // `codes[book * t + frame]`, all masked to begin.
         let mut codes = vec![u.mask; books * t];
-        let ones = vec![1f32; t * books];
+        let ones = vec![1f32; (heard + t) * books];
         let width = (books * vocab) as u32;
         for k in schedule(books * t, u.steps, u.t_shift) {
             // The clip's rows: a frame's books, each its own book's code.
@@ -510,15 +672,18 @@ impl Unmasker {
             self.text.switch(&pass, 0)?;
             pass.group(0, 0)?;
             at(&self.text, 0, 0, n)?;
-            for (lane, group, from) in [(1u32, 0u32, n), (2, 1, 0)] {
+            let after = [before.as_slice(), rows.as_slice()].concat();
+            let clips = [(1u32, 0u32, n, &after), (2, 1, 0, &rows)];
+            for (lane, group, from, rows) in clips {
                 self.audio.switch(&pass, lane)?;
                 pass.group(lane, group)?;
                 // A channel binds one lane: each its own.
-                let shape = [t as u32, books as u32];
+                let count = (rows.len() / books) as u32;
+                let shape = [count, books as u32];
                 pass.input(lane, "codes", &Channel::from_shaped(shape, rows.as_slice()))?;
-                let weights = Channel::from_shaped(shape, ones.as_slice());
+                let weights = Channel::from_shaped(shape, &ones[..rows.len()]);
                 pass.input(lane, "code_weights", &weights)?;
-                at(&self.audio, lane, from, t as u32)?;
+                at(&self.audio, lane, from, count)?;
             }
             let tokens = Channel::from_iter(turn.iter().map(|&x| x as i32));
             pass.embed(&tokens, &Channel::from([0u32, n, n, n]))?;
@@ -527,9 +692,14 @@ impl Unmasker {
                 Channel::new([t as u32, width], dtype::f32),
                 Channel::new([t as u32, width], dtype::f32),
             );
-            let rows_t = t as u32;
+            let (rows_t, heard) = (t as u32, heard as u32);
+            let skip = (heard > 0).then(|| Channel::from([heard]));
             pass.epilogue(move || {
-                given.put(intrinsics::output_rows(1, &name, rows_t));
+                let read = intrinsics::output_rows(1, &name, heard + rows_t);
+                given.put(match skip {
+                    Some(skip) => gather(read, iota(rows_t) + &broadcast(skip.read(), [rows_t])),
+                    None => read,
+                });
                 alone.put(intrinsics::output_rows(2, &name, rows_t));
             });
             pass.submit(&pipe).context("an unmasking step")?;
@@ -568,14 +738,21 @@ impl Unmasker {
                 codes[at] = drawn[at];
             }
         }
-        let audio = self.hear(&codes, t, &pipe).await;
+        let audio = self.sound(&codes, t, speech.clip, &pipe).await;
         pipe.close();
         audio
     }
 
     /// The audio of the clip's `codes` (`[book * t + frame]`), scaled to the
-    /// meta's peak and clamped to [-1, 1].
-    async fn hear(&self, codes: &[u32], t: usize, pipe: &Pipeline) -> Result<Vec<f32>> {
+    /// meta's peak, or, in the voice of a clip, lowered as far as `heard` was
+    /// raised, and clamped to [-1, 1].
+    async fn sound(
+        &self,
+        codes: &[u32],
+        t: usize,
+        heard: Option<&Heard>,
+        pipe: &Pipeline,
+    ) -> Result<Vec<f32>> {
         let tt = t as u32;
         let books: Vec<Vec<i32>> = (0..self.books)
             .map(|b| {
@@ -599,53 +776,34 @@ impl Unmasker {
             .await?
             .remove(0);
 
-        // The decoder reads at most the frames its input seats a pass: the
-        // clip in pieces, each read with the frames its decoder reaches past
-        // it.
-        let out = only(&self.decode)?;
-        let (name, channels) = (out.name.clone(), out.width);
-        let fs = self.meta.frame_samples as usize;
-        let into = self
-            .decode
-            .decl
-            .inputs
-            .iter()
-            .find(|i| i.axis == model::InputAxis::Voxel)
-            .ok_or("the `codec.decode` lane takes no voxel input")?;
-        let w = width as usize;
-        let mut wave = Vec::with_capacity(t * fs);
-        for piece in pieces(
-            t,
-            into.rows
-                .and_then(model::RowCount::most)
-                .map_or(t, |most| most as usize),
-            self.meta.decode_context as usize,
-        )? {
-            let frames = (piece.read.end - piece.read.start) as u32;
-            let samples = frames * fs as u32;
-            let heard = self
-                .decode
-                .clip(
-                    frames,
-                    &[(
-                        into.name.as_str(),
-                        &latents[piece.read.start * w..piece.read.end * w],
-                    )],
-                    &[(name.as_str(), samples)],
-                    pipe,
-                )
-                .await?
-                .remove(0);
-            // The audio is the decoder's first channel.
-            let heard: Vec<f32> = heard.iter().step_by(channels as usize).copied().collect();
-            let from = (piece.own.start - piece.read.start) * fs;
-            wave.extend_from_slice(&heard[from..from + (piece.own.end - piece.own.start) * fs]);
-        }
-        if let Some(peak) = self.meta.peak {
+        let output = only(&self.decode)?.name.clone();
+        let input = self.decode.input_on(model::InputAxis::Voxel)?.name.clone();
+        let latents = &latents[..t * width as usize];
+        let mut wave = self.decode.sound(&input, latents, 0, &output, pipe).await?;
+        if let Some(heard) = heard {
+            wave.iter_mut().for_each(|x| *x /= heard.raised);
+        } else if let Some(peak) = self.meta.peak {
             compat::peak::to_peak(&mut wave, peak);
         }
         Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
+}
+
+/// What a clip says, then `text`, as one: no space beside a Chinese character.
+fn beside(said: &str, text: &str) -> String {
+    let whole = format!("{said} {text}")
+        .replace('（', "(")
+        .replace('）', ")");
+    let words: Vec<&str> = whole.split_whitespace().collect();
+    let mut out = String::new();
+    for word in words {
+        let joined = out.is_empty() || out.ends_with(han) || word.starts_with(han);
+        if !joined {
+            out.push(' ');
+        }
+        out += word;
+    }
+    out
 }
 
 /// The one output `lane` writes.
@@ -695,45 +853,6 @@ fn judge(
     (code, score)
 }
 
-/// A piece of a clip decoded in one pass: the frames it reads, and its
-/// own among them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Piece {
-    pub read: std::ops::Range<usize>,
-    pub own: std::ops::Range<usize>,
-}
-
-/// The pieces `t` frames decode in, a pass reading at most `most` frames,
-/// `context` of them past its own on each side the clip has.
-///
-/// # Errors
-///
-/// A pass too short to read a frame of its own beside its context.
-pub fn pieces(t: usize, most: usize, context: usize) -> Result<Vec<Piece>> {
-    let own = most.saturating_sub(2 * context);
-    if own == 0 {
-        return Err(format!(
-            "the codec decodes {most} frames a pass, and reads {context} past a frame each side"
-        ));
-    }
-    if t <= most {
-        return Ok(vec![Piece {
-            read: 0..t,
-            own: 0..t,
-        }]);
-    }
-    Ok((0..t)
-        .step_by(own)
-        .map(|a| {
-            let b = (a + own).min(t);
-            Piece {
-                read: a.saturating_sub(context)..(b + context).min(t),
-                own: a..b,
-            }
-        })
-        .collect())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -743,7 +862,6 @@ pub(crate) mod tests {
     pub(crate) const OMNIVOICE: &str = r#"{
         "rate": 24000,
         "frame_samples": 960,
-        "decode_context": 16,
         "max_positions": 40960,
         "unmask": {"mask": 1024, "steps": 32, "guidance": 2.0, "form": "push", "t_shift": 0.1,
             "book_penalty": 5.0, "position_temperature": 5.0, "temperature": 0.0,
@@ -787,15 +905,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_clip_past_a_pass_decodes_in_pieces_each_read_with_its_context() {
-        let p = |read: std::ops::Range<usize>, own: std::ops::Range<usize>| Piece { read, own };
-        assert_eq!(pieces(60, 68, 16).unwrap(), vec![p(0..60, 0..60)]);
-        // 36 frames of their own a pass, 16 more each side the clip has.
-        assert_eq!(
-            pieces(95, 68, 16).unwrap(),
-            vec![p(0..52, 0..36), p(20..88, 36..72), p(56..95, 72..95)]
-        );
-        assert!(pieces(95, 32, 16).is_err());
+    fn a_clips_words_join_the_text_with_no_space_beside_chinese() {
+        assert_eq!(beside("Hello.", "Hi  there"), "Hello. Hi there");
+        assert_eq!(beside("你好。", "很 好 ok（a）"), "你好。很好ok(a)");
     }
 
     #[test]

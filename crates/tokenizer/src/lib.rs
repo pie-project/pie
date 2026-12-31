@@ -63,6 +63,9 @@ pub(crate) enum DummyPrefix {
     /// prepending `always`).
     EveryUnmarkedSegment,
     FirstSegment,
+    /// A marker before the input, whatever it starts with (SentencePiece's
+    /// `add_dummy_prefix`).
+    Input,
 }
 
 #[derive(Debug)]
@@ -151,6 +154,9 @@ pub(crate) enum Pipeline {
         /// characters' own pieces, as a release masking multi-character
         /// Chinese pieces encodes (VoxCPM's).
         split_cjk: bool,
+        /// Whether a run of spaces is one, and those at the input's ends are
+        /// none (SentencePiece's `remove_extra_whitespaces`).
+        squeeze_spaces: bool,
     },
     Unigram {
         scores: crate::unigram::UnigramScores,
@@ -721,6 +727,7 @@ impl Tokenizer {
                 dummy_prefix,
                 normalizers,
                 split_markers,
+                squeeze_spaces,
                 ..
             } => {
                 let normalized = if normalizers.is_empty() {
@@ -729,6 +736,8 @@ impl Tokenizer {
                     Some(run.map(|text| normalize::normalize(normalizers, text)))
                 };
                 let run = normalized.as_ref().unwrap_or(run);
+                let squeezed = squeeze_spaces.then(|| run.squeezed());
+                let run = squeezed.as_ref().unwrap_or(run);
                 if run.text.is_empty() {
                     return;
                 }
@@ -741,8 +750,19 @@ impl Tokenizer {
                         self.encode_piece(text, ids);
                     }
                 };
+                let of_run = |run: &Marked<'_>, ids: &mut Vec<u32>| {
+                    self.encode_around(
+                        self.normalized_token_matcher.as_ref(),
+                        run,
+                        ids,
+                        |segment, _, ids| encode(&segment.text, ids),
+                    );
+                };
+                if *dummy_prefix == DummyPrefix::Input && starts_input {
+                    return of_run(&run.after(normalizer_to), ids);
+                }
                 let prepend = match dummy_prefix {
-                    DummyPrefix::None => false,
+                    DummyPrefix::None | DummyPrefix::Input => false,
                     DummyPrefix::EverySegment => true,
                     DummyPrefix::EveryUnmarkedSegment => !text.starts_with(normalizer_to.as_str()),
                     DummyPrefix::FirstSegment => {
@@ -755,12 +775,7 @@ impl Tokenizer {
                     prefixed.push_str(text);
                     encode(&prefixed, ids);
                 } else {
-                    self.encode_around(
-                        self.normalized_token_matcher.as_ref(),
-                        &run,
-                        ids,
-                        |segment, _, ids| encode(&segment.text, ids),
-                    );
+                    of_run(&run, ids);
                 }
             }
             Pipeline::Unigram {
@@ -1105,6 +1120,17 @@ impl Tokenizer {
 
     pub fn trie_subtree_end(&self) -> &[usize] {
         &self.grammar().trie_subtree_end
+    }
+
+    /// The token text no piece spells encodes to, where the vocabulary has one.
+    pub fn unk_id(&self) -> Option<u32> {
+        match &self.pipeline {
+            Pipeline::CharBpe { unk_token_id, .. }
+            | Pipeline::ByteFallbackReplace { unk_token_id, .. } => *unk_token_id,
+            Pipeline::Unigram { scores, .. } => Some(scores.unk_id()),
+            Pipeline::WordPiece { unk_id, .. } => Some(*unk_id),
+            Pipeline::ByteLevelRegex { .. } | Pipeline::RawChar => None,
+        }
     }
 
     pub fn special_token_ids(&self) -> &[u32] {

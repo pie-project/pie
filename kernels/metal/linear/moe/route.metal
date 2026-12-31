@@ -524,7 +524,6 @@ template <int TAG>
       const constant float&, uint3, uint, uint, uint3, uint3);
 
 instantiate_router_sqrt_softplus(router_topk_sqrt_softplus, 0)
-instantiate_router_sqrt_softplus(router_predict_sqrt_softplus, 1)
 
 
 

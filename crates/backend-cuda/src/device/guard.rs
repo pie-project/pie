@@ -8,8 +8,12 @@
 //!
 //! [`arm`] subscribes to CUPTI's runtime and driver callbacks, process-wide
 //! and once; [`watched`] notes such calls on this thread while its closure
-//! runs. Off, nothing subscribes and a fire pays nothing.
+//! runs. The engine's own waits block in no driver call and note themselves
+//! ([`waits`]). Off, nothing subscribes and a fire pays nothing.
 #![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use crate::error::{Fault, Result};
 
@@ -64,6 +68,44 @@ pub fn watched<T>(fire: impl FnOnce() -> T) -> (T, Vec<Wait>) {
     let fired = fire();
     drop(watch);
     (fired, cupti::NOTED.take())
+}
+
+/// Notes a wait of the engine's own ([`super::silence`]), which no driver call
+/// stands for: it only asks.
+pub(crate) fn waits(on: &'static str) {
+    if cupti::FIRING.get() {
+        note(format!("a wait on {on}"));
+    }
+}
+
+/// Notes `call` of a watched fire. It must not panic: a driver's callback may
+/// call it.
+fn note(call: String) {
+    thread_local! {
+        /// The calls this thread first noted, by how they wait.
+        static SEEN: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    }
+    let first = SEEN
+        .try_with(|seen| {
+            seen.try_borrow_mut()
+                .is_ok_and(|mut s| s.insert(call.clone()))
+        })
+        .unwrap_or(false);
+    let from = first.then(|| std::backtrace::Backtrace::force_capture().to_string());
+    if let Some(from) = &from
+        && cupti::SPOKEN.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let thread = std::thread::current();
+        let on = thread
+            .name()
+            .map_or_else(|| format!("{:?}", thread.id()), ToString::to_string);
+        tracing::warn!("[sync-guard] a fire on `{on}` calls {call}, from:\n{from}");
+    }
+    let _ = cupti::NOTED.try_with(|noted| {
+        if let Ok(mut noted) = noted.try_borrow_mut() {
+            noted.push(Wait { call, from });
+        }
+    });
 }
 
 /// A runtime or driver call by its CUPTI name, the `_v2` revisions and
@@ -167,7 +209,6 @@ const CONTEXT: &[&str] = &[
 mod cupti {
     use core::ffi::{CStr, c_void};
     use std::cell::{Cell, RefCell};
-    use std::collections::BTreeSet;
     use std::sync::atomic::AtomicBool;
 
     use cudarc::cupti::sys as p;
@@ -176,7 +217,7 @@ mod cupti {
         CUpti_SubscriberHandle, CUptiResult, cuptiEnableDomain, cuptiSubscribe,
     };
 
-    use super::{BLOCKING, CONTEXT, Wait, base};
+    use super::{BLOCKING, CONTEXT, Wait, base, note};
 
     /// Whether a first sighting is printed as it is made ([`super::speak`]).
     pub(super) static SPOKEN: AtomicBool = AtomicBool::new(false);
@@ -184,8 +225,6 @@ mod cupti {
     thread_local! {
         pub(super) static FIRING: Cell<bool> = const { Cell::new(false) };
         pub(super) static NOTED: RefCell<Vec<Wait>> = const { RefCell::new(Vec::new()) };
-        /// The calls this thread first noted, by how they wait.
-        static SEEN: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
         /// Runtime calls this thread is inside of.
         static RUNTIME: Cell<u32> = const { Cell::new(0) };
     }
@@ -261,27 +300,7 @@ mod cupti {
         } else {
             return;
         };
-        let first = SEEN
-            .try_with(|seen| {
-                seen.try_borrow_mut()
-                    .is_ok_and(|mut s| s.insert(call.clone()))
-            })
-            .unwrap_or(false);
-        let from = first.then(|| std::backtrace::Backtrace::force_capture().to_string());
-        if let Some(from) = &from
-            && SPOKEN.load(core::sync::atomic::Ordering::Relaxed)
-        {
-            let thread = std::thread::current();
-            let on = thread
-                .name()
-                .map_or_else(|| format!("{:?}", thread.id()), ToString::to_string);
-            tracing::warn!("[sync-guard] a fire on `{on}` calls {call}, from:\n{from}");
-        }
-        let _ = NOTED.try_with(|noted| {
-            if let Ok(mut noted) = noted.try_borrow_mut() {
-                noted.push(Wait { call, from });
-            }
-        });
+        note(call);
     }
 
     /// Whether the stream-taking call `name` takes the legacy stream (null,
@@ -413,9 +432,7 @@ mod tests {
         // never reaches the legacy stream.
         let ((), waits) = watched(|| held.read(0, &mut host).expect("the read"));
         assert!(
-            waits
-                .iter()
-                .any(|w| w.call.starts_with("cudaStreamSynchronize ")),
+            waits.iter().any(|w| w.call.starts_with("a wait on ")),
             "{waits:?}"
         );
         assert!(waits.iter().any(|w| w.from.is_some()), "{waits:?}");

@@ -91,10 +91,9 @@ fn tower_and_trunk() -> Trace {
         drafter: None,
         inputs: Vec::new(),
         covers: Vec::new(),
-        cover_hints: Vec::new(),
         banks: Vec::new(),
         drafting: Default::default(),
-        whole_tokens: Vec::new(),
+        token_rows: Vec::new(),
         patches: None,
         ragged_axes: Vec::new(),
     }

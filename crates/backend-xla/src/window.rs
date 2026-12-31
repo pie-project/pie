@@ -1,8 +1,11 @@
+use std::ops::Deref;
+
 use crate::handle::Tensor;
 use poem_compiler::CompiledModel;
-use poem_exec::fire::{MaskSpan, WindowTable, fallback};
-use poem_exec::store::check::{self, rebase};
-use poem_ir::{Dtype, Trace};
+use poem_exec::fire::window::{self, Cutting, Refused};
+use poem_exec::fire::{LaneRow, MaskSpan, WindowTable};
+use poem_exec::store::check;
+use poem_ir::{Dtype, PerAxis, RowAxis, Trace};
 
 use crate::inputs::Inputs;
 use crate::trace::Handles;
@@ -11,260 +14,105 @@ use crate::trace::Handles;
 const NIL: u32 = u32::MAX;
 use crate::error::{Fault, Result};
 
+/// A window and the fire input its rows' bounds are.
 #[derive(Debug, Clone)]
 pub struct Window {
-    pub span: MaskSpan,
-
-    pub indptr_host: Vec<i32>,
+    cut: window::Window,
 
     pub indptr: Tensor,
+}
 
-    pub pass: u32,
-    pub passes: u32,
+impl Deref for Window {
+    type Target = window::Window;
 
-    pub patch: MaskSpan,
-
-    /// This region's span of the voxel axis (clips as lanes, voxels as
-    /// rows): the one window a spatial launch covers.
-    pub voxel: MaskSpan,
-
-    /// The token rows this region reads: its span, or on another axis its
-    /// classes' (`fallback::token_reach`).
-    pub tokens: MaskSpan,
+    fn deref(&self) -> &window::Window {
+        &self.cut
+    }
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Windows {
-    windows: Vec<Window>,
+pub struct Windows(window::Windows<Window>);
 
-    runs: Vec<u32>,
+impl Deref for Windows {
+    type Target = window::Windows<Window>;
 
-    of_region: Vec<(u32, u32)>,
-}
-
-fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
-    let same = |held: &Window| {
-        held.span == window.span
-            && held.tokens == window.tokens
-            && held.indptr_host == window.indptr_host
-            && held.pass == window.pass
-            && held.passes == window.passes
-    };
-    let index = match windows.iter().position(same) {
-        Some(index) => index,
-        None => {
-            windows.push(window);
-            windows.len() - 1
-        }
-    };
-    index as u32
+    fn deref(&self) -> &window::Windows<Window> {
+        &self.0
+    }
 }
 
 impl Windows {
     pub fn of(
         trace: &Trace,
         compiled: &CompiledModel,
-        tables: poem_ir::PerAxis<&WindowTable>,
-        indptr_host: &[i32],
-        run_caps: &[u32],
-        run_passes: &[u32],
+        tables: PerAxis<&WindowTable>,
+        bounds: &[i32],
+        held_to: Option<&[LaneRow]>,
     ) -> Result<Windows> {
-        let (classes, patches, voxels) = (
-            tables[poem_ir::RowAxis::Tokens],
-            tables[poem_ir::RowAxis::Patches],
-            tables[poem_ir::RowAxis::Voxels],
-        );
-        let mut windows: Vec<Window> = Vec::new();
-        let mut runs: Vec<u32> = Vec::with_capacity(compiled.template().len());
-        let mut of_region: Vec<(u32, u32)> = Vec::with_capacity(compiled.template().len());
-        let mut spans: Vec<MaskSpan> = Vec::new();
-
-        for (at, region) in compiled.template().iter().enumerate() {
-            let axis = compiled.axis_of(at);
-            match axis {
-                poem_ir::RowAxis::Tokens => classes.spans_into(&region.mask, &mut spans),
-                poem_ir::RowAxis::Patches => patches.spans_into(&region.mask, &mut spans),
-                poem_ir::RowAxis::Voxels => voxels.spans_into(&region.mask, &mut spans),
-            }
-
-            let patch = fallback::side_span(trace, patches, region, poem_ir::RowAxis::Patches)
-                .map_err(|runs| Fault::Fragmented {
-                    region: at as u32,
-                    runs,
-                    promised: None,
-                })?;
-
-            let voxel = fallback::side_span(trace, voxels, region, poem_ir::RowAxis::Voxels)
-                .map_err(|runs| Fault::Fragmented {
-                    region: at as u32,
-                    runs,
-                    promised: None,
-                })?;
-
-            if let Some(promised) = fallback::own_runs_refused(compiled, axis, region, spans.len())
-            {
-                return Err(Fault::Fragmented {
-                    region: at as u32,
-                    runs: spans.len(),
-                    promised,
-                });
-            }
-
-            if spans.is_empty() {
-                spans.push(MaskSpan::default());
-            }
-
-            let cap = run_caps.get(at).copied().unwrap_or(0);
-            let max_passes = run_passes.get(at).copied().unwrap_or(0);
-
-            let (capped, passes) = if cap > 0 && max_passes > 1 {
-                (
-                    false,
-                    poem_exec::fire::pass_spans(&mut spans, cap, max_passes),
-                )
-            } else {
-                let capped = cap > 0 && spans.iter().any(|span| span.rows > cap);
-                if capped {
-                    poem_exec::fire::chunk_spans(&mut spans, cap);
-                }
-                (capped, 1)
-            };
-            let reach = match axis {
-                poem_ir::RowAxis::Tokens => None,
-                _ => Some(fallback::token_reach(classes, &region.mask)),
-            };
-            of_region.push((runs.len() as u32, spans.len() as u32));
-            for (i, &span) in spans.iter().enumerate() {
-                let window = Window {
-                    span,
-                    indptr_host: match axis {
-                        poem_ir::RowAxis::Tokens if capped => vec![0, span.rows as i32],
-                        poem_ir::RowAxis::Tokens => rebase(indptr_host, span)?,
-                        poem_ir::RowAxis::Patches | poem_ir::RowAxis::Voxels => Vec::new(),
+        let cutting = Cutting {
+            copies: None,
+            grouped: false,
+            held_to,
+        };
+        let windows =
+            window::Windows::cut(trace, compiled, tables, bounds, &cutting).map_err(|refused| {
+                match refused {
+                    Refused::Broken(broken) => Fault::Fragmented {
+                        region: broken.region,
+                        runs: broken.runs,
+                        promised: broken.promised,
                     },
-                    indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
-                    patch,
-                    voxel,
-                    tokens: reach.unwrap_or(span),
-                    pass: (i as u32) % passes,
-                    passes,
-                };
-                runs.push(seat(&mut windows, window));
-            }
-        }
-
-        Ok(Windows {
-            windows,
-            runs,
-            of_region,
-        })
+                    Refused::Bounds(fault) => fault.into(),
+                    Refused::Unheld(why) => Fault::Program {
+                        at: "window::cut",
+                        why,
+                    },
+                }
+            })?;
+        Ok(Windows(windows.map(|cut| Window {
+            cut,
+            indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
+        })))
     }
 
     /// One window, `span`, every region's: a program traced outside a
     /// walk of the template (a readout program over a fire's rows).
     #[must_use]
-    pub fn single(span: MaskSpan, indptr_host: Vec<i32>) -> Windows {
-        Windows {
-            windows: vec![Window {
+    pub fn single(span: MaskSpan, bounds: Vec<i32>) -> Windows {
+        Windows(window::Windows::laid([vec![Window {
+            cut: window::Window {
+                axis: RowAxis::Tokens,
                 span,
-                indptr_host,
-                indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
+                tokens: span,
                 patch: MaskSpan::default(),
                 voxel: MaskSpan::default(),
-                tokens: span,
-                pass: 0,
-                passes: 1,
-            }],
-            runs: vec![0],
-            of_region: vec![(0, 1)],
-        }
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.windows.len()
-    }
-
-    /// Every distinct window of the fire.
-    #[must_use]
-    pub fn all(&self) -> &[Window] {
-        &self.windows
+                bounds,
+                groups: Vec::new(),
+                copied: None,
+            },
+            indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
+        }]]))
     }
 
     /// What of the windows a traced program depends on when no window's
-    /// lane offsets reach the text (no recurrent-state map): the spans and
-    /// passes, not each lane's row offsets.
+    /// lane offsets reach the text (no recurrent-state map): the spans, not
+    /// each lane's row offsets.
     #[must_use]
     pub fn shape(&self) -> String {
-        let spans: Vec<_> = self
-            .windows
-            .iter()
-            .map(|w| (w.span, w.pass, w.passes, w.patch, w.voxel, w.tokens))
+        let spans: Vec<_> = (self.all().iter())
+            .map(|w| (w.axis, w.span, w.patch, w.voxel, w.tokens))
             .collect();
-        format!("{spans:?}|{:?}|{:?}", self.runs, self.of_region)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.windows.is_empty()
-    }
-
-    #[must_use]
-    pub fn packed(&self) -> Vec<i32> {
-        let mut out: Vec<i32> = Vec::new();
-        for window in &self.windows {
-            out.extend_from_slice(&window.indptr_host);
-        }
-        out
+        format!("{spans:?}|{:?}", self.order())
     }
 
     /// Lands every window's integer tables as fire inputs.
     pub fn bind(&mut self, handles: &Handles, inputs: &mut Inputs) -> Result<()> {
-        let mut take = |vector: &[i32]| -> Tensor {
-            let t = inputs.i32s(handles, vector, 1);
-            Tensor::new(t.buf, vector.len() as u32, 1, Dtype::I32)
-        };
-        for window in &mut self.windows {
-            window.indptr = take(&window.indptr_host);
+        for window in self.0.all_mut() {
+            let bounds = &window.cut.bounds;
+            let bound = inputs.i32s(handles, bounds, 1);
+            window.indptr = Tensor::new(bound.buf, bounds.len() as u32, 1, Dtype::I32);
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub fn runs(&self, region: u32) -> u32 {
-        self.of_region.get(region as usize).map_or(0, |held| held.1)
-    }
-
-    #[must_use]
-    pub fn launches(&self) -> u32 {
-        self.of_region.iter().map(|&(_, runs)| runs.max(1)).sum()
-    }
-
-    #[must_use]
-    pub fn max_runs(&self) -> u32 {
-        self.of_region
-            .iter()
-            .map(|&(_, runs)| runs)
-            .max()
-            .unwrap_or(1)
-            .max(1)
-    }
-
-    #[must_use]
-    pub fn at(&self, region: u32, run: u32) -> &Window {
-        self.of_region
-            .get(region as usize)
-            .filter(|&&(_, runs)| run < runs)
-            .and_then(|&(start, _)| self.runs.get((start + run) as usize))
-            .and_then(|index| self.windows.get(*index as usize))
-            .unwrap_or_else(|| {
-                panic!(
-                    "region {region} has no run {run}; this fire cut it into {} \
-                     over a template of {}",
-                    self.runs(region),
-                    self.of_region.len()
-                )
-            })
     }
 }
 

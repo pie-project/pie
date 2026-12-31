@@ -16,6 +16,9 @@
 // selection (`PIE_SELECTED`), landing the reading and its base-2 LSE; one
 // workgroup a (row, head), reductions through workgroup memory.
 
+// The window's row `t` is row `row0 + t` of every row-shaped value, each bound
+// whole: a value of a number a row starts at no offset a binding may.
+
 #if defined(PIE_BOUNDARY)
 
 [[vk::binding(0)]] StructuredBuffer<int> positions;
@@ -25,9 +28,6 @@
 [[vk::binding(4)]] StructuredBuffer<uint> row_valid;
 [[vk::binding(5)]] StructuredBuffer<int> req_of_token;
 
-// The window's row `t` is row `row0 + t` of the row-shaped values, bound
-// whole (a byte column binds from no row past a word): the request table
-// is the window's own.
 struct Params {
     int n;
     int ratio;
@@ -39,7 +39,7 @@ PIE_PARAMS_FIRED(6, Params, params);
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     int t = int(gid.x);
-    if (t >= params.n) {
+    if (t >= PIE_FIRE(n)) {
         return;
     }
     uint r = PIE_FIRE(row0) + uint(t);
@@ -49,7 +49,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     out_pos[r] = boundary ? p : -1;
     out_rope[r] = boundary ? (p / params.ratio) * params.ratio : 0;
     // The fire's request: the pages a block files into are the fire's.
-    out_req[r] = req_of_token[uint(t)];
+    out_req[r] = req_of_token[r];
 }
 
 #elif defined(PIE_STATE_WRITE)
@@ -72,6 +72,10 @@ struct Params {
     int page_size;
     int state_pitch;
     int rows;
+    uint row0;
+    // The window's first row in the write tables, bound whole: a token's row,
+    // where the projections may hold a row a readout.
+    uint tables;
 };
 PIE_PARAMS_FIRED(8, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -85,8 +89,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (d >= params.width || i >= uint(PIE_FIRE(rows))) {
         return;
     }
-    int page = int(w_page[i]);
-    int off = int(w_off[i]);
+    int page = int(w_page[PIE_FIRE(tables) + i]);
+    int off = int(w_off[PIE_FIRE(tables) + i]);
+    i += PIE_FIRE(row0);
     if (page < 0 || off < 0 || off >= params.page_size) {
         return;
     }
@@ -116,6 +121,7 @@ struct Params {
     int ratio;
     int page_size;
     int rows;
+    uint row0;
 };
 PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -152,6 +158,7 @@ struct Params {
     int has_ape;
     int state_pitch;
     int rows;
+    uint row0;
 #if defined(PIE_RING)
     uint ring_rows;
     uint ring_piece;
@@ -187,6 +194,7 @@ struct Params {
     int page_size;
     int rows;
     int pack;
+    uint row0;
 };
 PIE_PARAMS_FIRED(9, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -220,7 +228,7 @@ bool state_row(int req, int bpos, int back, out uint kv, out uint score) {
     kv = 0u;
     score = 0u;
 #if defined(PIE_RING)
-    uint lane = (6u + params.pieces) * uint(req);
+    uint lane = (7u + params.pieces) * uint(req);
     int folded = ring_lanes[lane];
     int first = ring_lanes[lane + 2u];
     if (pos < first) {
@@ -235,16 +243,15 @@ bool state_row(int req, int bpos, int back, out uint kv, out uint score) {
     }
     if (pos < folded) {
         uint at = (uint(pos) % params.ring_rows) * row_words;
-        kv = uint(ring_lanes[lane + 6u + params.ring_piece]) * params.slot_stride + params.ring_kv + at;
-        score = uint(ring_lanes[lane + 6u + params.ring_piece_score]) * params.slot_stride
+        kv = uint(ring_lanes[lane + 7u + params.ring_piece]) * params.slot_stride + params.ring_kv + at;
+        score = uint(ring_lanes[lane + 7u + params.ring_piece_score]) * params.slot_stride
             + params.ring_score + at;
         return true;
     }
     int base = ring_lanes[lane + 1u];
     if (pos >= first) {
         // Past the buffer's whole pages, the fire's own.
-        int buffered = max(first - base + params.page_size - 1, 0) / params.page_size;
-        pos += buffered * params.page_size - first;
+        pos += ring_lanes[lane + 6u] - first;
     } else {
         pos -= base;
     }
@@ -325,6 +332,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (d >= params.head_dim || c >= uint(PIE_FIRE(rows))) {
         return;
     }
+    c += PIE_FIRE(row0);
     int bpos = boundary_pos[c];
     int req = boundary_req[c];
     uint at = (c * uint(params.head_dim) + uint(d)) >> 1;
@@ -371,6 +379,7 @@ struct Params {
     int page_size;
     float scale;
     int pack;
+    uint row0;
 };
 PIE_PARAMS_FIRED(PIE_AFTER + 10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -400,7 +409,7 @@ int key_of(int n, uint qi, int num_visible) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
-    uint qi = group.y;
+    uint qi = PIE_FIRE(row0) + group.y;
     uint q_head = group.z;
     int tid = int(local.x);
     uint lanes = uint(PIE_GROUP_X);

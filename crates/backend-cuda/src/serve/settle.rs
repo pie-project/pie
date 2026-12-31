@@ -186,7 +186,11 @@ impl Shell {
                 Some(done) => {
                     (done.sink)(
                         done.at,
-                        engine::StepOutcome::lost(lanes, format!("cuda step lost: {fault}")),
+                        engine::StepOutcome::lost(
+                            lanes,
+                            engine::LostBy::Device,
+                            format!("cuda step lost: {fault}"),
+                        ),
                     );
                     Ok(())
                 }
@@ -240,17 +244,21 @@ impl Shell {
         let gpu_comm = self.gpu_comm.clone();
         let ordinal = self.device.ordinal();
         let posted = self.device.host_fn(Box::new(move || {
-            let faulted = crate::device::health::faulted(ordinal).map(|code| {
-                format!("device {ordinal} faulted (error {code}) before the step landed")
+            let faulted = crate::device::health::lost(ordinal, "the step's landing").map(|why| {
+                let reason = format!("device {ordinal} was lost before the step landed: {why}");
+                (engine::LostBy::Device, reason)
             });
-            if let Some(reason) = faulted.or_else(|| {
+            if let Some((by, reason)) = faulted.or_else(|| {
                 gpu_comm
                     .as_deref()
                     .and_then(comm::GpuComm::abort_reason)
-                    .map(|reason| format!("gpu collective peer faulted: {reason}"))
+                    .map(|reason| {
+                        let reason = format!("gpu collective peer faulted: {reason}");
+                        (engine::LostBy::Peer, reason)
+                    })
             }) {
                 if let Some(done) = done {
-                    (done.sink)(done.at, engine::StepOutcome::lost(lanes, reason));
+                    (done.sink)(done.at, engine::StepOutcome::lost(lanes, by, reason));
                 }
                 drop(event);
                 drop(slot);
@@ -258,48 +266,67 @@ impl Shell {
                 return;
             }
             // Read before the event goes back: its tap is the next step's then.
-            let mut outcome = if reports.is_empty() {
-                engine::StepOutcome::committed()
-            } else {
-                engine::StepOutcome::wrote(written(reports, tap.as_ref()))
-            };
-            for fault in faults {
-                outcome.fault_lanes(fault.lanes, Some(fault.instance), &fault.reason);
-            }
-            if let Some(Tap(host)) = tap.as_ref() {
-                for (index, flying) in flying.iter().enumerate() {
-                    // SAFETY: as in `written`; the commit words follow the
-                    // fold counts.
-                    let word = unsafe { *host.add(commits_from + index) };
-                    if word == 0 {
-                        let reason =
-                            super::enqueue::fault_of(Fired::Declined, flying.instance, flying.at)
-                                .expect("a declined pass faults");
-                        outcome.fault_lanes(flying.lanes.clone(), Some(flying.instance), &reason);
+            // (a read that panics is the step lost, told all the same: nothing
+            // else ends the wait on it)
+            let read = std::panic::AssertUnwindSafe(|| {
+                let mut outcome = if reports.is_empty() {
+                    engine::StepOutcome::committed()
+                } else {
+                    engine::StepOutcome::wrote(written(reports, tap.as_ref()))
+                };
+                for fault in faults {
+                    outcome.fault_lanes(fault.lanes, Some(fault.instance), &fault.reason);
+                }
+                if let Some(Tap(host)) = tap.as_ref() {
+                    for (index, flying) in flying.iter().enumerate() {
+                        // SAFETY: as in `written`; the commit words follow the
+                        // fold counts.
+                        let word = unsafe { *host.add(commits_from + index) };
+                        if word == 0 {
+                            let reason = super::enqueue::fault_of(
+                                Fired::Declined,
+                                flying.instance,
+                                flying.at,
+                            )
+                            .expect("a declined pass faults");
+                            outcome.fault_lanes(
+                                flying.lanes.clone(),
+                                Some(flying.instance),
+                                &reason,
+                            );
+                        }
+                    }
+                    for (index, &(_, instance)) in commons.iter().enumerate() {
+                        // SAFETY: as above; the common slot words follow the
+                        // fault words.
+                        let word = unsafe {
+                            *host.add(commits_from + flying.len() + page_faults.len() + index)
+                        };
+                        outcome.beam_common.push((instance, word));
+                    }
+                    for (index, &(_, lane, instance)) in page_faults.iter().enumerate() {
+                        // SAFETY: as above; the page-list fault words follow the
+                        // commit words.
+                        let word = unsafe { *host.add(commits_from + flying.len() + index) };
+                        if word != 0 {
+                            let lane32 = lane as u32;
+                            outcome.fault_lanes(
+                                lane32..lane32 + 1,
+                                Some(instance),
+                                &engine::beam::fault_reason(word, lane, "backend-cuda"),
+                            );
+                        }
                     }
                 }
-                for (index, &(_, instance)) in commons.iter().enumerate() {
-                    // SAFETY: as above; the common slot words follow the
-                    // fault words.
-                    let word = unsafe {
-                        *host.add(commits_from + flying.len() + page_faults.len() + index)
-                    };
-                    outcome.beam_common.push((instance, word));
-                }
-                for (index, &(_, lane, instance)) in page_faults.iter().enumerate() {
-                    // SAFETY: as above; the page-list fault words follow the
-                    // commit words.
-                    let word = unsafe { *host.add(commits_from + flying.len() + index) };
-                    if word != 0 {
-                        let lane32 = lane as u32;
-                        outcome.fault_lanes(
-                            lane32..lane32 + 1,
-                            Some(instance),
-                            &engine::beam::fault_reason(word, lane, "backend-cuda"),
-                        );
-                    }
-                }
-            }
+                outcome
+            });
+            let outcome = std::panic::catch_unwind(read).unwrap_or_else(|_| {
+                engine::StepOutcome::lost(
+                    lanes,
+                    engine::LostBy::Request,
+                    "cuda step lost: reading it out panicked".to_owned(),
+                )
+            });
             drop(slot);
             drop(event);
             airborne.leave();

@@ -171,7 +171,7 @@ impl Attended {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })?;
         let encode = Lane::of("audio.encode")?;
-        let hidden = encode.width("hidden")?;
+        let hidden = encode.width(decoder.memory())?;
         if hidden != decoder.width() {
             return Err(format!(
                 "the encoder writes {hidden} wide and the decoder's memory reads {} wide",
@@ -307,9 +307,10 @@ impl Attended {
         pipe: &Pipeline,
     ) -> Result<Vec<Vec<f32>>> {
         let ear = &self.meta.audio;
+        ear.fits(&self.encode, len)?;
         let (features, rows) = ear.stem(&self.conv, clip, start, len, pipe).await?;
         let (axis, x) = rows_for(&self.encode, features, rows)?;
-        let mut outputs = vec![("hidden", rows)];
+        let mut outputs = vec![(self.decoder.memory(), rows)];
         if scored {
             outputs.extend([("words", rows), ("near", rows)]);
         }

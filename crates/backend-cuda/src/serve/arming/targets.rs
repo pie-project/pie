@@ -70,7 +70,7 @@ pub(super) fn unfireable_line(
 }
 
 /// Whether every `Attn::ScoreCapture` node in `trace` reads a native `Bf16`
-/// KV pool with a supported head dimension (`<= 512`). Pools stored as `E4m3`
+/// or `F32` KV pool with a supported head dimension (`<= 512`). Pools stored as `E4m3`
 /// or quantized formats cannot run `attn.score_capture`, so scored classes
 /// must not be armed on them.
 pub(crate) fn trace_supports_score_capture(trace: &poem_ir::Trace) -> bool {
@@ -91,7 +91,7 @@ pub(crate) fn trace_supports_score_capture(trace: &poem_ir::Trace) -> bool {
             return false;
         };
         let Some(poem_ir::CacheRow::Kv {
-            dtype: poem_ir::Dtype::Bf16,
+            dtype: poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32,
             rows: None,
             ..
         }) = trace.caches.get(*row as usize)
@@ -347,8 +347,8 @@ pub(super) fn wide_keys(deployment: &Deployment, point: u32, into: &mut Targets)
         )),
     }
     // Every class a fire may run at once, a switched class among them: a
-    // fire with a class past the plain tiers keys by its bucket alone
-    // (`record::Ladder::of`), whichever classes it mixes, so one such
+    // fire mixing a class past the plain tiers with others keys by its bucket
+    // alone (`record::Ladder::of`), whichever they are, so one such
     // composition a bucket records it.
     if !deployment.switched.is_empty() {
         let every: Vec<usize> = plain
@@ -451,8 +451,10 @@ pub(super) const ARMS: [fn(&Deployment, u32, &mut Targets); Kind::COUNT] = [
 /// bucket >= 2, causing the second capture to overwrite (or redundantly fire
 /// over) the first and inflating cold-ready time.
 ///
-/// When distinct compositions share a key (such as a switched-class
-/// `Decode`/`Prefill`/`Mixed` colliding with `Wide(plain + switched)`, all of
+/// A switched class alone keys by itself ([`record::Tiers::alone`]) and is kept
+/// beside the wide fire that holds it: that one leaves out of its graph what the
+/// class finds only where it lies first. When distinct compositions share a key (such as a
+/// switched-class `Mixed` colliding with `Wide(plain + switched)`, both of
 /// which collapse to an empty `Ladder` in `record::Ladder::of`), the strictly
 /// broader composition `(distinct_present_classes.len(), total_lanes)` wins so
 /// the captured body's grids and conditional arms cover every firing lane. On
@@ -462,7 +464,7 @@ pub(super) const ARMS: [fn(&Deployment, u32, &mut Targets); Kind::COUNT] = [
 /// `Ladder` is also empty.
 pub(super) fn dedup_targets(
     targets: Vec<(u32, BodySynth, Treatment)>,
-    plain: &poem_ir::ClassSet,
+    tiers: &record::Tiers,
 ) -> Vec<(u32, BodySynth, Treatment)> {
     type DedupKey = (u32, Vec<usize>, Option<u32>, record::RsBody, bool);
     let mut out: Vec<(u32, BodySynth, Treatment)> = Vec::with_capacity(targets.len());
@@ -475,7 +477,7 @@ pub(super) fn dedup_targets(
         present.sort_unstable();
         present.dedup();
         let breadth = (present.len(), lanes.len());
-        let ladder_classes = if present.iter().all(|&c| plain.contains(c)) {
+        let ladder_classes = if tiers.name(bucket, &present) {
             present
         } else {
             Vec::new()
@@ -505,38 +507,23 @@ pub(super) fn dedup_targets(
 }
 
 /// Sorts the lattice's compositions into the order they are captured in:
-/// every decode body first, then the top bucket's other compositions, then
-/// the rest by kind and bucket (a bucket's folding body before those that
-/// buffer, as the set orders them), a vision tower's compositions last, its
-/// top bucket's first (the warm fire its narrower ones capture cold behind).
+/// every decode body first, then the rest, each by `rank`, the set's order
+/// (`Shell::rule_rank`): the smallest rung first.
 /// A body's replay gaps depend on what the process captured before it, so
 /// the decode bodies the step rate rides on are captured first: captured
 /// after the top bucket's compositions, an L40S one-lane decode's every
 /// kernel-to-kernel gap ran ~0.3 us wider (64 -> 320 ns; Qwen3.5-0.8B c1
 /// 369.6 against 379.5 tok/s, Qwen3-0.6B 444 against 459), its kernels the
-/// same. The order is
-/// kept apart from which compositions the allowance keeps: that is the
-/// set's order (`Shell::rule_rank`), applied by giving back the worst-ranked
-/// capture whenever the bodies pass their allowance (`arm_target`).
-pub(super) fn capture_order(targets: &mut [(u32, BodySynth, Treatment)], top: Option<u32>) {
-    let rank = |kind: Kind| match kind {
-        Kind::Decode => 0u8,
-        Kind::Mixed => 1,
-        Kind::Prefill => 2,
-        Kind::Wide => 3,
-        Kind::Tower => 4,
-        Kind::Idle => 5,
-    };
-    targets.sort_by_key(|(bucket, target, _)| {
-        let at_top = Some(*bucket) == top;
-        let kind = target.kind();
-        (
-            kind != Kind::Decode,
-            !at_top || kind == Kind::Tower,
-            rank(kind),
-            !at_top,
-            *bucket,
-        )
+/// same. The rest go by the set's order too, for a card that runs out of room
+/// keeps what was captured until then (`arm_target`): the small rungs, which
+/// a codec's or a depth's every pass runs, and not the widest.
+pub(super) fn capture_order<R: Ord>(
+    targets: &mut [(u32, BodySynth, Treatment)],
+    rank: impl Fn(u32, &BodySynth, Treatment) -> R,
+) {
+    targets.sort_by_cached_key(|(bucket, target, treatment)| {
+        let decode = target.kind() == Kind::Decode;
+        (!decode, rank(*bucket, target, *treatment))
     });
 }
 
@@ -750,9 +737,11 @@ impl Shell {
         }
         unfireable.sort();
         unfireable.dedup();
-        let mut targets = dedup_targets(targets, &self.tiers.plain);
+        let mut targets = dedup_targets(targets, &self.tiers);
         let top = targets.iter().map(|(bucket, ..)| *bucket).max();
-        capture_order(&mut targets, top);
+        capture_order(&mut targets, |bucket, target, treatment| {
+            self.rule_rank(bucket, target, treatment)
+        });
         if targets.is_empty() {
             return None;
         }
@@ -761,6 +750,15 @@ impl Shell {
             top,
             unfireable,
         })
+    }
+
+    /// The lattice's compositions arming records: those a body may hold
+    /// ([`record::Tiers::widest`]). The size-only walk takes them all, for it
+    /// lays the slabs of the widest fire.
+    pub(super) fn arming_targets(&self) -> Option<LatticeTargets> {
+        let mut lattice = self.lattice_targets()?;
+        (lattice.targets).retain(|(bucket, ..)| *bucket <= self.tiers.widest);
+        Some(lattice)
     }
 
     /// The buckets a stated shape's steps compose at: each its rows pad to
@@ -911,15 +909,20 @@ impl Shell {
             return engine::StatedSteps { shapes, eager };
         }
         for (at, shape) in shapes.shapes.iter().enumerate() {
-            let missing: Vec<u32> = self
-                .buckets_of(shape)
-                .into_iter()
-                .filter(|&bucket| self.walked.get(&(shape.treatment, bucket)) != Some(&true))
-                .collect();
+            let (mut held, mut walked, mut missing) = (0, 0, Vec::new());
+            for bucket in self.buckets_of(shape) {
+                let at = self.walked.get(&(shape.treatment, bucket));
+                let (here, of) = at.copied().unwrap_or_default();
+                (held, walked) = (held + here, walked + of);
+                if of == 0 || here < of {
+                    missing.push(bucket);
+                }
+            }
             if !missing.is_empty() {
+                let part = if held > 0 { " in part" } else { "" };
                 tracing::info!(
-                    "step shape {at} [{shape}] runs eager: no body recorded at \
-                     bucket(s) {missing:?}"
+                    "step shape {at} [{shape}] runs eager{part}: {held} of the {walked} \
+                     compositions walked at its buckets hold a body, not all at {missing:?}"
                 );
                 eager.push(u32::try_from(at).unwrap_or(u32::MAX));
             }
@@ -1071,15 +1074,15 @@ mod tests {
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             }
         };
         assert!(trace_supports_score_capture(&mk(poem_ir::Dtype::Bf16)));
+        assert!(trace_supports_score_capture(&mk(poem_ir::Dtype::F32)));
         assert!(!trace_supports_score_capture(&mk(poem_ir::Dtype::E4m3)));
     }
 
@@ -1144,6 +1147,57 @@ mod tests {
                 .iter()
                 .any(|(b, t)| *b == 4096 && matches!(t, BodySynth::Mixed { .. })),
             "buffered_rungs must still arm Mixed bodies at top rung"
+        );
+    }
+
+    /// A switched class alone is armed for itself, at one row too, up to the
+    /// bucket its load keeps it alone at; it beside others, and past that
+    /// bucket, shares the wide fire's body.
+    #[test]
+    fn a_switched_class_alone_is_armed_beside_the_wide_fire() {
+        let fold = Treatment {
+            rs: record::RsBody::Folds,
+            shape: 0,
+        };
+        let mixed = BodySynth::Mixed {
+            decode: 0,
+            class: 1,
+            rows: vec![3],
+        };
+        let wide = BodySynth::Wide {
+            lanes: vec![(0, 1), (1, 1), (2, 2)],
+        };
+        let alone = |rows| BodySynth::Prefill {
+            class: 1,
+            rows: vec![rows],
+        };
+        let kept = dedup_targets(
+            vec![
+                (1, alone(1), fold),
+                (4, alone(4), fold),
+                (4, mixed, fold),
+                (4, wide.clone(), fold),
+                (8, alone(8), fold),
+                (8, wide, fold),
+            ],
+            &record::Tiers {
+                plain: poem_ir::ClassSet::of([0usize]),
+                alone: 4,
+                widest: u32::MAX,
+            },
+        );
+        let lanes: Vec<_> = kept
+            .iter()
+            .map(|(at, target, _)| (*at, target.lanes().0))
+            .collect();
+        assert_eq!(
+            lanes,
+            [
+                (1, vec![(1, 1)]),
+                (4, vec![(1, 4)]),
+                (4, vec![(0, 1), (1, 1), (2, 2)]),
+                (8, vec![(0, 1), (1, 1), (2, 2)]),
+            ]
         );
     }
 
@@ -1255,7 +1309,12 @@ mod tests {
                 }
             }
         }
-        let deduped = dedup_targets(raw_targets, &plain);
+        let tiers = record::Tiers {
+            plain: plain.clone(),
+            alone: record::Tiers::ALONE,
+            widest: u32::MAX,
+        };
+        let deduped = dedup_targets(raw_targets, &tiers);
         // Record each armed key alongside the `(max_lanes, max_images)` its
         // captured body holds (so a replay with `images > held_images` or
         // `lanes > held_lanes` would fail `grew_past` / `sealed_short`).

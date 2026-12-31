@@ -61,7 +61,6 @@ fn a_fire_of_several_lanes_meets_only_built_kernels() {
                 max_lanes: 4,
                 max_tokens: 64,
                 buckets: vec![64],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 16,
                 context_from: Default::default(),
@@ -90,24 +89,27 @@ fn a_fire_of_several_lanes_meets_only_built_kernels() {
         .map(|lane| vec![lane, 2 * lane + 3, lane + 9])
         .collect();
     let mut ticket = engine
-        .submit(&FrameSubmission::of(Step {
-            lanes: lanes
-                .iter()
-                .zip(0..)
-                .map(|(tokens, slot)| Lane {
-                    slot,
-                    word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
-                    tokens: tokens.clone(),
-                    readout: Readout::Last,
-                    kv_less: true,
-                    ..Lane::default()
-                })
-                .collect(),
-            attachments: Vec::new(),
-            media: Vec::new(),
-            voxels: Vec::new(),
-            shape: None,
-        }))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: lanes
+                    .iter()
+                    .zip(0..)
+                    .map(|(tokens, slot)| Lane {
+                        slot,
+                        word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
+                        tokens: tokens.clone(),
+                        readout: Readout::Last,
+                        kv_less: true,
+                        ..Lane::default()
+                    })
+                    .collect(),
+                attachments: Vec::new(),
+                media: Vec::new(),
+                voxels: Vec::new(),
+                shape: None,
+            },
+        ))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     for (tokens, readout) in lanes.iter().zip(&ticket.steps[0].readouts) {

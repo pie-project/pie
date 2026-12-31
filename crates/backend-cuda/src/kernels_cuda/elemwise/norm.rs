@@ -630,7 +630,7 @@ pub(crate) fn rmsnorm_grouped(
     plus_one: bool,
     y: &mut Tensor,
 ) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let group = nonzero(op, "the group width", group)?;
     if y.width == 0 || !y.width.is_multiple_of(group) {
         return Err(refuse(
@@ -680,7 +680,7 @@ pub fn rmsnorm_gated_by(
 
     debug_assert_eq!(x.dtype, Dtype::F32, "`{OP}` norms an f32 accumulator");
     debug_assert_eq!(weight.dtype, Dtype::F32, "`{OP}` scales by an f32 weight");
-    let t = dtype_dispatch!(OP, gate.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, gate.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     nonzero(OP, "the stated head count", heads)?;
     nonzero(OP, "rows", y.rows)?;
     let d = x.width / heads;
@@ -831,7 +831,7 @@ pub fn group_norm(
     o: &mut Tensor,
     base: u32,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert!(
         o.rows == x.rows && o.width == x.width && o.dtype == x.dtype,
         "`{OP}` lands one row per input row"
@@ -876,7 +876,11 @@ pub fn group_norm(
 
     ctx.fire(
         OP,
-        Fire::at(kernel(NORM, "::pie::elemwise::group_norm_stats<1024>")).apply(Launch::grid(
+        Fire::at(kernel(
+            NORM,
+            &format!("::pie::elemwise::group_norm_stats<{elem}, 1024>"),
+        ))
+        .apply(Launch::grid(
             // a block reads at most `STATS_BLOCK` groups
             [
                 splits.unsigned_abs(),
@@ -914,11 +918,7 @@ pub fn group_norm(
         OP,
         Fire::at(kernel(
             NORM,
-            if silu {
-                "::pie::elemwise::group_norm_apply<true>"
-            } else {
-                "::pie::elemwise::group_norm_apply<false>"
-            },
+            &format!("::pie::elemwise::group_norm_apply<{elem}, {silu}>"),
         ))
         .apply(Launch::grid([blocks, 1, 1], [APPLY_BLOCK, 1, 1])),
         &[

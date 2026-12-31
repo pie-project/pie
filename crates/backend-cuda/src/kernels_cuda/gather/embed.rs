@@ -12,10 +12,13 @@ use dtype::Dtype;
 
 const FILE: &str = "gather/embed.cu";
 
-const VEC_WIDTH: u32 = 8;
+/// The elements of `dtype` a gather moves at once: 16 bytes.
+fn vec_width(dtype: Dtype) -> u32 {
+    128 / dtype.bits() as u32
+}
 
-fn vectorisable(hidden: u32, table: u64, y: u64) -> bool {
-    hidden.is_multiple_of(VEC_WIDTH) && aligned16(table) && aligned16(y)
+fn vectorisable(hidden: u32, dtype: Dtype, table: u64, y: u64) -> bool {
+    hidden.is_multiple_of(vec_width(dtype)) && aligned16(table) && aligned16(y)
 }
 
 pub fn embed(
@@ -239,9 +242,8 @@ pub fn embed_tabled(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    // A row moves as its 2-byte elements' bits, bf16 or f16 alike, and
-    // lands at the table's width.
-    dtype_dispatch!(OP, table.dtype, { Bf16 => (), F16 => () });
+    // A row moves as its elements' bits, and lands at the table's width.
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     if y.dtype != table.dtype {
         return Err(refuse(
             OP,
@@ -263,19 +265,19 @@ pub fn embed_tabled(
     let hidden = stated(OP, nonzero(OP, "the embedded row's width", y.width)?)?;
     let rows = stated(OP, nonzero(OP, "rows", y.rows)?)?;
 
-    let vec = vectorisable(y.width, table.ptr, y.ptr);
-    let per_row = if vec { y.width / VEC_WIDTH } else { y.width };
+    let vec = vectorisable(y.width, table.dtype, table.ptr, y.ptr);
+    let per_row = if vec {
+        y.width / vec_width(table.dtype)
+    } else {
+        y.width
+    };
     let total = u64::from(y.rows) * u64::from(per_row);
     let blocks = u32::try_from(total.div_ceil(u64::from(BLOCK)))
         .map_err(|_| refuse(OP, format!("{total} gather lanes do not fit a 32-bit grid")))?;
-    let instantiation = if vec {
-        "::pie::gather::embed<::pie::true_type::value>"
-    } else {
-        "::pie::gather::embed<::pie::false_type::value>"
-    };
+    let instantiation = format!("::pie::gather::embed<::pie::{vec}_type::value, {t}>");
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, instantiation)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(FILE, &instantiation)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             ids.arg(),
             table.arg(),
@@ -304,7 +306,7 @@ pub fn embed_vocab_shard(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed_vocab_shard";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     debug_assert_eq!(ids.rows, y.rows, "the ids handed over are the rows landed");
     let local = nonzero(OP, "this rank's band of the embedding table", table.rows)?;
@@ -315,7 +317,7 @@ pub fn embed_vocab_shard(
         OP,
         Fire::at(kernel(
             FILE,
-            "::pie::gather::embed_vocab_shard<::pie::bf16>",
+            &format!("::pie::gather::embed_vocab_shard<{t}>"),
         ))
         .apply(Launch::grid([rows, 1, 1], [BLOCK, 1, 1])),
         &[
@@ -363,7 +365,7 @@ pub fn embed_concat(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 rows");
-    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let heads = nonzero(OP, "the hashed head count", ids.width)?;
     let width = nonzero(OP, "the table row width", table.width)?;
     debug_assert_eq!(
@@ -779,7 +781,7 @@ pub fn embed_weighted(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(
         y.dtype, table.dtype,
         "`{OP}` gathers into the table's element"

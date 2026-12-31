@@ -132,7 +132,6 @@ impl Run<'_> {
                 w,
                 y,
                 quant: None,
-                logits: false,
                 ..
             } if self.tensor(*act).dtype == Dtype::F32 => {
                 let act_t = self.tensor(*act);
@@ -193,12 +192,10 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                linear::gemm::matmul_f32(
-                    self.ctx(),
-                    self.tensor(*act),
-                    self.tensor(*w),
-                    &mut self.tensor(*y),
-                )
+                let act = self.tensor(*act);
+                let mut y = self.tensor(*y);
+                let weight = self.dense_or_decoded("linear.matmul", *w, y.width, act.width)?;
+                linear::gemm::matmul_f32(self.ctx(), act, weight, &mut y)
             }
             Linear::Matmul {
                 act,
@@ -341,14 +338,11 @@ impl Run<'_> {
     /// A MoE router: the routes and their weights, and the routes grouped.
     fn linear_moe_route(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            // A pick limited to its best groups of experts no kernel here takes.
-            Linear::MoeRoute {
-                groups: Some(_), ..
-            } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 scale: None,
@@ -386,6 +380,7 @@ impl Run<'_> {
                 scale: Some(scale),
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score: poem_ir::RouteScore::Softmax,
@@ -423,9 +418,9 @@ impl Run<'_> {
                 bias,
                 experts,
                 top_k,
+                groups,
                 routes,
                 weights,
-                hint: _,
                 score:
                     poem_ir::RouteScore::Sigmoid {
                         renormalize,
@@ -446,10 +441,16 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.count)),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.kept)),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
                     return Ok(());
+                }
+                // (the kernels below draw from every expert)
+                if groups.is_some() {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: op.name() });
                 }
                 linear::moe::topk_sigmoid(
                     self.ctx(),
@@ -469,6 +470,7 @@ impl Run<'_> {
                 scale,
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling, .. },
@@ -509,46 +511,7 @@ impl Run<'_> {
                 bias: Some(bias),
                 experts,
                 top_k,
-                routes,
-                weights,
-                score: poem_ir::RouteScore::Predict,
-                ..
-            } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), Some(*bias), None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("sqrt_softplus".to_owned()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(false),
-                        poem_ir::BoundAttr::F32(1.0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                    crate::plugins::PrimitiveMeta::default(),
-                )? {
-                    return Ok(());
-                }
-                linear::moe::topk_sqrt_softplus(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    self.tensor(*bias),
-                    *experts,
-                    *top_k,
-                    false,
-                    1.0,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
-            }
-            Linear::MoeRoute {
-                logits,
-                bias: Some(bias),
-                experts,
-                top_k,
-                hint: _,
+                groups,
                 routes,
                 weights,
                 score:
@@ -571,10 +534,16 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.count)),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.kept)),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
                     return Ok(());
+                }
+                // (the kernels below draw from every expert)
+                if groups.is_some() {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: op.name() });
                 }
                 linear::moe::topk_sqrt_softplus(
                     self.ctx(),
@@ -594,6 +563,7 @@ impl Run<'_> {
                 logits,
                 experts: _,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score:
@@ -1156,6 +1126,8 @@ impl Run<'_> {
             Some((codes, scales, biases)) => {
                 let act = self.tensor(*act);
                 let held = self.decoded_tile_holds(self.tensor(*y).width, act.width);
+                // (the product over a decoded tile is bf16 rows')
+                let held = held && act.dtype == Dtype::Bf16;
                 let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() && held {
                     linear::dequant::matmul_via_dense
                 } else {

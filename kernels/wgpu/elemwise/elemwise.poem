@@ -109,13 +109,13 @@ def _pat_res_add_gated_lane(p):
     g = p.tensor("g", ["lanes", W], dtype.f32)
     x = p.rows("x", W)
     lanes = p.indices("lane_of_row")
-    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+    p.export("y_out", gated_residual_add(r_in, g, x, of = lanes))
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
     g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
-    p.export("y_out", gated_residual_add(r_in, g, x, None))
+    p.export("y_out", gated_residual_add(r_in, g, x))
 
 def _pat_res_add_plain(p):
     x = p.rows("x", W)
@@ -176,7 +176,7 @@ def _pat_modulate(form, slices, by_lane):
         else:
             m = p.rows("m", m_width, dtype.f32)
             lanes = None
-        y = modulate(x, m, lanes, form)
+        y = modulate(x, m, form, of = lanes)
         p.export("y", y)
     return trace
 
@@ -600,6 +600,16 @@ WGPU_MAX_WORKGROUP_MEM = 16384
 def _wgpu_ok(dev, bufs, smem):
     return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
 
+def _norm_planes(call, names):
+    """The suffix of a norm's form by its learned planes' element: bf16 as its
+    rows, or f32; `None` where they are neither, or not one."""
+    of = [call.dtype(name) for name in names]
+    if [t for t in of if t != of[0]]:
+        return None
+    if of[0] == dtype.f32:
+        return "_f32_planes_bf16"
+    return "_bf16" if of[0] == dtype.bf16 else None
+
 def _wgpu_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     axis_kind = call.attr("axis", "row")
@@ -627,12 +637,13 @@ def _wgpu_rmsnorm_bf16(call, dev):
             smem = 1024,
             args = [IN("x"), OUT("y"), eps, axis_size, heads, runs, WINDOW],
         )
-    if not _wgpu_ok(dev, 3, 1024) or call.dtype("weight") != dtype.bf16:
+    planes = _norm_planes(call, ["weight"])
+    if not _wgpu_ok(dev, 3, 1024) or planes == None:
         return None
     if axis_kind == "grouped":
         return launch(
             source = "elemwise/norm.slang",
-            entry = "elemwise_norm_rms_grouped_bf16",
+            entry = "elemwise_norm_rms_grouped" + planes,
             grid = grid,
             block = [256, 1, 1],
             smem = 1024,
@@ -640,7 +651,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
         )
     return launch(
         source = "elemwise/norm.slang",
-        entry = "elemwise_norm_rms_bf16",
+        entry = "elemwise_norm_rms" + planes,
         grid = grid,
         block = [256, 1, 1],
         smem = 1024,
@@ -676,12 +687,16 @@ def _wgpu_residual_add_bf16(call, dev):
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 w,
                 1 if has_lanes else 0,
+                FIRST("y_out"),
+                0 if has_lanes else FIRST("g"),
+                FIRST("x"),
+                FIRST("lane_of_row") if has_lanes else 0,
             ],
         )
     if not _wgpu_ok(dev, 2, 0):
         return None
     n = rows * w
-    lanes = (n + 1) // 2
+    lanes = n // 2 + 1
     if lanes > 65535 * 256:
         return None
     return launch(
@@ -689,7 +704,7 @@ def _wgpu_residual_add_bf16(call, dev):
         entry = "elemwise_pointwise_residual_add_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
-        args = [IN("x"), OUT("y_out"), n],
+        args = [IN("x"), OUT("y_out"), n, FIRST("x"), FIRST("y_out")],
     )
 
 kernel(
@@ -709,7 +724,7 @@ def _wgpu_softcap_bf16(call, dev):
     if w <= 0 or rows <= 0:
         return None
     n = rows * w
-    groups = (((n + 1) // 2) + 255) // 256
+    groups = (n // 2 + 1 + 255) // 256
     fold = (groups + 65534) // 65535
     row_groups = (groups + fold - 1) // fold
     return launch(
@@ -717,7 +732,7 @@ def _wgpu_softcap_bf16(call, dev):
         entry = "attn_merge_softcap_bf16",
         grid = [row_groups, fold, 1],
         block = [256, 1, 1],
-        args = [OUT("y_out"), call.attr("cap", 30.0), n, row_groups],
+        args = [OUT("y_out"), call.attr("cap", 30.0), n, row_groups, FIRST("y_out")],
     )
 
 kernel(
@@ -745,7 +760,7 @@ def _wgpu_stated_scalar(call, dev, entry):
         entry = entry,
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
-        args = [IN("x"), OUT("y"), call.attr("s", 1.0), n],
+        args = [IN("x"), OUT("y"), call.attr("s", 1.0), n, FIRST("x"), FIRST("y")],
     )
 
 def _wgpu_mul_scalar_bf16(call, dev):
@@ -788,7 +803,7 @@ def _wgpu_clamp_bf16(call, dev):
     if w <= 0 or rows <= 0:
         return None
     n = rows * w
-    lanes = (n + 1) // 2
+    lanes = n // 2 + 1
     if lanes > 65535 * 256:
         return None
     lo_attr = call.attr("lo")
@@ -801,7 +816,7 @@ def _wgpu_clamp_bf16(call, dev):
             entry = "elemwise_pointwise_clamp_bf16",
             grid = [(lanes + 255) // 256, 1, 1],
             block = [256, 1, 1],
-            args = [OUT("y"), lo_attr, hi_attr, n],
+            args = [OUT("y"), lo_attr, hi_attr, n, FIRST("y")],
         )
     if call.has("lo") and call.has("hi"):
         if not _wgpu_ok(dev, 3, 0):
@@ -811,7 +826,7 @@ def _wgpu_clamp_bf16(call, dev):
             entry = "elemwise_pointwise_clamp_learned_bf16",
             grid = [(lanes + 255) // 256, 1, 1],
             block = [256, 1, 1],
-            args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False), n],
+            args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False), n, FIRST("y")],
         )
     return None
 
@@ -829,14 +844,14 @@ def _wgpu_add_bias_bf16(call, dev):
         return None
     w = call.cols("out")
     rows = call.bucket_rows
-    if w <= 0 or rows <= 0 or w % 2 != 0 or call.dtype("bias") != dtype.bf16:
+    if w <= 0 or rows <= 0 or call.dtype("bias") != dtype.bf16:
         return None
     return launch(
         source = "elemwise/pointwise.slang",
         entry = "elemwise_pointwise_add_bias_bf16",
-        grid = [((w // 2) + 255) // 256, rows, 1],
+        grid = _wgpu_flat_groups(rows * w, True),
         block = [256, 1, 1],
-        args = [OUT("y_out"), IN("bias", offset = False), w],
+        args = [OUT("y_out"), IN("bias", offset = False), rows * w, w, FIRST("y_out")],
     )
 
 kernel(
@@ -854,11 +869,12 @@ def _wgpu_layernorm_bf16(call, dev):
         return None
     eps = call.attr("eps", 1e-5)
     if call.has("weight") and call.has("bias"):
-        if not _wgpu_ok(dev, 4, 1024) or call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
+        planes = _norm_planes(call, ["weight", "bias"])
+        if not _wgpu_ok(dev, 4, 1024) or planes == None:
             return None
         return launch(
             source = "elemwise/norm.slang",
-            entry = "elemwise_norm_layernorm_bf16",
+            entry = "elemwise_norm_layernorm" + planes,
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
             smem = 1024,
@@ -896,15 +912,18 @@ def _wgpu_rmsnorm_gated_bf16(call, dev):
     if vd <= 0 or w % vd != 0 or vd % 2 != 0:
         return None
     heads = w // vd
+    # A workgroup a head; heads past 65535 ride y in rows of 32768
+    # (`PIE_NORM_FOLD`), the workgroups past the last idle.
+    runs = call.bucket_rows * heads
     entry = "elemwise_norm_gated_rms" + ("" if weighted else "_unscaled")
     entry += "_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "_bf16"
     return launch(
         source = "elemwise/norm.slang",
         entry = entry,
-        grid = [call.bucket_rows * heads, 1, 1],
+        grid = [runs, 1, 1] if runs <= 65535 else [32768, (runs + 32767) // 32768, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("gate")] + ([IN("weight", offset = False)] if weighted else []) + [OUT("y"), call.attr("eps", 1e-5), vd, heads, WINDOW],
+        args = [IN("x"), IN("gate")] + ([IN("weight", offset = False)] if weighted else []) + [OUT("y"), call.attr("eps", 1e-5), vd, heads, runs, WINDOW],
     )
 
 kernel(
@@ -923,7 +942,7 @@ def _wgpu_gate_sigmoid_mul_bf16(call, dev):
     if w <= 0 or rows <= 0 or call.cols("gate") != w:
         return None
     n = rows * w
-    lanes = (n + 1) // 2
+    lanes = n // 2 + 1
     if lanes > 65535 * 256:
         return None
     return launch(
@@ -931,7 +950,7 @@ def _wgpu_gate_sigmoid_mul_bf16(call, dev):
         entry = "elemwise_pointwise_sigmoid_mul_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
-        args = [OUT("y"), IN("gate"), n],
+        args = [OUT("y"), IN("gate"), n, FIRST("y"), FIRST("gate")],
     )
 
 kernel(
@@ -959,7 +978,7 @@ def _wgpu_glu_bf16(call, dev):
             entry = "linear_glu_swiglu_bf16",
             grid = [((inter // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
-            args = [IN("packed"), OUT("y"), inter],
+            args = [IN("packed"), OUT("y"), inter, FIRST("packed"), FIRST("y")],
         )
     if call.has("packed") and act == "situ":
         if not _wgpu_ok(dev, 2, 0):
@@ -969,7 +988,7 @@ def _wgpu_glu_bf16(call, dev):
             entry = "linear_glu_situ_bf16",
             grid = [((inter // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
-            args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0)],
+            args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0), FIRST("packed"), FIRST("y")],
         )
     if not call.has("packed") and call.has("gate") and call.has("up") and act == "geglu_tanh":
         if not _wgpu_ok(dev, 3, 0):
@@ -978,9 +997,9 @@ def _wgpu_glu_bf16(call, dev):
         return launch(
             source = "linear/glu.slang",
             entry = "linear_glu_geglu_tanh_bf16",
-            grid = [(((n + 1) // 2) + 255) // 256, 1, 1],
+            grid = _wgpu_flat_groups(n, True),
             block = [256, 1, 1],
-            args = [IN("gate"), IN("up"), OUT("y"), n],
+            args = [IN("gate"), IN("up"), OUT("y"), n, FIRST("gate"), FIRST("up"), FIRST("y")],
         )
     return None
 
@@ -999,12 +1018,15 @@ def _wgpu_standardize_bf16(call, dev):
     rows = call.bucket_rows
     if w <= 0 or rows <= 0 or w % 2 != 0:
         return None
+    planes = _norm_planes(call, ["bias", "scale"])
+    if planes == None:
+        return None
     return launch(
         source = "elemwise/norm.slang",
-        entry = "elemwise_norm_standardize_bf16",
+        entry = "elemwise_norm_standardize" + planes,
         grid = [((w // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w, rows],
+        args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w, rows, FIRST("y")],
     )
 
 kernel(
@@ -1024,7 +1046,7 @@ def _wgpu_snake_bf16(call, dev):
     if w <= 0 or rows <= 0 or call.dtype("alpha") != dtype.f32 or call.dtype("beta") != dtype.f32:
         return None
     n = rows * w
-    lanes = (n + 1) // 2
+    lanes = n // 2 + 1
     if lanes > 65535 * 256:
         return None
     return launch(
@@ -1032,7 +1054,7 @@ def _wgpu_snake_bf16(call, dev):
         entry = "elemwise_pointwise_snake_bf16",
         grid = [(lanes + 255) // 256, 1, 1],
         block = [256, 1, 1],
-        args = [OUT("y"), IN("alpha", offset = False), IN("beta", offset = False), n, w],
+        args = [OUT("y"), IN("alpha", offset = False), IN("beta", offset = False), n, w, FIRST("y")],
     )
 
 kernel(
@@ -1049,15 +1071,14 @@ def _wgpu_moe_sigmoid_gate_add_bf16(call, dev):
         return None
     w = call.cols("routed")
     rows = call.bucket_rows
-    if w <= 0 or rows <= 0 or call.cols("gate") != 1:
+    if w <= 0 or w % 2 != 0 or rows <= 0 or call.cols("gate") != 1:
         return None
-    words = (w * rows + 1) // 2
     return launch(
         source = "linear/moe/combine.slang",
         entry = "linear_moe_combine_sigmoid_gate_add_bf16",
-        grid = [(words + 255) // 256, 1, 1],
+        grid = _wgpu_flat_groups(w * rows, True),
         block = [256, 1, 1],
-        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), w, rows],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), w, rows, WINDOW],
     )
 
 kernel(
@@ -1080,7 +1101,7 @@ def _wgpu_merge_lse_bf16(call, dev):
         entry = "attn_merge_lse_bf16",
         grid = [((hd // 2) + 255) // 256, heads, call.bucket_rows],
         block = [256, 1, 1],
-        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse"), hd, heads],
+        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse"), hd, heads, FIRST("o1"), FIRST("lse1"), FIRST("o2"), FIRST("lse2"), FIRST("o"), FIRST("lse")],
     )
 
 kernel(
@@ -1103,7 +1124,7 @@ def _wgpu_hc_rmsnorm_f32(call, dev):
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("streams"), OUT("y"), w, call.attr("eps", 1e-6)],
+        args = [IN("streams"), OUT("y"), w, call.attr("eps", 1e-6), FIRST("streams"), FIRST("y")],
     )
 
 kernel(
@@ -1130,7 +1151,7 @@ def _wgpu_hc_mix_bf16(call, dev):
         entry = "elemwise_hc_mix_bf16",
         grid = [((h // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [IN("gates"), IN("normed"), OUT("y"), rows, streams, h],
+        args = [IN("gates"), IN("normed"), OUT("y"), rows, streams, h, FIRST("gates"), FIRST("normed"), FIRST("y")],
     )
 
 kernel(
@@ -1154,7 +1175,7 @@ def _wgpu_hc_inject_bf16(call, dev):
         entry = "elemwise_hc_inject_bf16",
         grid = [((hidden // 2) + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [IN("o"), IN("gates"), OUT("y"), rows, streams, hidden],
+        args = [IN("o"), IN("gates"), OUT("y"), rows, streams, hidden, FIRST("o"), FIRST("gates"), FIRST("y")],
     )
 
 kernel(
@@ -1176,10 +1197,10 @@ def _wgpu_ple_gate_bf16(call, dev):
     return launch(
         source = "elemwise/hc.slang",
         entry = "elemwise_hc_ple_gate_bf16",
-        grid = [call.bucket_rows * streams, 1, 1],
+        grid = [streams, call.bucket_rows, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("key"), IN("query"), IN("value"), OUT("y"), streams, hidden],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), streams, hidden, FIRST("key"), FIRST("query"), FIRST("value"), FIRST("y")],
     )
 
 kernel(
@@ -1215,6 +1236,10 @@ def _wgpu_modulate_bf16(call, dev):
             m_width,
             form,
             1 if has_lanes else 0,
+            FIRST("x"),
+            0 if has_lanes else FIRST("m"),
+            FIRST("lane_of_row") if has_lanes else 0,
+            FIRST("y"),
         ],
     )
 
@@ -1252,6 +1277,9 @@ def _wgpu_hc_collapse_bf16(call, dev):
             i32_val(streams),
             i32_val(hidden),
             call.attr("hc_eps", 1e-6),
+            FIRST("mixes"),
+            FIRST("streams"),
+            FIRST("y"),
         ],
     )
 
@@ -1290,6 +1318,11 @@ def _wgpu_hc_fold_bf16(call, dev):
             i32_val(rows),
             i32_val(streams),
             i32_val(hidden),
+            FIRST("x"),
+            FIRST("streams"),
+            FIRST("post_mix"),
+            FIRST("comb_mix"),
+            FIRST("y"),
         ],
     )
 
@@ -1333,6 +1366,11 @@ def _wgpu_hc_gates_bf16(call, dev):
             call.attr("alpha", 2.0),
             i32_val(call.attr("sinkhorn", 20)),
             i32_val(0 if independent else 1),
+            FIRST("mixes"),
+            FIRST("streams"),
+            FIRST("post"),
+            FIRST("comb"),
+            FIRST("x"),
         ],
     )
 
@@ -1370,6 +1408,9 @@ def _wgpu_res_blend_bf16(call, dev):
             i32_val(hidden),
             i32_val(rows),
             call.attr("eps", 1e-5),
+            FIRST("prefix"),
+            FIRST("b0") if n_blocks == 1 else 0,
+            FIRST("y"),
         ],
     )
 
@@ -1402,6 +1443,8 @@ def _wgpu_index_rope_bf16(call, dev):
             i32_val(head_dim),
             i32_val(rope_dim),
             call.attr("theta", 10000.0),
+            FIRST("q_out"),
+            FIRST("positions"),
         ],
     )
 
@@ -1437,6 +1480,8 @@ def _wgpu_index_layernorm_rope_bf16(call, dev):
             i32_val(rope_dim),
             call.attr("theta", 10000.0),
             call.attr("eps", 1e-6),
+            FIRST("k_out"),
+            FIRST("positions"),
         ],
     )
 
@@ -1470,8 +1515,10 @@ def _wgpu_log2(x):
     ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
     return e + ln_v / 0.6931471805599453
 
+# The groups that walk `n` elements two a lane, and a lane more: a window's
+# first element may lie in the middle of a pair.
 def _wgpu_flat_groups(n, allow_2d):
-    lanes = (n + 1) // 2
+    lanes = n // 2 + 1
     if lanes <= 65535 * 256:
         return [(lanes + 255) // 256, 1, 1]
     if not allow_2d:
@@ -1520,7 +1567,7 @@ def _wgpu_elemwise_unary(call, dev):
             entry = "elemwise_pointwise_silu_scaled_{}".format(suf),
             grid = g,
             block = [256, 1, 1],
-            args = [OUT("y"), 1.0, n],
+            args = [OUT("y"), 1.0, n, FIRST("y")],
         )
     if not _wgpu_ok(dev, 2, 0):
         return None
@@ -1529,7 +1576,7 @@ def _wgpu_elemwise_unary(call, dev):
         entry = "elemwise_pointwise_unary_op_{}".format(suf),
         grid = g,
         block = [256, 1, 1],
-        args = [NULL_PTR if in_place else IN("x"), OUT("y"), n, _WGPU_UNARY_OPS[op], 1 if in_place else 0],
+        args = [NULL_PTR if in_place else IN("x"), OUT("y"), n, _WGPU_UNARY_OPS[op], 1 if in_place else 0, FIRST("x"), FIRST("y")],
     )
 
 kernel(
@@ -1576,7 +1623,7 @@ def _wgpu_elemwise_binary(call, dev):
             entry = "elemwise_pointwise_{}_{}".format(op, zt),
             grid = g,
             block = [256, 1, 1],
-            args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0],
+            args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0, FIRST("x"), FIRST("y"), FIRST("z")],
         )
     x_is_w = 1 if call.attr("x_is_weight", False) else 0
     y_is_w = 1 if call.attr("y_is_weight", False) else 0
@@ -1598,6 +1645,9 @@ def _wgpu_elemwise_binary(call, dev):
             yw,
             _WGPU_BINARY_OPS[op],
             flags,
+            FIRST("x"),
+            FIRST("y"),
+            FIRST("z"),
         ],
     )
 
@@ -1638,7 +1688,7 @@ def _wgpu_elemwise_cast(call, dev):
             entry = "gather_rows_place_words",
             grid = [(words + 255) // 256, rows, 1],
             block = [256, 1, 1],
-            args = [IN("x"), OUT("y"), words, 0, words],
+            args = [IN("x"), OUT("y"), words, 0, words, WINDOW, WINDOW],
         )
     n = rows * width
     g = _wgpu_flat_groups(n, True)
@@ -1657,7 +1707,7 @@ def _wgpu_elemwise_cast(call, dev):
         entry = entry,
         grid = g,
         block = [256, 1, 1],
-        args = [IN("x"), OUT("y"), n],
+        args = [IN("x"), OUT("y"), n, FIRST("x"), FIRST("y")],
     )
 
 kernel(
@@ -1666,7 +1716,6 @@ kernel(
     stage = "pre",
     ins = ["x"],
     outs = ["y"],
-    attrs = ["aligned16"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_cast),
         variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_cast),
@@ -1712,6 +1761,10 @@ def _wgpu_elemwise_select(call, dev):
             call.rows("b"),
             call.cols("b"),
             flags,
+            FIRST("cond"),
+            FIRST("a"),
+            FIRST("b"),
+            FIRST("y"),
         ],
     )
 
@@ -1768,6 +1821,8 @@ def _wgpu_elemwise_reduce(call, dev):
             axis_kind,
             axis_param,
             grid_x,
+            FIRST("x"),
+            FIRST("y"),
         ],
     )
 
@@ -1801,7 +1856,7 @@ def _wgpu_elemwise_fill(call, dev):
         entry = "elemwise_pointwise_fill_{}".format(yt),
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
-        args = [OUT("y"), call.attr("value", 0.0), n],
+        args = [OUT("y"), call.attr("value", 0.0), n, FIRST("y")],
     )
 
 kernel(
@@ -1831,7 +1886,7 @@ def _wgpu_elemwise_iota(call, dev):
         entry = "elemwise_pointwise_iota_f32",
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
-        args = [OUT("y"), n, width],
+        args = [OUT("y"), n, width, FIRST("y")],
     )
 
 kernel(
@@ -1864,7 +1919,7 @@ def _wgpu_elemwise_peer(call, dev):
         entry = "elemwise_pointwise_peer_{}".format(xt),
         grid = _wgpu_flat_groups(n, True),
         block = [256, 1, 1],
-        args = [IN("x"), IN("at"), OUT("y"), n, x_w, out_w],
+        args = [IN("x"), IN("at"), OUT("y"), n, x_w, out_w, FIRST("x"), FIRST("at"), FIRST("y")],
     )
 
 kernel(

@@ -11,7 +11,8 @@
 //! `identity_word`, whose presence in that message leaves the line out; and
 //! `opens_answer`, whether the prompt opens the answer where thinking is off;
 //! and `vision`, whether it takes pictures, which its route may turn off.
-//! A picture is a message of its own, a user's or a tool's.
+//! A picture is a message of its own, a user's or (Inkling 2) a tool's, and
+//! a clip a user's.
 
 pub mod demux;
 pub mod frame;
@@ -28,6 +29,7 @@ const SYSTEM: &str = "<|message_system|>";
 const TOOL: &str = "<|message_tool|>";
 pub const TEXT: &str = "<|content_text|>";
 const IMAGE: &str = "<|content_image|>";
+const AUDIO: &str = "<|content_audio_input|>";
 pub const THINKING: &str = "<|content_thinking|>";
 pub const CALL: &str = "<|content_invoke_tool_json|>";
 pub const END: &str = "<|end_message|>";
@@ -90,7 +92,7 @@ pub struct Format {
     identity: Option<String>,
     identity_word: Option<String>,
     opens_answer: bool,
-    /// How it reads a picture, where it takes any (Inkling 2).
+    /// How it reads a picture, where it takes any.
     pub vision: Option<Vision>,
 }
 
@@ -100,20 +102,7 @@ impl Format {
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Inkling", model, args)?;
         let form = args.format(FORMATS)?;
-        let released = form == Form::Inkling2;
-        let sees = args.model_flag("vision")?.unwrap_or(released);
-        if sees && !released {
-            return Err("the model's meta states `vision`, and its format reads none".into());
-        }
-        let mut vision = sees;
-        args.flag("vision", &mut vision)?;
-        if vision && !sees {
-            return Err(
-                "`args.vision` may only turn off pictures the model takes, and this model takes \
-                 none"
-                    .into(),
-            );
-        }
+        let vision = args.vision()?;
         let mut format = Self {
             form,
             levels: EFFORTS.map(|(_, level)| level.into()),
@@ -121,7 +110,7 @@ impl Format {
             identity: args.model_text("identity")?.map(String::from),
             identity_word: args.model_text("identity_word")?.map(str::to_lowercase),
             opens_answer: args.model_flag("opens_answer")?.unwrap_or(false),
-            vision: vision.then(Vision::inkling2),
+            vision,
         };
         for (name, level) in args.model_table("efforts")?.into_iter().flatten() {
             if !level.as_f64().is_some_and(|n| (0.0..1.0).contains(&n)) {
@@ -158,14 +147,26 @@ impl Format {
         }
     }
 
-    /// The conversation and the cue, `spans` each message's pictures.
-    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
+    /// The conversation and the cue, `spans` each message's pictures and
+    /// `sounds` its clips.
+    pub fn write(
+        &self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<Pieces, String> {
         for m in req.messages.iter().filter(|m| !m.images.is_empty()) {
             if self.vision.is_none() {
                 return Err("this model takes no pictures".into());
             }
-            if !matches!(m.role, Role::User | Role::Tool) {
-                return Err("this model takes pictures in a user's or a tool's message".into());
+            match (self.form, m.role) {
+                (_, Role::User) | (Form::Inkling2, Role::Tool) => {}
+                (Form::Inkling, _) => {
+                    return Err("this model takes pictures in a user's message".into());
+                }
+                (Form::Inkling2, _) => {
+                    return Err("this model takes pictures in a user's or a tool's message".into());
+                }
             }
         }
         let mut p = Pieces::new();
@@ -184,7 +185,8 @@ impl Format {
         }
         let mut stated = false;
         for (at, m) in req.messages.iter().enumerate() {
-            let seen = spans.get(at).map_or(&[][..], Vec::as_slice);
+            let of = |spans: &'_ [Vec<Span>]| spans.get(at).cloned().unwrap_or_default();
+            let (seen, heard) = (&of(spans), &of(sounds));
             if !stated && m.role != Role::System {
                 self.effort(&mut p, req);
                 stated = true;
@@ -195,7 +197,7 @@ impl Format {
                 Role::System => match identity.take().filter(|_| !self.identified(&m.content)) {
                     Some(line) if m.in_parts() => {
                         message(&mut p, SYSTEM, "", TEXT, line);
-                        parts(&mut p, SYSTEM, "", m, &[]);
+                        parts(&mut p, SYSTEM, "", m, &[], &[]);
                     }
                     Some(line) if m.content.trim().is_empty() => {
                         message(&mut p, SYSTEM, "", TEXT, line);
@@ -204,14 +206,14 @@ impl Format {
                         let body = format!("{line}\n\n{}", m.content);
                         message(&mut p, SYSTEM, "", TEXT, &body);
                     }
-                    None => parts(&mut p, SYSTEM, "", m, &[]),
+                    None => parts(&mut p, SYSTEM, "", m, &[], &[]),
                 },
-                Role::User => parts(&mut p, USER, "", m, seen),
+                Role::User => parts(&mut p, USER, "", m, seen, heard),
                 Role::Tool => {
                     let name = m.tool_name.as_deref().unwrap_or_default();
                     match self.form {
                         Form::Inkling => message(&mut p, TOOL, name, TEXT, &m.content),
-                        Form::Inkling2 => parts(&mut p, TOOL, name, m, seen),
+                        Form::Inkling2 => parts(&mut p, TOOL, name, m, seen, &[]),
                     }
                 }
                 Role::Assistant => self.assistant(&mut p, m)?,
@@ -246,7 +248,7 @@ impl Format {
             message(p, MODEL, "", THINKING, &m.reasoning);
         }
         if !m.content.is_empty() || (m.reasoning.is_empty() && m.tool_calls.is_empty()) {
-            parts(p, MODEL, "", m, &[]);
+            parts(p, MODEL, "", m, &[], &[]);
         }
         for call in &m.tool_calls {
             let mut arguments = arguments(&call.name, &call.arguments)?;
@@ -290,9 +292,9 @@ impl Format {
 }
 
 /// The text of `m`, each part of a list a message of its own, a picture the
-/// one of `spans` it is.
-fn parts(p: &mut Pieces, role: &str, name: &str, m: &Message, spans: &[Span]) {
-    if !m.in_parts() && m.images.is_empty() {
+/// one of `spans` it is, a clip the one of `sounds`.
+fn parts(p: &mut Pieces, role: &str, name: &str, m: &Message, spans: &[Span], sounds: &[Span]) {
+    if !m.in_parts() && m.images.is_empty() && m.clips.is_empty() {
         return message(p, role, name, TEXT, &m.content);
     }
     for part in &m.parts {
@@ -304,7 +306,13 @@ fn parts(p: &mut Pieces, role: &str, name: &str, m: &Message, spans: &[Span]) {
                     p.span(span.clone()).control(END).close();
                 }
             }
-            Part::Audio(_) => {}
+            Part::Said(..) | Part::Video(_) => {}
+            Part::Audio(i) => {
+                if let Some(span) = sounds.get(*i) {
+                    p.control(role).data(name).control(AUDIO);
+                    p.span(span.clone()).control(END).close();
+                }
+            }
         }
     }
 }
@@ -405,7 +413,7 @@ mod tests {
         };
         let written = |model: &Value, req: &ChatRequest| {
             let format = Format::stated(model, &json!({})).unwrap();
-            format.write(req, &[]).unwrap().text()
+            format.write(req, &[], &[]).unwrap().text()
         };
         let prompt = |system: &str, level: &str| {
             let system = match system {

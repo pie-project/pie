@@ -159,6 +159,25 @@ impl Run<'_> {
                     self.grid_base(*grid, *q)?,
                 )
             }
+            Attn::VoxelWindow {
+                q,
+                k,
+                v,
+                grid,
+                window,
+                head_dim,
+                sm_scale,
+                o,
+            } => attn::voxel_window::attention(
+                self.ctx(),
+                self.tuning(),
+                [self.tensor(*q)?, self.tensor(*k)?, self.tensor(*v)?],
+                (self.tensor(*grid)?, self.grid_base(*grid, *q)?),
+                *window,
+                *head_dim,
+                *sm_scale,
+                self.tensor(*o)?,
+            ),
             Attn::Channel {
                 q,
                 k,
@@ -1224,8 +1243,8 @@ impl Run<'_> {
                         return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model states \
-                                     none on: only an attention the model text spells \
-                                     `stated_group_mask()` reads a lane's mask"
+                                     none on: only an attention its text gives \
+                                     `mask = True` reads a lane's mask"
                                 .to_string(),
                         });
                     }
@@ -1517,6 +1536,7 @@ impl Run<'_> {
                 pool: into,
                 write_page,
                 write_offset,
+                ratio: _,
             } => attn::pool::kv_append(
                 self.ctx(),
                 self.tensor(*entries)?,

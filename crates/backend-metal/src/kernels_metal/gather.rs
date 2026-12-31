@@ -1064,7 +1064,11 @@ pub fn pixels(
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.pixels";
-    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "pixels_bfloat16" });
+    let entry = dtype_dispatch!(
+        OP,
+        y.dtype,
+        { Bf16 => "pixels_bfloat16", F32 => "pixels_float32" }
+    );
     if x.dtype != Dtype::U8 {
         return Err(refuse(
             OP,

@@ -41,10 +41,8 @@ pub struct QuorumProbes {
     pub device_idle_us: AtomicU64,
     pub device_idle_gaps: AtomicU64,
 
-    pub idle_break_control: AtomicU64,
     pub idle_break_depth: AtomicU64,
 
-    pub idle_park_control_us: AtomicU64,
     pub idle_park_other_us: AtomicU64,
 
     pub accept_us: AtomicU64,

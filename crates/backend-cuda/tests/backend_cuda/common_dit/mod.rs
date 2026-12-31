@@ -206,7 +206,7 @@ impl Weights {
         emit::write(
             &path,
             &Records::canonical(),
-            &BTreeMap::new(),
+            &Default::default(),
             4096,
             &objects,
             |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -467,7 +467,6 @@ impl Rig {
                     max_lanes: 8,
                     max_tokens,
                     buckets,
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),
@@ -686,13 +685,16 @@ pub fn attach(lane: u32, handles: &LaneHandles) -> Attachment {
 }
 
 pub fn frame(lanes: Vec<Lane>, attachments: Vec<Attachment>) -> FrameSubmission {
-    FrameSubmission::of(Step {
-        lanes,
-        attachments,
-        media: Vec::new(),
-        voxels: Vec::new(),
-        shape: None,
-    })
+    FrameSubmission::of(
+        engine::fire::TOP_RUNG,
+        Step {
+            lanes,
+            attachments,
+            media: Vec::new(),
+            voxels: Vec::new(),
+            shape: None,
+        },
+    )
 }
 
 pub fn assert_close(got: &[f32], want: &[f32], what: &str) {

@@ -104,3 +104,23 @@ fn a_top_rung_past_the_context_arms() {
     };
     shell.record_bodies(None).expect("the load arms its bodies");
 }
+
+/// A program stating a pass its guests cannot cut past the asked top lays
+/// the rung that holds it, for that pass alone; one stating none keeps the
+/// asked ladder.
+#[test]
+fn a_pass_past_the_asked_top_lays_a_rung_that_holds_it() {
+    let top = |fire_rows: Option<u32>, default_rows: Option<u32>| {
+        let mut fixture = fixture(DENSE, None);
+        fixture.trace.facts.fire_rows = fire_rows;
+        fixture.trace.facts.default_rows = default_rows;
+        load_lanes(&fixture, 16, 64, 2, 32)
+            .map(|shell| (shell.budget().max_tokens, shell.taken_back.clone()))
+    };
+    let Some(plain) = top(None, None) else {
+        return;
+    };
+    // (stating none, it is offered none and named once)
+    assert!(plain.0 <= 32 && plain.1.is_empty(), "{plain:?}");
+    assert_eq!(top(Some(200), Some(40)), Some((256, Vec::new())));
+}

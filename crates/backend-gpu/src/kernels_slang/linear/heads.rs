@@ -5,7 +5,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, refuse};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const HEADS: &str = "linear/heads.slang";
 
@@ -17,19 +17,19 @@ const GROUP: u32 = 256;
 #[allow(clippy::too_many_arguments)]
 pub fn batched_matmul(
     ctx: &Ctx<'_>,
-    act: Tensor,
+    act: impl Into<Placed>,
     w: Tensor,
     heads: u32,
     k: u32,
     n: u32,
     w_transposed: bool,
-    y: Tensor,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     let wide = |of: u32| u64::from(heads) * u64::from(of);
     fire(
         ctx,
         ("linear.batched_matmul", "linear_heads_within"),
-        [act, w, y],
+        [act.into(), w.into(), y.into()],
         [wide(k), wide(n) * u64::from(k), wide(n)],
         [heads, k, n],
         w_transposed,
@@ -41,19 +41,19 @@ pub fn batched_matmul(
 #[allow(clippy::too_many_arguments)]
 pub fn mix_heads(
     ctx: &Ctx<'_>,
-    act: Tensor,
+    act: impl Into<Placed>,
     w: Tensor,
     heads: u32,
     n: u32,
     d: u32,
     w_transposed: bool,
-    y: Tensor,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     let by = |a: u32, b: u32| u64::from(a) * u64::from(b);
     fire(
         ctx,
         ("linear.mix_heads", "linear_heads_mix"),
-        [act, w, y],
+        [act.into(), w.into(), y.into()],
         [by(heads, d), by(n, heads), by(n, d)],
         [heads, d, n],
         w_transposed,
@@ -65,7 +65,7 @@ pub fn mix_heads(
 fn fire(
     ctx: &Ctx<'_>,
     (op, entry): (&'static str, &'static str),
-    [act, w, y]: [Tensor; 3],
+    [act, w, y]: [Placed; 3],
     held: [u64; 3],
     [heads, inner, n]: [u32; 3],
     w_transposed: bool,
@@ -100,7 +100,8 @@ fn fire(
             format!("{most} elements is more than one launch addresses"),
         ));
     }
-    let lanes = (y.rows * y.width).div_ceil(2);
+    // (the first element may be its word's second)
+    let lanes = (y.rows * y.width + y.at % 2).div_ceil(2);
     ctx.fire(
         Fire::at(HEADS, entry).threads([lanes, 1, 1], [GROUP, 1, 1]),
         &[
@@ -112,6 +113,8 @@ fn fire(
             inner.arg(),
             n.arg(),
             u32::from(w_transposed).arg(),
+            act.at.arg(),
+            y.at.arg(),
         ],
     )
 }

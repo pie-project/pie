@@ -35,7 +35,14 @@ export async function runCorners(client, program, log = () => {}, opts = {}) {
     log(`${last.ok ? "ok  " : "FAIL"} ${name}: ${last.detail.slice(0, 160)}`);
   };
 
-  await check("empty prompt", async () => (await complete(client, program, { prompt: "", max_tokens: 4 })).ret, (r) => r.count === 4);
+  // (a model with no `bos` has nothing to begin from, and the program says so)
+  await check("empty prompt", async () => {
+    try {
+      return `${(await complete(client, program, { prompt: "", max_tokens: 4 })).ret.count} tokens`;
+    } catch (e) {
+      return `refused: ${e.message.slice(0, 80)}`;
+    }
+  }, (d) => d === "4 tokens" || d.includes("empty prompt"));
   await check("unicode prompt", async () => (await complete(client, program, { prompt: "프랑스의 수도는", max_tokens: 8 })).ret, (r) => r.count === 8 && typeof r.text === "string");
   await check("max_tokens 0", async () => (await complete(client, program, { prompt: SHORT, max_tokens: 0 })).ret, (r) => r.count === 0);
   await check("long generation (256)", async () => (await complete(client, program, { prompt: SHORT, max_tokens: 256 })).ret, (r) => r.count === 256);
@@ -69,10 +76,10 @@ export async function runCorners(client, program, log = () => {}, opts = {}) {
     const runs = await Promise.all(Array.from({ length: 6 }, (_, i) => complete(client, program, { prompt: `${SHORT} #${i}`, max_tokens: 8 })));
     return runs.map((r) => r.ret.count).join(",");
   }, (d) => d === "8,8,8,8,8,8");
-  await check("prompt near max_context (750 words ≈ 3800 tokens)", async () => (await complete(client, program, { prompt: longPrompt(750), max_tokens: 2 })).ret, (r) => r.count === 2);
-  await check("prompt past max_context (1200 words) → refused by name", async () => {
+  await check("a long prompt (750 words ≈ 3800 tokens)", async () => (await complete(client, program, { prompt: longPrompt(750), max_tokens: 2 })).ret, (r) => r.count === 2);
+  await check("prompt past any context (60000 words) → refused by name", async () => {
     try {
-      await complete(client, program, { prompt: longPrompt(1200), max_tokens: 2 });
+      await complete(client, program, { prompt: longPrompt(60000), max_tokens: 2 });
       return "accepted?!";
     } catch (e) {
       return e.message.includes("max_context") ? "refused, naming max_context" : `refused otherwise: ${e.message.slice(0, 100)}`;

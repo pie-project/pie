@@ -1,4 +1,4 @@
-//! `pie tune` on CUDA: every searchable decision is searched end to end on
+//! `pie-tune` on CUDA: every searchable decision is searched end to end on
 //! served models (`profile::search`); there is no kernel bench.
 
 use std::path::{Path, PathBuf};
@@ -467,7 +467,7 @@ pub fn run(
     };
     let seconds = began.elapsed().as_secs_f64();
     let provenance = [
-        ("source", "\"pie tune on this machine\"".to_string()),
+        ("source", "\"pie-tune on this machine\"".to_string()),
         ("measured", format!("[{}]", tuned_ids.join(", "))),
         ("from", format!("\"{}\"", report.used)),
         ("pie", format!("\"{}\"", env!("CARGO_PKG_VERSION"))),

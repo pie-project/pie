@@ -2,4 +2,6 @@
 # reaching through the poison reads that state as if it held.
 disallowed-methods = [
     { path = "std::sync::PoisonError::into_inner", reason = "a poisoned lock's state is not to be trusted; `.expect(\"… poisoned\")` instead" },
+    { path = "ash::Device::cmd_dispatch", reason = "a count past the device's is undefined there; `Core::dispatch` holds it to them", allow-invalid = true },
+    { path = "ash::Device::cmd_dispatch_indirect", reason = "a count past the device's is undefined there; `Core::dispatch` holds it to them", allow-invalid = true },
 ]

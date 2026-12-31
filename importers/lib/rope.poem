@@ -17,3 +17,12 @@ def computes(theta, eps, factor = None):
         states[under + "rope_parameters.factor"] = factor
         states[under + "rms_norm_eps"] = eps
     return states
+
+def turned(heads, hd, parts = 2):
+    """The rows of a projection to `heads` heads of `hd` channels, each
+    head's put in halves (its even channels, then its odd): its release
+    turns adjacent pairs, the program halves. Or in `parts`, every
+    `parts`-th channel together: what a release joining as many rows channel
+    by channel holds, as the program holds it, one row after another."""
+    order = [i for part in range(parts) for i in range(part, hd, parts)]
+    return [h * hd + i for h in range(heads) for i in order]

@@ -421,6 +421,7 @@ impl SharedPool {
         if let Some(key) = self.programs.instances.remove(&instance) {
             self.programs.uncount(key);
         }
+        self.geometry_gone(instance);
     }
 
     /// A bind of `key` is through, either way: the count it held is its

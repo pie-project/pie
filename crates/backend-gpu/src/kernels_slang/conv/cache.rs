@@ -8,13 +8,22 @@ use super::clips_of;
 use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, flat_grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::ssm::StatePool;
-use crate::kernels_slang::tensor::{SEGMENTS, Tensor};
+use crate::kernels_slang::tensor::{Placed, SEGMENTS};
 
 const CACHE: &str = "conv/cache.slang";
 
-/// The voxels of `channels` a record of `state` (its `slots` a record a
-/// clip) holds, where they lie as the kernels read them.
-fn held(op: &'static str, state: &StatePool, clips: u32, channels: u32) -> Result<i32, Error> {
+/// The records a window's clips keep their frames in: the fire's slot table
+/// whole, a row a clip, and the window's first of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    pub state: StatePool,
+    pub first: u32,
+}
+
+/// The voxels of `channels` a record of `kept` holds, where they lie as the
+/// kernels read them.
+fn held(op: &'static str, kept: &Kept, clips: u32, channels: u32) -> Result<i32, Error> {
+    let state = &kept.state;
     let channels = nonzero(op, "the channel count", channels)?;
     if state.bank.dtype != Dtype::Bf16 || !state.bank.width.is_multiple_of(channels) {
         return Err(refuse(
@@ -37,13 +46,13 @@ fn held(op: &'static str, state: &StatePool, clips: u32, channels: u32) -> Resul
     }
     if state.slots.dtype != Dtype::I32
         || u64::from(state.slots.rows) * u64::from(state.slots.width)
-            < u64::from(clips) * u64::from(state.pieces)
+            < (u64::from(kept.first) + u64::from(clips)) * u64::from(state.pieces)
     {
         return Err(refuse(
             op,
             format!(
-                "the slot table is {} x {} {:?}, and {clips} clip(s) name {} piece(s) each",
-                state.slots.rows, state.slots.width, state.slots.dtype, state.pieces
+                "the slot table is {} x {} {:?}, and {clips} clip(s) from {} name {} piece(s) each",
+                state.slots.rows, state.slots.width, state.slots.dtype, kept.first, state.pieces
             ),
         ));
     }
@@ -54,37 +63,40 @@ fn held(op: &'static str, state: &StatePool, clips: u32, channels: u32) -> Resul
 /// the scalars after its own.
 pub(super) fn kept_args(
     op: &'static str,
-    state: &StatePool,
+    kept: &Kept,
     clips: u32,
     channels: u32,
 ) -> Result<(Vec<ArgValue>, Vec<ArgValue>), Error> {
-    let held = held(op, state, clips, channels)?;
+    let held = held(op, kept, clips, channels)?;
+    let state = &kept.state;
     let mut buffers = vec![state.slots.arg()];
     let mut scalars = state.piece_args(false);
     buffers.extend(scalars.drain(..SEGMENTS));
-    scalars.push(held.arg());
+    scalars.extend([held.arg(), kept.first.arg()]);
     Ok((buffers, scalars))
 }
 
 /// The last `frames` frames of each clip of `x` kept in its record.
-/// `x_base`: `x`'s row 0 in the grid's fire-wide rows.
+/// `x_base`: the row of the grid's fire-wide rows the window's first is.
 pub fn cache_store(
     ctx: &Ctx<'_>,
-    x: Tensor,
-    grid: Tensor,
+    x: impl Into<Placed>,
+    grid: impl Into<Placed>,
     frames: u32,
-    state: &StatePool,
+    kept: &Kept,
     x_base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cache_store";
+    let (x, grid): (Placed, Placed) = (x.into(), grid.into());
+    let state = &kept.state;
     if x.dtype != Dtype::Bf16 {
         return Err(Error::DtypeUnsupported {
             op: OP,
             dtype: x.dtype,
         });
     }
-    let clips = clips_of(OP, grid)?;
-    let held = held(OP, state, clips, x.width)?;
+    let clips = clips_of(OP, grid.of)?;
+    let held = held(OP, kept, clips, x.width)?;
     nonzero(OP, "the frames kept", frames)?;
     if x.rows == 0 {
         return Ok(());
@@ -105,10 +117,13 @@ pub fn cache_store(
             &state.piece_args(true),
             &[
                 held.arg(),
+                kept.first.arg(),
                 stated(OP, x.width)?.arg(),
                 stated(OP, frames)?.arg(),
                 stated(OP, clips)?.arg(),
                 stated(OP, x_base)?.arg(),
+                x.at.arg(),
+                grid.at.arg(),
             ],
         ]
         .concat(),

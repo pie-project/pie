@@ -42,14 +42,33 @@ struct Params {
     const int* begin_at;
     const u8* write_state_mask;
     float* out;
-    const u32* win;
+    FireWindow win;
     int lanes;
     int K_h;
     int V_h;
     int write_state;
     float q_scale;
     int out_bf16;  // the output lands in bf16, for a gated norm that reads it so
+
+    __device__ __forceinline__ struct Fired cut(const Cut& at) const;
 };
+
+// A window's parameters, and its first row: a tensor map takes a row as a
+// number.
+struct Fired : Params {
+    int first;
+};
+
+__device__ __forceinline__ Fired Params::cut(const Cut& at) const {
+    Fired own{*this, static_cast<int>(at.first_row())};
+    own.gates = at(by_rows(gates, 2 * V_h));
+    own.rows = rows.cut(at);
+    own.commit_len = at(by_lanes(commit_len));
+    own.begin_at = at(by_lanes(begin_at));
+    own.write_state_mask = at(by_lanes(write_state_mask));
+    own.out = at(by_rows(out, V_h * (out_bf16 ? 64 : 128)));
+    return own;
+}
 
 // Shared memory, from a 1024-aligned base.
 constexpr u32 kKQ = 0;                  // 2 stages of [K;Q]: 128 rows, two 64-wide atoms
@@ -178,7 +197,7 @@ __device__ __forceinline__ bool next_tile(const Params& p, int lanes, Walk& w) {
     for (; w.tile < lanes * p.V_h; w.tile += static_cast<int>(gridDim.x)) {
         w.r = w.tile / p.V_h;
         w.h = w.tile % p.V_h;
-        w.lane = gdn_lane(w.r, p.qo_indptr, p.rows, p.commit_len, p.begin_at, p.win);
+        w.lane = gdn_lane(w.r, p.qo_indptr, p.rows, p.commit_len, p.begin_at);
         if (w.lane.T <= 0 || w.lane.slot < 0) continue;
         w.nch = (w.lane.T + CH - 1) / CH;
         w.j = 0;
@@ -202,8 +221,7 @@ __device__ __forceinline__ void tma_store_3d(const tc5::TmaMap* map, const void*
 }
 
 __device__ __forceinline__ void gdn_chunked_body(
-    const tc5::TmaMap& map_qkv, const tc5::TmaMap& map_out,
-    const Params& p) {
+    Live live, const tc5::TmaMap* map_qkv, const tc5::TmaMap* map_out, const Fired& p) {
     using namespace tc5;
     extern __shared__ unsigned char smem_raw[];
     const u32 raw = smem_addr(smem_raw);
@@ -237,9 +255,7 @@ __device__ __forceinline__ void gdn_chunked_body(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int l = tid & 31;
-    int lanes = p.lanes;
-    if (p.win != nullptr) lanes = min(lanes, static_cast<int>(p.win[2]));
-    const int row0 = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
+    const int lanes = static_cast<int>(live.lanes(p.lanes));
     const int group = p.V_h / p.K_h;
     const int K_dim = p.K_h * 128;
 
@@ -277,7 +293,7 @@ __device__ __forceinline__ void gdn_chunked_body(
     const u32 tmem = *tmem_slot;
 
     Walk w{static_cast<int>(blockIdx.x), 0, 0, {}, 0, 0};
-    bool live = next_tile(p, lanes, w);
+    bool walking = next_tile(p, lanes, w);
 
     const u32 id128 = idesc_dense(kF16Bf16, kF16Bf16, 128, 128);
     const u32 id64 = idesc_dense(kF16Bf16, kF16Bf16, 128, 64);
@@ -287,22 +303,22 @@ __device__ __forceinline__ void gdn_chunked_body(
     auto load = [&](const Walk& wl, int c) {
         const int s = c & 1;
         const int hk = wl.h / group;
-        const int y = row0 + wl.lane.t0 + wl.j * CH;
+        const int y = p.first + wl.lane.t0 + wl.j * CH;
         unsigned char* kqb = smem + kKQ + s * kKQStage;
         bar_arrive_expect_tx(&kq_full[s], kKQStage);
-        tma_load_3d(kqb, &kq_full[s], &map_qkv, K_dim + hk * 128, y, 0);
-        tma_load_3d(kqb + 8192, &kq_full[s], &map_qkv, hk * 128, y, 0);
-        tma_load_3d(kqb + 16384, &kq_full[s], &map_qkv, K_dim + hk * 128 + 64, y, 0);
-        tma_load_3d(kqb + 24576, &kq_full[s], &map_qkv, hk * 128 + 64, y, 0);
+        tma_load_3d(kqb, &kq_full[s], map_qkv, K_dim + hk * 128, y, 0);
+        tma_load_3d(kqb + 8192, &kq_full[s], map_qkv, hk * 128, y, 0);
+        tma_load_3d(kqb + 16384, &kq_full[s], map_qkv, K_dim + hk * 128 + 64, y, 0);
+        tma_load_3d(kqb + 24576, &kq_full[s], map_qkv, hk * 128 + 64, y, 0);
         unsigned char* vb = smem + kV + s * kVStage;
         bar_arrive_expect_tx(&v_full[s], kVStage);
-        tma_load_3d(vb, &v_full[s], &map_qkv, 2 * K_dim + wl.h * 128, y, 0);
-        tma_load_3d(vb + 8192, &v_full[s], &map_qkv, 2 * K_dim + wl.h * 128 + 64, y, 0);
+        tma_load_3d(vb, &v_full[s], map_qkv, 2 * K_dim + wl.h * 128, y, 0);
+        tma_load_3d(vb + 8192, &v_full[s], map_qkv, 2 * K_dim + wl.h * 128 + 64, y, 0);
     };
     if (warp < 4 || warp >= 8) {
         // A prep group: the chunks of its parity. Thread i (by its TMEM lane)
         // holds row i of [K;Q] K^T: k k^T for i < 64, q k^T past it.
-        if (live) {
+        if (walking) {
             const int gq = warp < 4 ? 0 : 1;
             const u32 quad = static_cast<u32>(warp & 3);
             const int i128 = static_cast<int>(quad) * 32 + l;
@@ -353,7 +369,7 @@ __device__ __forceinline__ void gdn_chunked_body(
                         const int i = 2 * l + e;
                         const bool in = i < L;
                         const float* grow =
-                            p.gates + static_cast<long long>(row0 + ta + (in ? i : 0)) * 2 * p.V_h;
+                            p.gates + static_cast<long long>(ta + (in ? i : 0)) * 2 * p.V_h;
                         gv[e] = in ? grow[w.h] : 0.f;
                         bv[e] = in ? grow[p.V_h + w.h] : 0.f;
                     }
@@ -364,7 +380,11 @@ __device__ __forceinline__ void gdn_chunked_body(
                         const float up = __shfl_up_sync(0xffffffffu, run, off);
                         if (l >= off) run += up;
                     }
-                    G[2 * l] = (run - b2 + gv[0]) * 1.4426950408889634f;
+                    // The sum of the pairs before, from the lane that has it:
+                    // `run - b2` is rounded by the second row's decay, which
+                    // the first may not read.
+                    const float upto = __shfl_up_sync(0xffffffffu, run, 1);
+                    G[2 * l] = ((l > 0 ? upto : 0.f) + gv[0]) * 1.4426950408889634f;
                     G[2 * l + 1] = run * 1.4426950408889634f;
                     B[2 * l] = bv[0];
                     B[2 * l + 1] = bv[1];
@@ -634,7 +654,7 @@ __device__ __forceinline__ void gdn_chunked_body(
     } else {
         // The state group: thread v holds value column v of S^T and of
         // every product's output.
-        if (live) {
+        if (walking) {
             const int v = tid - 128;
             const u32 lane_base = (static_cast<u32>(warp - 4) * 32u) << 16;
             const u32 tb = tmem + lane_base;
@@ -644,7 +664,7 @@ __device__ __forceinline__ void gdn_chunked_body(
             Walk wl = w;
             bool lmore = true;
             if (v == 0) {
-                tma_prefetch(&map_qkv);
+                tma_prefetch(map_qkv);
                 load(wl, 0);
                 lmore = advance(p, lanes, wl);
                 if (lmore) load(wl, 1);
@@ -659,8 +679,8 @@ __device__ __forceinline__ void gdn_chunked_body(
                 const float* FD = G + 6 * CH;
                 const int ta = w.lane.t0 + w.j * CH;
                 const int L = min(CH, w.lane.t0 + w.lane.T - ta);
-                __nv_bfloat16* st =
-                    p.rows.atom<__nv_bfloat16>(p.rows.row(w.lane.rl), w.h, 128 * 128);
+                float* st =
+                    p.rows.atom<float>(p.rows.row(w.r), w.h, 128 * 128);
                 bar_wait(kv_done, (c & 1) ^ 1);
                 tc_fence_after();
                 if (v == 0 && c >= 1 && lmore) {
@@ -668,16 +688,12 @@ __device__ __forceinline__ void gdn_chunked_body(
                     if (lmore) load(wl, c + 1);
                 }
                 if (w.j == 0) {
-                    // The request's state, [key][value] in bf16, into S^T.
+                    // The request's state, [key][value], into S^T.
 #pragma unroll 1
                     for (int q = 0; q < 4; ++q) {
                         u32 x[32];
 #pragma unroll
-                        for (int i = 0; i < 32; ++i) {
-                            const unsigned short b = reinterpret_cast<const unsigned short*>(
-                                st)[(q * 32 + i) * 128 + v];
-                            x[i] = static_cast<u32>(b) << 16;
-                        }
+                        for (int i = 0; i < 32; ++i) x[i] = __float_as_uint(st[(q * 32 + i) * 128 + v]);
                         tmem_st32(tb + kColS + q * 32, x);
                     }
                     tmem_wait_st();
@@ -872,12 +888,12 @@ __device__ __forceinline__ void gdn_chunked_body(
                         fence_async_shared();
                         named_sync(5, 128);
                         if (v == 0) {
-                            tma_store_3d(&map_out, ob, w.h * 128, row0 + ta);
+                            tma_store_3d(map_out, ob, w.h * 128, p.first + ta);
                             tc5::bulk_commit();
                         }
                     } else if (p.out_bf16) {
                         unsigned short* orow = reinterpret_cast<unsigned short*>(p.out) +
-                                               static_cast<long long>(row0 + ta) * stride_row + w.h * 128 + v;
+                                               static_cast<long long>(ta) * stride_row + w.h * 128 + v;
 #pragma unroll
                         for (int t = 0; t < 32; ++t) {
                             if (t < L)
@@ -892,7 +908,7 @@ __device__ __forceinline__ void gdn_chunked_body(
                         }
                     } else {
                         float* orow =
-                            p.out + static_cast<long long>(row0 + ta) * stride_row + w.h * 128 + v;
+                            p.out + static_cast<long long>(ta) * stride_row + w.h * 128 + v;
 #pragma unroll
                         for (int t = 0; t < 32; ++t) {
                             if (t < L) orow[static_cast<long long>(t) * stride_row] = __uint_as_float(o0[t]);
@@ -911,18 +927,14 @@ __device__ __forceinline__ void gdn_chunked_body(
                     // The request's last chunk folded: its state back out.
                     bar_wait(kv_done, c & 1);
                     tc_fence_after();
-                    if (p.write_state && row_persists(p.write_state_mask, w.lane.rl)) {
+                    if (p.write_state && row_persists(p.write_state_mask, w.r)) {
 #pragma unroll 1
                         for (int q = 0; q < 4; ++q) {
                             u32 x[32];
                             tmem_ld32(tb + kColS + q * 32, x);
                             tmem_wait_ld();
 #pragma unroll
-                            for (int i = 0; i < 32; ++i) {
-                                const u32 bits = pack_bf16x2(__uint_as_float(x[i]), 0.f);
-                                reinterpret_cast<unsigned short*>(st)[(q * 32 + i) * 128 + v] =
-                                    static_cast<unsigned short>(bits & 0xffffu);
-                            }
+                            for (int i = 0; i < 32; ++i) st[(q * 32 + i) * 128 + v] = __uint_as_float(x[i]);
                         }
                     }
                 }
@@ -942,14 +954,14 @@ __device__ __forceinline__ void gdn_chunked_body(
 __global__ void __launch_bounds__(384, 1) gdn_chunked(
     const __grid_constant__ tc5::TmaMap map_qkv, const __grid_constant__ tc5::TmaMap map_out,
     const Params p) {
-    gdn_chunked_body(map_qkv, map_out, p);
+    windowed<&gdn_chunked_body>(p.win, &map_qkv, &map_out, p);
 }
 
 __global__ void __launch_bounds__(384, 1) pie_gdn_chunked_tc5(
     const __grid_constant__ tc5::TmaMap map_qkv, const __grid_constant__ tc5::TmaMap map_out,
     const float* __restrict__ gates, const StateRows rows, const u32* __restrict__ qo_indptr,
     const int* __restrict__ commit_len, const int* __restrict__ begin_at,
-    const u8* __restrict__ write_state_mask, float* __restrict__ out, const u32* __restrict__ win,
+    const u8* __restrict__ write_state_mask, float* __restrict__ out, FireWindow win,
     int lanes, int K_h, int V_h, int write_state, float q_scale, int out_bf16) {
     Params p{};
     p.gates = gates;
@@ -966,7 +978,7 @@ __global__ void __launch_bounds__(384, 1) pie_gdn_chunked_tc5(
     p.write_state = write_state;
     p.q_scale = q_scale;
     p.out_bf16 = out_bf16;
-    gdn_chunked_body(map_qkv, map_out, p);
+    windowed<&gdn_chunked_body>(p.win, &map_qkv, &map_out, p);
 }
 
 }  // namespace pie::ssm::sm100

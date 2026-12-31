@@ -23,7 +23,7 @@ static POOL_ADDR: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::ne
 /// direct `Shard -> Pool -> Shard` data plane).
 static RUNTIME_KV_BYTES_PROXIED: AtomicU64 = AtomicU64::new(0);
 
-/// Total KV (+ hybrid) bytes transferred directly on the `Shard -> Pool -> Shard`
+/// Total KV bytes transferred directly on the `Shard -> Pool -> Shard`
 /// data plane without traversing the Runtime process.
 static SHARD_DATA_PLANE_KV_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -43,7 +43,7 @@ pub fn record_runtime_kv_proxied(bytes: u64) {
     RUNTIME_KV_BYTES_PROXIED.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Records `bytes` of KV (+ hybrid) data transferred directly on the shard data plane.
+/// Records `bytes` of KV data transferred directly on the shard data plane.
 pub fn record_shard_data_plane_kv(bytes: u64) {
     SHARD_DATA_PLANE_KV_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
@@ -54,15 +54,24 @@ pub fn runtime_kv_bytes_proxied() -> u64 {
     RUNTIME_KV_BYTES_PROXIED.load(Ordering::Relaxed)
 }
 
-/// Returns total KV (+ hybrid) bytes transferred directly on the shard data plane.
+/// Returns total KV bytes transferred directly on the shard data plane.
 #[must_use]
 pub fn shard_data_plane_kv_bytes() -> u64 {
     SHARD_DATA_PLANE_KV_BYTES.load(Ordering::Relaxed)
 }
 
 /// The configuration's shortest suffix worth a helper's prefill. Unset,
-/// this worker's passes stay home.
+/// this worker's passes stay home; and so do those of a model whose
+/// sequences keep more than their pages, which is said once.
 pub fn configure(prefill_min_suffix_tokens: Option<usize>) {
+    let keeps = crate::model::registered().is_some_and(|model| model.rs_caps().has_state());
+    if prefill_min_suffix_tokens.is_some() && keeps {
+        tracing::warn!(
+            "`[offload] prefill_min_suffix_tokens` sends no pass away here: this model keeps a \
+             recurrent state or a window beside its kv pages, which no helper hands over, so \
+             every prompt is computed on this worker"
+        );
+    }
     PREFILL_MIN_SUFFIX_TOKENS.store(
         prefill_min_suffix_tokens.unwrap_or(usize::MAX),
         Ordering::Release,

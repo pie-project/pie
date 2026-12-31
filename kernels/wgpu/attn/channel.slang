@@ -21,6 +21,15 @@ struct Params {
 #if defined(PIE_MIX)
     uint row_span;
 #endif
+    // The first element of the window's in each plane, bound whole.
+    uint grid0;
+#if defined(PIE_MIX)
+    uint v0;
+    uint o0;
+#else
+    uint q0;
+    uint k0;
+#endif
 };
 
 #if defined(PIE_SCORES)
@@ -39,7 +48,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int i = int(group.x);
     int j = int(local.x);
     int dim = params.dim;
-    Clip g = clip_at(grid, int(group.y));
+    Clip g = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + int(group.y));
     int n = clip_voxels(g);
     int first = g.off - PIE_FIRE(base);
     bool held = n > 0 && first >= 0 && first + n <= PIE_FIRE(rows);
@@ -49,7 +58,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int other = i / dim * dim + j;
         for (int r = first; r < first + n; r++) {
             uint row = uint(r) * uint(params.channels);
-            score += bf16_at(q, row + uint(i)) * bf16_at(k, row + uint(other));
+            score += bf16_at(q, PIE_FIRE(q0) + row + uint(i)) * bf16_at(k, PIE_FIRE(k0) + row + uint(other));
         }
         score /= sqrt(float(n));
     }
@@ -81,7 +90,7 @@ PIE_PARAMS_FIRED(4, Params, params);
 float mixed(int clip, uint row, uint i) {
     uint dim = uint(params.dim);
     uint w = (uint(clip) * uint(params.channels) + i) * dim;
-    uint from = row + i / dim * dim;
+    uint from = PIE_FIRE(v0) + row + i / dim * dim;
     float sum = 0.0;
     for (uint j = 0u; j < dim; j++) {
         sum += weights[w + j] * bf16_at(v, from + j);
@@ -98,12 +107,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         return;
     }
     Clip g;
-    int clip = clip_of(grid, PIE_FIRE(clips), r + PIE_FIRE(base), g);
+    int clip = clip_from(grid, int(PIE_FIRE(grid0) / 4u), PIE_FIRE(clips), r + PIE_FIRE(base), g);
     if (clip < 0) {
         return;
     }
     uint row = uint(r) * uint(params.channels);
-    o[(row + i) >> 1] = pack_bf16(mixed(clip, row, i), mixed(clip, row, i + 1u));
+    o[(PIE_FIRE(o0) + row + i) >> 1] = pack_bf16(mixed(clip, row, i), mixed(clip, row, i + 1u));
 }
 
 #else

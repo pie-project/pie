@@ -1,3 +1,4 @@
+#include "prim/flat.slang"
 #include "prim/pair.slang"
 #include "prim/params.slang"
 
@@ -7,7 +8,9 @@
 // the up are planes of one shape walked flat (`PIE_GELU`: no up at all), an
 // odd tail half there. The activation: SwiGLU, GeGLU (tanh), clamped SwiGLU
 // (`PIE_CLAMP`), GPT-OSS's clamped SwiGLU with alpha and `up + 1`
-// (`PIE_GPTOSS`), SiTU's soft-capped gate and up (`PIE_SITU`).
+// (`PIE_GPTOSS`), SiTU's soft-capped gate and up (`PIE_SITU`). The planes are
+// bound whole: `<plane>_from` is the element of one its launch's rows start
+// at, a word's first where rows are packed, any where they are walked flat.
 
 float tanh_(float v) {
     float t = 1.0 - 2.0 / (exp(2.0 * abs(v)) + 1.0);
@@ -34,6 +37,8 @@ struct Params {
 #elif defined(PIE_CLAMP)
     float limit;
 #endif
+    uint packed_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -68,9 +73,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint row = gid.y * words;
-    uint g = packed[2u * row + i];
-    uint u = packed[2u * row + words + i];
-    y[row + i] = pack_bf16(
+    uint from = (PIE_FIRE(packed_from) >> 1) + 2u * row + i;
+    uint g = packed[from];
+    uint u = packed[from + words];
+    y[(PIE_FIRE(y_from) >> 1) + row + i] = pack_bf16(
         unit(bf16_to_f32(g & 0xffffu), bf16_to_f32(u & 0xffffu)),
         unit(bf16_to_f32(g >> 16), bf16_to_f32(u >> 16)));
 }
@@ -83,6 +89,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 struct Params {
     uint n;
+    uint x_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 #else
@@ -101,6 +109,9 @@ struct Params {
     float limit;
 #endif
     uint n;
+    uint gate_from;
+    uint up_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 #endif
@@ -131,19 +142,18 @@ float2 unit(float2 g, float2 u) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
-    uint i = 2u * gid.x;
-    if (i >= PIE_FIRE(n)) {
+    Duo d = duo_of(PIE_FLAT_LANE(gid), PIE_FIRE(y_from), PIE_FIRE(n));
+    if (!d.lo && !d.hi) {
         return;
     }
-    bool both = i + 1u < PIE_FIRE(n);
 #if defined(PIE_GELU)
-    float2 g = pair_at(x, i, both);
+    float2 g = duo_in(x, PIE_FIRE(x_from), d);
     float2 u = float2(0.0, 0.0);
 #else
-    float2 g = pair_at(gate, i, both);
-    float2 u = pair_at(up, i, both);
+    float2 g = duo_in(gate, PIE_FIRE(gate_from), d);
+    float2 u = duo_in(up, PIE_FIRE(up_from), d);
 #endif
-    pair_put(y, i, both, unit(g, u));
+    duo_put(y, PIE_FIRE(y_from), d, unit(g, u));
 }
 
 #endif

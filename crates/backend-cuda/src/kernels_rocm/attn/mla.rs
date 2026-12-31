@@ -75,6 +75,12 @@ impl Layer {
     }
 }
 
+/// Whether a query's rows, or the cache's, are of an element the reference
+/// walk alone reads.
+fn plain_rows(rows: Dtype, layer: &Layer, pool: &KvPool) -> bool {
+    rows != Dtype::Bf16 || (!layer.fp8 && pool.keys.dtype != Dtype::Bf16)
+}
+
 fn rope_per_head(op: &'static str, q_pe: Tensor, heads: i32) -> Result<i32, Error> {
     if heads <= 0 {
         return Err(refuse(op, "the stated head count is zero"));
@@ -180,6 +186,50 @@ pub fn latents_rope(
     )
 }
 
+/// `y[t, h] = x[t, h] · W_h` for the f32 rows no product here multiplies
+/// (`mla_absorb_plain`): `heads` matrices `w_stride` elements apart, input
+/// `i` and output `o` meeting at `i * steps.0 + o * steps.1`.
+#[allow(clippy::too_many_arguments)]
+fn absorb_plain(
+    ctx: &Ctx,
+    op: &'static str,
+    x: Tensor,
+    (w, w_dtype): (u64, Dtype),
+    heads: u32,
+    (inputs, outputs): (u32, u32),
+    steps: (u32, u32),
+    w_stride: u64,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const BLOCK: u32 = 256;
+    if x.rows == 0 {
+        return Ok(());
+    }
+    let entry = format!(
+        "::pie::attn::mla_absorb_plain<{}, {}>",
+        kv::element(op, x.dtype)?,
+        kv::element(op, w_dtype)?
+    );
+    ctx.fire(
+        op,
+        Fire::at(kernel("attn/mla.hip", &entry)).apply(
+            Launch::grid([x.rows, heads, outputs.div_ceil(BLOCK)], [BLOCK, 1, 1]).smem(inputs * 4),
+        ),
+        &[
+            x.arg(),
+            ArgValue::Ptr(w),
+            y.arg(),
+            stated(op, heads)?.arg(),
+            stated(op, inputs)?.arg(),
+            stated(op, outputs)?.arg(),
+            stated(op, steps.0)?.arg(),
+            stated(op, steps.1)?.arg(),
+            i64::try_from(w_stride).unwrap_or(i64::MAX).arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn absorb_q(
     ctx: &Ctx,
@@ -192,7 +242,19 @@ pub fn absorb_q(
     q_latent: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_q";
-    dtype_dispatch!(OP, q_nope.dtype, { Bf16 => () });
+    if q_nope.dtype != Dtype::Bf16 {
+        return absorb_plain(
+            ctx,
+            OP,
+            q_nope,
+            (kv_b.ptr, kv_b.dtype),
+            heads,
+            (nope_dim, kv_lora_rank),
+            (kv_lora_rank, 1),
+            u64::from(nope_dim + v_head_dim) * u64::from(kv_lora_rank),
+            q_latent,
+        );
+    }
     if q_nope.rows <= ctx.tuning().mla_absorb_q_until() {
         return absorb_native(
             ctx,
@@ -260,7 +322,20 @@ pub fn absorb_out(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_absorb_out";
-    dtype_dispatch!(OP, latent.dtype, { Bf16 => () });
+    if latent.dtype != Dtype::Bf16 {
+        let past = u64::from(nope_dim) * u64::from(kv_lora_rank) * kv_b.dtype.bits().div_ceil(8);
+        return absorb_plain(
+            ctx,
+            OP,
+            latent,
+            (kv_b.ptr.wrapping_add(past), kv_b.dtype),
+            heads,
+            (kv_lora_rank, v_head_dim),
+            (1, kv_lora_rank),
+            u64::from(nope_dim + v_head_dim) * u64::from(kv_lora_rank),
+            o,
+        );
+    }
     let t = ctx.tuning();
     if (t.mla_absorb_out_from()..=t.mla_absorb_out_until()).contains(&latent.rows) {
         return absorb_native(
@@ -445,7 +520,6 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_kv_append";
     let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, kv_c.data.dtype, { Bf16 => () });
     debug_assert_eq!(
         k_pe.rows, kv_c.data.rows,
         "the rope plane is appended beside the latent plane, one row each"
@@ -479,7 +553,9 @@ pub fn kv_append(
 /// and rope width, a wavefront per (query row, key stride).
 pub(crate) mod naive {
     use super::{ArgValue, Ctx, Error, Fire, Launch, refuse};
+    use crate::kernels_cuda::attn::kv::element;
     use crate::kernels_cuda::jit::{Arg, kernel};
+    use dtype::Dtype;
 
     /// The walk's block (`mla_naive::kBlock`).
     pub const NAIVE_BLOCK: u32 = 256;
@@ -534,6 +610,9 @@ pub(crate) mod naive {
         pub sm_scale: f32,
         pub causal: bool,
         pub top_k: i32,
+        /// The element of the query's rows, and of the cache's.
+        pub rows: Dtype,
+        pub cache: Dtype,
         /// Past 0, the last `window` positions through each row's own.
         pub window: i32,
     }
@@ -600,7 +679,11 @@ pub(crate) mod naive {
             op,
             Fire::at(kernel(
                 "attn/mla.hip",
-                "::pie::attn::mla_naive::mla_naive_paged_kernel",
+                &format!(
+                    "::pie::attn::mla_naive::mla_naive_paged_kernel<{}, {}>",
+                    element(op, shape.rows)?,
+                    element(op, shape.cache)?,
+                ),
             ))
             .apply(launch),
             &[
@@ -986,11 +1069,13 @@ fn dispatch_dense(
 ) -> Result<(), Error> {
     let window = window_of(op, window)?;
     let num_requests = kv::lanes_of(op, qo_indptr)?;
-    let matrix_core = latent::supported(layer.kv_lora_rank, layer.rope_dim);
+    // (the matrix-core walks read bf16 rows and a bf16 or fp8 cache)
+    let plain = plain_rows(q_nope.dtype, layer, pool);
+    let matrix_core = !plain && latent::supported(layer.kv_lora_rank, layer.rope_dim);
     // A windowed row reads a band of keys of its own: the gathered walk,
     // a block per token, takes it from its window's floor (at a 512 or a
     // 1024 latent).
-    if window > 0 && latent::gather_supported(layer.kv_lora_rank, layer.rope_dim) {
+    if !plain && window > 0 && latent::gather_supported(layer.kv_lora_rank, layer.rope_dim) {
         return latent::gather(
             ctx,
             op,
@@ -1074,6 +1159,8 @@ fn dispatch_dense(
             sm_scale,
             causal,
             top_k: 0,
+            rows: q_nope.dtype,
+            cache: pool.keys.dtype,
             window,
         },
     )
@@ -1094,7 +1181,6 @@ pub fn attention_decode(
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_decode";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
     let heads = count(OP, "the head count this attention states", heads)?;
     let rope = rope_per_head(OP, q_pe, heads)?;
     let layer = Layer::of(OP, pool, kv_lora_rank, rope)?;
@@ -1119,7 +1205,6 @@ pub fn attention_prefill(
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mla_prefill";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
     let heads = count(OP, "the head count this attention states", heads)?;
     let rope = rope_per_head(OP, q_pe, heads)?;
     let layer = Layer::of(OP, pool, kv_lora_rank, rope)?;
@@ -1144,7 +1229,6 @@ fn selected(
     o: &mut Tensor,
     lse: Option<&mut Tensor>,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, q.data.dtype, { Bf16 => () });
     debug_assert_eq!(selection.dtype, Dtype::I32, "the selection is i32 page ids");
     let heads = count(op, "the head count this attention states", heads)?;
     let rope = rope_per_head(op, q_pe, heads)?;
@@ -1164,7 +1248,9 @@ fn selected(
     let num_requests = kv::lanes_of(op, q.indptr)?;
     let top_k = stated(op, selection.width)?;
     let lse = lse_plane(op, lse, o.rows, heads)?;
-    if latent::gather_supported(layer.kv_lora_rank, layer.rope_dim) {
+    if !plain_rows(q.data.dtype, &layer, pool)
+        && latent::gather_supported(layer.kv_lora_rank, layer.rope_dim)
+    {
         return latent::gather(
             ctx,
             op,
@@ -1226,6 +1312,8 @@ fn selected(
             sm_scale,
             causal,
             top_k,
+            rows: q.data.dtype,
+            cache: pool.keys.dtype,
             window: 0,
         },
     )

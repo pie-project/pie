@@ -1,0 +1,46 @@
+# How a picture in a chat is read, as a release's processor reads it: a
+# program's `meta.picture`, its figures in pixels of the picture's own.
+#
+#   frame     the size a still is read at:
+#             `{"smart": {"factor", "min_pixels", "max_pixels"}}` (each side
+#             to the nearest multiple of `factor`, the area scaled within the
+#             bounds; `"raised": "cut"` or `"nearest"`, a side under `factor`
+#             first brought up to it, the other cut to a pixel or rounded),
+#             `{"ceil": {"factor", "min_pixels", "max_pixels"}}` (each side up
+#             to a multiple; `"padded": True`, the still at the top left of
+#             black, not stretched),
+#             `{"budget": {"factor", "max_pixels"}}` (scaled to fill it, each
+#             side down to a multiple), `{"nearest": {"factor",
+#             "max_blocks"}}` (the grid of blocks nearest its aspect),
+#             `{"longest": {"factor", "side"}}` (its longer side within
+#             `side`, each then up to a multiple), `{"past": {"factor"}}`
+#             (at the top left of black, the blocks that cover its height and
+#             one more than lie within its width) or `{"fixed": {"height",
+#             "width"}}` (stretched to it; `"around": [r, g, b]`, fit within
+#             it, centered on that colour)
+#   filter    what it is resampled by
+#   span      the tokens before its rows (its own height and width at `{h}` and
+#             `{w}`), the rows' own, and those after
+#   closed    the tokens a row of its blocks and its last row are closed by,
+#             where the program leaves a row for them
+#   ground    what one that shows through is set over: `{"plain": [r, g, b]}`,
+#             white where unstated, `{"checkers": {"greys", "side"}}` (blent
+#             to the `nearest` byte or down, before it is resized or once
+#             `resized`), or `None`, its colours as they are
+#   class     the side of a blank still read beside it for a class row
+#   tiles     a page cut on the grid of `least` to `most` squares of `side`
+#             nearest its aspect, at most `per_side` along one, where it is
+#             over `from`: stretched to the grid, or, `fitted`, on the grid it
+#             fills best, its aspect kept; `spread`, a wider budget; `spelling`
+#             says how their runs are written: `{"cells": {"around"}}`,
+#             `"mosaic"` or `{"separated": {"open", "across", "down"}}`
+#   crops     beside the whole, at most `most` squares of `side` overlapping
+#             by `margin` patches of `patch`; `opens`, one written first
+#             takes the conversation's opening as its run's first row
+
+# Qwen3-VL's, 3.5's, 3.6's, 3.8's and 4's: 16-pixel patches in 2x2 blocks.
+QWEN3_PICTURE = {
+    "frame": {"smart": {"factor": 32, "min_pixels": 65536, "max_pixels": 16777216}},
+    "filter": "bicubic",
+    "span": ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
+}

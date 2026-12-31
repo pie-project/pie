@@ -6,9 +6,9 @@
 // its run is spelled with, are the driver's. The handle crosses again beside
 // the tokens at its run's offset (`fwd.media(0, [[offset, img]])`).
 
-import * as _blob from 'pie:inferlet/blob@0.3.0';
-import * as _media from 'pie:inferlet/media@0.3.0';
-import type * as _frames from 'pie:inferlet/frames@0.3.0';
+import * as _blob from 'pie:inferlet/blob@0.7.0';
+import * as _media from 'pie:inferlet/media@0.7.0';
+import type * as _frames from 'pie:inferlet/frames@0.7.0';
 
 export class MediaError extends Error {
   constructor(message: string) {

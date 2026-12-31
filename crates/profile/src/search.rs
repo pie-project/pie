@@ -1,4 +1,4 @@
-//! The end-to-end search `pie tune` runs on every backend: decisions a
+//! The end-to-end search `pie-tune` runs on every backend: decisions a
 //! kernel bench cannot price are tried on served models, one at a time.
 
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ pub const LANES: [usize; 3] = [1, 4, 8];
 /// Tuned decisions as `(decision id, TOML value)`.
 pub type Entries = Vec<(String, String)>;
 
-/// The fires `pie tune` times at each rung width beside the one before
+/// The fires `pie-tune` times at each rung width beside the one before
 /// them, which compiles or records: the median is kept.
 pub const FIRE_REPS: usize = 3;
 
@@ -84,7 +84,7 @@ pub struct Serving {
 
 /// How much each measure of a serving counts in the time a candidate is
 /// judged by: the prompt, then the 1-, 4- and 8-lane decode steps. Which mix
-/// matters is the operator's (`pie tune --mix`): a chat server lives on
+/// matters is the operator's (`pie-tune --mix`): a chat server lives on
 /// one-lane steps, a batch service on its widest; equal weights where none
 /// is stated.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,7 +317,7 @@ pub fn knobs(base: &Profile, skip: &[&str], refusable: &str) -> Vec<Knob> {
     out
 }
 
-/// The complete profile `pie tune` writes: `base` with the tuned
+/// The complete profile `pie-tune` writes: `base` with the tuned
 /// decisions replaced, its target `device`, and a provenance that says how
 /// it was made. The file assumes what `base` does, and each `assume` fact
 /// this device has that `base` leaves open. Read back strictly and resolved

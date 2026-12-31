@@ -8,7 +8,7 @@ use checkpoint::executor::Execution;
 use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile, compile_streaming};
-use checkpoint::types::{DType, Encoding};
+use checkpoint::types::{Axis, DType, Encoding, QuantScheme, QuantSpec};
 
 fn code(row: usize, col: usize) -> u8 {
     // every e4m3 code but the two NaNs, spread over the plane
@@ -273,4 +273,62 @@ fn an_fp8_bank_reads_each_plane_under_its_own_factors() {
         })
         .collect();
     assert_eq!(sink.tensors["w"], want);
+}
+
+/// An MXFP8 bank of two planes, one exponent a row over 32 columns, lands as
+/// the values it holds do, read out to bf16 or quantized again.
+#[test]
+fn an_mxfp8_bank_reads_each_row_under_its_own_exponents() {
+    let (rows, cols) = (64usize, 256usize);
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let mut writer = crate::release::Release::create(dir.path().join("model.safetensors"))
+        .expect("the release opens");
+    let exponents: Vec<u8> = (0..2 * rows)
+        .flat_map(|row| (0..cols / 32).map(move |block| exponent(row, block)))
+        .collect();
+    let cells = || (0..2 * rows).flat_map(|row| (0..cols).map(move |col| (row, col)));
+    let codes: Vec<u8> = cells().map(|(row, col)| code(row, col)).collect();
+    let values: Vec<u8> = cells()
+        .flat_map(|(row, col)| {
+            let raise = 2f32.powi(i32::from(exponent(row, col / 32)) - 127);
+            half::bf16::from_f32(fp8_e4m3_to_f32(code(row, col)) * raise).to_le_bytes()
+        })
+        .collect();
+    let bank = |last: usize| vec![2, rows as u64, last as u64];
+    for (name, last, leaf, bytes) in [
+        ("w.scale", cols / 32, ztensor::Leaf::E8M0, &exponents),
+        ("w.values", cols, ztensor::Leaf::BF16, &values),
+        ("w.weight", cols, ztensor::Leaf::E4M3, &codes),
+    ] {
+        writer.add(name, bank(last), leaf, bytes).expect("it lands");
+    }
+    writer.finish().expect("the release is written");
+    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
+    let u4g64 = Encoding::Quant(QuantSpec {
+        scheme: QuantScheme::MlxAffineU4,
+        logical_dtype: DType::Bf16,
+        bits_per_element: 4,
+        group_size: 64,
+        channel_axis: Some(Axis(2)),
+    });
+    let landed = |name: &str, encoding: &Encoding| {
+        let mut contract = contract(&PLANES[0], encoding.clone());
+        contract.tensors[0].expr = Expr::src(name).cast(encoding.clone());
+        contract.tensors[0].shape = Some(vec![2, rows as i64, cols as i64]);
+        let target = StorageTarget {
+            tile_map_mask: CONVERT_TILE_MAP_MASK,
+            ..StorageTarget::default()
+        };
+        let plan = compile_streaming(&metadata, &contract, target).expect("the read compiles");
+        let mut sink = MemorySink::default();
+        Execution::new(&plan, dir.path())
+            .streaming()
+            .sink(&mut sink)
+            .run()
+            .expect("the read runs on the host");
+        sink.tensors.remove("w").expect("the bank lands")
+    };
+    let bf16 = Encoding::Raw(DType::Bf16);
+    assert_eq!(landed("w.weight", &bf16), values);
+    assert_eq!(landed("w.weight", &u4g64), landed("w.values", &u4g64));
 }

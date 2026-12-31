@@ -84,11 +84,11 @@ fn a_split_row_reduces_each_projection_once() {
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
     let split = crate::testing::deployment(
-        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash,dtype=e4m3g128a8,experts_dtype=mxfp4a8)-bf16-mxfp4-kv-bf16-tp8@experts=mxfp4",
     )
     .trace(Platform::Cuda);
     let whole = crate::testing::deployment(
-        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash,dtype=e4m3g128a8,experts_dtype=mxfp4a8)-bf16-mxfp4-kv-bf16@experts=mxfp4",
     )
     .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
@@ -319,7 +319,7 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
     use crate::project::{MeshPlan, project_all_stages};
     use poem_ir::{Split, Trace};
     let deployment = crate::testing::deployment(
-        "deepseek4(size=v4p1_flash)-dspark-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+        "deepseek4(size=v4p1_flash)-dspark-u4g64-mxfp4-kv-bf16@experts=mxfp4,layers.*.engram.table=mxfp8",
     );
     let mut whole = deployment.trace(poem_ir::Platform::Metal);
     for param in &mut whole.params {

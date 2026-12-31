@@ -9,6 +9,7 @@ use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
+use crate::kernels_slang::gather::rows::Laid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -21,6 +22,9 @@ pub enum Role {
     KdaF,
 
     KdaB,
+
+    /// A Mamba-2 row's step sizes, one a head.
+    Steps,
 
     /// A gated delta product's row gates (f32, each value head's log-decay,
     /// then its updates' betas): its rows read no gate prep.
@@ -112,7 +116,37 @@ pub struct Reservation<B: GpuApi> {
     lanes: u32,
 }
 
+impl Layout {
+    /// The bytes of the planes for `rows` extended rows and of the work plane
+    /// for `lanes` lanes: what a load reserves of them ([`Reservation::lay`]).
+    #[must_use]
+    pub fn reserved(&self, rows: u32, lanes: u32) -> [u64; 2] {
+        let (_, _, planes) = self.pack(rows);
+        let work = (u64::from(lanes.max(1)) * self.work_elems * 4)
+            .max(4)
+            .next_multiple_of(256);
+        [planes, work]
+    }
+
+    /// The rows and lanes a load whose top is `top` rows reserves for: the
+    /// rows its fires extend, and the lanes, of `max_lanes`, one committed
+    /// dispatch of `groups` workgroups fills the device with.
+    #[must_use]
+    pub fn at_top(&self, top: u32, max_lanes: u32, groups: u32) -> (u32, u32) {
+        let fills = groups
+            .div_ceil(self.work_heads.max(1))
+            .clamp(1, top.min(max_lanes).max(1));
+        (top.saturating_mul(2), fills)
+    }
+}
+
 impl<B: GpuApi> Reservation<B> {
+    /// The extended rows laid: a fire's own and those it replays, together.
+    #[must_use]
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
     /// The planes for `rows` extended rows, packed by their lives, and the
     /// work plane for `lanes` lanes, each within `binding` bytes.
     pub fn lay(
@@ -122,10 +156,7 @@ impl<B: GpuApi> Reservation<B> {
         lanes: u32,
         binding: u64,
     ) -> Result<Reservation<B>> {
-        let (_, _, planes) = layout.pack(rows);
-        let work = (u64::from(lanes.max(1)) * layout.work_elems * 4)
-            .max(4)
-            .next_multiple_of(256);
+        let [planes, work] = layout.reserved(rows, lanes);
         for (what, need) in [
             (
                 "bytes of the recurrent planes for the top rung's rows",
@@ -304,14 +335,13 @@ impl Layout {
         // (`poem_compiler::rs::buffered_convs`), the one the recipe's rs rows
         // read, not a walk of this shell's own. A conv feeding a recurrence
         // and a conv no recurrence reads (Qwen4's PLE conv, `Feeds::Alone`)
-        // alike buffer their input and replay it at a fold. This shell
-        // replays no Mamba-2 layer, so a Mamba-2 conv commits with it and
-        // keeps no plane.
-        for conv in poem_compiler::rs::buffered_convs(trace, false) {
+        // alike buffer their input and replay it at a fold.
+        for conv in poem_compiler::rs::buffered_convs(trace) {
             let cache = cache_of(trace, conv.state)?;
             plane(&mut layout, cache, Role::ConvX, conv.x, conv.node, None)?;
             region(&mut layout, cache, "conv", conv.y, conv.node)?;
         }
+        let replayed = poem_compiler::rs::replayed(trace);
         for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
                 Operation::Ssm(Ssm::GatedDelta {
@@ -325,7 +355,7 @@ impl Layout {
                     householder,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let n = *householder;
                     let cache = cache_of(trace, *state)?;
                     gates_cache.insert(gates.0, cache);
@@ -381,7 +411,7 @@ impl Layout {
                     head_dim,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, at, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, at, None)?;
@@ -412,6 +442,27 @@ impl Layout {
                     if elems > layout.work_elems {
                         layout.work_elems = elems;
                         layout.work_heads = *heads;
+                    }
+                }
+                Operation::Ssm(Ssm::Mamba2 {
+                    xbc,
+                    dt,
+                    state,
+                    groups,
+                    state_dim,
+                    ..
+                }) if replayed.contains(&at) => {
+                    let cache = cache_of(trace, *state)?;
+                    plane(&mut layout, cache, Role::Steps, *dt, at, None)?;
+                    // The prompt arm's rows keep their `x | B` too (the
+                    // recipe lays it): this shell's decode step has no
+                    // carried form, replays its rows extended, and leaves
+                    // the plane unread.
+                    if !poem_compiler::regime::is_step_arm(trace, node) {
+                        let (width, dtype, _) = row_of(trace, *xbc)?;
+                        let xb = width.saturating_sub(groups * state_dim);
+                        let fixed = Some((xb, dtype));
+                        plane(&mut layout, cache, Role::Keys, *xbc, at, fixed)?;
                     }
                 }
                 Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
@@ -446,12 +497,10 @@ impl Layout {
             let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
                 continue;
             };
-            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
-                what: format!(
-                    "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    m.gates.0
-                ),
-            })?;
+            // (gates no replayed scan reads are formed and never buffered)
+            let Some(&cache) = gates_cache.get(&m.gates.0) else {
+                continue;
+            };
             plane(&mut layout, cache, Role::Ba, m.ba, at, None)?;
             region(&mut layout, cache, "gates", m.gates, at)?;
         }
@@ -460,6 +509,7 @@ impl Layout {
             let read: &[ValueId] = match &node.op {
                 Operation::Ssm(Ssm::GatedDelta { qkv, gates, .. }) => &[*qkv, *gates],
                 Operation::Ssm(Ssm::Kda { mixed, .. }) => &[*mixed],
+                Operation::Ssm(Ssm::Mamba2 { xbc, .. }) => &[*xbc],
                 _ => &[],
             };
             for value in read {
@@ -558,8 +608,9 @@ pub struct Seat {
     /// The most runs a recurrent copy of the fire moves
     /// ([`crate::kernels_slang::gather::rows::copy_runs`]): every lane's rows over
     /// the most pages its rung's rows span, twice, and a run of its own
-    /// each. The rung's, so every fire of a body copies alike.
-    pub run_most: usize,
+    /// each. The rung's, so every fire of a body copies alike; a fire no
+    /// other replays lays its own runs' tables alone.
+    pub laid: Laid,
 
     pub ext: RefCell<HashMap<u32, Tensor>>,
 
@@ -698,6 +749,7 @@ impl Seat {
         fold_lanes: Vec<u32>,
         max_lanes: u32,
         rung_rows: u32,
+        records: bool,
     ) -> Result<Seat> {
         // The planes lie where the load's reservation lays them for the top
         // rung's rows, bound at their room: one view whatever the fire.
@@ -714,7 +766,7 @@ impl Seat {
         let (plane_at, region_at, _) = layout.pack(room_rows);
         let take = |offset: u64, row_bytes: u64, width: u32, dtype: Dtype| -> Result<Tensor> {
             Ok(Tensor::new(
-                handles.bind(buffer, offset, (rows * row_bytes).max(4))?,
+                handles.bind(buffer, offset, (rows * row_bytes).next_multiple_of(4))?,
                 rows_ext.max(1),
                 width,
                 dtype,
@@ -745,7 +797,12 @@ impl Seat {
             u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
             Dtype::F32,
         );
-        let run_most = run_most(rung_rows, buffers.page_tokens, max_lanes);
+        let most = run_most(rung_rows, buffers.page_tokens, max_lanes);
+        let laid = if records {
+            Laid::Most(most)
+        } else {
+            Laid::Own(most)
+        };
         Ok(Seat {
             lanes,
             carried,
@@ -764,7 +821,7 @@ impl Seat {
             ext_out,
             work,
             rows_ext,
-            run_most,
+            laid,
             ext: RefCell::new(HashMap::new()),
             folds,
             fold_lanes,
@@ -831,20 +888,20 @@ impl Seat {
             ),
         })?;
         let (at, row) = (self.plane_at[plane], self.layout.planes[plane].row_bytes);
-        let words = |bytes: u64| {
-            u32::try_from(bytes / 4)
+        let of = |bytes: u64, unit: u64| {
+            u32::try_from(bytes / unit)
                 .ok()
-                .filter(|_| bytes.is_multiple_of(4))
+                .filter(|_| bytes.is_multiple_of(unit))
                 .ok_or_else(|| Fault::Unbound {
                     what: format!(
                         "the {role:?} plane of state cache row {cache} at byte {at}, {row} bytes \
-                         a token: a kernel reads its rows in whole words"
+                         a token: a kernel reads its rows in 16-bit values from a whole word"
                     ),
                 })
         };
         Ok(crate::kernels_slang::ssm::CarryPlane {
-            at: words(at)?,
-            row: words(row)?,
+            at: of(at, 4)?,
+            halves: of(row, 2)?,
         })
     }
 
@@ -898,9 +955,9 @@ impl Seat {
 
 /// The snapshot rows one lane lands in a fire (`Lane::rs_snapshots`):
 /// [`crate::kernels_slang::ssm::RS_SNAPSHOTS`] where the trace holds state rows and
-/// every op that reads one is a causal conv, a gated delta or a KDA scan,
-/// whose chunked and committed arms land them; else none, and the runtime
-/// cuts a pass at each.
+/// every op that reads one is a causal conv or a recurrence's scan, whose
+/// chunked and committed arms land them; else none, and the runtime cuts a
+/// pass at each.
 #[must_use]
 pub fn snapshots(trace: &poem_ir::Trace) -> u32 {
     use poem_ir::{Def, Operands, Operation, Ssm};
@@ -928,6 +985,7 @@ pub fn snapshots(trace: &poem_ir::Trace) -> u32 {
                     ..
                 } | Ssm::GatedDelta { .. }
                     | Ssm::Kda { .. }
+                    | Ssm::Mamba2 { .. }
             )
         )
     });

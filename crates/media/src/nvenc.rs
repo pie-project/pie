@@ -396,7 +396,7 @@ fn load() -> Result<&'static Api, String> {
         // library's initialisers, which is the documented way to reach NVENC.
         let lib = unsafe { Library::new(SONAME) }.map_err(|e| {
             format!(
-                "mp4-h264 needs the NVIDIA encoder: could not load {SONAME} ({e}). \
+                "mp4 (H.264) needs the NVIDIA encoder: could not load {SONAME} ({e}). \
                  It ships with the driver; a container needs the `video` driver \
                  capability for it to be visible."
             )
@@ -606,10 +606,12 @@ fn open_session(
 ) -> Result<(std::sync::Arc<cudarc::driver::CudaContext>, Session), Unopened> {
     let api = load().map_err(Unopened::NoEncoder)?;
     let ctx = cudarc::driver::CudaContext::new(device).map_err(|e| {
-        Unopened::Failed(format!("mp4-h264: no CUDA context on device {device}: {e}"))
+        Unopened::Failed(format!(
+            "mp4 (H.264): no CUDA context on device {device}: {e}"
+        ))
     })?;
     ctx.bind_to_thread()
-        .map_err(|e| Unopened::Failed(format!("mp4-h264: could not bind CUDA context: {e}")))?;
+        .map_err(|e| Unopened::Failed(format!("mp4 (H.264): could not bind CUDA context: {e}")))?;
 
     let open = api
         .list
@@ -654,7 +656,7 @@ pub fn h264_bounds(device: usize) -> Result<Encodes, String> {
     static ANSWERED: std::sync::Mutex<Vec<(usize, Encodes)>> = std::sync::Mutex::new(Vec::new());
     let mut answered = ANSWERED
         .lock()
-        .map_err(|_| "mp4-h264: the bounds' lock is poisoned")?;
+        .map_err(|_| "mp4 (H.264): the bounds' lock is poisoned")?;
     if let Some((_, encodes)) = answered.iter().find(|(d, _)| *d == device) {
         return Ok(encodes.clone());
     }
@@ -689,13 +691,13 @@ pub fn encode_h264(
         ));
     }
     if count == 0 {
-        return Err("mp4-h264: nothing to encode".to_string());
+        return Err("mp4 (H.264): nothing to encode".to_string());
     }
     let (w, h, n) = (width as usize, height as usize, count as usize);
     let frame_bytes = w * h * 3;
     if rgb.len() != frame_bytes * n {
         return Err(format!(
-            "mp4-h264: {} bytes for {n} frames of {width}x{height} (expected {})",
+            "mp4 (H.264): {} bytes for {n} frames of {width}x{height} (expected {})",
             rgb.len(),
             frame_bytes * n
         ));
@@ -707,7 +709,7 @@ pub fn encode_h264(
     if !bounds.admits((width, height)) {
         let ((w0, h0), (w1, h1)) = (bounds.min, bounds.max);
         return Err(format!(
-            "mp4-h264: this card's NVENC encodes H.264 frames of {w0}x{h0} to {w1}x{h1}, \
+            "mp4 (H.264): this card's NVENC encodes H.264 frames of {w0}x{h0} to {w1}x{h1}, \
              and this handle is {width}x{height}; encode `y4m` or a still instead"
         ));
     }
@@ -865,7 +867,7 @@ pub fn encode_h264(
     for frame in 0..n {
         if queued.len() == depth {
             return Err(format!(
-                "mp4-h264: the encoder is holding {depth} pictures without \
+                "mp4 (H.264): the encoder is holding {depth} pictures without \
                  returning one — picture reordering should be off"
             ));
         }
@@ -946,7 +948,7 @@ pub fn encode_h264(
 
     if pictures.len() != n {
         return Err(format!(
-            "mp4-h264: submitted {n} frames and got {} coded pictures back",
+            "mp4 (H.264): submitted {n} frames and got {} coded pictures back",
             pictures.len()
         ));
     }

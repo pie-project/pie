@@ -77,12 +77,15 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
         (
             "hunyuan3_image(size=80b_a13b)-bf16-kv-bf16",
             &[
-                (&[("reading", "text")], (true, true, &["hidden", "logits"])),
+                (&[("reading", "text")], (true, true, &["logits"])),
                 (
-                    &[("reading", "denoise")],
-                    (true, true, &["hidden", "logits"]),
+                    &[("reading", "denoise"), ("stream", "timestep")],
+                    (true, true, &[]),
                 ),
-                (&[("reading", "image.out")], (false, false, &["pixels"])),
+                (
+                    &[("reading", "denoise"), ("stream", "latents")],
+                    (true, true, &["velocity"]),
+                ),
             ],
         ),
     ];
@@ -101,4 +104,56 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             );
         }
     }
+}
+
+/// A codec's set, which reads its windows alone, outlives any context, beside
+/// a body or served by itself: it takes no page, and its window is one however
+/// short a context is stated. A text is held to its context, though its every
+/// layer slides.
+#[test]
+fn a_reading_of_windows_alone_outlives_the_context() {
+    use poem::star::{Knobs, Program, Source};
+    let read = |body: &str, codec: &str| {
+        let program = format!(
+            r#"def layer(window):
+    s = struct(kv = state([tokens, 2, 2, 32], dtype.bf16))
+    def forward(s, x):
+        k, v = s.kv.append(x, x)
+        return ops.attention(x, k, v, 32, 0.18, window = window)
+    return module(s, forward)
+
+def forward(s, inputs):
+    switch("reading", ["body", "codec"])
+    of = lambda name: inputs.on(fact.switch("reading", name))
+    codec = s.embed(of("codec").positions())
+    for layer in {codec}:
+        codec = layer(codec)
+    output("y", merge([s.body(s.embed(of("body").tokens())), codec]))
+
+def model():
+    s = struct(embed = embed(16, 64, dtype.bf16), body = layer({body}), codec = layer(40))
+    return program(s, forward)
+"#
+        );
+        let trace = Program::open(&Source::files([("m.poem", program)]).unwrap(), "m.poem")
+            .and_then(|p| p.trace("m", poem_ir::Platform::Cuda, &Knobs::default()))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let budgets = Budgets::of(Budget::new(4, 64));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let mut classes = poem_exec::feeds::lane_classes(&trace, &compiled, &[]);
+        poem_exec::feeds::pageless(&mut classes, &trace, &compiled, false);
+        let pageless = ["body", "codec"].map(|reading| {
+            let request = poem_ir::Request::new(1, false).switched("reading", reading);
+            let word = trace.facts.word(&request);
+            let class = classes.classes.iter().find(|c| c.words.contains(&word));
+            class.expect("its class").pageless
+        });
+        let window = poem_exec::store::kv::sliding(&trace).expect("its widest");
+        assert_eq!(window.tokens, 40);
+        (window.outlives, pageless)
+    };
+    for body in ["None", "24"] {
+        assert_eq!(read(body, "[s.codec]"), (true, [false, true]));
+    }
+    assert_eq!(read("None", "[s.body, s.codec]"), (false, [false, false]));
 }

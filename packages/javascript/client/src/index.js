@@ -444,7 +444,9 @@ export class PieClient {
                 this.ws = this.identity != null && this.Socket !== globalThis.WebSocket
                     ? new this.Socket(this.serverUri, { headers: { 'x-pie-identity': this.identity } })
                     : new this.Socket(this.serverUri);
-                this.ws.binaryType = 'blob';
+                // Read where they arrive: a Blob is read later, and a browser
+                // may finish a later message's before an earlier one's.
+                this.ws.binaryType = 'arraybuffer';
 
                 this.ws.onopen = () => {
                     this._listen();
@@ -474,11 +476,10 @@ export class PieClient {
     /** @private */
     async _listen() {
         this.ws.onmessage = async (event) => {
-            if (!(event.data instanceof Blob)) return;
+            if (!(event.data instanceof ArrayBuffer)) return;
             let message;
             try {
-                const arrayBuffer = await event.data.arrayBuffer();
-                message = msgpack.decode(new Uint8Array(arrayBuffer));
+                message = msgpack.decode(new Uint8Array(event.data));
             } catch (e) {
                 console.error("[PieClient] Failed to decode messagepack:", e);
                 return;

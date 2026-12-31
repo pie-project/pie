@@ -111,10 +111,10 @@ def _pat_pool_compress(biased, stated):
                 p.rows("s_kv", W),
                 p.rows("s_score", W),
                 pages,
-                p.rows("s_page", 1),
-                p.rows("s_off", 1),
                 p.u32("head_dim"),
                 p.u32("ratio"),
+                p.rows("s_page", 1),
+                p.rows("s_off", 1),
             )
         ape = p.weight("ape", [W, W]) if biased else None
         gathered = ops.attn.pool_gather(
@@ -128,7 +128,7 @@ def _pat_pool_compress(biased, stated):
         )
         p.name("rotated", rotated)
         ops.attn.pool_kv_append(
-            rotated, bpos, breq, p.cache("pool"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32)
+            rotated, bpos, breq, p.cache("pool"), p.u32("ratio"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32)
         )
     return trace
 

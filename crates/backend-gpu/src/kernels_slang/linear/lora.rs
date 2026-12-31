@@ -7,7 +7,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Tier, dtype_dispatch, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const LORA: &str = "linear/lora.slang";
 
@@ -15,22 +15,24 @@ const LORA: &str = "linear/lora.slang";
 const GROUP: u32 = 256;
 
 /// The largest rank the shader stages.
-const MAX_RANK: u32 = 128;
+const MAX_RANK: u32 = 256;
 
 /// `y += up(down(x))` per row, `routes` naming each row's adapter in the
-/// bank (negative: none). At `Tier::Subgroup` (SPIR-V) subgroups fold the
-/// down projection; the baseline folds through workgroup memory and lands
-/// column pairs, so it refuses an odd output width.
+/// bank (negative: none), from the window's first element of each. At
+/// `Tier::Subgroup` (SPIR-V) subgroups fold the down projection; the baseline
+/// folds through workgroup memory and lands column pairs, so it refuses an
+/// odd output width.
 pub fn correct(
     ctx: &Ctx<'_>,
     tier: Tier,
-    x: Tensor,
+    x: impl Into<Placed>,
     bank_a: Tensor,
     bank_b: Tensor,
-    routes: Tensor,
-    y: Tensor,
+    routes: impl Into<Placed>,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.lora_correct";
+    let [x, routes, y]: [Placed; 3] = [x.into(), routes.into(), y.into()];
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "linear_lora_correct_bf16" });
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` walks i32 adapter ids");
     debug_assert_eq!(y.rows, x.rows, "a correction lands one row per input row");
@@ -103,6 +105,9 @@ pub fn correct(
             stated(OP, out_width)?.arg(),
             stated(OP, rank)?.arg(),
             1.0f32.arg(),
+            x.at.arg(),
+            routes.at.arg(),
+            y.at.arg(),
         ],
     )
 }

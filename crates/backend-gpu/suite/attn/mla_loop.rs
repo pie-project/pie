@@ -149,6 +149,8 @@ def model():
         top_k = 2,
         moe_inter = 128,
         shared_inter = 128,
+        vision = False,
+        audio = False,
     )
 "#;
 

@@ -167,29 +167,30 @@ impl Shell {
     /// before it left): the most patches its rows bind (a lane's patches are
     /// at most its token rows), as clips ([`Shell::clips_of`]), at its
     /// input's width, so the body recorded carries any fire's (a voxel axis
-    /// is not bucketed: a body's grids are its fire's). `None` where its
-    /// class reads none, the load seats no voxel axis or no room is left.
+    /// is not bucketed: a body's grids are its fire's). One that makes its
+    /// voxel rows of its tokens feeds none, and states the clips they lie in
+    /// all the same, as its fires do. `None` where its class reads no clip,
+    /// the load seats no voxel axis or no room is left.
     pub(super) fn synthetic_voxels(
         &self,
         class: usize,
         rows: u32,
         room: &mut (u32, u32),
     ) -> Option<SyntheticVoxels> {
-        let inputs = self.voxel_inputs_of(class);
-        if inputs.is_empty() {
-            return None;
-        }
         let (most, _) = self.seat_patches(class)?;
         let patches = most.min(rows).min(room.0);
         let (clips, voxels) = self.clips_of(class, patches, room.1)?;
         room.0 -= patches;
         room.1 -= u32::try_from(clips.len()).unwrap_or(room.1);
-        let payloads = (inputs.iter())
+        let mut payloads = (self.voxel_inputs_of(class).iter())
             .map(|input| {
                 let bytes = usize::try_from(u64::from(voxels) * input.row_bytes()).ok()?;
                 Some((input.id, vec![0u8; bytes]))
             })
             .collect::<Option<Vec<_>>>()?;
+        if payloads.is_empty() {
+            payloads.push((0, Vec::new()));
+        }
         Some(SyntheticVoxels { clips, payloads })
     }
 
@@ -278,10 +279,19 @@ impl Shell {
         });
         let block =
             (self.voxel_blocks).of(class, || voxel_block(&self.trace, makers, &runs, plane));
+        let frames = (self.voxel_blocks).frames(class, || {
+            let laid: [u32; 3] = std::array::from_fn(|axis| lcm(block[axis], patch[axis]));
+            let rules = crate::voxels::ClipRules::of(&self.trace, makers, &runs);
+            crate::voxels::Frames {
+                longer: rules.longer(laid),
+                least: rules.least_frames(),
+            }
+        });
         let lay = |clips| {
-            lay_clips(block, patch, patches, clips).or_else(|| {
-                (crate::voxels::ClipRules::of(&self.trace, makers, &runs).maps_plane(patch))
-                    .then(|| lay_clips([1, 1, 1], patch, patches, clips))
+            lay_clips(block, patch, patches, clips, frames).or_else(|| {
+                let least = [lcm(block[0], patch[0]), patch[1], patch[2]];
+                (crate::voxels::ClipRules::of(&self.trace, makers, &runs).maps_plane(least))
+                    .then(|| lay_clips([block[0], 1, 1], patch, patches, clips, frames))
                     .flatten()
             })
         };
@@ -369,6 +379,8 @@ impl Shell {
                 readable: 0,
                 set: 0,
                 kv_less: false,
+                recordless: false,
+                pageless: false,
                 translation: &[],
                 write_end: 0,
                 window: &lane.window,
@@ -472,7 +484,9 @@ impl Shell {
     }
 }
 
-/// The spatial block (`[1, h, w]`) every grid rule of `trace` admits: over
+/// The block (`[t, h, w]`) every grid rule of `trace` admits: `t` the frames
+/// its group bounds divide a clip by, else one
+/// ([`crate::voxels::ClipRules::frames`]); its plane, over
 /// each rule's chain back to the fire's grid, the product of each spatial
 /// axis's stride or factor where a rule divides that axis's rows; the most
 /// any chain needs. A tiling's windows count as such a factor at its own
@@ -546,15 +560,22 @@ pub(super) fn voxel_block(
     // extent of one axis that every rule maps.
     // The rules found once, each probe asks arithmetic alone.
     let rules = crate::voxels::ClipRules::of(trace, makers, runs);
+    let t = rules.frames();
+    // (and the fewest of them the values read beside each other lie alike of)
+    let t = (1..=8u32)
+        .map(|n| t.saturating_mul(n))
+        .find(|&t| rules.meets([t, block[1], block[2]]))
+        .unwrap_or(t);
+    let block = [t, block[1], block[2]];
     let maps = |block: &[u32; 3]| rules.maps_plane(*block);
     if maps(&block) {
         return block;
     }
     let [_, h, w] = block;
     (h..=LONGEST_BLOCK)
-        .map(|h| [1, h, w])
+        .map(|h| [t, h, w])
         .find(maps)
-        .or_else(|| (w..=LONGEST_BLOCK).map(|w| [1, h, w]).find(maps))
+        .or_else(|| (w..=LONGEST_BLOCK).map(|w| [t, h, w]).find(maps))
         .or_else(|| {
             // A conv reflecting its pads bounds both axes from below (a
             // side mirrored only shorter than its axis), which neither
@@ -567,7 +588,7 @@ pub(super) fn voxel_block(
                     .find_map(|h| {
                         (w..=LONGEST_BLOCK)
                             .take_while(|&w| within(h, w))
-                            .map(|w| [1, h, w])
+                            .map(|w| [t, h, w])
                             .find(maps)
                     })
             })?
@@ -575,9 +596,10 @@ pub(super) fn voxel_block(
         .unwrap_or(block)
 }
 
-/// `patches` token patches of `patch` as clips, laid along t over at most
-/// `clips` clips, the first taking what the even split leaves: each clip's
-/// plane a block of whole patches `block` divides, so a strided or windowed
+/// `patches` token patches of `patch` as clips, laid along t (along w where
+/// a clip holds no more `frames` than a block's) over at most `clips` clips,
+/// as few as leave each the fewest `frames` its class makes a row of, the first taking what the even split leaves: each clip a
+/// whole number of `block`'s frames, its plane a block of whole patches `block` divides, so a strided or windowed
 /// class's planes hold the synthetic fire's out rows. The boxes and their
 /// voxels; `None` where not one block is left.
 fn lay_clips(
@@ -585,25 +607,30 @@ fn lay_clips(
     patch: [u32; 3],
     patches: u32,
     clips: u32,
+    frames: crate::voxels::Frames,
 ) -> Option<(Vec<[u32; 3]>, u32)> {
     let [pt, ph, pw] = patch;
-    let (bh, bw) = (lcm(block[1], ph), lcm(block[2], pw));
-    let units = patches / ((bh / ph) * (bw / pw));
-    let clips = clips.min(units);
+    let [bt, bh, bw] = [lcm(block[0], pt), lcm(block[1], ph), lcm(block[2], pw)];
+    let units = patches / ((bt / pt) * (bh / ph) * (bw / pw));
+    let clips = match frames.longer {
+        true => clips.min(units / frames.least.div_ceil(bt).max(1)),
+        false => clips.min(units),
+    };
     if clips == 0 {
         return None;
     }
     let each = units / clips;
     let boxes = (0..clips)
         .map(|at| {
-            [
-                (each + if at == 0 { units % clips } else { 0 }) * pt,
-                bh,
-                bw,
-            ]
+            let blocks = each + if at == 0 { units % clips } else { 0 };
+            if frames.longer {
+                [blocks * bt, bh, bw]
+            } else {
+                [bt, bh, blocks * bw]
+            }
         })
         .collect();
-    Some((boxes, units * pt * bh * bw))
+    Some((boxes, units * bt * bh * bw))
 }
 
 /// The least common multiple of two axis factors.
@@ -623,6 +650,69 @@ const LONGEST_BLOCK: u32 = 4096;
 #[cfg(test)]
 mod tests {
     use poem::star::{Knobs, Program, Source};
+
+    /// A class whose clips may be as long or as short as it likes.
+    const LONG: crate::voxels::Frames = crate::voxels::Frames {
+        longer: true,
+        least: 1,
+    };
+
+    /// No lane of a walk is laid a clip some rule of its class makes nothing
+    /// of, whatever its rows: Haru's encoder takes 3200 samples to a latent,
+    /// a lane of 15 rows was laid 15 of them, and the empty convolution
+    /// refused the load, as it did Mimi's and Moonshine's.
+    #[test]
+    fn no_lane_is_laid_a_clip_short_of_a_row() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut strides = std::collections::BTreeMap::new();
+        for file in std::fs::read_dir(&models).unwrap() {
+            let entry = file.unwrap().file_name().into_string().unwrap();
+            let Ok(program) = Program::open(&Source::dir(&models), &entry) else {
+                continue;
+            };
+            let Ok(trace) = program.trace(&entry, poem::Platform::Cuda, &Knobs::default()) else {
+                continue;
+            };
+            let makers = crate::voxels::grid_makers(&trace);
+            let shaped: Vec<usize> = (0..trace.nodes.len())
+                .filter(|&at| matches!(trace.nodes[at].op, poem_ir::Operation::Conv(_)))
+                .collect();
+            let readings = (trace.facts.switches.iter())
+                .find(|switch| switch.name == "reading")
+                .map_or(vec![None], |s| s.values.iter().map(Some).collect());
+            let mut seen = std::collections::HashSet::new();
+            for reading in readings {
+                let mut request = poem_ir::Request::new(1, false);
+                if let Some(value) = reading {
+                    request = request.switched("reading", value);
+                }
+                let word = trace.facts.word(&request);
+                let runs = |at: usize| trace.nodes[at].guard.holds(word);
+                let own: Vec<usize> = shaped.iter().copied().filter(|&at| runs(at)).collect();
+                if own.is_empty() || !seen.insert(own) {
+                    continue;
+                }
+                let rules = crate::voxels::ClipRules::of(&trace, &makers, &runs);
+                let block = super::voxel_block(&trace, &makers, &runs, u32::MAX);
+                let frames = crate::voxels::Frames {
+                    longer: rules.longer(block),
+                    least: rules.least_frames(),
+                };
+                let name = format!("{entry} {}", reading.map_or("", String::as_str));
+                for rows in [1, 15, 3757, 40_000] {
+                    let laid = super::lay_clips(block, [1, 1, 1], rows, 16, frames);
+                    for clip in laid.iter().flat_map(|(clips, _)| clips) {
+                        assert!(!rules.empties(*clip), "{name}: {rows} rows lay {clip:?}");
+                    }
+                }
+                strides.insert(name, frames.least);
+            }
+        }
+        for name in ["haru.poem audio.encode", "mimi.poem", "moonshine.poem"] {
+            let held = (strides.iter()).any(|(of, &least)| of.starts_with(name) && least > 1);
+            assert!(held, "{name}: {strides:?}");
+        }
+    }
 
     /// A conv reflecting height 2 and width 1 behind (backend-cuda's
     /// reflect test's `back`): a block mirrors it only 3 high and 2 wide
@@ -657,6 +747,55 @@ mod tests {
             [1, 3, 2]
         );
         assert_eq!(super::voxel_block(&trace, &makers, &|_| true, 5), [1, 1, 1]);
+    }
+
+    /// A class reading group bounds at every second frame has its clips laid
+    /// in pairs of them: 3360 rows of 80 bands went over 42 clips of a frame
+    /// each, and the walk's refusal of one failed the load.
+    #[test]
+    fn clips_are_whole_in_the_frames_their_group_bounds_divide() {
+        let (clips, rows) = super::lay_clips([2, 80, 1], [1, 1, 1], 3360, 42, LONG).unwrap();
+        assert_eq!((clips.len(), rows), (21, 3360));
+        assert!(clips.iter().all(|clip| *clip == [2, 80, 1]), "{clips:?}");
+        assert_eq!(super::lay_clips([2, 80, 1], [1, 1, 1], 80, 42, LONG), None);
+    }
+
+    /// Qwen-Image's encoder folds two frames into one beside a convolution
+    /// that keeps them: a load's walk laid its clips two frames and more, and
+    /// the sum of the two refused the load. Its clips are one frame, laid
+    /// wide; Wan's, which take their frames together, are laid long.
+    #[test]
+    fn a_picture_s_encoder_is_walked_over_clips_of_one_frame() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        for (entry, size, reading, longer) in [
+            ("qwen_image.poem", "size=2p1", "vae.encode", false),
+            ("qwen_image.poem", "size=2p1", "vae.decode", true),
+            ("wan2.poem", "size=t2v_1p3b", "vae.decode", true),
+        ] {
+            let args = poem::Args::parse([size]).unwrap();
+            let trace = Program::open_with_args(&Source::dir(&models), entry, &args)
+                .unwrap()
+                .trace(entry, poem::Platform::Cuda, &Knobs::default())
+                .unwrap();
+            let word =
+                (trace.facts).word(&poem_ir::Request::new(1, false).switched("reading", reading));
+            let runs = |at: usize| trace.nodes[at].guard.holds(word);
+            let makers = crate::voxels::grid_makers(&trace);
+            let block = super::voxel_block(&trace, &makers, &runs, u32::MAX);
+            let rules = crate::voxels::ClipRules::of(&trace, &makers, &runs);
+            assert_eq!(rules.longer(block), longer, "{entry} {reading}: {block:?}");
+            let frames = crate::voxels::Frames {
+                longer,
+                least: rules.least_frames(),
+            };
+            let (clips, rows) = super::lay_clips(block, [1, 1, 1], 16800 * 256, 512, frames)
+                .expect("the seat lays its blocks");
+            assert_eq!((clips.len(), rows), (512, 16800 * 256), "{entry} {reading}");
+            assert!(
+                clips.iter().all(|clip| rules.maps(*clip)),
+                "{entry} {reading}"
+            );
+        }
     }
 
     /// The blocks the conformer subsamplers arm over: three strides of 2 and
@@ -727,12 +866,12 @@ mod tests {
             let block =
                 super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &runs, u32::MAX);
             assert_eq!(
-                super::lay_clips(block, [1, 2, 2], 16, 4),
+                super::lay_clips(block, [1, 2, 2], 16, 4, LONG),
                 Some((vec![[4, 2, 2]; 4], 64)),
                 "class {class}: {block:?}"
             );
         }
-        assert_eq!(super::lay_clips([1, 8, 8], [1, 2, 2], 15, 4), None);
+        assert_eq!(super::lay_clips([1, 8, 8], [1, 2, 2], 15, 4, LONG), None);
     }
 
     /// A load finds each class's block once: a second ask of the class is

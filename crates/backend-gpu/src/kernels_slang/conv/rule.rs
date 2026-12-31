@@ -4,7 +4,8 @@
 use super::clip_pair;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::ssm::RowSpan;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 use dtype::Dtype;
 
 const RULE: &str = "conv/rule.slang";
@@ -55,11 +56,13 @@ fn triple(v: [u32; 3]) -> Result<[i32; 3], Error> {
 /// `o_grid` the clip table `rule` makes of `grid`'s clips.
 pub fn derive_grid(
     ctx: &Ctx<'_>,
-    grid: Tensor,
+    grid: impl Into<Placed>,
     rule: GridRule,
-    o_grid: Tensor,
+    o_grid: impl Into<Placed>,
+    first: u32,
 ) -> Result<(), Error> {
-    let clips = clip_pair(OP, grid, o_grid)?;
+    let (grid, o_grid): (Placed, Placed) = (grid.into(), o_grid.into());
+    let clips = clip_pair(OP, grid.of, o_grid.of)?;
     let geom = match rule {
         GridRule::Conv {
             k,
@@ -136,20 +139,28 @@ pub fn derive_grid(
             geom.d[2].arg(),
             geom.flag.arg(),
             geom.clips.arg(),
+            stated(OP, first)?.arg(),
+            grid.at.arg(),
+            o_grid.at.arg(),
         ],
     )
 }
 
 const CELLS: &str = "conv/cells.slang";
 
-/// `ops::conv::cells`; `base` is `y`'s row 0 in `tgrid`'s fire-wide rows.
+/// `ops::conv::cells` over `window`'s rows of `positions` and `y` and the
+/// `clips` of `tgrid`, each bound whole; `base` is the window's first row in
+/// `tgrid`'s fire-wide rows.
+#[allow(clippy::too_many_arguments)]
 pub fn cells(
     ctx: &Ctx<'_>,
     tgrid: Tensor,
+    clips: RowSpan,
     positions: Tensor,
     axis: u32,
     y: Tensor,
     base: u32,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cells";
     if tgrid.dtype != Dtype::I32
@@ -164,20 +175,22 @@ pub fn cells(
              + 3 f32 columns",
         ));
     }
-    if y.rows == 0 {
+    if window.rows == 0 {
         return Ok(());
     }
     ctx.fire(
-        Fire::at(CELLS, "conv_cells_rows").apply(Grid::of([y.rows, 1, 1], [64, 1, 1])),
+        Fire::at(CELLS, "conv_cells_rows").apply(Grid::of([window.rows, 1, 1], [64, 1, 1])),
         &[
             tgrid.arg(),
             positions.arg(),
             y.arg_mut(),
-            tgrid.rows.arg(),
+            clips.rows.arg(),
             axis.arg(),
             y.width.arg(),
-            y.rows.arg(),
+            window.rows.arg(),
             base.arg(),
+            window.row0.arg(),
+            clips.row0.arg(),
         ],
     )
 }
@@ -187,10 +200,11 @@ pub fn group_first(
     x: Tensor,
     csr: Tensor,
     groups: Tensor,
-    lanes: Tensor,
-    y: Tensor,
+    lanes: impl Into<Placed>,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.group_first";
+    let (lanes, y): (Placed, Placed) = (lanes.into(), y.into());
     if [csr.dtype, groups.dtype, lanes.dtype] != [Dtype::I32; 3]
         || x.dtype != Dtype::F32
         || y.dtype != Dtype::F32
@@ -217,6 +231,8 @@ pub fn group_first(
             groups.rows.arg(),
             (csr.rows - 1).arg(),
             y.rows.arg(),
+            lanes.at.arg(),
+            y.at.arg(),
         ],
     )
 }
@@ -225,10 +241,11 @@ pub fn group_rows(
     ctx: &Ctx<'_>,
     csr: Tensor,
     groups: Tensor,
-    lanes: Tensor,
-    y: Tensor,
+    lanes: impl Into<Placed>,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.group_rows";
+    let (lanes, y): (Placed, Placed) = (lanes.into(), y.into());
     if [csr.dtype, groups.dtype, lanes.dtype] != [Dtype::I32; 3]
         || y.dtype != Dtype::F32
         || y.width != 1
@@ -252,6 +269,8 @@ pub fn group_rows(
             groups.rows.arg(),
             (csr.rows - 1).arg(),
             y.rows.arg(),
+            lanes.at.arg(),
+            y.at.arg(),
         ],
     )
 }

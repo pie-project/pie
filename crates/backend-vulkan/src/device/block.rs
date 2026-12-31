@@ -23,6 +23,12 @@ use super::ctx::{Context, Core};
 /// last, so a walk of any length lays its block in a handful.
 const FIRST_CHUNK: u64 = 64 << 10;
 
+/// The bytes an arm-less frame of a measurement lays at most: its chunks, the
+/// last as large as all before it, stay in 64 MiB, a quarter of the device
+/// memory a host maps on a card without a resizable BAR. A frame of
+/// `engine::rates::MAX_FIRES` launches takes a sixteenth of it.
+const OWN_ROOM: u64 = 32 << 20;
+
 /// What a walk laid in a fire block: what a fire of that walk's shape
 /// writes there. An arm-less frame's lies chunk by chunk, through each
 /// chunk's last byte laid. An arm's is sparse: each lay's bytes through its
@@ -468,6 +474,18 @@ impl FireBlock {
 
     pub(crate) fn image(&self) -> &Image {
         &self.image
+    }
+
+    /// The bytes a frame with no arm has laid, and the most one lays
+    /// ([`OWN_ROOM`]); `None` in an arm's block, bounded at load.
+    pub(crate) fn own_room(&self) -> Option<(u64, u64)> {
+        match self.place {
+            Place::Arm(_) => None,
+            Place::Own(_) => {
+                let laid = self.image.chunks.iter().map(|chunk| chunk.len() as u64);
+                Some((laid.sum(), OWN_ROOM))
+            }
+        }
     }
 
     /// The bytes laid in an arm's block: what its head copies.

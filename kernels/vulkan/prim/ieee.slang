@@ -18,3 +18,8 @@ bool ieee_is_nan(float x) {
     return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
 }
 bool ieee_finite(float x) { return (asuint(x) & 0x7f800000u) != 0x7f800000u; }
+
+// Two f16 a word, the first low.
+uint pack_half(float lo, float hi) {
+    return bit_cast<uint>(half2(half(lo), half(hi)));
+}

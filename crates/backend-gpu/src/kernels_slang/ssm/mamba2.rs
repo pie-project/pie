@@ -3,7 +3,7 @@
 
 use dtype::Dtype;
 
-use super::{Csr, RowSpan, StatePool};
+use super::{Committed, Csr, RowSpan, StatePool};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
@@ -169,6 +169,63 @@ pub fn mamba2(
             ],
             &chunked.iter().map(|&(_, at)| at).collect::<Vec<_>>(),
             &lane0,
+        ]
+        .concat(),
+    )?;
+    m.normed(ctx, OP, y, span)
+}
+
+/// A speculative window's rows, each lane's replayed ones first: `xbc` and
+/// `dt` its extended rows, `z` and `y` the fire's own (`span`), each slot
+/// kept as of its committed row.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2_committed(
+    ctx: &Ctx<'_>,
+    rows: Rows,
+    csr: Csr,
+    committed: &Committed,
+    m: Mamba2,
+    state: &StatePool,
+    state_dim: u32,
+    y: Tensor,
+    span: RowSpan,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.mamba2_committed";
+    let head_dim = m.head_dim(OP, rows, state_dim, y)?;
+    span.rows(OP, &[rows.z, y])?;
+    let entry = match head_dim {
+        64 => "ssm_mamba2_p64_committed_bf16",
+        _ => "ssm_mamba2_p80_committed_bf16",
+    };
+    ctx.fire(
+        Fire::at(MAMBA2, state.entry(OP, entry)?).apply(Grid::of(
+            [2 * head_dim, m.heads, csr.lanes(OP)?],
+            [2 * head_dim, 1, 1],
+        )),
+        &[
+            &[
+                rows.xbc.arg(),
+                rows.dt.arg(),
+                rows.z.arg(),
+                m.a_log.arg(),
+                m.dt_bias.arg(),
+                m.d.arg(),
+                committed.slots.arg(),
+                y.arg_mut(),
+                csr.table.arg(),
+                committed.replay.arg(),
+                committed.commit.arg(),
+            ][..],
+            &state.snap_table(),
+            &state.piece_args(true),
+            &[
+                stated(OP, m.heads)?.arg(),
+                stated(OP, m.groups)?.arg(),
+                span.row0.arg(),
+                csr.at.arg(),
+                stated(OP, committed.lane0)?.arg(),
+            ],
+            &state.snap_lane0(OP)?,
         ]
         .concat(),
     )?;

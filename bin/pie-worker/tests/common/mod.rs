@@ -280,6 +280,14 @@ impl ProcessGuard {
         strip_ansi(&self.logs.lock().unwrap())
     }
 
+    /// Asks the process to stop, as a supervisor does.
+    #[cfg(unix)]
+    pub fn terminate(&self) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+    }
+
     /// Sends graceful `SIGTERM` and waits up to `grace`, escalating to `SIGKILL`.
     pub fn stop_graceful(&mut self, grace: Duration) {
         if self.exited {
@@ -345,7 +353,7 @@ impl Drop for ProcessGuard {
     }
 }
 
-/// Ephemeral in-process `pie-controller` + `pie-gateway` cluster for `pie serve`
+/// Ephemeral in-process `pie-controller` + `pie-gateway` cluster for `pie-server`
 /// integration tests. Shuts down cleanly on drop.
 pub struct TestCluster {
     pub controller_addr: SocketAddr,
@@ -387,7 +395,7 @@ impl TestCluster {
                     listen: any,
                     worker_listen: any,
                     controller: controller_addr.to_string(),
-                    advertise: None,
+                    ..gateway::Config::default()
                 })
                 .await
                 .expect("start TestCluster gateway");
@@ -782,6 +790,14 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
     let declared = served
         .declared_weights()
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
+    let program = &served.program().program;
+    let driver = program
+        .driver(Some(&opened))
+        .expect("the importer's `serves`")
+        .map(|(file, args)| runtime::arch::Driver {
+            file,
+            args: serde_json::from_str(&args).expect("a driver's arguments"),
+        });
     drop(opened);
 
     let target = checkpoint::plan::StorageTarget {
@@ -795,17 +811,15 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         .expect("execute load plan");
 
     let records = checkpoint::layout::Records::canonical();
-    let mut writer = checkpoint::file::write::Writer::create_serving(
-        out_zt,
-        &std::collections::BTreeMap::new(),
-        records,
-    )
-    .expect("create serving zt");
-
-    for join in served.stored_joins() {
-        let stated = poem::import::stating_join(&join);
-        writer.state(join.name, checkpoint::file::serve::JOINED_KEY, stated);
-    }
+    // Its .poem and its driver, as an import names them.
+    let file = entry.split('(').next().unwrap_or(entry);
+    let file = format!("{}.poem", file.strip_suffix(".poem").unwrap_or(file));
+    let pointers = checkpoint::file::serve::Pointers {
+        poem: Some(runtime::arch::Arch::new(&file, program.args().clone()).pointer()),
+        driver: driver.as_ref().map(runtime::arch::Driver::pointer),
+    };
+    let mut writer = checkpoint::file::write::Writer::create_serving(out_zt, &pointers, records)
+        .expect("create serving zt");
 
     let name_of = |id: checkpoint::types::TensorId| -> String {
         plan.tensors
@@ -838,15 +852,6 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
             .group_as(w.name.clone(), [w.name.clone(), scales], Some(term))
             .expect("group planes");
     }
-
-    let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
-    writer
-        .add_profiled(
-            ztensor::vocab::CONFIG,
-            checkpoint::file::serve::CONFIG_OBJECT,
-            &cfg_bytes,
-        )
-        .expect("add config");
 
     let tok_path = snap_dir.join("tokenizer.json");
     if tok_path.exists() {

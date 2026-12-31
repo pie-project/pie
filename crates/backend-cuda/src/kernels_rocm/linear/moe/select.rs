@@ -429,9 +429,37 @@ pub(crate) fn select_gemv(
 ) -> Result<(), Error> {
     const VEC_WIDTH: u32 = 8;
 
-    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = selected(op, x, routes, y)?;
+    if x.dtype == Dtype::F32 {
+        let k = stated(op, nonzero(op, "K, the bank's input width", x.width)?)?;
+        let n = stated(op, nonzero(op, "N, the bank's output width", y.width)?)?;
+        return ctx.fire(
+            op,
+            Fire::at(kernel(
+                FILE,
+                &format!("::pie::linear::moe_matmul_select_plain<{t}>"),
+            ))
+            .apply(Launch::grid(
+                [fan.route_count, y.width.div_ceil(STREAM_WAVES), 1],
+                [STREAM_BLOCK, 1, 1],
+            )),
+            &[
+                routes.arg(),
+                x.arg(),
+                bank.arg(),
+                y.arg(),
+                fan.top_k.arg(),
+                (if fan.by_token { fan.top_k } else { 1 }).arg(),
+                k.arg(),
+                n.arg(),
+                ArgValue::Ptr(experts.table),
+                ArgValue::Ptr(experts.hits),
+                ctx.stage(),
+            ],
+        );
+    }
     if x.width == 0 || !x.width.is_multiple_of(VEC_WIDTH) {
         return Err(refuse(
             op,

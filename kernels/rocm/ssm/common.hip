@@ -3,11 +3,11 @@
 // Gated DeltaNet: the causal depthwise conv in front of it, the gates, and
 // the delta-rule recurrence over a per-slot state; and Kimi Delta Attention
 // (at the end), the same with a decay per key channel. Value head h's state
-// S[i][j] is bf16 at the row's head h (`StateRows::atom`) + i·V_d + j; a token
-// stores S' = bf16(S·g) + k̂·δ (δ = (v − Sᵀgk̂)·β) and reads o = S'ᵀq̂ before
-// S' rounds. A slot's conv state holds its last (K−1)·dil + 1 inputs, oldest
-// first, cut along channels: a piece holds `[window][rows.atoms]`. A
-// captured launch reads its extent from the window.
+// S[i][j] is f32 at the row's head h (`StateRows::atom`) + i·V_d + j; a token
+// stores S' = S·g + k̂·δ (δ = (v − Sᵀgk̂)·β) and reads o = S'ᵀq̂. A slot's
+// conv state holds its last (K−1)·dil + 1 inputs, oldest first, cut along
+// channels: a piece holds `[window][rows.atoms]`. A captured launch reads
+// its extent from the window.
 
 #include "prim/device.hip"
 #include "prim/mfma.hip"
@@ -49,17 +49,17 @@ struct Span {
     int n;
 };
 
-__device__ __forceinline__ Span span_of(const u32* indptr, int r, int rl, const int* commit_len,
+__device__ __forceinline__ Span span_of(const u32* indptr, int r, const int* commit_len,
                                         const int* begin_at) {
     Span s{static_cast<int>(indptr[r]), static_cast<int>(indptr[r + 1] - indptr[r])};
     if (begin_at != nullptr) {
-        const int b = min(begin_at[rl], s.n);
+        const int b = min(begin_at[r], s.n);
         if (b > 0) {
             s.t0 += b;
             s.n -= b;
         }
     }
-    if (commit_len != nullptr) s.n = min(s.n, commit_len[rl]);
+    if (commit_len != nullptr) s.n = min(s.n, commit_len[r]);
     return s;
 }
 
@@ -80,78 +80,72 @@ __device__ __forceinline__ Snaps snaps_of(const int* snap, int rl) {
 // not again until the next step, past every other layer's. Non-temporal, so
 // it streams past the caches it would only evict from.
 using u32x4 = u32 __attribute__((ext_vector_type(4)));
-__device__ __forceinline__ u32x4 state_load(const bf16* p) {
-    return __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-}
-__device__ __forceinline__ void state_store(bf16* p, u32x4 v) {
-    __builtin_nontemporal_store(v, reinterpret_cast<u32x4*>(p));
-}
 __device__ __forceinline__ f32x4 state_load(const f32x4* p) { return __builtin_nontemporal_load(p); }
 __device__ __forceinline__ void state_store(f32x4* p, f32x4 v) { __builtin_nontemporal_store(v, p); }
+
+// Eight columns of a state row, in the two 16-byte reads the row allows.
+struct alignas(16) StateCols {
+    float v[8];
+};
+
+// Eight columns of a state row, a pair at a time.
+struct State8 {
+    f32x2 v[4];
+};
+__device__ __forceinline__ State8 state_load8(const float* p) {
+    const f32x4 a = state_load(reinterpret_cast<const f32x4*>(p));
+    const f32x4 b = state_load(reinterpret_cast<const f32x4*>(p) + 1);
+    return State8{{f32x2{a[0], a[1]}, f32x2{a[2], a[3]}, f32x2{b[0], b[1]}, f32x2{b[2], b[3]}}};
+}
+__device__ __forceinline__ void state_store8(float* p, const State8& s) {
+    state_store(reinterpret_cast<f32x4*>(p), f32x4{s.v[0].x, s.v[0].y, s.v[1].x, s.v[1].y});
+    state_store(reinterpret_cast<f32x4*>(p) + 1, f32x4{s.v[2].x, s.v[2].y, s.v[3].x, s.v[3].y});
+}
 
 // bf16 pairs packed in a word, low element first.
 __device__ __forceinline__ float bf16_lo(u32 w) { return __builtin_bit_cast(float, w << 16); }
 __device__ __forceinline__ float bf16_hi(u32 w) { return __builtin_bit_cast(float, w & 0xffff0000u); }
-
-// Round to nearest even into the upper half, as `from_f32<bf16>` rounds every
-// finite value and the NaNs arithmetic makes (canonical, or widened from
-// bf16): two integer ops where the conversion spends five, and a pair packs
-// in one more.
-__device__ __forceinline__ u32 bf16_rne_bits(float x) {
-    const u32 u = __builtin_bit_cast(u32, x);
-    return u + 0x7fffu + ((u >> 16) & 1u);
-}
-__device__ __forceinline__ float bf16_round(float x) {
-    return __builtin_bit_cast(float, bf16_rne_bits(x) & 0xffff0000u);
-}
-__device__ __forceinline__ u32 bf16_pack_rne(float lo, float hi) {
-    return __builtin_amdgcn_perm(bf16_rne_bits(hi), bf16_rne_bits(lo), 0x07060302u);
-}
 
 constexpr int GDN_CH = 64;
 
 struct GdnLane {
     int t0;
     int T;
-    int rl;
     // The lane's first chunk id: negative where it holds no state.
     int slot;
     Snaps sn;
 };
 
 __device__ __forceinline__ GdnLane gdn_lane(int r, const u32* indptr, const StateRows& rows, const int* commit_len,
-                                            const int* begin_at, const int* snap, const u32* win) {
+                                            const int* begin_at, const int* snap) {
     GdnLane lane;
-    lane.rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const Span sp = span_of(indptr, r, lane.rl, commit_len, begin_at);
+    const Span sp = span_of(indptr, r, commit_len, begin_at);
     lane.t0 = sp.t0;
     lane.T = sp.n;
-    lane.slot = lane.T > 0 ? rows.first(lane.rl) : -1;
-    lane.sn = snaps_of(snap, lane.rl);
+    lane.slot = lane.T > 0 ? rows.first(r) : -1;
+    lane.sn = snaps_of(snap, r);
     return lane;
 }
 
 // A snapshot row is a chunk boundary: the rows between two are chunked from
 // the first, as a pass cut there would chunk them, so a request takes at most
 // one more chunk a snapshot.
-__device__ __forceinline__ int gdn_chunk_base(int r, const u32* indptr, const int* begin_at, const int* snap,
-                                              const u32* win) {
+__device__ __forceinline__ int gdn_chunk_base(int r, const u32* indptr, const int* begin_at, const int* snap) {
     int t0 = static_cast<int>(indptr[r]);
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     if (begin_at != nullptr) {
-        const int b = min(begin_at[rl], static_cast<int>(indptr[r + 1]) - t0);
+        const int b = min(begin_at[r], static_cast<int>(indptr[r + 1]) - t0);
         if (b > 0) t0 += b;
     }
-    return t0 / GDN_CH + r + (snap != nullptr ? snap[rl] : 0);
+    return t0 / GDN_CH + r + (snap != nullptr ? snap[r] : 0);
 }
 
 // The request whose chunk slots hold s.
 __device__ __forceinline__ int gdn_slot_lane(int s, int lanes, const u32* indptr, const int* begin_at,
-                                             const int* snap, const u32* win) {
+                                             const int* snap) {
     int lo = 0, hi = lanes - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (gdn_chunk_base(mid, indptr, begin_at, snap, win) <= s) lo = mid;
+        if (gdn_chunk_base(mid, indptr, begin_at, snap) <= s) lo = mid;
         else hi = mid - 1;
     }
     return lo;

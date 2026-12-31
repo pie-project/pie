@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "pie in a browser tab: the runtime, the WebGPU engine and the Pulley-interpreted inferlet sandbox compiled to wasm32, driven by the page through a handful of exports. Sessions carry the same MessagePack frames as `pie serve`'s WebSocket."
+description = "pie in a browser tab: the runtime, the WebGPU engine and the Pulley-interpreted inferlet sandbox compiled to wasm32, driven by the page through a handful of exports. Sessions carry the same MessagePack frames as `pie-server`'s WebSocket."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -19,6 +19,7 @@ server = { path = "../../../crates/server", default-features = false, features =
 backend-wgpu = { path = "../../../crates/backend-wgpu", features = ["wgpu"] }
 ztensor = { workspace = true }
 web-std = { path = "../../../crates/web-std" }
+profile = { package = "pie-profile", path = "../../../crates/profile" }
 anyhow = "1.0"
 serde_json = "1.0"
 toml = "1.1"

@@ -128,13 +128,13 @@ def _pat_res_add_gated_lane(p):
     g = p.tensor("g", ["lanes", W], dtype.f32)
     x = p.rows("x", W)
     lanes = p.indices("lane_of_row")
-    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+    p.export("y_out", gated_residual_add(r_in, g, x, of = lanes))
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
     g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
-    p.export("y_out", gated_residual_add(r_in, g, x, None))
+    p.export("y_out", gated_residual_add(r_in, g, x))
 
 def _pat_res_add_plain(p):
     x = p.rows("x", W)
@@ -196,7 +196,7 @@ def _pat_modulate(form, slices, by_lane):
         else:
             m = p.rows("m", m_width, dtype.f32)
             lanes = None
-        y = modulate(x, m, lanes, form)
+        y = modulate(x, m, form, of = lanes)
         p.export("y", y)
     return trace
 

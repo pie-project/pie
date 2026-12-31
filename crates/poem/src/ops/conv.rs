@@ -206,8 +206,8 @@ pub fn conv3d(
     expect_voxels("`conv::conv3d`'s input", x);
     expect_grid("`conv::conv3d`'s grid", grid);
     assert!(
-        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16),
-        "`conv::conv3d` reads bf16 or f16 rows, not {:?}",
+        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16 | Dtype::F32),
+        "`conv::conv3d` reads bf16, f16 or f32 rows, not {:?}",
         x.dtype()
     );
     let taps = conv.taps();

@@ -29,6 +29,9 @@
 // (`firsts`) its first key, an int a row of a table of its own.
 // A learned bias by a key's distance behind its row (`PIE_REL`) joins the
 // score before its softmax, `extent` f32 a head a row.
+// A tile of `PIE_SINK` takes a learned sink a head into its softmax's
+// denominator and reads no mask; its rows' positions are the keys their
+// windows end at, their own or not.
 // `PIE_FOLD` folds the split partials by their LSEs.
 
 static const float NEG_INF = -3.0e38;
@@ -160,46 +163,54 @@ void main(uint3 gid : SV_DispatchThreadID) {
 [[vk::binding(0)]] StructuredBuffer<uint> queries;
 [[vk::binding(1)]] RWStructuredBuffer<uint> o;
 #endif
-[[vk::binding(2)]] StructuredBuffer<int> position_ids;
-[[vk::binding(3)]] StructuredBuffer<int> req_of_token;
-[[vk::binding(4)]] StructuredBuffer<uint> kv_page_indices;
-[[vk::binding(5)]] StructuredBuffer<uint> kv_page_indptr;
-// A row's mask entry, two words at `2 row`: the key its plane's column 0 is
-// (its lane's committed boundary; `MASK_NONE`, past every key, states no
-// mask), then the byte its columns start at in the plane, read only by a key
-// past the boundary.
+[[vk::binding(3)]] StructuredBuffer<uint> kv_page_indices;
+[[vk::binding(4)]] StructuredBuffer<uint> kv_page_indptr;
 static const uint MASK_NONE = 0x7fffffffu;
-[[vk::binding(7)]] StructuredBuffer<uint> attention_mask_words;
+#if defined(PIE_SINK)
+// A row's last key, which the device computes, and its request.
+[[vk::binding(2)]] StructuredBuffer<int> position_ids;
+[[vk::binding(5)]] StructuredBuffer<int> req_of_token;
+#else
+// Four words a row, one binding: its position, its request, then its mask's
+// entry: the key its plane's column 0 is (its lane's committed boundary;
+// `MASK_NONE`, past every key, states no mask) and the byte its columns
+// start at in the plane, read only by a key past the boundary.
+[[vk::binding(2)]] StructuredBuffer<uint> row_table;
 #if defined(SDPA_NARROW_STORAGE)
-[[vk::binding(6)]] StructuredBuffer<uint8_t> attention_mask;
+[[vk::binding(5)]] StructuredBuffer<uint8_t> attention_mask;
 
 uint mask_byte(uint i) {
     return uint(attention_mask[i]);
 }
 #else
-[[vk::binding(6)]] StructuredBuffer<uint> attention_mask;
+[[vk::binding(5)]] StructuredBuffer<uint> attention_mask;
 
 uint mask_byte(uint i) {
     return byte_at(attention_mask, i);
 }
 #endif
-#if defined(PIE_SPLIT)
-[[vk::binding(8)]] RWStructuredBuffer<float> part_out;
-[[vk::binding(9)]] RWStructuredBuffer<float> part_lse;
-#if defined(PIE_SPLIT_LSE)
-[[vk::binding(10)]] RWStructuredBuffer<float> lse_out;
-#define SDPA_SEGMENTS_AT 11
-#else
-#define SDPA_SEGMENTS_AT 10
 #endif
-#elif defined(PIE_LSE)
+#if defined(PIE_SPLIT)
+[[vk::binding(6)]] RWStructuredBuffer<float> part_out;
+[[vk::binding(7)]] RWStructuredBuffer<float> part_lse;
+#if defined(PIE_SPLIT_LSE)
 [[vk::binding(8)]] RWStructuredBuffer<float> lse_out;
-#define SDPA_SEGMENTS_AT 9
-#elif defined(PIE_SELECTED)
-[[vk::binding(8)]] StructuredBuffer<int> selection;
 #define SDPA_SEGMENTS_AT 9
 #else
 #define SDPA_SEGMENTS_AT 8
+#endif
+#elif defined(PIE_LSE)
+[[vk::binding(6)]] RWStructuredBuffer<float> lse_out;
+#define SDPA_SEGMENTS_AT 7
+#elif defined(PIE_SINK)
+// (bf16 pairs or f32s, as `sinks_f32` says)
+[Words] [[vk::binding(6)]] StructuredBuffer<uint> sinks;
+#define SDPA_SEGMENTS_AT 7
+#elif defined(PIE_SELECTED)
+[[vk::binding(6)]] StructuredBuffer<int> selection;
+#define SDPA_SEGMENTS_AT 7
+#else
+#define SDPA_SEGMENTS_AT 6
 #endif
 #if defined(PIE_REL)
 #if defined(PIE_SPAN) || defined(PIE_SELECTED) || defined(PIE_SPLIT)
@@ -232,11 +243,13 @@ uint mask_byte(uint i) {
 // `kp` at ring place `kp % ring_rows`; keys from there to the lane's first
 // row of the fire in its window-buffer slots, entry `i` rows `[base + i T,
 // base + (i + 1) T)`; the fire's own rows in the fire's slots, laid as
-// buffer slots, the lane's first row of the fire at row 0 of its first.
+// buffer slots, a lane's one after the other and after those of the lane
+// before it: its first may start inside a slot.
 // `ring_lanes` holds, a lane, its folded index, its buffer base (a slot's
 // first row), its first row of the fire, its folded index after the fire
-// (the fold's), the buffered rows it does not read and the first slot of
-// its one run of buffered rows (its lineage, `ring_start`), then its
+// (the fold's), the buffered rows it does not read, the first slot of
+// its one run of buffered rows (its lineage, `ring_start`) and the place of
+// its first row of the fire in its page table, counted in rows, then its
 // record's units, `pieces` of them. The page
 // table holds, a lane, its buffer slots of rows below its first row of the
 // fire, then its fire slots.
@@ -265,8 +278,7 @@ struct Params {
     // whatever window a fire cuts; a dispatch's `row` is the window's.
     // Fired: it moves with the rows of the classes before the window.
     uint row0;
-    // The row of the position, owner and mask-word tables the window's row
-    // 0 is (the tables bound whole too): `row0`, but for a query of the
+    // The row of the rows' table the window's row 0 is (bound whole too): `row0`, but for a query of the
     // fire's readouts, whose rows are not the window's tokens. Fired.
     uint table0;
 #if defined(PIE_ANY_WIDTH)
@@ -282,6 +294,10 @@ struct Params {
 #if defined(PIE_TILED)
     int n_rows;
     int first_tile;
+#endif
+#if defined(PIE_SINK)
+    // The sinks are f32, not bf16.
+    int sinks_f32;
 #endif
 #if defined(PIE_SPAN)
     // The keys past its own a row reads at most; below 0, no such bound.
@@ -339,6 +355,24 @@ uint table_row(uint row) {
     return fired_table0 + row;
 }
 
+// The position of a window's row (a sink's: the last key it reads).
+int row_position(uint row) {
+#if defined(PIE_SINK)
+    return position_ids[table_row(row)];
+#else
+    return int(row_table[4u * table_row(row)]);
+#endif
+}
+
+// The request that owns it.
+int row_owner(uint row) {
+#if defined(PIE_SINK)
+    return req_of_token[table_row(row)];
+#else
+    return int(row_table[4u * table_row(row) + 1u]);
+#endif
+}
+
 // The bf16 element key `kp` of request `req` starts at in its plane: its
 // page, `page_stride` words a page, then the token's row in it.
 uint page_row(int req, int kp) {
@@ -360,26 +394,25 @@ struct Keys {
     int run_at;
     uint ring_k;
     uint ring_v;
-    // A fire row's place in the lane's page table counted in rows: its
-    // buffer's whole pages, then its own (`kp + fire_at` from `first` on).
+    // A fire row's place in the lane's page table counted in rows
+    // (`kp + fire_at` from `first` on).
     int fire_at;
 };
 
 Keys keys_of(int req) {
     Keys at;
 #if defined(PIE_RING)
-    uint lane = (6u + params.pieces) * uint(req);
+    uint lane = (7u + params.pieces) * uint(req);
     at.folded = ring_lanes[lane];
     at.base = ring_lanes[lane + 1u];
     at.first = ring_lanes[lane + 2u];
     at.shift = ring_lanes[lane + 4u];
     at.run_at = ring_lanes[lane + 5u];
-    uint rec_k = uint(ring_lanes[lane + 6u + params.ring_piece]) * params.slot_stride;
-    uint rec_v = uint(ring_lanes[lane + 6u + params.ring_piece_v]) * params.slot_stride;
+    uint rec_k = uint(ring_lanes[lane + 7u + params.ring_piece]) * params.slot_stride;
+    uint rec_v = uint(ring_lanes[lane + 7u + params.ring_piece_v]) * params.slot_stride;
     at.ring_k = rec_k + params.ring_k;
     at.ring_v = rec_v + params.ring_v;
-    int buffered = max(at.first - at.base + params.page_size - 1, 0) / params.page_size;
-    at.fire_at = buffered * params.page_size - at.first;
+    at.fire_at = ring_lanes[lane + 6u] - at.first;
 #else
     at.folded = 0;
     at.base = 0;
@@ -453,7 +486,11 @@ void ring_find(uint w, out uint seg, out uint local) {
 
 // Row `row`'s boundary, read once a row: `MASK_NONE` where it states no mask.
 uint mask_origin(uint row) {
-    return attention_mask_words[2u * table_row(row)];
+#if defined(PIE_SINK)
+    return MASK_NONE;
+#else
+    return row_table[4u * table_row(row) + 2u];
+#endif
 }
 
 // Whether row `row`'s mask admits key `kp`, `origin` its boundary. A row's
@@ -463,10 +500,14 @@ uint mask_origin(uint row) {
 // the row's columns. Only a key past the boundary reads the row's offset and
 // its byte, so a row stating no mask touches no plane.
 bool mask_admits(uint row, uint origin, uint kp) {
+#if defined(PIE_SINK)
+    return true;
+#else
     if (kp < origin) {
         return true;
     }
-    return mask_byte(attention_mask_words[2u * table_row(row) + 1u] + (kp - origin)) != 0u;
+    return mask_byte(row_table[4u * table_row(row) + 3u] + (kp - origin)) != 0u;
+#endif
 }
 
 // `last` is the row's last key: its own, of a causal row.
@@ -594,6 +635,9 @@ groupshared float sdpa_part[PIE_TILE_ROWS][PIE_TILE_LANES];
 groupshared int sdpa_last;
 groupshared int sdpa_first;
 
+#if defined(PIE_SUBGROUP)
+[Lanes(PIE_TILE_LANES)]
+#endif
 [shader("compute")]
 [numthreads(PIE_TILE_LANES, PIE_TILE_ROWS, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
@@ -605,11 +649,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint row = tile * uint(PIE_TILE_ROWS) + slot_y;
     bool live = row < uint(PIE_FIRE(n_rows));
 
-    int req = live ? req_of_token[table_row(row)] : 0;
+    int req = live ? row_owner(row) : 0;
 #if defined(PIE_RING) || defined(PIE_REL)
     Keys ring = keys_of(req);
 #endif
-    int q_pos = live ? position_ids[table_row(row)] : -1;
+    int q_pos = live ? row_position(row) : -1;
     uint origin = live ? mask_origin(row) : MASK_NONE;
 #if defined(PIE_RING)
     int start = live ? ring_start(ring, q_pos) : 0;
@@ -630,10 +674,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         for (uint r = 0u; r < uint(PIE_TILE_ROWS); r++) {
             uint at = tile * uint(PIE_TILE_ROWS) + r;
             if (at < uint(PIE_FIRE(n_rows))) {
-                int pos = position_ids[table_row(at)];
+                int pos = row_position(at);
                 last = max(last, last_of(at, pos));
 #if defined(PIE_RING)
-                first = min(first, first_of(at, ring_start(keys_of(req_of_token[table_row(at)]), pos)));
+                first = min(first, first_of(at, ring_start(keys_of(row_owner(at)), pos)));
 #else
                 first = min(first, first_of(at, window_start(pos)));
 #endif
@@ -790,6 +834,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         lse_out[fire_row(row) * uint(params.n_q_heads) + q_head] = lse_base2(max_score, sum_exp);
     }
 #endif
+#if defined(PIE_SINK)
+    // The sink is a key of no value: its share leaves the row's.
+    float sink = params.sinks_f32 != 0 ? asfloat(sinks[q_head]) : bf16_at(sinks, q_head);
+    float top = max(max_score, sink);
+    float share = exp(max_score - top);
+    sum_exp = sum_exp * share + exp(sink - top);
+    for (uint i = 0u; i < PAIRS_PER_LANE; i++) {
+        acc[i] *= share;
+    }
+#endif
     if (live) {
         for (uint i = 0u; i < PAIRS_PER_LANE; i++) {
             float2 v = sum_exp == 0.0 ? acc[i] : acc[i] / sum_exp;
@@ -829,7 +883,7 @@ float bf16_of(uint16_t h) {
 // `subgroups`-th step from its own and reduces within itself.
 void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos, int start,
                  out float merged_max, out float merged_sum, out uint subgroups) {
-    int req = req_of_token[table_row(row)];
+    int req = row_owner(row);
 #if defined(PIE_RING) || defined(PIE_REL)
     Keys ring = keys_of(req);
 #endif
@@ -968,6 +1022,7 @@ float decode_fold(uint d, float merged_max, uint subgroups) {
     return out_acc;
 }
 
+[Lanes(PIE_MIN_LANES)]
 [shader("compute")]
 [numthreads(PIE_DECODE_THREADS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
@@ -975,9 +1030,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint q_head = group.x;
     uint row = group.y;
     uint tid = local.x;
-    int q_pos = position_ids[table_row(row)];
+    int q_pos = row_position(row);
 #if defined(PIE_RING)
-    int start = ring_start(keys_of(req_of_token[table_row(row)]), q_pos);
+    int start = ring_start(keys_of(row_owner(row)), q_pos);
 #else
     int start = window_start(q_pos);
 #endif
@@ -1057,7 +1112,7 @@ groupshared int sdpa_start;
 // `walkers`-th step from its own.
 void decode_walk(uint row, uint q_head, uint tid, int k_lo, int k_hi, int q_pos, int start,
                  out float merged_max, out float merged_sum, out uint walkers) {
-    int req = req_of_token[table_row(row)];
+    int req = row_owner(row);
 #if defined(PIE_RING) || defined(PIE_REL)
     Keys ring = keys_of(req);
 #endif
@@ -1219,9 +1274,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // Every lane reads the same row; staged and read uniformly, as the key
     // bound below decides loops of barriers and an early return.
     if (tid == 0u) {
-        sdpa_pos = position_ids[table_row(row)];
+        sdpa_pos = row_position(row);
 #if defined(PIE_RING)
-        sdpa_start = ring_start(keys_of(req_of_token[table_row(row)]), sdpa_pos);
+        sdpa_start = ring_start(keys_of(row_owner(row)), sdpa_pos);
 #endif
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1681,10 +1736,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup
 // pie:instantiate attn_sdpa_tiled_span_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32
+// pie:instantiate attn_sdpa_tiled_span_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32
 // pie:instantiate attn_sdpa_tiled_span_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16
+// pie:instantiate attn_sdpa_tiled_span_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16
 // pie:instantiate attn_sdpa_tiled_span_r8_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8
+// pie:instantiate attn_sdpa_tiled_span_r8_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16
+// pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup
+// pie:instantiate attn_sdpa_tiled_span_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_RING=1
@@ -1698,10 +1758,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_r8_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_r8_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
@@ -1715,10 +1780,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_span_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_span_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_r8_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_span_r8_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_span_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_32 PIE_HEAD_DIM=32 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_seg1_bf16_d_64 PIE_HEAD_DIM=64 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
@@ -1732,10 +1802,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=32 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_r8_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_r8_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_ROWS=8 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_256 PIE_HEAD_DIM=256 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_span_ring_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SPAN=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_decode_bf16_d_any PIE_HEAD_DIM=256 PIE_ANY_WIDTH=1 PIE_TIER=subgroup PIE_TARGET=spirv
 // pie:instantiate attn_sdpa_decode_lanes_8_bf16_d_any PIE_HEAD_DIM=256 PIE_ANY_WIDTH=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_MIN_LANES=8
 // pie:instantiate attn_sdpa_decode_t128_bf16_d_any PIE_HEAD_DIM=256 PIE_ANY_WIDTH=1 PIE_TIER=subgroup PIE_TARGET=spirv PIE_DECODE_THREADS=128
@@ -1930,3 +2005,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_sdpa_tiled_rel_lse_ring_l16_r16_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_LSE=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_rel_lse_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_LSE=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
 // pie:instantiate attn_sdpa_tiled_rel_lse_ring_l16_r16_seg1_bf16_d_128 PIE_HEAD_DIM=128 PIE_TILED=1 PIE_REL=1 PIE_LSE=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_sink_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16
+// pie:instantiate attn_sdpa_tiled_sink_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup
+// pie:instantiate attn_sdpa_tiled_sink_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_sink_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_sink_ring_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_sink_ring_l16_r16_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1
+// pie:instantiate attn_sdpa_tiled_sink_ring_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_RING=1 PIE_TARGET=spirv PIE_ONE_SEGMENT=1
+// pie:instantiate attn_sdpa_tiled_sink_ring_l16_r16_seg1_bf16_d_512 PIE_HEAD_DIM=512 PIE_TILED=1 PIE_SINK=1 PIE_TILE_LANES=16 PIE_TILE_ROWS=16 PIE_TIER=subgroup PIE_RING=1 PIE_TARGET=spirv PIE_ONE_SEGMENT=1

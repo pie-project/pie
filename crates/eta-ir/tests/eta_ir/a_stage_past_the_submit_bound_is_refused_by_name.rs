@@ -58,6 +58,7 @@ const PHONE: SubmitBound = SubmitBound {
 fn within(submit: Option<SubmitBound>) -> Budget {
     Budget {
         room_bytes: u64::MAX,
+        stages_whole: true,
         submit,
     }
 }

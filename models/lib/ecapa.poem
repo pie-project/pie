@@ -1,0 +1,96 @@
+# ECAPA-TDNN, a speaker encoder: a clip's log-mel through dilated convolutions
+# along its frames, each block's channels in parts that read one another
+# (Res2Net) and gated by the clip's mean (squeeze and excitation), into what the
+# voice is (`embed` channels). Its dimensions `c`: `mels`, `channels`, `parts`,
+# `squeezed`, `scored`, `embed` and `rows` (the frames a pass is sized for).
+#
+# Each block is gated by the clip's mean, and the channels pooled over the whole
+# clip, so it is read in stages, the host taking each one's means: every stage
+# reads frames near its own alone, and a clip of any length in passes. They are
+# `clip.stem` over the log-mel; `clip.blocks` over what is before a block, and
+# `clip.gates` over the mean of what it makes, each every block's at once, the
+# host taking the one it is at (a reading a block would be six switches' values,
+# and a plan sweeps every one); `clip.mix` over the blocks' rows side by side, `clip.score` over those beside the clip's mean and
+# deviation, and `clip.voice` over the channels pooled by the scores.
+
+load("//lib/conformer.poem", "relu")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d")
+
+# The blocks after the first convolution, each its dilation.
+DILATIONS = [2, 3, 4]
+
+def time_conv(c_in, c_out, taps, dilation = 1):
+    """A convolution along the clip's frames, the clip reflected at its ends,
+    and its ReLU."""
+    s = struct(conv = conv3d(c_in, c_out, taps, bias = dtype.f32))
+    pad = (taps - 1) * dilation // 2
+    shape = conv([taps, 1, 1], [1, 1, 1], [pad, 0, 0], time_pad = "reflect", dilation = dilation)
+
+    def forward(s, x, grid):
+        return relu(s.conv(x, grid, shape)[0])
+
+    return module(s, forward)
+
+def voxels(arm, name, width, c):
+    """A stage's rows, a frame each, along time."""
+    return arm.input(name, "voxel", width, dtype.f32, rows = made_for([c.rows, 1, 1])).cast()
+
+# The stages' readings, in order.
+ECAPA_READINGS = ["clip.stem", "clip.blocks", "clip.gates", "clip.mix", "clip.score", "clip.voice"]
+
+def ecapa_block(c, dilation):
+    n = c.channels
+    each = n // c.parts
+    s = struct(
+        first = linear(n, n, bias = dtype.f32),
+        parts = [time_conv(each, each, 3, dilation) for _ in range(c.parts - 1)],
+        last = linear(n, n, bias = dtype.f32),
+        squeeze = linear(n, c.squeezed, bias = dtype.f32),
+        excite = linear(c.squeezed, n, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid, mean):
+        """The block's rows before its gate, off `x`; and the gate, off their
+        `mean` over the clip."""
+        cols = ops.gather.split_cols(relu(s.first(x)), [each] * c.parts)
+        out = [cols[0]]
+        for i, part in enumerate(s.parts):
+            out.append(part(cols[i + 1] if i == 0 else residual_add(cols[i + 1], out[i]), grid))
+        rows = relu(s.last(ops.gather.concat_cols(out))).cast(dtype.f32)
+        return rows, s.excite(relu(s.squeeze(mean))).cast(dtype.f32).sigmoid()
+
+    return module(s, forward)
+
+def ecapa(c):
+    """The speaker encoder of dimensions `c`."""
+    wide = len(DILATIONS) * c.channels
+    s = struct(
+        first = time_conv(c.mels, c.channels, 5),
+        blocks = [ecapa_block(c, d) for d in DILATIONS],
+        mix = linear(wide, wide, bias = dtype.f32),
+        score1 = linear(3 * wide, c.scored, bias = dtype.f32),
+        score2 = linear(c.scored, wide, bias = dtype.f32),
+        voice = linear(2 * wide, c.embed, bias = dtype.f32),
+    )
+
+    def forward(s, reading):
+        arm = reading("clip.stem")
+        x = s.first(voxels(arm, "mel", c.mels, c), arm.grid())
+        output("rows", x.cast(dtype.f32), grid = arm.grid())
+        arm = reading("clip.blocks")
+        grid = arm.grid()
+        x = voxels(arm, "held", c.channels, c)
+        mean = reading("clip.gates").input("mean", "row", c.channels, dtype.f32).cast()
+        for i, block in enumerate(s.blocks):
+            rows, gate = block(x, grid, mean)
+            output("rows{}".format(i), rows, grid = grid)
+            output("gate{}".format(i), gate)
+        arm = reading("clip.mix")
+        output("rows", relu(s.mix(voxels(arm, "blocks", wide, c))).cast(dtype.f32), grid = arm.grid())
+        arm = reading("clip.score")
+        scores = relu(s.score1(voxels(arm, "beside", 3 * wide, c)))
+        output("rows", s.score2(ops.elemwise.tanh(scores)).cast(dtype.f32), grid = arm.grid())
+        output("hidden", s.voice(reading("clip.voice").input("pooled", "row", 2 * wide, dtype.f32).cast()))
+
+    return module(s, forward)

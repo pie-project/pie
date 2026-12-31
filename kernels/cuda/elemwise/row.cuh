@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
@@ -73,6 +74,7 @@ __device__ __forceinline__ float block_reduce_max_fast(float local, float* buf)
 
 template <class T, int BLOCK, bool WEIGHT_PLUS_ONE>
 __device__ __forceinline__ void rmsnorm_row(
+    Live live,
     const T* __restrict__ x,
     const T* __restrict__ weight,
     T* __restrict__ y,
@@ -80,20 +82,16 @@ __device__ __forceinline__ void rmsnorm_row(
     int x_row_stride,
     int y_row_stride,
     float eps,
-    int heads,
-    const u32* __restrict__ win)
+    int heads)
 {
-    const int row = blockIdx.x;
+    const u32 row = blockIdx.x;
 
-    if (win != nullptr && row / heads >= static_cast<int>(win[0])) return;
-
-    const int plane_row =
-        win != nullptr ? row + static_cast<int>(win[1]) * heads : row;
+    if (live.past<u32>(row, heads)) return;
 
     const int tid = threadIdx.x;
 
-    const T* xr = x + static_cast<long long>(plane_row) * x_row_stride;
-    T* yr = y + static_cast<long long>(plane_row) * y_row_stride;
+    const T* xr = x + static_cast<long long>(row) * x_row_stride;
+    T* yr = y + static_cast<long long>(row) * y_row_stride;
 
     float local = 0.f;
     for (int i = tid; i < hidden; i += BLOCK) {

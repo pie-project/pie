@@ -13,20 +13,21 @@ pub mod top;
 pub use host_tier::{DeviceMemory, HostTier};
 
 pub use rung::{
-    CheckFire, FireEstimate, GemmShape, NoRung, RungFacts, Terms, TopRung, TopWhy, fire_top,
-    holding, holding_top, measured_effs, model_class, pick, scored, shape_table, top_rung,
+    CheckFire, FireEstimate, GemmShape, NoRung, RungFacts, Terms, TopRung, TopWhy, default_rung,
+    fire_top, halved, holding, holding_top, measured_effs, model_class, past_top, pick, scored,
+    shape_table, top_rung, widest,
 };
 pub use top::{
     Counts, Kept, Refused, choose, choose_shaped, choose_tiled, estimate, line_of, measured_line,
     rectangle,
 };
 
-/// The lanes one fire may carry on the CUDA shell `pie serve` loads (its
+/// The lanes one fire may carry on the CUDA shell `pie-server` loads (its
 /// tokens are the largest rung its card holds, derived at load): the
 /// worker's budget and the estimate check's served-shape load both read it.
 pub const CUDA_FIRE_LANES: u32 = 512;
 
-/// The tokens a kv page holds on the CUDA shell `pie serve` loads: the
+/// The tokens a kv page holds on the CUDA shell `pie-server` loads: the
 /// planner's page.
 pub const CUDA_PAGE_SIZE: u32 = 16;
 
@@ -77,7 +78,6 @@ pub struct Budgets {
     pub max_lanes: u32,
     pub max_tokens: u32,
     pub buckets: Vec<u32>,
-    pub max_adapters: u32,
     pub page_size: u32,
     pub max_context: u32,
     /// Where `max_context` came from ([`ContextFrom`]).
@@ -134,7 +134,6 @@ impl Default for Budgets {
             max_lanes: 256,
             max_tokens: 8192,
             buckets: Vec::new(),
-            max_adapters: 0,
             page_size: 16,
             max_context: 4096,
             context_from: ContextFrom::Default,
@@ -152,7 +151,7 @@ pub enum Checkpoint {
     Path(PathBuf),
     /// Remote shard weight resolution: uses `local_path` zero-copy when present
     /// locally, otherwise streams only this rank's projected `TensorRecipe` slices
-    /// from Head's `SliceStreamServer` at `stream_addr` into `$PIE_HOME/cache/blobs/`.
+    /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/blobs/`.
     Remote {
         local_path: PathBuf,
         stream_addr: String,
@@ -247,6 +246,10 @@ pub struct Residency {
     /// choose its kernels once); one that takes it streams from then on.
     #[serde(default)]
     pub weights_held: bool,
+    /// Whether the load is refused, by name and with what it lacks, where its
+    /// engine would stream weights rather than hold them all on the device
+    /// (`[engine.memory] stream_weights = false`).
+    pub weights_stay: bool,
     /// The most host memory a load pins for a copy of routed experts its
     /// device reads in place (`[engine.memory] pinned_experts`): zero pins
     /// none. `None`: half of what the host has free at load. An engine that
@@ -254,6 +257,9 @@ pub struct Residency {
     /// here.
     #[serde(default)]
     pub pinned_experts: Option<u64>,
+    /// The adapters the load seats beside its weights.
+    #[serde(default)]
+    pub adapters: crate::Adapters,
 }
 
 impl Default for Residency {
@@ -285,7 +291,12 @@ impl Residency {
             disk_kv_dir: None,
             kv_export: false,
             weights_held: false,
+            weights_stay: false,
             pinned_experts: None,
+            adapters: crate::Adapters {
+                served: Vec::new(),
+                brought: false,
+            },
         }
     }
 }
@@ -371,24 +382,14 @@ pub fn refuse_unserved_products(
     }
 }
 
-/// Refuses, by the op's name, a route drawing its top-k only from its best
-/// groups of experts (`linear.moe_route` with `groups`, DeepSeek-V3's) on an
-/// engine `kind` with no kernel for it: refused at load, not at the fire
-/// that would dispatch it.
-pub fn refuse_grouped_routes(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
-    let grouped = trace.nodes.iter().position(|node| {
-        matches!(
-            node.op,
-            poem_ir::Operation::Linear(poem_ir::Linear::MoeRoute {
-                groups: Some(_),
-                ..
-            })
-        )
-    });
-    match grouped {
-        Some(at) => Err(crate::Error::Load(format!(
-            "the {kind} engine has no `linear.moe_route` drawing its top-k from the best groups \
-             of experts, which node {at} states"
+/// Refuses, by the weight's name, a product over a weight held in FP8 codes on
+/// an engine `kind` that multiplies such codes by e4m3 activations alone,
+/// where the product reads its activations as they are.
+pub fn refuse_plain_fp8_products(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    match trace.plain_fp8_product() {
+        Some((weight, stored)) => Err(crate::Error::Load(format!(
+            "the {kind} engine multiplies FP8 codes by e4m3 activations alone, and `{weight}`, \
+             stored as {stored:?}, is multiplied by activations read as they are"
         ))),
         None => Ok(()),
     }
@@ -402,6 +403,25 @@ pub fn refuse_f16_compute(kind: &str, trace: &poem_ir::Trace) -> crate::Result<(
         Some(op) => Err(crate::Error::Load(format!(
             "the {kind} engine has no f16 compute and `{op}` lands f16 rows; a program \
              computing in f16 runs on the cuda, rocm, metal or cpu engine"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses, by the cache's name, a program whose kv is kept at another dtype
+/// than bf16 (`-a kv_dtype=e4m3`) on an engine `kind` whose attention reads
+/// bf16 rows alone.
+pub fn refuse_packed_kv(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    let packed = trace.caches.iter().find_map(|row| match row {
+        poem_ir::CacheRow::Kv {
+            name, dtype, rows, ..
+        } if rows.is_some() || *dtype != poem_ir::Dtype::Bf16 => Some(name),
+        _ => None,
+    });
+    match packed {
+        Some(name) => Err(crate::Error::Load(format!(
+            "the {kind} engine keeps a kv in bf16 alone, and the model is told to keep `{name}` \
+             in another dtype: leave `kv_dtype` out, or serve it on the cuda or rocm engine"
         ))),
         None => Ok(()),
     }

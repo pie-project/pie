@@ -50,10 +50,20 @@ impl Writer {
     }
 }
 
+/// A coded picture as a sample holds it: H.264's NAL units with their
+/// lengths (avcC), or an AV1 temporal unit without its delimiters.
 #[derive(Debug, Clone)]
 pub struct Sample {
-    pub avcc: Vec<u8>,
+    pub data: Vec<u8>,
     pub is_sync: bool,
+}
+
+/// What a video track's samples are coded by: H.264, its parameter sets,
+/// or AV1, its `av1C` payload.
+#[derive(Debug, Clone)]
+pub enum Codec {
+    H264 { sps: Vec<u8>, pps: Vec<u8> },
+    Av1 { config: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -62,8 +72,7 @@ pub struct Track {
     pub height: u32,
     pub timescale: u32,
     pub sample_delta: u32,
-    pub sps: Vec<u8>,
-    pub pps: Vec<u8>,
+    pub codec: Codec,
 }
 
 fn avcc_payload(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, String> {
@@ -202,7 +211,31 @@ pub fn mux_with(
             track.width, track.height
         ));
     }
-    let avcc = avcc_payload(&track.sps, &track.pps)?;
+    // (the sample entry: its kind, the box its stream's configuration rides
+    // in, that configuration, its compressor's name, and the file's brand)
+    let (entry_kind, config_kind, config, compressor, brand) = match &track.codec {
+        Codec::H264 { sps, pps } => (
+            b"avc1",
+            b"avcC",
+            avcc_payload(sps, pps)?,
+            &b"pie H.264"[..],
+            b"avc1",
+        ),
+        Codec::Av1 { config } => {
+            if config.len() < 4 || config[0] != 0x81 {
+                return Err(
+                    "mp4: an av1C that does not start with its marker and version".to_string(),
+                );
+            }
+            (
+                b"av01",
+                b"av1C",
+                config.clone(),
+                &b"pie AV1 (rav1e)"[..],
+                b"av01",
+            )
+        }
+    };
     let n = samples.len() as u32;
     let sound = match sound {
         Some(sound) => Some(coded(sound, sound_frames(u64::from(n), track, sound.rate))?),
@@ -214,7 +247,7 @@ pub fn mux_with(
     let b = w.open(b"ftyp");
     w.bytes(b"isom");
     w.u32(512);
-    for brand in [b"isom", b"iso2", b"avc1", b"mp41"] {
+    for brand in [b"isom", b"iso2", brand, b"mp41"] {
         w.bytes(brand);
     }
     w.close(b);
@@ -223,8 +256,8 @@ pub fn mux_with(
     let data_offset = w.buf.len();
     let mut sizes = Vec::with_capacity(samples.len());
     for s in samples {
-        sizes.push(s.avcc.len() as u32);
-        w.bytes(&s.avcc);
+        sizes.push(s.data.len() as u32);
+        w.bytes(&s.data);
     }
     let sound_offset = w.buf.len();
     if let Some(sound) = &sound {
@@ -320,7 +353,7 @@ pub fn mux_with(
     let stsd = w.open(b"stsd");
     w.full(0, 0);
     w.u32(1);
-    let avc1 = w.open(b"avc1");
+    let entry = w.open(entry_kind);
     w.zeros(6);
     w.u16(1);
     w.u16(0);
@@ -332,16 +365,15 @@ pub fn mux_with(
     w.u32(0x0048_0000);
     w.u32(0);
     w.u16(1);
-    let name = b"pie NVENC H.264";
-    w.bytes(&[name.len() as u8]);
-    w.bytes(name);
-    w.zeros(31 - name.len());
+    w.bytes(&[compressor.len() as u8]);
+    w.bytes(compressor);
+    w.zeros(31 - compressor.len());
     w.u16(0x0018);
     w.u16(0xffff);
-    let avcc_box = w.open(b"avcC");
-    w.bytes(&avcc);
-    w.close(avcc_box);
-    w.close(avc1);
+    let config_box = w.open(config_kind);
+    w.bytes(&config);
+    w.close(config_box);
+    w.close(entry);
     w.close(stsd);
 
     let stts = w.open(b"stts");
@@ -553,7 +585,10 @@ pub fn sample_from_annexb(
             }
         }
     }
-    Sample { avcc, is_sync }
+    Sample {
+        data: avcc,
+        is_sync,
+    }
 }
 
 pub fn mux_annexb(
@@ -575,8 +610,39 @@ pub fn mux_annexb(
         height,
         timescale: num,
         sample_delta: den,
-        sps: sps.ok_or("mp4: the stream carries no SPS")?,
-        pps: pps.ok_or("mp4: the stream carries no PPS")?,
+        codec: Codec::H264 {
+            sps: sps.ok_or("mp4: the stream carries no SPS")?,
+            pps: pps.ok_or("mp4: the stream carries no PPS")?,
+        },
+    };
+    mux_with(&track, &samples, sound)
+}
+
+/// AV1 temporal units (each with whether it starts at a key frame) and their
+/// stream's `av1C` payload, muxed as `mux_annexb` muxes H.264.
+pub fn mux_av1(
+    width: u32,
+    height: u32,
+    fps: f32,
+    config: &[u8],
+    units: &[(Vec<u8>, bool)],
+    sound: Option<&Sound<'_>>,
+) -> Result<Vec<u8>, String> {
+    let samples: Vec<Sample> = (units.iter())
+        .map(|(data, key)| Sample {
+            data: data.clone(),
+            is_sync: *key,
+        })
+        .collect();
+    let (num, den) = frame_rate(fps);
+    let track = Track {
+        width,
+        height,
+        timescale: num,
+        sample_delta: den,
+        codec: Codec::Av1 {
+            config: config.to_vec(),
+        },
     };
     mux_with(&track, &samples, sound)
 }
@@ -601,17 +667,21 @@ fn container_preamble(kind: &[u8; 4]) -> Option<usize> {
         b"moov" | b"trak" | b"edts" | b"mdia" | b"minf" | b"dinf" | b"stbl" | b"udta" | b"mvex"
         | b"moof" | b"traf" => Some(0),
         b"stsd" | b"dref" => Some(8),
-        b"avc1" | b"avc3" | b"hvc1" | b"hev1" => Some(78),
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" => Some(78),
         b"ipcm" | b"mp4a" => Some(28),
         _ => None,
     }
 }
 
 pub fn parse_boxes(data: &[u8]) -> Result<Vec<Node>, String> {
-    parse_at(data, 0, data.len())
+    parse_at(data, 0, data.len(), 0)
 }
 
-fn parse_at(data: &[u8], from: usize, to: usize) -> Result<Vec<Node>, String> {
+/// How deep boxes nest: a sample's configuration is seven down, and a file
+/// that goes on is written to run the reader out of stack.
+const DEEPEST: u32 = 12;
+
+fn parse_at(data: &[u8], from: usize, to: usize, depth: u32) -> Result<Vec<Node>, String> {
     let mut out = Vec::new();
     let mut at = from;
     while at + 8 <= to {
@@ -643,7 +713,9 @@ fn parse_at(data: &[u8], from: usize, to: usize) -> Result<Vec<Node>, String> {
         }
         let body = at + 8;
         let children = match container_preamble(&kind) {
-            Some(pre) if body + pre <= at + size => parse_at(data, body + pre, at + size)?,
+            Some(pre) if body + pre <= at + size && depth < DEEPEST => {
+                parse_at(data, body + pre, at + size, depth + 1)?
+            }
             _ => Vec::new(),
         };
         out.push(Node {

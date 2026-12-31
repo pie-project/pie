@@ -71,7 +71,8 @@ impl Talk {
             live: file.is_none(),
             samples: match file {
                 Some(file) => {
-                    media::clip::wav(&file.bytes(), rate).map_err(|e| format!("audio: {e}"))?
+                    media::clip::at_rate(&file.bytes(), rate, |_| media::clip::Filter::HANN)
+                        .map_err(|e| format!("audio: {e}"))?
                 }
                 None => Vec::new(),
             },

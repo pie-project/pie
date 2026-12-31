@@ -302,7 +302,7 @@ kernel(
     outs = ["y"],
     attrs = [
         "k_heads", "v_heads", "k_dim", "v_dim", "q_scale",
-        "chunked", "lanes", "write_state", "fused_decay", "fused_ok", "fla_aligned",
+        "chunked", "lanes", "write_state", "fused_ok", "fla_aligned",
     ],
     variants = [
         variant(when = {"qkv.dtype": dtype.bf16}, configure = _metal_gated_delta),

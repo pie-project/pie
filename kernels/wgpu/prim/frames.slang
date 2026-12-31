@@ -1,17 +1,23 @@
 // A clip's kept frames in its record (`conv/cache.slang`): bf16 voxels
 // `width` wide, frame after frame of its plane, a voxel an atom of
 // `PIE_STATE_PIECES`. Included after `PIE_STATE_PIECES`, with `slots` a
-// record a clip, `params.state_origin` and `params.held` (the voxels a
-// record holds) declared.
+// record a clip of the fire, `params.state_origin`, `params.held` (the voxels
+// a record holds) and `params.kept_row` (the window's first clip in `slots`,
+// the fire's) declared. A clip `at` is the window's.
 
-// Whether entry `at`'s record holds voxel `voxel`.
+// Whether clip `at` names no record.
+bool kept_none(uint at) {
+    return pie_state_none(PIE_FIRE(kept_row) + at);
+}
+
+// Whether clip `at`'s record holds voxel `voxel`.
 bool kept_holds(uint at, uint voxel) {
-    return voxel < uint(params.held) && !pie_state_none(at);
+    return voxel < uint(params.held) && !kept_none(at);
 }
 
 // The pool word channel `c` of voxel `voxel` lies in; a piece starts a word.
 uint kept_word(uint at, uint voxel, uint width, uint c) {
-    return params.state_origin + pie_piece_unit(at, voxel) * params.slot_stride
+    return params.state_origin + pie_piece_unit(PIE_FIRE(kept_row) + at, voxel) * params.slot_stride
         + (((voxel % params.piece_atoms) * width + c) >> 1);
 }
 

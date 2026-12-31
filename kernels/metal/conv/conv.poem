@@ -51,6 +51,7 @@ def _metal_conv_grid(call, dev):
             i32_val(call.attr("d2", 0)),
             i32_val(call.attr("flag", 0)),
             i32_val(clips),
+            GRID_BASE(1),
         ],
     )
 
@@ -313,7 +314,7 @@ def _metal_conv_avg_down(call, dev):
     c_in = call.cols("x")
     c_out = call.cols("y")
     rows = call.rows("y")
-    if clips <= 0 or block <= 0 or group <= 0 or block % group != 0 or c_in <= 0 or rows <= 0:
+    if clips <= 0 or block <= 0 or group <= 0 or (c_in * block) % group != 0 or c_in <= 0 or rows <= 0:
         return None
     if c_out != (c_in * block) // group:
         return None

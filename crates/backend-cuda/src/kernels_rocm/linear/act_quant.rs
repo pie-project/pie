@@ -609,6 +609,19 @@ pub fn matmul_fp8b32_lanes(
 /// `linear/moe_kit.hip`): a plane read through one must lie under it.
 const FP8_CODES_REACH: u64 = 0xffff_f000;
 
+/// Refuses a product of e4m3 codes on an MI200 (gfx90a), whose matrix core
+/// multiplies none.
+pub(crate) fn fp8_core(op: &'static str) -> Result<(), Error> {
+    use crate::kernels_cuda::jit::{cache, device};
+    if device::current().and_then(cache::arch) == Some("gfx90a") {
+        return Err(refuse(
+            op,
+            "an MI200's matrix core (gfx90a) multiplies no FP8: serve this weight in bf16",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire_fp8_dense(
     ctx: &Ctx,
@@ -620,6 +633,7 @@ fn fire_fp8_dense(
     y: &mut Tensor,
     sb: u32,
 ) -> Result<(), Error> {
+    fp8_core(op)?;
     let act = q;
     let (n, k) = (codes.rows, codes.width);
     // Both tiles read the codes through one buffer descriptor, whose reach

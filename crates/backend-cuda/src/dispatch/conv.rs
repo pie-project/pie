@@ -8,14 +8,14 @@ use crate::run::Run;
 /// The slab a causal convolution gathers the frames it carries over into.
 use crate::kernels_cuda::conv::FRAME_CACHE;
 
-/// The bytes a causal convolution over `rows` rows of `width` bf16 channels
+/// The bytes a causal convolution over `rows` rows of `width` channels
 /// asks for the `frames` frames it carries over: `frames` rows a row of
 /// its input, as a fire whose clips are each a frame long carries. What
 /// its dispatch asks, so what a size-only walk lays and a voxel fit counts
 /// ([`stated_scratch`]).
 #[must_use]
-pub(crate) fn frame_cache_bytes(rows: u32, frames: u32, width: u32) -> u64 {
-    u64::from(rows) * u64::from(frames) * u64::from(width) * 2
+pub(crate) fn frame_cache_bytes(rows: u32, frames: u32, width: u32, dtype: dtype::Dtype) -> u64 {
+    u64::from(rows) * u64::from(frames) * u64::from(width) * dtype.bits().div_ceil(8)
 }
 
 /// The named scratch slabs a convolution's dispatch asks, each slab's
@@ -25,6 +25,7 @@ pub(crate) fn stated_scratch(
     op: &Conv,
     rows: &dyn Fn(poem_ir::ValueId) -> u32,
     width: &dyn Fn(poem_ir::ValueId) -> u32,
+    dtype: &dyn Fn(poem_ir::ValueId) -> dtype::Dtype,
 ) -> Vec<(&'static str, u64)> {
     match op {
         Conv::Conv3d {
@@ -32,7 +33,10 @@ pub(crate) fn stated_scratch(
             pad,
             cache: Some(_),
             ..
-        } => vec![(FRAME_CACHE, frame_cache_bytes(rows(*x), pad[0], width(*x)))],
+        } => vec![(
+            FRAME_CACHE,
+            frame_cache_bytes(rows(*x), pad[0], width(*x), dtype(*x)),
+        )],
         _ => Vec::new(),
     }
 }
@@ -136,6 +140,7 @@ impl Run<'_> {
     fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => {
+                let first = self.grid_base(*y, *y)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.grid")
                 {
@@ -196,6 +201,7 @@ impl Run<'_> {
                         self,
                         &call,
                         crate::plugins::PrimitiveMeta {
+                            grid_bases: [0, first],
                             unwindowed: true,
                             ..Default::default()
                         },
@@ -217,6 +223,7 @@ impl Run<'_> {
                         self.tensor(*grid),
                         rule(*how),
                         &mut self.tensor(*y),
+                        first,
                     )
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -241,13 +248,7 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
-                #[cfg(feature = "rocm")]
-                if *dilation != [1, 1, 1] || *depthwise {
-                    return Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "conv.conv3d (dilated or depthwise)",
-                    });
-                }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if cache.is_none()
                     && let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.conv3d")
@@ -311,9 +312,7 @@ impl Run<'_> {
                     pad_back: *pad_back,
                     causal_t: *causal_t,
                     pad_mode: *pad_mode,
-                    #[cfg(not(feature = "rocm"))]
                     dilation: *dilation,
-                    #[cfg(not(feature = "rocm"))]
                     depthwise: *depthwise,
                 };
                 let x = self.tensor(*x);
@@ -347,7 +346,7 @@ impl Run<'_> {
                     }
                         })?;
                 let rows = x.rows.saturating_mul(frames);
-                let bytes = frame_cache_bytes(x.rows, frames, x.width);
+                let bytes = frame_cache_bytes(x.rows, frames, x.width, x.dtype);
                 let scratch =
                     conv::frame_cache(self.ctx(), usize::try_from(bytes).unwrap_or(usize::MAX))?
                         as u64;
@@ -398,7 +397,7 @@ impl Run<'_> {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                let base = self.grid_base(*grid, *x);
+                let base = self.grid_base(*grid, *x)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.group_norm")
                 {
@@ -460,7 +459,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
                 {
@@ -520,7 +519,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_shuffle")
                 {
@@ -579,7 +578,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_unshuffle")
                 {
@@ -638,7 +637,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.avg_down")
                 {
@@ -697,7 +696,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.resize_bilinear")
@@ -715,48 +714,27 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
                 self.voxel_primitive(&call, bases, "conv.max_down")
             }
-            Conv::Windows {
-                x,
-                grid,
-                tiling: _,
-                y,
-                indptr,
-            } => {
+            Conv::Windows { x, grid, y, .. } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                // (window-major rows start at the first clip's: a cut of them is no window of
-                // a fire-wide grid's)
-                if self.grid_base(*grid, *y) != 0 || self.grid_base(*grid, *indptr) != 0 {
-                    return Err(crate::kernels_cuda::Error::Unsupported { op: "conv.windows" });
-                }
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
-                let bases = [self.grid_base(*grid, *x), 0];
+                let bases = [self.grid_base(*grid, *x)?, 0];
                 self.voxel_primitive(&call, bases, "conv.windows")
             }
-            Conv::Unwindows {
-                x,
-                grid,
-                tiling: _,
-                y,
-            } => {
+            Conv::Unwindows { grid, y, .. } => {
                 if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
                     return Ok(());
                 }
-                if self.grid_base(*grid, *x) != 0 {
-                    return Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "conv.unwindows",
-                    });
-                }
                 let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
                     .expect("the op binds a pack call");
-                let bases = [0, self.grid_base(*grid, *y)];
+                let bases = [0, self.grid_base(*grid, *y)?];
                 self.voxel_primitive(&call, bases, "conv.unwindows")
             }
             Conv::CacheStore {
@@ -766,7 +744,7 @@ impl Run<'_> {
                 cache,
                 x_out,
             } => {
-                let base = self.grid_base(*grid, *x);
+                let base = self.grid_base(*grid, *x)?;
                 let x_t = self.tensor(*x);
                 let grid_t = self.tensor(*grid);
                 let pool = self.recurrent(*cache);
@@ -778,7 +756,7 @@ impl Run<'_> {
                             "a frame-cache store needs the fire's clip lane table, which no lane                              of it staged"
                                 .to_string(),
                     })?;
-                if pool.slab.dtype == dtype::Dtype::Bf16
+                if pool.slab.dtype == x_t.dtype
                     && clip_lanes.dtype == dtype::Dtype::I32
                     && clip_lanes.elements() >= u64::from(grid_t.rows)
                     && let Some(packs) = self.loaded_packs()
@@ -845,7 +823,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*tgrid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.patchify")
                 {
@@ -912,7 +890,7 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                let bases = [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)];
+                let bases = [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.unpatchify")
                 {
@@ -972,7 +950,7 @@ impl Run<'_> {
                 axis,
                 y,
             } => {
-                let base = self.grid_base(*tgrid, *y);
+                let base = self.grid_base(*tgrid, *y)?;
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.cells")
                 {
@@ -1050,13 +1028,16 @@ mod tests {
             let Operation::Conv(op @ Conv::Conv3d { x, pad, cache, .. }) = &node.op else {
                 continue;
             };
-            let stated = super::stated_scratch(op, &|_| 1000, &width);
+            let stated = super::stated_scratch(op, &|_| 1000, &width, &|_| poem::Dtype::Bf16);
             if cache.is_some() {
                 cached += 1;
                 let bytes = 1000 * u64::from(pad[0]) * u64::from(width(*x)) * 2;
                 assert!(bytes > 0);
                 assert_eq!(stated, [(super::FRAME_CACHE, bytes)]);
-                assert_eq!(super::frame_cache_bytes(1000, pad[0], width(*x)), bytes);
+                assert_eq!(
+                    super::frame_cache_bytes(1000, pad[0], width(*x), poem::Dtype::Bf16),
+                    bytes
+                );
             } else {
                 plain += 1;
                 assert!(stated.is_empty());

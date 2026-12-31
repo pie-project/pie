@@ -1,0 +1,319 @@
+# The MOSS speech models that draw a frame's codes one after another: `model(
+# size)` is the model of the size `size` names (`SIZES`). A body (a Qwen3, or
+# a GPT-2 of rotary positions) whose row is a token of text beside a frame's
+# codes, a small transformer over the body's hidden and the codes drawn so far,
+# and the MOSS audio tokenizer, a reading a stage.
+
+load("./lib/gpt2_rope.poem", "gpt2_rope_stack")
+load("./lib/mlp.poem", "gating", "gelu_tanh", "glu")
+load("./lib/moss_codec.poem", "CLIP_PART", "moss_codec")
+load(
+    "./lib/moss_tts.poem",
+    "AUDIO_END",
+    "AUDIO_START",
+    "FIELDS",
+    "HEARD",
+    "IM_END",
+    "IM_START",
+    "SAID",
+    "SLOT_TOKENIZER",
+    "SPOKEN",
+    "codec_of",
+    "fields_told",
+    "framed_rows",
+    "moss_tokenizer",
+    "readings",
+    "run_codec",
+    "speech_meta",
+    "user_turn",
+)
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/qwen3.poem", "qwen3_stack")
+load("./lib/sizes.poem", "sized")
+
+def _qwen3(layers, hidden, q_heads, inter, theta = 1000000.0):
+    return struct(kind = "qwen3", layers = layers, hidden = hidden, q_heads = q_heads, inter = inter, theta = theta, eps = 1e-6)
+
+def _gpt2(layers, hidden, heads, inter, act, theta, eps):
+    return struct(kind = "gpt2", layers = layers, hidden = hidden, heads = heads, inter = inter, act = act, theta = theta, eps = eps)
+
+def _stack(d):
+    if d.kind == "qwen3":
+        return qwen3_stack(d.layers, d.hidden, d.q_heads, 8, 128, d.inter, d.theta, d.eps)
+    act = {"gelu": gelu_tanh, "silu": ops.elemwise.silu}[d.act]
+    return gpt2_rope_stack(d.layers, d.hidden, d.heads, d.inter, d.theta, d.eps, act)
+
+def table_rows(c):
+    """The rows of the small transformer's table: each book's, then one of
+    zeros, beside which it reads the body's hidden, then, where a frame opens
+    with one, the row that opens it."""
+    zero = c.codec.books * c.stride
+    return struct(zero = zero, start = zero + 1 if c.opens else None, count = zero + (2 if c.opens else 1))
+
+def adapters(c):
+    """The gated MLPs of a release whose small transformer is of another width
+    than its body: one into it, and one out of it for each row a frame reads
+    out, the gate's and each book's, picked by the row's place in the table."""
+    rows, outs = table_rows(c), 1 + c.codec.books
+    wide, narrow, inter = c.body.hidden, c.local.hidden, c.adapted
+    # A row is read out as what comes after it.
+    place = [1 + min(i // c.stride + 1, c.codec.books - 1) for i in range(rows.zero)] + [0, 1]
+    s = struct(
+        gate = linear(wide, inter),
+        up = linear(wide, inter),
+        down = linear(inter, narrow),
+        place = embed(rows.count, outs, values = [1.0 if i == at else 0.0 for at in place for i in range(outs)]),
+        out_gate = expert_bank(outs, inter, narrow),
+        out_up = expert_bank(outs, inter, narrow),
+        out_down = expert_bank(outs, wide, inter),
+    )
+
+    def forward(s, y, tokens = None):
+        if tokens == None:
+            return s.down(glu(s.gate(y), gating.swiglu(), up = s.up(y)))
+        at, _ = ops.linear.moe_route(s.place(tokens), outs, 1, routing.softmax())
+        through = lambda x, bank: ops.linear.indexed_matmul(x, bank, at, 1)
+        y = through(glu(through(y, s.out_gate), gating.swiglu(), up = through(y, s.out_up)), s.out_down)
+        # (each norm's gain is folded into the head that reads it)
+        return rmsnorm_no_scale(y, None, c.body.eps)
+
+    return module(s, forward)
+
+def moss_tts_local(c):
+    """The model of dimensions `c`."""
+    k, body = c.codec, c.body
+    rows = table_rows(c)
+    s = struct(
+        tokenizer = c.tokenizer,
+        embed = embed(c.vocab, body.hidden),
+        body = _stack(body),
+        # Each book's rows: its codes, then what stands for no code.
+        codes = embed(rows.count, body.hidden),
+        # Where a release holds them apart from the body's: the rows of the
+        # codes drawn, and the books' heads.
+        local_codes = None if c.tied else embed(rows.count, body.hidden),
+        heads = None if c.tied else linear(body.hidden, k.books * c.stride),
+        local = _stack(c.local),
+        adapters = adapters(c) if c.adapted != None else None,
+        # Whether a frame is said, then whether speech is over.
+        gate = linear(body.hidden, 2) if c.gate != None else None,
+        codec = moss_codec(k),
+    )
+
+    def forward(s, inputs):
+        switch("reading", readings(s, k, ["lm", "local"]))
+        on = lambda name: inputs.on(fact.switch("reading", name))
+        arm = on("lm")
+        output("hidden", s.body(arm, framed_rows(arm, s.embed, s.codes, k.books)).read())
+
+        arm = on("local")
+        table = s.codes if c.tied else s.local_codes
+        y = ops.elemwise.add(table(arm.tokens()), arm.input("seed", "row", body.hidden))
+        if s.adapters != None:
+            y = s.adapters(s.local(arm, s.adapters(y)), arm.tokens()).read()
+        else:
+            y = s.local(arm, y).read()
+        output("logits", ops.linear.lm_head(y, s.codes if c.tied else s.heads))
+        if s.gate != None:
+            output("gate", s.gate(y))
+        run_codec(s, k, on)
+
+    local = {"reading": "local", "seed": rows.zero}
+    if c.opens:
+        local["start"] = rows.start
+    local |= {"gate": c.gate} if c.gate != None else {"end": c.end}
+    if getattr(c, "hold", None) != None:
+        local["hold"] = c.hold
+    if c.ahead != None:
+        local["ahead"] = c.ahead
+    meta = speech_meta(
+        c,
+        reading = "lm",
+        stride = c.stride,
+        token = c.said,
+        prompt = c.prompt,
+        unheard = c.unheard,
+        clip = c.clip,
+        # One that reads its text beside its frames goes on by turns of its own.
+        goes_on = c.turns == None,
+        way = {"local": local},
+        **{name: of for name, of in {"chunk": c.chunk, "turns": c.turns}.items() if of != None},
+    )
+    return program(s, forward, parts = CLIP_PART, meta = meta)
+
+def parted_turn(start, end, audio_start, told):
+    """The prompt of a release that encodes each part of its template alone,
+    its turns' markers by their ids."""
+    return [
+        start,
+        ["user\n"],
+        ["<user_inst>\n- Reference(s):\n"],
+        ["{voice}"],
+        fields_told(told | {"Text": ""}, FIELDS),
+        ["{text}"],
+        ["\n</user_inst>"],
+        end,
+        ["\n"],
+        start,
+        ["assistant\n"],
+        audio_start,
+    ]
+
+# MOSS-TTS-Nano's tokenizer: a SentencePiece BPE that spells spaces run into
+# one, 16384 pieces, its markers among the first.
+NANO_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 16384,
+    prepend = "first",
+    unk_id = 0,
+    specials = {
+        "<|im_start|>": 4,
+        "<|im_end|>": 5,
+        "<|audio_start|>": 6,
+        "<|audio_end|>": 7,
+    },
+)
+
+REALTIME_SYSTEM = """<|im_start|>system
+You are a highly expressive text-to-speech (TTS) engine developed by Mosi Intelligence. 
+You possess natural language understanding, emotional modeling, and multi-style speech generation capabilities, allowing you to generate the corresponding speech based on the text given in the assistant.<|im_end|>
+"""
+
+# Each size by the name `-a size=...` gives it, of its dimensions; its draws
+# are those its release recommends.
+SIZES = {
+    # MOSS-TTS-Nano-100M.
+    "nano": struct(
+        tokenizer = NANO_TOKENIZER,
+        vocab = 16384,
+        body = _gpt2(12, 768, 12, 3072, "gelu", 10000.0, 1e-5),
+        local = _gpt2(1, 768, 12, 3072, "gelu", 10000.0, 1e-5),
+        codec = codec_of("nano", 16),
+        stride = 1025,
+        tied = True,
+        opens = True,
+        adapted = None,
+        gate = {"temperature": 1.5, "top_k": 50},
+        end = None,
+        ahead = None,
+        turns = None,
+        # (its release cuts a long text so in a clip's voice, and says one
+        # whole in its own, where it often stops short of the end; a piece
+        # too stops short now and then, which its release lets it)
+        chunk = {"tokens": 50, "pause": 0.24, "few": 4, "after_few": 0.4, "own": True},
+        hold = {"floor": 0.1, "pace": 2.5},
+        said = 9,
+        prompt = parted_turn(4, 5, 6, {}),
+        unheard = "None",
+        clip = {"prompt": [6, ["{codes}"], 7], "token": 8},
+        sampling = {"temperature": 1.7, "top_k": 25, "top_p": 0.8, "repetition_penalty": 1.0},
+        max_frames = 4096,
+    ),
+    # MOSS-TTS-Realtime, which reads its text a token a frame.
+    "realtime": struct(
+        tokenizer = moss_tokenizer(151669, audio_pad = 151654, text_pad = 151655),
+        vocab = 151936,
+        body = _qwen3(28, 2048, 16, 6144),
+        local = _qwen3(4, 2048, 16, 6144),
+        codec = codec_of("v1", 16),
+        stride = 1027,
+        tied = False,
+        opens = False,
+        adapted = None,
+        gate = None,
+        end = 1026,
+        chunk = None,
+        ahead = {"rows": 12, "first": 1025, "pad": 151655},
+        said = 151655,
+        prompt = [[REALTIME_SYSTEM, "{voice}"], ["<|im_start|>assistant\n"]],
+        # A user's words lead their sound by as many rows, `first` and `last`
+        # beside it.
+        turns = {
+            "user": "<|im_end|>\n<|im_start|>user\n",
+            "reply": "<|im_end|>\n<|im_start|>assistant\n",
+            "ahead": 12,
+            "first": 1025,
+            "last": 1026,
+        },
+        unheard = "",
+        clip = {
+            "prompt": [
+                ["<|im_start|>context\nThe assistant section should be synthesized using the following voice timbre:"],
+                ["{codes}"],
+                ["<|im_end|>\n"],
+            ],
+            "token": 151654,
+        },
+        sampling = {
+            "temperature": 0.8,
+            "top_k": 30,
+            "top_p": 0.6,
+            "repetition_penalty": 1.1,
+            "repetition_window": 50,
+        },
+        max_frames = 4096,
+    ),
+    # MOSS-TTS-Local-Transformer, whose small transformer knows no position.
+    "v1": struct(
+        tokenizer = SLOT_TOKENIZER,
+        vocab = 155648,
+        body = _qwen3(28, 2048, 16, 6144),
+        local = _qwen3(4, 1536, 16, 8960, theta = None),
+        codec = codec_of("v1", 32),
+        stride = 1025,
+        tied = False,
+        opens = True,
+        adapted = 2048,
+        gate = {"temperature": 1.5, "top_k": 50},
+        end = None,
+        ahead = None,
+        turns = None,
+        chunk = None,
+        said = SAID,
+        prompt = user_turn(SPOKEN) + [AUDIO_START],
+        unheard = "None",
+        clip = {
+            "prompt": [["[S{}]:\n"], AUDIO_START, ["{codes}"], AUDIO_END],
+            "token": HEARD,
+            "level": {"dbfs": -20.0, "gain_db": 3.0},
+        },
+        sampling = {"temperature": 1.0, "top_k": 50, "top_p": 0.95, "repetition_penalty": 1.1},
+        max_frames = 4096,
+    ),
+    # MOSS-TTS-Local-Transformer-v1.5.
+    "v1p5": struct(
+        tokenizer = moss_tokenizer(151672, audio_start = 151669, audio_end = 151670, audio_pad = 151671),
+        vocab = 151936,
+        body = _qwen3(36, 2560, 32, 9728),
+        local = _gpt2(1, 2560, 32, 9728, "silu", 1000000.0, 1e-6),
+        codec = codec_of("v2", 12),
+        stride = 1025,
+        tied = True,
+        opens = False,
+        adapted = None,
+        gate = {"temperature": 1.0, "top_k": 50},
+        end = None,
+        ahead = None,
+        turns = None,
+        chunk = None,
+        said = 151656,
+        prompt = parted_turn(IM_START, IM_END, 151669, {"Instruction": "{instructions}", "Tokens": "{frames}", "Language": "{language}"}),
+        unheard = "None",
+        clip = {
+            "prompt": [151669, ["{codes}"], 151670],
+            "token": 151654,
+            "level": {"dbfs": -20.0, "gain_db": 3.0},
+        },
+        sampling = {"temperature": 1.7, "top_k": 25, "top_p": 0.8, "repetition_penalty": 1.0},
+        max_frames = 4096,
+    ),
+}
+
+def config(size = "nano", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name."""
+    return sized("MOSS-TTS-Local", SIZES, size, overrides = overrides)
+
+def model(size = "nano", **overrides):
+    """The model of the size `size` names (`SIZES`)."""
+    return moss_tts_local(config(size = size, **overrides))

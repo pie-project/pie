@@ -104,6 +104,7 @@ fn a_class_reading_its_clip_on_the_token_axis_loads_and_reads_it() {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

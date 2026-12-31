@@ -105,7 +105,7 @@ pub fn matmul(
         || !matches!(gran, 32 | 128)
         || k == 0
         || n == 0
-        || !k.is_multiple_of(128)
+        || !k.is_multiple_of(64)
         || !codes.is_multiple_of(16)
         || !act.ptr.is_multiple_of(16)
     {
@@ -117,8 +117,9 @@ pub fn matmul(
     // A plane at a batch's rows that tiles too few CTAs to fill the card
     // splits K, the codes still read once.
     let sms = ctx.multiprocessors().unwrap_or(108);
-    let wgmma =
-        crate::kernels_cuda::linear::moe::hopper_wgmma() && (WGMMA_FROM..=WGMMA_UNTIL).contains(&m);
+    let wgmma = crate::kernels_cuda::linear::moe::hopper_wgmma()
+        && (WGMMA_FROM..=WGMMA_UNTIL).contains(&m)
+        && k.is_multiple_of(128);
     // wgmma's CTA takes every row of the batch.
     let tiles = n.div_ceil(128) * if wgmma { 1 } else { m.div_ceil(64) };
     let tiled = m > MMA_UNTIL || wgmma;
@@ -140,7 +141,7 @@ pub fn matmul(
                     (
                         bm,
                         stages,
-                        stages * (bm * 64 * 2 + 128 * 64) + 128 * (k / gran),
+                        stages * (bm * 64 * 2 + 128 * 64) + 128 * k.div_ceil(gran),
                     )
                 })
                 .find(|&(.., smem)| ctx.smem_fits(smem))
@@ -254,12 +255,10 @@ pub fn widen(
     k: u32,
     out: u64,
 ) -> Result<(), Error> {
-    if !matches!(gran, 32 | 128) || !k.is_multiple_of(gran) || !k.is_multiple_of(16) {
+    if !matches!(gran, 32 | 128) || !k.is_multiple_of(16) {
         return Err(refuse(
             op,
-            format!(
-                "a block-fp8 plane widens in 16-column runs of whole {gran}-wide blocks, not K {k}"
-            ),
+            format!("a block-fp8 plane widens in 16-column runs of {gran}-wide blocks, not K {k}"),
         ));
     }
     let chunks = u64::from(n) * u64::from(k / 16);

@@ -4,53 +4,107 @@ use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
 use crate::kernels_metal::ssm::{Committed, Paged};
 use crate::kernels_metal::tensor::Tensor;
 
-pub fn copy_words(ctx: &Ctx<'_>, src: Tensor, dst: Tensor, bytes: u64) -> Result<(), Error> {
+/// What a copy of buffered rows moves at once: a word, or a 16-bit value
+/// where a row is an odd count of them, whose last word holds its
+/// neighbour's first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Word,
+    Half,
+}
+
+impl Unit {
+    /// The unit rows of `row_bytes` are copied by.
+    pub fn of(op: &'static str, row_bytes: u64) -> Result<Unit, Error> {
+        match row_bytes % 4 {
+            0 => Ok(Unit::Word),
+            2 => Ok(Unit::Half),
+            _ => Err(refuse(
+                op,
+                format!(
+                    "a buffered row of {row_bytes} bytes is not a whole number of 16-bit values"
+                ),
+            )),
+        }
+    }
+
+    const fn bytes(self) -> u64 {
+        match self {
+            Unit::Word => 4,
+            Unit::Half => 2,
+        }
+    }
+
+    /// How many `bytes` are, for a launch's grid.
+    fn count(self, op: &'static str, bytes: u64) -> Result<u32, Error> {
+        u32::try_from(bytes / self.bytes()).map_err(|_| {
+            refuse(
+                op,
+                format!("{bytes} bytes is more than one launch addresses"),
+            )
+        })
+    }
+
+    /// The kernel `word` or its twin `half`.
+    const fn kernel(self, word: &'static str, half: &'static str) -> Fire {
+        let entry = match self {
+            Unit::Word => word,
+            Unit::Half => half,
+        };
+        Fire::at("runtime/blit.metal", entry)
+    }
+
+    const fn copy(self) -> Fire {
+        self.kernel("rs_copy_words", "rs_copy_halves")
+    }
+
+    const fn copy4(self) -> Fire {
+        self.kernel("rs_copy_words4", "rs_copy_halves4")
+    }
+
+    const fn extend(self) -> Fire {
+        self.kernel("rs_extend_paged", "rs_extend_paged_halves")
+    }
+
+    const fn scatter(self) -> Fire {
+        self.kernel("rs_scatter_paged", "rs_scatter_paged_halves")
+    }
+}
+
+fn copy_rows(ctx: &Ctx<'_>, unit: Unit, src: Tensor, dst: Tensor, bytes: u64) -> Result<(), Error> {
     const OP: &str = "gather.rs_copy";
-    if bytes == 0 {
-        return Ok(());
-    }
-    if !bytes.is_multiple_of(4) {
-        return Err(refuse(
-            OP,
-            format!("{bytes} bytes is not a whole number of 32-bit words"),
-        ));
-    }
-    let words = u32::try_from(bytes / 4).map_err(|_| {
-        refuse(
-            OP,
-            format!("{bytes} bytes is more than one launch addresses"),
-        )
-    })?;
+    let units = unit.count(OP, bytes)?;
     ctx.fire(
-        Fire::at("runtime/blit.metal", "rs_copy_words")
-            .apply(Grid::of([words, 1, 1], [words.min(256), 1, 1])),
-        &[src.arg(), dst.arg_mut(), stated(OP, words)?.arg()],
+        (unit.copy()).apply(Grid::of([units, 1, 1], [units.min(256), 1, 1])),
+        &[src.arg(), dst.arg_mut(), stated(OP, units)?.arg()],
     )
 }
 
-/// The word copies' pipelines: [`copy_words`]'s, [`copy_words_batch`]'s and
-/// the page table's ([`extend_paged`], [`scatter_paged`]).
+/// The row copies' pipelines: [`copy_rows_batch`]'s and the page table's
+/// ([`extend_paged`], [`scatter_paged`]), each by the word and by the half.
 /// Which one a recurrent op launches is its lanes' count of row runs (one
 /// copy, or two to four side by side), which no walked fire states in full;
 /// they are fixed pipelines ([`super::fixed_pipelines`]).
 #[must_use]
-pub fn pipelines() -> [Fire; 4] {
-    [
-        Fire::at("runtime/blit.metal", "rs_copy_words"),
-        Fire::at("runtime/blit.metal", "rs_copy_words4"),
-        Fire::at("runtime/blit.metal", "rs_extend_paged"),
-        Fire::at("runtime/blit.metal", "rs_scatter_paged"),
-    ]
+pub fn pipelines() -> [Fire; 8] {
+    let [word, half] = [Unit::Word, Unit::Half]
+        .map(|unit| [unit.copy(), unit.copy4(), unit.extend(), unit.scatter()]);
+    let ([a, b, c, d], [e, f, g, h]) = (word, half);
+    [a, b, c, d, e, f, g, h]
 }
 
-/// Up to four word copies in one launch, `(src, dst, bytes)` each; the
-/// copies must not overlap one another, since they run side by side.
-pub fn copy_words_batch(ctx: &Ctx<'_>, copies: &[(Tensor, Tensor, u64)]) -> Result<(), Error> {
+/// Up to four copies of whole `unit`s in one launch, `(src, dst, bytes)`
+/// each; the copies must not overlap one another, since they run side by side.
+pub fn copy_rows_batch(
+    ctx: &Ctx<'_>,
+    unit: Unit,
+    copies: &[(Tensor, Tensor, u64)],
+) -> Result<(), Error> {
     const OP: &str = "gather.rs_copy";
     let copies: Vec<&(Tensor, Tensor, u64)> = copies.iter().filter(|c| c.2 > 0).collect();
     match copies.as_slice() {
         [] => return Ok(()),
-        [(src, dst, bytes)] => return copy_words(ctx, *src, *dst, *bytes),
+        [(src, dst, bytes)] => return copy_rows(ctx, unit, *src, *dst, *bytes),
         _ => {}
     }
     if copies.len() > 4 {
@@ -59,23 +113,12 @@ pub fn copy_words_batch(ctx: &Ctx<'_>, copies: &[(Tensor, Tensor, u64)]) -> Resu
             format!("{} copies is more than one launch takes", copies.len()),
         ));
     }
-    let mut words = [0u32; 4];
+    let mut units = [0u32; 4];
     let mut args = Vec::with_capacity(12);
-    for (at, word) in words.iter_mut().enumerate() {
+    for (at, held) in units.iter_mut().enumerate() {
         match copies.get(at) {
             Some((src, dst, bytes)) => {
-                if !bytes.is_multiple_of(4) {
-                    return Err(refuse(
-                        OP,
-                        format!("{bytes} bytes is not a whole number of 32-bit words"),
-                    ));
-                }
-                *word = u32::try_from(bytes / 4).map_err(|_| {
-                    refuse(
-                        OP,
-                        format!("{bytes} bytes is more than one launch addresses"),
-                    )
-                })?;
+                *held = unit.count(OP, *bytes)?;
                 args.push(src.arg());
                 args.push(dst.arg_mut());
             }
@@ -85,10 +128,10 @@ pub fn copy_words_batch(ctx: &Ctx<'_>, copies: &[(Tensor, Tensor, u64)]) -> Resu
             }
         }
     }
-    let widest = words.iter().copied().max().unwrap_or(1).max(1);
-    args.extend(words.iter().map(|w| w.arg()));
+    let widest = units.iter().copied().max().unwrap_or(1).max(1);
+    args.extend(units.iter().map(|w| w.arg()));
     ctx.fire(
-        Fire::at("runtime/blit.metal", "rs_copy_words4").apply(Grid::of(
+        unit.copy4().apply(Grid::of(
             [widest, copies.len() as u32, 1],
             [widest.min(256), 1, 1],
         )),
@@ -96,28 +139,19 @@ pub fn copy_words_batch(ctx: &Ctx<'_>, copies: &[(Tensor, Tensor, u64)]) -> Resu
     )
 }
 
-/// The words of a buffered plane's row, and the launch of `rows` such rows
-/// over `lanes` lanes.
+/// The unit a buffered plane's row is copied by, how many it holds, and the
+/// launch of `rows` such rows over `lanes` lanes.
 fn paged_grid(
     op: &'static str,
     plane: &Paged,
     rows: u32,
     lanes: u32,
-) -> Result<(u32, Grid), Error> {
-    if !plane.row_bytes.is_multiple_of(4) {
-        return Err(refuse(
-            op,
-            format!(
-                "a buffered row of {} bytes is not a whole number of 32-bit words",
-                plane.row_bytes
-            ),
-        ));
-    }
-    let words = plane.row_bytes / 4;
-    Ok((
-        words,
-        Grid::of([words, rows, lanes], [words.clamp(1, 256), 1, 1]),
-    ))
+) -> Result<(Unit, u32, Grid), Error> {
+    let row_bytes = u64::from(plane.row_bytes);
+    let unit = Unit::of(op, row_bytes)?;
+    let units = unit.count(op, row_bytes)?;
+    let grid = Grid::of([units, rows, lanes], [units.clamp(1, 256), 1, 1]);
+    Ok((unit, units, grid))
 }
 
 /// Lays a plane's extended rows in `ext`: each lane's carried rows from its
@@ -137,9 +171,9 @@ pub fn extend_paged(
     if rows == 0 || lanes == 0 {
         return Ok(());
     }
-    let (words, grid) = paged_grid(OP, &plane, rows, lanes)?;
+    let (unit, units, grid) = paged_grid(OP, &plane, rows, lanes)?;
     ctx.fire(
-        Fire::at("runtime/blit.metal", "rs_extend_paged").apply(grid),
+        unit.extend().apply(grid),
         &[
             own.arg(),
             ext.arg_mut(),
@@ -147,7 +181,7 @@ pub fn extend_paged(
             plane.pages.arg(),
             plane.page_tokens.arg(),
             plane.page_bytes.arg(),
-            words.arg(),
+            units.arg(),
             plane.page_ints.arg(),
             indptr.arg(),
             committed.replay.arg(),
@@ -172,16 +206,16 @@ pub fn scatter_paged(
     if rows == 0 || lanes == 0 {
         return Ok(());
     }
-    let (words, grid) = paged_grid(OP, &plane, rows, lanes)?;
+    let (unit, units, grid) = paged_grid(OP, &plane, rows, lanes)?;
     ctx.fire(
-        Fire::at("runtime/blit.metal", "rs_scatter_paged").apply(grid),
+        unit.scatter().apply(grid),
         &[
             own.arg(),
             plane.slab.arg_mut(),
             plane.pages.arg(),
             plane.page_tokens.arg(),
             plane.page_bytes.arg(),
-            words.arg(),
+            units.arg(),
             plane.page_ints.arg(),
             indptr.arg(),
             committed.replay.arg(),

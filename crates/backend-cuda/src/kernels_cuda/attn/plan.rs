@@ -23,7 +23,8 @@ pub struct Device {
 impl Device {
     pub const FLOOR_MAJOR: u32 = 8;
 
-    /// For tests; never a stand-in for a device the probe could not read.
+    /// For tests, and what a size-only walk on a machine with no card plans
+    /// for; never a stand-in for a device the probe could not read.
     pub const L40S: Self = Self {
         num_sm: 142,
         cc_major: 8,
@@ -36,6 +37,9 @@ impl Device {
         #[cfg(feature = "cuda")]
         {
             let _ = ctx;
+            if crate::kernels_cuda::sizing::active() && !crate::device::ctx::present() {
+                return Some(Self::L40S);
+            }
             Some(Self {
                 num_sm: crate::kernels_cuda::jit::device::multiprocessors()?.max(1),
                 cc_major: crate::kernels_cuda::jit::device::compute_capability_major()?,
@@ -518,7 +522,7 @@ pub fn prefill_graph_float_bytes(
         window_left: window.map(|w| w - 1),
         ctas_per_sm: toggles.prefill_ctas_per_sm,
     };
-    Ok(prefill::plan(OP, &req, device, usize::MAX, usize::MAX)?.float_bytes)
+    prefill::float_bytes(OP, &req, device)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,6 +575,10 @@ pub fn upload(ctx: &Ctx, op: &'static str, bytes: &[u8], int_ptr: u64) -> Result
     {
         use cudarc::runtime::sys as rt;
 
+        // On a machine with no card a size-only walk has no ring to lay.
+        if crate::kernels_cuda::sizing::active() && !crate::device::ctx::present() {
+            return Ok(());
+        }
         // From pageable memory the copy holds the host until the stream
         // reaches it (the fire before's kernels), so a plan the next fire
         // stages ahead would wait out the card; a pinned slot leaves it
@@ -778,10 +786,8 @@ mod pinned {
                 }
             };
             if queued && ring.slots.len() >= MOST {
-                // SAFETY: an event this ring created.
-                check(op, "cudaEventSynchronize", unsafe {
-                    rt::cudaEventSynchronize(ring.slots[at].read)
-                })?;
+                crate::device::silence::event(ring.slots[at].read.cast())
+                    .map_err(|why| refuse(op, format!("{why} staging the plan")))?;
             } else if queued || ring.slots.len() <= at {
                 let mut read: rt::cudaEvent_t = core::ptr::null_mut();
                 // SAFETY: an out-pointer for a new event.

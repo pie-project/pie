@@ -1,8 +1,6 @@
 # How a release of the Nemotron-3.5 ASR Streaming family is read onto the
 # program `models/nemotron_asr.poem` makes: Transformers' safetensors.
 
-load("./lib/codec.poem", "told")
-load("../models/nemotron_asr.poem", "config")
 load("./lib/conformer.poem", "ATTN_HF", "read_biased", "read_conformer_layer", "read_subsampler")
 
 # The subsampler's convolutions, by the field names
@@ -36,16 +34,22 @@ def read_hf(b, s, c):
     read_biased(b, s.decoder.dec_proj, "decoder.decoder_projector")
     read_biased(b, s.decoder.joint_head, "joint.head")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("prompt_projector.linear_1.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"decoder.**": compute(target)}
+
+# The file that answers for it.
+serves = "asr.wasm"

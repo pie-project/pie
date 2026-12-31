@@ -56,8 +56,8 @@ fn blocks(
     }
 }
 
-/// A relative bias over `extent` positions, its distances past
-/// `2^log_floor` in log buckets `log_alpha` wide where `log_scaling` says.
+/// A relative bias over `extent` positions, the scores of a row past
+/// `log_scaling`'s count of keys scaled as [`Relative`] says.
 fn relative(
     bias: Option<&Value>,
     extent: Option<u32>,
@@ -248,7 +248,7 @@ pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> anyhow:
     let one = super::elemwise::fill(lse, 1.0);
     let r = super::elemwise::select(&finite, &sig, &one);
     let of = super::elemwise::cast(o, Dtype::F32);
-    let scaled = super::elemwise::mul(&of, &r);
+    let scaled = super::elemwise::mul(&of, &super::rows::spread(&r, head_dim));
     Ok(super::elemwise::cast(&scaled, o.dtype()))
 }
 
@@ -362,6 +362,13 @@ pub fn mla_absorb_q(
     v_head_dim: u32,
 ) -> Value {
     let r = q_nope.rec();
+    // The plan its attention reads stands ahead of it, so that the absorbed
+    // query, the attention and what it absorbs out of it lie together. A model
+    // that keeps no rows has no such attention.
+    let inputs = Input::of(q_nope);
+    if !r.is_pattern() && inputs.keeps_rows() {
+        mla_plan(&inputs, heads, kv_lora_rank);
+    }
     let width = u64::from(heads) * u64::from(kv_lora_rank);
     let q_latent = r.fresh(tensor(q_nope.rows(), width, q_nope.dtype()));
     r.push(
@@ -619,6 +626,7 @@ pub fn pool_kv_append(
     pool: ValueId,
     write_page: &Value,
     write_offset: &Value,
+    ratio: u32,
 ) {
     let r = entries.rec();
     r.push(
@@ -629,6 +637,7 @@ pub fn pool_kv_append(
             pool,
             write_page: write_page.id(),
             write_offset: write_offset.id(),
+            ratio,
         },
         &[
             entries,
@@ -782,7 +791,10 @@ pub fn relative_bias(
     Ok(RaggedMask::RelativeBias {
         table: table.id(),
         max_len,
-        gate: gate.map(Value::id),
+        gate: gate.map(|gate| {
+            let rows = Input::of(gate).row_permutation();
+            super::gather::pack_rows(gate, &rows).id()
+        }),
     })
 }
 
@@ -863,8 +875,8 @@ pub fn voxel_over(
         v.ty()
     );
     anyhow::ensure!(
-        matches!(q.dtype(), Dtype::Bf16 | Dtype::F16),
-        "`attn::voxel` reads bf16 or f16 rows, not {:?}",
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F16 | Dtype::F32),
+        "`attn::voxel` reads bf16, f16 or f32 rows, not {:?}",
         q.dtype()
     );
     anyhow::ensure!(
@@ -891,8 +903,8 @@ pub fn voxel_over(
 /// Attention over channels within each clip of `grid` (`attn.channel`): in
 /// each group of `head_dim` channels, a channel attends the group's, scored
 /// by their planes' product over the clip's rows divided by the square root
-/// of how many rows it has. `q`, `k` and `v` are bf16 `[voxels, G·head_dim]`;
-/// the scores and their softmax are f32.
+/// of how many rows it has. `q`, `k` and `v` are `[voxels, G·head_dim]`, bf16
+/// or f32; the scores and their softmax are f32.
 pub fn channel(
     q: &Value,
     k: &Value,
@@ -910,8 +922,8 @@ pub fn channel(
         v.ty()
     );
     anyhow::ensure!(
-        q.dtype() == Dtype::Bf16,
-        "`attn::channel` reads bf16 rows, not {:?}",
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F32),
+        "`attn::channel` reads bf16 or f32 rows, not {:?}",
         q.dtype()
     );
     anyhow::ensure!(
@@ -935,10 +947,66 @@ pub fn channel(
     Ok(o)
 }
 
+/// Attention of each voxel over the box of voxels around it
+/// (`attn.voxel_window`): `q`, `k` and `v` are `[voxels, H·head_dim]`, bf16
+/// or f32, their positions already turned in. `window` is the box's sides,
+/// `[frames, height, width]`, each odd: centred on its voxel, moved inward at
+/// the clip's edge so it holds as many voxels everywhere, and no wider than
+/// the clip along an axis shorter than it.
+pub fn voxel_window(
+    q: &Value,
+    k: &Value,
+    v: &Value,
+    grid: &Value,
+    window: [u32; 3],
+    head_dim: u32,
+    sm_scale: f32,
+) -> anyhow::Result<Value> {
+    expect_voxels("`attn::voxel_window`'s query", q);
+    expect_grid("`attn::voxel_window`'s grid", grid);
+    anyhow::ensure!(
+        q.ty() == k.ty() && q.ty() == v.ty(),
+        "`attn::voxel_window` reads q, k and v at one type; got {:?}, {:?}, {:?}",
+        q.ty(),
+        k.ty(),
+        v.ty()
+    );
+    anyhow::ensure!(
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F32),
+        "`attn::voxel_window` reads bf16 or f32 rows, not {:?}",
+        q.dtype()
+    );
+    anyhow::ensure!(
+        head_dim > 0 && q.width().is_multiple_of(u64::from(head_dim)),
+        "`attn::voxel_window`'s rows are {} wide, not a whole number of heads of {head_dim}",
+        q.width()
+    );
+    anyhow::ensure!(
+        window.iter().all(|w| w % 2 == 1),
+        "`attn::voxel_window`'s box of {window:?} stands centred on no voxel: each side is odd"
+    );
+    let r = q.rec();
+    let o = r.fresh(q.ty().clone());
+    r.push(
+        Attn::VoxelWindow {
+            q: q.id(),
+            k: k.id(),
+            v: v.id(),
+            grid: grid.id(),
+            window,
+            head_dim,
+            sm_scale,
+            o: o.id(),
+        },
+        &[q, k, v, grid],
+    );
+    Ok(o)
+}
+
 /// Transformer-XL relative-position attention within each clip of `grid`
-/// (`attn.rel_pos`), every head at once: `q`, `k` and `v` are bf16
-/// `[voxels, H·d]`, `bias_u` and `bias_v` f32 `[H, d]` (their rows give
-/// `H`), `rel_k` the bf16 `[H·d, H·d]` (out, in) projection of the relative
+/// (`attn.rel_pos`), every head at once: `q`, `k` and `v` are
+/// `[voxels, H·d]`, bf16 or f32, `bias_u` and `bias_v` f32 `[H, d]` (their rows give
+/// `H`), `rel_k` the `[H·d, H·d]` (out, in) projection, at their dtype, of the relative
 /// positions. A row's position is its raster offset in its clip; the
 /// sinusoids (`base`, 10000 when `None`) and the relative shift are the
 /// op's own. With `chunk`, a row reads its own `chunk` positions and the
@@ -967,8 +1035,8 @@ pub fn rel_pos(
         v.ty()
     );
     anyhow::ensure!(
-        q.dtype() == Dtype::Bf16,
-        "`attn::rel_pos` reads bf16 rows, not {:?}",
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F32),
+        "`attn::rel_pos` reads bf16 or f32 rows, not {:?}",
         q.dtype()
     );
     let width = q.width();
@@ -994,8 +1062,10 @@ pub fn rel_pos(
         "`attn::rel_pos`'s sinusoids pair sin and cos: {width} columns is odd"
     );
     anyhow::ensure!(
-        rel_k.shape == [width, width] && rel_k.dtype == Dtype::Bf16,
-        "`attn::rel_pos`'s position projection is bf16 `[{width}, {width}]`, not {:?} {:?}",
+        rel_k.shape == [width, width] && rel_k.dtype == q.dtype(),
+        "`attn::rel_pos`'s position projection is `[{width}, {width}]` at its rows' {:?}, not \
+         {:?} {:?}",
+        q.dtype(),
         rel_k.dtype,
         rel_k.shape
     );
@@ -1042,7 +1112,7 @@ pub fn rel_pos(
 pub fn capture_scores(
     q: &Value,
     inputs: &Input,
-    kv: &str,
+    kv: ValueId,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -1078,7 +1148,7 @@ pub(crate) const SCORE_ROW: &str = "attn.scores row";
 pub fn score_capture(
     q: &Value,
     inputs: &Input,
-    kv: &str,
+    kv: ValueId,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -1101,7 +1171,7 @@ pub fn score_capture(
         Attn::ScoreCapture {
             q: q.id(),
             plan: plan.id(),
-            cache: inputs.kv(kv),
+            cache: kv,
             head_dim,
             kv_heads,
             q_heads,

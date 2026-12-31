@@ -5,11 +5,12 @@ use poem_exec::fire::{WindowTable, fallback};
 use poem_ir::Trace;
 
 fn test_slots() -> backend_cuda::window::Slots {
-    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
+    backend_cuda::window::Slots::new(64, 512, 8, 1, 4096, 2, 512, false)
 }
 
-/// Served with its MTP head: its drafted rows are a class of their own,
-/// which is what leaves a window owing fallback rows.
+/// Served with its MTP head and a place for an adapter: drafted rows and
+/// adapted ones are classes of their own, which together leave a window owing
+/// fallback rows.
 const DEPLOYMENT: &str = "qwen35(drafter=mtp,size=d0p8b)-mtp-bf16-kv-bf16";
 
 fn budget() -> Budget {
@@ -19,7 +20,6 @@ fn budget() -> Budget {
         buckets: vec![
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
         ],
-        max_adapters: 8,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: 0,
     }
@@ -28,7 +28,9 @@ fn budget() -> Budget {
 fn deployment() -> (Trace, CompiledModel) {
     let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
-        .trace(Platform::Cuda);
+        .with_places([("attn.o_proj", 16)], Platform::Cuda)
+        .and_then(|adapting| adapting.recorded(Platform::Cuda))
+        .unwrap_or_else(|refused| panic!("`{DEPLOYMENT}` traces: {}", refused.0));
     let compiled = compile(&trace, &budget(), &DeviceProfile::default())
         .unwrap_or_else(|refusal| panic!("`{DEPLOYMENT}` bakes: {refusal:?}"));
     assert!(
@@ -82,6 +84,7 @@ fn a_window_p4_promised_whole_is_still_a_bake_integrity_refusal() {
         &indptr(&vec![1; count]),
         backend_cuda::window::Copies::off(),
         test_slots(),
+        None,
     )
     .expect_err("a promise P4 made and this table broke");
     // Refused as a broken promise, the bound P4 counted named: not as a

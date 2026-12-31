@@ -113,7 +113,8 @@ pub struct Rooms {
     /// fires a row.
     score: Option<Room>,
 
-    /// The logits a projection whose bank outgrows one binding lands a run
+    /// The logits a projection whose bank outgrows one binding, or whose odd
+    /// count of columns its ladder lands all but the last of, lands a run
     /// of its rows at a time, side by side, before they take their columns.
     logits: Option<Room>,
 
@@ -138,9 +139,10 @@ impl Rooms {
         routers: &[u32],
         planes: &[u64],
         max_buffer: u64,
+        target: crate::kernels_slang::Target,
     ) -> Rooms {
         let budget = &budgets.tokens;
-        let narrow = narrowed(budget, tokens);
+        let narrow = budget.rung(tokens, tokens);
         let ceiling = FireRows {
             tokens: u64::from(narrow.max_tokens),
             lanes: u64::from(narrow.max_lanes),
@@ -356,12 +358,18 @@ impl Rooms {
                 Operation::Linear(Linear::Matmul {
                     w, y, logits: true, ..
                 }) => match trace.values.get(w.0 as usize).map(|decl| &decl.def) {
-                    Some(Def::Weight(at))
-                        if planes
-                            .get(*at as usize)
-                            .is_some_and(|bytes| *bytes > max_buffer) =>
-                    {
-                        of(*y)
+                    Some(Def::Weight(at)) => {
+                        let at = *at as usize;
+                        let outgrows = planes.get(at).is_some_and(|bytes| *bytes > max_buffer);
+                        let packed = (trace.params.get(at)).is_some_and(|p| p.dtype.bits() < 16);
+                        of(*y).filter(|y| {
+                            outgrows
+                                || packed
+                                    && crate::kernels_slang::linear::qmm::even_columns(
+                                        target, y.width,
+                                    )
+                                    .is_some()
+                        })
                     }
                     _ => None,
                 },
@@ -417,21 +425,6 @@ impl Rooms {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-}
-
-/// `budget` for fires of at most `tokens` tokens and as many lanes, as
-/// `poem_compiler::arena_rung` narrows it for that rung's carve; the budget
-/// itself where `tokens` is its own ceiling or more.
-#[must_use]
-pub fn narrowed(budget: &Budget, tokens: u32) -> Budget {
-    if tokens >= budget.max_tokens {
-        return budget.clone();
-    }
-    let mut narrow = budget.clone();
-    narrow.max_tokens = narrow.max_tokens.min(tokens);
-    narrow.max_lanes = narrow.max_lanes.min(tokens);
-    narrow.buckets.retain(|&rows| rows <= tokens);
-    narrow
 }
 
 /// One fire's rooms where they lie: a rung's [`Rooms`] at `base` of the

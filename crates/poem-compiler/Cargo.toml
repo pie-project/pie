@@ -16,7 +16,7 @@ path = "src/lib.rs"
 default = ["star"]
 star = ["poem/star"]
 # Deployments only tests name (`testing`); no build of the server turns it on.
-test-support = ["star", "dep:serde_json"]
+test-support = ["star", "dep:serde_json", "poem/test-support"]
 
 [dependencies]
 poem = { package = "pie-poem", path = "../poem", default-features = false }
