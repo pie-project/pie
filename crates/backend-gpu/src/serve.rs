@@ -13611,23 +13611,13 @@ impl<B: Serve> Shell<B> {
         let capturing: Vec<bool> = (0..decoding.len())
             .map(|class| self.captures(class))
             .collect();
-        // Each class's outputs a lane of it may read out, captures apart.
-        let readable: Vec<Vec<String>> = (0..decoding.len())
-            .map(|class| {
-                self.readouts
-                    .iter()
-                    .filter(|plane| plane.captured.is_none() && plane.classes.contains(class))
-                    .map(|plane| plane.output.clone())
-                    .collect()
-            })
-            .collect();
         // Where the trace buffers a recurrence, a decode lane carries the
         // rows it has not folded (the lagged fold): its scans are the
         // carried forms, another body. Each shape carrying decode lanes is
         // recorded so too.
         let carried_too = self.rs_buffers.is_some() && self.rs_layout.is_some();
         #[allow(clippy::type_complexity)]
-        let shapes: Vec<(Vec<(usize, u32)>, bool, Buffering, u8)> = shapes
+        let shapes: Vec<(Vec<(usize, u32)>, bool, Buffering, bool)> = shapes
             .into_iter()
             .flat_map(|lanes| {
                 let decodes = lanes
@@ -13655,11 +13645,8 @@ impl<B: Serve> Shell<B> {
                 // form of commands).
                 let pageless = [false, true];
                 let captures = lanes.iter().any(|&(class, _)| capturing[class]);
-                // Its lanes reading out nothing, or every output their class
-                // reads out (a sampler on the host reads its logits): what a
-                // lane reads lays its fire's readout data, so a serving fire
-                // finds a fill laid for its reads.
-                let reading = lanes.iter().any(|&(class, _)| !readable[class].is_empty());
+                // (what else a lane reads out is its fire's data, no body of
+                // its own: its fill is laid at the first fire that reads it)
                 forms
                     .into_iter()
                     .flat_map(move |form| {
@@ -13668,17 +13655,8 @@ impl<B: Serve> Shell<B> {
                             .into_iter()
                             .filter(move |&keys_only| !keys_only || captures)
                             .flat_map(move |keys_only| {
-                                let lanes = lanes.clone();
-                                [false, true]
-                                    .into_iter()
-                                    .filter(move |&reads| !reads || reading)
-                                    .flat_map(move |reads| {
-                                        let lanes = lanes.clone();
-                                        let flags = u8::from(keys_only) | u8::from(reads) << 1;
-                                        std::iter::once((lanes.clone(), false, form, flags))
-                                            .chain(fed.then_some((lanes, true, form, flags)))
-                                    })
-                                    .collect::<Vec<_>>()
+                                std::iter::once((lanes.clone(), false, form, keys_only))
+                                    .chain(fed.then(|| (lanes.clone(), true, form, keys_only)))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -13703,7 +13681,7 @@ impl<B: Serve> Shell<B> {
                     (0..decoding.len()).map(carries).collect();
                 #[allow(clippy::type_complexity)]
                 let mut tagged: Vec<(
-                    (Vec<(usize, u32)>, bool, Buffering, u8),
+                    (Vec<(usize, u32)>, bool, Buffering, bool),
                     usize,
                 )> = shapes
                     .into_iter()
@@ -13712,8 +13690,8 @@ impl<B: Serve> Shell<B> {
                         steps.shape_of(&step).map(|at| (entry, at))
                     })
                     .collect();
-                tagged.sort_by_key(|((lanes, fed, carried, flags), at)| {
-                    (arm_rank(lanes), *at, *fed, *carried as u8, *flags)
+                tagged.sort_by_key(|((lanes, fed, carried, keys_only), at)| {
+                    (arm_rank(lanes), *at, *fed, *carried as u8, *keys_only)
                 });
                 let mut covered = vec![false; steps.len()];
                 for (_, at) in &tagged {
@@ -13834,11 +13812,20 @@ impl<B: Serve> Shell<B> {
             .or_else(|| B::max_maps(self));
         let maps_before = map_count().unwrap_or(0);
         let mut dearest_maps = 0u64;
-        // The process's maps as last read: the file lists every map, so a
-        // read costs as many as the process holds (a kgsl map each driver
-        // allocation, on Android). A recording makes them; a shape that
-        // records none reads the count it left, re-read each 64 shapes.
+        // The process's maps as last read, and the bodies recorded since: the
+        // file lists every map, so a read costs as many as the process holds
+        // (a kgsl map each driver allocation, on Android; tens of thousands
+        // where the sandbox pool is wide). Read after each body where the
+        // maps left hold few more, else each 64 shapes.
         let mut maps_seen = map_count();
+        let mut unread = 0u64;
+        let read_maps = |seen: &mut Option<u64>, unread: &mut u64, dearest: &mut u64| {
+            let now = map_count();
+            if let (Some(before), Some(now), 1..) = (*seen, now, *unread) {
+                *dearest = (*dearest).max(now.saturating_sub(before).div_ceil(*unread));
+            }
+            (*seen, *unread) = (now, 0);
+        };
         let before = rss();
         let mut dearest = 0u64;
         let mut dearest_device = 0u64;
@@ -13847,9 +13834,9 @@ impl<B: Serve> Shell<B> {
         // The most command buffers one composition's bodies took.
         let mut dearest_cmds = 0u64;
         let _ = B::spent();
-        // `flags`: 1 a capturing lane of the pageless form (its key rows
-        // alone), 2 every lane reading out its class's outputs.
-        for (at, (lanes, fed, carried, flags)) in shapes.iter().enumerate() {
+        // `keys_only`: a capturing lane of the pageless form (its key rows
+        // alone).
+        for (at, (lanes, fed, carried, keys_only)) in shapes.iter().enumerate() {
             let used = rss().saturating_sub(before);
             // The next shape's bodies cost what the dearest so far did, on
             // each arm: on the host (its resident bytes) and on the device
@@ -13865,9 +13852,9 @@ impl<B: Serve> Shell<B> {
                 live_cmds.saturating_add(dearest_cmds.saturating_mul(depth as u64)) >= most
             });
             if at % 64 == 0 {
-                maps_seen = map_count();
+                read_maps(&mut maps_seen, &mut unread, &mut dearest_maps);
             }
-            let maps_now = maps_seen;
+            let maps_now = maps_seen.map(|seen| seen.saturating_add(unread * dearest_maps));
             let maps_short = max_maps.zip(maps_now).is_some_and(|(most, now)| {
                 now.saturating_add(dearest_maps.saturating_mul(depth as u64))
                     .saturating_add(maps_before)
@@ -13913,7 +13900,6 @@ impl<B: Serve> Shell<B> {
             for arm in 0..depth {
                 let ahead = rss();
                 let cmds_ahead = B::command_buffers(self).0;
-                let maps_ahead = maps_seen;
                 let left_ahead = self.device.left();
                 let bodies_ahead = self.recorded;
                 let owned = lanes
@@ -13922,11 +13908,8 @@ impl<B: Serve> Shell<B> {
                         let mut lane = self.naming_lane(class, rows)?;
                         // A capturing lane of a pageless form reads its key
                         // rows alone: its fire lays no page row.
-                        if *flags & 1 != 0 {
+                        if *keys_only {
                             lane.reads.retain(|read| read != SCORE_PAGES);
-                        }
-                        if *flags & 2 != 0 {
-                            lane.reads.extend(readable[class].iter().cloned());
                         }
                         self.borrow_pages(&mut lane)?;
                         if *carried != Buffering::None {
@@ -14009,9 +13992,14 @@ impl<B: Serve> Shell<B> {
                 dearest_device = dearest_device.max(on_device);
                 dearest_cmds =
                     dearest_cmds.max(B::command_buffers(self).0.saturating_sub(cmds_ahead));
-                maps_seen = map_count();
-                if let (Some(ahead), Some(after)) = (maps_ahead, maps_seen) {
-                    dearest_maps = dearest_maps.max(after.saturating_sub(ahead));
+                unread += 1;
+                let roomy = max_maps.zip(maps_seen).is_none_or(|(most, seen)| {
+                    let held = seen.saturating_add(maps_before);
+                    let next = dearest_maps.max(1).saturating_mul(128 * depth as u64);
+                    recorded > 0 && most.saturating_sub(held) > next
+                });
+                if !roomy {
+                    read_maps(&mut maps_seen, &mut unread, &mut dearest_maps);
                 }
                 recorded += 1;
             }
