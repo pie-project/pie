@@ -304,6 +304,10 @@ impl LaneCommit {
     }
 }
 
+/// How long the landing of a step its device is done with may take to be
+/// told: host work alone.
+const TOLD_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The instances a fired step attaches, until its landing takes them
 /// (`None` once landed: steps land in any order).
 type Landed = Option<Vec<::engine::InstanceId>>;
@@ -1401,6 +1405,87 @@ impl Lane {
         landed: &mut HashMap<::engine::FrameId, Vec<Landed>>,
         placement: &mut Vec<u32>,
     ) -> std::result::Result<SubmissionCompletion, String> {
+        let (mut sent, mut held) = (Vec::new(), Vec::new());
+        let fired = Self::fire_parts(
+            engine_idx,
+            engine,
+            channels,
+            frame,
+            queues,
+            stash,
+            broker,
+            settlements,
+            inline_faults,
+            landed,
+            placement,
+            &mut sent,
+            &mut held,
+        );
+        if fired.is_err() {
+            // Its fires fail together, and what they name goes back with
+            // this answer: not before the parts already sent have landed.
+            for landing in held {
+                take_landing(landed, landing.frame, landing.step as usize);
+            }
+            // An engine may tell a landing only as its caller drains it.
+            let mut why = None;
+            if sent.iter().any(|id| landed.contains_key(id)) {
+                why = engine.await_device().err().map(|error| error.to_string());
+            }
+            while why.is_none() && sent.iter().any(|id| landed.contains_key(id)) {
+                let landing = match queues.landed.recv_timeout(TOLD_WITHIN) {
+                    Ok(LaneRequest::Landed {
+                        frame,
+                        step,
+                        outcome,
+                    }) => Landing {
+                        frame,
+                        step,
+                        outcome,
+                    },
+                    Ok(_) => continue,
+                    Err(_) => {
+                        why = Some(format!("no landing was told within {TOLD_WITHIN:?}"));
+                        break;
+                    }
+                };
+                if sent.contains(&landing.frame) {
+                    take_landing(landed, landing.frame, landing.step as usize);
+                } else {
+                    Self::land(Some(engine), channels, landed, settlements, broker, landing);
+                }
+            }
+            if let Some(why) = why {
+                tracing::error!(engine = engine_idx, %why, "a failed launch's sent parts are not \
+                     known to have landed: its room goes back all the same");
+                sent.iter().for_each(|id| drop(landed.remove(id)));
+            }
+        }
+        fired
+    }
+
+    /// [`Self::fire_frame`] before its answer: `sent` is each engine frame
+    /// it has in flight, `held` the landings of their steps told meanwhile
+    /// (landed here where it answers the submission).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lane's state a frame reads, each its own"
+    )]
+    fn fire_parts(
+        engine_idx: usize,
+        engine: &mut EngineBox,
+        channels: &ChannelJoin,
+        frame: &mut crate::engine::FrameFire,
+        queues: &Queues,
+        stash: &mut Option<LaneRequest>,
+        broker: &crate::engine::CompletionBroker,
+        settlements: &std::sync::Arc<crate::engine::completion::FrameSettlements>,
+        inline_faults: &InlineFaults,
+        landed: &mut HashMap<::engine::FrameId, Vec<Landed>>,
+        placement: &mut Vec<u32>,
+        sent: &mut Vec<::engine::FrameId>,
+        held: &mut Vec<Landing>,
+    ) -> std::result::Result<SubmissionCompletion, String> {
         use crate::engine::completion;
 
         inline_faults.lock().unwrap().clear();
@@ -1434,9 +1519,6 @@ impl Lane {
             Vec::new();
         // Where `pending` starts in `frame.steps`.
         let mut at = 0usize;
-        // Landings of this frame's own steps told before its books are
-        // kept: landed once they are.
-        let mut held: Vec<Landing> = Vec::new();
         while !pending.is_empty() {
             let submitted = ::engine::FrameSubmission {
                 steps: pending,
@@ -1522,6 +1604,7 @@ impl Lane {
                     Some(step.attachments.iter().map(|a| a.instance).collect())
                 };
                 landed.insert(ticket.id, ran.iter().map(instances).collect());
+                sent.push(ticket.id);
             }
             let mut wakes: Vec<Vec<u64>> = vec![Vec::new(); ran.len()];
             for (step, woken) in ran.iter().zip(&mut wakes) {
@@ -1651,7 +1734,7 @@ impl Lane {
                 broker,
             );
         }
-        for landing in held {
+        for landing in held.drain(..) {
             Self::land(Some(engine), channels, landed, settlements, broker, landing);
         }
         Ok(completion)
