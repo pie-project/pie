@@ -99,7 +99,7 @@ def checkpoints_of(c):
     def read_whole(b, m):
         read(reads(b), m, "dit." if has("dit.txt_in.text_norm.weight") else "")
         if c.edit and has_prefix("te."):
-            read_tower(b, m.te.tower, "te.model.visual.", False)
+            read_tower(b, m.te.tower, "te.model.visual.")
 
     def read(reads, m, p):
         read_dit(reads, m.dit, p)

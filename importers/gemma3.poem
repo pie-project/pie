@@ -2,7 +2,7 @@
 # `models/gemma3.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
+load("./lib/codec.poem", "kernel_rows", "read_expr", "read_tensor")
 load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder")
 
 # A Gemma 3 checkpoint: Hugging Face safetensors under
@@ -13,7 +13,7 @@ def read_tower(b, t):
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     v = lambda leaf: "vision_tower.vision_model." + leaf
     patch = v("embeddings.patch_embedding.weight")
-    read_expr(b, t.patch_embed.w if t != None else None, patch, lambda: flattened(patch, t.patch_embed.w.shape), part = "vision")
+    read_expr(b, t.patch_embed.w if t != None else None, patch, lambda: kernel_rows(patch, t.patch_embed.w.shape), part = "vision")
     tensor(t.patch_embed.bias if t != None else None, v("embeddings.patch_embedding.bias"))
     tensor(t.pos_embed if t != None else None, v("embeddings.position_embedding.weight"))
     tensor(t.post_norm.w if t != None else None, v("post_layernorm.weight"))

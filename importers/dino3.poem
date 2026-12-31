@@ -2,14 +2,14 @@
 # `models/dino3.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_wb")
 
 def read_timm(b, s, c):
     """timm's DINOv3: `patch_embed.proj`, `cls_token`, `reg_token`,
     `blocks.{l}`, `norm`; a SwiGLU MLP as `mlp.w12`/`mlp.w3`,
     `mlp.fc1_g`/`mlp.fc1_x`/`mlp.fc2` or `mlp.fc1`/`mlp.fc2`."""
     pw = "patch_embed.proj.weight"
-    b.read_expr(s.encoder.stem.proj.w, src(pw).transmute(s.encoder.stem.proj.w.shape, stored(pw)))
+    b.read_expr(s.encoder.stem.proj.w, kernel_rows(pw, s.encoder.stem.proj.w.shape))
     b.read(s.encoder.stem.proj.bias, "patch_embed.proj.bias")
     enc = s.encoder
     b.read_expr(enc.cls_token, flattened("cls_token", [c.hidden]))
@@ -47,7 +47,7 @@ def read_hf(b, s, c):
     token."""
     enc = s.encoder
     pw = "embeddings.patch_embeddings.weight"
-    b.read_expr(enc.stem.proj.w, src(pw).transmute(enc.stem.proj.w.shape, stored(pw)))
+    b.read_expr(enc.stem.proj.w, kernel_rows(pw, enc.stem.proj.w.shape))
     b.read(enc.stem.proj.bias, "embeddings.patch_embeddings.bias")
     b.read_expr(enc.cls_token, flattened("embeddings.cls_token", [c.hidden]))
     b.read_expr(enc.reg_token, flattened("embeddings.register_tokens", [c.num_register_tokens, c.hidden]))

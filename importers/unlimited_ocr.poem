@@ -4,7 +4,7 @@
 # beside. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def pick(m, f):
@@ -110,10 +110,10 @@ def read_tower(b, t, v):
         weight(pick(m, "w"), stem + ".weight")
         tensor(pick(m, "bias"), stem + ".bias")
 
-    def flat(w, name):
-        expr(w, name, lambda: flattened(name, w.shape))
+    def kernel(w, name, side):
+        expr(w, name, lambda: kernel_rows(name, w.shape, w.shape[1] // (side * side)))
 
-    flat(pick(pick(t, "patch_embed"), "w"), sam("patch_embed.proj.weight"))
+    kernel(pick(pick(t, "patch_embed"), "w"), sam("patch_embed.proj.weight"), v.patch)
     tensor(pick(pick(t, "patch_embed"), "bias"), sam("patch_embed.proj.bias"))
     tile = 640 // v.patch
     sam_pos = sam("pos_embed")
@@ -134,12 +134,12 @@ def read_tower(b, t, v):
         ln(blk.norm2, bn("norm2"))
         biased(blk.fc1, bn("mlp.lin1"))
         biased(blk.fc2, bn("mlp.lin2"))
-    flat(pick(t, "neck0"), sam("neck.0.weight"))
+    kernel(pick(t, "neck0"), sam("neck.0.weight"), 1)
     ln(pick(t, "neck1"), sam("neck.1"))
-    flat(pick(t, "neck2"), sam("neck.2.weight"))
+    kernel(pick(t, "neck2"), sam("neck.2.weight"), 3)
     ln(pick(t, "neck3"), sam("neck.3"))
-    flat(pick(t, "net2"), sam("net_2.weight"))
-    flat(pick(t, "net3"), sam("net_3.weight"))
+    kernel(pick(t, "net2"), sam("net_2.weight"), 3)
+    kernel(pick(t, "net3"), sam("net_3.weight"), 3)
     tensor(pick(t, "cls"), clip("embeddings.class_embedding"))
     pos = clip("embeddings.position_embedding.weight")
     expr(pick(t, "clip_pos"), pos, lambda: clip_positions(b, t.clip_pos, pos, v.grid, v.block, tile))

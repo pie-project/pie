@@ -4,7 +4,7 @@
 # `model.visual.`.
 
 load("./lib/chat.poem", "UNTHINKING", "templated")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kernel_rows", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 ATTENTION = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj", "q_norm": "q_norm", "k_norm": "k_norm"}
@@ -33,7 +33,7 @@ def read_tower(b, t):
         read_tensor(b, pick(m, "bias"), visual + stem + ".bias", part = "vision")
 
     patch, pe = visual + "patch_embed.proj.weight", pick(pick(t, "patch_embed"), "w")
-    read_expr(b, pe, patch, lambda: flattened(patch, pe.shape), part = "vision")
+    read_expr(b, pe, patch, lambda: kernel_rows(patch, pe.shape), part = "vision")
     read_tensor(b, pick(pick(t, "patch_embed"), "bias"), visual + "patch_embed.proj.bias", part = "vision")
     read_tensor(b, pick(t, "pos_embed"), visual + "pos_embed.weight", part = "vision")
     read_tensor(b, pick(t, "separator"), "model.separator_token", part = "vision")

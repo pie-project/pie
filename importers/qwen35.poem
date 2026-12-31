@@ -16,7 +16,7 @@
 
 load("../models/qwen35.poem", "config")
 load("./lib/chat.poem", "QWEN3", "template_holds", "templated")
-load("./lib/codec.poem", "at_path", "flattened", "held", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
+load("./lib/codec.poem", "at_path", "flattened", "held", "kernel_rows", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
 load("./lib/gguf.poem", "v_head_order")
 load("./lib/rope.poem", "computes")
 
@@ -39,20 +39,12 @@ def read_gdn(b, g, n):
     b.read(g.norm, n("linear_attn.norm.weight"))
     read_weight(b, g.out_proj, n("linear_attn.out_proj.weight"))
 
-def read_tower(b, t, prefix, channels_last):
+def read_tower(b, t, prefix):
     v = lambda leaf: prefix + leaf
     tensor = lambda w, leaf: read_tensor(b, w, v(leaf), part = "vision")
     patch = v("patch_embed.proj.weight")
-    want = t.patch_embed.w.shape if t != None else None
 
-    def patch_embed():
-        flat = flattened(patch, want, broadcast = True)
-        if channels_last:
-            per = want[1] // 3
-            flat = flat.gather(1, [j * 3 + ch for ch in range(3) for j in range(per)])
-        return flat
-
-    read_expr(b, t.patch_embed.w if t != None else None, patch, patch_embed, part = "vision")
+    read_expr(b, t.patch_embed.w if t != None else None, patch, lambda: kernel_rows(patch, t.patch_embed.w.shape), part = "vision")
     tensor(t.patch_embed.bias if t != None else None, "patch_embed.proj.bias")
     tensor(t.pos_embed if t != None else None, "pos_embed.weight")
     blocks = t.blocks if t != None else []
@@ -276,7 +268,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []
     # A format with a tower reads it as the part `vision`; one without
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
-        read_tower(b, s.tower, tower, is_mlx)
+        read_tower(b, s.tower, tower)
     read_drafts(b, s, s.final_norm.w.shape[0], eagle)
     read_dflash(b, s, s.final_norm.w.shape[0], variants)
 

@@ -2,7 +2,7 @@
 # the program `models/qwen4.poem` makes. Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "at_path", "cuts_experts", "flattened", "land", "product", "read_bank", "read_cut", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight", "squeezed")
+load("./lib/codec.poem", "at_path", "cuts_experts", "kernel_rows", "land", "product", "read_bank", "read_cut", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight", "squeezed")
 load("./lib/rope.poem", "computes")
 
 # How a Qwen 3.8 Flash Next checkpoint is laid out: transformers' names,
@@ -74,8 +74,6 @@ LAYOUTS = [
     ),
 ]
 
-CHANNELS = 3
-
 def recognizes(c, layers, cut, layout):
     """`layout` is recognized by its embedding, its hyper-connection stream
     width and layer count (at least `layers` where the program is `cut`
@@ -108,23 +106,13 @@ def read_rows(b, w, name, start, rows, part = None):
     """`w` from rows `start .. start + rows` of the tensor `name`."""
     read_from(b, [(w, name)], lambda: b.read_rows(w, name, start, rows), part = part)
 
-def read_tower(b, t, prefix, channels_last):
+def read_tower(b, t, prefix):
     """The vision tower, the part `vision`, under `prefix`."""
     v = lambda s: prefix + s
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     patch = v("patch_embed.proj.weight")
-    want = t.patch_embed.w.shape if t != None else None
 
-    def patch_embed():
-        flat = flattened(patch, want, broadcast = True)
-        # mlx_vlm's convolution is stored channels-last; a release that
-        # stores it already flat keeps transformers' order.
-        if channels_last and len(shape(patch)) > 2:
-            per = want[1] // CHANNELS
-            flat = flat.gather(1, [j * CHANNELS + ch for ch in range(CHANNELS) for j in range(per)])
-        return flat
-
-    read_expr(b, at_path(t, "patch_embed.w"), patch, patch_embed, part = "vision")
+    read_expr(b, at_path(t, "patch_embed.w"), patch, lambda: kernel_rows(patch, t.patch_embed.w.shape), part = "vision")
     tensor(at_path(t, "patch_embed.bias"), v("patch_embed.proj.bias"))
     tensor(at_path(t, "pos_embed"), v("pos_embed.weight"))
     blocks = t.blocks if t != None else []
@@ -311,7 +299,7 @@ def read(b, s, c, layout, cut):
         read_mixer(r, "mixer.", norm, n("hyper_connection_mixer"), c, False)
 
     if hasattr(s, "tower"):
-        read_tower(b, s.tower, layout.tower, layout.mlx)
+        read_tower(b, s.tower, layout.tower)
 
     p = s.ple
     n = lambda tail: trunk("layers.{}.ple.{}".format(c.ple_layer, tail))

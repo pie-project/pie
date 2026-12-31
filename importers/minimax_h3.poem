@@ -210,7 +210,7 @@ def checkpoints_of(c, m):
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
-        read_tower(builder, m.te.tower, "te.model.visual.", False)
+        read_tower(builder, m.te.tower, "te.model.visual.")
         read_vae(reads, m.vae, "vae.")
         read_encoder(reads, m.enc, "vae.")
         if m.snd != None:

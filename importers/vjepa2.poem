@@ -2,7 +2,7 @@
 # `models/vjepa2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_wb")
 
 def read_block(b, blk, stem):
     read_wb(b, blk.norm1, stem + ".norm1")
@@ -21,8 +21,7 @@ def read_hf(b, s, c):
     patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
     b.read_expr(
         enc.patch_embed.w,
-        # Patchify lays a patch out channel-major, as the conv stores it.
-        src(pw).transmute([c.hidden, patch_w], stored(pw)),
+        kernel_rows(pw, [c.hidden, patch_w], c.in_chans),
     )
     b.read(enc.patch_embed.bias, "encoder.embeddings.patch_embeddings.proj.bias")
     for l, blk in enumerate(enc.layers):

@@ -5,7 +5,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kernel_rows", "read_expr", "read_tensor", "read_weight")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -27,7 +27,7 @@ def read_tower(b, t, p):
 
     patch = pick(pick(t, "patch_embed"), "w")
     pkey = vp("embeddings.patch_embedding.weight")
-    read_expr(b, patch, pkey, lambda: flattened(pkey, patch.shape), part = "vision")
+    read_expr(b, patch, pkey, lambda: kernel_rows(pkey, patch.shape), part = "vision")
     tensor(pick(pick(t, "patch_embed"), "bias"), vp("embeddings.patch_embedding.bias"))
     tensor(pick(t, "pos_embed"), vp("embeddings.position_embedding.weight"))
     ln(pick(t, "post_norm"), vp("post_layernorm"))

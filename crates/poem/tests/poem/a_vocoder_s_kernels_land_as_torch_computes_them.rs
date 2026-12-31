@@ -60,7 +60,7 @@ fn landed(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> BTreeMap<String, Vec<f32>> 
 
 /// Every weight the checkpoint `tensors` lands under `entry` read by
 /// `importer`, f32, by name.
-fn landed_by(
+pub(crate) fn landed_by(
     entry: &str,
     importer: &str,
     tensors: &[(&str, Vec<u64>, Vec<f32>)],

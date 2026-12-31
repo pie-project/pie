@@ -2,7 +2,7 @@
 # `models/dots3_note.poem` makes. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "cuts_experts", "cuts_layers", "flattened", "layer_after", "passes_draft", "read_cut", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "cuts_experts", "cuts_layers", "kernel_rows", "layer_after", "passes_draft", "read_cut", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 # How a Dots3 NOTE checkpoint is laid out: Transformers' names, each
@@ -55,7 +55,7 @@ def read_vision(b, t):
     at = lambda f: f(t) if t != None else None
     tensor = lambda w, name: read_tensor(b, w, "vision_encoder." + name, part = "vision")
     patch = "vision_encoder.patch_embed.proj.weight"
-    read_expr(b, at(lambda t: t.patch_embed.w), patch, lambda: flattened(patch, t.patch_embed.w.shape), part = "vision")
+    read_expr(b, at(lambda t: t.patch_embed.w), patch, lambda: kernel_rows(patch, t.patch_embed.w.shape), part = "vision")
     tensor(at(lambda t: t.patch_embed.bias), "patch_embed.proj.bias")
     tensor(at(lambda t: t.patch_norm.w), "patch_embed.norm.weight")
     tensor(at(lambda t: t.norm.w), "post_trunk_norm.weight")
@@ -102,7 +102,7 @@ def read_audio(b, t):
     for i, conv in enumerate([lambda t: t.conv.conv1, lambda t: t.conv.conv2, lambda t: t.conv.conv3]):
         name = "{}conv2d{}".format(e, i + 1)
         w = at(lambda t: conv(t).w)
-        read_expr(b, w, name + ".weight", lambda: flattened(name + ".weight", w.shape), part = "audio")
+        read_expr(b, w, name + ".weight", lambda: kernel_rows(name + ".weight", w.shape, w.shape[1] // 9), part = "audio")
         tensor(at(lambda t: conv(t).bias), name + ".bias")
     tensor(at(lambda t: t.conv.conv_out), e + "conv_out.weight")
     tensor(at(lambda t: t.encoder.norm.w), e + "layer_norm.weight")

@@ -1668,9 +1668,23 @@ def flattened(name, want, broadcast = False):
     if (not broadcast or product(held) > 1) and product(held) != product(want):
         fail("`{}` is stored {} ({} elements) and the plan reads it as {} ({} elements)".format(
             name, held, product(held), want, product(want)))
+    if len(held) in [4, 5] and held[1] != 3 and held[-1] == 3 and held[-2] == held[-3] and held[-2] != 3:
+        fail("`{}` is stored {}: a kernel over pixels, its channels last; flat, they would be read as cells".format(name, held))
     if held == want:
         return src(name)
     return src(name).transmute(want, stored(name))
+
+def kernel_rows(name, want, channels = 3):
+    """The convolution `name` over `channels` as `want`, a row an output's
+    kernel, each channel's cells together: as it lies where its channels are
+    stored second (torch's), turned where they are last (mlx's)."""
+    held = shape(name, assumed = want)
+    if len(held) < 4 or held[1] == channels:
+        return flattened(name, want, broadcast = True)
+    if held[-1] != channels:
+        fail("`{}` is stored {}: a kernel over {} channels holds them second or last".format(name, held, channels))
+    last = len(held) - 1
+    return src(name).permute(held, [0, last] + list(range(1, last)), stored(name)).transmute(want, stored(name))
 
 def squeezed(name):
     """A depthwise convolution bank stored `[channels, 1, kernel]` or
