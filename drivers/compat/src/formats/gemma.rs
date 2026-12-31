@@ -40,6 +40,9 @@ pub struct Variant {
     /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B, nor
     /// DiffusionGemma).
     pub thought_cue: bool,
+    /// Words said with a call go ahead of it, as Nemotron 3.5 Bolt's template
+    /// writes them; otherwise behind its results.
+    pub words_before_calls: bool,
     /// How the release reads a picture; `None` refuses one (Gemma 2).
     pub vision: Option<Vision>,
 }
@@ -58,6 +61,7 @@ impl Variant {
         Self {
             format,
             thought_cue,
+            words_before_calls: false,
             vision: None,
         }
     }
@@ -68,6 +72,7 @@ impl Variant {
         let mut args = Args::of("Gemma", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
+        args.flag("words_before_calls", &mut variant.words_before_calls)?;
         variant.vision = args.vision()?;
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
@@ -210,19 +215,53 @@ impl Variant {
                 p.control("<|turn>").control(role(m)).control("\n");
             }
             let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
-            if !m.reasoning.is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
+            if !m.thought().is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
                 p.control(CHANNEL_OPEN)
                     .control("thought\n")
-                    .data(&m.reasoning)
+                    .data(m.thought())
                     .control("\n")
                     .control(CHANNEL_CLOSE);
+            }
+            // A message's words, and whether it has none.
+            let words = |p: &mut Pieces| {
+                let mut empty = true;
+                for part in &m.parts {
+                    match part {
+                        Part::Text(text) => {
+                            let text = if model {
+                                without_thoughts(text)
+                            } else {
+                                text.clone()
+                            };
+                            empty &= text.trim().is_empty();
+                            p.data(text.trim());
+                        }
+                        Part::Image(i) => {
+                            empty = false;
+                            p.span(span(spans, skipped + at, *i));
+                        }
+                        Part::Said(mark, text) => {
+                            p.push(*mark, text);
+                        }
+                        Part::Video(_) => {}
+                        Part::Audio(i) => {
+                            empty = false;
+                            p.span(span(sounds, skipped + at, *i));
+                        }
+                    }
+                }
+                empty
+            };
+            called = !m.tool_calls.is_empty();
+            let words_first = called && self.words_before_calls;
+            if words_first {
+                words(&mut p);
             }
             for call in &m.tool_calls {
                 p.control(CALL_OPEN);
                 notation::call(&mut p, &call.name, &call.arguments)?;
                 p.control(CALL_CLOSE);
             }
-            called = !m.tool_calls.is_empty();
             let results = if called {
                 let rest = &messages[at + 1..];
                 let run = rest.iter().take_while(|m| m.role == Role::Tool).count();
@@ -247,32 +286,7 @@ impl Variant {
                     .control(QUOTE)
                     .control("}<tool_response|>");
             }
-            let mut empty = true;
-            for part in &m.parts {
-                match part {
-                    Part::Text(text) => {
-                        let text = if model {
-                            without_thoughts(text)
-                        } else {
-                            text.clone()
-                        };
-                        empty &= text.trim().is_empty();
-                        p.data(text.trim());
-                    }
-                    Part::Image(i) => {
-                        empty = false;
-                        p.span(span(spans, skipped + at, *i));
-                    }
-                    Part::Said(mark, text) => {
-                        p.push(*mark, text);
-                    }
-                    Part::Video(_) => {}
-                    Part::Audio(i) => {
-                        empty = false;
-                        p.span(span(sounds, skipped + at, *i));
-                    }
-                }
-            }
+            let empty = words_first || words(&mut p);
 
             // The model's turn goes on into its next message, and stays
             // open where the conversation ends on results.
@@ -392,6 +406,34 @@ mod tests {
 
     fn variant(format: &str) -> Variant {
         Variant::stated(&json!({ "format": format }), &json!({})).unwrap()
+    }
+
+    /// What Nemotron 3.5 Bolt's own template renders, and Gemma 4's.
+    #[test]
+    fn words_said_with_a_call_stand_where_the_args_state() {
+        let said = Message {
+            tool_calls: vec![ToolCall {
+                id: "a".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            }],
+            ..Message::text(Role::Assistant, "Let me look.")
+        };
+        let result = Message {
+            tool_call_id: Some("a".into()),
+            ..Message::text(Role::Tool, "one")
+        };
+        let req = ChatRequest::new(vec![Message::text(Role::User, "Hi"), said, result]);
+        let call = "<|tool_call>call:f{}<tool_call|><|tool_response>response:f{value:<|\"|>one<|\"|>}<tool_response|>";
+        for (first, want) in [
+            (true, format!("Let me look.{call}")),
+            (false, format!("{call}Let me look.<turn|>\n")),
+        ] {
+            let args = json!({"words_before_calls": first});
+            let variant = Variant::stated(&json!({"format": "gemma4_e"}), &args).unwrap();
+            let written = variant.write(&req, &[], &[]).unwrap().0.text();
+            assert_eq!(written.split_once("model\n").unwrap().1, want);
+        }
     }
 
     #[test]

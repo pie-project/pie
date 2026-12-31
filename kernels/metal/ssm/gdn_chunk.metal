@@ -251,7 +251,8 @@ gdn_chunk(const device bfloat *qkv [[buffer(0)]], const device int *indptr [[buf
         *reinterpret_cast<device float2 *>(y + (size_t(t0 + i) * vh + hv) * dv + col0 + fn) = Y[ct];
     }
     // S = gamma_C S0 + K^T diag(k~ gamma_C / gamma) D.
-    const float last = Gs[C - 1];
+    // Padding adds no decay, but its float prefix can round differently.
+    const float last = Gs[n - 1];
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
       const int i = ct * 8 + fm;

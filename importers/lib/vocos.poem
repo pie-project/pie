@@ -2,6 +2,8 @@
 # `backbone.*`, `head.out.*`) is read onto the module
 # `models/lib/vocos.poem` makes, its names under `prefix`.
 
+load("./codec.poem", "kernel_rows")
+
 # Its state's file: the makers publish a pickle, others the same tensors in
 # safetensors, which is read where both lie there.
 FILES = ["model.safetensors", "pytorch_model.bin"]
@@ -11,8 +13,9 @@ def has_vocos(prefix = ""):
     return has(prefix + "backbone.embed.weight") and has(prefix + "head.out.weight")
 
 def _conv(b, cv, stem):
+    """The convolution `cv`, its channels stored second or last."""
     name = stem + ".weight"
-    b.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+    b.read_expr(cv.w, kernel_rows(name, cv.w.shape, channels = cv.w.shape[1] // cv.taps))
     b.read(cv.bias, stem + ".bias")
 
 def _wb(b, x, stem):

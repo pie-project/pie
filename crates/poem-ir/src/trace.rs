@@ -127,12 +127,12 @@ impl Platform {
             // wafer cuts its rows to bf16 from bf16 or f32.
             Dtype::F16 => matches!(self, Cuda | Metal | Xla),
             Dtype::F32 => matches!(self, Metal | Xla | Cerebras),
-            // Affine codes under scales and biases: CUDA's and Metal's gathers
-            // decode 4 and 8 bits, the wafer decodes at load no u8g32.
+            // Affine codes under scales and biases: CUDA's gather decodes 4
+            // and 8 bits, the wafer decodes at load no u8g32.
             Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64 => true,
             Dtype::U8g32 => self != Cerebras,
             Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
-                matches!(self, Xla | Vulkan | Wgpu | Cerebras)
+                matches!(self, Metal | Xla | Vulkan | Wgpu | Cerebras)
             }
             // Offset-binary codes under f16 gains.
             Dtype::I4g32 | Dtype::I8g32 => self == Cuda,

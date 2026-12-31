@@ -1674,7 +1674,7 @@ impl<B: GpuApi> Inputs<B> {
             let room = bytes.next_power_of_two().min(self.laid.mask_binding);
             let lay = |room| B::Buffer::host(device, room, crate::books::owners::INPUTS);
             self.long_mask = Some(match lay(room) {
-                Err(Fault::Ceiling { .. }) if room > bytes => lay(bytes)?,
+                Err(Fault::DeviceMemory { .. }) if room > bytes => lay(bytes)?,
                 laid => laid?,
             });
         }
@@ -1709,7 +1709,7 @@ impl<B: GpuApi> Inputs<B> {
         let lay = |room| B::Buffer::host(device, room, crate::books::owners::INPUTS);
         let room = bytes.next_power_of_two();
         let grown = match lay(room) {
-            Err(Fault::Ceiling { .. }) if room > bytes => lay(bytes)?,
+            Err(Fault::DeviceMemory { .. }) if room > bytes => lay(bytes)?,
             laid => laid?,
         };
         if let Some(old) = self.group_masks.replace(grown) {

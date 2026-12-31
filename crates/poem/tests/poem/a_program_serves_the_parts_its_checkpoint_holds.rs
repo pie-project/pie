@@ -146,3 +146,25 @@ fn a_config_narrows_the_parts_and_names_only_the_model_s() {
         .unwrap_err();
     assert!(format!("{why}").contains("no part `audio`"), "{why}");
 }
+
+/// Mistral 3 asked for without its tower is of the release that has one all
+/// the same; a size that never had one is of its own.
+#[test]
+fn a_tower_left_out_is_still_its_release_s() {
+    use poem::import::format::{Key, Want};
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    for (size, kind) in [
+        ("small_3p1_24b", "mistral3"),
+        ("devstral_small_24b", "mistral"),
+    ] {
+        let args = poem::Args::parse([&format!("size={size}"), "layers=1", "vision=false"]);
+        let program =
+            Program::open_with_args(&Source::dir(&models), "mistral3.poem", &args.unwrap());
+        let program = program.unwrap_or_else(|e| panic!("{size}: {e:#}"));
+        assert!(program.parts().all(|part| part != "vision"), "{size}");
+        for states in program.states().unwrap() {
+            let of = (states.iter()).find(|s| s.key == Key::Config("model_type".into()));
+            assert_eq!(of.unwrap().want, Want::Text(kind.into()), "{size}");
+        }
+    }
+}

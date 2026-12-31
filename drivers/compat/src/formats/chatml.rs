@@ -18,7 +18,7 @@ pub mod prompt;
 use crate::args::Args;
 use crate::tools::schema::{retojson, tojson};
 use crate::vision::Vision;
-use crate::{Effort, Message};
+use crate::{Effort, Message, Splits};
 use inferlet::pieces::{Encoded, Mark, Pieces};
 use serde_json::Value;
 
@@ -85,14 +85,18 @@ impl ToolSyntax {
 }
 
 /// Where the ChatML releases differ, as a route's `args` state
-/// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// think_default, default_system, default_tools_system, trims, later_systems }`.
+/// it: `{ format, preserve_thinking, tools, python_calls, reasoning_effort,
+/// think_cue, thinks, think_default, default_system, default_tools_system,
+/// trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
     /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
     pub preserve_thinking: bool,
     pub tools: ToolSyntax,
+    /// A past [`ToolSyntax::Xml`] call's booleans and nulls are Python's, as
+    /// Qwen 3.5's template writes them; otherwise JSON's.
+    pub python_calls: bool,
     /// A thinking request's system turn opens with its reasoning-effort
     /// instruction, and an empty system message writes no turn (Qwen3.8).
     pub reasoning_effort: bool,
@@ -124,6 +128,10 @@ pub struct Variant {
     /// A system message past the first is a turn of its own; otherwise the
     /// template writes the first alone (Qwen3-VL).
     pub later_systems: bool,
+    /// When a turn's reasoning is read out of its text. `Always` is QwQ's,
+    /// whose template knows no reasoning apart, and spares a turn nothing
+    /// follows.
+    pub splits: Splits,
     /// How the release reads a picture; `None` refuses one.
     pub vision: Option<Vision>,
 }
@@ -165,6 +173,7 @@ const FORMATS: &[Named] = &[
         think_cue: true,
         always_thinks: true,
         replays_loop: false,
+        splits: Splits::Always,
         default_tools_system: Some(String::new()),
         trims: false,
         ..qwen3()
@@ -220,6 +229,7 @@ fn qwen35() -> Variant {
     Variant {
         preserve_thinking: false,
         tools: ToolSyntax::Xml,
+        python_calls: false,
         reasoning_effort: false,
         think_cue: true,
         think_default: true,
@@ -230,6 +240,7 @@ fn qwen35() -> Variant {
         default_tools_system: None,
         trims: true,
         later_systems: true,
+        splits: Splits::Unstated,
         vision: None,
     }
 }
@@ -238,6 +249,7 @@ fn qwen38() -> Variant {
     Variant {
         preserve_thinking: true,
         reasoning_effort: true,
+        splits: Splits::Never,
         ..qwen35()
     }
 }
@@ -276,6 +288,7 @@ impl Variant {
         args.flag("think_cue", &mut variant.think_cue)?;
         args.flag("think_default", &mut variant.think_default)?;
         args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
+        args.flag("python_calls", &mut variant.python_calls)?;
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;
         args.flag("later_systems", &mut variant.later_systems)?;
@@ -575,21 +588,40 @@ impl Template {
     /// (`preserve`: the templates that preserve it are those that read
     /// `preserve_thinking`), or for a turn after the last user query
     /// (`current`, the current tool loop): always there in the XML
-    /// templates, and in Hermes only when the turn has reasoning to replay. A
-    /// template that knows no thinking is replayed the text alone.
+    /// templates, and in Hermes only when the turn has reasoning to replay or
+    /// is the `last`, which no message follows. A template that knows no
+    /// thinking is replayed the text alone.
     ///
-    /// Where the request gives no reasoning of its own, a template that knows
-    /// thinking takes it from the text, up to its `</think>`, and writes the
-    /// block anew. Any other marker in a turn's text is text.
-    pub fn assistant(&self, p: &mut Pieces, m: &Message, current: bool, preserve: Option<bool>) {
+    /// Where the variant `splits` the text, the block is written anew of the
+    /// reasoning there. Any other marker in a turn's text is text.
+    pub fn assistant(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        current: bool,
+        last: bool,
+        preserve: Option<bool>,
+    ) {
         let blocks = self.think.is_some();
         let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (msg, calls) = (m.content.as_str(), &m.tool_calls);
-        let (reasoning, answer) = match m.reasoning.trim() {
-            _ if !blocks => ("", self.outer(msg)),
-            "" => split_reasoning(msg, trims),
-            reasoning if trims => (reasoning, msg.trim()),
-            reasoning => (reasoning, msg.trim_start_matches('\n')),
+        let splits = match self.variant.splits {
+            _ if !blocks => Splits::Never,
+            Splits::Always if last => Splits::Never,
+            splits => splits,
+        };
+        let (reasoning, answer) = match m.inline(splits, THINK_OPEN, THINK_CLOSE) {
+            Some((reasoning, answer)) if trims => (reasoning.trim(), answer.trim()),
+            Some((reasoning, answer)) => (
+                reasoning.trim_matches('\n'),
+                answer.trim_start_matches('\n'),
+            ),
+            None if !blocks => ("", self.outer(msg)),
+            None if trims => (m.thought().trim(), msg.trim()),
+            None => match m.thought().trim() {
+                "" => ("", msg),
+                reasoning => (reasoning, msg.trim_start_matches('\n')),
+            },
         };
         // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
         let coder = matches!(
@@ -611,7 +643,9 @@ impl Template {
         let keep = blocks
             && (preserves
                 || emptied
-                || (current && v.replays_loop && (v.tools.xml_calls() || !reasoning.is_empty())));
+                || (current
+                    && v.replays_loop
+                    && (v.tools.xml_calls() || last || !reasoning.is_empty())));
         turn(p, "assistant", |p| {
             if keep {
                 p.control("<think>\n").data(reasoning);
@@ -637,26 +671,6 @@ fn turn(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces)) {
     p.control(TURN).control(role).control("\n");
     write(p);
     p.control(TURN_END).close();
-}
-
-/// An assistant turn's reasoning and answer, split where its thinking block
-/// closes: the block ends at the first `</think>` and the answer starts behind
-/// the last. Each is without its outer spaces, or (`trims` false) without the
-/// newlines between it and the block's marks alone.
-fn split_reasoning(msg: &str, trims: bool) -> (&str, &str) {
-    let Some((head, rest)) = msg.split_once(THINK_CLOSE) else {
-        return ("", if trims { msg.trim() } else { msg });
-    };
-    let reasoning = head.rsplit(THINK_OPEN).next().unwrap_or(head);
-    let answer = rest.rsplit(THINK_CLOSE).next().unwrap_or(rest);
-    if trims {
-        (reasoning.trim(), answer.trim())
-    } else {
-        (
-            reasoning.trim_matches('\n'),
-            answer.trim_start_matches('\n'),
-        )
-    }
 }
 
 impl Template {
@@ -696,6 +710,9 @@ impl Template {
                 p.control("{\"name\": \"").data(name);
                 p.control("\", \"arguments\": ");
                 p.data(&retojson(arguments)).control("}");
+            }
+            ToolSyntax::Xml if self.variant.python_calls => {
+                xml_call(p, name, arguments, coder_value);
             }
             ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call(p, name, arguments, tojson),
             ToolSyntax::Coder => xml_call(p, name, arguments, coder_value),
@@ -1012,7 +1029,13 @@ mod tests {
             }
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
-                spelled(&t, |p| t.assistant(p, &assistant(past, &[]), true, None)),
+                spelled(&t, |p| t.assistant(
+                    p,
+                    &assistant(past, &[]),
+                    true,
+                    false,
+                    None
+                )),
                 format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
             );
         }
@@ -1050,6 +1073,24 @@ mod tests {
         );
     }
 
+    /// As Qwen 3.5's template and Qwen 3.6's write one: text is as it came
+    /// in either, and what a list or a table holds is JSON.
+    #[test]
+    fn a_past_call_s_values_are_spelled_as_the_args_state() {
+        for (python, spelled) in [(true, ["True", "None"]), (false, ["true", "null"])] {
+            let args = serde_json::json!({"python_calls": python});
+            let t = stated(find(marked::ADDED).unwrap(), args).unwrap();
+            let arguments = r#"{"a":true,"b":null,"c":"true","d":[false,null]}"#;
+            let [a, b] = spelled;
+            assert_eq!(
+                text(|p| t.call(p, "f", arguments)),
+                format!(
+                    "<tool_call>\n<function=f>\n<parameter=a>\n{a}\n</parameter>\n<parameter=b>\n{b}\n</parameter>\n<parameter=c>\ntrue\n</parameter>\n<parameter=d>\n[false, null]\n</parameter>\n</function>\n</tool_call>"
+                )
+            );
+        }
+    }
+
     /// What Qwen3-Coder-Next's own template renders of a tool, two calls and
     /// their results.
     const CODER_NEXT: &str = "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>f</name>\n<description>Does f.</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>['string', 'null']</type>\n<description>An a.</description>\n<enum>[\"x\", \"y\"]</enum>\n</parameter>\n<parameter>\n<name>b</name>\n<type>integer</type>\n<default>null</default>\n<minimum>1</minimum>\n</parameter>\n<additionalProperties>false</additionalProperties>\n<required>[\"a\"]</required>\n</parameters>\n<strict>true</strict>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>assistant\nSo.\n\n<tool_call>\n<function=f>\n<parameter=a>\ntrue\n</parameter>\n<parameter=b>\nnull\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n<parameter=e>\nx\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n one \n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n";
@@ -1065,7 +1106,7 @@ mod tests {
         ];
         let written = text(|p| {
             t.open(p, None, &[coder_test_tool().to_string()], None);
-            t.assistant(p, &assistant(" So. ", &calls), true, None);
+            t.assistant(p, &assistant(" So. ", &calls), true, false, None);
             t.answers(p, &[" one ", "two"]);
             t.cue(p, false);
         });

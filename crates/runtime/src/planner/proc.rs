@@ -114,6 +114,14 @@ pub(super) struct Proc {
     /// served while that head waits unserved (the rule's second half),
     /// whatever key the head waits under now.
     pub(super) evicted_for: Option<ProcessId>,
+    /// Whom it was let back beside while their requests go on
+    /// ([`super::ResidencyPlanner::let_back_beside`]): put out for one of
+    /// them again, it waits till that one's ends, so a pair swaps once in it.
+    /// Its own ended, none is kept.
+    pub(super) back_beside: Vec<ProcessId>,
+    /// The room holds it beside the one it was put out for, as this pass
+    /// began, or the one that sent it back.
+    pub(super) fits_beside: bool,
     /// Binds served it so far ([`super::ResidencyPlanner::serve_bind_room`]).
     pub(super) binds_served: u64,
     /// The heads this one was evicted for, its restore served ahead of
@@ -244,6 +252,8 @@ impl Proc {
             unfired: false,
             stepped: true,
             evicted_for: None,
+            back_beside: Vec::new(),
+            fits_beside: false,
             binds_served: 0,
             restored_past: Vec::new(),
             last_resort_for: None,

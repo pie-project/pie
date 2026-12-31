@@ -6,8 +6,7 @@
 //! is read) it supplies: [`LandedPass`], and the recording each pass makes.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use engine::channel::ChannelId;
 use engine::program::{Footprint, InstanceId, ProgramId, RingFacts};
@@ -23,6 +22,33 @@ use crate::program::{Refusal, numel_of};
 use crate::serve::DeviceCell;
 use crate::store::Pools;
 use crate::store::layout::CHANNEL;
+
+/// Whether a pass of an instance faulted, which poisons it: `Some(why)` where
+/// that was the device's failure ([`engine::device_lost`]) and no pass's.
+#[derive(Debug, Default)]
+pub struct Faulted(OnceLock<Option<String>>);
+
+impl Faulted {
+    /// A pass faulted, by the device's failure where `device` says why: the
+    /// first stands.
+    pub fn set(&self, device: Option<&str>) {
+        let _ = self.0.set(device.map(engine::device_lost));
+    }
+
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// What a call on `instance`, which is poisoned, is refused by.
+    #[must_use]
+    pub fn refused(&self, instance: InstanceId) -> Refusal {
+        Refusal::Program(match self.0.get() {
+            Some(Some(why)) => format!("instance {instance} is poisoned: {why}"),
+            _ => format!("instance {instance} is poisoned"),
+        })
+    }
+}
 
 /// Ring cells passes on the queue have yet to land, of every instance of the
 /// engine, each by its ring and its sequence: the ring holds a cell for each
@@ -70,10 +96,10 @@ impl Owed {
     /// Waits, woken by each landing, until `ring`'s oldest cell holds its
     /// value, the pass that owes it faulted (it holds none then,
     /// [`held_here`]), or the instance that reads it did.
-    pub fn wait(&self, ring: &ChannelState, faulted: &AtomicBool) {
+    pub fn wait(&self, ring: &ChannelState, faulted: &Faulted) {
         let head = ring.head();
         let mut cells = self.cells.lock().expect("landing lock poisoned");
-        while Owed::holds(&cells, ring, head) && !faulted.load(Ordering::Acquire) {
+        while Owed::holds(&cells, ring, head) && !faulted.is_set() {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 cells = self.landed.wait(cells).expect("landing lock poisoned");
@@ -116,12 +142,12 @@ pub fn landed_here<B: GpuApi>(
     rings: &[Arc<ChannelState>],
     cells: &Cells<B>,
     owed: &Owed,
-    faulted: &AtomicBool,
+    faulted: &Faulted,
 ) -> std::result::Result<(), Refusal> {
     for (channel, ring) in read_here(plan, rings, cells) {
         owed.wait(ring, faulted);
-        if faulted.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if faulted.is_set() {
+            return Err(faulted.refused(instance));
         }
         held_here(ring, instance, &format!("channel {channel}"))?;
     }
@@ -149,11 +175,11 @@ pub fn fold_count(
     instance: InstanceId,
     ring: &ChannelState,
     owed: &Owed,
-    faulted: &AtomicBool,
+    faulted: &Faulted,
 ) -> std::result::Result<Option<u32>, Refusal> {
     owed.wait(ring, faulted);
-    if faulted.load(Ordering::Acquire) {
-        return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+    if faulted.is_set() {
+        return Err(faulted.refused(instance));
     }
     if ring.is_empty() {
         return Err(Refusal::Program(format!(
@@ -186,11 +212,11 @@ pub fn parents(
     instance: InstanceId,
     ring: &ChannelState,
     owed: &Owed,
-    faulted: &AtomicBool,
+    faulted: &Faulted,
 ) -> std::result::Result<Vec<u32>, Refusal> {
     owed.wait(ring, faulted);
-    if faulted.load(Ordering::Acquire) {
-        return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+    if faulted.is_set() {
+        return Err(faulted.refused(instance));
     }
     if ring.is_empty() {
         return Err(Refusal::Program(format!(
@@ -223,7 +249,7 @@ pub struct Cell<B: GpuApi> {
     /// A pass kept a cell here the host has not superseded.
     live: bool,
     /// Whether the instance whose pass kept it faulted since.
-    faulted: Arc<AtomicBool>,
+    faulted: Arc<Faulted>,
 }
 
 #[derive(Debug)]
@@ -349,7 +375,7 @@ impl<B: GpuApi> Cell<B> {
 pub struct Cells<B: GpuApi> {
     channels: Vec<ChannelId>,
     kept: Kept<B>,
-    faulted: Arc<AtomicBool>,
+    faulted: Arc<Faulted>,
 }
 
 /// Refuses a read on the host of `ring`'s oldest cell, `what` of `instance`,
@@ -381,7 +407,7 @@ pub struct Unread<B: GpuApi> {
     id: ChannelId,
     kept: Kept<B>,
     cell: DeviceCell<B>,
-    faulted: Arc<AtomicBool>,
+    faulted: Arc<Faulted>,
     ring: Arc<ChannelState>,
     dtype: eta_ir::Dtype,
 }
@@ -421,7 +447,7 @@ impl<B: GpuApi> Unread<B> {
             waited_us = began.elapsed().as_micros() as u64,
             "a kept cell was read back for the host"
         );
-        if self.faulted.load(Ordering::Acquire) {
+        if self.faulted.is_set() {
             return Err(Refusal::Program(format!(
                 "channel {}: the pass that put the cell this fire reads faulted",
                 self.id
@@ -450,7 +476,7 @@ impl<B: GpuApi> Cells<B> {
 
     /// Set once a pass of the instance faulted, its fire returned.
     #[must_use]
-    pub fn faulted(&self) -> Arc<AtomicBool> {
+    pub fn faulted(&self) -> Arc<Faulted> {
         Arc::clone(&self.faulted)
     }
 
@@ -780,7 +806,7 @@ pub struct Recorded<P> {
     fixups: Vec<(Arc<ChannelState>, u64, Landing)>,
     owed: Vec<OwedCell>,
     owing: Arc<Owed>,
-    faulted: Arc<AtomicBool>,
+    faulted: Arc<Faulted>,
 }
 
 impl<P> Recorded<P> {
@@ -804,7 +830,7 @@ impl<P: LandedPass> Recorded<P> {
         landings: Vec<Landing>,
         rings: &[Arc<ChannelState>],
         owing: &Arc<Owed>,
-        faulted: &Arc<AtomicBool>,
+        faulted: &Arc<Faulted>,
     ) -> Recorded<P> {
         let fixups: Vec<(Arc<ChannelState>, u64, Landing)> = landings
             .into_iter()
@@ -834,7 +860,7 @@ impl<P: LandedPass> Recorded<P> {
     /// The pass never reaches the queue: what waits on its cells finds the
     /// instance poisoned rather than waiting on.
     pub fn never(self) {
-        self.faulted.store(true, Ordering::Release);
+        self.faulted.set(None);
         self.owing.land(&self.owed);
     }
 
@@ -852,6 +878,7 @@ impl<P: LandedPass> Recorded<P> {
             faulted,
             ..
         } = self;
+        let lost = refused.clone();
         let mut fault = refused.or_else(|| match pass.status() {
             Ok(None) => None,
             Ok(Some(code)) => Some(format!(
@@ -871,7 +898,7 @@ impl<P: LandedPass> Recorded<P> {
             }
         }
         if fault.is_some() {
-            faulted.store(true, Ordering::Release);
+            faulted.set(lost.as_deref());
         }
         owing.land(&owed);
         drop(pass);
@@ -1073,7 +1100,9 @@ where
         let lost = refused.clone();
         let refused_now = refused.is_some();
         let report = move |passes: Vec<Recorded<P>>, unread: Option<String>| {
-            let why = refused.or(unread);
+            // (what a landed frame wrote and the host could not read is the
+            // device's failure, not a pass's)
+            let why = refused.or(unread.map(|why| engine::device_lost(&why)));
             let mut faults = Vec::new();
             for pass in passes {
                 let (lanes, instance) = (pass.lanes.clone(), pass.instance);
@@ -1148,9 +1177,8 @@ pub fn outcome_of<P>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ChannelState, InstanceId, Owed, Value, fold_count};
+    use super::{ChannelState, Faulted, InstanceId, Owed, Value, fold_count};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Two fires in flight, each folding by the count the pass before it
     /// puts: the pass's cell is in the `fold` ring from its submit, its
@@ -1162,7 +1190,7 @@ mod tests {
         let instance = InstanceId(1);
         let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
         let owed = Arc::new(Owed::default());
-        let faulted = Arc::new(AtomicBool::new(false));
+        let faulted = Arc::new(Faulted::default());
 
         // The seeded count: the first fire reads it at once.
         assert!(ring.push(&Value::U32(vec![4])));
@@ -1202,13 +1230,27 @@ mod tests {
         lands.join().unwrap();
     }
 
+    /// A call on an instance poisoned by the device's failure is told that,
+    /// and one poisoned by its own pass is not.
+    #[test]
+    fn a_poisoned_instance_says_whose_failure_it_was() {
+        let told = |by: Option<&str>| {
+            let faulted = Faulted::default();
+            faulted.set(by);
+            let refused = faulted.refused(InstanceId(1)).to_string();
+            refused.contains(&format!("[{}] ", engine::DEVICE_LOST))
+        };
+        assert!(told(Some("a read refused")));
+        assert!(!told(None));
+    }
+
     /// A pass that faults lands nothing; the fire waiting on its cell is
     /// refused, not left waiting.
     #[test]
     fn a_fire_behind_a_pass_that_faulted_is_refused() {
         let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
         let owed = Arc::new(Owed::default());
-        let faulted = Arc::new(AtomicBool::new(false));
+        let faulted = Arc::new(Faulted::default());
         assert!(ring.push(&Value::U32(vec![0])));
         owed.owe(&[(Arc::clone(&ring), 0)]);
         let faults = {
@@ -1216,7 +1258,7 @@ mod tests {
             let faulted = Arc::clone(&faulted);
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(20));
-                faulted.store(true, Ordering::Release);
+                faulted.set(None);
                 owed.land(&[(Arc::clone(&ring), 0)]);
             })
         };
@@ -1234,7 +1276,7 @@ mod tests {
     /// up for nothing.
     #[test]
     fn a_fire_waits_for_the_cell_another_instance_s_pass_owes() {
-        let mine = Arc::new(AtomicBool::new(false));
+        let mine = Arc::new(Faulted::default());
         for lands in [true, false] {
             let ring = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));
             let other = Arc::new(ChannelState::host(eta_ir::Dtype::U32, 1, 4));

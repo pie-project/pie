@@ -166,7 +166,7 @@ fn load_engines(
     served_program(
         m,
         &user_cfg.adapters,
-        user_cfg.engine.max_context,
+        (user_cfg.engine.max_context).or(user_cfg.engine.context_at_most),
         &arch,
         resolved_model.path(),
         platform_of(backend),
@@ -218,7 +218,7 @@ fn load_engines(
                 auth_token_file: e.auth_token_file.as_deref(),
                 frames_in_flight,
                 residency,
-                max_context: e.max_context,
+                max_context: e.context(),
                 max_patches: e.max_patches,
                 measure: e.measure,
                 overrides: &model_overrides,
@@ -246,7 +246,7 @@ fn load_engines(
                 auth_token_file: e.auth_token_file.as_deref(),
                 frames_in_flight,
                 residency,
-                max_context: e.max_context,
+                max_context: e.context(),
                 max_patches: e.max_patches,
                 measure: e.measure,
                 overrides: &model_overrides,
@@ -488,7 +488,7 @@ fn load_without_engine(
     let deployment = served_program(
         m,
         &user_cfg.adapters,
-        user_cfg.engine.max_context,
+        (user_cfg.engine.max_context).or(user_cfg.engine.context_at_most),
         &arch,
         &artifact,
         platform_of(backend),
@@ -618,18 +618,18 @@ fn served_adapters(
 }
 
 /// The stored formats the engine `backend` has no kernel for, though the
-/// platform it lowers for reads them as stored: a PTQ1_0 ternary bank on the
-/// CPU engine (served on CUDA's platform), and what the CUDA engine says of
-/// this build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held
-/// widened.
-#[cfg_attr(not(feature = "backend-cuda"), allow(unused_variables))]
+/// platform it lowers for reads them as stored: what the CPU engine (served on
+/// CUDA's platform) says its load does not decode
+/// ([`backend_cpu::UNREAD_STORED`]), and what the CUDA engine says of this
+/// build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held widened.
+#[cfg_attr(
+    not(all(feature = "net", feature = "backend-cuda")),
+    allow(unused_variables)
+)]
 fn unread_stored(backend: &str, cpu: bool) -> &'static [poem_ir::Unread] {
+    #[cfg(feature = "net")]
     if cpu {
-        return &[poem_ir::Unread {
-            dtype: poem_ir::Dtype::Ptq1_0,
-            step: None,
-            dense: false,
-        }];
+        return backend_cpu::UNREAD_STORED;
     }
     #[cfg(feature = "backend-cuda")]
     if backend == "cuda" {
@@ -708,7 +708,7 @@ fn create_engine_group(
         group_idx,
         frames_in_flight,
         residency,
-        cfg.engine.max_context,
+        cfg.engine.context(),
         cfg.engine.max_patches,
         cfg.engine.measure,
         &runtime::engine::load::Overrides {
@@ -775,14 +775,17 @@ fn group_engine(e: &config::EngineConfig, group_idx: usize, engine_idx: usize) -
 #[cfg(test)]
 mod a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it {
     use super::unread_stored;
-    use poem_ir::Dtype;
 
     /// The CPU engine, though served on CUDA's platform, holds a PTQ1_0
     /// bank widened; the CUDA engine as its build says, other engines not.
     #[test]
     fn a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it() {
-        let ternary = |unread: &poem_ir::Unread| unread.holds(Dtype::Ptq1_0, &[2, 256]);
-        assert!(unread_stored("cuda", true).iter().any(ternary));
+        // (built with the server's links, not into an app)
+        #[cfg(feature = "net")]
+        assert!(
+            (unread_stored("cuda", true).iter())
+                .any(|unread| unread.holds(poem_ir::Dtype::Ptq1_0, &[2, 256]))
+        );
         assert!(unread_stored("metal", false).is_empty());
         #[cfg(feature = "backend-cuda")]
         assert_eq!(unread_stored("cuda", false), backend_cuda::UNREAD_STORED);

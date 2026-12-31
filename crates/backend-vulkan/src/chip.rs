@@ -258,7 +258,7 @@ mod tests {
             t.qmm(&t.qmm_at(rows, 4096, 4096, bits, group))[0]
         };
         let row = Qmm::OneRow { lanes: 32, rows: 1 };
-        let vector = Qmm::Qmv { vecs: 4 };
+        let vector = Qmm::Qmv { vecs: 2 };
         for (bits, group) in [(4, 32), (4, 64), (4, 128), (8, 32), (8, 64), (8, 128)] {
             assert_eq!(first(32, 1, bits, group), row, "{bits} bits, group {group}");
             assert_eq!(

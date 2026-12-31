@@ -3,7 +3,7 @@
 # BART encoder-decoder. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight", "shared_table")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_expr", "read_tensor", "read_wb", "read_weight", "shared_table")
 
 def pick(m, f):
     """`m`'s field `f` (its item, `f` an index), None where `m` is."""
@@ -36,25 +36,25 @@ def read_tower(b, t, c):
         weight(pick(m, "w"), stem + ".weight")
         tensor(pick(m, "bias"), stem + ".bias")
 
-    def convolution(m, stem):
+    def convolution(m, stem, channels):
         w, key = pick(m, "w"), stem + ".weight"
-        read_expr(b, w, key, lambda: flattened(key, w.shape), part = "vision")
+        read_expr(b, w, key, lambda: kernel_rows(key, w.shape, channels), part = "vision")
         tensor(pick(m, "bias"), stem + ".bias")
 
     for i in range(len(v.dims)):
         stage = pick(pick(t, "stages"), i) if t != None else None
-        convolution(pick(stage, "proj"), "vision_tower.convs.{}.proj".format(i))
+        convolution(pick(stage, "proj"), "vision_tower.convs.{}.proj".format(i), v.dims[i - 1] if i else 3)
         ln(pick(stage, "norm"), "vision_tower.convs.{}.norm".format(i))
         for j in range(2 * v.depths[i]):
             block = stage.blocks[j] if stage != None else None
             kind, attn = [("spatial_block", "window_attn"), ("channel_block", "channel_attn")][j % 2]
             at = "vision_tower.blocks.{}.{}.{}.".format(i, j // 2, kind)
             attention = pick(block, "attn")
-            convolution(pick(pick(block, "conv1"), "dw"), at + "conv1.fn.dw")
+            convolution(pick(pick(block, "conv1"), "dw"), at + "conv1.fn.dw", 1)
             ln(pick(attention, "norm"), at + attn + ".norm")
             biased(pick(attention, "qkv"), at + attn + ".fn.qkv")
             biased(pick(attention, "proj"), at + attn + ".fn.proj")
-            convolution(pick(pick(block, "conv2"), "dw"), at + "conv2.fn.dw")
+            convolution(pick(pick(block, "conv2"), "dw"), at + "conv2.fn.dw", 1)
             ln(pick(block, "ffn_norm"), at + "ffn.norm")
             biased(pick(block, "fc1"), at + "ffn.fn.net.fc1")
             biased(pick(block, "fc2"), at + "ffn.fn.net.fc2")

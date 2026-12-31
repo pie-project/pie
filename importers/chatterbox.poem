@@ -8,7 +8,7 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
+load("./lib/codec.poem", "conv_rows", "flattened", "read_expr", "read_tensor", "read_time_conv", "stored_as")
 load("./lib/conformer.poem", "read_bn_rstd")
 load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
 
@@ -38,11 +38,6 @@ def checkpoints(b, s, c):
         read_tensor(reads, ln.w, stem + ".weight")
         read_tensor(reads, ln.bias, stem + ".bias")
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        read_expr(reads, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
-        read_tensor(reads, cv.bias, stem + ".bias")
-
     def read_flow_enc_layer(reads, layer, pfx):
         read_ln(reads, layer.norm_mha, pfx + ".norm_mha")
         read_b(reads, layer.q, pfx + ".self_attn.linear_q")
@@ -57,14 +52,14 @@ def checkpoints(b, s, c):
         read_b(reads, layer.w2, pfx + ".feed_forward.w_2")
 
     def read_causal_block(reads, blk, pfx):
-        read_conv(reads, blk.conv, pfx + ".block.0")
+        read_time_conv(reads, blk.conv, pfx + ".block.0")
         read_ln(reads, blk.norm, pfx + ".block.2")
 
     def read_cfm_stage(reads, st, pfx):
         read_causal_block(reads, st.res.block1, pfx + ".0.block1")
         read_b(reads, st.res.time_mlp, pfx + ".0.mlp.1")
         read_causal_block(reads, st.res.block2, pfx + ".0.block2")
-        read_conv(reads, st.res.res_conv, pfx + ".0.res_conv")
+        read_time_conv(reads, st.res.res_conv, pfx + ".0.res_conv")
         for j, tf in enumerate(st.tfs):
             tp = "{}.1.{}.".format(pfx, j)
             read_ln(reads, tf.norm1, tp + "norm1")
@@ -123,11 +118,11 @@ def checkpoints(b, s, c):
         read_tensor(reads, se.input_embed, "flow.input_embedding.weight")
         read_b(reads, se.embed_lin, "flow.encoder.embed.out.0")
         read_ln(reads, se.embed_norm, "flow.encoder.embed.out.1")
-        read_conv(reads, se.pre_conv1, "flow.encoder.pre_lookahead_layer.conv1")
-        read_conv(reads, se.pre_conv2, "flow.encoder.pre_lookahead_layer.conv2")
+        read_time_conv(reads, se.pre_conv1, "flow.encoder.pre_lookahead_layer.conv1")
+        read_time_conv(reads, se.pre_conv2, "flow.encoder.pre_lookahead_layer.conv2")
         for i, layer in enumerate(se.encoders):
             read_flow_enc_layer(reads, layer, "flow.encoder.encoders.{}".format(i))
-        read_conv(reads, se.up_conv, "flow.encoder.up_layer.conv")
+        read_time_conv(reads, se.up_conv, "flow.encoder.up_layer.conv")
         read_b(reads, se.up_lin, "flow.encoder.up_embed.out.0")
         read_ln(reads, se.up_norm, "flow.encoder.up_embed.out.1")
         for i, layer in enumerate(se.up_encoders):
@@ -140,13 +135,13 @@ def checkpoints(b, s, c):
         read_b(reads, cf.time_fc1, "flow.decoder.estimator.time_mlp.linear_1")
         read_b(reads, cf.time_fc2, "flow.decoder.estimator.time_mlp.linear_2")
         read_cfm_stage(reads, cf.down, "flow.decoder.estimator.down_blocks.0")
-        read_conv(reads, cf.down_conv, "flow.decoder.estimator.down_blocks.0.2")
+        read_time_conv(reads, cf.down_conv, "flow.decoder.estimator.down_blocks.0.2")
         for i, mid in enumerate(cf.mids):
             read_cfm_stage(reads, mid, "flow.decoder.estimator.mid_blocks.{}".format(i))
         read_cfm_stage(reads, cf.up, "flow.decoder.estimator.up_blocks.0")
-        read_conv(reads, cf.up_conv, "flow.decoder.estimator.up_blocks.0.2")
+        read_time_conv(reads, cf.up_conv, "flow.decoder.estimator.up_blocks.0.2")
         read_causal_block(reads, cf.final_block, "flow.decoder.estimator.final_block")
-        read_conv(reads, cf.final_proj, "flow.decoder.estimator.final_proj")
+        read_time_conv(reads, cf.final_proj, "flow.decoder.estimator.final_proj")
 
         def read_hift_conv(cv, stem, c_in, c_out, k):
             read_weight_normed(reads, cv.w, stem, [c_out, c_in, k])
@@ -173,7 +168,7 @@ def checkpoints(b, s, c):
             read_conv_transpose(reads, vc.ups[i], "mel2wav.ups.{}".format(i), ch, c_out, k, r, (k - r) // 2)
             down = "mel2wav.source_downs.{}".format(i)
             taps = vc.source_downs[i].w.shape[1] // n_bins
-            read_expr(reads, vc.source_downs[i].w, down + ".weight", lambda: src(down + ".weight").transmute([c_out, n_bins * taps], stored(down + ".weight")))
+            read_expr(reads, vc.source_downs[i].w, down + ".weight", lambda: conv_rows(src(down + ".weight"), down + ".weight", [c_out, n_bins * taps], taps))
             read_tensor(reads, vc.source_downs[i].bias, down + ".bias")
             read_hift_resblock(vc.source_resblocks[i], "mel2wav.source_resblocks.{}".format(i), c_out, c.hift_src_kernels[i])
             for j, rb in enumerate(vc.resblocks[i]):
@@ -225,7 +220,7 @@ def checkpoints(b, s, c):
         def picture(x, conv, norm):
             name = conv + ".weight"
             w = x.conv.w
-            read_expr(reads, w, name, lambda: src(name).permute([w.shape[0], w.shape[1] // 9, 3, 3], [0, 1, 3, 2], stored(name)).transmute(w.shape, stored(name)), part = "clip")
+            read_expr(reads, w, name, lambda: stored_as(name, [w.shape[0], w.shape[1] // 9, 3, 3]).permute([w.shape[0], w.shape[1] // 9, 3, 3], [0, 1, 3, 2], stored(name)).transmute(w.shape, stored(name)), part = "clip")
             bn(x.norm, norm)
 
         e = m.speaker

@@ -4,7 +4,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   vit_base_patch32  openai/clip-vit-base-patch32@3d74acf9 pytorch_model.bin
 
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_wb")
 
 def read_encoder_layers(b, layers, prefix):
     for l, w in enumerate(layers):
@@ -30,7 +30,7 @@ def read_hf(b, s):
     b.read(t.text_proj, "text_projection.weight")
     b.read_expr(t.logit_scale, flattened("logit_scale", [1]))
     pw = "vision_model.embeddings.patch_embedding.weight"
-    b.read_expr(s.vision.stem.proj.w, src(pw).transmute(s.vision.stem.proj.w.shape, stored(pw)))
+    b.read_expr(s.vision.stem.proj.w, kernel_rows(pw, s.vision.stem.proj.w.shape))
     v = s.vision
     b.read(v.class_embed, "vision_model.embeddings.class_embedding")
     b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")

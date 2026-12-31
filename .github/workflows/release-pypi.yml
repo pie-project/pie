@@ -165,6 +165,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     steps:
+      # A dry run of pie-server takes this checkout's client, whose release comes first.
+      - if: inputs.dry_run && inputs.package == 'pie-server'
+        uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
@@ -177,6 +180,7 @@ jobs:
       - name: smoke test
         run: |
           python -m venv smoke
+          if [ -d packages/python/client ]; then smoke/bin/pip install ./packages/python/client; fi
           case "${{ inputs.package }}" in
             pie-client) smoke/bin/pip install dist/*.whl && smoke/bin/python -c "import pie_client" && smoke/bin/pie-client --help >/dev/null ;;
             inferlet)   smoke/bin/pip install dist/*.whl && smoke/bin/pip show inferlet >/dev/null ;;  # `import inferlet` needs a componentize-py build

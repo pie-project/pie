@@ -615,6 +615,7 @@ async fn run_worker_until_exit(
             },
             async move {
                 if let Some(mut h) = h_flt.lock().await.take() {
+                    h.last_words().await;
                     h.disconnect_control_plane().await;
                     h.shutdown().await;
                 }

@@ -242,6 +242,17 @@ pub struct LoadedGpuPacks {
     max_workgroup_mem: u32,
 }
 
+/// Whether calls go as a tab's do, which evaluates no `configure`, maps no
+/// file and binds its pool as one segment: in a tab, and where `PIE_TEST_TAB_ROAD` asks it of a test's build
+/// (`test-limits`), which no served one is.
+#[must_use]
+pub fn tab_road() -> bool {
+    static ASKED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(feature = "test-limits") && std::env::var_os("PIE_TEST_TAB_ROAD").is_some()
+    });
+    cfg!(target_arch = "wasm32") || *ASKED
+}
+
 /// Process-wide built-in Vulkan/WGPU kernel catalog shared across `dispatch/*.rs`.
 pub(crate) fn builtin_packs(is_vulkan: bool) -> &'static LoadedGpuPacks {
     static VK_PACKS: std::sync::LazyLock<LoadedGpuPacks> =
@@ -308,7 +319,7 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.primitive_specs.contains_key(symbol)
+            !tab_road() && self.primitive_specs.contains_key(symbol)
         }
     }
 
@@ -329,6 +340,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
                 return Ok(false);
             };
@@ -358,6 +372,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let poem_ir::Binding::Pack(bid) = cand.binding else {
                 return Ok(false);
             };
@@ -514,9 +531,6 @@ impl LoadedGpuPacks {
         // representative row count up to `names.most_rows()` so every pipeline
         // that any serving rung may launch is pre-compiled at load (`built_in_fire == 0`).
         if let Some(names) = run.ctx.naming() {
-            use crate::backend::Tactics as _;
-            use crate::kernels_slang::Tier;
-
             let call_snap =
                 build_gpu_call_snapshot(run, call, slots, fan, bucket_rows, one_segment);
 
@@ -576,30 +590,14 @@ impl LoadedGpuPacks {
                 Vec::new()
             };
 
-            // (every tactic of the load at every count: a plan may turn on the
-            // rows between a tactic's first row and the next count)
-            let dev_tier = run.tier();
-            let widest = probes.last().copied().unwrap_or(most_rows);
-            let tactics = run.tuning().gemm_tactics(dev_tier, widest);
             let mut plans_for_naming: Vec<poem_ir::ConcreteLaunchPlan> = Vec::new();
             let mut any_declined = false;
-            for (&r, tactic) in probes
-                .iter()
-                .flat_map(|r| tactics.iter().map(move |tactic| (r, tactic)))
-            {
-                let tier = tactic.tier;
+            for &r in &probes {
                 let mut probe = call_snap.clone();
                 probe.bucket_rows = r;
                 let scaled_rows = r.saturating_mul(fan);
                 for slot_name in &dynamic_row_slots {
                     probe.rows.insert(slot_name.clone(), scaled_rows);
-                }
-                for (has, held) in [
-                    ("has_coopmat", dev_tier.multiplies() || tier.multiplies()),
-                    ("has_bf16_matrix", tier == Tier::Bf16Matrix),
-                ] {
-                    let held = poem_ir::BoundAttr::Bool(held);
-                    probe.tuning.insert(has.into(), held);
                 }
                 match eval_plan(&probe)? {
                     Some(plan) => {
@@ -679,7 +677,7 @@ impl LoadedGpuPacks {
 
         let key = (
             spec_idx,
-            served_key(run, call, slots, spec_idx, fan, bucket_rows, one_segment),
+            served_key(run, call, spec_idx, fan, bucket_rows, one_segment),
         );
         let key = (std::ptr::from_ref(self) as usize, key.0, key.1);
         let served = SERVED.with(|cache| cache.borrow().get(&key).cloned());
@@ -934,7 +932,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         },
         slots,
     };
-    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    visit_gpu_call(run, call, one_segment, &mut sink);
     sink.snap
 }
 
@@ -944,7 +942,6 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
 fn served_key<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&SlotNames>,
     spec_idx: usize,
     fan: u32,
     bucket_rows: u32,
@@ -953,7 +950,7 @@ fn served_key<B: crate::backend::GpuApi>(
     use std::hash::{Hash, Hasher};
     let mut sink = Keyed(rustc_hash::FxHasher::default());
     (spec_idx, bucket_rows.max(1), fan).hash(&mut sink.0);
-    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    visit_gpu_call(run, call, one_segment, &mut sink);
     sink.0.finish()
 }
 
@@ -961,8 +958,6 @@ fn served_key<B: crate::backend::GpuApi>(
 fn visit_gpu_call<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&SlotNames>,
-    bucket_rows: u32,
     one_segment: bool,
     sink: &mut impl SnapSink,
 ) {
@@ -982,15 +977,6 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         "has_subgroup",
         Tune::Bool(!matches!(dev_tier, Tier::Baseline)),
     );
-    let gemm_tactic = run.tuning().gemm(dev_tier, bucket_rows);
-    sink.tuning(
-        "has_coopmat",
-        Tune::Bool(dev_tier.multiplies() || gemm_tactic.tier.multiplies()),
-    );
-    sink.tuning(
-        "has_bf16_matrix",
-        Tune::Bool(gemm_tactic.tier == Tier::Bf16Matrix),
-    );
     sink.tuning(
         "dense_attention_bf16_matrix",
         Tune::Bool(run.tuning().dense_attention() == Tier::Bf16Matrix),
@@ -999,12 +985,6 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
     sink.tuning("binds_overlap", Tune::Bool(run.ctx.binds_overlap()));
     sink.tuning("fixed_rows", Tune::Bool(run.ctx.fixed_rows()));
     sink.tuning("is_step_window", Tune::Bool(run.is_step_window()));
-    let kq = run.tuning().kquant();
-    sink.tuning("kquant_slices", Tune::U32(kq.slices));
-    sink.tuning(
-        "kquant_subgroup",
-        Tune::Bool(matches!(kq.tier, Tier::Subgroup)),
-    );
     sink.tuning(
         "lora_subgroup",
         Tune::Bool(matches!(run.tuning().lora_tier(), Tier::Subgroup)),
@@ -1019,8 +999,6 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         Tune::U32(rec.register_min_rows),
     );
 
-    let mut act_k: Option<u32> = None;
-    let mut stored_w: Option<crate::kernels_slang::Tensor> = None;
     for (idx, opt_vid) in call.ins.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
         let def = run.values().get(vid.0 as usize).map(|d| &d.def);
@@ -1080,41 +1058,20 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
                 sink.tuning("bank_bits", Tune::U32(bank.bits));
                 sink.tuning("bank_group", Tune::U32(bank.group));
                 sink.tuning("bank_has_biases", Tune::Bool(bank.biases.is_some()));
-                sink.tuning(
-                    "bank_pieces_empty",
-                    Tune::Bool(run.row_pieces(*vid).is_empty()),
-                );
                 continue;
             }
             if let Some(stored) = run.maybe_stored(*vid) {
                 sink.slot(false, idx, poem_ir::Dtype::U8, stored.rows, stored.width);
-                sink.tuning("stored_row_bytes", Tune::U32(stored.width));
-                stored_w = Some(stored);
                 continue;
             }
         }
         let t = run.tensor(*vid);
-        if slots.and_then(|s| s.0.get(idx)).map(String::as_str) == Some("act") {
-            act_k = Some(t.width);
-        }
         let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
             (1, t.rows)
         } else {
             (t.rows, t.width)
         };
         sink.slot(false, idx, t.dtype, rows, cols);
-    }
-
-    if let (Some(stored), Some(k)) = (stored_w, act_k)
-        && k.is_multiple_of(256)
-        && let Ok(scheme) =
-            crate::kernels_slang::linear::kquant::scheme("linear.matmul", k, stored.width)
-    {
-        let tag = match scheme {
-            crate::kernels_slang::linear::kquant::Scheme::Q2K => "q2k",
-            crate::kernels_slang::linear::kquant::Scheme::Q3K => "q3k",
-        };
-        sink.tuning("stored_scheme", Tune::Str(tag));
     }
 
     for (idx, opt_vid) in call.outs.iter().enumerate() {
@@ -1856,35 +1813,13 @@ mod tests {
         calls
     }
 
-    /// What a load states where the device multiplies bf16 matrices.
-    #[cfg(not(target_arch = "wasm32"))]
-    const BF16_MATRICES: [(&str, poem_ir::BoundAttr); 2] = [
-        ("has_coopmat", poem_ir::BoundAttr::Bool(true)),
-        ("has_bf16_matrix", poem_ir::BoundAttr::Bool(true)),
-    ];
-
-    /// A product of bf16 matrices walks its shorter side first, by the
-    /// catalog and by the host's own route alike: the entry and the grid of
-    /// each side of the rule.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// A product of bf16 matrices walks its shorter side first: the entry and
+    /// the grid of each side of the rule.
     #[test]
     fn a_product_of_bf16_matrices_walks_its_shorter_side_first() {
-        use crate::kernels_slang::linear::gemm;
-        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
-        let packs = LoadedGpuPacks::builtin("vulkan", u32::MAX, 49152);
-        let spec = (packs.specs.iter()).find(|spec| spec.symbol == "linear.matmul");
-        let KernelImpl::PoemConfigure(plan) = &spec.expect("the catalog's product").impl_ else {
-            panic!("the product states a plan");
-        };
-        let dev = DevSnapshot {
-            target: "vulkan".into(),
-            max_smem: 49152,
-            max_smem_optin: 49152,
-            max_storage_buffers: u32::MAX,
-            ..Default::default()
-        };
+        use crate::kernels_slang::{Target, Tier, linear::gemm};
         let tactic = gemm::Tactic {
-            tier: crate::kernels_slang::Tier::Bf16Matrix,
+            tier: Tier::Bf16Matrix,
             vector: 0,
             wide: false,
         };
@@ -1898,42 +1833,13 @@ mod tests {
             (128, 128, columns, [2, 2, 1]),
             (30, 60, columns, [1, 1, 1]),
         ] {
-            let mut call = CallSnapshot {
-                symbol: "linear.matmul".into(),
-                bucket_rows: m,
-                ..Default::default()
-            };
-            for (slot, r, c) in [("act", m, 256), ("w", n, 256), ("y", m, n)] {
-                call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
-                call.rows.insert(slot.into(), r);
-                call.cols.insert(slot.into(), c);
-            }
-            let stated = BF16_MATRICES.map(|(name, value)| (name.to_owned(), value));
-            call.tuning.extend(stated);
-            let plan = eval_configure_variants(plan, &call, &dev);
-            let plan = plan.expect("it evaluates").expect("it is taken");
-            let [poem_ir::PassOp::Launch(pass)] = &plan.passes[..] else {
-                panic!("{m} x {n}: one launch");
-            };
-            let fires = [
-                launch_pass_to_gpu_fire(pass),
-                gemm::kernel(
-                    crate::kernels_slang::Target::Spirv,
-                    tactic,
-                    "linear.matmul",
-                    m,
-                    n,
-                    256,
-                )
-                .expect("a kernel"),
-            ];
-            for fire in fires {
-                assert_eq!(
-                    (fire.entrypoint, fire.tier, fire.groups),
-                    (entry, tactic.tier, grid),
-                    "{m} rows by {n} columns"
-                );
-            }
+            let fire = gemm::kernel(Target::Spirv, tactic, "linear.matmul", m, n, 256);
+            let fire = fire.expect("a kernel");
+            assert_eq!(
+                (fire.entrypoint, fire.tier, fire.groups),
+                (entry, tactic.tier, grid),
+                "{m} rows by {n} columns"
+            );
         }
     }
 
@@ -1960,14 +1866,6 @@ mod tests {
             call.attrs.extend(attrs.iter().map(named));
             call.tuning.extend(tunings.iter().map(named));
             call
-        };
-        let matmul = |m: u32, n: u32, dtype: Dtype, tunings: Values<'_>| {
-            let slots = [
-                ("act", dtype, m, 256),
-                ("w", dtype, n, 256),
-                ("y", dtype, m, n),
-            ];
-            call(&slots, &[], tunings)
         };
         match symbol {
             "conv.conv3d" => [33, 64]
@@ -2053,15 +1951,6 @@ mod tests {
                 attrs.push(("heads", U32(2)));
                 vec![call(&slots, &attrs, &[])]
             }
-            "linear.matmul" => vec![
-                matmul(8, 128, Bf16, &[]),
-                matmul(64, 32, Bf16, &[]),
-                matmul(64, 48, Bf16, &[]),
-                matmul(64, 128, Bf16, &[("has_coopmat", Bool(true))]),
-                matmul(64, 128, Bf16, &BF16_MATRICES),
-                matmul(128, 64, Bf16, &BF16_MATRICES),
-                matmul(16, 8, Float, &[]),
-            ],
             "linear.moe_route" => vec![call(
                 &[("ids", I32, 16, 1), ("table", I32, 64, 8)],
                 &[

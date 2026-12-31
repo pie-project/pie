@@ -173,6 +173,7 @@ export class Server {
   #summary;
   #open = true;
   #detach = null;
+  #lost = null;
 
   constructor(summary) {
     this.#summary = summary;
@@ -215,6 +216,13 @@ export class Server {
   /** True until `shutdown()`. */
   get running() {
     return this.#open && backend !== null;
+  }
+
+  /** Resolves, with the reason, once the browser has taken the GPU from this
+   * page (out of memory, a driver reset): every request after it fails. */
+  get lost() {
+    this.#alive();
+    return (this.#lost ??= backend.call("lost"));
   }
 
   /** A language component (`python`, `javascript`) from bytes or a URL,

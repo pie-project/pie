@@ -1698,8 +1698,7 @@ pub(super) fn bake(
                 }
             };
             let facts = &boot.trace.facts;
-            let held = engine::load::holding(&rungs, top_tokens, facts)
-                .map_err(|why| refused(Fault::Card(why)))?;
+            let held = engine::load::holding(&rungs, top_tokens, facts);
             if held != top_tokens {
                 tracing::info!(
                     "top rung {held}, not {top_tokens}: the model runs {} rows in one fire",

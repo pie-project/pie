@@ -253,21 +253,10 @@ pub fn resolve_at_load(
     time_resident: impl FnOnce() -> Result<(f64, u128)>,
 ) -> Result<(profile::Profile, u32)> {
     let keys = keys_at(max_submit);
-    let lacked = chip.rates().missing(&keys);
-    if lacked.is_empty() {
+    if chip.rates().complete(&keys) {
         tracing::info!(
             "rates: every [rates] key the load weighs by is stated ({}); none measured",
             keys.join(", ")
-        );
-    } else {
-        tracing::info!(
-            "rates: {} {}: no layer states them, or the user's file and the committed profile \
-             store them under no matching key (the stored measurements' lines say which)",
-            match measuring {
-                engine::rates::Measuring::Time => "measuring",
-                engine::rates::Measuring::Skip => "skipping (`[engine] measure = false`)",
-            },
-            lacked.join(", ")
         );
     }
     let refused = |why| Fault::Device {
@@ -1813,7 +1802,12 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                     }
                     Err(_) if past_bound && cols > 64 => split[i] *= 2,
                     Err(e) if !past_bound => {
-                        if !matches!(&e, Fault::Ceiling { .. } | Fault::HostMemory { .. }) {
+                        if !matches!(
+                            &e,
+                            Fault::Ceiling { .. }
+                                | Fault::DeviceMemory { .. }
+                                | Fault::HostMemory { .. }
+                        ) {
                             return Err(e);
                         }
                         break;
@@ -1830,6 +1824,9 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
 /// stored key, `profile::curves::KernelCurve::by`): bumped only when how a
 /// curve is measured changes.
 pub const CURVE_METHOD: u32 = 1;
+
+/// How much slower than at its fastest a device ran as curves were timed, and why.
+pub type Unfit = (f64, String);
 
 /// Each of `wanted` (`(kernel, n, k)`, [`lacking`]) timed at the load's
 /// rows to `top` (`profile::rates::Rates::kernel_curves`): a matmul
@@ -1852,10 +1849,11 @@ pub const CURVE_METHOD: u32 = 1;
 /// follow the box's clock); a load passes `None`, the ratio its fires
 /// measure as they land.
 ///
-/// Each point is timed on the device's own clock ([`Peak`]). Beside the
-/// curves, why they are to serve this load alone and never be stored, where
-/// they are: a point no try found the clock up at, or a device other work ran
-/// on beside them ([`TORN`]).
+/// Each point is timed on the device's own clock ([`Peak`]), every kernel at
+/// its rows in turn, so a clock that falls slows them alike. Beside the curves,
+/// how much slower than at its fastest the device ran and why, where they are
+/// to be stored as such ([`kept`]): a point no try found the clock up at, or a
+/// device other work ran on beside them ([`TORN`]).
 #[allow(clippy::too_many_arguments)]
 pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
@@ -1869,7 +1867,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     model: Option<u64>,
     top: u32,
     say: &mut dyn FnMut(&str),
-) -> Result<(Vec<profile::curves::KernelCurve>, Option<String>)> {
+) -> Result<(Vec<profile::curves::KernelCurve>, Option<Unfit>)> {
     if wanted.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -1969,7 +1967,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         }
     }
     let mut curves = Vec::with_capacity(wanted.len());
-    let mut torn_points = 0usize;
+    let (mut torn_points, mut widest) = (0usize, 1.0f64);
     for (n, k) in shapes {
         // One kernel a shape's curve, all timed over one set of operands
         // (they read a plane's shape, not its kernel): laid once at the most
@@ -2116,7 +2114,10 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                         // fault of the device) is no measurement either:
                         // its sample is dropped, never the step.
                         let rate = match rate {
-                            Err(Fault::Ceiling { what, need, have }) => Ok(Err(format!(
+                            Err(
+                                Fault::Ceiling { what, need, have }
+                                | Fault::DeviceMemory { what, need, have },
+                            ) => Ok(Err(format!(
                                 "the frame needs {need} {what}, past the {have} the device holds"
                             ))),
                             rate => rate,
@@ -2204,7 +2205,10 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                     break;
                 }
             }
-            torn_points += (live.iter()).filter(|&&t| torn(&samples[t])).count();
+            for &t in live.iter().filter(|&&t| torn(&samples[t])) {
+                torn_points += 1;
+                widest = widest.max(1.0 + median_spread(&samples[t]).1);
+            }
             for &t in &live {
                 if timed[t].stop.is_some() {
                     continue;
@@ -2370,10 +2374,13 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
             });
         }
     }
-    let slowed = (peak.clock.below)
-        .map(|ratio| format!("the device ran {ratio:.2}x slower than at its fastest"));
+    let slowed = (peak.clock.below).map(|ratio| {
+        let why = format!("the device ran {ratio:.2}x slower than at its fastest");
+        (ratio, why)
+    });
     let shared = (torn_points >= TORN).then(|| {
-        format!("{torn_points} points' times lie far apart, as beside another program's work")
+        let why = "points' times lie far apart, as beside another program's work";
+        (widest, format!("{torn_points} {why}"))
     });
     Ok((curves, slowed.or(shared)))
 }
@@ -2507,6 +2514,39 @@ impl<'a, B: Serve> Peak<'a, B> {
     }
 }
 
+/// `timed`, a load's curves to `top` rows, as it stores and serves them: as
+/// they are where the device ran at its clock, else marked with how much
+/// slower (`unfit`, [`profile::rates::MeasuredBy::as_slowed`]). One timed
+/// again after `before` (a curve stored so) leaves the cleaner of the two, and
+/// is not timed a third time; nor is one that extends a curve of `clean`.
+fn kept(
+    timed: Vec<profile::curves::KernelCurve>,
+    unfit: Option<f64>,
+    before: &[profile::curves::KernelCurve],
+    clean: &[profile::curves::KernelCurve],
+    top: u32,
+) -> Vec<profile::curves::KernelCurve> {
+    let Some(ratio) = unfit else { return timed };
+    let marked = |c: profile::curves::KernelCurve, ratio, twice| profile::curves::KernelCurve {
+        by: c.by.clone().as_slowed(ratio, twice),
+        ..c
+    };
+    let of =
+        |curves: &[profile::curves::KernelCurve], id| curves.iter().find(|c| c.id() == id).cloned();
+    (timed.into_iter())
+        .map(|curve| {
+            let Some(was) = of(before, curve.id()) else {
+                let extends = of(clean, curve.id()).is_some_and(|c| c.stop.is_none());
+                return marked(curve, ratio, extends);
+            };
+            match was.by.slowed() {
+                Some((less, _)) if less <= ratio && was.serves(top) => marked(was, less, true),
+                _ => marked(curve, ratio, true),
+            }
+        })
+        .collect()
+}
+
 /// `chip` with each dense kernel's curve at each of `shapes` to `top` rows
 /// (`profile::rates::Rates::kernel_curves`): the curves it lacks
 /// ([`lacking`]) measured on `device` ([`measure_shapes`]), joined to those
@@ -2538,12 +2578,22 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     // A curve stored under a stale key (a kernel's code or the method
     // changed) serves by its old figure, a fair estimate, until the export
     // round or `pie-tune` measures it: nothing is timed before ready that a
-    // figure exists for. Only a curve no layer states at all is timed here.
-    let stale_curves = stated
-        .stale
-        .as_ref()
-        .and_then(|stale| stale.kernel_curves.clone())
-        .unwrap_or_default();
+    // figure exists for. Only a curve no layer states at all is timed here, and
+    // once more one timed while the device ran under its clock ([`kept`]).
+    let (again, stale_curves): (Vec<_>, Vec<_>) = (stated.stale.iter())
+        .flat_map(|stale| stale.kernel_curves.iter().flatten().cloned())
+        .partition(|c| {
+            let more = |(_, twice): (f64, bool)| !twice || !c.serves(top);
+            measuring != engine::rates::Measuring::Skip && c.by.slowed().is_some_and(more)
+        });
+    // (one that reaches the load's rows stands in for a clean one that does not)
+    let mut stated = stated;
+    if let Some(curves) = &mut stated.kernel_curves {
+        let longer = |c: &profile::curves::KernelCurve| {
+            (stale_curves.iter()).any(|s| s.id() == c.id() && s.serves(top))
+        };
+        curves.retain(|c| c.serves(top) || !longer(c));
+    }
     let (chip, stated, wanted) = if stale_curves.is_empty() || wanted.is_empty() {
         (chip, stated, wanted)
     } else {
@@ -2561,7 +2611,17 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
             (chip, stated, wanted)
         } else {
             let mut tuned = chip.tuned().clone();
-            for curve in &served {
+            let slowed = |c: &&profile::curves::KernelCurve| c.by.slowed().is_some();
+            let slowed = (with.kernel_curves.iter().flatten()).filter(slowed);
+            let slowed: Vec<String> = slowed.map(profile::curves::KernelCurve::name).collect();
+            if !slowed.is_empty() {
+                tracing::info!(
+                    curves = slowed.len(),
+                    "rates: served by curves timed on a device under its clock, not timed again \
+                     by any start (`pie-tune --rates` clears them)"
+                );
+            }
+            for curve in served.iter().filter(|curve| !slowed.contains(curve)) {
                 tracing::info!(
                     "rates: gemm curve {curve}: served by the curve stored under its stale key \
                      (not timed again by this load: the export round or `pie-tune` measures it)"
@@ -2623,6 +2683,19 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
         top,
         &mut |_| {},
     )?;
+    let clean = stated.kernel_curves.as_deref().unwrap_or_default();
+    let ratio = unfit.as_ref().map(|&(ratio, _)| ratio);
+    let curves = kept(curves, ratio, &again, clean, top);
+    if let Some((_, why)) = &unfit {
+        let next = match curves
+            .iter()
+            .any(|c| c.by.slowed().is_some_and(|(_, twice)| !twice))
+        {
+            true => "the next start times them once more",
+            false => "no start times them again",
+        };
+        tracing::warn!("rates: the dense curves are stored as timed while {why}; {next}");
+    }
     // The user's file gains what this load measured alone: a curve taken
     // from a committed profile stays the committed profile's.
     let fresh = Rates {
@@ -2636,27 +2709,19 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     }
     .over(stated.clone());
     let joined = fresh;
-    // Curves timed below the device's clock, or beside another program's
-    // work, would steer every later load's picks.
-    let saved_to = match &unfit {
-        None => save
-            .map(|save| engine::rates::save_rates(&save, &joined))
-            .transpose()
-            .map_err(|why| Fault::Device {
-                call: "rates at load",
-                why,
-            })?,
-        Some(why) => {
-            tracing::warn!("rates: the dense curves serve this load and are not stored: {why}");
-            None
-        }
-    };
+    let saved_to = save
+        .map(|save| engine::rates::save_rates(&save, &joined))
+        .transpose()
+        .map_err(|why| Fault::Device {
+            call: "rates at load",
+            why,
+        })?;
     let mut tuned = chip.tuned().clone();
     tuned.rates = measured;
     tuned.measured_this_load = true;
     tuned.timed.push(match unfit {
         None => format!("dense curves ({})", wanted.len()),
-        Some(why) => format!("dense curves ({}; not stored: {why})", wanted.len()),
+        Some((_, why)) => format!("dense curves ({}; {why})", wanted.len()),
     });
     if saved_to.is_some() {
         tuned.saved_to = saved_to;
@@ -4745,6 +4810,43 @@ mod curve_tests {
         let lacks = |tactic| lacking(Target::Spirv, &[tactic], &stored, &[(n, k)], 4096);
         assert_eq!(lacks(halves), []);
         assert_eq!(lacks(bf16), [(bf16, n, k)]);
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// Curves timed under the device's clock are stored as such and timed once
+    /// more: the cleaner time stays, a clean one over any.
+    #[test]
+    fn a_curve_timed_under_the_clock_is_timed_once_more_and_no_further() {
+        let curve = |rate: f64| profile::curves::KernelCurve {
+            kind: profile::curves::KernelCurve::TILE,
+            key: 64,
+            n: 512,
+            k: 1024,
+            curve: vec![(1, rate), (256, rate)],
+            stop: None,
+            spread: Vec::new(),
+            by: profile::rates::MeasuredBy {
+                method: CURVE_METHOD,
+                kernels: vec![("tile".to_owned(), 7)],
+            },
+        };
+        let said =
+            |curves: &[profile::curves::KernelCurve]| (curves[0].curve[0].1, curves[0].by.slowed());
+        let first = kept(vec![curve(1.0)], Some(1.49), &[], &[], 256);
+        assert_eq!(said(&first), (1.0, Some((1.49, false))));
+        let worse = kept(vec![curve(2.0)], Some(1.56), &first, &[], 256);
+        assert_eq!(said(&worse), (1.0, Some((1.49, true))));
+        let better = kept(vec![curve(2.0)], Some(1.32), &first, &[], 256);
+        assert_eq!(said(&better), (2.0, Some((1.32, true))));
+        let clean = kept(vec![curve(2.0)], None, &first, &[], 256);
+        assert_eq!(said(&clean), (2.0, None));
+        // (a clean curve this one only lengthens: its points are never timed over)
+        let longer = kept(vec![curve(1.0)], Some(1.49), &[], &clean, 256);
+        assert_eq!(said(&longer), (1.0, Some((1.49, true))));
     }
 }
 

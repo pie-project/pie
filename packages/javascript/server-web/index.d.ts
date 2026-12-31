@@ -81,6 +81,13 @@ export class Server {
   readonly summary: BootSummary;
   readonly url: string;
   readonly running: boolean;
+  /**
+   * Resolves, with the reason, once the browser has taken the GPU from this
+   * page (out of memory, a driver reset). It does not come back: every
+   * request after it fails, until the page is reloaded, or shuts this server
+   * down and starts another (not with `worker: false`: reload the page).
+   */
+  readonly lost: Promise<string>;
   /** `precompiled` is the same component from `precompileComponent` (the
    * `precompile` entry point) on this same build; it spares the first
    * script inferlet compiling the component, which takes seconds in a tab. */

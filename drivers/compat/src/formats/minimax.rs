@@ -8,7 +8,7 @@
 use crate::args::Args;
 use crate::tools::schema::{admits, arguments, followed, parameters, read, tojson};
 use crate::vision::Vision;
-use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Part, Role, Splits, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
@@ -260,10 +260,11 @@ impl Variant {
     /// An assistant turn; `current` is whether no user turn follows it.
     fn assistant(&self, p: &mut Pieces, m: &Message, current: bool) -> Result<(), String> {
         let (open, close) = self.think();
-        let (reasoning, content) = if m.reasoning.is_empty() {
-            inline(&m.content, open, close).unwrap_or(("", &m.content))
-        } else {
-            (m.reasoning.as_str(), m.content.as_str())
+        let (reasoning, content) = match m.inline(Splits::Unstated, open, close) {
+            Some((reasoning, content)) => {
+                (reasoning.trim_matches('\n'), content.trim_matches('\n'))
+            }
+            None => (m.thought(), m.content.as_str()),
         };
         match self.format {
             Format::M2 if current && !reasoning.is_empty() => {
@@ -390,17 +391,6 @@ fn developer(p: &mut Pieces, message: &str) {
     } else {
         p.data(message);
     }
-}
-
-/// Reasoning spelled inside the content, and what follows it.
-fn inline<'a>(content: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
-    let (reasoning, _) = content.split_once(close)?;
-    let (_, rest) = content.rsplit_once(close)?;
-    let reasoning = reasoning.trim_matches('\n');
-    let reasoning = reasoning
-        .rsplit_once(open)
-        .map_or(reasoning, |(_, after)| after);
-    Some((reasoning.trim_matches('\n'), rest.trim_matches('\n')))
 }
 
 /// A tool's line: its function as JSON.

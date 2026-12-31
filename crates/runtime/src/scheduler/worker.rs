@@ -584,10 +584,9 @@ impl std::future::Future for ReplyWait {
     }
 }
 
-/// Pages cloned on the device for a write of a set that shares them.
+/// Kv pages cloned on the device for a write of a set that shares them.
 #[derive(Clone)]
 pub(crate) struct PageClone {
-    pub(crate) kind: ::engine::wire::PageKind,
     /// `(source, destination)` logical ids.
     pub(crate) pairs: Vec<(u32, u32)>,
 }
@@ -595,17 +594,7 @@ pub(crate) struct PageClone {
 impl PageClone {
     /// What a stall dump names an unsettled clone by.
     pub(super) fn describe(&self) -> String {
-        format!("clone {:?} {} pages", self.kind, self.pairs.len())
-    }
-
-    /// The records the clone reads or writes.
-    pub(super) fn records(&self) -> std::collections::HashSet<u32> {
-        match self.kind {
-            ::engine::wire::PageKind::Record => {
-                (self.pairs.iter().flat_map(|&(src, dst)| [src, dst])).collect()
-            }
-            _ => std::collections::HashSet::new(),
-        }
+        format!("clone {} kv pages", self.pairs.len())
     }
 }
 

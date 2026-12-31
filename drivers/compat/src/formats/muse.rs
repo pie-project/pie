@@ -213,7 +213,7 @@ fn write_as(r: &Release, req: &ChatRequest, time: u64, media: &Media) -> Result<
     p.control(BOS);
 
     let (instructions, first) = match req.messages.first() {
-        Some(m) if m.role == Role::System => (instructions(r.esc(&m.content)), 1),
+        Some(m) if m.role == Role::System => (instructions(&r.esc(&m.content)), 1),
         _ => (String::new(), 0),
     };
     let (year, month, day) = ymd(time);
@@ -281,11 +281,10 @@ fn write_as(r: &Release, req: &ChatRequest, time: u64, media: &Media) -> Result<
     Ok(p)
 }
 
-/// A leading system message's text as the template states it, `escaped`: its
-/// reasoning effort spelled as the strength the model knows.
-fn instructions(escaped: String) -> String {
-    escaped
-        .replace("Reasoning effort", "Reasoning strength")
+/// A system message's `text` as the template states it: its reasoning effort
+/// spelled as the strength the model knows.
+fn instructions(text: &str) -> String {
+    text.replace("Reasoning effort", "Reasoning strength")
         .replace("Reasoning Effort", "Reasoning Strength")
         .replace("reasoning effort", "reasoning strength")
         .replace("REASONING EFFORT", "REASONING STRENGTH")
@@ -318,9 +317,9 @@ fn assistant(r: &Release, p: &mut Pieces, m: &Message, continues: bool) -> Resul
             .control(to)
             .control(MESSAGE);
     };
-    if !m.reasoning.is_empty() {
+    if !m.thought().is_empty() {
         header(p, "self");
-        p.data(&r.esc(&m.reasoning)).control(EOM);
+        p.data(&r.esc(m.thought())).control(EOM);
     }
     let body = r.esc(&m.content);
     if !m.tool_calls.is_empty() {
@@ -337,7 +336,7 @@ fn assistant(r: &Release, p: &mut Pieces, m: &Message, continues: bool) -> Resul
             atem(r, p, &call.name, &call.arguments)?;
             p.control(if at == last && !continues { EOT } else { EOM });
         }
-    } else if !body.is_empty() || m.reasoning.is_empty() {
+    } else if !body.is_empty() || m.thought().is_empty() {
         header(p, "user");
         p.data(&body).control(EOT);
     }

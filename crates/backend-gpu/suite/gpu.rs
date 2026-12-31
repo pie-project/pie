@@ -40,7 +40,10 @@ pub fn bare_boot() -> DeviceBoot {
 /// device's measured `[rates]` (and keeps what it measures) instead of the
 /// checked-in profiles alone, which leave an unprofiled device (a phone's
 /// GPU) with no roofline rates, and reads nothing an earlier run, or pie's
-/// own loads (`<cache_dir>`), left there.
+/// own loads (`<cache_dir>`), left there. Its loads time no kernel's curve:
+/// a load picks a matmul's kernel by what it timed, so two loads a test holds
+/// to one another's bits would pick apart. A test of the timing states
+/// `Measuring::Time`.
 ///
 /// Every device a test opens is booted by this, so the calling test is
 /// counted among the tests holding a device until it ends ([`sole`]); it
@@ -50,6 +53,7 @@ pub fn device_boot() -> DeviceBoot {
     open(false);
     crate::backend::asked_of(DeviceBoot {
         profiles: Some(profiles),
+        measure: engine::rates::Measuring::Skip,
         ..DeviceBoot::default()
     })
 }

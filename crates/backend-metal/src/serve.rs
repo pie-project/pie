@@ -2145,13 +2145,7 @@ impl PreparedLoad<'_> {
                     counts,
                 )?
             };
-            let pick =
-                engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
-                    Fault::Device {
-                        call: "the fire top",
-                        why,
-                    }
-                })?;
+            let pick = engine::load::holding_top(&rungs, pick, &boot.trace.facts);
             let asked = budgets.tokens.max_tokens;
             tracing::info!(
                 "{}: {}",
@@ -2160,8 +2154,10 @@ impl PreparedLoad<'_> {
             );
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
             picked = Some(pick);
-            if pick.tokens < asked {
+            // (a rung taken for a still alone keeps the lanes chosen without it)
+            if pick.tokens < asked || pick.lanes < budgets.tokens.max_lanes.min(asked) {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
+                budgets.tokens.max_lanes = budgets.tokens.max_lanes.min(pick.lanes);
                 boot.budget = budgets.tokens.clone();
                 let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
                 drop(scratch);

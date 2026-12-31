@@ -416,12 +416,13 @@ impl<I: PoolId> ShapePool<I> {
 
     /// The VM-relative logical id of this pool's slot `id`, as the shards'
     /// `VmPool` names it ([`Self::slot_for_vm_id`]'s inverse); `None` where
-    /// no VM tracker is attached.
+    /// no VM tracker is attached, or the shards never placed it.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn vm_lid(&self, id: I) -> Option<u32> {
-        self.vm.as_ref()?;
-        id.index().checked_sub(self.base)
+        let (tracker, kind) = self.vm.as_ref()?;
+        let lid = id.index().checked_sub(self.base)?;
+        (!tracker.is_unplaced(*kind, lid)).then_some(lid)
     }
 
     /// Converts a VM-relative logical ID back into this pool's slot ID.
@@ -708,7 +709,7 @@ impl<I: PoolId> ShapePool<I> {
     }
 
     /// Free ids. A shared pool's are bound by the device budget the shard
-    /// states in the pool itself ([`super::slots::SlotPool::headroom`]), the
+    /// states in the pool itself ([`super::slots::SlotPool::available`]), the
     /// one figure kv, records and buffers share, so they cannot overcommit
     /// together; a pool of its own is bound here by the kv target.
     pub fn available(&self) -> usize {

@@ -66,7 +66,8 @@ keeps its codes, and with `--recode` is quantized again too.
 
 `-a drafter=mtp` takes the draft head a release holds, and `--aux <folder>`
 one released apart, its drafter and the model's size named. `--without vision`
-imports a release that lacks a part its model has.
+imports a release that lacks a part its model has; `-a vision=false`, here or to
+`pie-server`, leaves out one it holds, where the model takes that argument.
 
 ## Write an inferlet
 

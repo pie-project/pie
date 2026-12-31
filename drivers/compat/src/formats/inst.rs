@@ -591,7 +591,7 @@ fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: Option<&str>,
                 p.control("[/INST]");
             }
             Role::Assistant => {
-                let reasoning = &turn.message.reasoning;
+                let reasoning = turn.message.thought();
                 let text = turn.text();
                 if !thinks || reasoning.is_empty() {
                     // V15's text alone loses its trailing spaces.
@@ -825,7 +825,7 @@ mod tests {
             arguments: arguments.into(),
         };
         let asked = Message {
-            reasoning: "left out".into(),
+            reasoning: Some("left out".into()),
             tool_calls: vec![call("a", r#"{"a":1}"#), call("b", "")],
             ..Message::text(Role::Assistant, "On it. ")
         };
@@ -887,7 +887,7 @@ mod tests {
     #[test]
     fn a_reasoning_release_replays_what_it_thought() {
         let asked = Message {
-            reasoning: "why".into(),
+            reasoning: Some("why".into()),
             tool_calls: vec![ToolCall {
                 id: "a".into(),
                 name: "f".into(),

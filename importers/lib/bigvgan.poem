@@ -5,6 +5,7 @@
 # SnakeBeta's log scales, and each width's anti-aliasing filters read once
 # from the first activation holding them.
 
+load("./codec.poem", "conv_rows")
 load("./vocoder.poem", "read_conv_transpose")
 
 def read_conv1d(reads, cv, stem):
@@ -12,8 +13,7 @@ def read_conv1d(reads, cv, stem):
     `Conv1d` at `stem`: its kernel's input channels outer, its taps inner,
     as stored; its bias where it holds one."""
     name = stem + ".weight"
-    held = stored(name)
-    reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
+    reads.read_over(cv.w, name, lambda e: conv_rows(e, name, cv.w.shape, cv.taps))
     if cv.bias != None:
         reads.read(cv.bias, stem + ".bias")
 

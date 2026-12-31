@@ -6,7 +6,7 @@
 # beside compressed-tensors NVFP4 experts). Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_experts", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kernel_rows", "read_experts", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def read(b, s):
@@ -72,7 +72,7 @@ def read_vision(b, t):
 
     v = "vision_tower.vision_model."
     patch = v + "embeddings.patch_embedding.weight"
-    read_expr(b, at(lambda t: t.patch_embed), patch, lambda: flattened(patch, t.patch_embed.shape), part = "vision")
+    read_expr(b, at(lambda t: t.patch_embed), patch, lambda: kernel_rows(patch, t.patch_embed.shape), part = "vision")
     both(lambda t: t.pre_norm, v + "pre_layrnorm")
     both(lambda t: t.proj1, "multi_modal_projector.linear_1")
     both(lambda t: t.proj2, "multi_modal_projector.linear_2")

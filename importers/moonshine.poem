@@ -1,7 +1,7 @@
 # How a release of the Moonshine family is read onto the program
 # `models/moonshine.poem` makes: Transformers' safetensors.
 
-load("./lib/codec.poem", "read_expr")
+load("./lib/codec.poem", "read_expr", "read_time_conv")
 load("./lib/rope.poem", "turns_at")
 
 def halved(heads, head_dim, rotary_dim):
@@ -29,17 +29,11 @@ def read_hf(b, s, c):
         b.read(proj.w, stem + ".weight")
         b.read(proj.bias, stem + ".bias")
 
-    def conv1d(cv, stem, biased = True):
-        name = stem + ".weight"
-        read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
-        if biased:
-            b.read(cv.bias, stem + ".bias")
-
-    conv1d(s.conv.conv1, "model.encoder.conv1", biased = False)
+    read_time_conv(b, s.conv.conv1, "model.encoder.conv1")
     b.read(s.conv.gn_w, "model.encoder.groupnorm.weight")
     b.read(s.conv.gn_b, "model.encoder.groupnorm.bias")
-    conv1d(s.conv.conv2, "model.encoder.conv2")
-    conv1d(s.conv.conv3, "model.encoder.conv3")
+    read_time_conv(b, s.conv.conv2, "model.encoder.conv2")
+    read_time_conv(b, s.conv.conv3, "model.encoder.conv3")
 
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)

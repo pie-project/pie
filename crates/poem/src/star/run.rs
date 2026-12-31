@@ -23,6 +23,8 @@ pub struct ImageSpec {
     pub mrope: bool,
     pub row_end: u32,
     pub end: u32,
+    /// The blocks of the largest still it reads, 0 where it states none.
+    pub most: u32,
 }
 
 impl ImageSpec {}

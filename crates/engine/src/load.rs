@@ -13,9 +13,9 @@ pub mod top;
 pub use host_tier::{DeviceMemory, HostTier};
 
 pub use rung::{
-    CheckFire, FireEstimate, GemmShape, NoRung, RungFacts, Terms, TopRung, TopWhy, default_rung,
-    fire_top, halved, holding, holding_top, measured_effs, model_class, past_top, pick, scored,
-    shape_table, top_rung, widest,
+    CheckFire, FireEstimate, GemmShape, NoRung, PICTURE_ROOM, RungFacts, Terms, TopRung, TopWhy,
+    default_rung, fire_top, halved, holding, holding_top, measured_effs, model_class, past_top,
+    pick, scored, shape_table, top_rung, widest,
 };
 pub use top::{
     Counts, Kept, Refused, choose, choose_shaped, choose_tiled, estimate, line_of, measured_line,

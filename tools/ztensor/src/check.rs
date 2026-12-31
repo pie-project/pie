@@ -504,6 +504,25 @@ fn admitted(
     }
 }
 
+/// The release `served` reads of `source`, as an import lands it and
+/// `platform`'s engine then loads it: refused by the plan of the import, or by
+/// what that load refuses.
+fn released(
+    checked: Checked,
+    served: &runtime::catalog::Deployment,
+    engine: Engine,
+    source: &ztensor::Source,
+    metadata: &checkpoint::file::Metadata,
+) -> Checked {
+    if let Err(why) = crate::import::lands(served, source, metadata) {
+        return unsupported(checked, &format!("no import lands it: {why:#}"));
+    }
+    match served.as_landed(engine.platform) {
+        Ok(landed) => admitted(checked, &landed, engine, &formats_of(served)),
+        Err(why) => unsupported(checked, &why.0),
+    }
+}
+
 fn model(
     source_name: &str,
     dir: &Path,
@@ -556,7 +575,7 @@ fn model(
                     package: Some(served.origin_name().to_string()),
                     ..checked
                 };
-                admitted(checked, &served, engine, &formats_of(&served))
+                released(checked, &served, engine, source, metadata)
             }
             Err(why) => unsupported(checked, &format!("{why:#}")),
         };
@@ -574,7 +593,7 @@ fn model(
                 package: Some(served.origin_name().to_string()),
                 ..checked
             };
-            admitted(checked, &served, engine, &formats_of(&served))
+            released(checked, &served, engine, source, metadata)
         }
         Err(several @ Unidentified::Several { .. }) => Checked {
             verdict: Verdict::Ready,

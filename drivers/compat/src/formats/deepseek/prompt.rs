@@ -2,7 +2,7 @@
 //! system message and the tools), the conversation, then the generation
 //! cue. The releases read no pictures.
 
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Role, Splits, Thinking};
 
 use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax, Unanswered};
 
@@ -128,7 +128,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                         .iter()
                         .map(|c| (c.name.clone(), c.arguments.clone()))
                         .collect();
-                    tokens.extend(t.assistant_calls(&assistant_body(m, t), &calls));
+                    tokens.extend(t.assistant_calls(answer(m, t), &calls));
                 }
                 Role::Tool => {
                     // Consecutive results, one block each.
@@ -161,20 +161,15 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     })
 }
 
-/// An assistant turn's text with the reasoning it carried in front, inside
-/// the thinking block the template drops. A release that switches its cue
-/// reads the text alone.
-fn assistant_body(m: &Message, t: &Template) -> String {
-    let switches = matches!(t.variant.think_cue, ThinkCue::Switch { .. });
-    if switches || m.reasoning.trim().is_empty() {
-        m.content.clone()
-    } else {
-        format!(
-            "{THINK_OPEN}\n{}\n{THINK_CLOSE}\n\n{}",
-            m.reasoning.trim(),
-            m.content
-        )
-    }
+/// An assistant turn's text, its reasoning dropped. The templates of R1's
+/// kind read that out of the text itself, whatever the request states; V3's,
+/// whose model reasons in no block, and those that switch their cue write the
+/// text whole.
+fn answer<'a>(m: &'a Message, t: &Template) -> &'a str {
+    let whole = t.think.is_none() || matches!(t.variant.think_cue, ThinkCue::Switch { .. });
+    let splits = if whole { Splits::Never } else { Splits::Always };
+    m.inline(splits, THINK_OPEN, THINK_CLOSE)
+        .map_or(&m.content, |(_, answer)| answer)
 }
 
 #[cfg(test)]

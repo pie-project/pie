@@ -29,20 +29,15 @@ const LIVE_TALLY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_s
 #[cfg(not(target_arch = "wasm32"))]
 const LIVE_TALLY_CHECK_STRIDE: u64 = 256;
 
-#[cfg(not(target_arch = "wasm32"))]
 type FatalFaultHook = Arc<dyn Fn(String) + Send + Sync>;
 
-#[cfg(not(target_arch = "wasm32"))]
 static FATAL_FAULT_HOOKS: std::sync::OnceLock<Mutex<Vec<(u64, FatalFaultHook)>>> =
     std::sync::OnceLock::new();
-#[cfg(not(target_arch = "wasm32"))]
 static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// RAII guard unregistering a process-level fatal shard fault hook on drop.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct FatalFaultGuard(u64);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for FatalFaultGuard {
     fn drop(&mut self) {
         if let Some(hooks) = FATAL_FAULT_HOOKS.get()
@@ -57,7 +52,6 @@ impl Drop for FatalFaultGuard {
 /// fatal shard disconnect/fault, enabling the coordinator (`pie-server`) to
 /// flush in-flight client error frames within [`DRAIN_GRACE`] and exit non-zero
 /// so its supervisor warm-restarts the replica (Rev 7 §3.4.3).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn on_fatal_shard_fault(hook: FatalFaultHook) -> FatalFaultGuard {
     let id = NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let hooks = FATAL_FAULT_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
@@ -72,7 +66,6 @@ pub fn trigger_fatal_shard_fault(reason: impl Into<String>) {
     notify_fatal_shard_fault(reason.into());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn notify_fatal_shard_fault(reason: String) {
     let snapshot: Vec<FatalFaultHook> = FATAL_FAULT_HOOKS
         .get()
@@ -627,8 +620,12 @@ impl ShardGroup {
                 },
             );
             drop(g);
-            #[cfg(not(target_arch = "wasm32"))]
-            notify_fatal_shard_fault(format!("shard 0 faulted: {reason}"));
+            // (a page is told the browser's own reason)
+            notify_fatal_shard_fault(if cfg!(target_arch = "wasm32") {
+                reason
+            } else {
+                format!("shard 0 faulted: {reason}")
+            });
         }));
         let facts = shard.facts().cloned().into_iter().map(|f| (0, f)).collect();
         let shards = [(0, shard)].into_iter().collect();

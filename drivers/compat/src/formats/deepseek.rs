@@ -443,7 +443,7 @@ impl Template {
         tokens
     }
 
-    /// An assistant turn, its reasoning dropped.
+    /// An assistant turn of the text `msg`.
     pub fn assistant(&self, msg: &str) -> Vec<u32> {
         let mut tokens = vec![self.specials.assistant];
         if let (ThinkCue::Switch { .. }, Some((_, close))) =
@@ -451,11 +451,6 @@ impl Template {
         {
             tokens.push(close);
         }
-        // V3's template, whose model reasons in no block, keeps the text.
-        let msg = match self.think {
-            Some(_) => without_thinking(msg),
-            None => msg,
-        };
         tokens.extend(self.encode(msg));
         tokens.push(self.specials.end_of_sentence);
         tokens
@@ -518,15 +513,6 @@ impl Template {
             }
             _ => (vec![assistant], false),
         }
-    }
-}
-
-/// An assistant message without its reasoning: what follows the last
-/// `</think>`.
-fn without_thinking(msg: &str) -> &str {
-    match msg.rfind(THINK_CLOSE) {
-        Some(at) => &msg[at + THINK_CLOSE.len()..],
-        None => msg,
     }
 }
 

@@ -10,11 +10,13 @@
 #   3p8_27b         Qwen/Qwen3.8-27B@37561816
 #   next_80b_a3b    Qwen/Qwen3-Next-80B-A3B-Instruct@9c7f2fbe
 #   coder_next      Qwen/Qwen3-Coder-Next@a7fbcb5c
+#   ornith1p5_9b    ornith-ai/Ornith-1.5-9B@489cb979
+#   ornith1p5_35b_a3b ornith-ai/Ornith-1.5-35B-A3B@10fbf86f
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
-load("./lib/chat.poem", "QWEN3", "templated")
-load("./lib/codec.poem", "at_path", "flattened", "held", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
+load("./lib/chat.poem", "QWEN3", "template_holds", "templated")
+load("./lib/codec.poem", "at_path", "flattened", "held", "kernel_rows", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
 load("./lib/gguf.poem", "v_head_order")
 load("./lib/rope.poem", "computes")
 
@@ -37,20 +39,12 @@ def read_gdn(b, g, n):
     b.read(g.norm, n("linear_attn.norm.weight"))
     read_weight(b, g.out_proj, n("linear_attn.out_proj.weight"))
 
-def read_tower(b, t, prefix, channels_last):
+def read_tower(b, t, prefix):
     v = lambda leaf: prefix + leaf
     tensor = lambda w, leaf: read_tensor(b, w, v(leaf), part = "vision")
     patch = v("patch_embed.proj.weight")
-    want = t.patch_embed.w.shape if t != None else None
 
-    def patch_embed():
-        flat = flattened(patch, want, broadcast = True)
-        if channels_last:
-            per = want[1] // 3
-            flat = flat.gather(1, [j * 3 + ch for ch in range(3) for j in range(per)])
-        return flat
-
-    read_expr(b, t.patch_embed.w if t != None else None, patch, patch_embed, part = "vision")
+    read_expr(b, t.patch_embed.w if t != None else None, patch, lambda: kernel_rows(patch, t.patch_embed.w.shape), part = "vision")
     tensor(t.patch_embed.bias if t != None else None, "patch_embed.proj.bias")
     tensor(t.pos_embed if t != None else None, "pos_embed.weight")
     blocks = t.blocks if t != None else []
@@ -274,7 +268,7 @@ def read_safetensors(b, s, trunk, head_name, is_mlx, tower = None, variants = []
     # A format with a tower reads it as the part `vision`; one without
     # (text-only) serves without it.
     if tower != None and hasattr(s, "tower"):
-        read_tower(b, s.tower, tower, is_mlx)
+        read_tower(b, s.tower, tower)
     read_drafts(b, s, s.final_norm.w.shape[0], eagle)
     read_dflash(b, s, s.final_norm.w.shape[0], variants)
 
@@ -449,6 +443,9 @@ def recurs(trunk):
     its q, k and v fused apart from its z: many families hold the table."""
     return has(trunk + "layers.0.linear_attn.norm.weight") and not has(NEXT_QKVZ)
 
+# How Ornith 1.5's template opens a past turn, right after its reasoning.
+ORNITH_TURN = "reasoning_content|trim %}\n        {{- '<|im_start|>'"
+
 # What the family's GGUF releases state they are: Qwen 3.5's to 3.8's dense
 # and routed sizes, and Qwen3-Next.
 GGUF_ARCHITECTURES = ["qwen35", "qwen35moe", "qwen3next"]
@@ -464,8 +461,9 @@ def checkpoints(b, s, c):
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
         "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
         "qwen38": wording(has = ["reasoning_effort"]),
-        # Ornith's shows every past turn's reasoning.
-        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+        # Ornith's shows every past turn's reasoning, by a line no template of
+        # Qwen's has: one that merely lacks Qwen's is a changed copy's.
+        "ornith15": wording(has = [ORNITH_TURN], lacks = ["loop.index0 > ns.last_query_index"]),
     })))
     return [
         checkpoint(
@@ -512,5 +510,9 @@ def precisions(target, _c):
         "layers.*.mlp.shared_gate": scores,
     }
 
-# The file that answers for it.
-serves = "chatml.wasm"
+def serves(_c):
+    """The file that answers for its release, told where the release's chat
+    template writes a past call's booleans and nulls as Python does: Qwen
+    3.5's do and 3.6's do not, and a copy of either may do the other."""
+    python = template_holds("args_value is mapping or")
+    return ("chatml.wasm", {"python_calls": True} if python else {})

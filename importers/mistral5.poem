@@ -11,7 +11,7 @@
 # path of its field in the model's state.
 
 load("./lib/pixtral.poem", "read_merger")
-load("./lib/codec.poem", "flattened", "read_expr", "read_from", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kernel_rows", "read_expr", "read_from", "read_tensor", "read_weight")
 
 F32_ = raw(dtype.f32)
 BF16_ = raw(dtype.bf16)
@@ -161,7 +161,7 @@ def read_tower(b, s, t):
     at = lambda path: None if v == None else _at(v, path)
     tensor = lambda path, name: read_weight(b, at(path), name, part = "vision")
     patch = "vision_encoder.patch_conv.weight"
-    read_expr(b, at("patch_conv"), patch, lambda: flattened(patch, v.patch_conv.shape), part = "vision")
+    read_expr(b, at("patch_conv"), patch, lambda: kernel_rows(patch, v.patch_conv.shape), part = "vision")
     tensor("ln_pre.w", "vision_encoder.ln_pre.weight")
     tensor("proj_norm.w", "pre_mm_projector_norm.weight")
     merger = "patch_merger.merging_layer.weight"

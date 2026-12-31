@@ -13,7 +13,7 @@ pub mod minicpm;
 pub mod typescript;
 
 use crate::args::Args;
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
@@ -177,23 +177,13 @@ pub fn split_system(req: &ChatRequest) -> (Option<&str>, &[Message]) {
 }
 
 /// An assistant turn's reasoning and content, the reasoning read out of the
-/// content where that spells it.
+/// content where that spells it and the request states none.
 pub fn reasoned(m: &Message) -> (&str, &str) {
-    let (Some((before, _)), Some((_, rest))) = (
-        m.content.split_once("</think>"),
-        m.content.rsplit_once("</think>"),
-    ) else {
-        return (&m.reasoning, &m.content);
-    };
-    if !m.reasoning.is_empty() {
-        return (&m.reasoning, &m.content);
+    match m.inline(Splits::Unstated, "<think>", "</think>") {
+        Some((reasoning, content)) => (
+            reasoning.trim_matches('\n'),
+            content.trim_start_matches('\n'),
+        ),
+        None => (m.thought(), &m.content),
     }
-    let before = before.trim_end_matches('\n');
-    let reasoning = before
-        .rsplit_once("<think>")
-        .map_or(before, |(_, after)| after);
-    (
-        reasoning.trim_start_matches('\n'),
-        rest.trim_start_matches('\n'),
-    )
 }

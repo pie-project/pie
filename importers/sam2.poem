@@ -2,20 +2,7 @@
 # `models/sam2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_wb")
-
-def read_conv(b, cv, stem):
-    w = stem + ".weight"
-    b.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
-    b.read(cv.bias, stem + ".bias")
-
-def read_deconv(b, ct, stem, in_ch, out_ch, factor):
-    w = stem + ".weight"
-    b.read_expr(
-        ct.proj,
-        src(w).permute([in_ch, out_ch, factor, factor], [1, 2, 3, 0], stored(w)).transmute([out_ch * factor * factor, in_ch], stored(w)),
-    )
-    b.read(ct.bias, stem + ".bias")
+load("./lib/codec.poem", "flattened", "read_conv", "read_deconv", "read_wb")
 
 def read_mlp3(b, mp, stem):
     read_wb(b, mp.proj_in, stem + ".proj_in")
@@ -76,9 +63,9 @@ def read_hf(b, s, c):
 
     d = c.dec_dim
     up = s.mask_up
-    read_deconv(b, up.up1, "mask_decoder.upscale_conv1", d, d // 4, 2)
+    read_deconv(b, up.up1.proj, up.up1.bias, "mask_decoder.upscale_conv1", d, d // 4, 2)
     read_wb(b, up.up_ln, "mask_decoder.upscale_layer_norm")
-    read_deconv(b, up.up2, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
+    read_deconv(b, up.up2.proj, up.up2.bias, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
 
     md = s.mask_dec
     pe = "prompt_encoder.shared_embedding.positional_embedding"

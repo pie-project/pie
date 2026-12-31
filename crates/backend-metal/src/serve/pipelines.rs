@@ -79,8 +79,9 @@ impl Shell {
     /// budgets, the paging, the step set the walk fires, what routes among
     /// the kernels ([`routing`]), the compiled plan (its regions and copies
     /// are priced by the device's measured rates, which no decision states),
-    /// where the weights lie, and whether the load splits work with the
-    /// Neural Engine or checks for NaN. A later boot with the same key builds
+    /// the weights streamed and whether the engine fills their slots itself,
+    /// and whether the load splits work with the Neural Engine or checks for
+    /// NaN. A later boot with the same key builds
     /// the same keys; any change and it walks again.
     #[must_use]
     pub fn pipeline_cache_key(&self, steps: &engine::StepShapes) -> String {
@@ -108,14 +109,11 @@ impl Shell {
             .unwrap_or_default();
         let trace = fnv(format!("{:?}", self.trace).as_bytes());
         let paging = self.paging();
-        let weights: Vec<_> = self
-            .weights
-            .lines()
-            .into_iter()
-            .map(|(owner, _)| owner)
+        let caches: Vec<_> = (self.pools.weight_caches().iter())
+            .map(|cache| (&cache.shape, cache.ringed()))
             .collect();
         let shape = format!(
-            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{weights:?}|ane {} nan {}",
+            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{caches:?}|ane {} nan {}",
             self.arena.rung_tokens(),
             self.budgets.tokens,
             paging.page_size,
@@ -364,14 +362,18 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        let kv_pages = vec![first(layout.list); context.div_ceil(page_size) as usize];
+        // A lane's page list reaches the rows it holds and those a fire
+        // brings, not the context: each fire of the walk writes it anew.
+        let held = 1u32;
+        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(held));
+        let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
         let windows: Vec<Vec<u32>> = layout
             .window_lists()
             .map(|window| {
                 vec![
                     window.slots.per_chunk * past_tables;
-                    context.div_ceil(window.tokens.max(1)) as usize
+                    reach.div_ceil(window.tokens.max(1)) as usize
                 ]
             })
             .collect();
@@ -379,12 +381,11 @@ impl Shell {
             let per = layout.rs_tokens.max(1);
             let rs_ref = first(layout.rs);
             let pages = |tokens: u32| vec![rs_ref; tokens.div_ceil(per).max(1) as usize];
-            let held = 1u32;
             vec![
                 (engine::fire::RsVerb::Fold, 0),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(0),
@@ -394,7 +395,7 @@ impl Shell {
                 ),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(held),

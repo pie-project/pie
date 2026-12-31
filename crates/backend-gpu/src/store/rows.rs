@@ -80,7 +80,7 @@ fn fill_threads() -> usize {
 #[must_use]
 pub fn streamed(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};
-    if cfg!(target_arch = "wasm32") {
+    if crate::plugins::tab_road() {
         return Vec::new();
     }
     let classes = residency(trace);

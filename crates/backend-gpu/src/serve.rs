@@ -2103,7 +2103,8 @@ impl<B: Serve> Shell<B> {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         fitted.left.store(0, relaxed);
         match Shell::laid_dry(boot, fitted) {
-            Ok(_) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => {}
+            Ok(_)
+            | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {}
             Err(fault) => return Err(fault),
         }
         let lost = match fitted.left.load(relaxed) {
@@ -2151,10 +2152,11 @@ impl<B: Serve> Shell<B> {
             fitted.taken_back.clone(),
         );
         let short = match Shell::name_all(boot, fitted) {
-            Err(short @ (Fault::Residency(_) | Fault::Ceiling { .. }))
-                if asked.fitted
-                    && !asked.text
-                    && fitted.voxel_classes.iter().any(|class| class.floor > 0) =>
+            Err(
+                short @ (Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }),
+            ) if asked.fitted
+                && !asked.text
+                && fitted.voxel_classes.iter().any(|class| class.floor > 0) =>
             {
                 short
             }
@@ -2172,7 +2174,11 @@ impl<B: Serve> Shell<B> {
         Shell::offer(boot, fitted, past)?;
         // (refused too, a text side is for what the whole load was)
         match Shell::name_all(boot, fitted) {
-            Err(Fault::Residency(_) | Fault::Ceiling { .. }) if serves_text => Err(short),
+            Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. })
+                if serves_text =>
+            {
+                Err(short)
+            }
             named => named,
         }
     }
@@ -2192,11 +2198,12 @@ impl<B: Serve> Shell<B> {
     /// callers wait.
     /// A rung offered past the asked top that is refused gives way to the next
     /// narrower, as one not laid does, before the asked top gives up anything.
-    /// Refused, for what it was last, where the model's largest still or the
-    /// pass no guest cuts would lose its rung.
+    /// Refused, for what it was last, where the pass no guest cuts would lose
+    /// its rung; the model's largest still may lose its own
+    /// (`engine::load::holding_top`).
     fn name_all(boot: &mut Boot<'_, B>, fitted: &mut Fitted<B>) -> Result<Asks> {
         let facts = &boot.trace.facts;
-        let whole = facts.picture_rows.max(facts.default_pass()).unwrap_or(1);
+        let whole = facts.default_pass().unwrap_or(1);
         let asked = fitted.asked.budgets.tokens.clone();
         let mut lower: Option<Option<crate::top::LowerCeiling>> = None;
         let mut fewer: Option<crate::top::FewerLanes> = None;
@@ -2245,7 +2252,11 @@ impl<B: Serve> Shell<B> {
                     continue;
                 }
                 Ok(Err((top, why))) => (false, top, why),
-                Err(short @ (Fault::Residency(_) | Fault::Ceiling { .. })) => {
+                Err(
+                    short @ (Fault::Residency(_)
+                    | Fault::Ceiling { .. }
+                    | Fault::DeviceMemory { .. }),
+                ) => {
                     let top = fitted.held.load(std::sync::atomic::Ordering::Relaxed);
                     let why = short.to_string();
                     if boot.check.is_none() && fitted.past.is_some() {
@@ -2507,7 +2518,7 @@ impl<B: Serve> Shell<B> {
             device.max_buffer(),
         )?;
         let adapters = &boot.residency.adapters;
-        let weights = crate::weights::held_bytes(&boot.trace, &streams.params(), adapters)?;
+        let weights = crate::weights::held_bytes(&boot.trace, &streams.off_device(), adapters)?;
         let left = device.left().saturating_sub(weights);
         let room = left / 2;
         let rows = Shell::<B>::state_rows(&boot, &budgets, &device, boot.context)?;
@@ -2721,7 +2732,10 @@ impl<B: Serve> Shell<B> {
                     low = tried;
                     kept = (named.fits(), Some((fitted.asked.clone(), named)));
                 }
-                Ok(_) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => high = tried,
+                Ok(_)
+                | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                    high = tried
+                }
                 Err(fault) => return Err(fault),
             }
             fitted.served = served;
@@ -2787,7 +2801,10 @@ impl<B: Serve> Shell<B> {
                     search = crate::top::LongerContext::new(boot.context, fitted.served, page);
                     continue;
                 }
-                Ok(Err(_)) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => (false, None),
+                Ok(Err(_))
+                | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                    (false, None)
+                }
                 Err(fault) => return Err(fault),
             };
             match search.step(free, near) {
@@ -2840,7 +2857,10 @@ impl<B: Serve> Shell<B> {
     fn stands(boot: &Boot<'_, B>, fitted: &Fitted<B>, asks: &Asks) -> Result<bool> {
         match Shell::laid_dry(boot, fitted) {
             Ok(Ok(named)) => Ok(named.fits().loses_nothing_of(&asks.fits)),
-            Ok(Err(_)) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => Ok(false),
+            Ok(Err(_))
+            | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                Ok(false)
+            }
             Err(fault) => Err(fault),
         }
     }
@@ -3197,7 +3217,7 @@ impl<B: Serve> Shell<B> {
             device.max_buffer().min(asked_load.stage),
             device.max_buffer(),
         )?;
-        let streamed = streams.params();
+        let (streamed, off_device) = (streams.params(), streams.off_device());
         let crate::store::Streams {
             rows: row_shapes,
             experts: expert_shapes,
@@ -3215,7 +3235,7 @@ impl<B: Serve> Shell<B> {
         let gathers = crate::experts::Plan::of(&boot.trace)?;
         let gathered = gathers.gathered_widest(&boot.trace, |at| hashed.contains(&at));
         staged.store(
-            (expert_shapes.iter())
+            (expert_shapes.iter().filter(|_| !crate::plugins::tab_road()))
                 .map(crate::store::experts::ExpertShape::stage_bytes)
                 .max()
                 .unwrap_or(0),
@@ -3380,7 +3400,7 @@ impl<B: Serve> Shell<B> {
         let arms = u32::try_from(boot.runahead.frames().max(1)).unwrap_or(u32::MAX);
         // What the device leaves a pool once the weights it holds are laid.
         let adapters = &boot.residency.adapters;
-        let weights = crate::weights::held_bytes(&boot.trace, &streamed, adapters)?;
+        let weights = crate::weights::held_bytes(&boot.trace, &off_device, adapters)?;
         let pool_left = device.left().saturating_sub(weights);
         // The roofline the device's rates state (`engine::roofline`): where
         // the profile states them all, the top rung is the estimate's pick
@@ -4249,7 +4269,7 @@ impl<B: Serve> Shell<B> {
             // cuts at its default sizes: what a rung lays for each lane it
             // may carry leaves the binding no room for it. The load then
             // carries fewer, the most the narrowest rung of the still lies
-            // with; where not one does, the asked, and the refusal below.
+            // with; where not one does, the asked, and the still goes unheld.
             let facts = &boot.trace.facts;
             let still = facts.picture_rows.max(facts.default_pass()).unwrap_or(0);
             if boot.check.is_none() && past.is_none() && still > 0 {
@@ -4355,7 +4375,7 @@ impl<B: Serve> Shell<B> {
                         ledger: ledger.clone(),
                         left,
                         rungs: weigh_all(&span),
-                        streamed: streamed.clone(),
+                        streamed: off_device.clone(),
                         kv_budget,
                         chunk_bytes: chunk,
                         least_chunks: needed,
@@ -4423,13 +4443,7 @@ impl<B: Serve> Shell<B> {
                     counts,
                     binding,
                 )?;
-                let pick =
-                    engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
-                        Fault::Device {
-                            call: "the fire top",
-                            why,
-                        }
-                    })?;
+                let pick = engine::load::holding_top(&rungs, pick, &boot.trace.facts);
                 tracing::info!(
                     "{}; one reservation binds at most {} MiB ({})",
                     crate::top::line_of(
@@ -5188,8 +5202,12 @@ impl<B: Serve> Shell<B> {
             chunk,
             arms,
         )?;
-        let expert_caches =
+        let mut expert_caches =
             crate::store::experts::ExpertCaches::new(&device, expert_shapes, chunk)?;
+        if let Some(host) = weights.host().filter(|_| crate::plugins::tab_road()) {
+            let planes = weights.cached_planes(|at| expert_caches.streams(at));
+            expert_caches.hold(&device, host, &planes)?;
+        }
         let weights_stream = weights.streams() || weights.gathered().is_some();
         let top = span.rungs().last().map_or(1, |rung| rung.tokens);
         let bound = crate::arena::bounded_budget(&boot.budget, top);
@@ -5648,6 +5666,9 @@ impl<B: Serve> Shell<B> {
             pixel_out,
             taken_back,
         };
+        if crate::plugins::tab_road() {
+            shell.expert_caches.restage(&shell.pools)?;
+        }
         // A held load seats its weights in the pool itself: they are read
         // from slots from the first fire on, and the runtime adopts where.
         if weights_held {
@@ -6547,8 +6568,10 @@ impl<B: Serve> Shell<B> {
         // rebound to the segment backed now ([`Serve::rebind`]).
         self.drain()?;
         self.handles.rewind();
-        self.pools.commit_segments(&self.device, segments)?;
-        B::rebind(self)
+        // (refused part way, those backed before stand, and are bound too)
+        let backed = self.pools.commit_segments(&self.device, segments);
+        let bound = B::rebind(self);
+        bound.and(backed)
     }
 
     /// Gives back every segment at and past `segments`, once every frame
@@ -8746,8 +8769,10 @@ impl<B: Serve> Shell<B> {
     /// `frame` follows an idle device: where the device's queue is empty as
     /// its first step goes out (every submission made on it so far landed,
     /// a forward's, a sampler's, a guest pass's or a copy's alike, read
-    /// without waiting: `backend::Context::idle`), the probe is fired alone and timed, and its time over its
-    /// curve time is the scale every step's estimate is read at from here
+    /// without waiting: `backend::Context::idle`), the probe is fired alone
+    /// and timed, once more where that is slow
+    /// ([`crate::submit::Clock::slow`]), and its time over its curve time is
+    /// the scale every step's estimate is read at from here
     /// ([`crate::submit::SubmitBound::scale`]). A frame queued behind work
     /// still running follows no idle and keeps the scale. Nothing is done
     /// where no bound is stated.
@@ -8779,8 +8804,12 @@ impl<B: Serve> Shell<B> {
                 ),
             });
         }
-        let took = probe.fire(&self.device)?;
+        let mut took = probe.fire(&self.device)?;
         self.probed += 1;
+        if clock.slow(took) {
+            took = probe.fire(&self.device)?;
+            self.probed += 1;
+        }
         clock.probed(took);
         held.probed(clock.ratio, held.clock_now());
         tracing::debug!(
@@ -8789,6 +8818,47 @@ impl<B: Serve> Shell<B> {
             curve_us = clock.curve_ns / 1e3,
             scale = held.scale,
             "submit bound: the device idled; re-timed"
+        );
+        Ok(())
+    }
+
+    /// Before a step of `rows` that is not whole at the clock read last
+    /// ([`crate::submit::SubmitBound::turns_on_clock`]) is split, cut or refused
+    /// by it: on an idle device the probe is fired on until the clock stands
+    /// ([`crate::submit::standing`]), and the step is admitted at that. What
+    /// waits for it is this step, every lane of it; a queue still running is
+    /// not idle and is read no further.
+    pub fn restand(&mut self, rows: crate::submit::StepRows) -> Result<()> {
+        let (Some((probe, clock)), Some(held)) = (self.probe.as_mut(), self.submit_bound.as_mut())
+        else {
+            return Ok(());
+        };
+        if !held.turns_on_clock(rows)
+            || clock.probe_ns() * held.worst.max(1.0) > held.bound_ns
+            || !crate::backend::Context::idle(&self.device)
+        {
+            return Ok(());
+        }
+        let (before, started) = (held.scale, crate::Instant::now());
+        let mut fired = 0;
+        let took = crate::submit::standing(
+            clock.probe_ns(),
+            || {
+                fired += 1;
+                probe.fire(&self.device)
+            },
+            || started.elapsed(),
+        )?;
+        self.probed += fired;
+        clock.probed(took);
+        held.probed(clock.ratio, held.clock_now());
+        tracing::debug!(
+            rows = rows.rows,
+            probes = fired,
+            before,
+            scale = held.scale,
+            us = started.elapsed().as_micros() as u64,
+            "submit bound: a step not whole at the clock read: read until it stands"
         );
         Ok(())
     }
@@ -13588,23 +13658,13 @@ impl<B: Serve> Shell<B> {
         let capturing: Vec<bool> = (0..decoding.len())
             .map(|class| self.captures(class))
             .collect();
-        // Each class's outputs a lane of it may read out, captures apart.
-        let readable: Vec<Vec<String>> = (0..decoding.len())
-            .map(|class| {
-                self.readouts
-                    .iter()
-                    .filter(|plane| plane.captured.is_none() && plane.classes.contains(class))
-                    .map(|plane| plane.output.clone())
-                    .collect()
-            })
-            .collect();
         // Where the trace buffers a recurrence, a decode lane carries the
         // rows it has not folded (the lagged fold): its scans are the
         // carried forms, another body. Each shape carrying decode lanes is
         // recorded so too.
         let carried_too = self.rs_buffers.is_some() && self.rs_layout.is_some();
         #[allow(clippy::type_complexity)]
-        let shapes: Vec<(Vec<(usize, u32)>, bool, Buffering, u8)> = shapes
+        let shapes: Vec<(Vec<(usize, u32)>, bool, Buffering, bool)> = shapes
             .into_iter()
             .flat_map(|lanes| {
                 let decodes = lanes
@@ -13632,11 +13692,8 @@ impl<B: Serve> Shell<B> {
                 // form of commands).
                 let pageless = [false, true];
                 let captures = lanes.iter().any(|&(class, _)| capturing[class]);
-                // Its lanes reading out nothing, or every output their class
-                // reads out (a sampler on the host reads its logits): what a
-                // lane reads lays its fire's readout data, so a serving fire
-                // finds a fill laid for its reads.
-                let reading = lanes.iter().any(|&(class, _)| !readable[class].is_empty());
+                // (what else a lane reads out is its fire's data, no body of
+                // its own: its fill is laid at the first fire that reads it)
                 forms
                     .into_iter()
                     .flat_map(move |form| {
@@ -13645,17 +13702,8 @@ impl<B: Serve> Shell<B> {
                             .into_iter()
                             .filter(move |&keys_only| !keys_only || captures)
                             .flat_map(move |keys_only| {
-                                let lanes = lanes.clone();
-                                [false, true]
-                                    .into_iter()
-                                    .filter(move |&reads| !reads || reading)
-                                    .flat_map(move |reads| {
-                                        let lanes = lanes.clone();
-                                        let flags = u8::from(keys_only) | u8::from(reads) << 1;
-                                        std::iter::once((lanes.clone(), false, form, flags))
-                                            .chain(fed.then_some((lanes, true, form, flags)))
-                                    })
-                                    .collect::<Vec<_>>()
+                                std::iter::once((lanes.clone(), false, form, keys_only))
+                                    .chain(fed.then(|| (lanes.clone(), true, form, keys_only)))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -13680,7 +13728,7 @@ impl<B: Serve> Shell<B> {
                     (0..decoding.len()).map(carries).collect();
                 #[allow(clippy::type_complexity)]
                 let mut tagged: Vec<(
-                    (Vec<(usize, u32)>, bool, Buffering, u8),
+                    (Vec<(usize, u32)>, bool, Buffering, bool),
                     usize,
                 )> = shapes
                     .into_iter()
@@ -13689,8 +13737,8 @@ impl<B: Serve> Shell<B> {
                         steps.shape_of(&step).map(|at| (entry, at))
                     })
                     .collect();
-                tagged.sort_by_key(|((lanes, fed, carried, flags), at)| {
-                    (arm_rank(lanes), *at, *fed, *carried as u8, *flags)
+                tagged.sort_by_key(|((lanes, fed, carried, keys_only), at)| {
+                    (arm_rank(lanes), *at, *fed, *carried as u8, *keys_only)
                 });
                 let mut covered = vec![false; steps.len()];
                 for (_, at) in &tagged {
@@ -13811,11 +13859,20 @@ impl<B: Serve> Shell<B> {
             .or_else(|| B::max_maps(self));
         let maps_before = map_count().unwrap_or(0);
         let mut dearest_maps = 0u64;
-        // The process's maps as last read: the file lists every map, so a
-        // read costs as many as the process holds (a kgsl map each driver
-        // allocation, on Android). A recording makes them; a shape that
-        // records none reads the count it left, re-read each 64 shapes.
+        // The process's maps as last read, and the bodies recorded since: the
+        // file lists every map, so a read costs as many as the process holds
+        // (a kgsl map each driver allocation, on Android; tens of thousands
+        // where the sandbox pool is wide). Read after each body where the
+        // maps left hold few more, else each 64 shapes.
         let mut maps_seen = map_count();
+        let mut unread = 0u64;
+        let read_maps = |seen: &mut Option<u64>, unread: &mut u64, dearest: &mut u64| {
+            let now = map_count();
+            if let (Some(before), Some(now), 1..) = (*seen, now, *unread) {
+                *dearest = (*dearest).max(now.saturating_sub(before).div_ceil(*unread));
+            }
+            (*seen, *unread) = (now, 0);
+        };
         let before = rss();
         let mut dearest = 0u64;
         let mut dearest_device = 0u64;
@@ -13824,9 +13881,9 @@ impl<B: Serve> Shell<B> {
         // The most command buffers one composition's bodies took.
         let mut dearest_cmds = 0u64;
         let _ = B::spent();
-        // `flags`: 1 a capturing lane of the pageless form (its key rows
-        // alone), 2 every lane reading out its class's outputs.
-        for (at, (lanes, fed, carried, flags)) in shapes.iter().enumerate() {
+        // `keys_only`: a capturing lane of the pageless form (its key rows
+        // alone).
+        for (at, (lanes, fed, carried, keys_only)) in shapes.iter().enumerate() {
             let used = rss().saturating_sub(before);
             // The next shape's bodies cost what the dearest so far did, on
             // each arm: on the host (its resident bytes) and on the device
@@ -13842,9 +13899,9 @@ impl<B: Serve> Shell<B> {
                 live_cmds.saturating_add(dearest_cmds.saturating_mul(depth as u64)) >= most
             });
             if at % 64 == 0 {
-                maps_seen = map_count();
+                read_maps(&mut maps_seen, &mut unread, &mut dearest_maps);
             }
-            let maps_now = maps_seen;
+            let maps_now = maps_seen.map(|seen| seen.saturating_add(unread * dearest_maps));
             let maps_short = max_maps.zip(maps_now).is_some_and(|(most, now)| {
                 now.saturating_add(dearest_maps.saturating_mul(depth as u64))
                     .saturating_add(maps_before)
@@ -13890,7 +13947,6 @@ impl<B: Serve> Shell<B> {
             for arm in 0..depth {
                 let ahead = rss();
                 let cmds_ahead = B::command_buffers(self).0;
-                let maps_ahead = maps_seen;
                 let left_ahead = self.device.left();
                 let bodies_ahead = self.recorded;
                 let owned = lanes
@@ -13899,11 +13955,8 @@ impl<B: Serve> Shell<B> {
                         let mut lane = self.naming_lane(class, rows)?;
                         // A capturing lane of a pageless form reads its key
                         // rows alone: its fire lays no page row.
-                        if *flags & 1 != 0 {
+                        if *keys_only {
                             lane.reads.retain(|read| read != SCORE_PAGES);
-                        }
-                        if *flags & 2 != 0 {
-                            lane.reads.extend(readable[class].iter().cloned());
                         }
                         self.borrow_pages(&mut lane)?;
                         if *carried != Buffering::None {
@@ -13986,9 +14039,14 @@ impl<B: Serve> Shell<B> {
                 dearest_device = dearest_device.max(on_device);
                 dearest_cmds =
                     dearest_cmds.max(B::command_buffers(self).0.saturating_sub(cmds_ahead));
-                maps_seen = map_count();
-                if let (Some(ahead), Some(after)) = (maps_ahead, maps_seen) {
-                    dearest_maps = dearest_maps.max(after.saturating_sub(ahead));
+                unread += 1;
+                let roomy = max_maps.zip(maps_seen).is_none_or(|(most, seen)| {
+                    let held = seen.saturating_add(maps_before);
+                    let next = dearest_maps.max(1).saturating_mul(128 * depth as u64);
+                    recorded > 0 && most.saturating_sub(held) > next
+                });
+                if !roomy {
+                    read_maps(&mut maps_seen, &mut unread, &mut dearest_maps);
                 }
                 recorded += 1;
             }

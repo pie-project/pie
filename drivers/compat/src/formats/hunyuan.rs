@@ -98,7 +98,7 @@ pub fn write(req: &ChatRequest, see: &mut See<'_>) -> Result<Pieces, String> {
                 let kept = !req.tools.is_empty() || last_user.is_none_or(|user| at > user);
                 p.control(THINK);
                 if kept && !off {
-                    p.data(&m.reasoning);
+                    p.data(m.thought());
                 }
                 p.control(THINK_END).data(&m.content);
                 calls(&mut p, &m.tool_calls)?;

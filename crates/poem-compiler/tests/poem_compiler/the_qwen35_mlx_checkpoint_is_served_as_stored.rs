@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use poem::Platform;
 use poem::star::{Program, Source};
 use poem_compiler::catalog::Deployment;
+use poem_compiler::identify::args_told;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
@@ -98,6 +99,39 @@ fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Ornith 1.5's sizes are Qwen 3.5's in all but what they learned: a release is
+/// one by the turn its own template writes, and a copy of Qwen 3.5 whose
+/// template was changed is none.
+#[test]
+fn a_release_is_ornith_s_by_the_turn_its_template_writes() {
+    const TURN: &str = "reasoning_content|trim %}\n        {{- '<|im_start|>'";
+    let dir = scratch(99);
+    let tensors = mlx_checkpoint(4);
+    let family = crate::programs::program("qwen35");
+    for (template, ornith) in [
+        (TURN, true),
+        ("loop.index0 > ns.last_query_index", false),
+        ("another's words", false),
+    ] {
+        let src = synthetic(&dir, &tensors).with_attribute("chat_template", template.into());
+        let metadata = checkpoint::file::zt::describe(&src).unwrap();
+        let told = args_told(
+            "qwen35",
+            &family,
+            &src,
+            &metadata,
+            false,
+            |_| false,
+            |_| false,
+        );
+        let told = told.ok().flatten();
+        let size = told.as_ref().and_then(|args| args.get("size"));
+        let ornith_s = poem::Arg::Str("ornith1p5_35b_a3b".into());
+        assert_eq!(size == Some(&ornith_s), ornith, "{template}: {size:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn bytes_of(leaf: Leaf) -> u64 {

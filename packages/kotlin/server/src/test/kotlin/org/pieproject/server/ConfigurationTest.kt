@@ -15,7 +15,7 @@ class ConfigurationTest {
     fun encodesTheBootConfigKeys() {
         assertEquals(
             setOf(
-                "max_context", "sandbox_memory_mb", "max_concurrent_processes",
+                "sandbox_memory_mb", "max_concurrent_processes",
             ),
             encoded(PieServer.Configuration()).keys,
         )

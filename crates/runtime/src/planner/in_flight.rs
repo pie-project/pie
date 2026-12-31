@@ -125,6 +125,7 @@ impl ResidencyPlanner {
 
     fn fire_landed(self: &Arc<Self>, pid: ProcessId) {
         self.with_counts(|inner| {
+            inner.moves_ended += 1;
             inner.last_landing = Some(crate::rt::Instant::now());
             if let Some(proc) = inner.procs.get_mut(&pid) {
                 proc.fires = proc.fires.saturating_sub(1);

@@ -651,8 +651,9 @@ fn affine_point(op: &'static str, group: i32, bits: i32) -> Result<usize, Error>
         }
     };
     let b = match bits {
-        4 => 0,
-        8 => 1,
+        2 => 0,
+        4 => 1,
+        8 => 2,
         _ => {
             return Err(unstamped(
                 op,
@@ -660,7 +661,7 @@ fn affine_point(op: &'static str, group: i32, bits: i32) -> Result<usize, Error>
             ));
         }
     };
-    Ok(g * 2 + b)
+    Ok(g * 3 + b)
 }
 
 pub fn embed_gather_mb_4bit(
@@ -691,11 +692,14 @@ fn gather_mb_4bit(
     slices: u32,
     width: u32,
 ) -> Result<(), Error> {
-    const ENTRIES: [&str; 6] = [
+    const ENTRIES: [&str; 9] = [
+        "embed_gather_mb_4bit_bfloat16_gs_32_b_2",
         "embed_gather_mb_4bit_bfloat16_gs_32_b_4",
         "embed_gather_mb_4bit_bfloat16_gs_32_b_8",
+        "embed_gather_mb_4bit_bfloat16_gs_64_b_2",
         "embed_gather_mb_4bit_bfloat16_gs_64_b_4",
         "embed_gather_mb_4bit_bfloat16_gs_64_b_8",
+        "embed_gather_mb_4bit_bfloat16_gs_128_b_2",
         "embed_gather_mb_4bit_bfloat16_gs_128_b_4",
         "embed_gather_mb_4bit_bfloat16_gs_128_b_8",
     ];

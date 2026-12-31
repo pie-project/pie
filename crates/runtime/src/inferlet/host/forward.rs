@@ -1835,7 +1835,11 @@ impl ProcessCtx {
                     for attached in &cells {
                         attached.lock().unwrap().detach(instance_id);
                     }
-                    let why = format!("pipeline: register+bind: {error:#}");
+                    let mut why = format!("pipeline: register+bind: {error:#}");
+                    // Refused by a device that ended: no fault of the program.
+                    if ::engine::device_ended() {
+                        why = ::engine::device_lost(&why);
+                    }
                     return Ok(Err(crate::planner::told(why)));
                 }
             };

@@ -59,6 +59,42 @@ fn a_device_whose_teardown_never_returns_does_not_hold_the_exit() {
     ends(&[("PIE_TEST_TEARDOWN_HANGS", "1")]);
 }
 
+/// Many chats under way as the device goes: each hears why from its driver.
+/// The exit cuts none of them off, as it does where it does not wait for
+/// their last words.
+#[test]
+fn every_chat_under_way_hears_why_before_the_exit() {
+    let Some((engine, zt, _)) = faulted() else {
+        return;
+    };
+    // (late enough that all of them are under way, and none is through)
+    let fault = [("PIE_TEST_DEVICE_FAULT_AT", "60")];
+    let (cluster, mut serve, _home) = served(engine, &zt, &fault);
+    let addr = cluster.gateway_http_addr;
+    let chats: Vec<_> = (0..40)
+        .map(|at| {
+            let prompt = format!("Tell a long story of {at} sailors.");
+            let within = Duration::from_secs(300);
+            std::thread::spawn(move || post_chat_raw(addr, &prompt, 1500, within))
+        })
+        .collect();
+    let mut answers: Vec<_> = chats.into_iter().map(|chat| chat.join().unwrap()).collect();
+    let status = serve.wait_exit(Duration::from_secs(30));
+    let logs = serve.logs_stripped();
+    answers.retain(
+        |answer| !matches!(answer, Ok((503, body)) if body.contains("it may be sent again")),
+    );
+    assert!(
+        answers.is_empty(),
+        "{} of 40 cut off: {answers:?}\n{logs}",
+        answers.len()
+    );
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "{status:?}\n{logs}"
+    );
+}
+
 /// A step lost on a device that stands ends its own request, which may be
 /// sent again, and the server serves on.
 #[test]
@@ -185,8 +221,8 @@ fn ends(env: &[(&str, &str)]) {
         "the fault took the structured fatal exit\n{logs}"
     );
     assert!(
-        matches!(&answer, Ok((503, _))),
-        "the request may be sent again: {answer:?}\n{logs}"
+        matches!(&answer, Ok((503, body)) if body.contains("it may be sent again")),
+        "the request is told so by its driver, its links not cut before: {answer:?}\n{logs}"
     );
     assert!(
         answered < Duration::from_secs(30),

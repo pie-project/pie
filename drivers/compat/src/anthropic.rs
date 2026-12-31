@@ -238,7 +238,10 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
                                         arguments,
                                     });
                                 }
-                                Some("thinking") | Some("redacted_thinking") => {}
+                                // Not replayed, but stated: the text is the answer.
+                                Some("thinking") | Some("redacted_thinking") => {
+                                    message.reasoning = Some(String::new());
+                                }
                                 Some(other) => {
                                     return Err(invalid(format!(
                                         "{what}: block type `{other}` is not supported"

@@ -20,6 +20,10 @@ pub(super) struct Inner {
     /// residents.
     pub(super) bind_restoring: Option<ProcessId>,
     pub(super) last_landing: Option<crate::rt::Instant>,
+    /// What was in flight and ended so far: fires, evictions and restores,
+    /// however they ended, who left, and a fire that came to wait at a bind.
+    /// Counted with the state each leaves.
+    pub(super) moves_ended: u64,
     front_allocation: std::cell::Cell<Option<EntryKey>>,
     pub(super) next_seq: u64,
     next_id: u64,
@@ -368,14 +372,15 @@ impl Inner {
         // evicted again for its next page, and again. The victim
         // comes back once that one ends, idles or is moved itself: evicted
         // once for it each time it arrives.
-        let unserved = |head: ProcessId| {
+        // Or beside it, once, where the room holds both (`beside`).
+        let unserved = |head: ProcessId, beside: bool| {
             waiting().contains(&head)
                 || self.procs.get(&head).is_some_and(|proc| {
                     proc.state != Residency::Resident
                         || (proc.unfired && !proc.idle)
                         || proc.bind_waiting
                         || proc.room_held > 0
-                        || Self::in_request(proc)
+                        || (Self::in_request(proc) && !beside)
                 })
         };
         let passed = |head: ProcessId| self.passed.iter().any(|&(_, pid)| pid == head);
@@ -390,12 +395,14 @@ impl Inner {
                 .is_some_and(|proc| proc.binds_served > 0 && Self::in_request(proc))
         };
         let held_for_head = |pid: ProcessId| {
-            self.procs
-                .get(&pid)
-                .and_then(|proc| proc.evicted_for)
-                .is_some_and(|head| {
-                    head != pid && (unserved(head) || binder_in_request(head)) && !passed(head)
+            self.procs.get(&pid).is_some_and(|proc| {
+                let beside = proc.fits_beside;
+                proc.evicted_for.is_some_and(|head| {
+                    head != pid
+                        && (unserved(head, beside) || binder_in_request(head) && !beside)
+                        && !passed(head)
                 })
+            })
         };
         let head_at_bind = |pid: ProcessId| {
             self.procs
@@ -653,6 +660,15 @@ impl Inner {
             if proc.last_resort_for == Some(pid) {
                 proc.last_resort_for = None;
             }
+        }
+    }
+
+    /// `pid`'s request ended, or it left: who was let back beside it may be
+    /// again in its next, and it beside others
+    /// ([`super::proc::Proc::back_beside`]).
+    pub(super) fn request_ended(&mut self, pid: ProcessId) {
+        for (&of, proc) in &mut self.procs {
+            proc.back_beside.retain(|&head| head != pid && of != pid);
         }
     }
 

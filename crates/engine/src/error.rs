@@ -15,10 +15,14 @@ pub const UNSERVED: &str = "unserved";
 /// with: the device's failure, which the same request may outlive.
 pub const DEVICE_LOST: &str = "device_lost";
 
-/// `why`, a failure of the device, with what its client is told of it.
+/// `why`, a failure of the device, with what its client is told of it, unless
+/// it says that itself: a page's device never comes back, so no retry lands.
 #[must_use]
 pub fn device_lost(why: &str) -> String {
-    if why.contains(&format!("[{DEVICE_LOST}] ")) {
+    if [DEVICE_LOST, UNSERVED]
+        .iter()
+        .any(|code| why.contains(&format!("[{code}] ")))
+    {
         return why.to_string();
     }
     format!("{why} [{DEVICE_LOST}] the device failed under this request; it may be sent again")

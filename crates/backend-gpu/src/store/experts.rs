@@ -560,6 +560,55 @@ impl<B: GpuApi> ExpertCaches<B> {
         Ok(laid)
     }
 
+    /// Lays every expert on the device beside the pool for the load's life,
+    /// where none can be staged: a tab blocks on no routes read back. Each
+    /// bank is read whole in its file's order, which a tab's comes in.
+    pub fn hold(
+        &mut self,
+        device: &B::Context,
+        host: &HostTier<B>,
+        planes: &BTreeMap<usize, &HostPlane>,
+    ) -> Result<()> {
+        let binding = device.max_buffer();
+        for cache in &mut self.caches {
+            for (layer, apart) in cache.shape.layers.iter().zip(&mut cache.apart) {
+                let atom = layer.atom_bytes().max(1);
+                let per = u32::try_from(binding / atom).unwrap_or(u32::MAX);
+                let per = per.min(layer.experts);
+                if per == 0 || layer.experts.div_ceil(per) > device.pool_segments() {
+                    return Err(Fault::Residency(format!(
+                        "a layer's {} experts of {atom} bytes pass the {binding} bytes this \
+                         device binds",
+                        layer.experts
+                    )));
+                }
+                let bufs = (0..layer.experts.div_ceil(per))
+                    .map(|at| {
+                        let held = u64::from(per.min(layer.experts - at * per)) * atom;
+                        B::Buffer::zeroed(device, held, crate::books::owners::WEIGHT_CACHE)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for plane in &layer.planes {
+                    let from = planes.get(&plane.param).ok_or_else(|| Fault::Unbound {
+                        what: format!("routed plane `{}`, which the file lacks", plane.name),
+                    })?;
+                    // (a plane starts on a word, and what is past its last
+                    // byte to the next is none's)
+                    let row = usize::try_from(plane.bytes.next_multiple_of(4)).unwrap_or(0);
+                    let mut row = vec![0u8; row];
+                    for e in 0..layer.experts {
+                        from.row_into(host.map(), u64::from(e), &mut row)?;
+                        let at = u64::from(e % per) * atom + plane.origin;
+                        bufs[(e / per) as usize].write_shared(at, &row)?;
+                    }
+                }
+                *apart = Apart::Device { bufs, per };
+            }
+            (cache.pooled, cache.stage) = (0, None);
+        }
+        Ok(())
+    }
+
     /// Lays experts `experts` of layer `l` in `into`, a seat each from its
     /// start, each block of the file checked at its first read.
     fn lay(

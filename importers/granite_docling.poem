@@ -4,7 +4,7 @@
 # head under `mtp.` where the program drafts by it. Each weight is read under
 # its canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kernel_rows", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def pick(m, f):
@@ -26,7 +26,7 @@ def read_tower(b, t):
 
     patch = p("embeddings.patch_embedding.weight")
     pe = pick(pick(t, "patch_embed"), "w")
-    read_expr(b, pe, patch, lambda: src(patch).transmute(pe.shape, stored(patch)), part = "vision")
+    read_expr(b, pe, patch, lambda: kernel_rows(patch, pe.shape), part = "vision")
     tensor(pick(pick(t, "patch_embed"), "bias"), p("embeddings.patch_embedding.bias"))
     tensor(pick(t, "pos_embed"), p("embeddings.position_embedding.weight"))
     for i, blk in enumerate(t.blocks if t != None else []):

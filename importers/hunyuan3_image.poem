@@ -2,6 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "conv_rows", "read_conv")
 load("./lib/staged.poem", "via")
 
 def checkpoints_of(c):
@@ -37,11 +38,6 @@ def checkpoints_of(c):
     def read_biased(reads, proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
-
-    def read_conv(reads, conv_mod, stem):
-        name = stem + ".weight"
-        reads.read_expr(conv_mod.w, src(name).transmute(conv_mod.w.shape, stored(name)), names = name)
-        reads.read(conv_mod.bias, stem + ".bias")
 
     def read_group_norm(reads, n, stem):
         reads.read(n.w, stem + ".weight")
@@ -89,7 +85,7 @@ def checkpoints_of(c):
                 cells = up.box[0] * 4
                 rows = [cell * up.out + ch for ch in range(up.out) for cell in range(cells)]
                 name = stem + ".weight"
-                reads.read_expr(up.conv.w, src(name).gather(0, rows).transmute(up.conv.w.shape, stored(name)), names = name)
+                reads.read_expr(up.conv.w, conv_rows(src(name).gather(0, rows), name, up.conv.w.shape), names = name)
                 reads.read_expr(up.conv.bias, src(stem + ".bias").gather(0, rows), names = stem + ".bias")
         read_group_norm(reads, v.norm_out, at("norm_out"))
         # The kernel's frames before, at and after the last: the last of its four

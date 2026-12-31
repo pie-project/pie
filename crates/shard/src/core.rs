@@ -1035,18 +1035,14 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.alloc_pages(d, kind, &pages, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            // (a record is copied by the fire that writes the copy)
             ShardMutation::ClonePages {
                 kind: PageKind::Record,
-                pairs,
-            } => {
-                self.run_vm(|vm, d, evs| {
-                    for &(src, dst) in &pairs {
-                        vm.fork_record(d, src, dst, evs)?;
-                    }
-                    Ok(())
-                })?;
-                Ok(ApplyResult::Unit)
-            }
+                ..
+            } => Err(Error::unsupported(
+                self.driver.kind(),
+                "clone_pages of records",
+            )),
             ShardMutation::ClonePages { kind, pairs } => {
                 self.run_vm(|vm, d, evs| vm.clone_pages(d, kind, &pairs, evs))?;
                 Ok(ApplyResult::Unit)

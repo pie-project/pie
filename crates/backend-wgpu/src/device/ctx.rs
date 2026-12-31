@@ -261,7 +261,8 @@ pub(crate) struct Lost(
     Arc<AtomicBool>,
 );
 
-/// Wakes the poll thread, which ends what a lost device owes.
+/// Wakes the poll thread, which ends what a lost device owes; in the tab,
+/// tells the loss itself.
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 /// What a lost device said, or why it is waited for no longer.
@@ -294,8 +295,8 @@ impl Lost {
         }
     }
 
-    /// Has a loss wake the poll thread by `wake`.
-    #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+    /// Has a loss call `wake`.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn wakes(&self, wake: Wake) {
         let _ = self.1.set(wake);
     }
@@ -373,14 +374,16 @@ impl Core {
     /// WebGPU refuses two bindings of a buffer that overlap, which the
     /// one-segment forms are laid out to avoid (`pipelines::exact_views`).
     pub(crate) fn one_segment(&self) -> bool {
-        cfg!(target_arch = "wasm32")
+        backend_gpu::plugins::tab_road()
             || super::pipelines::one_segment(self.limits.max_storage_buffers_per_shader_stage)
     }
 
     /// `what` refused for `why`: a mapping refused marks the device lost,
-    /// and a lost device answers with its loss.
+    /// and a lost device answers with its loss. In the tab a mapping also
+    /// fails for a buffer the browser refused, of a device that stands: the
+    /// loss is the browser's own word there.
     pub(crate) fn fault(&self, what: &'static str, why: impl ToString) -> Fault {
-        if what == "map_async" {
+        if what == "map_async" && cfg!(not(target_arch = "wasm32")) {
             self.lost.mark(what, why.to_string());
         }
         self.lost.fault().unwrap_or_else(|| Fault::Wgpu {
@@ -1664,7 +1667,7 @@ impl Frame {
                 why: format!("copy of {len} bytes at {source_at} -> {into_at} is not 4-aligned"),
             });
         }
-        let (from, to) = (&source.slab().buffer, &into.slab().buffer);
+        let (from, to) = (&source.slab().buffer, &into.slab().standing());
         if from != to {
             return self.encode(|encoder| {
                 encoder.copy_buffer_to_buffer(from, source_at, to, into_at, Some(len))
@@ -2159,6 +2162,65 @@ mod tests {
         lost_by_name(buffer.write(0, &[1, 2, 3, 4]).expect_err("refused"));
         let mut got = [0u8; 4];
         lost_by_name(buffer.read(0, &mut got).expect_err("refused"));
+    }
+
+    /// A read whose staging buffer the device refuses (here one past its
+    /// largest buffer, in place of one past its memory) fails alone: the
+    /// device stands, and the next read is answered.
+    #[test]
+    fn a_read_refused_its_buffer_fails_alone() {
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        let owner = backend_gpu::books::owners::TEST;
+        let buffer = Buffer::zeroed(&device, 64, owner).unwrap();
+        let past = device.core.limits.max_buffer_size + 4;
+        let slab = super::super::alloc::Raw {
+            core: Arc::clone(&device.core),
+            buffer: buffer.slab().buffer.clone(),
+            anew: Arc::default(),
+            size: past,
+            kind: super::super::Memory::Device,
+            mappable: false,
+            id: u64::MAX,
+            owner: None,
+        };
+        let (told, read) = std::sync::mpsc::channel();
+        slab.read_async(0, past, move |raw| told.send(raw.map(|_| ())).unwrap());
+        let refused = read.recv().unwrap().expect_err("refused");
+        assert!(matches!(refused, Fault::Wgpu { .. }), "{refused}");
+        let mut got = [1u8; 4];
+        buffer.read(0, &mut got).expect("the device stands");
+        assert_eq!(got, [0; 4]);
+    }
+
+    /// A kept read-back buffer that maps no more (here destroyed) is made
+    /// anew, and the next copy into it is read.
+    #[test]
+    fn a_dead_read_back_buffer_is_made_anew() {
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        let owner = backend_gpu::books::owners::TEST;
+        let mut from = Buffer::zeroed(&device, 64, owner).unwrap();
+        from.write(0, &[7; 64]).unwrap();
+        let kept = Buffer::with(&device, 64, super::super::Memory::Readback, owner).unwrap();
+        kept.slab().buffer.destroy();
+        super::super::alloc::make_anew(device.core(), &kept.slab().buffer, &kept.slab().anew);
+        let mut frame = device.frame().unwrap();
+        frame.copy(&from, 0, &kept, 0, 64).unwrap();
+        frame.commit().unwrap();
+        let mut got = [0u8; 64];
+        kept.read(0, &mut got).unwrap();
+        assert_eq!(got, [7; 64]);
     }
 
     /// A device lost under a pass still running: its caller and the next

@@ -18,13 +18,14 @@ impl SlotPool {
             .get(shape as usize)
             .ok_or(SlotError::UnknownShape(shape))?;
         let spc = u64::from(state.spc());
-        let fresh = n.saturating_sub(state.partial_free).div_ceil(spc);
+        let partial = self.partial_covered(state);
+        let fresh = n.saturating_sub(partial).div_ceil(spc);
         let room = u64::from(self.free_chunks());
         if fresh > room {
             let short = fresh - room;
             return Err(SlotError::Short {
                 shape,
-                slots: n - state.partial_free - room * spc,
+                slots: n - partial - room * spc,
                 chunks: short as u32,
             });
         }

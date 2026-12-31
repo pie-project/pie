@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 use std::ffi::{CStr, c_char};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -245,6 +245,10 @@ pub(crate) struct Core {
     /// to its segment ([`Context::rebind_segments`]): a kept frame notes each
     /// descriptor that binds one, to write it when the segment changes.
     pub(crate) segments: Mutex<std::collections::HashMap<u64, u32>>,
+    /// Whether [`Core::ask_afresh`] runs.
+    afresh: Arc<AtomicBool>,
+    /// The extensions any device made of this physical one must name.
+    must_name: Vec<&'static CStr>,
     /// What each segment's descriptors bind now, by raw handle: a rebind
     /// writes only the segments whose buffer changed.
     pub(crate) segments_bound: Mutex<Vec<u64>>,
@@ -310,6 +314,52 @@ pub struct Enabled {
 }
 
 impl Core {
+    /// After the device refused memory: makes another device of the same
+    /// physical one and closes it, so that the next ask is answered by what is
+    /// free then.
+    ///
+    /// Seen on an L40S, driver 595.112.13, in processes of a few calls: one
+    /// refused an allocation while another program held the card was refused
+    /// the same to the end once 40 GB were free, and the processes beside it
+    /// were not. A device made after the refusal ended that each time. (A
+    /// small allocation did too, unless it had been refused itself, as on a
+    /// card full to the last.) Where the card has no room for the device
+    /// either, the next refusal comes here again. Making one takes 100 to
+    /// 400 ms: on a thread of its own, one at a time (the driver holds this
+    /// process's steps for up to a quarter second meanwhile).
+    pub(crate) fn ask_afresh(&self) {
+        if self.afresh.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // (the instance is the process's: `shared_instance`)
+        let (instance, physical, family) = (self.instance.clone(), self.physical, self.family);
+        let (running, must_name) = (Arc::clone(&self.afresh), self.must_name.clone());
+        let started = std::thread::Builder::new()
+            .name("vk-ask-afresh".to_string())
+            .spawn(move || {
+                let priorities = [1.0f32];
+                let queues = [vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&priorities)];
+                let names = Vec::from_iter(must_name.iter().map(|name| name.as_ptr()));
+                let create = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&names);
+                // SAFETY: `family` is a family of `physical`, which belongs to
+                // `instance`; the device made has no child.
+                let made = unsafe {
+                    instance
+                        .create_device(physical, &create, None)
+                        .map(|device| device.destroy_device(None))
+                };
+                tracing::debug!(?made, "a device made and closed after a refusal of memory");
+                running.store(false, Ordering::Release);
+            });
+        if started.is_err() {
+            self.afresh.store(false, Ordering::Release);
+        }
+    }
+
     /// The largest device-local heap's budget for this process and what
     /// this process holds of it, as the driver's memory budget reports them
     /// now; `None` without `VK_EXT_memory_budget`.
@@ -984,6 +1034,14 @@ impl Drop for Core {
         if self.waits.given_up().is_some() {
             // What a device given up may still run is left standing.
             return;
+        }
+        // A device being made ([`Core::ask_afresh`]) is done in under a second;
+        // the process does not end inside the driver.
+        for _ in 0..100 {
+            if !self.afresh.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // SAFETY: this is the last `Arc<Core>`, so every slab, frame, cache and
         // pipeline that held one is gone; `device_wait_idle` retires any work
@@ -1727,9 +1785,10 @@ impl Context {
             exts.push(SHADER_BFLOAT16.as_ptr());
         }
         // A device that states it must have it named.
-        if has_extension(&device_exts, ash::khr::portability_subset::NAME) {
-            exts.push(ash::khr::portability_subset::NAME.as_ptr());
-        }
+        let portability = ash::khr::portability_subset::NAME;
+        let must_name =
+            Vec::from_iter(has_extension(&device_exts, portability).then_some(portability));
+        exts.extend(must_name.iter().map(|name| name.as_ptr()));
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -1861,6 +1920,8 @@ impl Context {
             #[cfg(feature = "test-limits")]
             failing: Mutex::new(None),
             segments: Mutex::new(std::collections::HashMap::new()),
+            afresh: Arc::default(),
+            must_name,
             segments_bound: Mutex::new(Vec::new()),
             rebound: Mutex::new(Vec::new()),
             device_id: props.device_id,

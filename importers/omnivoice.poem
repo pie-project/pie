@@ -6,7 +6,7 @@
 # path of its field in the model's state.
 
 load("../models/omnivoice.poem", "HEARS", "dac_up")
-load("./lib/codec.poem", "read_expr", "read_from", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_time_conv")
 load("./lib/vocoder.poem", "read_conv_transpose")
 load("./wav2vec2.poem", "read_hf")
 
@@ -14,20 +14,14 @@ def read_b(b, proj, stem, part = None):
     read_tensor(b, proj.w, stem + ".weight", part = part)
     read_tensor(b, proj.bias, stem + ".bias", part = part)
 
-def read_conv(b, cv, stem, part = "audio"):
-    name = stem + ".weight"
-    read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)), part = part)
-    if cv.bias != None:
-        read_tensor(b, cv.bias, stem + ".bias", part = part)
-
 def read_snake(b, sn, name, part = "audio"):
     read_expr(b, sn.alpha, name, lambda: src(name).transmute(sn.alpha.shape, stored(name)), part = part)
 
 def read_unit(b, u, up, part = "audio"):
     read_snake(b, u.snake1, up + "snake1.alpha", part = part)
-    read_conv(b, u.conv1, up + "conv1", part = part)
+    read_time_conv(b, u.conv1, up + "conv1", part = part)
     read_snake(b, u.snake2, up + "snake2.alpha", part = part)
-    read_conv(b, u.conv2, up + "conv2", part = part)
+    read_time_conv(b, u.conv2, up + "conv2", part = part)
 
 def read_clip(b, s, q, c):
     """What hears a clip (`clip_encoder` of `c`), the part `clip`; `q`, the
@@ -36,23 +30,23 @@ def read_clip(b, s, q, c):
     if not b.reads_weights:
         b.reads_part("clip", "semantic_model.", prefix = True)
     e = s.acoustic
-    read_conv(b, e.conv1, "acoustic_encoder.conv1", part = "clip")
+    read_time_conv(b, e.conv1, "acoustic_encoder.conv1", part = "clip")
     for i, block in enumerate(e.blocks):
         at = "acoustic_encoder.block.{}.".format(i)
         for j, u in enumerate(block.units):
             read_unit(b, u, "{}res_unit{}.".format(at, j + 1), part = "clip")
         read_snake(b, block.snake, at + "snake1.alpha", part = "clip")
-        read_conv(b, block.down, at + "conv1", part = "clip")
+        read_time_conv(b, block.down, at + "conv1", part = "clip")
     read_snake(b, e.snake, "acoustic_encoder.snake1.alpha", part = "clip")
-    read_conv(b, e.conv2, "acoustic_encoder.conv2", part = "clip")
-    read_conv(b, s.semantic, "encoder_semantic.conv", part = "clip")
+    read_time_conv(b, e.conv2, "acoustic_encoder.conv2", part = "clip")
+    read_time_conv(b, s.semantic, "encoder_semantic.conv", part = "clip")
     for i, block in enumerate(s.blocks):
         at = "encoder_semantic.conv_blocks.{}.".format(i)
         for j, u in enumerate(block.units):
-            read_conv(b, u.conv1, "{}res_units.{}.conv1".format(at, j), part = "clip")
+            read_time_conv(b, u.conv1, "{}res_units.{}.conv1".format(at, j), part = "clip")
             name = "{}res_units.{}.conv2.weight".format(at, j)
             read_expr(b, u.conv2, name, lambda: src(name).transmute(u.conv2.shape, stored(name)), part = "clip")
-        read_conv(b, block.conv, at + "conv", part = "clip")
+        read_time_conv(b, block.conv, at + "conv", part = "clip")
     read_b(b, s.fc, "fc", part = "clip")
     for i, (proj, norms) in enumerate(zip(s.proj_in, s.norms)):
         at = "quantizer.quantizers.{}.".format(i)
@@ -98,7 +92,7 @@ def read_release(b, s, c):
 
     if s.codec_dec != None:
         d = s.codec_dec
-        read_conv(b, d.conv1, "acoustic_decoder.conv1")
+        read_time_conv(b, d.conv1, "acoustic_decoder.conv1")
         ch = c.codec_width
         for i, (blk, r) in enumerate(zip(d.blocks, c.codec_rates)):
             bp = "acoustic_decoder.block.{}.".format(i)
@@ -111,7 +105,7 @@ def read_release(b, s, c):
                 read_unit(b, u, up)
             ch = c_out
         read_snake(b, d.snake, "acoustic_decoder.snake1.alpha")
-        read_conv(b, d.conv2, "acoustic_decoder.conv2")
+        read_time_conv(b, d.conv2, "acoustic_decoder.conv2")
 
     if s.clip != None and s.codec_q != None:
         read_clip(b, s.clip, s.codec_q, c)

@@ -2,7 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_wb", "read_weight")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_expr", "read_wb", "read_weight")
 
 # How an OWLv2 checkpoint is laid out: Transformers'
 # `Owlv2ForObjectDetection`.
@@ -28,11 +28,9 @@ def read_hf(b, s, c):
     read_expr(b, t.logit_scale, "owlv2.logit_scale", lambda: flattened("owlv2.logit_scale", [1]))
 
     v = s.vision
-    # The stem convolution reads a patch channel-major, as the conv's
-    # `[out, c, p, p]` weight is stored: read flattened as it is.
     pw = "owlv2.vision_model.embeddings.patch_embedding.weight"
     st = s.vision.stem
-    read_expr(b, st.proj.w, pw, lambda: flattened(pw, st.proj.w.shape))
+    read_expr(b, st.proj.w, pw, lambda: kernel_rows(pw, st.proj.w.shape))
     read_weight(b, v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
     read_weight(b, v.pos_embed, "owlv2.vision_model.embeddings.position_embedding.weight")
     read_wb(b, v.pre_ln, "owlv2.vision_model.pre_layernorm")

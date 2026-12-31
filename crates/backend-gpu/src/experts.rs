@@ -51,9 +51,17 @@ pub struct Mapping {
     reads: Option<(u32, FirstReads)>,
 }
 
+/// A tab's checkpoint files, which nothing maps: each read is its mount's,
+/// checked against the digests the file states.
 #[cfg(target_arch = "wasm32")]
 pub struct Mapping {
-    never: std::convert::Infallible,
+    files: BTreeMap<
+        u32,
+        (
+            std::path::PathBuf,
+            Option<checkpoint::executor::digests::Digests>,
+        ),
+    >,
 }
 
 impl std::fmt::Debug for Mapping {
@@ -65,45 +73,64 @@ impl std::fmt::Debug for Mapping {
 #[cfg(target_arch = "wasm32")]
 impl Mapping {
     pub fn open(
-        _snapshot: &std::path::Path,
-        _files: &[checkpoint::plan::CheckpointFileDecl],
-        _used: &std::collections::BTreeSet<u32>,
+        snapshot: &std::path::Path,
+        files: &[checkpoint::plan::CheckpointFileDecl],
+        used: &std::collections::BTreeSet<u32>,
     ) -> Result<Mapping> {
-        Err(Fault::Device {
-            call: "mmap",
-            why: "a browser host maps no file".into(),
-        })
+        let files = (files.iter().filter(|decl| used.contains(&decl.id.0)))
+            .map(|decl| {
+                let path = snapshot.join(&decl.path);
+                let len = ztensor::memfs::len(&path).unwrap_or(0);
+                let every = checkpoint::file::serve::Reads::of(std::iter::once(0..len).collect());
+                let digests = checkpoint::executor::digests::Digests::of(&path, every);
+                (decl.id.0, (path, digests))
+            })
+            .collect();
+        Ok(Mapping { files })
     }
 
-    #[must_use]
-    pub fn bytes(&self, _file: u32, _offset: u64, _len: u64) -> Option<&[u8]> {
-        match self.never {}
+    /// Hands `put` the `len` bytes at `offset` of file `file`.
+    fn with<T>(
+        &self,
+        file: u32,
+        offset: u64,
+        len: u64,
+        put: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let refused = |why: String| Fault::Residency(why);
+        let (path, digests) = (self.files.get(&file))
+            .ok_or_else(|| refused(format!("checkpoint file {file} is not the load's")))?;
+        let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
+        match digests {
+            Some(digests) => {
+                (digests.read(offset, &mut bytes, 1)).map_err(|why| refused(why.to_string()))?
+            }
+            None => ztensor::memfs::read(path, offset, &mut bytes).ok_or_else(|| {
+                let why = ztensor::memfs::read_failure(path);
+                refused(format!(
+                    "{}: {len} bytes at {offset} do not read{why}",
+                    path.display()
+                ))
+            })?,
+        }
+        put(&bytes)
     }
 
-    #[must_use]
-    pub fn len(&self, _file: u32) -> u64 {
-        match self.never {}
-    }
-
-    pub fn release(&self) {
-        match self.never {}
-    }
+    pub fn release(&self) {}
 
     pub fn first_read<T>(
         &self,
         _pieces: &[(u32, Piece)],
-        _read: impl FnOnce() -> Result<T>,
+        read: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        match self.never {}
+        read()
     }
 
     pub fn missed(&self, _pieces: &[(u32, Piece)]) -> Result<()> {
-        match self.never {}
+        Ok(())
     }
 
-    pub fn scattered(&self, _plane: &HostPlane) {
-        match self.never {}
-    }
+    pub fn scattered(&self, _plane: &HostPlane) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -223,6 +250,21 @@ impl Mapping {
         let len = usize::try_from(len).ok()?;
         let end = offset.checked_add(len)?;
         (end <= map.len()).then(|| &map[offset..end])
+    }
+
+    /// Hands `put` the `len` bytes at `offset` of file `file`.
+    fn with<T>(
+        &self,
+        file: u32,
+        offset: u64,
+        len: u64,
+        put: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        put(self.bytes(file, offset, len).ok_or(Fault::Ceiling {
+            what: "bytes of the mapped checkpoint",
+            need: offset + len,
+            have: self.len(file),
+        })?)
     }
 
     /// The bytes file `file` maps (0 where it is not mapped).
@@ -348,12 +390,7 @@ impl HostPlane {
         mut put: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
         self.pieces(start, end, |rel, (file, Piece { at, bytes, .. })| {
-            let bytes = map.bytes(file, at, bytes).ok_or(Fault::Ceiling {
-                what: "bytes of the mapped checkpoint",
-                need: at + bytes,
-                have: map.len(file),
-            })?;
-            put(rel, bytes)
+            map.with(file, at, bytes, |bytes| put(rel, bytes))
         })
     }
 
@@ -1025,26 +1062,22 @@ impl Plan {
             }
         }
         let tiers = Tiers { device, host };
-        admit_streaming(tiers)?;
+        // (a tab holds its routed experts, `ExpertCaches::hold`)
+        let gathered = groups.iter().flatten().filter(|&&m| tier[m] == Tier::Host);
+        admit_gathered(gathered.map(|&m| bytes[m]).sum())?;
         Ok(Layout { tier, tiers })
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn admit_streaming(_tiers: Tiers) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn admit_streaming(tiers: Tiers) -> Result<()> {
-    if tiers.host == 0 {
+/// Refuses, in a tab, `bytes` of hashed tables the device does not hold: a
+/// fire would wait for their rows, and a tab blocks on none.
+fn admit_gathered(bytes: u64) -> Result<()> {
+    if bytes == 0 || !cfg!(target_arch = "wasm32") {
         return Ok(());
     }
     Err(Fault::Residency(format!(
-        "this load keeps {} bytes of hashed tables or routed experts off the device, \
-         read from the checkpoint between steps, and a browser host maps no file: serve a \
-         smaller checkpoint",
-        tiers.host
+        "this load keeps {bytes} bytes of hashed tables off the device, read from the checkpoint \
+         between steps, and a browser host maps no file: serve a smaller checkpoint"
     )))
 }
 

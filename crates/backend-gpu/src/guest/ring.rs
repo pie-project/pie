@@ -769,14 +769,12 @@ mod tests {
     /// refused as a guest was built is not.
     #[test]
     fn a_pass_past_the_ring_is_the_requests_to_shrink() {
-        let told = |what| {
-            super::unbuilt(&super::Fault::Ceiling {
-                what,
-                need: 2,
-                have: 1,
-            })
-        };
-        assert!(told(super::STAGE_PAST).starts_with("[invalid_request] its device half"));
-        assert!(told("device memory").starts_with("its device half"));
+        let (need, have) = (2, 1);
+        let what = super::STAGE_PAST;
+        let past = super::unbuilt(&super::Fault::Ceiling { what, need, have });
+        assert!(past.starts_with("[invalid_request] its device half"));
+        let what = "device memory";
+        let refused = super::unbuilt(&super::Fault::DeviceMemory { what, need, have });
+        assert!(refused.starts_with("its device half"));
     }
 }

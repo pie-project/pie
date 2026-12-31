@@ -54,7 +54,13 @@
 //! idle where its queue is empty when the frame's first step goes out
 //! (every submission made on it landed, read without waiting:
 //! `backend::Context::idle`, `Shell::retime`); a frame queued behind work
-//! still running follows no idle and keeps the scale. The probe is
+//! still running follows no idle and keeps the scale. A slow reading may be
+//! the device's waking alone (an RTX PRO 4500's first probe after some seconds
+//! of idle took 8 times its second), and would hold every step until the next
+//! idle: the probe is fired once more, and read at that ([`Clock::slow`]). A
+//! clock that truly climbs is slow at both: a step that would not go whole at
+//! it, on a device still idle, is not split, cut or refused by it before two
+//! readings in a row agree ([`standing`], `Shell::restand`). The probe is
 //! recorded at load where the backend keeps recordings, and counted apart
 //! from the model's fires (`engine::live::Tally::Probed`).
 //!
@@ -210,6 +216,39 @@ pub fn pack_layers(whole: f64, per_layer: f64, layers: u32, bound_ns: f64) -> (u
     (each, f64::from(each) * own + readout)
 }
 
+/// Two probes in a row agree where the longer took no more than this many
+/// times the shorter.
+const AGREE: f64 = 1.2;
+
+/// The most time a probe is fired on for ([`standing`]).
+pub const STANDS_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The probe's time once the clock stands, ns: `probe` fired on past `first`
+/// until two in a row agree, the longer of them; the last where they do not
+/// before `spent` reaches [`STANDS_WITHIN`]. A clock that holds still half
+/// awake is read at that: the scale errs high, so a step may be split that
+/// would have gone whole, and none is sent past the bound for it.
+///
+/// # Errors
+///
+/// A probe the device failed.
+pub fn standing<E>(
+    first: f64,
+    mut probe: impl FnMut() -> Result<f64, E>,
+    spent: impl Fn() -> std::time::Duration,
+) -> Result<f64, E> {
+    let mut last = first;
+    while spent() < STANDS_WITHIN {
+        let next = probe()?;
+        let (short, long) = (next.min(last), next.max(last));
+        if long <= short * AGREE {
+            return Ok(long);
+        }
+        last = next;
+    }
+    Ok(last)
+}
+
 /// The probe a device is re-timed by ([`Probe`]): the smallest shape on the
 /// matmul curve, `rows x width x width` (the curve's narrowest rows at its
 /// narrowest width, `engine::rates::GEMM_ROWS` and `GEMM_WIDTHS`).
@@ -244,6 +283,13 @@ impl Clock {
         if self.curve_ns > 0.0 && took_ns > 0.0 {
             self.ratio = took_ns / self.curve_ns;
         }
+    }
+
+    /// Whether a probe of `took_ns` is slower than the curve's by more than
+    /// two readings of one clock lie apart.
+    #[must_use]
+    pub fn slow(&self, took_ns: f64) -> bool {
+        took_ns > self.curve_ns * AGREE
     }
 
     /// The scale a serving estimate is read at: the ratio, never below 1
@@ -807,6 +853,13 @@ impl SubmitBound {
         {
             self.measured.since(since);
         }
+    }
+
+    /// Whether `step` turns on the clock read last: slower than the curves
+    /// were timed at, and the step not whole at it.
+    #[must_use]
+    pub fn turns_on_clock(&self, step: StepRows) -> bool {
+        self.scale > 1.0 && !matches!(self.admit(step), Admitted::Whole { .. })
     }
 
     /// How `step` is submitted.
@@ -1465,6 +1518,53 @@ mod tests {
             ..scaled
         };
         assert!(measured.admit(step).split());
+    }
+
+    /// A waking reading is told from a clock's own spread. A step whole at the
+    /// clock read last asks for no other reading, nor
+    /// does one past the bound at the curves' own clock; one split or refused
+    /// by a slow reading fires the probe on until two agree, and reads the
+    /// slower of those, or the last at the cap.
+    #[test]
+    fn a_step_the_clock_would_split_is_read_at_a_clock_that_stands() {
+        use std::time::Duration;
+        let clock = Clock::new(100.0);
+        assert!(clock.slow(840.0) && !clock.slow(104.0));
+        let step = prompt(256, 1024);
+        let at = |scale: f64| {
+            let whole = bound(1.0).step_ns(step).0;
+            SubmitBound {
+                bound_ns: whole * 2.0,
+                scale,
+                ..bound(1.0)
+            }
+        };
+        assert!(!at(1.0).turns_on_clock(step) && !at(1.5).turns_on_clock(step));
+        assert!(at(8.0).turns_on_clock(step));
+        let past = SubmitBound {
+            bound_ns: 1.0,
+            ..at(1.0)
+        };
+        assert!(!past.turns_on_clock(step));
+
+        let read = |first: f64, then: &[f64], each: Duration| {
+            let fired = std::cell::Cell::new(0u32);
+            let probe = || -> Result<f64, ()> {
+                let next = then[(fired.get() as usize).min(then.len() - 1)];
+                fired.set(fired.get() + 1);
+                Ok(next)
+            };
+            let took = standing(first, probe, || each * fired.get()).unwrap();
+            (took, fired.get())
+        };
+        let ms = Duration::from_millis(1);
+        // A waking read first; a clock that rises by steps; one that stands low.
+        assert_eq!(read(8.4, &[0.8, 0.87], ms), (0.87, 2));
+        assert_eq!(read(8.0, &[4.0, 2.0, 1.0, 1.0], ms), (1.0, 4));
+        assert_eq!(read(8.0, &[7.9], ms), (8.0, 1));
+        // No two agree: the last by the cap.
+        assert_eq!(read(1.0, &[2.0, 4.0, 8.0, 1.0], 125 * ms), (1.0, 4));
+        assert!(standing(1.0, || Err::<f64, _>("lost"), || Duration::ZERO).is_err());
     }
 
     /// A prompt step past the bound even a layer at a time takes a

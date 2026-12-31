@@ -97,14 +97,20 @@ def _land(b, w, x, dims):
         x = out(w.name + ".laid").cast(want)
     b.push(tensor(w.name, x, want, shape = w.shape))
 
+def _channels_last(name, held, channels):
+    if held[-1] != channels:
+        fail("`{}` is stored {}: its {} channels are read last, after its taps".format(name, held, channels))
+
 def read_conv(b, cv, stem):
     """A convolution stored `[out, time, frequency, in]`, or `[out, in]`
     where it has one tap."""
     name = stem + ".weight"
-    if len(shape(name, assumed = cv.w.shape)) == 2:
+    held = [int(d) for d in shape(name, assumed = cv.w.shape)]
+    if len(held) == 2:
         read_tensor(b, cv.w, name)
     else:
-        read_from(b, [(cv.w, name)], lambda: _land(b, cv.w, src(name), [int(d) for d in shape(name)]))
+        _channels_last(name, held, cv.w.shape[1] // cv.taps)
+        read_from(b, [(cv.w, name)], lambda: _land(b, cv.w, src(name), held))
     read_tensor(b, cv.bias, stem + ".bias")
 
 def read_up(b, cv, stem, stride):
@@ -113,6 +119,7 @@ def read_up(b, cv, stem, stride):
     name, bias = stem + ".weight", stem + ".bias"
     def lay():
         c_out, kt, kf, c_in = [int(d) for d in shape(name)]
+        _channels_last(name, [c_out, kt, kf, c_in], cv.w.shape[1] // cv.taps)
         t_at, t_in, t_taps = transpose_taps(kt, stride[0], (kt - stride[0]) // 2)
         f_at, f_in, f_taps = transpose_taps(kf, stride[1], (kf - stride[1]) // 2)
         at, reach = [], []

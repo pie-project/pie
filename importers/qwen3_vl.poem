@@ -6,15 +6,14 @@
 # path of its field in the model's state.
 
 load("./lib/chat.poem", "UNTHINKING", "templated")
-load("./lib/codec.poem", "flattened", "kept", "land", "read_bank", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kept", "kernel_rows", "land", "read_bank", "read_expr", "read_from", "read_fused", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
 
-def read_tower(b, t, visual, channels_last):
-    """The tower `t` (None where the part is cut) from `visual`; its patch
-    convolution channels last where `channels_last` (mlx_vlm's)."""
+def read_tower(b, t, visual):
+    """The tower `t` (None where the part is cut) from `visual`."""
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     weight = lambda w, name: read_weight(b, w, name, part = "vision")
     v = lambda leaf: visual + leaf
@@ -35,17 +34,7 @@ def read_tower(b, t, visual, channels_last):
     patch = v("patch_embed.proj.weight")
     pe = pick(pick(t, "patch_embed"), "w")
 
-    def patch_embed():
-        flat = flattened(patch, pe.shape)
-        if channels_last:
-            # mlx_vlm stores the convolution [out, t, h, w, channels]; the
-            # tower reads transformers' [out, channels, t, h, w].
-            channels = shape(patch)[-1]
-            per = pe.shape[1] // channels
-            flat = flat.gather(1, [j * channels + ch for ch in range(channels) for j in range(per)])
-        return flat
-
-    read_expr(b, pe, patch, patch_embed, part = "vision")
+    read_expr(b, pe, patch, lambda: kernel_rows(patch, pe.shape), part = "vision")
     tensor(pick(pick(t, "patch_embed"), "bias"), v("patch_embed.proj.bias"))
     tensor(pick(t, "pos_embed"), v("pos_embed.weight"))
     for i, blk in enumerate(t.blocks if t != None else []):
@@ -158,7 +147,7 @@ def read_moe(b, c, f, n):
         read_expr(b, f.up, gu, lambda: permuted(gu, c.inter, c.inter, c.hidden, c.inter))
         read_expr(b, f.down, dn, lambda: permuted(dn, 0, None, c.inter, c.hidden))
 
-def read_safetensors(b, s, c, lm, head, visual, channels_last):
+def read_safetensors(b, s, c, lm, head, visual):
     read_weight(b, s.embed, lm + "embed_tokens.weight")
     b.read(s.final_norm.w, lm + "norm.weight")
     if s.head != None:
@@ -179,10 +168,10 @@ def read_safetensors(b, s, c, lm, head, visual, channels_last):
             read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
             read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
             read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
-    read_tower(b, s.tower, visual, channels_last)
+    read_tower(b, s.tower, visual)
 
 def read_mlx(b, s, c):
-    read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True)
+    read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", "vision_tower.")
 
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
@@ -193,7 +182,7 @@ def checkpoints(b, s, c):
             "hf",
             recognizes = lambda ckpt: has("model.language_model.layers.0.self_attn.q_norm.weight") and has("model.visual.patch_embed.proj.weight"),
             states = dict(computes(c.theta, c.eps), **templated(c, {"qwen3_vl": UNTHINKING, "qwen3_vl_thinking": wording(has = ["<think>"])})),
-            extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
+            extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual."),
         ),
         # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
         # names, the patch convolution channels last.

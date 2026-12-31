@@ -207,16 +207,16 @@ impl Variant {
 
     /// An assistant's turn; one `past` a later user's has its reasoning cut.
     fn assistant(&self, p: &mut Pieces, m: &Message, past: bool) -> Result<(), String> {
-        let parts = if !m.reasoning.trim().is_empty() {
+        let parts = if !m.thought().trim().is_empty() {
             let close = if self.tight_reasoning {
                 "</think>"
             } else {
                 "\n</think>\n"
             };
             let (reasoning, content) = if self.keeps_reasoning {
-                (m.reasoning.trim(), m.content.trim())
+                (m.thought().trim(), m.content.trim())
             } else {
-                (m.reasoning.as_str(), m.content.as_str())
+                (m.thought(), m.content.as_str())
             };
             vec![
                 (Mark::Control, self.think_open()),

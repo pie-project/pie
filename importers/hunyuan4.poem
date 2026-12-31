@@ -13,7 +13,7 @@
 # exponents with it. Hy4.1-flash is read as it lies: its program turns the
 # pairs where they are.
 
-load("./lib/codec.poem", "cuts_experts", "flattened", "kept", "land", "mx_widened", "read_cut", "read_expr", "read_from", "read_stacked_bank", "read_tensor", "read_weight")
+load("./lib/codec.poem", "cuts_experts", "flattened", "kept", "kernel_rows", "land", "mx_widened", "read_cut", "read_expr", "read_from", "read_stacked_bank", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def halved(width):
@@ -276,7 +276,7 @@ def read_tower(b, t, v):
     part = "vision"
     one = lambda w, name: read_tensor(b, w, "vit." + name, part = part)
     pe = "vit.embeddings.patch_embedding.weight"
-    read_expr(b, t.patch_embed.w if t != None else None, pe, lambda: flattened(pe, [v.hidden, 3 * v.patch * v.patch]), part = part)
+    read_expr(b, t.patch_embed.w if t != None else None, pe, lambda: kernel_rows(pe, [v.hidden, 3 * v.patch * v.patch]), part = part)
     if t == None:
         return
     one(t.patch_embed.bias, "embeddings.patch_embedding.bias")
@@ -300,7 +300,7 @@ def read_tower(b, t, v):
     # A 2x2 convolution as a product over the four merged patches.
     conv, cells = "vit.perceive.proj.0.weight", v.merge * v.merge
     taps = [ch * cells + k for k in range(cells) for ch in range(v.hidden)]
-    read_expr(b, t.fc1.w, conv, lambda: flattened(conv, t.fc1.w.shape).gather(1, taps), part = part)
+    read_expr(b, t.fc1.w, conv, lambda: kernel_rows(conv, t.fc1.w.shape, v.hidden).gather(1, taps), part = part)
     one(t.fc1.bias, "perceive.proj.0.bias")
     last = "vit.perceive.proj.2.weight"
     read_expr(b, t.fc2.w, last, lambda: flattened(last, t.fc2.w.shape), part = part)

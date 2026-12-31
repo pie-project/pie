@@ -2,13 +2,7 @@
 # `models/vggt.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_wb")
-
-def read_conv(b, cv, stem, has_bias = True):
-    name = stem + ".weight"
-    b.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-    if has_bias:
-        b.read(cv.bias, stem + ".bias")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_conv", "read_deconv", "read_wb")
 
 def read_agg_block(b, blk, stem):
     read_wb(b, blk.norm1, stem + ".norm1")
@@ -39,29 +33,14 @@ def read_dpt(b, head, prefix, c):
         b.read_expr(pr.w, flattened("{}.projects.{}.weight".format(prefix, i), pr.w.shape))
         b.read(pr.bias, "{}.projects.{}.bias".format(prefix, i))
 
-    # A ConvTranspose2d `[in, out, k, k]` as the linear `[out * k * k, in]`:
-    # channel-major, as `pixel_shuffle` takes its columns.
-    u0_w = prefix + ".resize_layers.0.weight"
-    c0 = c.dpt_dims[0]
-    b.read_expr(
-        head.up0,
-        src(u0_w).permute([c0, c0, 4, 4], [1, 2, 3, 0], stored(u0_w)).transmute([c0 * 16, c0], stored(u0_w)),
-    )
-    b.read(head.up0_bias, prefix + ".resize_layers.0.bias")
-
-    u1_w = prefix + ".resize_layers.1.weight"
-    c1 = c.dpt_dims[1]
-    b.read_expr(
-        head.up1,
-        src(u1_w).permute([c1, c1, 2, 2], [1, 2, 3, 0], stored(u1_w)).transmute([c1 * 4, c1], stored(u1_w)),
-    )
-    b.read(head.up1_bias, prefix + ".resize_layers.1.bias")
-
+    c0, c1 = c.dpt_dims[0], c.dpt_dims[1]
+    read_deconv(b, head.up0, head.up0_bias, prefix + ".resize_layers.0", c0, c0, 4)
+    read_deconv(b, head.up1, head.up1_bias, prefix + ".resize_layers.1", c1, c1, 2)
     read_conv(b, head.down3, prefix + ".resize_layers.3")
-    read_conv(b, head.rn1, prefix + ".scratch.layer1_rn", has_bias = False)
-    read_conv(b, head.rn2, prefix + ".scratch.layer2_rn", has_bias = False)
-    read_conv(b, head.rn3, prefix + ".scratch.layer3_rn", has_bias = False)
-    read_conv(b, head.rn4, prefix + ".scratch.layer4_rn", has_bias = False)
+    read_conv(b, head.rn1, prefix + ".scratch.layer1_rn")
+    read_conv(b, head.rn2, prefix + ".scratch.layer2_rn")
+    read_conv(b, head.rn3, prefix + ".scratch.layer3_rn")
+    read_conv(b, head.rn4, prefix + ".scratch.layer4_rn")
     read_refine(b, head.ref4, prefix + ".scratch.refinenet4")
     read_refine(b, head.ref3, prefix + ".scratch.refinenet3")
     read_refine(b, head.ref2, prefix + ".scratch.refinenet2")
@@ -102,8 +81,7 @@ def read_hf(b, s, c):
     pw = "aggregator.patch_embed.patch_embed.proj.weight"
     b.read_expr(
         s.stem.patch_proj.w,
-        # Patchify lays a patch out channel-major, as the conv stores it.
-        src(pw).transmute([c.embed_dim, 3 * c.patch_size * c.patch_size], stored(pw)),
+        kernel_rows(pw, [c.embed_dim, 3 * c.patch_size * c.patch_size]),
     )
     b.read(s.stem.patch_proj.bias, "aggregator.patch_embed.patch_embed.proj.bias")
     b.read_expr(a.cls_token, flattened("aggregator.patch_embed.cls_token", [c.embed_dim]))

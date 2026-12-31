@@ -182,16 +182,21 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
         {
             None
         }
-        "gather.embed" => holds(&[
-            Dtype::E4m3,
-            Dtype::Mxfp4,
-            Dtype::Nvfp4,
-            Dtype::Ptq1_0,
-            Dtype::U2g32,
-            Dtype::U2g64,
-            Dtype::U2g128,
-        ])
-        .and_then(unread),
+        // Rows of 2-bit codes are not summed.
+        "gather.embed"
+            if matches!(
+                &node.op,
+                Operation::Gather(Gather::Embed {
+                    weights: Some(_),
+                    ..
+                })
+            ) && holds(&[Dtype::U2g32, Dtype::U2g64, Dtype::U2g128]).is_some() =>
+        {
+            holds(&[Dtype::U2g32, Dtype::U2g64, Dtype::U2g128]).and_then(unread)
+        }
+        "gather.embed" => {
+            holds(&[Dtype::E4m3, Dtype::Mxfp4, Dtype::Nvfp4, Dtype::Ptq1_0]).and_then(unread)
+        }
         "linear.matmul_grouped" => holds(&[
             Dtype::F16,
             Dtype::E4m3,

@@ -4,6 +4,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   oss  PrunaAI/P-Image-OSS@e6030847
 
+load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("./lib/staged.poem", "reads")
 load("./qwen3_vl.poem", "read_tower")
@@ -30,24 +31,6 @@ def checkpoints_of(c):
     def slice_row_biased(reads, proj, stem, start, length):
         reads.read_over(proj.w, stem + ".weight", lambda e: e.slice(0, start, length))
         reads.read_over(proj.bias, stem + ".bias", lambda e: e.slice(0, start, length))
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
 
     def read_dit_block_common(reads, b, stem):
         reads.read(b.norm1.w, stem + ".norm1.weight")
@@ -174,12 +157,12 @@ def checkpoints_of(c):
                 read_conv(reads, dnc, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
         read_gn(reads, v.enc_norm, at("encoder.norm_out"))
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
-        conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
+        read_conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
 
     def read_whole(b, m):
         read(reads(b), m, "dit." if has("dit.transformer_blocks.0.attn.to_q.weight") else "")
         if has_prefix("te."):
-            read_tower(b, m.te.tower, "te.model.visual.", False)
+            read_tower(b, m.te.tower, "te.model.visual.")
 
     def read(reads, m, p):
         read_dit(reads, m.dit, p)

@@ -119,11 +119,15 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
-    let mut engine = backend_metal::Metal::new(backend_metal::DeviceBoot::default(), contract_for);
-    engine
-        .load(LoadRequest {
+    let boot = backend_metal::DeviceBoot {
+        measure: engine::rates::Measuring::Skip,
+        ..Default::default()
+    };
+    let load = |budget| {
+        let mut engine = backend_metal::Metal::new(boot.clone(), contract_for);
+        let loaded = engine.load(LoadRequest {
             trace: trace.clone(),
-            checkpoint: Checkpoint::Path(path),
+            checkpoint: Checkpoint::Path(path.clone()),
             budgets: Budgets {
                 max_lanes: 1,
                 max_tokens: 1,
@@ -139,7 +143,7 @@ fn a_held_fill_reads_its_own_routes() {
             },
             residency: Residency {
                 device: Allowance {
-                    budget: Some(BUDGET),
+                    budget: Some(budget),
                 },
                 weights_held: true,
                 ..Residency::default()
@@ -148,8 +152,12 @@ fn a_held_fill_reads_its_own_routes() {
             frames_in_flight: 1,
             steps: Default::default(),
             contract: None,
-        })
-        .expect("the miniature loads");
+        });
+        let loaded = loaded.expect("the miniature loads");
+        let shell = engine.shell_mut().unwrap();
+        (shell.pipeline_cache_key(&loaded.caps.steps.shapes), engine)
+    };
+    let (key, mut engine) = load(BUDGET);
     let mut fire = || {
         let step = Step {
             lanes: vec![Lane {
@@ -182,5 +190,7 @@ fn a_held_fill_reads_its_own_routes() {
     assert_eq!(read_again, read, "every expert was seated already");
     assert_eq!(again, first);
     drop(engine);
+    assert_eq!(load(BUDGET).0, key);
+    assert_ne!(load(256 << 20).0, key);
     let _ = std::fs::remove_dir_all(&dir);
 }

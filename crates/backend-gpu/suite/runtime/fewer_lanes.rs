@@ -114,4 +114,6 @@ fn a_still_no_rung_holds_is_served_by_fewer_lanes() {
     assert!(narrow < STILL, "{narrow} rows at {LANES} lanes");
     assert_eq!(all, narrow);
     assert_eq!(served(4, Some(STILL)).map(|(lanes, _)| lanes), Some(4));
+    // A still past every rung is no reason to refuse the load.
+    assert_eq!(served(4, Some(2 * LANES)), served(4, None));
 }

@@ -44,8 +44,10 @@ pub struct MaxMapCount(pub u32);
     id = "kernel.qmm",
     shape(rows, fill: derived; n, k, bits, group),
     default = r#"[
-        { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
-        { use = "qmv", vecs = 4 },
+        { when = "rows >= 16", use = "tiled", crossover_tg = 160 },
+        { when = "rows <= 2", use = "qmv", vecs = 2 },
+        { when = "rows <= 4", use = "qmv", vecs = 4 },
+        { use = "qmv", vecs = 8 },
     ]"#,
     fits = Qmm::fits_shape,
     tune = search

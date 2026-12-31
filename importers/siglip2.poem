@@ -4,7 +4,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   base_patch16_224  google/siglip2-base-patch16-224@75de2d55
 
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "kernel_rows", "read_wb")
 
 def read_encoder_layers(b, layers, prefix):
     for l, w in enumerate(layers):
@@ -30,7 +30,7 @@ def read_hf(b, s, c):
     b.read_expr(t.logit_scale, flattened("logit_scale", [1]))
     b.read_expr(t.logit_bias, flattened("logit_bias", [1]))
     v = s.vision
-    b.read_expr(v.patch_embed.w, flattened("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
+    b.read_expr(v.patch_embed.w, kernel_rows("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
     b.read(v.patch_embed.bias, "vision_model.embeddings.patch_embedding.bias")
     b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
     read_encoder_layers(b, v.layers, "vision_model")

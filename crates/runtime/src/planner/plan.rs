@@ -127,10 +127,7 @@ impl ResidencyPlanner {
             return;
         }
         self.stats.plan_passes.fetch_add(1, Ordering::Relaxed);
-        self.pass_landed.store(
-            self.stats.fires_landed.load(Ordering::Acquire),
-            Ordering::Release,
-        );
+        self.pass_began();
         let began = crate::rt::Instant::now();
         struct Timed<'a>(&'a super::stats::PlannerStats, crate::rt::Instant);
         impl Drop for Timed<'_> {

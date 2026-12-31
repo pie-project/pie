@@ -42,14 +42,24 @@
       max_tokens: 4,
       chat_template_kwargs: { enable_thinking: false },
     };
-    const { status, body: answer } = await client.serve("/v1/chat/completions", {
-      headers: { "content-type": "application/json" },
-      body,
-    });
-    const reply = new TextDecoder().decode(answer);
+    const ask = async () => {
+      const { status, body: answer } = await client.serve("/v1/chat/completions", {
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      return { status, reply: new TextDecoder().decode(answer) };
+    };
+    const { status, reply } = await ask();
     if (status !== 200) throw new Error(`status ${status}: ${reply}`);
     log(`reply: ${reply}`);
     if (!reply.includes("chat.completion")) throw new Error("the reply is no chat completion");
+
+    const { lost } = server;
+    await window.__pie_end_gpu();
+    log(`lost: ${await lost}`);
+    const after = await ask();
+    log(`after: ${after.status} ${after.reply}`);
+    if (after.status !== 501 || !after.reply.includes("reload the page")) throw new Error("a chat after the loss is not told to reload");
 
     await server.shutdown();
     log("ok");

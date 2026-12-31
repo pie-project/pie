@@ -2,16 +2,12 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "read_conv")
 load("./lib/staged.poem", "reads")
 
 def read_b(r, proj, stem):
     r.read(proj.w, stem + ".weight")
     r.read(proj.bias, stem + ".bias")
-
-def read_conv(r, cv, stem):
-    name = stem + ".weight"
-    r.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    r.read(cv.bias, stem + ".bias")
 
 def read_gn(r, n, stem):
     r.read(n.w, stem + ".weight")

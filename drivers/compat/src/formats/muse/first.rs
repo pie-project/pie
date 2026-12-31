@@ -1,9 +1,9 @@
 //! The chat template of Muse Glimmer's first release: a system message that
 //! ends on the reasoning strength, the tools and the recipients a message may
 //! go to, the release's own where the request brings none; then the turns, as
-//! 1.5's are framed.
+//! 1.5's are framed. It escapes no text: a marker the request quotes is data.
 
-use super::{BOS, EOM, EOT, GLIMMER15, MESSAGE, Media, START, instructions, tool_name};
+use super::{BOS, EOM, EOT, MESSAGE, Media, START, instructions, tool_name};
 use crate::tools::schema::{arguments, tojson};
 use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
@@ -42,7 +42,7 @@ pub fn write(req: &ChatRequest, time: u64, media: &Media) -> Result<Pieces, Stri
     for (at, m) in req.messages.iter().enumerate() {
         match m.role {
             Role::System => {
-                let text = instructions(GLIMMER15.esc(&m.content));
+                let text = instructions(&m.content);
                 p.control(START).control("system").control(MESSAGE);
                 p.data(&text);
                 system.close(&mut p, &text);
@@ -175,11 +175,11 @@ fn content(p: &mut Pieces, m: &Message, media: &Media, at: usize) {
 /// An assistant's turn: its reasoning to itself, then its calls, its text
 /// left out beside them, or its answer to the user.
 fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
-    if !m.reasoning.is_empty() {
+    if !m.thought().is_empty() {
         p.control(START)
             .control("assistant to=self")
             .control(MESSAGE);
-        p.data(&m.reasoning).control(EOM);
+        p.data(m.thought()).control(EOM);
     }
     if m.tool_calls.is_empty() {
         p.control(START)

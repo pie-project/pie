@@ -2,7 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "shared_table")
+load("./lib/codec.poem", "read_conv", "shared_table")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
 
@@ -26,11 +26,6 @@ def checkpoints_of(c):
 
     def slice_col(reads, w, name, start, length):
         reads.read_over(w, name, lambda e: e.slice(1, start, length))
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
 
     def read_gn(reads, n, stem):
         reads.read(n.w, stem + ".weight")

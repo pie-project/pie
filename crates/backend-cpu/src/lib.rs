@@ -138,6 +138,36 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
     }
 }
 
+/// The coded formats this engine's load does not decode, though CUDA's
+/// platform, which it lowers for, reads them as stored: a deployment for this
+/// engine holds such a weight at the model's own precision.
+pub const UNREAD_STORED: &[poem_ir::Unread] = &[
+    coded(poem_ir::Dtype::U2g32),
+    coded(poem_ir::Dtype::U2g64),
+    coded(poem_ir::Dtype::U2g128),
+    coded(poem_ir::Dtype::U4g32),
+    coded(poem_ir::Dtype::U4g64),
+    coded(poem_ir::Dtype::U8g64),
+    coded(poem_ir::Dtype::U2g16k),
+    coded(poem_ir::Dtype::I3g16k),
+    coded(poem_ir::Dtype::Ptq1_0),
+    coded(poem_ir::Dtype::Nvfp4),
+    coded(poem_ir::Dtype::E4m3tile128),
+    coded(poem_ir::Dtype::E4m3g128),
+    coded(poem_ir::Dtype::E4m3tensor),
+    coded(poem_ir::Dtype::Fp8b128),
+    coded(poem_ir::Dtype::Fp8b32),
+    coded(poem_ir::Dtype::Mxfp8),
+];
+
+const fn coded(dtype: poem_ir::Dtype) -> poem_ir::Unread {
+    poem_ir::Unread {
+        dtype,
+        step: None,
+        dense: false,
+    }
+}
+
 /// The code width of a scheme of offset-binary codes under f16 gains.
 fn offset_binary_bits(scheme: checkpoint::types::QuantScheme) -> Option<u32> {
     match scheme {
@@ -198,17 +228,18 @@ fn weights_by_contract(
         Error::Load(format!("checkpoint {}: {what}: {why}", path.display()))
     };
     let metadata = checkpoint::file::zt::parse(path).map_err(|e| said("read its header", &e))?;
-    let plan = checkpoint::plan::compile(
+    let plan = checkpoint::plan::compile_streaming(
         &metadata,
         contract,
         checkpoint::plan::StorageTarget::default(),
     )
     .map_err(|e| said("plan its load", &e))?;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let host = checkpoint::executor::Execution::new(&plan, dir)
+    let mut host = checkpoint::executor::Execution::new(&plan, dir)
+        .streaming()
         .run()
         .map_err(|e| said("load it", &e))?;
-    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut decoded: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut weight_bytes = 0u64;
     for param in &trace.params {
         if decoded.contains_key(&param.name) {
@@ -258,7 +289,7 @@ fn weights_by_contract(
             }
             .map_err(|why| said(&format!("`{}`", param.name), &why))?;
             weight_bytes = weight_bytes.saturating_add((bytes.len() + gains.len()) as u64);
-            decoded.insert(param.name.clone(), Arc::new(vals));
+            decoded.insert(param.name.clone(), vals);
             continue;
         }
         // The exponents of coded blocks, a plane beside them: each the power
@@ -268,7 +299,7 @@ fn weights_by_contract(
                 .map(|&e| checkpoint::codec::mxfp8::e8m0_scale(e))
                 .collect();
             weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
-            decoded.insert(param.name.clone(), Arc::new(vals));
+            decoded.insert(param.name.clone(), vals);
             continue;
         }
         let leaf = match decl.encoding {
@@ -290,19 +321,34 @@ fn weights_by_contract(
         };
         let vals = decode_zt_leaf_f32(leaf, bytes, expected)?;
         weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
-        decoded.insert(param.name.clone(), Arc::new(vals));
+        decoded.insert(param.name.clone(), vals);
+        // (what it was read of goes as it is read: no two of the whole are held)
+        host.tensors.remove(&param.name);
     }
-    Ok((served_weights(decoded), weight_bytes))
+    Ok((served_weights(trace, decoded), weight_bytes))
 }
 
-/// The weights `decoded` holds, by name: every param of the loaded trace.
-fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
-    let decoded = Arc::new(decoded);
+/// The weights `decoded` holds, by name: every param of the loaded trace, each
+/// handed over, not copied, to the last of `trace`'s values that reads it.
+fn served_weights(trace: &Trace, decoded: BTreeMap<String, Vec<f32>>) -> WeightFn {
+    let mut held: BTreeMap<String, (Vec<f32>, usize)> = (decoded.into_iter())
+        .map(|(name, v)| (name, (v, 0)))
+        .collect();
+    for value in &trace.values {
+        if let poem_ir::Def::Weight(p) = value.def
+            && let Some((_, reads)) = held.get_mut(&trace.params[p as usize].name)
+        {
+            *reads += 1;
+        }
+    }
+    let held = std::sync::Mutex::new(held);
     Arc::new(move |name: &str, count: usize| {
         // Every param the trace names was loaded, so a name or size outside
-        // it is a caller's bug: fail loudly rather than serve zeros.
-        let v = decoded
-            .get(name)
+        // it, or one more read than the trace's, is a caller's bug: fail
+        // loudly rather than serve zeros.
+        let mut held = held.lock().expect("no reader of a weight panics");
+        let (v, reads) = held
+            .get_mut(name)
             .unwrap_or_else(|| panic!("weight `{name}` is not a parameter of the loaded trace"));
         assert_eq!(
             v.len(),
@@ -310,7 +356,11 @@ fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
             "weight `{name}` holds {} values, but {count} were asked for",
             v.len()
         );
-        (**v).clone()
+        *reads = reads.saturating_sub(1);
+        match *reads {
+            0 => std::mem::take(v),
+            _ => v.clone(),
+        }
     })
 }
 
@@ -1234,19 +1284,44 @@ impl HostRoom {
         let available = engine::host_memory::available()?
             .bytes()
             .saturating_sub(engine::SAFETY_FLOOR_BYTES);
-        let weights: u64 = trace
-            .params
-            .iter()
-            .map(|param| {
-                let held = forward::by_weights(param.clone());
-                held.shape.iter().product::<u64>().saturating_mul(4)
-            })
-            .sum();
+        let weights: u64 = trace.params.iter().map(Self::weight).sum();
         let resident = if self.weights_held { weights } else { 0 };
         Ok(self
             .device
             .ceiling(available.saturating_add(resident))
             .saturating_sub(weights))
+    }
+
+    /// The bytes `param` takes, each element an `f32`.
+    fn weight(param: &poem_ir::Param) -> u64 {
+        let held = forward::by_weights(param.clone());
+        held.shape.iter().product::<u64>().saturating_mul(4)
+    }
+
+    /// Refuses a load of `trace` the host does not hold at its peak: its
+    /// weights, and the largest once more while it is laid out.
+    ///
+    /// # Errors
+    ///
+    /// By name, with what the load takes and what the host leaves it, or where
+    /// that cannot be read.
+    pub fn holds_load(self, trace: &Trace) -> std::result::Result<(), String> {
+        let host = engine::host_memory::available()?;
+        let free = host.bytes().saturating_sub(engine::SAFETY_FLOOR_BYTES);
+        let largest = (trace.params.iter()).map(Self::weight).max();
+        let weights: u64 = trace.params.iter().map(Self::weight).sum();
+        let (room, takes) = (self.device.ceiling(free), weights + largest.unwrap_or(0));
+        if takes <= room {
+            return Ok(());
+        }
+        Err(format!(
+            "loading `{}` on the cpu engine takes {} MiB, its weights held as f32, and the \
+             engine may take {} MiB (the host: {host}); allow it more (`[engine.memory] \
+             budget_device`, a cgroup's limit) or serve a smaller model",
+            trace.name,
+            takes.div_ceil(1 << 20),
+            room >> 20
+        ))
     }
 }
 
@@ -1644,6 +1719,10 @@ impl Backend for CpuBackend {
             .build_forward(plan.request.trace.clone())
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
+        // (the forward holds its own of what was read for it)
+        if weight_bytes > 0 {
+            self.weights = None;
+        }
 
         let axes = compile_axes_of(&plan.request.trace, &plan.request.budgets, host)
             .map_err(Error::Load)?;
@@ -1863,22 +1942,6 @@ impl CpuBackend {
                 ShardMutation::AllocPages { kind, pages } => {
                     for p in pages {
                         self.pages.insert((kind, p), PageState::Pinned);
-                    }
-                    ApplyResult::Unit
-                }
-                ShardMutation::ClonePages {
-                    kind: PageKind::Record,
-                    pairs,
-                } => {
-                    for (src, dst) in pairs {
-                        if !self.records.contains_key(&src) {
-                            return Err(Error::Invalid(format!("unknown source record {src}")));
-                        }
-                        self.records.insert(dst, PageState::Pinned);
-                        match self.states.get(&src).cloned() {
-                            Some(state) => self.states.insert(dst, state),
-                            None => self.states.remove(&dst),
-                        };
                     }
                     ApplyResult::Unit
                 }
@@ -3257,7 +3320,9 @@ mod tests {
         let source = ztensor::Source::open(&path).expect("it reads back");
         let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("the artifact's contract");
-        let (weights, _) = weights_by_contract(&path, &trace, &contract).expect("it lands");
+        // (a load hands each weight over once: one to look at, one to run)
+        let load = || weights_by_contract(&path, &trace, &contract).expect("it lands");
+        let ((weights, _), (run, _)) = (load(), load());
         std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
         const LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         for (name, codes, powers) in &banks {
@@ -3271,14 +3336,119 @@ mod tests {
             }
         }
         let word = trace.facts.word(&poem_ir::Request::new(3, false));
-        let mut forward = Forward::new(trace, None, &|name, count| weights(name, count))
-            .expect("the forward builds");
+        let mut forward =
+            Forward::new(trace, None, &|name, count| run(name, count)).expect("the forward builds");
         let outs = forward.step(&[5, 9, 2], 0, word).expect("a pass runs");
         let logits = outs.iter().find(|out| out.name == "logits");
         let Values::F32(logits) = &logits.expect("logits").values else {
             panic!("float logits");
         };
         assert!(logits.iter().all(|v| v.is_finite()), "{logits:?}");
+    }
+
+    /// A table and a product in each of the sixteen formats this engine holds
+    /// widened land at the values their codes hold.
+    #[test]
+    fn every_listed_format_lands_widened_at_its_values() {
+        use checkpoint::types::QuantScheme;
+        const ENTRY: &str = "def model():\n    \
+             return program(struct(embed = embed(256, 256), head = linear(256, 256)), forward)\n\
+             def forward(s, inputs):\n    \
+             output(\"logits\", s.head(s.embed(inputs.tokens())))\n";
+        let dir = std::env::temp_dir().join(format!("pie_cpu_codes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        std::fs::write(dir.join("coded.poem"), ENTRY).expect("the entry");
+        assert_eq!(UNREAD_STORED.len(), 16);
+        for at in UNREAD_STORED.iter().map(|unread| unread.dtype) {
+            // Codes of 0x55 under factors of a half; a block's own decode.
+            let (kind, value) = match at {
+                Dtype::U2g16k => (Some(("q2_k", QuantScheme::GgufQ2K)), 0.0),
+                Dtype::I3g16k => (Some(("q3_k", QuantScheme::GgufQ3K)), 0.0),
+                Dtype::Ptq1_0 => (Some(("ptq1_0", QuantScheme::Ptq1_0)), 0.0),
+                Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => (None, 1.0 * 0.5 + 0.5),
+                Dtype::U4g32 | Dtype::U4g64 => (None, 5.0 * 0.5 + 0.5),
+                Dtype::U8g64 => (None, 85.0 * 0.5 + 0.5),
+                Dtype::Nvfp4 => (None, 3.0 * 13.0 * 0.5),
+                _ => (None, 13.0 * 0.5),
+            };
+            let (shape, path) = (vec![256, 256], dir.join(format!("{at:?}.zt")));
+            let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+            let mut held = vec![value];
+            if let Some((kind, scheme)) = kind {
+                let row = ztensor::vocab::gguf::row_of(kind).expect("a block");
+                let mut block = vec![0x55; row.block_bytes as usize - 4];
+                block.extend([0, 0x38, 0, 0x3c]);
+                held = vec![0.0; row.elems_per_block as usize];
+                checkpoint::executor::walk::decode_gguf_block_into(scheme, &block, &mut held);
+                let bytes = block.repeat(256 * 256 / held.len());
+                for name in ["embed", "head"] {
+                    let object = writer.object(name, |o| {
+                        let sizes = [
+                            ("elems_per_block", row.elems_per_block),
+                            ("block_bytes", row.block_bytes),
+                        ];
+                        let o = (o.shape(shape.clone()).layout(row.layout_id()))
+                            .attributes(ztensor::format::cbor::map(sizes));
+                        match row.term() {
+                            Some(term) => o.term(term),
+                            None => o,
+                        }
+                        .bytes(&bytes)
+                    });
+                    object.expect("the blocks land");
+                }
+            } else {
+                let term = ztensor::Term::parse(at.term()).expect("a type");
+                let planes = term.planes(&shape).expect("its planes");
+                let planes = planes.iter().map(|plane| {
+                    let one: &[u8] = match plane.leaf {
+                        ztensor::Leaf::BF16 => &[0, 0x3f],
+                        ztensor::Leaf::F32 => &[0, 0, 0, 0x3f],
+                        ztensor::Leaf::E8M0 => &[126],
+                        _ => &[0x55],
+                    };
+                    one.repeat(plane.len as usize / one.len())
+                });
+                let planes: Vec<Vec<u8>> = planes.collect();
+                for name in ["embed", "head"] {
+                    let object = writer.object(name, |o| {
+                        (o.shape(shape.clone()).term(term.clone()))
+                            .planes(planes.iter().map(Vec::as_slice))
+                    });
+                    object.expect("the planes land");
+                }
+            }
+            writer.finish().expect("the container closes");
+            let src = ztensor::Source::open(&path).expect("it reads back");
+            let (entry, args) = (poem::star::Source::dir(&dir), poem::Args::new());
+            let program = poem::star::Program::open_with_args(&entry, "coded.poem", &args);
+            let formats = checkpoint::file::formats::artifact_formats(&src).expect("its formats");
+            let (cuda, program) = (Platform::Cuda, program.expect("the entry opens"));
+            let served = poem_compiler::catalog::Deployment::of_canonical(
+                program,
+                "coded",
+                &src,
+                &formats,
+                None,
+                None,
+                1,
+                1,
+                cuda,
+                UNREAD_STORED,
+            );
+            let served = served.unwrap_or_else(|why| panic!("{at:?}: {}", why.0));
+            let contract = served.contract(&src, cuda).expect("its contract");
+            let (weights, _) = weights_by_contract(&path, &served.trace(cuda), &contract)
+                .unwrap_or_else(|why| panic!("{at:?}: {why}"));
+            for name in ["embed", "head"] {
+                let read = weights(name, 256 * 256);
+                assert!(
+                    read.chunks(held.len()).all(|read| read == held),
+                    "{at:?} `{name}`"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
     }
 
     /// A lane that reads several rows out has the logits of each, not the

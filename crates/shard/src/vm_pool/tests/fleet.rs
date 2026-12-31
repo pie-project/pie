@@ -105,7 +105,7 @@ impl Fleet {
                     proc.kv.push(ids[0]);
                 }
                 if let Some(record) = proc.record {
-                    pool.fork_record(eng, record, ids[1], events)?;
+                    pool.alloc_record(eng, ids[1], events)?;
                     pool.free_records(&[record])?;
                     proc.record = Some(ids[1]);
                 }

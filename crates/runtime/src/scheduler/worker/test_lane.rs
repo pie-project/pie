@@ -17,6 +17,8 @@ pub(crate) struct TestLane {
     pub(crate) give_backs: Vec<(ProcessId, tokio::sync::oneshot::Sender<usize>)>,
     /// What the next pins are refused with, one each; none: they land.
     pub(crate) pins_refused: std::collections::VecDeque<::engine::Error>,
+    /// The shard its flushes and pins go to, and what they go through.
+    pub(crate) shard: Option<(Arc<crate::store::vm::VmTracker>, ::shard::group::ShardGroup)>,
 }
 
 impl TestLane {
@@ -45,6 +47,7 @@ impl TestLane {
             ended: Vec::new(),
             give_backs: Vec::new(),
             pins_refused: Default::default(),
+            shard: None,
         }
     }
 
@@ -69,8 +72,12 @@ impl TestLane {
                         ::engine::wire::ShardMutation::BackMore { chunks } => Some(*chunks),
                         _ => None,
                     }));
-                    let refused = self.pins_refused.pop_front();
-                    let _ = response.send(refused.map_or(Ok(()), |why| Err(why.into())));
+                    let done = match (self.pins_refused.pop_front(), &mut self.shard) {
+                        (Some(why), _) => Err(why),
+                        (None, Some((tracker, shard))) => tracker.apply_vm_pins(shard, ops),
+                        (None, None) => Ok(()),
+                    };
+                    let _ = response.send(done.map_err(Into::into));
                 }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));

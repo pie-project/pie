@@ -4,6 +4,7 @@
 # field in the model's state.
 
 load("./lib/bigvgan.poem", "read_aa_filters", "read_snake")
+load("./lib/codec.poem", read_picture_conv = "read_conv")
 load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "reads")
@@ -69,9 +70,7 @@ def checkpoints_of(c, m):
 
     def read_vae(reads, v, prefix):
         at = lambda tail: prefix + tail
-        name = at("post_quant_conv.weight")
-        reads.read_over(v.post_quant.w, name, lambda e: e.transmute(v.post_quant.w.shape, stored(name)))
-        reads.read(v.post_quant.bias, at("post_quant_conv.bias"))
+        read_picture_conv(reads, v.post_quant, at("post_quant_conv"))
         read_biased(reads, v.proj_in, at("decoder.proj_in"))
         # The learned registers, then the zero row the reference appends.
         name = at("decoder.register_tokens")
@@ -100,29 +99,24 @@ def checkpoints_of(c, m):
     def read_encoder(reads, v, prefix):
         at = lambda tail: prefix + tail
 
-        def whole(cv, stem):
-            name = stem + ".weight"
-            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, stored(name)))
-            reads.read(cv.bias, stem + ".bias")
-
         def normed(n, stem):
             reads.read(n.w, stem + ".weight")
             reads.read(n.bias, stem + ".bias")
 
-        whole(v.conv_in, at("encoder.conv_in"))
+        read_picture_conv(reads, v.conv_in, at("encoder.conv_in"))
         for i, (stage, halves) in enumerate(zip(v.down, v.strided)):
             for j, r in enumerate(stage):
                 stem = at("encoder.down_blocks.{}.resnets.{}".format(i, j))
                 normed(r.norm1, stem + ".norm1")
-                whole(r.conv1, stem + ".conv1")
+                read_picture_conv(reads, r.conv1, stem + ".conv1")
                 normed(r.norm2, stem + ".norm2")
-                whole(r.conv2, stem + ".conv2")
+                read_picture_conv(reads, r.conv2, stem + ".conv2")
                 if r.shortcut != None:
-                    whole(r.shortcut, stem + ".conv_shortcut")
+                    read_picture_conv(reads, r.shortcut, stem + ".conv_shortcut")
             if halves != None:
-                whole(halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+                read_picture_conv(reads, halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
         normed(v.norm_out, at("encoder.norm_out"))
-        whole(v.conv_out, at("encoder.conv_out"))
+        read_picture_conv(reads, v.conv_out, at("encoder.conv_out"))
         # Its moments' means, the first half of what it makes.
         n = c.latent_channels
         name = at("quant_conv.weight")
@@ -210,7 +204,7 @@ def checkpoints_of(c, m):
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
-        read_tower(builder, m.te.tower, "te.model.visual.", False)
+        read_tower(builder, m.te.tower, "te.model.visual.")
         read_vae(reads, m.vae, "vae.")
         read_encoder(reads, m.enc, "vae.")
         if m.snd != None:

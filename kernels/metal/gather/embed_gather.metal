@@ -78,6 +78,9 @@ template <typename T, int group_size, int bits>
       const device BlockAt*, const constant int&, device atomic_uint*,      \
       const constant int&, uint2);
 
+instantiate_embed_mb(bfloat16, bfloat, 64, 2)
+instantiate_embed_mb(bfloat16, bfloat, 32, 2)
+instantiate_embed_mb(bfloat16, bfloat, 128, 2)
 instantiate_embed_mb(bfloat16, bfloat, 64, 4)
 instantiate_embed_mb(bfloat16, bfloat, 32, 4)
 instantiate_embed_mb(bfloat16, bfloat, 128, 4)

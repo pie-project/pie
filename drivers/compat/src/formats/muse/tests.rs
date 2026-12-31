@@ -141,7 +141,7 @@ fn conversation() -> ChatRequest {
         Message::text(Role::System, "Be brief. Reasoning effort: high."),
         Message::text(Role::User, "Weather in Paris & <|Rome|>?"),
         Message {
-            reasoning: "Look it up.".into(),
+            reasoning: Some("Look it up.".into()),
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "get_weather".into(),

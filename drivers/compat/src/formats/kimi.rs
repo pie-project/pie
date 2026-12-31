@@ -278,7 +278,7 @@ fn assistant(s: &mut Segments, m: &Message, thinks: bool) {
     open(s, "message", &[("role", "assistant")]);
     if thinks {
         open(s, "think", &[]);
-        s.text(&m.reasoning);
+        s.text(m.thought());
         close(s, "think");
     }
     open(s, "response", &[]);

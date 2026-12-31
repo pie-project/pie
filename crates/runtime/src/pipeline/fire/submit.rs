@@ -694,7 +694,8 @@ pub(super) fn checked_piece_width(
 fn picture_width_refusal(rows: u32, capacity: usize) -> String {
     format!(
         "pipeline: indivisible media span of {rows} token rows exceeds the {capacity} tokens a fire \
-         holds — this request can never fit on this engine"
+         holds — this request can never fit on this engine. To read it, {}",
+        ::engine::load::PICTURE_ROOM
     )
 }
 
@@ -736,8 +737,10 @@ fn pass_media_fits(
             if limits.max_patch_rows > 0 && laid.span.rows as usize > limits.max_patch_rows {
                 return Err(format!(
                     "pipeline: a still of {} patch rows exceeds the {} patch rows a fire holds — \
-                     this request can never fit on this engine",
-                    laid.span.rows, limits.max_patch_rows
+                     this request can never fit on this engine. To read it, {}",
+                    laid.span.rows,
+                    limits.max_patch_rows,
+                    ::engine::load::PICTURE_ROOM
                 ));
             }
         }
@@ -775,8 +778,10 @@ fn pass_media_fits(
         if whole(&run) && limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
             return Err(format!(
                 "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
-                 fire holds — this request can never fit on this engine",
-                patches, limits.max_patch_rows
+                 fire holds — this request can never fit on this engine. To read it, {}",
+                patches,
+                limits.max_patch_rows,
+                ::engine::load::PICTURE_ROOM
             ));
         }
     }

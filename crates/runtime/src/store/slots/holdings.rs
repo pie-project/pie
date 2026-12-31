@@ -115,9 +115,8 @@ impl SlotPool {
             || (self.budget.as_ref().and_then(StateBudget::chunks)).is_none_or(|most| held <= most)
     }
 
-    /// Free slots `shape` could take now without breaking the budget.
-    /// Free slots of `shape` in its partly filled chunks: what a take of
-    /// its slots fills before it opens a chunk.
+    /// Free slots of `shape` in its partly filled chunks, covered or not:
+    /// what packing lays its slots in, taking none.
     #[must_use]
     pub fn partial_free(&self, shape: ShapeId) -> u64 {
         self.shapes
@@ -125,12 +124,23 @@ impl SlotPool {
             .map_or(0, |state| state.partial_free)
     }
 
+    /// Of `state`'s free slots in partly filled chunks, those a take may
+    /// fill. Where more chunks are held than the budget covers (a guest's
+    /// state took one), those in the chunks past it are none: the shard has
+    /// no slot behind them. Every take and every count of what fits goes by it.
+    pub(super) fn partial_covered(&self, state: &ShapeState) -> u64 {
+        let covered = (self.budget.as_ref().and_then(StateBudget::chunks)).unwrap_or(u32::MAX);
+        let past = u64::from(self.held.saturating_sub(covered)) * u64::from(state.spc());
+        state.partial_free.saturating_sub(past)
+    }
+
+    /// Free slots `shape` could take now without breaking the budget.
     pub fn available(&self, shape: ShapeId) -> u64 {
         let Some(state) = self.shapes.get(shape as usize) else {
             return 0;
         };
         let chunks = self.free_chunks();
-        state.partial_free + u64::from(chunks) * u64::from(state.spc())
+        self.partial_covered(state) + u64::from(chunks) * u64::from(state.spc())
     }
 
     /// Whether every `(shape, slots)` of `needs` could be taken at once:
@@ -144,7 +154,7 @@ impl SlotPool {
                 return slots == 0;
             };
             chunks += slots
-                .saturating_sub(state.partial_free)
+                .saturating_sub(self.partial_covered(state))
                 .div_ceil(u64::from(state.spc()));
         }
         chunks <= room
@@ -160,7 +170,7 @@ impl SlotPool {
                 return None;
             };
             chunks += slots
-                .saturating_sub(state.partial_free)
+                .saturating_sub(self.partial_covered(state))
                 .div_ceil(u64::from(state.spc()));
         }
         Some(chunks)

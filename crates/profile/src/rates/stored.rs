@@ -17,10 +17,35 @@ pub struct MeasuredBy {
 }
 
 /// The method a rate timed on a device busy with other work is stored under
-/// ([`Rates::as_busy`]): no build's, so a later load takes it as an estimate.
+/// ([`Rates::as_slowed`]): no build's, so a later load takes it as an estimate.
 pub const BUSY: u32 = 0;
 
+/// The methods a rate or a curve timed on a device under its clock, or beside
+/// other work, is stored under ([`MeasuredBy::as_slowed`]): no build's, so a later
+/// load takes it as an estimate, and times it again once
+/// ([`SLOWED_TWICE`]: it was). The low bits hold how much slower the device
+/// ran, in hundredths.
+const SLOWED: u32 = 1 << 30;
+const SLOWED_TWICE: u32 = 1 << 31;
+
 impl MeasuredBy {
+    /// Keyed as timed on a device `ratio` times slower than at its fastest,
+    /// `twice` where no later load is to time it again.
+    #[must_use]
+    pub fn as_slowed(mut self, ratio: f64, twice: bool) -> MeasuredBy {
+        let hundredths = (ratio.clamp(1.0, 1e6) * 100.0).round() as u32;
+        self.method = hundredths | if twice { SLOWED_TWICE } else { SLOWED };
+        self
+    }
+
+    /// How much slower than at its fastest the device ran as this was timed,
+    /// and whether a second time was no cleaner; `None` for any other key.
+    #[must_use]
+    pub fn slowed(&self) -> Option<(f64, bool)> {
+        let ratio = f64::from(self.method & (SLOWED - 1)) / 100.0;
+        (self.method >= SLOWED).then_some((ratio, self.method >= SLOWED_TWICE))
+    }
+
     /// Why a measurement by `self` is not valid under `now`, `None` where
     /// it is: its method's version moved, or a kernel's code changed or left
     /// the build.
@@ -28,6 +53,11 @@ impl MeasuredBy {
     pub fn stale(&self, what: &str, now: &dyn Now) -> Option<String> {
         if self.method == BUSY {
             return Some("it was timed on a busy device".to_string());
+        }
+        if let Some((ratio, _)) = self.slowed() {
+            return Some(format!(
+                "it was timed on a device running {ratio:.2}x slower than at its fastest"
+            ));
         }
         match now.method(what) {
             None => return Some(format!("`{what}` is measured by no method of this build")),
@@ -241,13 +271,13 @@ impl Rates {
             }
         }
         stale.measured_on = None;
-        // (only that a figure is a busy device's: [`Rates::busy`])
+        // (only that a figure is a busy or a slowed device's)
         stale.measured_by = stale
             .measured_by
             .take()
             .map(|by| {
                 by.into_iter()
-                    .filter(|(_, by)| by.method == BUSY)
+                    .filter(|(_, by)| by.method == BUSY || by.slowed().is_some())
                     .collect::<Vec<_>>()
             })
             .filter(|by| !by.is_empty());
@@ -299,13 +329,40 @@ impl Rates {
         said
     }
 
-    /// Each rate keyed as timed on a busy device ([`BUSY`]).
+    /// Each rate keyed as timed on a device `ratio` times slower than at its
+    /// fastest (`None`: on a busy one). Of one `before` holds as such already,
+    /// the cleaner of the two, which no later load times again.
     #[must_use]
-    pub fn as_busy(mut self) -> Rates {
-        for (_, by) in self.measured_by.iter_mut().flatten() {
-            by.method = BUSY;
+    pub fn as_slowed(mut self, ratio: Option<f64>, before: &Rates) -> Rates {
+        let mut cleaner: Vec<String> = Vec::new();
+        for (key, by) in self.measured_by.iter_mut().flatten() {
+            let was = before.key_of(key);
+            *by = match (was.and_then(MeasuredBy::slowed), ratio) {
+                (Some((less, _)), _) if ratio.is_none_or(|ratio| less <= ratio) => {
+                    cleaner.push(key.clone());
+                    by.clone().as_slowed(less, true)
+                }
+                (_, Some(ratio)) => by.clone().as_slowed(ratio, was.is_some()),
+                (_, None) => MeasuredBy {
+                    method: BUSY,
+                    ..by.clone()
+                },
+            };
         }
-        self
+        let cleaner: Vec<&str> = cleaner.iter().map(String::as_str).collect();
+        let figures = Rates {
+            measured_by: None,
+            ..before.only(&cleaner)
+        };
+        figures.over(self)
+    }
+
+    /// Whether `key` was timed on a slowed device, and once alone: the next
+    /// load times it again.
+    #[must_use]
+    pub fn slowed_once(&self, key: &str) -> bool {
+        let slowed = self.key_of(key).and_then(MeasuredBy::slowed);
+        slowed.is_some_and(|(_, twice)| !twice)
     }
 
     /// Whether a rate of `self` was timed on a busy device.

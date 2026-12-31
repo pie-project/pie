@@ -324,7 +324,7 @@ fn default_disk_kv_dir(
         reason = "with no engine and no remote stages nothing loads a model"
     )
 )]
-fn declared_context() -> Option<u32> {
+pub(crate) fn declared_context() -> Option<u32> {
     let served = runtime::catalog::served_program()?;
     u32::try_from(poem::meta::context(&served.meta())?).ok()
 }
@@ -1681,6 +1681,8 @@ pub(crate) fn create_cpu_shard_group(
             ctx.overrides,
         )?
     };
+    host.holds_load(&base_request.trace)
+        .map_err(|why| anyhow!(why))?;
     // The group fits its fire limits once, so every shard compiles at them.
     backend_cpu::fit_budgets(&base_request.trace, &mut base_request.budgets, host)
         .map_err(|why| anyhow!(why))?;

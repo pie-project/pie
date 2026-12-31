@@ -31,6 +31,9 @@ asyncio.run(main())
 `routes` mounts the HTTP APIs, which `client.serve` asks in-process, with no
 listener; see [drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md).
 
+Every HTTP client takes an open file, and the process keeps its own limit of them.
+macOS starts it with 256: run `ulimit -n 4096` first to serve a crowd.
+
 ## Build from source
 
 ```bash

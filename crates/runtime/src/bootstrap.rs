@@ -931,6 +931,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         measured.extend(d.engine_backend.measured_at_load());
     }
     let mut vm_trackers: Vec<Option<std::sync::Arc<crate::store::vm::VmTracker>>> = Vec::new();
+    let mut still_held = true;
     let engines: Vec<usize> = engine_configs
         .into_iter()
         .map(|mut d| {
@@ -963,6 +964,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
                 tracing::warn!("{why}");
             }
+            let patches = (crate::model::model().image())
+                .map_or(0, |spec| (spec.most * spec.block * spec.block) as usize);
+            let held = (d.limits.max_forward_tokens, d.limits.max_patch_rows);
+            if let Some(why) = still_unheld(&d.facts, patches, d.picture_row_cuts, held) {
+                tracing::warn!("{why}");
+                still_held = false;
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -985,10 +993,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             engine
         })
         .collect();
-    if let (Some(spec), Ok(blocks @ 1..)) = (
-        crate::model::model().image(),
-        crate::inferlet::host::media::picture_blocks(),
-    ) {
+    if still_held
+        && let (Some(spec), Ok(blocks @ 1..)) = (
+            crate::model::model().image(),
+            crate::inferlet::host::media::picture_blocks(),
+        )
+    {
         let side = u64::from(spec.patch) * u64::from(spec.block);
         tracing::info!(
             "a picture is read as it is up to {} pixels; a larger one is scaled to them",
@@ -1373,6 +1383,32 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
                 turnaround_us: field("turnaround_us")?,
             })
         })
+}
+
+/// What a load says whose fires, of `held` token and patch rows (0: no
+/// bound), do not hold the model's largest still: its token rows, which they
+/// may not cut (`cuts`), or its `patches`. Its text is served.
+fn still_unheld(
+    facts: &poem_ir::Facts,
+    patches: usize,
+    cuts: bool,
+    held: (usize, usize),
+) -> Option<String> {
+    let rows = facts.picture_rows? as usize;
+    let cut = cuts && facts.split_picture_rows;
+    let (still, held, of) = if !cut && held.0 > 0 && rows > held.0 {
+        (rows, held.0, "token")
+    } else if held.1 > 0 && patches > held.1 {
+        (patches, held.1, "patch")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "this load does not read the model's largest picture: it takes {still} {of} rows in one \
+         fire, and this load's hold {held}. A larger picture is scaled to them, or refused where \
+         the model reads one size. To read it, {}",
+        ::engine::load::PICTURE_ROOM
+    ))
 }
 
 /// The line a load says where the model's pictures read their own rows ahead
@@ -2015,6 +2051,18 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_load_says_which_rows_of_its_largest_still_it_lacks() {
+        let facts = poem_ir::Facts {
+            picture_rows: Some(256),
+            ..poem_ir::Facts::default()
+        };
+        let said = |held| super::still_unheld(&facts, 4096, false, held);
+        assert_eq!(said((256, 4096)), None);
+        assert!(said((128, 4096)).is_some_and(|why| why.contains("256 token rows")));
+        assert!(said((256, 512)).is_some_and(|why| why.contains("4096 patch rows")));
+    }
 
     /// A model whose pictures read their own rows ahead, on an engine whose
     /// attention does not: the load says its pictures are not served, and

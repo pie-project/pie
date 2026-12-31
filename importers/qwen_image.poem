@@ -2,16 +2,12 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "read_conv")
 load("./lib/staged.poem", "reads")
 load("./lib/stored.poem", "text_encoder")
 load("./qwen3_vl.poem", "read_tower")
 
 def checkpoints_of(c):
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
     def read_gamma(reads, w, name):
         reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
 
@@ -99,7 +95,7 @@ def checkpoints_of(c):
     def read_whole(b, m):
         read(reads(b), m, "dit." if has("dit.txt_in.text_norm.weight") else "")
         if c.edit and has_prefix("te."):
-            read_tower(b, m.te.tower, "te.model.visual.", False)
+            read_tower(b, m.te.tower, "te.model.visual.")
 
     def read(reads, m, p):
         read_dit(reads, m.dit, p)

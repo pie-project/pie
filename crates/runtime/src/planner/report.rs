@@ -17,6 +17,7 @@ impl ResidencyPlanner {
                 return;
             };
             inner.evicting.remove(&pid);
+            inner.moves_ended += 1;
             debug_assert_eq!(proc.state, Residency::Evicting);
             proc.state = Residency::Evicted;
             #[cfg(test)]
@@ -62,6 +63,7 @@ impl ResidencyPlanner {
             }
             // One that left meanwhile is settled by its departure.
             if inner.procs.contains_key(&pid) {
+                inner.moves_ended += 1;
                 inner.settle_eviction(pid);
             }
             if found_nothing {
@@ -102,6 +104,12 @@ impl ResidencyPlanner {
             #[cfg(test)]
             inner.moves.push((pid, None));
             inner.arrived(pid);
+            inner.moves_ended += 1;
+            let head = inner.procs.get(&pid).and_then(|proc| proc.evicted_for);
+            let runs = head.filter(|head| {
+                let head = inner.procs.get(head);
+                head.is_some_and(super::inner::Inner::in_request)
+            });
             let proc = inner.procs.get_mut(&pid)?;
             debug_assert_eq!(proc.state, Residency::Restoring);
             proc.state = Residency::Resident;
@@ -114,6 +122,9 @@ impl ResidencyPlanner {
             proc.unfired = true;
             proc.stepped = false;
             proc.evicted_for = None;
+            if std::mem::take(&mut proc.fits_beside) {
+                proc.back_beside.extend(runs);
+            }
             proc.evicted_queued = false;
             // Back with room for it: the bind goes again.
             proc.bind_room = None;
@@ -153,6 +164,7 @@ impl ResidencyPlanner {
                 return false;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             true
         });
         if live {
@@ -183,6 +195,7 @@ impl ResidencyPlanner {
                 return;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }
@@ -209,6 +222,7 @@ impl ResidencyPlanner {
                 return;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }

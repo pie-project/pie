@@ -123,6 +123,9 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
         messages.push(Message::text(Role::System, instructions));
     }
     let mut call_names: Vec<(String, String)> = Vec::new();
+    // Not replayed, but stated: the text of the turn it is ahead of is the
+    // answer.
+    let mut reasoned = false;
     match &body.input {
         Value::String(s) => messages.push(Message::text(Role::User, s.clone())),
         Value::Array(items) => {
@@ -216,13 +219,22 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
                             .map(str::to_string);
                         messages.push(m);
                     }
-                    Some("reasoning") => {}
+                    Some("reasoning") => {
+                        reasoned = true;
+                        continue;
+                    }
                     Some(other) => {
                         return Err(invalid(
                             format!("{what}: item type `{other}` is not supported"),
                             Some("input"),
                         ));
                     }
+                }
+                if std::mem::take(&mut reasoned)
+                    && let Some(turn) = messages.last_mut()
+                    && turn.role == Role::Assistant
+                {
+                    turn.reasoning = Some(String::new());
                 }
             }
         }

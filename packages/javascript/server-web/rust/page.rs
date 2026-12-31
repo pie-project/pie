@@ -40,6 +40,9 @@ pub fn pie_init(log_filter: Option<String>) {
     web_std::executor::set_wake_hook(wake);
     wasmtime_web::set_clock(clock_ns);
     wasmtime_web::set_wall_clock(|| (js_sys::Date::now() * 1_000_000.0) as u64);
+    std::mem::forget(server::on_fatal_shard_fault(std::sync::Arc::new(|why| {
+        device_lost(&why);
+    })));
     tracing::info!("pie web host initialised");
 }
 
@@ -255,6 +258,8 @@ pub fn pie_range_failed(request: u32, error: String) {
 extern "C" {
     #[wasm_bindgen(js_namespace = __pieHost, js_name = keepFile)]
     fn keep_file(path: &str, text: &str);
+    #[wasm_bindgen(js_namespace = __pieHost, js_name = deviceLost)]
+    fn device_lost(why: &str);
 }
 
 #[wasm_bindgen]

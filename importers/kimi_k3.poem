@@ -8,7 +8,7 @@
 #   2p8t      moonshotai/Kimi-K3@0352df43 (its experts held MXFP4)
 #   k3p1_pro  moonshotai/Kimi-K3.1-Pro@c51ef076 (its experts held MXFP4)
 
-load("./lib/codec.poem", "flattened", "product", "read_expr", "read_tensor", "squeezed")
+load("./lib/codec.poem", "flattened", "kernel_rows", "product", "read_expr", "read_tensor", "squeezed")
 load("./lib/staged.poem", "reads")
 
 def _lifted(w):
@@ -167,7 +167,8 @@ def _vision(b, c, t):
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     flat = lambda w, name: read_expr(b, w, name, lambda: flattened(name, w.shape), part = "vision")
     e = "vision_tower."
-    flat(at(lambda t: t.patch_embed), e + "patch_embed.proj.weight")
+    patch, pe = e + "patch_embed.proj.weight", at(lambda t: t.patch_embed)
+    read_expr(b, pe, patch, lambda: kernel_rows(patch, pe.shape), part = "vision")
     flat(at(lambda t: t.pos_embed), e + "patch_embed.pos_emb.weight")
     tensor(at(lambda t: t.norm.w), e + "encoder.final_layernorm.weight")
     tensor(at(lambda t: t.proj1), "mm_projector.proj.0.weight")

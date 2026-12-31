@@ -214,6 +214,8 @@ pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, Api
             .flatten()
         {
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                // Not replayed, but stated: the text is the answer.
+                message.reasoning = Some(String::new());
                 continue;
             }
             if let Some(t) = part.get("text").and_then(Value::as_str) {

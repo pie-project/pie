@@ -180,6 +180,8 @@ mod process {
     pub fn init(spec: BootSpec, global: impl Borrow<GlobalArgs>) -> Result<Ctx> {
         let global = global.borrow();
         init_observability(&global.log_level);
+        #[cfg(unix)]
+        raise_open_files();
 
         let (config, path) = read_config(global)?;
 
@@ -212,6 +214,56 @@ mod process {
             path,
             name: spec.name,
         })
+    }
+
+    /// Raises this process's soft limit of open files to its hard one: every
+    /// client takes a file, and a stock Mac's soft limit is 256.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn raise_open_files() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes the struct it is handed.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+            return;
+        }
+        let from = limit.rlim_cur;
+        let most = limit.rlim_max;
+        #[cfg(target_os = "macos")]
+        let most = most.min(files_per_process().unwrap_or(most));
+        if from >= most {
+            return;
+        }
+        limit.rlim_cur = most;
+        // SAFETY: setrlimit reads the struct it is handed.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == 0 {
+            tracing::debug!(from, to = most, "the limit of open files is raised");
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(from, to = most, %error, "the limit of open files stays");
+        }
+    }
+
+    /// `kern.maxfilesperproc`, past which macOS refuses a soft limit whatever
+    /// the hard one says.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    fn files_per_process() -> Option<libc::rlim_t> {
+        let mut most: libc::c_int = 0;
+        let mut size = size_of::<libc::c_int>();
+        // SAFETY: the sysctl writes an int, `size` bytes of room.
+        let read = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut most).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (read == 0).then(|| libc::rlim_t::try_from(most).ok())?
     }
 
     const QUIET: [(&str, tracing_subscriber::filter::LevelFilter); 2] = [
@@ -427,6 +479,30 @@ mod process {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(unix)]
+        #[test]
+        #[allow(unsafe_code)]
+        fn the_soft_limit_of_open_files_is_raised() {
+            let soft = |to: Option<libc::rlim_t>| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: both calls are handed a whole struct.
+                unsafe {
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+                    if let Some(to) = to {
+                        limit.rlim_cur = to;
+                        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+                    }
+                }
+                limit.rlim_cur
+            };
+            soft(Some(256));
+            raise_open_files();
+            assert!(soft(None) > 256);
+        }
 
         #[test]
         fn a_named_config_is_read_and_a_missing_one_refused() {

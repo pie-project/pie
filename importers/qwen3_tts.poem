@@ -4,7 +4,7 @@
 # model's speaker encoder and the codec's encoder (`encoder.`).
 
 load("../models/qwen3_tts.poem", "listener_dims")
-load("./lib/codec.poem", "at_path", "read_expr", "read_from", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "at_path", "read_expr", "read_from", "read_tensor", "read_time_conv", "read_wb", "read_weight", "stored_as")
 load("./lib/ecapa.poem", "read_ecapa")
 load("./lib/mimi.poem", "read_listener")
 load("./lib/qwen3.poem", "read_qwen3_stack")
@@ -51,10 +51,6 @@ def checkpoints(b, s, c):
     def as_plane(name, shape):
         return src(name).transmute(shape, stored(name))
 
-    def read_causal_conv(reads, conv_mod, stem, shape):
-        read_expr(reads, conv_mod.w, stem + ".weight", lambda: as_plane(stem + ".weight", shape))
-        read_tensor(reads, conv_mod.bias, stem + ".bias")
-
     def read_snake(reads, sn, stem):
         read_tensor(reads, sn.alpha, stem + ".alpha")
         read_tensor(reads, sn.beta, stem + ".beta")
@@ -88,7 +84,7 @@ def checkpoints(b, s, c):
         read_expr(reads, q.project, [first, rest], lambda: concat(0, [as_plane(first, [c.codec_latent, c.codec_dim]), as_plane(rest, [c.codec_latent, c.codec_dim])]))
 
         pre = dec + "pre_conv.conv.weight"
-        read_expr(reads, p.pre.w, pre, lambda: src(pre).permute([c.codec_pre, c.codec_latent, 3], [0, 2, 1], stored(pre)).transmute([c.codec_pre, 3 * c.codec_latent], stored(pre)))
+        read_expr(reads, p.pre.w, pre, lambda: stored_as(pre, [c.codec_pre, c.codec_latent, 3]).permute([c.codec_pre, c.codec_latent, 3], [0, 2, 1], stored(pre)).transmute([c.codec_pre, 3 * c.codec_latent], stored(pre)))
         read_tensor(reads, p.pre.bias, dec + "pre_conv.conv.bias")
         t = dec + "pre_transformer."
         read_rows(reads, p, under(t, prenet_rows))
@@ -103,7 +99,7 @@ def checkpoints(b, s, c):
         for i, u in enumerate(d.upsamplers):
             read_upsampler(reads, u, "{}upsample.{}".format(dec, i), c.codec_pre, c.codec_up[i])
 
-        read_causal_conv(reads, d.first, dec + "decoder.0.conv", [c.codec_width, c.codec_pre * 7])
+        read_time_conv(reads, d.first, dec + "decoder.0.conv")
         c_in = c.codec_width
         for i, b in enumerate(d.blocks):
             r = c.codec_rates[i]
@@ -113,18 +109,18 @@ def checkpoints(b, s, c):
             up = n("1.conv.weight")
             # The transposed conv as a causal conv of two taps (the frame before,
             # then the frame) into `r` phases a channel.
-            read_expr(reads, b.up.w, up, lambda: src(up).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up)))
+            read_expr(reads, b.up.w, up, lambda: stored_as(up, [c_in, c_out, 2 * r]).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up)))
             read_expr(reads, b.up.bias, n("1.conv.bias"), lambda: src(n("1.conv.bias")).gather(0, [o // r for o in range(r * c_out)]))
             for j, unit in enumerate(b.units):
                 at = lambda s: n("{}.{}".format(2 + j, s))
                 read_snake(reads, unit.snake1, at("act1"))
-                read_causal_conv(reads, unit.conv1, at("conv1.conv"), [c_out, c_out * 7])
+                read_time_conv(reads, unit.conv1, at("conv1.conv"))
                 read_snake(reads, unit.snake2, at("act2"))
                 read_expr(reads, unit.conv2.w, at("conv2.conv.weight"), lambda: as_plane(at("conv2.conv.weight"), [c_out, c_out]))
                 read_tensor(reads, unit.conv2.bias, at("conv2.conv.bias"))
             c_in = c_out
         read_snake(reads, d.snake, dec + "decoder.5")
-        read_causal_conv(reads, d.last, dec + "decoder.6.conv", [1, c_in * 7])
+        read_time_conv(reads, d.last, dec + "decoder.6.conv")
 
     def read(reads, m):
         read_tensor(reads, m.text_embed, "talker.model.text_embedding.weight")

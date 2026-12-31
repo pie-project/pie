@@ -39,8 +39,8 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
     public class Configuration internal constructor() {
         /** The most of the device's GPU memory the model may take, with a unit (`"2GiB"`): what the app leaves it. null takes the device's own. */
         @SerialName("budget_device") public var budgetDevice: String? = null
-        /** The longest sequence (prompt + output) one lane holds, in tokens. */
-        @SerialName("max_context") public var maxContext: Int = 4096
+        /** The longest sequence (prompt + output) one lane holds, in tokens; null serves 4096 at most, or the model's own where that is shorter. */
+        @SerialName("max_context") public var maxContext: Int? = null
 
         /** The cap on each inferlet's linear memory. */
         @SerialName("sandbox_memory_mb") public var sandboxMemoryMB: Int = 256

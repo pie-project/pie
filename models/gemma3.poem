@@ -47,13 +47,16 @@ STD = [0.5, 0.5, 0.5]
 
 def image(t):
     """How a still is cut for the tower `t`: into `t.patch` patches pooled
-    `t.pool` square, placed in sequence."""
+    `t.pool` square, placed in sequence. Its rows read one another, so a
+    fire holds them all."""
+    side = t.image_size // t.patch // t.pool
     return media.image(
         patch = t.patch,
         block = t.pool,
         mrope = False,
         mean = MEAN,
         std = STD,
+        most = side * side,
     )
 
 def picture(t):
