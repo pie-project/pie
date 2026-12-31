@@ -287,6 +287,7 @@ async fn run_async(
             },
             async move {
                 if let Some((mut w, g, c)) = h_flt.lock().await.take() {
+                    w.last_words().await;
                     w.disconnect_control_plane().await;
                     w.shutdown().await;
                     g.shutdown_within(Duration::from_secs(3)).await;

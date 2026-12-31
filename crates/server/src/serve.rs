@@ -77,6 +77,15 @@ impl WorkerHandle {
         u8::from(!written || engine::device_ended())
     }
 
+    /// On a fatal shard fault, ahead of [`Self::disconnect_control_plane`]:
+    /// takes no new turns, and lets those the fault ended tell their clients
+    /// why. It waits only until each has, and a second at most: a turn may be
+    /// wedged with its device, and the exit has its grace to keep.
+    pub async fn last_words(&self) {
+        control::set_draining();
+        gateway::answered(std::time::Duration::from_secs(1)).await;
+    }
+
     /// Disconnects the worker from its control plane and gateway links
     /// immediately without joining the runtime's scheduler lanes.
     ///
@@ -247,6 +256,25 @@ fn log_serving(cfg: &config::Config, url: &str) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    /// A fatal exit cuts its links once the last turn under way has ended,
+    /// and does not wait past its bound for one that never does.
+    #[tokio::test]
+    async fn the_last_words_are_waited_for_no_longer_than_they_take() {
+        use crate::link::gateway::{TURNS, answered};
+        let began = std::time::Instant::now();
+        let turn = TURNS.subscribe();
+        answered(Duration::from_millis(50)).await;
+        assert!(began.elapsed() >= Duration::from_millis(50));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(turn);
+        });
+        answered(Duration::from_secs(20)).await;
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
 
     /// A stop waits for a write under way, and not for one that never ends.
     #[tokio::test]
