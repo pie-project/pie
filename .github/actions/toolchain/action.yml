@@ -78,7 +78,8 @@ runs:
         echo "PIE_NVCC=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
 
     # nvcc's three files beside rustc's crates pass a hosted runner's 16 GB.
-    - if: runner.os == 'Linux' && runner.environment == 'github-hosted' && contains(inputs.features, 'cuda')
+    # The container's runner has more, and the container no `sudo`.
+    - if: runner.os == 'Linux' && runner.environment == 'github-hosted' && contains(inputs.features, 'cuda') && inputs.manylinux != 'true'
       shell: bash
       run: |
         free -g; df -h /
