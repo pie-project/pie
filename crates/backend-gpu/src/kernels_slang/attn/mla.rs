@@ -406,14 +406,15 @@ fn flash(
         ));
     }
 
-    let (kpe, q_pe, values) = if q_pe.width == 0 {
-        (0, q, 0)
-    } else {
-        (
-            latent_strip(op, "rope width", q_pe.width / heads, MAX_KPE)?,
-            q_pe,
-            1,
-        )
+    // No rotated plane: never read; it binds the query again, or none where
+    // two views of a buffer may not overlap.
+    let (kpe, q_pe, values) = match q_pe.width {
+        0 if ctx.binds_overlap() => (0, q.arg(), 0),
+        0 => (0, ctx.absent()?, 0),
+        width => {
+            let kpe = latent_strip(op, "rope width", width / heads, MAX_KPE)?;
+            (kpe, q_pe.arg(), 1)
+        }
     };
     debug_assert!(
         positions.dtype == Dtype::I32 && request_of_token.dtype == Dtype::I32,
@@ -425,7 +426,7 @@ fn flash(
     );
     let mut args = vec![
         q.arg(),
-        q_pe.arg(),
+        q_pe,
         o.arg_mut(),
         positions.arg(),
         request_of_token.arg(),
