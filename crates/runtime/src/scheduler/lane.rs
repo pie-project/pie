@@ -1709,8 +1709,8 @@ impl Lane {
         }
         let completion = broker.submission_completion(waker::FIRST_COMPLETION_EPOCH);
         let last = booked.len() - 1;
-        // A launch of several frames is checked to land in order.
-        let split = (last > 0).then(|| completion::SplitLaunch::new(booked.len()));
+        // A launch of several frames is in by their order.
+        let split = (last > 0).then(|| Arc::new(completion::SplitLaunch::default()));
         for (index, (id, steps, wakes)) in booked.into_iter().enumerate() {
             // Each step publishes its own cells and waiters as it lands.
             let steps = frame.steps[steps]
@@ -1723,9 +1723,8 @@ impl Lane {
                     wakes,
                 })
                 .collect();
-            // A lane's frames land in the order they were submitted, which
-            // the split launch checks: the submission is in once its last
-            // frame is.
+            // A split launch's frames are in by the order they were
+            // submitted: the submission is once its last frame is.
             settlements.expect(
                 id,
                 steps,

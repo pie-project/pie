@@ -760,76 +760,28 @@ struct PendingFrame {
     /// The launch this frame is one of, and its place in it, where the
     /// launch took more than one engine frame.
     split: Option<(Arc<SplitLaunch>, usize)>,
+    /// The steps that landed before the launch's earlier frames were in, and
+    /// the lanes of each that faulted.
+    waiting: Vec<(usize, Vec<engine::LaneFault>)>,
 }
 
 /// A launch the runtime submitted as several engine frames (a refusal of
 /// lanes stopped one short and the rest went again,
-/// `engine::FrameTicket::refused`): its frames land in the order they were
-/// submitted, and one landing before an earlier one is in fails every fire
-/// of the launch still landing, by name, rather than settle a fire on
-/// another frame's tokens.
-pub struct SplitLaunch {
-    launch: u64,
-    frames: usize,
-    order: Mutex<SplitOrder>,
-}
-
+/// `engine::FrameTicket::refused`): its frames are in by the order they were
+/// submitted, whatever order the engine tells them in. What lands of one
+/// waits for the frames before it, so the submission, settled with its last
+/// frame, never is while an earlier one runs.
 #[derive(Default)]
-struct SplitOrder {
-    /// The frame whose steps land next.
-    next: usize,
-    /// Why the launch's frames are refused, once one landed out of order.
-    broken: Option<String>,
-}
-
-impl SplitLaunch {
-    /// A launch of `frames` engine frames, numbered launch-wide.
-    #[must_use]
-    pub fn new(frames: usize) -> Arc<SplitLaunch> {
-        static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Arc::new(SplitLaunch {
-            launch: LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            frames,
-            order: Mutex::new(SplitOrder::default()),
-        })
-    }
-
-    /// Whether a step of the launch's frame `index` may land: every frame
-    /// before it in, and none out of order yet.
-    fn admit(&self, index: usize) -> Result<(), String> {
-        let mut order = self.order.lock().unwrap();
-        if let Some(why) = &order.broken {
-            return Err(why.clone());
-        }
-        if index != order.next {
-            let why = format!(
-                "launch {} settled its engine frame {index} of {} while frame {} was \
-                 expected: a launch's frames land in the order they were submitted, so \
-                 its fires fail rather than take another frame's tokens",
-                self.launch, self.frames, order.next
-            );
-            order.broken = Some(why.clone());
-            return Err(why);
-        }
-        Ok(())
-    }
-
-    /// The launch's frame `index` is in.
-    fn finish(&self, index: usize) {
-        let mut order = self.order.lock().unwrap();
-        if order.next == index {
-            order.next = index + 1;
-        }
-    }
+pub struct SplitLaunch {
+    /// The frame whose steps land next; every one before it is in.
+    next: std::sync::atomic::AtomicUsize,
 }
 
 /// How a step landed, as far as its fires are concerned: the lanes that
-/// faulted, the whole frame lost (the lane went down under it), or the
-/// whole frame refused for why.
+/// faulted, or the whole frame lost (the lane went down under it).
 enum Landing {
     Lanes(Vec<engine::LaneFault>),
     Lost,
-    Refused(String),
 }
 
 impl PendingFrame {
@@ -838,21 +790,12 @@ impl PendingFrame {
     /// once none is left. Published with [`Landed::publish`], off the
     /// book's lock.
     fn land(&mut self, step: usize, landing: Landing) -> Landed {
-        let landing = match (&self.split, landing) {
-            (Some((split, index)), Landing::Lanes(faults)) => match split.admit(*index) {
-                Ok(()) => Landing::Lanes(faults),
-                Err(why) => Landing::Refused(why),
-            },
-            (_, landing) => landing,
-        };
-        let (range, faults, lost, refused) = match landing {
-            Landing::Lost => (0..self.steps.len(), Vec::new(), true, None),
-            Landing::Refused(why) => (0..self.steps.len(), Vec::new(), true, Some(why)),
+        let (range, faults, lost) = match landing {
+            Landing::Lost => (0..self.steps.len(), Vec::new(), true),
             Landing::Lanes(faults) => (
                 step.min(self.steps.len())..(step + 1).min(self.steps.len()),
                 faults,
                 false,
-                None,
             ),
         };
         let steps = self.steps[range]
@@ -860,18 +803,11 @@ impl PendingFrame {
             .filter_map(Option::take)
             .collect();
         let done = lost || self.steps.iter().all(Option::is_none);
-        if done
-            && !lost
-            && let Some((split, index)) = &self.split
-        {
-            split.finish(*index);
-        }
         let frame = self.frame.clone().filter(|_| done);
         Landed {
             steps,
             faults,
             lost,
-            refused,
             done,
             frame,
         }
@@ -885,8 +821,6 @@ struct Landed {
     /// The lanes of its one step that faulted.
     faults: Vec<engine::LaneFault>,
     lost: bool,
-    /// Why the frame's fires are refused, where they are.
-    refused: Option<String>,
     /// Every step of the frame is in.
     done: bool,
     frame: Option<(CellPtr, u64, u64)>,
@@ -902,14 +836,7 @@ impl Landed {
         let faults = &self.faults;
         settle_batched(|| {
             for step in self.steps {
-                if let Some(why) = &self.refused {
-                    settle(&step.cells, TERMINAL_OUTCOME_FAILED);
-                    tracing::warn!(%why, "a launch's frame landed out of order; its fires fail");
-                    for completion in &step.completions {
-                        completion.mark_native_retired();
-                        completion.reject(why.clone());
-                    }
-                } else if faults.is_empty() {
+                if faults.is_empty() {
                     settle(&step.cells, code);
                     // Each fire resolves as its step lands, so what waits
                     // on it goes on a step later rather than once the frame
@@ -1019,6 +946,54 @@ struct Book {
     early: std::collections::HashMap<engine::FrameId, Vec<(usize, Vec<engine::LaneFault>)>>,
 }
 
+impl Book {
+    /// Step `step` of booked frame `frame` landed: what that settles, in the
+    /// order to publish it. A step of a launch whose earlier frame still
+    /// runs settles once that frame is in, with it.
+    fn land(
+        &mut self,
+        frame: engine::FrameId,
+        step: usize,
+        faults: Vec<engine::LaneFault>,
+    ) -> Vec<Landed> {
+        let mut landed = Vec::new();
+        let mut due = vec![(frame, step, faults)];
+        while let Some((frame, step, faults)) = due.pop() {
+            let Some(pending) = self.frames.get_mut(&frame) else {
+                continue;
+            };
+            if let Some((split, index)) = &pending.split
+                && split.next.load(Ordering::Acquire) != *index
+            {
+                pending.waiting.push((step, faults));
+                continue;
+            }
+            let landing = pending.land(step, Landing::Lanes(faults));
+            let done = landing.done;
+            landed.push(landing);
+            if !done {
+                continue;
+            }
+            tracing::debug!(frame = frame.0, "frame settled");
+            let split = (self.frames.remove(&frame)).and_then(|pending| pending.split);
+            let Some((split, index)) = split else {
+                continue;
+            };
+            split.next.store(index + 1, Ordering::Release);
+            // (taken off the end: the first that landed goes first)
+            for (&next, pending) in &mut self.frames {
+                if (pending.split.as_ref())
+                    .is_some_and(|(of, at)| Arc::ptr_eq(of, &split) && *at == index + 1)
+                {
+                    let waiting = pending.waiting.drain(..).rev();
+                    due.extend(waiting.map(|(step, faults)| (next, step, faults)));
+                }
+            }
+        }
+        landed
+    }
+}
+
 impl FrameSettlements {
     #[must_use]
     pub fn new() -> Arc<FrameSettlements> {
@@ -1049,23 +1024,19 @@ impl FrameSettlements {
         if steps.is_empty() {
             steps.push(Some(LandingStep::default()));
         }
-        let mut pending = PendingFrame {
+        let pending = PendingFrame {
             steps,
             frame: frame_completion,
             split,
+            waiting: Vec::new(),
         };
         let mut landed = Vec::new();
         {
             let mut book = self.inner.lock().unwrap();
             let early = book.early.remove(&frame).unwrap_or_default();
-            let mut done = false;
+            book.frames.insert(frame, pending);
             for (step, faults) in early {
-                let landing = pending.land(step, Landing::Lanes(faults));
-                done |= landing.done;
-                landed.push(landing);
-            }
-            if !done {
-                book.frames.insert(frame, pending);
+                landed.extend(book.land(frame, step, faults));
             }
         }
         for landing in landed {
@@ -1094,7 +1065,7 @@ impl FrameSettlements {
         }
         let landed = {
             let mut book = self.inner.lock().unwrap();
-            let Some(pending) = book.frames.get_mut(&frame) else {
+            if !book.frames.contains_key(&frame) {
                 tracing::debug!(
                     frame = frame.0,
                     step,
@@ -1103,15 +1074,12 @@ impl FrameSettlements {
                 );
                 book.early.entry(frame).or_default().push((step, faults));
                 return;
-            };
-            let landed = pending.land(step, Landing::Lanes(faults));
-            if landed.done {
-                tracing::debug!(frame = frame.0, "frame settled");
-                book.frames.remove(&frame);
             }
-            landed
+            book.land(frame, step, faults)
         };
-        landed.publish(broker);
+        for landing in landed {
+            landing.publish(broker);
+        }
     }
 
     pub fn close_all(&self, broker: &CompletionBroker) {
@@ -1123,5 +1091,52 @@ impl FrameSettlements {
         for mut pending in frames {
             pending.land(0, Landing::Lost).publish(broker);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A launch that went as two engine frames, the second landing first (an
+    /// engine tells a narrow step ahead of the wide one before it): nothing
+    /// of it settles while the first runs, and then every fire commits.
+    #[test]
+    fn a_split_launch_told_out_of_order_settles_whole_and_in_order() {
+        let (book, broker) = (FrameSettlements::new(), CompletionBroker::new());
+        let whole = broker.submission_completion(FIRST_COMPLETION_EPOCH);
+        let split = Arc::new(SplitLaunch::default());
+        let fires: Vec<_> = (1..=4).map(|id| WorkItemCompletion::new(id, 0)).collect();
+        for (index, (frame, of)) in [(5, 0..2), (6, 2..4)].into_iter().enumerate() {
+            let steps = (fires[of].iter())
+                .map(|fire| LandingStep {
+                    cells: vec![fire.terminal_cell_ptr()],
+                    completions: vec![fire.clone()],
+                    member_lanes: vec![0, 1],
+                    wakes: Vec::new(),
+                })
+                .collect();
+            book.expect(
+                engine::FrameId(frame),
+                steps,
+                (index == 1).then_some(&whole),
+                Some((Arc::clone(&split), index)),
+                &broker,
+            );
+        }
+        let lands = |frame, step| {
+            let outcome = engine::StepOutcome::default();
+            book.settled(engine::FrameId(frame), step, &outcome, &broker);
+            let settled = fires.iter().filter(|fire| fire.is_settled()).count();
+            (settled, whole.is_settled())
+        };
+        assert_eq!(lands(6, 0), (0, false), "the first frame still runs");
+        assert_eq!(lands(6, 1), (0, false), "the first frame still runs");
+        assert_eq!(lands(5, 0), (1, false), "its second step still runs");
+        assert_eq!(lands(5, 1), (4, true), "every frame is in");
+        for fire in &fires {
+            crate::rt::block_on(fire.clone()).expect("a fire that ran commits");
+        }
+        whole.check().expect("settled").expect("the launch landed");
     }
 }
