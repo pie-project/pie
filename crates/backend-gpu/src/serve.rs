@@ -2192,11 +2192,12 @@ impl<B: Serve> Shell<B> {
     /// callers wait.
     /// A rung offered past the asked top that is refused gives way to the next
     /// narrower, as one not laid does, before the asked top gives up anything.
-    /// Refused, for what it was last, where the model's largest still or the
-    /// pass no guest cuts would lose its rung.
+    /// Refused, for what it was last, where the pass no guest cuts would lose
+    /// its rung; the model's largest still may lose its own
+    /// (`engine::load::holding_top`).
     fn name_all(boot: &mut Boot<'_, B>, fitted: &mut Fitted<B>) -> Result<Asks> {
         let facts = &boot.trace.facts;
-        let whole = facts.picture_rows.max(facts.default_pass()).unwrap_or(1);
+        let whole = facts.default_pass().unwrap_or(1);
         let asked = fitted.asked.budgets.tokens.clone();
         let mut lower: Option<Option<crate::top::LowerCeiling>> = None;
         let mut fewer: Option<crate::top::FewerLanes> = None;
@@ -4249,7 +4250,7 @@ impl<B: Serve> Shell<B> {
             // cuts at its default sizes: what a rung lays for each lane it
             // may carry leaves the binding no room for it. The load then
             // carries fewer, the most the narrowest rung of the still lies
-            // with; where not one does, the asked, and the refusal below.
+            // with; where not one does, the asked, and the still goes unheld.
             let facts = &boot.trace.facts;
             let still = facts.picture_rows.max(facts.default_pass()).unwrap_or(0);
             if boot.check.is_none() && past.is_none() && still > 0 {
@@ -4423,13 +4424,7 @@ impl<B: Serve> Shell<B> {
                     counts,
                     binding,
                 )?;
-                let pick =
-                    engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
-                        Fault::Device {
-                            call: "the fire top",
-                            why,
-                        }
-                    })?;
+                let pick = engine::load::holding_top(&rungs, pick, &boot.trace.facts);
                 tracing::info!(
                     "{}; one reservation binds at most {} MiB ({})",
                     crate::top::line_of(

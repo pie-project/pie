@@ -931,6 +931,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         measured.extend(d.engine_backend.measured_at_load());
     }
     let mut vm_trackers: Vec<Option<std::sync::Arc<crate::store::vm::VmTracker>>> = Vec::new();
+    let mut still_held = true;
     let engines: Vec<usize> = engine_configs
         .into_iter()
         .map(|mut d| {
@@ -963,6 +964,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
                 tracing::warn!("{why}");
             }
+            if let Some(why) =
+                still_unheld(&d.facts, d.picture_row_cuts, d.limits.max_forward_tokens)
+            {
+                tracing::warn!("{why}");
+                still_held = false;
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -985,10 +992,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             engine
         })
         .collect();
-    if let (Some(spec), Ok(blocks @ 1..)) = (
-        crate::model::model().image(),
-        crate::inferlet::host::media::picture_blocks(),
-    ) {
+    if still_held
+        && let (Some(spec), Ok(blocks @ 1..)) = (
+            crate::model::model().image(),
+            crate::inferlet::host::media::picture_blocks(),
+        )
+    {
         let side = u64::from(spec.patch) * u64::from(spec.block);
         tracing::info!(
             "a picture is read as it is up to {} pixels; a larger one is scaled to them",
@@ -1373,6 +1382,21 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
                 turnaround_us: field("turnaround_us")?,
             })
         })
+}
+
+/// What a load says whose fires, of `rows` token rows, do not hold the model's
+/// largest still, which they may not cut (`cuts`). Its text is served.
+fn still_unheld(facts: &poem_ir::Facts, cuts: bool, rows: usize) -> Option<String> {
+    let still = facts.picture_rows?;
+    let whole = rows == 0 || rows >= still as usize || (cuts && facts.split_picture_rows);
+    (!whole).then(|| {
+        format!(
+            "this load does not read the model's largest picture: it takes {still} token rows in \
+             one fire, and this load's hold {rows}. A larger picture is scaled to them, or \
+             refused where the model reads one size. To read it, {}",
+            ::engine::load::PICTURE_ROOM
+        )
+    })
 }
 
 /// The line a load says where the model's pictures read their own rows ahead

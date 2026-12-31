@@ -694,7 +694,8 @@ pub(super) fn checked_piece_width(
 fn picture_width_refusal(rows: u32, capacity: usize) -> String {
     format!(
         "pipeline: indivisible media span of {rows} token rows exceeds the {capacity} tokens a fire \
-         holds — this request can never fit on this engine"
+         holds — this request can never fit on this engine. To read it, {}",
+        ::engine::load::PICTURE_ROOM
     )
 }
 

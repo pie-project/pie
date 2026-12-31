@@ -506,7 +506,9 @@ pub(super) fn refit(
             // Its lanes go before the rows of the model's largest still: under
             // them a picture is scaled to the fire, or refused where its model
             // reads one size.
-            let still = (boot.trace.facts.picture_rows).map_or(0, |rows| rows.min(from.1));
+            let still = (boot.trace.facts.picture_rows)
+                .filter(|&rows| rows <= from.1)
+                .unwrap_or(0);
             let mut under = |least| {
                 next_laid(
                     from,
