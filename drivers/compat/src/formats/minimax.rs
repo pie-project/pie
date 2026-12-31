@@ -6,7 +6,7 @@
 //! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
-use crate::tools::schema::{admits, arguments, parameters, read, tojson};
+use crate::tools::schema::{admits, arguments, followed, parameters, read, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -514,20 +514,22 @@ pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
     let Ok(mut arguments) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_string();
     };
-    typed_in(&mut arguments, &parameters(name, tools));
+    let schema = parameters(name, tools);
+    typed_in(&mut arguments, &schema, &schema);
     arguments.to_string()
 }
 
-fn typed_in(value: &mut Value, schema: &Value) {
+fn typed_in(value: &mut Value, schema: &Value, root: &Value) {
+    let schema = &followed(schema, root);
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                typed_in(value, &schema["properties"][key]);
+                typed_in(value, &schema["properties"][key], root);
             }
         }
         Value::Array(items) => {
             for item in items {
-                typed_in(item, &schema["items"]);
+                typed_in(item, &schema["items"], root);
             }
         }
         Value::String(text) if text.is_empty() && admits(schema, "string") => {}

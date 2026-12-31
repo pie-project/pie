@@ -54,6 +54,34 @@ pub fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, Stri
     }
 }
 
+/// Where a schema holds those a value may be of; `allOf` is how some writers
+/// wrap a lone reference.
+const ALTERNATIVES: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+
+/// `schema`, its own and its alternatives' `$ref`s replaced by what they name
+/// in `root`.
+pub fn followed(schema: &Value, root: &Value) -> Value {
+    follow(schema, root, &mut Vec::new()).unwrap_or_default()
+}
+
+/// [`followed`], each reference followed once, so a ring of them ends.
+fn follow<'a>(schema: &'a Value, root: &'a Value, seen: &mut Vec<&'a str>) -> Option<Value> {
+    if let Some(name) = schema["$ref"].as_str() {
+        if seen.len() == 64 || seen.contains(&name) {
+            return None;
+        }
+        seen.push(name);
+        return follow(root.pointer(name.strip_prefix('#')?)?, root, seen);
+    }
+    let mut out = schema.clone();
+    for of in ALTERNATIVES {
+        if let Some(several) = schema[of].as_array() {
+            out[of] = (several.iter().filter_map(|one| follow(one, root, seen))).collect();
+        }
+    }
+    Some(out)
+}
+
 /// Whether a schema allows a value of `kind`, by its type, its types, or any
 /// of its alternatives; OpenAPI's `nullable` allows null.
 pub fn admits(schema: &Value, kind: &str) -> bool {
@@ -61,7 +89,7 @@ pub fn admits(schema: &Value, kind: &str) -> bool {
         _ if kind == "null" && schema["nullable"] == true => true,
         Value::String(one) => one == kind,
         Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
+        _ => ALTERNATIVES
             .iter()
             .filter_map(|of| schema[of].as_array())
             .flatten()
@@ -135,7 +163,7 @@ pub fn typed_by(
     for (key, value) in &mut arguments {
         if let Some(read) = value
             .as_str()
-            .and_then(|text| read(text, &schema["properties"][key]))
+            .and_then(|text| read(text, &followed(&schema["properties"][key], &schema)))
         {
             *value = read;
         }

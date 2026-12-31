@@ -58,6 +58,7 @@ fn an_argument_a_schema_lists_as_a_string_stays_one() {
             json!("1"),
         ),
         (json!({"type": ["string", "null"]}), "null", json!(null)),
+        (json!({"$ref": "#/$defs/some"}), "1", json!("1")),
         // (a number listed, or one no list names, is a number)
         (json!({"enum": [1, 2]}), "1", json!(1)),
         (json!({"type": "integer"}), "1", json!(1)),
@@ -66,6 +67,8 @@ fn an_argument_a_schema_lists_as_a_string_stays_one() {
         let tools = [
             json!({"type": "function", "function": {"name": "pick", "parameters": {
                 "type": "object", "properties": {"size": schema},
+                "$defs": {"some": {"anyOf": [{"$ref": "#/$defs/some"}, {"$ref": "#/$defs/one"}]},
+                    "one": {"type": "string"}},
             }}})
             .to_string(),
         ];
