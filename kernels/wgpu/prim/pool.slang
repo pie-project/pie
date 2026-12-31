@@ -22,8 +22,8 @@
 
 // `PIE_POOL_SEG_COUNT=1` (a WGSL form the build adds for an adapter that
 // binds a stage too few storage buffers for four): the pool is one segment
-// at `binding_`, the others name it, and the host lays the pool whole in it
-// (its segment words its whole length, so every comparison below picks 0).
+// at `binding_`, the others name it, and the host lays the pool whole in it:
+// a virtual index is its own, and nothing below compares it.
 #ifndef PIE_POOL_SEG_COUNT
 #define PIE_POOL_SEG_COUNT 4
 #endif
@@ -48,6 +48,24 @@
 #define PIE_POOL_STORE(word_, x_) word_ = x_
 #endif
 
+#if PIE_POOL_SEG_COUNT == 1
+#define PIE_POOL_READ(type_, seg_) \
+    type_ pie_pool_get(uint v) { return PIE_POOL_LOAD(pie_seg0[v]); } \
+    void pie_pool_at(uint v, out uint seg, out uint local) { \
+        seg = 0u; \
+        local = v; \
+    } \
+    void pie_pool_find(uint v, out uint seg, out uint local) { \
+        seg = 0u; \
+        local = v; \
+    } \
+    struct pie_pool_chain_ro { \
+        __subscript(uint i)->type_ { \
+            get { return pie_pool_get(i); } \
+        } \
+    }; \
+    static pie_pool_chain_ro pie_pool_chain;
+#else
 #define PIE_POOL_READ(type_, seg_) \
     type_ pie_pool_get(uint v) { \
         uint s = (seg_); \
@@ -105,6 +123,7 @@
         } \
     }; \
     static pie_pool_chain_ro pie_pool_chain;
+#endif
 
 // `body_(buffer)` with the segment `seg_` names as `buffer`: a span that
 // lies in one segment (a page never straddles a chunk, nor a chunk two
@@ -129,13 +148,21 @@
 // `PIE_POOL_ON` by a branch on every target, its segment from
 // `pie_pool_find`: a decode row, a few elements a lane, reads faster so on
 // WGSL too (the comparisons once a row, not an element).
+#if PIE_POOL_SEG_COUNT == 1
+#define PIE_POOL_BRANCH(seg_, body_) { body_(pie_seg0) }
+#else
 #define PIE_POOL_BRANCH(seg_, body_) \
     if ((seg_) == 0u) { body_(pie_seg0) } \
     else if ((seg_) == 1u) { body_(pie_seg1) } \
     else if ((seg_) == 2u) { body_(pie_seg2) } \
     else { body_(pie_seg3) }
+#endif
 
-#define PIE_POOL_WRITE(type_, seg_) \
+#if PIE_POOL_SEG_COUNT == 1
+#define PIE_POOL_SET(type_, seg_) \
+    void pie_pool_set(uint v, type_ x) { PIE_POOL_STORE(pie_seg0[v], x); }
+#else
+#define PIE_POOL_SET(type_, seg_) \
     void pie_pool_set(uint v, type_ x) { \
         uint s = (seg_); \
         if (v < s) { PIE_POOL_STORE(pie_seg0[v], x); return; } \
@@ -144,7 +171,11 @@
         v -= s; \
         if (v < s) { PIE_POOL_STORE(pie_seg2[v], x); return; } \
         PIE_POOL_STORE(pie_seg3[v - s], x); \
-    } \
+    }
+#endif
+
+#define PIE_POOL_WRITE(type_, seg_) \
+    PIE_POOL_SET(type_, seg_) \
     struct pie_pool_chain_rw_t { \
         __subscript(uint i)->type_ { \
             get { return pie_pool_get(i); } \
