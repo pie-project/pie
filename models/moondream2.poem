@@ -10,7 +10,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
 # BPE, its split left unchecked. Its end is 0, and the tokens the release
@@ -35,13 +35,15 @@ MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
 def image(v):
-    """How a still is cut: into `v.patch`-pixel patches, a token each."""
+    """How a still is cut: into `v.patch`-pixel patches, a token each. Its
+    rows read one another, so a fire holds them all."""
     return media.image(
         patch = v.patch,
         block = 1,
         mrope = False,
         mean = MEAN,
         std = STD,
+        most = v.grid_side * v.grid_side,
     )
 
 def picture(v):
@@ -264,14 +266,16 @@ def region(c):
 
 def moondream2(c):
     """The Moondream 2 model of dimensions `c`, its vision tower the part
-    `vision`."""
+    `vision` and what finds places in a picture the part `region`, where `c`
+    has them."""
+    seen = c.vision != None
     s = struct(
         embed = embed(c.vocab, c.hidden),
         layers = [phi_layer(c) for _ in range(c.layers)],
         post_ln = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True),
-        tower = vision_tower(c.vision, c.hidden),
-        region = region(c),
+        tower = vision_tower(c.vision, c.hidden) if seen else None,
+        region = region(c) if seen else None,
         tokenizer = TOKENIZER,
     )
 
@@ -303,9 +307,9 @@ def moondream2(c):
     return program(
         s,
         forward,
-        parts = {"vision": "tower", "region": "region"},
-        media = {"vision": image(c.vision)},
-        meta = published(c, {"picture": picture(c.vision), "places": places(c.region)}),
+        parts = {"vision": "tower", "region": "region"} if seen else {},
+        media = {"vision": image(c.vision)} if seen else {},
+        meta = published(c, {"picture": picture(c.vision), "places": places(c.region)} if seen else {}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -338,14 +342,18 @@ SIZES = {
 # (the defaults of its own `moondream.py`).
 SAMPLING = {"temperature": 0.5, "top_p": 0.3}
 
-def config(size = "2b", layers = None, kv_dtype = None, **overrides):
+def config(size = "2b", layers = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "moondream2", context = 2048)
+    c = sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "moondream2", context = 2048)
+    if not vision:
+        c = amended(c, vision = None, region = None)
+    return c
 
-def model(size = "2b", layers = None, kv_dtype = None, **overrides):
+def model(size = "2b", layers = None, vision = True, kv_dtype = None, **overrides):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where
-    given (reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), with its vision tower and its
+    region model unless `vision` is false; its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return moondream2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))
+    return moondream2(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))
