@@ -57,3 +57,14 @@ fn a_picture_is_cut_where_none_of_its_rows_reads_ahead() {
         "hunyuan4(experts=16,layers=4,size=preview)-bf16-kv-bf16"
     ));
 }
+
+/// A picture stretched to one size comes no smaller where a fire is narrow, so
+/// one no fire may hold a part of states its rows: a load's top holds them.
+#[test]
+fn a_picture_of_one_size_no_fire_cuts_states_its_rows() {
+    let served = catalog::deployment("gemma3(layers=6,size=4b)-vision-bf16-kv-bf16")
+        .expect("the deployment is named");
+    let facts = served.trace(Platform::Cuda).facts;
+    assert!(!facts.split_picture_rows);
+    assert_eq!(facts.picture_rows, Some(256));
+}
