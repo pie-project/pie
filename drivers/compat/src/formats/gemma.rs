@@ -263,6 +263,7 @@ impl Variant {
                     .control(QUOTE)
                     .control("}<tool_response|>");
             }
+            // In Bolt's current template, words before calls never close the turn after results.
             let empty = before || message_content(&mut p, m, spans, sounds, skipped + at);
 
             // The model's turn goes on into its next message, and stays
