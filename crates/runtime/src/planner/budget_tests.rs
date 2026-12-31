@@ -2090,96 +2090,6 @@ async fn one_gives_way_for_restores_refused_at_once() {
     });
 }
 
-/// A chat with a record, put out as its bind waited for chunks, comes back at
-/// once where the room is just what it takes: a chunk of pages, two of its
-/// record, seven of its bind. The record counted twice, it waited for two
-/// chunks more, alone on the device, and failed at the stall's limit. A chunk
-/// short of it, it waits.
-#[tokio::test(flavor = "current_thread")]
-async fn a_chat_with_a_record_comes_back_for_its_bind_in_just_the_room_it_takes() {
-    use crate::planner::proc::{PendingBind, Residency};
-    use crate::planner::wait::WaitKind;
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    const BIND: u32 = 7;
-    let demand = Demand {
-        kv_pages: LIST,
-        ..one_record()
-    };
-    for (room, served) in [(9, false), (10, true), (11, true), (12, true)] {
-        let _lane = crate::scheduler::worker::test_lane::TestLane::install(0);
-        let tracker = Arc::new(VmTracker::new(64));
-        // The pool itself has little more than that, as the budget says.
-        let mut facts = crate::store::shared::tests::facts();
-        (facts.total_chunks, facts.segment_chunks) = (room + 2, room + 2);
-        let model = budgeted_model_of(facts, &tracker, Some(1));
-        tracker.on_capacity(stated(room));
-        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-        assert_eq!(port.rs_as_pages(demand.rs), 2 * LIST);
-        let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
-        planner.arm_drain_task();
-        let (pid, _residency) = process(&planner);
-        planner.with_inner(|inner| {
-            let proc = inner.procs.get_mut(&pid).unwrap();
-            proc.state = Residency::Evicted;
-            proc.bind_room = Some(PendingBind {
-                singles: BIND,
-                run: 1,
-                pieces: 0,
-                pages: BIND * LIST,
-            });
-            inner.enqueue(pid, WaitKind::Restore { demand });
-        });
-        planner.plan();
-        for _ in 0..PASSES {
-            tokio::task::yield_now().await;
-            planner.tick();
-        }
-        let back = (planner.stats.restores).load(std::sync::atomic::Ordering::Relaxed) > 0;
-        assert_eq!(back, served, "{room} chunks; {}", head_end(&planner));
-    }
-}
-
-/// Room for its bind and not yet for its record, which is the larger: the
-/// chat beside it that holds enough is put out at once, for the record too,
-/// and not once a pass has ended with no step found.
-#[tokio::test(flavor = "current_thread")]
-async fn a_neighbour_makes_room_for_a_returning_chats_record() {
-    use crate::planner::proc::{PendingBind, Residency};
-    use crate::planner::wait::WaitKind;
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let _lane = crate::scheduler::worker::test_lane::TestLane::install(0);
-    let tracker = Arc::new(VmTracker::new(64));
-    let mut facts = crate::store::shared::tests::facts();
-    (facts.total_chunks, facts.segment_chunks) = (12, 12);
-    // Seven chunks of record, one of pages, one of bind; three stand free.
-    let model = budgeted_model_of(facts, &tracker, Some(6));
-    tracker.on_capacity(stated(10));
-    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-    assert_eq!(port.rs_as_pages(one_record().rs), 7 * LIST);
-    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
-    planner.arm_drain_task();
-    let (head, _residency) = process(&planner);
-    let (beside, _residency) = kv_holder(&planner, model, u64::from(7 * LIST));
-    planner.with_inner(|inner| {
-        let proc = inner.procs.get_mut(&head).unwrap();
-        proc.state = Residency::Evicted;
-        proc.bind_room = Some(PendingBind {
-            singles: 1,
-            run: 1,
-            pieces: 0,
-            pages: LIST,
-        });
-        let demand = Demand {
-            kv_pages: LIST,
-            ..one_record()
-        };
-        inner.enqueue(head, WaitKind::Restore { demand });
-    });
-    planner.plan();
-    let state = planner.with_inner(|inner| inner.procs[&beside].state);
-    assert_ne!(state, Residency::Resident, "{}", head_end(&planner));
-    let forced = &planner.stats.forced_passes;
-    assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 0);
 /// A head's wait on something in flight is said as a planner bug only where
 /// nothing was: not where the restore or the eviction it waited on ended
 /// while the pass ran, whichever way it ended.
@@ -2550,4 +2460,96 @@ fn what_is_out_and_what_the_card_holds_agree_in_any_order() {
         refused > 100 && anew > 100 && failed > 50,
         "{refused} flushes refused, {anew} returns allocate, {failed} returns fail"
     );
+}
+
+/// A chat with a record, put out as its bind waited for chunks, comes back at
+/// once where the room is just what it takes: a chunk of pages, two of its
+/// record, seven of its bind. The record counted twice, it waited for two
+/// chunks more, alone on the device, and failed at the stall's limit. A chunk
+/// short of it, it waits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_chat_with_a_record_comes_back_for_its_bind_in_just_the_room_it_takes() {
+    use crate::planner::proc::{PendingBind, Residency};
+    use crate::planner::wait::WaitKind;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const BIND: u32 = 7;
+    let demand = Demand {
+        kv_pages: LIST,
+        ..one_record()
+    };
+    for (room, served) in [(9, false), (10, true), (11, true), (12, true)] {
+        let _lane = crate::scheduler::worker::test_lane::TestLane::install(0);
+        let tracker = Arc::new(VmTracker::new(64));
+        // The pool itself has little more than that, as the budget says.
+        let mut facts = crate::store::shared::tests::facts();
+        (facts.total_chunks, facts.segment_chunks) = (room + 2, room + 2);
+        let model = budgeted_model_of(facts, &tracker, Some(1));
+        tracker.on_capacity(stated(room));
+        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+        assert_eq!(port.rs_as_pages(demand.rs), 2 * LIST);
+        let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+        planner.arm_drain_task();
+        let (pid, _residency) = process(&planner);
+        planner.with_inner(|inner| {
+            let proc = inner.procs.get_mut(&pid).unwrap();
+            proc.state = Residency::Evicted;
+            proc.bind_room = Some(PendingBind {
+                singles: BIND,
+                run: 1,
+                pieces: 0,
+                pages: BIND * LIST,
+            });
+            inner.enqueue(pid, WaitKind::Restore { demand });
+        });
+        planner.plan();
+        for _ in 0..PASSES {
+            tokio::task::yield_now().await;
+            planner.tick();
+        }
+        let back = (planner.stats.restores).load(std::sync::atomic::Ordering::Relaxed) > 0;
+        assert_eq!(back, served, "{room} chunks; {}", head_end(&planner));
+    }
+}
+
+/// Room for its bind and not yet for its record, which is the larger: the
+/// chat beside it that holds enough is put out at once, for the record too,
+/// and not once a pass has ended with no step found.
+#[tokio::test(flavor = "current_thread")]
+async fn a_neighbour_makes_room_for_a_returning_chats_record() {
+    use crate::planner::proc::{PendingBind, Residency};
+    use crate::planner::wait::WaitKind;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let _lane = crate::scheduler::worker::test_lane::TestLane::install(0);
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut facts = crate::store::shared::tests::facts();
+    (facts.total_chunks, facts.segment_chunks) = (12, 12);
+    // Seven chunks of record, one of pages, one of bind; three stand free.
+    let model = budgeted_model_of(facts, &tracker, Some(6));
+    tracker.on_capacity(stated(10));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    assert_eq!(port.rs_as_pages(one_record().rs), 7 * LIST);
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    let (head, _residency) = process(&planner);
+    let (beside, _residency) = kv_holder(&planner, model, u64::from(7 * LIST));
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&head).unwrap();
+        proc.state = Residency::Evicted;
+        proc.bind_room = Some(PendingBind {
+            singles: 1,
+            run: 1,
+            pieces: 0,
+            pages: LIST,
+        });
+        let demand = Demand {
+            kv_pages: LIST,
+            ..one_record()
+        };
+        inner.enqueue(head, WaitKind::Restore { demand });
+    });
+    planner.plan();
+    let state = planner.with_inner(|inner| inner.procs[&beside].state);
+    assert_ne!(state, Residency::Resident, "{}", head_end(&planner));
+    let forced = &planner.stats.forced_passes;
+    assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
