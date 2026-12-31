@@ -393,10 +393,16 @@ impl ResidencyPlanner {
         let kv_out = self.port.device_out();
         let idle = self.port.reclaimable_idle();
         let rs_held = self.port.rs_held();
+        let places = crate::store::registry::try_get(model, engine).map(|stores| {
+            crate::store::registry::with_kv_lock(&stores.kv, "planner-open-places", |kv| {
+                kv.open_places()
+            })
+        });
         format!(
             "kv: out={kv_out} resident={kv_resident} not_resident={kv_away} idle={idle} \
-             unnamed={}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",
+             unnamed={} fires: {}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",
             kv_out.saturating_sub(kv_resident + kv_away + idle),
+            places.unwrap_or_default(),
             rs_held.slots,
             rs_held.pages,
             rs_resident.slots,

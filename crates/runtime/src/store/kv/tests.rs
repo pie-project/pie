@@ -630,3 +630,24 @@ fn no_page_is_free_while_a_fire_that_reads_it_is_in_flight() {
     }
     assert!(did.iter().all(|&n| n > 200), "every move made: {did:?}");
 }
+
+/// A stall's report names the fires pages may wait behind: whose, and
+/// whether they are away; one that settled is in it no more.
+#[test]
+fn a_stall_s_report_names_the_fires_left_open() {
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
+    let stores = crate::store::registry::get(model, 0);
+    let mut kv = stores.kv.lock();
+    let (one, two) = (ProcessId::from_u128(1), ProcessId::from_u128(2));
+    let [first, second, third] = [one, two, one].map(|pid| {
+        let seq = kv.begin_fire();
+        kv.note_fire(seq, pid);
+        seq
+    });
+    kv.park_fire(&[second], [], []);
+    kv.settle(third);
+    let said = kv.open_places();
+    let (open, away) = said.split_once("away=").unwrap();
+    assert!(open.starts_with("open=1") && open.contains(&format!("{first} of {one}")));
+    assert!(away.contains(&format!("{second} of {two}")), "{said}");
+}

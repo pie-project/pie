@@ -167,6 +167,8 @@ pub struct KvStore {
     /// The fires held out of the engine while their process is away
     /// ([`Self::park_fire`]).
     parked: Vec<ParkedFire>,
+    /// Whose the fires' epochs not settled yet are, and since when.
+    whose: HashMap<u64, (ProcessId, Instant)>,
     /// The pages fires copy from, each with the epoch of the last such fire:
     /// the set it copies for no longer names the page, so nothing else says
     /// it is still to be read. None of a retired epoch.
@@ -359,6 +361,7 @@ impl KvStore {
             seq: 0,
             outstanding: BTreeSet::new(),
             parked: Vec::new(),
+            whose: HashMap::new(),
             copied: Vec::new(),
             moved: Arc::new(tokio::sync::Notify::new()),
             cached: Arc::new(tokio::sync::Notify::new()),
@@ -795,6 +798,36 @@ impl KvStore {
     pub fn begin_fire(&mut self) -> u64 {
         self.hand_out();
         self.seq
+    }
+
+    /// The fire of epoch `seq` is `pid`'s, for [`Self::open_places`].
+    pub fn note_fire(&mut self, seq: u64, pid: ProcessId) {
+        self.whose.insert(seq, (pid, Instant::now()));
+    }
+
+    /// The oldest epochs not settled, which what is let go waits behind, and
+    /// those of fires away ([`Self::park_fire`]), behind which nothing does:
+    /// each with its process and age. For a report of a stall.
+    #[must_use]
+    pub fn open_places(&self) -> String {
+        let named = |seq: &u64| {
+            self.whose.get(seq).map_or_else(
+                || format!("{seq} of a write"),
+                |(pid, since)| format!("{seq} of {pid} for {:.1} s", since.elapsed().as_secs_f32()),
+            )
+        };
+        let away = self.parked.iter().filter(|fire| fire.away);
+        let away: Vec<String> = away
+            .flat_map(|fire| &fire.seqs)
+            .take(8)
+            .map(named)
+            .collect();
+        let open: Vec<String> = self.outstanding.iter().take(8).map(named).collect();
+        format!(
+            "open={}{open:?} away={away:?} newest={}",
+            self.outstanding.len(),
+            self.seq
+        )
     }
 
     fn hand_out(&mut self) {
@@ -2726,6 +2759,7 @@ impl KvStore {
     }
 
     pub fn settle(&mut self, seq: u64) {
+        self.whose.remove(&seq);
         self.outstanding.remove(&seq);
         if let Some(at) = self.parked.iter().position(|fire| fire.seqs.contains(&seq)) {
             self.parked[at].seqs.remove(&seq);

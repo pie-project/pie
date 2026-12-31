@@ -299,7 +299,11 @@ impl FireEpoch {
         stores: &crate::store::registry::Stores,
         pid: crate::planner::ProcessId,
     ) -> Self {
-        let txn = crate::store::registry::with_kv_lock(&stores.kv, "fire-epoch", kv::begin_fire);
+        let txn = crate::store::registry::with_kv_lock(&stores.kv, "fire-epoch", |store| {
+            let txn = kv::begin_fire(store);
+            store.note_fire(txn.seq(), pid);
+            txn
+        });
         Self {
             txn: KvTxnGuard::new(model, engine, Some(txn)),
             _in_flight: crate::planner::planner_for(model, engine)
