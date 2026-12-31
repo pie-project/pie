@@ -392,27 +392,27 @@ impl<B: Host> Gpu<B> {
     }
 
     /// Under a stated submit bound, where `step` is past it even a layer at
-    /// a time: the piece to fire before it and the rest, cut at the ratio
-    /// read now (`crate::submit::next_cut`). `None` where it is admitted as
+    /// a time: the piece to fire before it, the rest, and the lane cut, at the
+    /// ratio read now (`crate::submit::next_cut`). `None` where it is admitted as
     /// it is, where no bound is stated, or where it cannot be cut (then
     /// refused by name as it is admitted, the reason said here).
-    fn next_piece(&mut self, step: &Step) -> Option<(Step, Step)> {
+    fn next_piece(&mut self, step: &Step) -> Option<(Step, Step, u32)> {
         let shell = self.shell.as_mut()?;
         shell.track();
         let held = shell.submit_bound()?;
         let rows = crate::submit::StepRows::of(step);
         match crate::submit::next_cut(held, step, &shell.trace().facts) {
             Ok(None) => None,
-            Ok(Some((piece, rest, piece_rows))) => {
+            Ok(Some((piece, rest, lane))) => {
                 tracing::debug!(
                     rows = rows.rows,
                     lanes = rows.lanes,
                     keys = rows.keys,
-                    piece_rows,
+                    piece_rows = piece.lanes[0].rows(),
                     ratio = held.ratio_for(rows),
                     "submit bound: a step past the bound a layer at a time: a piece cut by rows"
                 );
-                Some((piece, rest))
+                Some((piece, rest, lane))
             }
             Err(why) => {
                 tracing::warn!(
@@ -2285,11 +2285,13 @@ where
             // estimated where no bound is stated.
             let mut rest: Option<Step> = None;
             let mut piece_failed = None;
+            // The lanes whose leading pieces ran.
+            let mut cut: Vec<u32> = Vec::new();
             loop {
                 let current = rest.as_ref().unwrap_or(step);
                 // The first piece at the ratio read now: the pieces landed
                 // before move it (`crate::submit::Measured`).
-                let Some((piece, after)) = self.next_piece(current) else {
+                let Some((piece, after, lane)) = self.next_piece(current) else {
                     break;
                 };
                 if self.admit_step(&piece, at).is_some() {
@@ -2305,12 +2307,16 @@ where
                     shell.estimate_next(None);
                 }
                 if let Err(error) = fired {
-                    piece_failed = Some(error);
+                    piece_failed = Some(crate::submit::of_piece(error, lane));
                     break;
+                }
+                if !cut.contains(&lane) {
+                    cut.push(lane);
                 }
                 rest = Some(after);
             }
             if let Some(error) = piece_failed {
+                let error = crate::submit::past_pieces(error, step, &cut);
                 self.hold_prologues(&error);
                 if error.stops_frame_at(index) {
                     refused = Some(error);
@@ -2324,6 +2330,7 @@ where
             if let Some(refused_lanes) =
                 (self.unserved_lanes(step)).or_else(|| self.admit_step(step, at))
             {
+                let refused_lanes = crate::submit::past_pieces(refused_lanes, step, &cut);
                 self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);
@@ -2333,7 +2340,8 @@ where
                 self.count_built();
                 return Err(refused_lanes);
             }
-            let fired = B::step(self, step, at);
+            let fired = B::step(self, step, at)
+                .map_err(|error| crate::submit::past_pieces(error, step, &cut));
             if let Some(shell) = self.shell.as_mut() {
                 shell.split_next(None);
                 shell.estimate_next(None);
