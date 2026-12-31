@@ -411,9 +411,11 @@ pub trait Engine: Send {
         Ok(ReadoutFacts::default())
     }
 
-    /// Submits a frame's steps. A submit that returns `Err` refused the
-    /// frame before any of its lanes ran, and fails the pipeline of every
-    /// lane in it. A fault an engine can place on lanes (a guest pass
+    /// Submits a frame's steps. A submit that returns `Err` fails the
+    /// pipeline of every lane in the frame; steps before the one that failed
+    /// may be on the device ([`Self::await_device`]), but for an
+    /// [`Error::Placement`], after which the whole frame is sent again. A
+    /// fault an engine can place on lanes (a guest pass
     /// faulting, a guard, a row out of bounds) is not an `Err`: the step
     /// settles with those lanes in [`StepOutcome::faulted`], each failing
     /// its own pipeline, and every other lane commits. The sets a failed
@@ -450,6 +452,16 @@ pub trait Engine: Send {
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()>;
+
+    /// Waits until the device is done with everything sent it: a submit
+    /// that failed, or stopped at refused lanes, may have sent steps or
+    /// copies its answer names none of, and what they read and write goes
+    /// back with that answer. It waits for the device, never for a landing
+    /// to be told, which may be the caller's own thread to tell. An engine
+    /// that sends nothing past a refusal keeps this.
+    fn await_device(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Where steps land, where the engine tells it ([`Completion`]).
     fn completion(&mut self) -> Option<&mut dyn Completion> {

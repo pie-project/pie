@@ -1561,6 +1561,22 @@ impl Engine for Metal {
         self.submit_with_frame_id(None, frame)
     }
 
+    fn await_device(&mut self) -> EngineResult<()> {
+        let Some(shell) = self.shell.as_mut() else {
+            return Ok(());
+        };
+        // A step harvested lost is told so and out of flight: on to the rest.
+        loop {
+            let flying = shell.airborne_steps();
+            match shell.drain() {
+                Ok(()) => break,
+                Err(_) if shell.airborne_steps() < flying => {}
+                Err(why) => return Err(fault(why)),
+            }
+        }
+        Ok(())
+    }
+
     fn live(&self) -> engine::live::Live {
         self.live.clone()
     }

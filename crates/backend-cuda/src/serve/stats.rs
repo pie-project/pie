@@ -657,6 +657,11 @@ impl Shell {
             .copy_tier_slots(self.device.stream(), swap, shape, from, to, pairs)
     }
 
+    /// Waits until everything enqueued so far has run, on every stream.
+    pub fn synchronize(&self) -> crate::Result<()> {
+        self.device.synchronize()
+    }
+
     /// Waits, on the host, until every move between the device and the host
     /// tier enqueued so far has landed.
     pub fn settle_moves(&mut self) -> crate::Result<()> {

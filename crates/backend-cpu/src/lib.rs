@@ -1972,7 +1972,10 @@ impl CpuBackend {
                 }
                 // No weight cache of its own: nothing lent.
                 ShardMutation::CapWeightLoan(_) => ApplyResult::U64(0),
-                ShardMutation::BackMore { .. } | ShardMutation::TickBudget => ApplyResult::Unit,
+                // (every fire has run as its submit returns)
+                ShardMutation::BackMore { .. }
+                | ShardMutation::TickBudget
+                | ShardMutation::AwaitDevice => ApplyResult::Unit,
                 ShardMutation::UpdateBudget {
                     device_bytes,
                     yield_ratio,

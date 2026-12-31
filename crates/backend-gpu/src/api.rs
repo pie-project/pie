@@ -1595,6 +1595,22 @@ where
         self.submit_with_frame_id(None, frame)
     }
 
+    fn await_device(&mut self) -> EngineResult<()> {
+        let Some(shell) = self.shell.as_mut() else {
+            return Ok(());
+        };
+        // A step harvested lost is told so and out of flight: on to the rest.
+        loop {
+            let flying = shell.inflight.len();
+            match shell.drain() {
+                Ok(()) => break,
+                Err(_) if shell.inflight.len() < flying => {}
+                Err(why) => return Err(fault(why)),
+            }
+        }
+        self.programs.quiesce().map_err(refusal)
+    }
+
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
         let Some((id, _)) = self.pending.as_ref() else {
             return Err(Error::Invalid(format!(

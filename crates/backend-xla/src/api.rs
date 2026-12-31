@@ -448,7 +448,10 @@ impl Xla {
                     refused = Some(error);
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.latches = latches;
+                    return Err(error);
+                }
             };
             // The submitter's hold: the step is done once its passes land.
             latch.release(Ok(()));
@@ -821,6 +824,15 @@ impl Engine for Xla {
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
         self.submit_with_frame_id(None, frame)
+    }
+
+    fn await_device(&mut self) -> EngineResult<()> {
+        self.programs.settle();
+        for latch in self.latches.drain(..) {
+            // (a fault it ends by is told with it)
+            let _ = latch.wait();
+        }
+        Ok(())
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {

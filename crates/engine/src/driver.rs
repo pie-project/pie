@@ -126,6 +126,11 @@ pub trait DeviceDriver: Send {
         Ok(())
     }
 
+    /// [`crate::Engine::await_device`].
+    fn await_device(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn publish_landed(&mut self) -> Result<()> {
         Ok(())
     }
@@ -343,6 +348,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
         (**self).settle_frame(ticket)
+    }
+    fn await_device(&mut self) -> Result<()> {
+        (**self).await_device()
     }
     fn publish_landed(&mut self) -> Result<()> {
         (**self).publish_landed()
@@ -598,6 +606,9 @@ macro_rules! impl_device_driver_for_engine {
             }
             fn settle_frame(&mut self, ticket: &mut $crate::fire::FrameTicket) -> $crate::Result<()> {
                 $crate::Engine::settle_frame(self, ticket)
+            }
+            fn await_device(&mut self) -> $crate::Result<()> {
+                $crate::Engine::await_device(self)
             }
             fn publish_landed(&mut self) -> $crate::Result<()> {
                 if let Some(c) = $crate::Engine::completion(self) {

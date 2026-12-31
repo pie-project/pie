@@ -784,6 +784,9 @@ pub enum ShardMutation {
     /// `ApplyResult::U64`. The ranks of one tensor-parallel stage fire in
     /// lockstep, so the group cuts each to the least of them.
     CapWeightLoan(Option<u64>),
+    /// Waits until the device is done with every fire posted before
+    /// ([`crate::Engine::await_device`]).
+    AwaitDevice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

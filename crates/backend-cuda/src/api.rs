@@ -1217,6 +1217,10 @@ impl Engine for Cuda {
         Ok(())
     }
 
+    fn await_device(&mut self) -> EngineResult<()> {
+        (self.shell.as_ref()).map_or(Ok(()), |shell| shell.synchronize().map_err(fault))
+    }
+
     fn completion(&mut self) -> Option<&mut dyn Completion> {
         Some(self)
     }

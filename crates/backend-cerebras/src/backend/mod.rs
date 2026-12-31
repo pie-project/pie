@@ -622,6 +622,12 @@ impl Engine for CerebrasEngine {
         Ok(())
     }
 
+    /// The posted steps run, and are told, on this thread.
+    fn await_device(&mut self) -> EngineResult<()> {
+        self.drain();
+        Ok(())
+    }
+
     /// Every load: a synchronous one still tells the sink, inside
     /// `submit`, of each step whose lanes faulted ([`Completion::asynchronous`]).
     fn completion(&mut self) -> Option<&mut dyn Completion> {

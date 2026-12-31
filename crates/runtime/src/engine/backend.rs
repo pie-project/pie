@@ -362,6 +362,9 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         fn settle_frame(&mut self, t: &mut ::engine::fire::FrameTicket) -> ::engine::Result<()> {
             self.inner.settle_frame(t)
         }
+        fn await_device(&mut self) -> ::engine::Result<()> {
+            self.inner.await_device()
+        }
         fn publish_landed(&mut self) -> ::engine::Result<()> {
             if let Some(c) = self.inner.completion() {
                 c.publish_landed()

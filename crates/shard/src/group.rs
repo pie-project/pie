@@ -1833,6 +1833,11 @@ impl ShardGroup {
             })
         }
     }
+    /// Waits until every shard's device is done with what it was sent
+    /// ([`engine::Engine::await_device`]).
+    pub fn await_device(&self) -> Result<()> {
+        self.apply_all(ShardMutation::AwaitDevice)
+    }
     pub fn update_budget(&self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
         self.apply_all(ShardMutation::UpdateBudget {
             device_bytes,

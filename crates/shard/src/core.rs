@@ -743,6 +743,15 @@ impl<D: DeviceDriver> ShardCore<D> {
             (0..frame.steps.len()).for_each(|step| losses.given(step_of(id, step)));
         }
         let submitted = self.driver.submit(id, frame);
+        // Refused, it may have sent the device what its answer names none
+        // of, and all of it goes back with that answer. Seldom: a shortage
+        // of room is met at the flush, before the engine is asked.
+        let refused = (submitted.as_ref()).is_ok_and(|ticket| !ticket.refused.is_empty());
+        if (submitted.is_err() || refused)
+            && let Err(why) = self.driver.await_device()
+        {
+            tracing::error!(frame = id.0, %why, "a refused frame's sent part was not waited for");
+        }
         match &submitted {
             Ok(ticket) => self.never_ran(id, ticket.steps.len()..frame.steps.len()),
             Err(error) => self.failed(id, frame.steps.len(), error),
@@ -1091,6 +1100,10 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
             ShardMutation::BackMore { chunks } => {
                 self.run_vm(|vm, d, evs| vm.back_more(d, chunks, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::AwaitDevice => {
+                self.driver.await_device()?;
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::TickBudget => {
@@ -1916,6 +1929,106 @@ mod tests {
                 assert!(got.is_empty(), "a lone shard has no peers to fail: {got:?}");
             }
         }
+    }
+
+    /// A frame that fails, or stops at lanes a step refuses, is answered once
+    /// the device is done with what it sent: its caller gives back what that
+    /// reads and writes. It is the device that is waited for, not the
+    /// landing, which here only this thread tells, once it has the answer.
+    /// A frame that fires whole is not waited for.
+    #[test]
+    fn a_refused_frame_is_answered_once_the_device_is_done_with_it() {
+        type Answer = fn(FrameId) -> Result<FrameTicket>;
+        /// Sends a step with each submit: its device is done a while after,
+        /// and its landing told at the next publish, on the caller's thread.
+        struct Sending {
+            answer: Answer,
+            device: Option<std::thread::JoinHandle<()>>,
+            sink: Option<engine::CompletionSink>,
+            untold: Vec<StepDone>,
+            busy: Arc<AtomicU32>,
+        }
+        impl DeviceDriver for Sending {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn on_complete(&mut self, sink: engine::CompletionSink) {
+                self.sink = Some(sink);
+            }
+            fn submit(&mut self, id: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                let busy = Arc::clone(&self.busy);
+                busy.store(1, Ordering::Release);
+                self.device = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    busy.store(0, Ordering::Release);
+                }));
+                self.untold.push(step_of(id, 0));
+                (self.answer)(id)
+            }
+            fn await_device(&mut self) -> Result<()> {
+                if let Some(device) = self.device.take() {
+                    device.join().expect("the device");
+                }
+                Ok(())
+            }
+            fn publish_landed(&mut self) -> Result<()> {
+                for at in self.untold.drain(..) {
+                    self.sink.as_ref().expect("a sink")(at, StepOutcome::committed());
+                }
+                Ok(())
+            }
+        }
+        // Whether the device was still at it when the answer came, and the
+        // landings told before the answer and after.
+        let fires = |answer: Answer| {
+            let busy = Arc::new(AtomicU32::new(0));
+            let mut core = ShardCore::new(Sending {
+                answer,
+                device: None,
+                sink: None,
+                untold: Vec::new(),
+                busy: Arc::clone(&busy),
+            });
+            core.install_sinks();
+            // (in flight past its submit, as an engine that tells landings)
+            core.asynchronous = true;
+            let frame = FrameSubmission {
+                steps: vec![engine::Step::default(); 2],
+                cleared: engine::fire::TOP_RUNG,
+            };
+            let _ = Backend::fire_local(&mut core, FrameId(1), &frame, false);
+            let still = busy.load(Ordering::Acquire) == 1;
+            let before = drained(&core);
+            core.driver.publish_landed().expect("told");
+            (still, before, drained(&core))
+        };
+        fn drained<D: DeviceDriver>(core: &ShardCore<D>) -> usize {
+            (core.events.lock().unwrap().drain(..))
+                .filter(|event| matches!(event, ShardEvent::StepSettled { .. }))
+                .count()
+        }
+        // Its second step failed, the first on the device; its second step's
+        // lanes were refused once a piece of it had gone.
+        let failed: Answer = |_| Err(Error::Invalid("step 1".into()));
+        let refused: Answer = |id| {
+            let steps = vec![engine::FireTicket::default()];
+            Ok(FrameTicket::of(id, steps, Some(Error::lane(0, "no room"))))
+        };
+        for answer in [failed, refused] {
+            assert_eq!(fires(answer), (false, 0, 1), "answered with it at work");
+        }
+        let whole: Answer = |id| {
+            let steps = vec![engine::FireTicket::default(); 2];
+            Ok(FrameTicket::of(id, steps, None))
+        };
+        assert_eq!(
+            fires(whole),
+            (true, 0, 1),
+            "a frame that fired is not waited for"
+        );
     }
 
     /// A device that lost several rounds of steps is asked whether it stands
