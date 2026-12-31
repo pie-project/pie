@@ -1,4 +1,4 @@
-// `@pie-project/server`: what `pie serve` boots, inside a Node process.
+// `@pie-project/server`: what `pie-server` boots, inside a Node process.
 //
 //   import { Server } from '@pie-project/server';
 //   const server = await Server.start({ model: './qwen35-0.8b.zt', config: { model: { arch: 'qwen35.poem', args: { size: 'd0p8b' } } } });
@@ -172,7 +172,7 @@ export class Server {
 
   /**
    * Boot the engine. `{ model, config }` names the `.zt` artifact served
-   * (`[model] weights`) and gives the rest of `pie serve`'s config as an
+   * (`[model] weights`) and gives the rest of `pie-server`'s config as an
    * object, its architecture in `config.model` (`arch`, `args`); a bare
    * config — TOML text, or an object of the file's shape — is accepted as
    * well. Resolves once the engine is serving,

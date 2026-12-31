@@ -7,6 +7,7 @@ use backend_cuda::{Boot, Graphs, Lane, Recording, Seated, Shell};
 use engine::fire::Readout;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -81,6 +82,8 @@ fn fire(
         .map(|&(slot, pages, tokens, held)| Seated {
             pages,
             held: Some(held),
+            // (the lanes past the first share a page, as one set's)
+            set: u64::from(slot.min(1)),
             ..Seated::of(Lane {
                 slot,
                 word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
@@ -123,11 +126,7 @@ fn a_padded_row_writes_nothing() {
         &[(1, &other, &a, 0), (2, &other, &b, 1), (3, &other, &c, 2)],
     );
     let got = fire(&mut shell, &trace, &[(0, &prompt_pages, &step, PROMPT)]);
-    let off = got[0]
-        .iter()
-        .zip(&want[0])
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
+    let off = testing::worst(&got[0], &want[0]);
     assert!(
         off <= 1e-5,
         "a padded row of the three-lane fire wrote into the prompt's pages ({off} away)"

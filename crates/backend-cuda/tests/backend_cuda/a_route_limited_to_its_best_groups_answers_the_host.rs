@@ -11,6 +11,7 @@ use backend_cuda::{Boot, Knobs, Lane, Shell};
 use poem::star::{Program, Source};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{Linear, Operation, Trace};
 
 const CEILING: u32 = 256;
@@ -37,7 +38,7 @@ def forward(s, inputs):
     rule = routing.sigmoid(renormalize = True, scaling = 2.5)
     routes, weights = ops.linear.moe_route(logits, 16, 4, rule, groups = {groups})
     x = ops.linear.weighted_sum(ops.linear.indexed_matmul(x, s.bank, routes, 4), weights)
-    x = ops.gather.rows(x, inputs.readout_rows())
+    x = x.read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():
@@ -185,9 +186,7 @@ fn a_route_limited_to_its_best_groups_answers_the_host() {
         assert!((d - h).abs() <= 0.016 * spread, "logit {i}: {d} vs {h}");
     }
     let (_, unlimited) = answers("None");
-    let apart = (host.iter().zip(&unlimited))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let apart = testing::worst(&host, &unlimited);
     assert!(
         apart > 0.1 * spread,
         "the limit changes the pick: {apart} of {spread}"

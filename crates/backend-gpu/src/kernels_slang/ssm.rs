@@ -10,9 +10,11 @@ use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::{Segments, Tensor, words_of};
 
 pub mod conv1d;
+pub mod dyn_conv;
 pub mod gdn_prep;
 pub mod gdn_recurrent;
 pub mod kda;
+pub mod mamba2;
 
 /// A recurrent state pool: the bank of slots and the slots of each row.
 /// `bank` carries the row's geometry (its width is one record's elements);
@@ -176,11 +178,11 @@ pub struct Carry {
 pub const CARRY_HEADER: u32 = 5;
 
 /// Where a buffered plane lies in an rs page: the word it starts at, and
-/// the words a token's row of it takes.
+/// the 16-bit values a token's row of it takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CarryPlane {
     pub at: u32,
-    pub row: u32,
+    pub halves: u32,
 }
 
 impl Carry {
@@ -194,8 +196,15 @@ impl Carry {
 }
 
 impl CarryPlane {
-    pub(crate) fn args(&self) -> [ArgValue; 2] {
-        [self.at.arg(), self.row.arg()]
+    /// The plane as a kernel that reads its rows in whole words takes it.
+    pub(crate) fn args(&self, op: &'static str) -> Result<[ArgValue; 2], Error> {
+        if !self.halves.is_multiple_of(2) {
+            return Err(refuse(
+                op,
+                format!("a buffered row of {} halves is no whole words", self.halves),
+            ));
+        }
+        Ok([self.at.arg(), (self.halves / 2).arg()])
     }
 }
 
@@ -306,7 +315,7 @@ pub struct Csr {
 impl Csr {
     /// The lanes the CSR spans, at least one, refused where its boundaries
     /// pass the table or are not i32.
-    fn lanes(&self, op: &'static str) -> Result<u32, Error> {
+    pub(crate) fn lanes(&self, op: &'static str) -> Result<u32, Error> {
         let lanes = csr_lanes(
             op,
             "window",

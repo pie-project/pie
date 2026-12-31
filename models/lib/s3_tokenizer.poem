@@ -1,0 +1,68 @@
+# S3Tokenizer V2, a clip's log-mel to speech codes, 25 a second: two strided
+# convolutions, a transformer whose every row reads every other beside a
+# convolution of its values (FSMN), and a finite scalar quantizer of eight
+# digits of three. Its dimensions `c`: `mels`, `hidden`, `heads`, `layers`,
+# `taps`, `eps` and `seconds`.
+#
+# Two readings: `clip.mel` over the log-mel's frames, and `clip.codes` over
+# what it leaves, a row a code.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+# The digits of a code.
+DIGITS = 8
+
+def memory_layer(c):
+    hd = c.hidden // c.heads
+    s = struct(
+        attn_norm = layernorm(c.hidden, eps = c.eps),
+        q = linear(c.hidden, c.hidden, bias = True),
+        k = linear(c.hidden, c.hidden),
+        v = linear(c.hidden, c.hidden, bias = True),
+        o = linear(c.hidden, c.hidden, bias = True),
+        memory = conv3d(1, c.hidden, c.taps),
+        mlp_norm = layernorm(c.hidden, eps = c.eps),
+        fc1 = linear(c.hidden, 4 * c.hidden, bias = True),
+        fc2 = linear(4 * c.hidden, c.hidden, bias = True),
+    )
+    along = conv([c.taps, 1, 1], [1, 1, 1], [c.taps // 2, 0, 0], depthwise = True)
+
+    def forward(s, y, grid, at):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        held = residual_add(s.memory(v, grid, along)[0], v)
+        q, k = ops.elemwise.rope(q, at, hd, 10000.0, rotary.full(), k = k)
+        o = ops.attention(q, k, v, hd, f32(1.0 / f32(sqrt(hd))), grid = grid)
+        y = residual_add(residual_add(s.o(o), held), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False)), y)
+
+    return module(s, forward)
+
+def s3_tokenizer(c):
+    """The tokenizer of dimensions `c`."""
+    s = struct(
+        conv1 = conv3d(c.mels, c.hidden, 3, bias = dtype.f32),
+        conv2 = conv3d(c.hidden, c.hidden, 3, bias = dtype.f32),
+        layers = [memory_layer(c) for _ in range(c.layers)],
+        down = linear(c.hidden, DIGITS, bias = True),
+    )
+
+    def forward(s, mel, rows):
+        halved = conv([3, 1, 1], [2, 1, 1], [1, 0, 0])
+        # (an input is one width under a name: a family may hold a `mel`)
+        x, grid = s.conv1(mel.input("log_mel", "voxel", c.mels, dtype.f32, rows = most([100 * c.seconds, 1, 1])).cast(), mel.grid(), halved)
+        x, grid = s.conv2(ops.elemwise.gelu(x, False), grid, halved)
+        output("features", ops.elemwise.gelu(x, False).cast(dtype.f32), grid = grid)
+
+        grid = rows.grid()
+        x = rows.input("features", "voxel", c.hidden, rows = most([25 * c.seconds, 1, 1]))
+        at = rows.input("at", "voxel", 1, dtype.i32)
+        for layer in s.layers:
+            x = layer(x, grid, at)
+        # Each digit -1, 0 or 1, the first the least.
+        digits = (s.down(x).cast(dtype.f32).tanh() * 0.9990000128746033 + 0.5).floor() + 1.0
+        place = (iota_like(digits, DIGITS) * 1.0986122886681098).exp()
+        output("codes", (digits * (place + 0.5).floor()).sum_row(), grid = grid)
+
+    return module(s, forward)

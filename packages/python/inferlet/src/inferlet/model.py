@@ -20,6 +20,7 @@ import json
 from dataclasses import dataclass, field
 from enum import Enum
 
+from wit_world.imports import forward as _forward
 from wit_world.imports import model as _model
 
 InputAxis = _model.InputAxis
@@ -145,6 +146,18 @@ def rs_state_size() -> int:
 # -- lanes and what a model publishes -----------------------------------------
 
 
+def adapters() -> list[str]:
+    """The adapters served beside the model, by the names `adapter` takes."""
+    return _model.adapters()
+
+
+def adapter(name: str | None) -> None:
+    """Compute every working set made from here on, and every pass binding
+    none, with the served adapter ``name``; with ``None``, by the model
+    alone. Raises where none of the name is served."""
+    _forward.adapter(name)
+
+
 def switches() -> list[SwitchDecl]:
     """Every switch the bound model declares; each value list's first is its default."""
     return _model.switches()
@@ -246,3 +259,9 @@ def max_pass_rows() -> int:
 def max_pass_clips() -> int:
     """The voxel clips one fire binds; 0 for no bound."""
     return _model.max_pass_clips()
+
+
+def max_pass_voxels(switches: list[tuple[str, str]]) -> int:
+    """The voxel rows one pass of lanes of these ``(name, value)`` switches
+    binds, across all its clips; 0 for a lane that reads none."""
+    return _model.max_pass_voxels(list(switches))

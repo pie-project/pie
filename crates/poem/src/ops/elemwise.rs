@@ -65,8 +65,14 @@ pub fn rope(
         Turn::Full { .. } => (head_dim / 2, head_dim / 2),
         Turn::Partial { rotary_dim, span } => (rotary_dim / 2, span),
         Turn::Mrope {
-            form, rotary_dim, ..
+            form,
+            rotary_dim,
+            sections,
         } => {
+            assert!(
+                form != MropeForm::Blocked || 2 * sections.iter().sum::<u32>() == rotary_dim,
+                "a blocked turn's sections {sections:?} tile the pairs of its {rotary_dim} columns"
+            );
             assert!(
                 scaling.is_none() || form == MropeForm::Interleaved,
                 "a {form:?} M-RoPE turns a still's grid, which no rope scaling stretches"
@@ -175,6 +181,17 @@ pub fn sqrt(x: &Value) -> Value {
     unary(x, poem_ir::UnaryOp::Sqrt)
 }
 
+/// Why a row `n` wide and one `w` wide do not meet, and the word that says
+/// how they would.
+fn apart(n: &u64, w: &u64, op: poem_ir::BinaryOp, word: &str) -> String {
+    let said = if *n > 0 && w.is_multiple_of(*n) {
+        format!(": say how it is read, `{word}({})`", w / n)
+    } else {
+        String::new()
+    };
+    format!("cannot broadcast widths {n} and {w} for {op:?}{said}")
+}
+
 fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
     if let Some(mut ty) = voxel_meet(x, y) {
         if op.is_cmp()
@@ -213,17 +230,20 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
         assert_eq!(dx, dy, "a {op:?}'s non-f32 operands share a dtype");
         *dx
     };
+    // (a fusion pattern's widths stand for any, and are read as its ops are)
+    let loose = r.is_pattern();
+    let divides = |n: &u64, w: &u64| *n > 0 && w.is_multiple_of(*n);
     let shape = match (sx.as_slice(), sy.as_slice()) {
         // Exact match
         (a, b) if a == b => a.to_vec(),
-        // [rows, W] with [rows, G] (G == 1 or W % G == 0)
+        // [rows, W] with [rows, W] or [rows, 1]
         ([rx, Dim::Const(wx)], [ry, Dim::Const(wy)]) if rx == ry => {
-            if *wx == *wy || *wy == 1 || (*wy > 0 && wx % wy == 0) {
+            if *wx == *wy || *wy == 1 || (loose && divides(wy, wx)) {
                 vec![*rx, Dim::Const(*wx)]
-            } else if *wx == 1 || (*wx > 0 && wy % wx == 0) {
+            } else if *wx == 1 || (loose && divides(wx, wy)) {
                 vec![*rx, Dim::Const(*wy)]
             } else {
-                panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
+                panic!("{}", apart(wx.min(wy), wx.max(wy), op, "spread"));
             }
         }
         // MoE routed rows `[TokensTimes(k), W]` scaled by route weights `[Tokens, k]`.
@@ -232,16 +252,19 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
         {
             vec![Dim::TokensTimes(*k), Dim::Const(*wx)]
         }
-        // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
+        // Token rows beside the rows read out, where they are the same rows:
+        // the first operand's are kept.
         (
             [rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)],
             [Dim::Tokens | Dim::Readouts, Dim::Const(wy)],
-        ) if wx == wy => {
+        ) if wx == wy && super::rows::read_whole(x, y) => {
             vec![*rx, Dim::Const(*wx)]
         }
-        // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
+        // [rows, W] with [rows]
         ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)])
-            if rx == ry || matches!((rx, ry), (Dim::Readouts, Dim::Tokens)) =>
+            if rx == ry
+                || (matches!((rx, ry), (Dim::Readouts, Dim::Tokens))
+                    && super::rows::read_whole(x, y)) =>
         {
             vec![*rx, Dim::Const(*wx)]
         }
@@ -250,15 +273,25 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
             vec![*rx, Dim::Const(*wy)]
         }
         ([rx, Dim::Const(wx)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(wx)])
-            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+            if *wy == *wx || *wy == 1 || divides(wy, wx) =>
         {
+            assert!(
+                *wy == *wx || *wy == 1 || loose,
+                "{}",
+                apart(wy, wx, op, "tiled")
+            );
             vec![*rx, Dim::Const(*wx)]
         }
         // [rows, W] with [1, W] or [1, 1] or [G, D] (G * D == W) weight row
         ([rx, Dim::Const(wx)], [Dim::Const(1), Dim::Const(wy)])
         | ([Dim::Const(1), Dim::Const(wy)], [rx, Dim::Const(wx)])
-            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+            if *wy == *wx || *wy == 1 || divides(wy, wx) =>
         {
+            assert!(
+                *wy == *wx || *wy == 1 || loose,
+                "{}",
+                apart(wy, wx, op, "tiled")
+            );
             vec![*rx, Dim::Const(*wx)]
         }
         ([rx, Dim::Const(wx)], [Dim::Const(g), Dim::Const(d)])
@@ -278,7 +311,30 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
     Ty::Tensor { shape, dtype }
 }
 
+/// Refuses a row read wider than it is (`spread`, `tiled`) but beside one of
+/// `operands` that is as wide: what lands is as wide as the widest of them is
+/// computed, not as one is said to be read.
+fn read_beside(operands: &[&Value]) {
+    // (a token's one number, `[rows]`, is one column)
+    let columns = |v: &Value| match v.ty() {
+        Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(_))) => v.width(),
+        _ => 1,
+    };
+    for wide in operands.iter().filter(|v| v.widened_from().is_some()) {
+        let as_it_is = |v: &&Value| v.widened_from().is_none() && columns(v) == columns(wide);
+        assert!(
+            operands.iter().copied().any(|v| as_it_is(&v)),
+            "a row read as {} columns, by `spread` or `tiled`, lies beside none of {}: {:?}",
+            columns(wide),
+            columns(wide),
+            operands.iter().map(|v| columns(v)).collect::<Vec<_>>()
+        );
+    }
+}
+
 fn binary(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Value {
+    let (x, y) = &super::rows::beside(x, y);
+    read_beside(&[x, y]);
     let r = x.rec();
     let z = r.fresh(broadcast_ty(x, y, op));
     r.push(
@@ -324,24 +380,31 @@ pub fn mul(x: &Value, y: &Value) -> Value {
 /// per-request adapter bank (`Def::Bank`), lowered as `Gather::Rows` indexed
 /// by the trace's implicit `RuntimeInput::AdapterRoutes` followed by `Mul`.
 pub fn adapter_scale(x: &Value, bank: &AdapterWeight) -> Value {
+    // (a page an expert holds its one row)
+    let (width, paged) = match bank.shape[..] {
+        [width] => (width, false),
+        [_, 1, width] => (width, true),
+        _ => panic!(
+            "`{}` is {:?}; `ops.elemwise.mul` reads a 1D `[dim]` adapter scale bank",
+            bank.name, bank.shape,
+        ),
+    };
     assert_eq!(
-        bank.shape.len(),
-        1,
-        "`{}` is {:?}; `ops.elemwise.mul` reads a 1D `[dim]` adapter scale bank",
-        bank.name,
-        bank.shape,
-    );
-    assert_eq!(
-        bank.shape[0],
+        width,
         x.width(),
-        "`{}` scales {}-wide rows and the input is {}-wide",
+        "`{}` scales {width}-wide rows and the input is {}-wide",
         bank.name,
-        bank.shape[0],
         x.width(),
     );
     let r = x.rec();
-    let routes = r.adapter_routes_for(x);
-    let gathered = r.fresh(tensor(x.rows(), bank.shape[0], bank.dtype));
+    let (routes, rows) = if paged {
+        let (pages, top_k) = super::linear::pages_of(bank);
+        let rows = super::linear::routed_rows(pages.rows(), top_k);
+        (pages, rows)
+    } else {
+        (r.adapter_routes_for(x), x.rows())
+    };
+    let gathered = r.fresh(tensor(rows, width, bank.dtype));
     r.push(
         Gather::Rows {
             x: r.adapter_bank(bank),
@@ -502,7 +565,14 @@ pub fn fill_any(like: &Value) -> Value {
 /// `cond != 0 ? when_true : when_false`, element by element (supports broadcasting).
 pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
     let r = when_true.rec();
+    let (when_true, when_false) = &super::rows::beside(when_true, when_false);
+    let (cond, when_true) = &super::rows::beside(cond, when_true);
+    let (cond, when_false) = &super::rows::beside(cond, when_false);
+    read_beside(&[cond, when_true, when_false]);
     let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
+    // (the condition is read beside them as an operand is)
+    broadcast_ty(when_true, cond, poem_ir::BinaryOp::Gt);
+    broadcast_ty(when_false, cond, poem_ir::BinaryOp::Gt);
     let out_ty = match (&ab_ty, cond.ty()) {
         (Ty::Tensor { shape: sab, dtype }, Ty::Tensor { shape: sc, .. }) => {
             let shape = match (sab.as_slice(), sc.as_slice()) {
@@ -703,7 +773,10 @@ pub fn iota(like: &Value, width: u32) -> Value {
 pub fn peer(x: &Value, at: &Value) -> Value {
     let r = x.rec();
     assert!(
-        x.rows() == at.rows() || matches!((x.rows(), at.rows()), (Dim::Tokens, Dim::Readouts)),
+        x.rows() == at.rows()
+            || matches!((x.rows(), at.rows()), (Dim::Tokens, Dim::Readouts))
+            || matches!((x.rows(), at.rows()), (Dim::Readouts, Dim::Tokens))
+                && super::rows::read_whole(x, at),
         "peer rows match: {:?} vs {:?}",
         x.rows(),
         at.rows(),
@@ -716,33 +789,6 @@ pub fn peer(x: &Value, at: &Value) -> Value {
             y: y.id(),
         },
         &[x, at],
-    );
-    y
-}
-
-/// Floor atom: unpack `bits`-wide packed lanes (`1`, `2`, `4`, or `8`) from
-/// each `U8`/`U32` word of `x` into `F32` lanes (sign-extended when `signed`).
-pub fn bit_unpack(x: &Value, bits: u32, signed: bool) -> Value {
-    assert!(
-        matches!(bits, 1 | 2 | 4 | 8),
-        "`elemwise.bit_unpack` supports 1, 2, 4, or 8 bits, got {bits}"
-    );
-    let word_bits: u64 = match x.dtype() {
-        Dtype::U8 => 8,
-        Dtype::U32 => 32,
-        other => panic!("`elemwise.bit_unpack` expects U8 or U32 packed words, got {other:?}"),
-    };
-    let lanes = word_bits / u64::from(bits);
-    let r = x.rec();
-    let y = r.fresh(tensor(x.rows(), x.width() * lanes, Dtype::F32));
-    r.push(
-        Elemwise::BitUnpack {
-            x: x.id(),
-            bits: bits as u8,
-            signed,
-            y: y.id(),
-        },
-        &[x],
     );
     y
 }

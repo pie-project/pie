@@ -79,6 +79,8 @@ pub struct Slots {
     /// The run seat-addressed lanes take: its first chunk and its slots.
     pub seat_chunk: u32,
     pub seat_slots: u32,
+    /// A seat past the run takes the first's again ([`Layout::share_seats`]).
+    pub seats_shared: bool,
 }
 
 impl Slots {
@@ -89,6 +91,7 @@ impl Slots {
             per_chunk: u32::try_from(chunk_bytes / slot_bytes).unwrap_or(u32::MAX),
             seat_chunk: 0,
             seat_slots: 0,
+            seats_shared: false,
         })
     }
 
@@ -100,6 +103,11 @@ impl Slots {
 
     /// The slot ref seat-addressed id `id` stands for.
     pub fn seat_ref(&self, id: u32) -> Result<u32> {
+        let id = if self.seats_shared {
+            id.checked_rem(self.seat_slots).unwrap_or(id)
+        } else {
+            id
+        };
         if id >= self.seat_slots {
             return Err(Fault::Ceiling {
                 what: "seat-addressed slots of a pool shape",
@@ -112,6 +120,36 @@ impl Slots {
 
     fn seat_chunks(&self) -> u32 {
         self.seat_slots.div_ceil(self.per_chunk.max(1))
+    }
+}
+
+/// The layout, of those `laid` for a count of seats, of as many of the
+/// `asked` as the pool's `state` chunks hold beside the `held` weights', else
+/// beside none where not one seat's runs leave them room: the weights are then
+/// streamed. Seats past them share their runs, whose state nobody reads; as
+/// many as fit still have their own, since the load times fires of several
+/// lanes over them, as a serving fire's lie.
+pub fn shared_seats(
+    asked: u32,
+    state: u32,
+    held: u32,
+    laid: impl Fn(u32) -> Result<Layout>,
+) -> Result<Layout> {
+    let within = |state: u32| -> Result<Layout> {
+        let mut layout = laid(asked)?;
+        for seats in (1..asked).rev() {
+            if layout.seats_within(state).is_ok() {
+                break;
+            }
+            layout = laid(seats)?.share_seats();
+        }
+        Ok(layout)
+    };
+    let beside = state.saturating_sub(held);
+    let layout = within(beside)?;
+    match layout.seats_within(beside) {
+        Ok(()) => Ok(layout),
+        Err(_) => within(state),
     }
 }
 
@@ -228,6 +266,7 @@ impl Layout {
                 per_chunk: beside.per_chunk,
                 seat_chunk: 1 + self.seat_chunks(),
                 seat_slots: beside.seat_slots,
+                seats_shared: false,
             });
         }
         self
@@ -299,6 +338,22 @@ impl Layout {
         self.shapes().map(Slots::seat_chunks).sum()
     }
 
+    /// This layout for a load that alone addresses its seats, by fires whose
+    /// state nobody reads: a seat past those laid takes their runs again.
+    #[must_use]
+    pub fn share_seats(mut self) -> Layout {
+        let shapes = [
+            &mut self.list,
+            &mut self.fixed,
+            &mut self.buffer,
+            &mut self.rs,
+        ];
+        for slots in shapes.into_iter().flatten() {
+            slots.seats_shared = true;
+        }
+        self
+    }
+
     /// Refused by name where the seats' runs (past the null chunk) pass the
     /// `state` chunks the pool holds below its activation span: a
     /// seat-addressed fire of the last seat would name a chunk the pool
@@ -324,9 +379,15 @@ impl Layout {
     }
 
     /// The chunks one working set at `pages` kv pages takes beside the null
-    /// chunk: its pages, its record and one a fire writes copy-on-write.
+    /// chunk: its pages, and the `records` slots of its record (and of one a
+    /// fire writes copy-on-write, where it may be shared).
     #[must_use]
-    pub fn least_chunks(chunk_bytes: u64, [list, fixed]: [u64; 2], pieces: u32, pages: u32) -> u32 {
+    pub fn least_chunks(
+        chunk_bytes: u64,
+        [list, fixed]: [u64; 2],
+        records: u32,
+        pages: u32,
+    ) -> u32 {
         let chunks = |slots: u32, bytes: u64| -> u32 {
             if bytes == 0 {
                 return 0;
@@ -334,7 +395,7 @@ impl Layout {
             let per = u32::try_from((chunk_bytes / bytes).max(1)).unwrap_or(u32::MAX);
             slots.div_ceil(per)
         };
-        1 + chunks(pages, list) + chunks(2 * pieces.max(1), fixed)
+        1 + chunks(pages, list) + chunks(records, fixed)
     }
 
     /// The pool as the runtime counts it: one shared chunk space, chunk 0
@@ -437,6 +498,7 @@ impl Layout {
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,
             run_chunks: 0,
+            pass_room: None,
             segments: SegmentFacts {
                 committed: if growth == Growth::Fixed {
                     segments
@@ -484,7 +546,7 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::{BesideRings, Growth, Layout};
+    use super::{BesideRings, Growth, Layout, shared_seats};
     use crate::error::Fault;
 
     /// Qwen3.5-0.8B's layout on a 32 GB card: 2304000-byte chunks, kv pages
@@ -532,6 +594,40 @@ mod tests {
                 Err(Fault::Ceiling { .. })
             ));
         }
+        // Shared, a seat past those laid stands on their runs.
+        let shared = lay(1).share_seats();
+        for shape in shared.shapes().filter(|shape| shape.seat_slots > 0) {
+            let past = shape.seat_ref(2 * shape.seat_slots + 1).unwrap();
+            assert_eq!(past, shape.seat_ref(1).unwrap());
+        }
+    }
+
+    /// Wan 2.1's clip records and the token table it holds, in the chunks a
+    /// card of 32 GB leaves the pool past its span on Vulkan, and on WebGPU:
+    /// as many records as fit alone had runs that pushed the table out.
+    #[test]
+    fn seats_leave_the_held_weights_their_chunks() {
+        let (record, table) = (247, 274);
+        let laid = |seats| {
+            let slot = 4 << 20;
+            Layout::new(4 << 20, 1425, 357, 16, [0, slot], record, seats, 0)
+        };
+        let seats = |state, held| {
+            let layout = shared_seats(4, state, held, laid).unwrap();
+            assert!(layout.seats_within(state).is_ok());
+            // (each past those laid stands on their runs)
+            let fixed = layout.fixed.unwrap();
+            assert!(fixed.seat_ref(4 * record - 1).is_ok());
+            layout.seat_chunks() / record
+        };
+        for (state, alone, beside) in [(1120, 4, 3), (949, 3, 2)] {
+            assert_eq!(seats(state, 0), alone);
+            assert_eq!(seats(state, table), beside);
+            assert!(1 + beside * record + table <= state);
+        }
+        // Room for no seat beside them: as many as without, the weights read
+        // from the file.
+        assert_eq!(seats(1120, 1120 - record), 4);
     }
 
     /// Mistral 7B v0.1 holds windowed kv rows alone: laid as rings and a

@@ -202,8 +202,30 @@ pub async fn yield_now() {
     .await;
 }
 
+thread_local! {
+    /// The tasks that gave up their turn, polled from the next tick on.
+    static NEXT_TICK: RefCell<Vec<Waker>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Wakes `waker` at the next tick, once the page had its turn: what it waits
+/// for may be the page's to bring.
+pub fn wake_next_tick(waker: Waker) {
+    NEXT_TICK.with(|next| next.borrow_mut().push(waker));
+}
+
+/// Whether a task gave up its turn in the tick just run, so that the page is to
+/// have its own before the next.
+#[must_use]
+pub fn gave_up_a_turn() -> bool {
+    NEXT_TICK.with(|next| !next.borrow().is_empty())
+}
+
 pub fn tick(budget: usize) -> Option<Duration> {
     let shared = EXECUTOR.with(|e| Arc::clone(&e.borrow().shared));
+    shared.armed.store(true, Ordering::Release);
+    for waker in NEXT_TICK.with(|next| std::mem::take(&mut *next.borrow_mut())) {
+        waker.wake();
+    }
     let mut polls = 0;
     loop {
         shared.armed.store(true, Ordering::Release);
@@ -251,7 +273,7 @@ pub fn tick(budget: usize) -> Option<Duration> {
             break;
         }
     }
-    let pending = !shared.ready.lock().unwrap().is_empty();
+    let pending = !shared.ready.lock().unwrap().is_empty() || gave_up_a_turn();
     shared.armed.store(false, Ordering::Release);
     if pending {
         return Some(Duration::ZERO);

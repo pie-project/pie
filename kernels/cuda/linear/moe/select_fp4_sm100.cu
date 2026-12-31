@@ -1,4 +1,5 @@
 #include "linear/codec.cuh"
+#include "window.cuh"
 #include "linear/moe_w4.cuh"
 #include "linear/moe/table.cuh"
 #include "linear/quant.cuh"
@@ -434,32 +435,21 @@ __global__ void __launch_bounds__(128, kMinBlocks) moe_select_mxfp4_cvt(
 // same bits, at fewer ALU slots a code (gpt-oss-20b's routed projections at
 // one token on a B200: 18.2 and 10.7 us to 14.5 and 8.6).
 template <class T, int kRows>
-__global__ void moe_matmul_select_mxfp4_cvt(
-    const T* __restrict__ act,
-    const i32* __restrict__ routes,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const T* __restrict__ bias,
-    T* __restrict__ out,
-    int top_k,
-    int act_div,
-    int n,
-    int k,
-    const MoeGroupBases* __restrict__ bases,
-    unsigned int* __restrict__ group_hits,
-    const u32* __restrict__ win,
-    const u64* __restrict__ expert_table)
-{
+__device__ __forceinline__ void moe_matmul_select_mxfp4_cvt_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes,
+    const u8* __restrict__ codes, const u8* __restrict__ scales, const T* __restrict__ bias,
+    T* __restrict__ out, int top_k, int act_div, int n, int k,
+    const MoeGroupBases* __restrict__ bases, unsigned int* __restrict__ group_hits,
+    const u64* __restrict__ expert_table) {
     const int route = blockIdx.x;
 
-    if (win != nullptr && route >= static_cast<int>(win[0]) * top_k) return;
+    if (live.past(route, top_k)) return;
 
-    const int plane_route = win != nullptr ? route + static_cast<int>(win[1]) * top_k : route;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
     if (row0 >= n) return;
-    const int expert = routes[plane_route];
+    const int expert = routes != nullptr ? routes[route] : 0;
 
     moe_note_group(group_hits);
 
@@ -476,7 +466,7 @@ __global__ void moe_matmul_select_mxfp4_cvt(
     const u8* w = expert_plane(codes_at, 1LL * n * (k / 2), expert_table, 3, 0, expert);
     const u8* s = expert_plane(scales_at, 1LL * n * groups_per_row, expert_table, 3, 1, expert);
 
-    const T* x = act + static_cast<long long>(plane_route / act_div) * k;
+    const T* x = act + static_cast<long long>(route / act_div) * k;
 
     int row_of[kRows];
 #pragma unroll
@@ -550,43 +540,43 @@ __global__ void moe_matmul_select_mxfp4_cvt(
             if (row >= n) break;
             float v = acc[r];
             if (b != nullptr) v += Elem<T>::to_f32(b[row]);
-            out[static_cast<long long>(plane_route) * n + row] = Elem<T>::from_f32(v);
+            out[static_cast<long long>(route) * n + row] = Elem<T>::from_f32(v);
         }
     }
+}
+
+template <class T, int kRows>
+__global__ void moe_matmul_select_mxfp4_cvt(
+        const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+        const u8* __restrict__ scales, const T* __restrict__ bias, T* __restrict__ out, int top_k,
+        int act_div, int n, int k, const MoeGroupBases* __restrict__ bases,
+        unsigned int* __restrict__ group_hits, FireWindow win, const u64* __restrict__ expert_table) {
+    windowed<&moe_matmul_select_mxfp4_cvt_rows<T, kRows>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales,
+        bias, by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, bases, group_hits, expert_table);
 }
 
 // `moe_matmul_select_nvfp4` (a decode's few routes an expert, and NVFP4's
 // dense product) with each code word widened by the e2m1 converts, as
 // `moe_matmul_select_mxfp4_cvt` widens MXFP4's: the same bits.
 template <class T, int kRowsT>
-__global__ void moe_matmul_select_nvfp4_cvt(
-    const T* __restrict__ act,
-    const i32* __restrict__ routes,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const float* __restrict__ tensor_scales,
-    T* __restrict__ out,
-    int top_k,
-    int act_div,
-    int n,
-    int k,
-    const MoeGroupBases* __restrict__ bases,
-    unsigned int* __restrict__ group_hits,
-    const u32* __restrict__ win,
-    const u64* __restrict__ expert_table)
-{
+__device__ __forceinline__ void moe_matmul_select_nvfp4_cvt_rows(
+    Live live, const T* __restrict__ act, const i32* __restrict__ routes,
+    const u8* __restrict__ codes, const u8* __restrict__ scales,
+    const float* __restrict__ tensor_scales, T* __restrict__ out, int top_k, int act_div, int n,
+    int k, const MoeGroupBases* __restrict__ bases, unsigned int* __restrict__ group_hits,
+    const u64* __restrict__ expert_table) {
     constexpr int kRows = kRowsT;
     const int route = blockIdx.x;
 
-    if (win != nullptr && route >= static_cast<int>(win[0]) * top_k) return;
+    if (live.past(route, top_k)) return;
 
-    const int plane_route = win != nullptr ? route + static_cast<int>(win[1]) * top_k : route;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
     if (row0 >= n) return;
-    const int expert = routes != nullptr ? routes[plane_route] : 0;
-    T* y = out + static_cast<long long>(plane_route) * n;
+    const int expert = routes != nullptr ? routes[route] : 0;
+    T* y = out + static_cast<long long>(route) * n;
     if (expert < 0) {
         if (lane_id == 0) {
 #pragma unroll
@@ -618,7 +608,7 @@ __global__ void moe_matmul_select_nvfp4_cvt(
         expert_plane(scales_at, 1LL * n * groups, expert_table, 3, 1, expert));
     const float* g = expert_plane(tensor_at, 1LL * n, expert_table, 3, 2, expert);
 
-    const T* x = act + static_cast<long long>(plane_route / act_div) * k;
+    const T* x = act + static_cast<long long>(route / act_div) * k;
     const uint4* x4 = reinterpret_cast<const uint4*>(x);
 
     int row_of[kRows];
@@ -691,6 +681,18 @@ __global__ void moe_matmul_select_nvfp4_cvt(
             y[row] = Elem<T>::from_f32(acc[r] * g[row]);
         }
     }
+}
+
+template <class T, int kRowsT>
+__global__ void moe_matmul_select_nvfp4_cvt(
+        const T* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+        const u8* __restrict__ scales, const float* __restrict__ tensor_scales, T* __restrict__ out,
+        int top_k, int act_div, int n, int k, const MoeGroupBases* __restrict__ bases,
+        unsigned int* __restrict__ group_hits, FireWindow win, const u64* __restrict__ expert_table) {
+    windowed<&moe_matmul_select_nvfp4_cvt_rows<T, kRowsT>>(
+        win, by_rows(act, 1ull * (top_k / act_div) * k), by_rows(routes, top_k), codes, scales,
+        tensor_scales, by_rows(out, 1ull * top_k * n), top_k, act_div, n, k, bases, group_hits,
+        expert_table);
 }
 
 }

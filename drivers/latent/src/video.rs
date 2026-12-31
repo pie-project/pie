@@ -2,18 +2,28 @@
 //! latent is a clip (its meta's `latent` compresses time:
 //! `temporal_compression` frames a latent frame after its `first_frames`).
 //!
-//! The request (JSON): `prompt`; `negative_prompt` (by default the empty
-//! one, under guidance); `frames`, the clip's length, snapped up to the
+//! The request (JSON): `prompt`; `negative_prompt` (by default its
+//! release's own, `sampling.negative_prompt`, else the empty one, under
+//! guidance); `frames`, the clip's length, snapped up to the
 //! latent's frame grid ([`FrameGrid`]: `first_frames`, then whole periods of
 //! `frame_period`, by default `temporal_compression`; by default four latent
 //! frames' worth); `width` and `height`, or `size` (`WIDTHxHEIGHT`), each
 //! rounded down to the latent's grid (by default 832x480), a clip past what
-//! the decode states it makes at once (`decode_frames` latent frames,
-//! `decode_pixels` a side) refused ([`within_decode`]); `fps`, what the
+//! the decode states it makes at once (`decode_frames` latent frames, where
+//! it is not read in chunks; `decode_pixels` a side) refused
+//! ([`within_decode`]); `fps`, what the
 //! clip is played at (by default the latent's `fps`, else 24); `steps` and
-//! `guidance` (by default the model's `sampling`); `seed` (0); and
-//! `response_format`: `mp4` (H.264, the default), `y4m`, or `png`, every
-//! frame a base64 PNG as `/v1/images/generations` replies.
+//! `guidance` (by default the model's `sampling`); `seed` (0);
+//! `first_frame` and `last_frame`, each `{"image_url": ...}` as an edit's
+//! `images` are, the frames the clip starts from and ends on ([`ends`]), a
+//! clip naming no size then taking the first's shape, or the picture its
+//! denoiser reads beside every latent ([`opening`]); `video`
+//! (`{"video_url": ...}`, an mp4, a `y4m` or an animated GIF, as a chat takes one) and `strength`, the clip
+//! it is drawn over and how much of it anew ([`crate::start`]), its size,
+//! length and rate the clip's where the request names none; and
+//! `response_format`: `mp4` (the default: H.264 by the card's encoder, else
+//! AV1 in software), `y4m`, or `png`, every frame a base64 PNG as
+//! `/v1/images/generations` replies.
 //!
 //! The `denoise` reading is fired over every stream it states that binds
 //! inputs, a lane each, the lanes of the prompt (and of its negative, under
@@ -37,27 +47,36 @@
 //! latent frame a pass, its state carried from pass to pass, where its lane
 //! declares state (a causal VAE), else the whole clip in one pass
 //! ([`decode_passes`]), of at least the latent frames the model states
-//! (`latent.decode_frames`), its last frame repeated to them. A decoder
+//! (`latent.decode_frames`), or so many past the clip's own
+//! (`latent.decode_repeats`), its last frame repeated to them. A decoder
 //! that appends rows of its own (`latent.decode_streams`, a stream's name
 //! to its row count) is handed each stream's ids `0..n` in a lane of that
 //! stream, grouped with the clip's ([`decode_streams`]); `pixels` is read
 //! from the clip's lane. A frame wider than one fire of the decode seats
 //! is decoded a tile at a time, every pass of the clip a tile, where the
-//! model's meta states its release's tiling ([`crate::tile`]). A sample
+//! driver's `args` state its release's tiling ([`crate::tile`]). A clip its
+//! release decodes a run of latent frames at a time, frame-wise
+//! (`args.runs`) or in chunks (`args.chunks`),
+//! is decoded in its runs, stitched as the release stitches them. A sample
 //! beside the clip that the meta names the clip's sound (`latent.sound`,
 //! [`SoundDecode`]) is decoded by the reading it names into the clip's
-//! sound track, which an `mp4` reply carries (a `y4m` or `png` reply has
+//! sound track, its tracks (the stream's channels) each a frame's row
+//! ([`by_frame`]), which an `mp4` reply carries (a `y4m` or `png` reply has
 //! no track for it); any other sample beside the clip is denoised and not
 //! decoded.
 
-use compat::{ApiError, images};
+use compat::{ApiError, images, numbers};
 use inferlet::frames::{Encodes, Frames, ImageFormat, Pcm};
+use inferlet::lane::Lane;
 use inferlet::latent::prelude::*;
 use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, MORE_MEMORY, SizeStep, lane, most_below, on, sampler, sampling, tile};
+use crate::{
+    Failed, MORE_MEMORY, SizeStep, ends, lane, most_below, on, opening, sampler, sampling, start,
+    tile,
+};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -65,6 +84,17 @@ pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
 pub const DEFAULT_LATENT_FRAMES: u32 = 4;
 /// What a clip is played at where neither the request nor the model says.
 pub const DEFAULT_FPS: f32 = 24.0;
+
+/// Whether `args` cut the decode of a lane that draws from noise, which reads
+/// its clip whole.
+fn noised_in_parts(vae: &model::LaneDecl, args: &Value) -> bool {
+    let parts = ["decode", "runs", "chunks"];
+    vae.inputs.iter().any(|i| i.name == "noise") && parts.iter().any(|key| args.get(key).is_some())
+}
+
+/// The stream of a request's seed its decoder's noise is drawn by, past those
+/// its samples are ([`sampler`]: one a stream).
+const DECODE_NOISE: u32 = 1 << 16;
 
 /// How the clip is sent back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,23 +118,20 @@ pub struct VideoRequest {
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
     pub seed: u32,
+    /// Whether the request names its `seed`.
+    pub seeded: bool,
     pub reply: Reply,
+    /// The frames it is asked to start from and to end on.
+    pub first_frame: Option<images::Reference>,
+    pub last_frame: Option<images::Reference>,
+    /// The clip it is drawn over, and how much of it anew ([`start`](crate::start)).
+    pub video: Option<images::Reference>,
+    pub strength: Option<f64>,
 }
 
 /// A 400 naming `param` as the request's to fix.
 pub(crate) fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
-}
-
-fn number(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<f32>, ApiError> {
-    match body.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .map(|x| Some(x as f32))
-            .ok_or_else(|| invalid(format!("`{key}` must be a number"), key)),
-    }
 }
 
 fn uint(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<u32>, ApiError> {
@@ -147,7 +174,7 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     if width == 0 || height == 0 {
         return Err(invalid("`width` and `height` must be more than 0", "size"));
     }
-    let fps = number(body, "fps")?;
+    let fps = numbers::read(body, "fps", &(0.0..=numbers::LARGEST))?;
     if fps.is_some_and(|fps| fps <= 0.0) {
         return Err(invalid("`fps` must be more than 0", "fps"));
     }
@@ -162,6 +189,10 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
             ));
         }
     };
+    let frame = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(image) => images::named_picture(image, &format!("`{key}`"), key).map(Some),
+    };
     Ok(VideoRequest {
         prompt,
         negative_prompt: text("negative_prompt")?,
@@ -171,9 +202,17 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
         sized,
         fps,
         steps: uint(body, "steps")?,
-        guidance: number(body, "guidance")?,
+        guidance: numbers::read(body, "guidance", &numbers::GUIDANCE)?,
         seed: uint(body, "seed")?.unwrap_or(0),
+        seeded: images::names_seed(body),
         reply,
+        first_frame: frame("first_frame")?,
+        last_frame: frame("last_frame")?,
+        video: match body.get("video") {
+            None | Some(Value::Null) => None,
+            Some(clip) => Some(images::named_clip(clip, "video_url", "video")?),
+        },
+        strength: images::strength(body)?,
     })
 }
 
@@ -349,7 +388,7 @@ impl FrameGrid {
 /// the grid that are drawn at its length are named first
 /// ([`SizeStep::on_grid`]).
 fn clip_refusal(
-    grid: &FrameGrid,
+    (grid, fps): (&FrameGrid, f32),
     (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
     asked: u32,
     default: bool,
@@ -366,13 +405,13 @@ fn clip_refusal(
     };
     let most = most_below(asked, |k| Ok(refusal(k, latents)?.is_none()))?;
     let largest = match most {
-        Some(_) => None,
-        None => step.largest_in_shape(latents, |at| refusal(0, at))?,
+        Some(_) if !default => None,
+        _ => step.largest_in_shape(latents, |at| refusal(if default { asked } else { 0 }, at))?,
     };
     Ok(Some(too_long(
         grid,
         size,
-        grid.at(asked).0,
+        (grid.at(asked).0, fps),
         default,
         most,
         largest.map(|at| step.named(at)),
@@ -380,40 +419,98 @@ fn clip_refusal(
     )))
 }
 
+/// The periods and the latents (width, height) a clip is drawn at, or its
+/// refusal.
+type Drawn = std::result::Result<(u32, (u32, u32)), ApiError>;
+
+/// The periods and the latents a clip asked `asked` periods long at
+/// `latents` (`size`, in pixels) is drawn at, or its refusal
+/// ([`clip_refusal`]). What a request names is never changed: a clip naming
+/// no length (`least`: the fewest periods it is cut to) is as much of
+/// `asked` as fits at its size; one naming no size (not `sized`) that fits
+/// so at no length is drawn at the largest size in its shape its shortest
+/// (a named length: that) does, as a picture naming none is, but of a model
+/// made for some sizes ([`crate::MadeFor`]), whose size is kept as a named
+/// one's is.
+fn drawn_at(
+    (grid, fps): (&FrameGrid, f32),
+    (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
+    asked: u32,
+    least: Option<u32>,
+    sized: bool,
+    mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Drawn, Failed> {
+    let on_grid = latents.0 % step.grid == 0 && latents.1 % step.grid == 0;
+    let periods = match least {
+        None => asked,
+        Some(least) if !on_grid => least,
+        Some(least) => {
+            most_drawn(asked, least, |k| Ok(refusal(k, latents)?.is_none()))?.unwrap_or(least)
+        }
+    };
+    let at = (step, size, latents);
+    let Some(refused) = clip_refusal((grid, fps), at, periods, least.is_some(), &mut refusal)?
+    else {
+        return Ok(Ok((periods, latents)));
+    };
+    let smaller = match sized || !on_grid {
+        true => None,
+        false => step.largest_in_shape(latents, |at| refusal(periods, at))?,
+    };
+    Ok(smaller.map(|at| (periods, at)).ok_or(refused))
+}
+
+/// The periods a clip naming no length is drawn at: its default's (`asked`)
+/// where that `fits`, else the most that do; `None` where those are fewer
+/// than its `least`.
+fn most_drawn(
+    asked: u32,
+    least: u32,
+    mut fits: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<u32>, Failed> {
+    if fits(asked)? {
+        return Ok(Some(asked));
+    }
+    Ok(most_below(asked, fits)?.filter(|&most| most >= least))
+}
+
 /// The 400 for a clip of `frames` frames at `size` that no fire of this
 /// deployment carries (`refused`, the loop's refusal of it): the most
-/// frames that fit at this size, on `frames`, where `most` periods do
-/// (`default`: the clip a request naming no `frames` gets); else, on
-/// `size`, that no clip of this size fits, and the `largest` size in its
+/// frames that fit at this size, on `frames`, where `most` periods do; else,
+/// on `size`, that no clip of this size fits, and the `largest` size in its
 /// shape the shortest clip fits at, or, where not even the `smallest`
-/// does, that no size would and more memory would.
+/// does, that no size would and more memory would. A clip naming no
+/// `frames` (`default`: `frames` the shortest such a one is cut to) names
+/// both: the `largest` size that length fits at, and what fits at its own.
 fn too_long(
     grid: &FrameGrid,
     (width, height): (u32, u32),
-    frames: u32,
+    (frames, fps): (u32, f32),
     default: bool,
     most: Option<u32>,
     largest: Option<String>,
     (smallest, refused): (String, &ApiError),
 ) -> ApiError {
     let why = refused.message();
-    let shortest = grid.at(0).0;
-    match (most, largest) {
-        (Some(periods), _) => {
-            let fit = grid.at(periods).0;
-            let asked = if default {
-                format!("the clip a request naming no `frames` gets is {frames}")
-            } else {
-                format!("this one is {frames}")
-            };
-            invalid(
-                format!(
-                    "this deployment denoises a clip of at most {fit} frames at {width}x{height}; \
-                     {asked}: ask for at most {fit} `frames`"
-                ),
-                "frames",
-            )
-        }
+    let shortest = if default { frames } else { grid.at(0).0 };
+    let fit = most.map(|periods| grid.at(periods).0);
+    match (fit, largest) {
+        (Some(fit), Some(largest)) => invalid(
+            format!(
+                "a clip naming no `frames` is {frames} frames at least, and this deployment \
+                 draws at most {fit} at {width}x{height} and {fps} `fps`: ask for a `size` of \
+                 at most {largest}, which it draws {frames} frames at, or for at most {fit} \
+                 `frames`"
+            ),
+            "size",
+        ),
+        (Some(fit), None) => invalid(
+            format!(
+                "this deployment draws a clip of at most {fit} frames at {width}x{height} and \
+                 {fps} `fps`; this one is {frames}: ask for at most {fit} `frames`"
+            ),
+            "frames",
+        ),
         (None, Some(largest)) => invalid(
             format!(
                 "no clip of {width}x{height} fits this deployment, not even its shortest, of \
@@ -517,6 +614,18 @@ pub fn within_decode(
     Ok(())
 }
 
+/// The refusal of a clip of `cells` latents, where its denoiser's `latents`
+/// seat fewer a lane (`most`; none: any): judged here with all else that
+/// bounds a clip, so its refusal names the length that is drawn, where the
+/// host's would name voxels.
+fn seat_refusal(most: Option<u32>, cells: u32) -> Option<ApiError> {
+    let most = most.filter(|&most| cells > most)?;
+    Some(invalid(
+        format!("this deployment seats {most} latents a clip; this one is {cells}"),
+        "frames",
+    ))
+}
+
 /// The rate a clip plays at: the request's, else its model's (`fps`),
 /// else [`DEFAULT_FPS`]. A release that plays at stated rates alone
 /// (`latent.fps_rates`) refuses another by name; one stating none takes
@@ -592,10 +701,10 @@ pub fn decode_passes(
 /// How a clip's sound is decoded, as the model's latent states it
 /// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
 /// through the reading `reading` (on that stream), which reads it out as
-/// `hop` rows of `output` a row of it, each `channels` samples, one a
-/// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
-/// them (a causal one's first latent row decodes to fewer samples than
-/// the rest), 0 where the meta states none.
+/// rows of `output`, each `channels` samples, one a channel, at `rate` Hz.
+/// A stream of `tracks` channels (`latent.stream_channels`, by default one)
+/// holds a track's rows after another's: each track's latent row is a
+/// frame's (the decode reads `[rows / tracks, tracks, 1]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -603,8 +712,7 @@ pub struct SoundDecode {
     pub output: String,
     pub rate: u32,
     pub channels: u32,
-    pub hop: u32,
-    pub fewer: u32,
+    pub tracks: u32,
 }
 
 impl SoundDecode {
@@ -625,29 +733,55 @@ impl SoundDecode {
                 .filter(|&n| n > 0)
                 .ok_or_else(|| format!("this model's `latent.sound` states no `{key}` past 0"))
         };
+        let stream = text("stream")?;
+        let tracks = match (meta["latent"].get("stream_channels")).and_then(|c| c.get(&stream)) {
+            None => 1,
+            Some(n) => (n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "this model's `latent.stream_channels` states {n} channels of \
+                         `{stream}`, not a count past 0"
+                    )
+                })?,
+        };
         Ok(Some(Self {
-            stream: text("stream")?,
+            stream,
             reading: text("reading")?,
             output: text("output")?,
             rate: count("rate")?,
             channels: count("channels")?,
-            hop: count("hop")?,
-            fewer: match sound.get("fewer") {
-                None => 0,
-                Some(n) => (n.as_u64())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        format!("this model's `latent.sound` states `fewer` of {n}, not a count")
-                    })?,
-            },
+            tracks,
         }))
     }
 
-    /// The samples a channel its decode of `rows` latent rows reads out.
-    #[must_use]
-    pub fn samples(&self, rows: u32) -> u32 {
-        (rows * self.hop).saturating_sub(self.fewer)
+    /// A track's rows of the stream's `rows`, refused by name where its
+    /// tracks don't share them.
+    pub fn track_rows(&self, rows: u32) -> std::result::Result<u32, String> {
+        if !rows.is_multiple_of(self.tracks) {
+            return Err(format!(
+                "the stream `{}` holds {rows} rows, not {} tracks of as many",
+                self.stream, self.tracks
+            ));
+        }
+        Ok(rows / self.tracks)
     }
+}
+
+/// The row of a stream of `tracks` tracks of `frames` rows each, a
+/// track's after another's, that its row `r` a frame at a time reads:
+/// frame `t`'s row of track `k` (at `r = t · tracks + k`) is row `k ·
+/// frames + t`. Of a row's index, or of a tensor of them.
+pub fn by_frame<T>(r: T, (frames, tracks): (u32, u32)) -> T
+where
+    T: Clone
+        + core::ops::Rem<u32, Output = T>
+        + core::ops::Div<u32, Output = T>
+        + core::ops::Mul<u32, Output = T>
+        + core::ops::Add<T, Output = T>,
+{
+    r.clone() % tracks * frames + r / tracks
 }
 
 /// Where in `streams` the sound `stated` names is sampled, its decode's
@@ -678,68 +812,82 @@ fn sound_stream(
     Ok(at)
 }
 
-/// The sound sample `x` (`rows` rows of `width`) decoded as `sound` states,
-/// its samples read back: a pass on its reading's lane of its stream,
-/// state bound where that lane declares it.
+/// The sound sample `x` (`rows` rows) decoded as `sound` states, its samples
+/// read back: its rows a clip of as many frames, each track's row of a frame
+/// beside the others'.
 async fn decoded_sound(
     pipe: &Pipeline,
     sound: &SoundDecode,
     input: &str,
     x: Channel,
-    (rows, width): (u32, u32),
+    rows: u32,
 ) -> std::result::Result<Pcm, Failed> {
-    let decl = lane(&sound.reading, &sound.stream)?;
-    let pass = ForwardPass::new();
-    on(&pass, 0, &sound.reading, &sound.stream)?;
-    let ws = WorkingSet::new();
-    if decl.state {
-        pass.state(&[&ws], StateGeometry::default())?;
-    }
-    // (a decode of convolutions reads its rows as a clip of as many frames)
-    let voxels = (decl.inputs.iter()).any(|i| i.name == input && i.axis == InputAxis::Voxel);
-    let latent = if voxels {
-        Channel::new([rows, 1, 1, width], dtype::f32)
-    } else {
-        Channel::new([rows, width], dtype::f32)
-    }
-    .queued();
-    pass.input(0, input, &latent)?;
-    pass.prologue(move || {
-        let read = x.read();
-        latent.put(if voxels {
-            reshape(read, [rows, 1, 1, width])
-        } else {
-            reshape(read, [rows, width])
-        });
-    });
-    let out = sound.samples(rows);
-    let wave = Channel::new([out, sound.channels], dtype::f32);
-    let output = sound.output.clone();
-    pass.epilogue(move || {
-        latent.take();
-        wave.put(intrinsics::output_rows(0, &output, out));
-    });
-    pass.submit(pipe)?;
-    let samples: Vec<f32> = wave.take_host().await?;
+    let frames = sound.track_rows(rows)?;
+    let at: Vec<u32> = (0..rows)
+        .map(|r| by_frame(r, (frames, sound.tracks)))
+        .collect();
+    let clip = inferlet::lane::Clip {
+        rows: inferlet::lane::Held::Rows(x, &at),
+        extent: [frames, sound.tracks, 1],
+        made: 0,
+    };
+    let mut samples = Vec::new();
+    Lane::on(&sound.reading, Some(&sound.stream))?
+        .read(input, clip, &sound.output, pipe, |part| {
+            samples.extend(part.values);
+            Ok(())
+        })
+        .await?;
     Ok(Pcm::from_f32(&samples, sound.rate, sound.channels)?)
 }
 
 /// The finished clip: its frames, its sound track where the model decodes
-/// one, and how the request asked them sent.
+/// one, what it is short of where it is drawn smaller than its default, and
+/// how the request asked them sent.
 pub struct Clip {
     pub frames: Frames,
     pub sound: Option<Pcm>,
+    pub smaller: Option<crate::Smaller>,
+    /// The headers it says more of itself in: [`crate::default_negative`],
+    /// [`crate::MadeFor`], `InRuns`.
+    pub said: Vec<(String, String)>,
     pub reply: Reply,
+}
+
+/// The header of a clip decoded in shorter runs than its release's, which
+/// join at more frames: `latents=5 release=17`.
+const DECODED_IN_RUNS: &str = "x-decoded-in-shorter-runs";
+
+/// The latent frames a run of a clip's decode read, and its release's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InRuns {
+    latents: u32,
+    release: u32,
+}
+
+impl InRuns {
+    /// Of a decode whose passes read `latents` latent frames at most, its
+    /// release's `release`: `None` where they read as many.
+    fn of(latents: u32, release: u32) -> Option<InRuns> {
+        (latents < release).then_some(InRuns { latents, release })
+    }
+
+    /// Its header.
+    fn header(self) -> (String, String) {
+        let said = format!("latents={} release={}", self.latents, self.release);
+        (DECODED_IN_RUNS.to_string(), said)
+    }
 }
 
 impl Clip {
     /// The clip as the request asked it encoded, and its content type; the
     /// PNG frames as `/v1/images/generations`' body.
-    pub fn encoded(&self, created: u64) -> Result<(Vec<u8>, &'static str)> {
+    /// `seed`: the one it was drawn at.
+    pub fn encoded(&self, created: u64, seed: u32) -> Result<(Vec<u8>, &'static str)> {
         Ok(match self.reply {
             Reply::Mp4 => (
                 (self.frames)
-                    .encode(ImageFormat::Mp4H264, self.sound.as_ref())?
+                    .encode(ImageFormat::Mp4, self.sound.as_ref())?
                     .bytes(),
                 "video/mp4",
             ),
@@ -762,6 +910,9 @@ impl Clip {
                         created,
                         &pngs,
                         (self.frames.width(), self.frames.height()),
+                        self.smaller.map(|smaller| smaller.logged().field()),
+                        None,
+                        Some(seed),
                         None,
                     )
                     .into_bytes(),
@@ -783,7 +934,8 @@ pub const BESIDE_A_CLIP: (&str, &str) = ("the clip", "latent.stream_rates");
 /// own name with a velocity of its own (`<stream>.velocity`), `rows` (the
 /// rows the model states the stream takes beside `beside`, by the key
 /// `stated_by`, which a stream stating none is refused naming) its rows.
-/// A stream reading neither conditions the samples (`None`). A sample's
+/// A stream reading neither, or a value of its own name beside latents and
+/// no velocity of its own, conditions the samples (`None`). A sample's
 /// velocity is `<stream>.velocity` where the lane reads one out, else
 /// `velocity`.
 pub fn sample_of(
@@ -796,6 +948,14 @@ pub fn sample_of(
 ) -> std::result::Result<Option<Sample>, String> {
     let own = format!("{stream}.velocity");
     let reads_own = outputs.contains(&own.as_str());
+    // (latents it is given beside a value of its own name)
+    if !reads_own
+        && inputs
+            .iter()
+            .any(|(name, ..)| *name == stream && *name != "latents")
+    {
+        return Ok(None);
+    }
     let Some(&(input, axis, width)) =
         inputs
             .iter()
@@ -865,6 +1025,12 @@ fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u
         .and_then(Value::as_u64)
         .and_then(|c| u32::try_from(c).ok())
         .unwrap_or(1);
+    // (a row begun is a row, where the release counts them so)
+    let begun = meta.pointer("/latent/stream_round").and_then(Value::as_str) == Some("up");
+    if begun {
+        let rows = f64::from(frames) / f64::from(fps) * rate;
+        return Some(channels.max(1) * rows.ceil() as u32);
+    }
     Some(stream_rows(rate, channels, frames, fps))
 }
 
@@ -872,8 +1038,8 @@ fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u
 /// encode, by what it answers (`encodes`): a 400 naming `size` where the
 /// size is outside its bounds, with the sizes on the program's grid (`step`
 /// pixels a side) it takes, or that a `y4m` or `png` reply takes any; the
-/// 501 of what this deployment cannot serve where the server has no such
-/// encoder, naming the replies it has.
+/// 501 of what this deployment cannot serve where the server encodes no
+/// `mp4` at all (a browser's), by its own reason.
 #[must_use]
 pub fn encoder_refusal(
     encodes: &Encodes,
@@ -883,12 +1049,7 @@ pub fn encoder_refusal(
     let b = match encodes {
         Encodes::Any => return None,
         Encodes::Within(b) => b,
-        Encodes::Nothing(why) => {
-            return Some(crate::unservable(format!(
-                "this server encodes no `mp4` ({why}): ask for a `response_format` of `y4m` \
-                 or `png`"
-            )));
-        }
+        Encodes::Nothing(why) => return Some(crate::unservable(why.clone())),
     };
     let inside = (b.min_width..=b.max_width).contains(&width)
         && (b.min_height..=b.max_height).contains(&height);
@@ -977,33 +1138,103 @@ pub async fn generate(
         space.first_frames,
         space.temporal_compression,
     );
-    let (frames, lt) = grid.clip(req.frames)?;
+    // A clip naming no length is as long as the one it is drawn over, else its
+    // release's (`sampling.frames`), else the API's default, shortened below
+    // to what this deployment seats.
+    let stated = sampling()?;
+    let meta = inferlet::model::meta_value()?;
+    let reel = start::Reel::asked(req, &meta).await?;
+    let (mut frames, mut lt) = match &reel {
+        None => grid.clip(req.frames.or(stated.frames))?,
+        // (as many whole periods of it as it holds)
+        Some(reel) => {
+            let sent = reel.clip.count();
+            let held = grid.at(sent.saturating_sub(grid.first_frames) / grid.frame_period);
+            let asked = req.frames.map_or(Ok(held), |n| grid.clip(Some(n)))?;
+            if asked.0 > sent {
+                return Err(invalid(
+                    format!(
+                        "the `video` holds {sent} frames; this clip takes {}",
+                        asked.0
+                    ),
+                    "video",
+                )
+                .into());
+            }
+            asked
+        }
+    };
     // One rate the clip plays at, taken once: its `fps` input, its streams'
     // rows and its MP4's all read it.
-    let fps = clip_fps(req.fps, stated_fps()?, &stated_fps_rates()?)?;
+    let sent_fps = (reel.as_ref()).and_then(|r| Some(r.clip.fps() as f32).filter(|fps| *fps > 0.0));
+    let fps = clip_fps(req.fps.or(sent_fps), stated_fps()?, &stated_fps_rates()?)?;
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
-    let stated = sampling()?;
-    let (width, height) = clip_size(req, stated);
+    // One asked to start from a picture, or to end on one, takes that one's
+    // shape ([`ends`]).
+    let canvas = ends::Canvas::stated(&inferlet::model::meta_value()?)?;
+    // One whose denoiser reads the picture it opens on beside every latent
+    // takes it there ([`opening`]).
+    let opening = match opening::Opening::stated(&meta)? {
+        None => None,
+        Some(opening) => {
+            let (first, last) = (req.first_frame.as_ref(), req.last_frame.is_some());
+            let picture = opening.picture(first, last).await?;
+            Some((opening, picture))
+        }
+    };
+    let first = req.first_frame.as_ref().filter(|_| opening.is_none());
+    let sent = ends::Ends::of(
+        [
+            ("first_frame", 0.0, first),
+            ("last_frame", 1.0, req.last_frame.as_ref()),
+        ],
+        canvas,
+    )
+    .await?;
+    let (width, height) = match sent.size(canvas)? {
+        Some(size) if !req.sized => size,
+        _ => match &reel {
+            Some(reel) if !req.sized => {
+                let step = SizeStep::of(&meta, sc)?;
+                let cut = |side: u32| (side / (step.grid * sc)).max(1) * step.grid * sc;
+                (cut(reel.clip.width()), cut(reel.clip.height()))
+            }
+            _ => match &opening {
+                Some((opening, picture)) if !req.sized => {
+                    opening.size(picture, clip_size(req, stated), SizeStep::of(&meta, sc)?)
+                }
+                _ => clip_size(req, stated),
+            },
+        },
+    };
     let mut width = (width / sc).max(1) * sc;
     let mut height = (height / sc).max(1) * sc;
-    within_decode(
-        lt,
-        width,
-        height,
-        stated_count("decode_frames")?,
+    // Tiles by ramps are in the clip's shape, and one too narrow for them is
+    // the request's to fix, whatever its length.
+    let period = grid.frame_period / grid.latent_period.max(1);
+    let ramps = tile::Ramps::stated(&tile::args(), sc, period)?;
+    if let Some(Err(why)) = ramps.map(|ramps| ramps.tile(height / sc, width / sc)) {
+        return Err(invalid(why, "size").into());
+    }
+    // A clip its release decodes in chunks is read so at any length; else
+    // past what its decode makes at once it is refused.
+    let chunks = tile::ClipChunks::stated(&tile::args(), space.temporal_compression)?;
+    let decode_most = (
+        stated_count("decode_frames")?.filter(|_| chunks.is_none()),
         stated_count("decode_pixels")?,
-    )?;
+    );
+    let named = req.frames.is_some();
     let (mut lh, mut lw) = (height / sc, width / sc);
     let mut cells = clip_cells(lt, (lw, lh), (width, height))?;
     // (a size the model's grid does not divide is refused with the sizes
     // beside it that are drawn, by the size check before the loop)
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
     // A size the reply's encoder takes not is the request's to fix, before
-    // any pass: an `mp4`'s by the sizes its encoder answers (and none on a
-    // server with no H.264 encoder), a `y4m` or `png` at any.
+    // any pass: an `mp4`'s by the sizes its encoder answers (the card's
+    // H.264, else the software AV1), a `y4m` or `png` at any.
     let encodes = match req.reply {
-        Reply::Mp4 => inferlet::frames::encode_bounds(ImageFormat::Mp4H264)?,
+        Reply::Mp4 => inferlet::frames::encode_bounds(ImageFormat::Mp4)?,
         Reply::Y4m | Reply::Png => Encodes::Any,
     };
     let unencoded = |(w, h): (u32, u32)| encoder_refusal(&encodes, (w, h), step.sc * step.grid);
@@ -1039,37 +1270,62 @@ pub async fn generate(
     };
     let streams = lay(frames, lt, (lw, lh))?;
     // A stream beside the clip longer than its lane reads is the request's to
-    // fix, before any pass: its rows are the clip's seconds, whatever its size.
-    let sampled =
-        || (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)));
-    if let Some(refused) = samples_rows_refusal("denoise", sampled(), (frames, fps)) {
-        return Err(refused.into());
-    }
-    // So is a sound longer than its decode reads, where the reply carries it.
-    if let Some(stated) = SoundDecode::of(&inferlet::model::meta_value()?)?
-        && req.reply == Reply::Mp4
-    {
-        let decode = lane(&stated.reading, &stated.stream)?;
-        let sound = sampled()
-            .filter(|(name, ..)| *name == stated.stream)
-            .map(|(name, sample, _)| (name, sample, &decode));
-        if let Some(refused) = samples_rows_refusal(&stated.reading, sound, (frames, fps)) {
-            return Err(refused.into());
+    // fix: its rows are the clip's seconds, whatever its size. So is a sound
+    // longer than its decode reads, where the reply carries it. Judged below
+    // with all else that bounds a clip, so that a refusal names the length
+    // every one of them allows.
+    let sound_lane = match SoundDecode::of(&inferlet::model::meta_value()?)? {
+        Some(stated) if req.reply == Reply::Mp4 => {
+            let decode = Lane::on(&stated.reading, Some(&stated.stream))?;
+            Some((stated, decode))
         }
-    }
+        _ => None,
+    };
+    let beside_refusal = |streams: &[sampler::Stream], frames: u32| {
+        let sampled = || {
+            (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)))
+        };
+        samples_rows_refusal("denoise", sampled(), (frames, fps)).or_else(|| {
+            let (stated, decode) = sound_lane.as_ref()?;
+            let (_, sample, _) = sampled().find(|(name, ..)| *name == stated.stream)?;
+            let rows = sample.shape.rows_and_width().0;
+            let clip = [rows / stated.tracks, stated.tracks, 1];
+            let refused = decode.cut(&sample.input, &stated.output, clip, 0).err()?;
+            Some(invalid(
+                refused.trim_start_matches("[never_fits] "),
+                "frames",
+            ))
+        })
+    };
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
+    let release_s = crate::stated_negative(&inferlet::model::meta_value()?)?;
+    let named_negative = req.negative_prompt.as_deref();
+    let negative_said = crate::default_negative(named_negative, release_s.as_deref(), cfg);
     let negative = crate::negative(
-        req.negative_prompt.as_deref(),
+        named_negative,
+        release_s.as_deref(),
         space.guidance,
         guidance,
         cfg,
     )?;
+    let skips = crate::skips::Skips::asked(&inferlet::model::meta_value()?, None, None, cfg)?;
     let mut texts = vec![req.prompt.as_str()];
     if cfg {
         texts.push(negative);
     }
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    let mut put = sent.put(width, height)?;
+    let prompted = |streams: &[sampler::Stream], put: &ends::Put| {
+        sampler::prompted(
+            &pipe,
+            streams,
+            template,
+            &texts,
+            put.seen.as_ref(),
+            &mut None,
+        )
+    };
+    let made = prompted(&streams, &put)?;
     // A stream conditioning on a value nothing here makes is left out.
     let kept = |mut streams: Vec<sampler::Stream>| {
         streams.retain(|stream| {
@@ -1078,9 +1334,28 @@ pub async fn generate(
             !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
         });
         streams.sort_by_key(|s| s.sample.is_some());
+        // (its shape alone, for the passes a refusal is asked of)
+        if let Some((opening, _)) = &opening {
+            for stream in &mut streams {
+                if let Some(Shape::Clip(shape)) = stream.sample.as_ref().map(|s| s.shape) {
+                    let latent = Channel::new(shape, dtype::f32);
+                    stream.given = vec![(opening.input.clone(), latent)];
+                }
+            }
+        }
         streams
     };
     let mut streams = kept(streams);
+    let channels = |streams: &[sampler::Stream]| {
+        (streams.iter())
+            .filter_map(|s| s.sample.as_ref())
+            .find_map(|s| match s.shape {
+                Shape::Clip([.., c]) => Some(c),
+                Shape::Rows(_) => None,
+            })
+            .ok_or("`denoise` reads no `latents` of voxels")
+    };
+    let wide = channels(&streams)?;
     // A clip longer than this deployment denoises at this size is the
     // request's to fix: a 400 naming the most frames it does, found by the
     // check the loop refuses by ([`sampler::refusal`]), its passes built
@@ -1101,8 +1376,13 @@ pub async fn generate(
             guidance,
             by_expert: by_expert.clone(),
             cfg,
+            skips: skips.clone(),
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
+            noised: Vec::new(),
+            from: None,
+            edit: None,
+            stored: Vec::new(),
         };
         for reading in &readings {
             if let Some(refused) = sampler::refusal(&d, reading)? {
@@ -1130,75 +1410,208 @@ pub async fn generate(
     let one_fire = (vae.inputs.iter())
         .find(|i| i.name == "latents")
         .and_then(|i| i.rows.and_then(model::RowCount::most));
-    let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
-    // A VAE without state its release reads frame-wise is read a run of
-    // latent frames at a time ([`tile::ClipTiling`]); one with state is
-    // read a period a pass whatever its release states.
-    // Of the runs it states, the first whose widest run one fire seats, a
-    // tile's latents a latent frame (a frame's where no tile is stated):
-    // the load chooses, not the clip.
-    let stated_runs = tile::ClipTiling::stated(
-        &inferlet::model::meta_value()?,
-        grid.frame_period / grid.latent_period.max(1),
-    )?;
-    let per = tiling.map_or(lh * lw, |t| t.latents());
-    let clip_tiling =
-        tile::ClipTiling::first_seated(&stated_runs, one_fire, per).filter(|_| !vae.state);
+    if ramps.is_some() && vae.state {
+        return Err("the `args` decode each run alone; this model's VAE carries state".into());
+    }
+    let tiling = match ramps {
+        Some(_) => None,
+        None => tile::Tiling::stated(&tile::args(), sc)?,
+    };
+    // A VAE without state its release reads a run at a time is read so:
+    // in chunks ([`tile::ClipChunks`]), by ramps ([`tile::Ramps`]), or
+    // frame-wise ([`tile::ClipTiling`]); one with state is read a period a
+    // pass whatever its release states.
+    let stated_runs = match ramps {
+        Some(_) => None,
+        None => tile::ClipTiling::stated(&tile::args(), period)?,
+    };
+    if chunks.is_some() && stated_runs.is_some() {
+        return Err("the `args` decode a clip both in `chunks` and in `runs`".into());
+    }
+    if noised_in_parts(&vae, &tile::args()) {
+        return Err(
+            "this model's decoder draws a clip from noise in one pass; the `args` cut it".into(),
+        );
+    }
+    let clip_tiling = (chunks.map(tile::ClipRuns::Chunked))
+        .or(ramps.map(tile::ClipRuns::Ramped))
+        .or(stated_runs.map(tile::ClipRuns::Framewise))
+        .filter(|_| !vae.state);
+    let shorter = match stated_runs {
+        Some(_) => tile::ClipTiling::shorter(&tile::args(), period)?,
+        None => None,
+    };
     let least = stated_count("decode_frames")?.unwrap_or(0);
-    let widest_pass = |l: u32, f: u32| match clip_tiling {
-        Some(runs) => (runs.runs(l).iter())
+    // (a decoder that reads the clip's last latent frame so many times more)
+    let repeats = stated_count("decode_repeats")?.unwrap_or(0);
+    let whole = |l: u32, f: u32| decode_passes(vae.state, l, f, grid, least.max(l + repeats));
+    let widest_run = |runs: tile::ClipRuns, l: u32| {
+        (runs.runs(l).iter())
             .map(|&(_, n)| n.max(least))
             .max()
-            .unwrap_or(1),
-        None => (decode_passes(vae.state, l, f, grid, least).iter())
+            .unwrap_or(1)
+    };
+    // The runs a clip of `l` latent frames of `area` latents is read in: its
+    // release's wherever a pass seats one, else the shorter ones stated.
+    let runs_at = |l: u32, area: u32| {
+        tile::seated_runs(clip_tiling, shorter, |runs| {
+            crate::decode_refusal(tiling, one_fire, widest_run(runs, l), area).is_none()
+        })
+    };
+    let widest_pass = |l: u32, f: u32, area: u32| match runs_at(l, area) {
+        Some(runs) => widest_run(runs, l),
+        None => (whole(l, f).iter())
             .map(|&(latent, _)| latent)
             .max()
             .unwrap_or(1),
     };
-    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
-        crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h)
+    // A decoder without state, tiles or runs of its release's is read as its
+    // program allows: whole, or in the pieces that make the same.
+    let decoder = Lane::on("vae.decode", Some(&streams[clip_at].name))?;
+    // (one that draws the clip from noise is handed it whole, each cell its
+    // own and where it stands, so no piece of it is cut)
+    let drawn_from = (vae.inputs.iter())
+        .find(|i| i.name == "noise")
+        .map(|i| i.width);
+    let plain = !vae.state
+        && drawn_from.is_none()
+        && tiling.is_none()
+        && clip_tiling.is_none()
+        && least == 0
+        && repeats == 0
+        && stated_decode_streams()?.is_empty();
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| match plain {
+        false if ramps.is_some() => match ramps?.tile(h, w) {
+            Err(why) => Some(invalid(why, "size")),
+            Ok([h, w]) => crate::tile_refusal(one_fire, widest_pass(l, f, h * w), h * w),
+        },
+        true => (decoder.cut("latents", "pixels", [l, h, w], 0).err())
+            .map(|why| invalid(why.trim_start_matches("[never_fits] "), "size")),
+        // (a run is the release's, which no load shortens: a deployment may)
+        false => match crate::decode_refusal(tiling, one_fire, widest_pass(l, f, w * h), w * h) {
+            Some(why) if stated_runs.is_some() && shorter.is_none() && !vae.state => Some(invalid(
+                format!(
+                    "{}; the driver's `args.runs` states shorter ones",
+                    why.message()
+                ),
+                "size",
+            )),
+            refused => refused,
+        },
     };
-    let asked = grid.periods(lt);
-    let mut check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
-        if let Some(refused) = unseated(grid.at(k), (w, h)) {
+    // The pixels its decode's widest pass makes lie in the deployment's pool
+    // beside the latent, whatever a fire seats: asked here, not found once the
+    // clip is drawn.
+    let unheld = |(f, l): (u32, u32), (w, h): (u32, u32)| {
+        let pixels = if plain {
+            let cut = decoder.cut("latents", "pixels", [l, h, w], 0)?;
+            (cut.pieces.iter())
+                .map(|piece| {
+                    let (t, h, w) = piece.kept.extent;
+                    u64::from(t) * u64::from(h) * u64::from(w)
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            let widest = widest_pass(l, f, w * h);
+            let runs = runs_at(l, w * h).filter(|runs| runs.by_runs(l));
+            let made = match runs {
+                Some(tile::ClipRuns::Chunked(chunks)) => Some(chunks.run_frames()),
+                Some(runs) => (runs.runs(l).iter())
+                    .map(|&(_, n)| grid.run_pass(n, least).1)
+                    .max(),
+                None => (whole(l, f).iter()).map(|&(_, pixel)| pixel).max(),
+            };
+            let tile = tiling
+                .filter(|t| t.always || one_fire.is_some_and(|most| widest * h * w > most))
+                .map(|t| match (runs, one_fire) {
+                    (Some(_), Some(most)) => t.seated(most / widest.max(1), h, w),
+                    _ => t,
+                });
+            let latents = match ramps {
+                Some(ramps) => ramps.tile(h, w)?.iter().product(),
+                None => tile.map_or(h * w, |t| t.latents().min(h * w)),
+            };
+            u64::from(made.unwrap_or(0)) * u64::from(latents) * u64::from(sc) * u64::from(sc)
+        };
+        // (each value an f32; the noise a decoder draws from it reads whole,
+        // in one pass, at the frames it repeats too)
+        let noise = u64::from(drawn_from.unwrap_or(0)) * u64::from(widest_pass(l, f, w * h));
+        let read = u64::from(h) * u64::from(w) * (u64::from(l) * u64::from(wide) + noise) * 4;
+        let held = model::holds_pass(read, pixels * 3 * 4);
+        Ok::<_, Failed>((!held).then(|| {
+            invalid(
+                format!(
+                    "this deployment's memory does not hold the {f} frames of {}x{} its decode \
+                     makes in one pass",
+                    w * sc,
+                    h * sc
+                ),
+                "frames",
+            )
+        }))
+    };
+    let seats = (streams[clip_at].decl.inputs.iter())
+        .find(|i| i.name == "latents")
+        .and_then(|i| i.rows.and_then(model::RowCount::most));
+    let check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+        let (f, l) = grid.at(k);
+        if let Some(refused) = seat_refusal(seats, l.saturating_mul(h).saturating_mul(w)) {
             return Ok(Some(refused));
         }
-        if (k, (w, h)) == (asked, (lw, lh)) {
-            return refused(&streams, cells);
+        if let Err(refused) = within_decode(l, w * sc, h * sc, decode_most.0, decode_most.1) {
+            return Ok(Some(refused));
         }
-        let (f, l) = grid.at(k);
-        refused(&kept(lay(f, l, (w, h))?), l * h * w)
+        let mut at = kept(lay(f, l, (w, h))?);
+        if let Some(refused) = beside_refusal(&at, f) {
+            return Ok(Some(refused));
+        }
+        if let Some(refused) = unseated((f, l), (w, h)) {
+            return Ok(Some(refused));
+        }
+        if let Some(refused) = unheld((f, l), (w, h))? {
+            return Ok(Some(refused));
+        }
+        at.extend(sent.stand_ins((h, w), wide)?);
+        refused(&at, l * h * w)
     };
-    let refusal = clip_refusal(
-        &grid,
-        (step, (width, height), (lw, lh)),
+    let asked = grid.periods(lt);
+    let fewest = match named {
+        true => None,
+        false => Some(grid.periods(grid.clip(stated.least_frames)?.1).min(asked)),
+    };
+    let at = (step, (width, height), (lw, lh));
+    let made_for = crate::MadeFor::of(&inferlet::model::meta_value()?)?;
+    let (drawn, latents) = drawn_at(
+        (&grid, fps),
+        at,
         asked,
-        req.frames.is_none(),
-        &mut check,
-    )?;
-    // A clip naming no size this deployment denoises not at its default is
-    // drawn at the largest size in the default's shape it does at its
-    // length, the size the 400 of a named one names; its frames are never
-    // cut. Where none is, the refusal stays.
-    let smaller = match refusal {
-        Some(_) if !req.sized && lw % step.grid == 0 && lh % step.grid == 0 => step
-            .largest_in_shape((lw, lh), |at| match unencoded((at.0 * sc, at.1 * sc)) {
-                Some(refused) => Ok(Some(refused)),
-                None => check(asked, at),
-            })?,
-        _ => None,
-    };
-    match (refusal, smaller) {
-        (_, Some(at)) => {
-            (lw, lh) = at;
-            (width, height) = (lw * sc, lh * sc);
-            cells = clip_cells(lt, (lw, lh), (width, height))?;
-            sched = SamplingSchedule::of_model(steps, cells).await?;
-            streams = kept(lay(frames, lt, (lw, lh))?);
-        }
-        (Some(refusal), None) => return Err(refusal.into()),
-        (None, None) => {}
+        fewest,
+        // (one made for some sizes gives up frames, never its size)
+        req.sized || made_for.stated(),
+        |k, at| match unencoded((at.0 * sc, at.1 * sc)) {
+            Some(refused) => Ok(Some(refused)),
+            None => check(k, at),
+        },
+    )?
+    .map_err(|refused| made_for.beside(refused))?;
+    let smaller = crate::Smaller::of(
+        (latents.0 * sc, latents.1 * sc),
+        (width, height),
+        Some((grid.at(drawn).0, grid.at(asked).0)),
+    );
+    let shrunk = latents != (lw, lh);
+    if shrunk || drawn < asked {
+        (lw, lh) = latents;
+        (width, height) = (lw * sc, lh * sc);
+        (frames, lt) = grid.at(drawn);
+        cells = clip_cells(lt, (lw, lh), (width, height))?;
+        sched = SamplingSchedule::of_model(steps, cells).await?;
+        streams = kept(lay(frames, lt, (lw, lh))?);
     }
+    let mut said: Vec<_> = (negative_said.into_iter())
+        .chain(made_for.header((width, height)))
+        .collect();
     // The sound the meta states, checked before any denoising: a sample of
     // the stream it names, and its reading's lane of that stream reading
     // out what it names. Decoded only for a reply that carries it (`mp4`).
@@ -1208,6 +1621,29 @@ pub async fn generate(
             Some((stated, at))
         }
         _ => None,
+    };
+    // (the prompt's rows hold the frames as they are put)
+    let made = if shrunk && put.seen.is_some() {
+        put = sent.put(width, height)?;
+        prompted(&streams, &put)?
+    } else {
+        made
+    };
+    if let Some((opening, picture)) = &opening {
+        let latent = opening.encoded(&pipe, picture, grid, [lt, lh, lw, wide], sc)?;
+        streams[clip_at].given = vec![(opening.input.clone(), latent)];
+    }
+    let (lanes, noised) = put.lanes(&pipe, (lh, lw), wide, req.seed).await?;
+    streams.extend(lanes);
+    let from = match &reel {
+        None => None,
+        Some(reel) => {
+            sched = sched.skip(reel.over.skipped(steps)?);
+            Some(sampler::Started {
+                latent: (reel.encoded(&pipe, grid, [lt, lh, lw, wide], sc)).await?,
+                drawn: None,
+            })
+        }
     };
     let denoised = sampler::denoise(
         &pipe,
@@ -1221,19 +1657,30 @@ pub async fn generate(
             guidance,
             by_expert: by_expert.clone(),
             cfg,
+            skips: skips.clone(),
             constants: vec![("fps", fps)],
             zeroed: Vec::new(),
+            noised,
+            from,
+            edit: None,
+            stored: Vec::new(),
         },
     )
     .await?;
+
+    // The prompt's rows are read by the denoiser alone: their room goes to
+    // the decode (a prompt and its negative may share one, released once).
+    for ch in made.iter().flat_map(|inputs| inputs.values()) {
+        ch.release();
+    }
 
     // The clip's sound, decoded where the reply carries it.
     let sound = match sound {
         Some((stated, at)) => {
             let sample = streams[at].sample.as_ref().ok_or("the sound's sample")?;
             let x = denoised.samples[0][at].ok_or("the sound's stream holds no sample")?;
-            let shape = sample.shape.rows_and_width();
-            Some(decoded_sound(&pipe, &stated, &sample.input, x, shape).await?)
+            let (rows, _) = sample.shape.rows_and_width();
+            Some(decoded_sound(&pipe, &stated, &sample.input, x, rows).await?)
         }
         None => None,
     };
@@ -1241,6 +1688,20 @@ pub async fn generate(
     // The clip decoded as its VAE reads it (`decode_passes`).
     let clip = &streams[clip_at];
     let x = denoised.samples[0][clip_at].ok_or("the clip's stream holds no sample")?;
+    if plain {
+        let clip = inferlet::lane::Clip::whole(x, 0, [lt, lh, lw]);
+        let frames = decoder
+            .frames("latents", clip, "pixels", fps, &pipe)
+            .await?;
+        pipe.close();
+        return Ok(Clip {
+            frames,
+            sound,
+            smaller,
+            said,
+            reply: req.reply,
+        });
+    }
     let c = clip
         .sample
         .as_ref()
@@ -1303,7 +1764,24 @@ pub async fn generate(
         });
         let part = Channel::new([latent, th, tw, c], dtype::f32).queued();
         pass.input(0, "latents", &part)?;
+        let noise = drawn_from.map(|width| {
+            let shape = [latent, th, tw, width];
+            // (a key no sample of the request draws by)
+            let key = Channel::from([req.seed, DECODE_NOISE]);
+            (Channel::new(shape, dtype::f32).queued(), key, shape)
+        });
+        if let Some((noise, ..)) = &noise {
+            pass.input(0, "noise", noise)?;
+            let cells = (0..latent).flat_map(|t| {
+                (0..th).flat_map(move |h| (0..tw).flat_map(move |w| [t as f32, h as f32, w as f32]))
+            });
+            let places = Channel::from_shaped([latent, th, tw, 3], cells.collect::<Vec<_>>());
+            pass.input(0, "places", &places)?;
+        }
         pass.prologue(move || {
+            if let Some((noise, key, shape)) = noise {
+                noise.put(normal(key.read(), shape));
+            }
             let from = if head {
                 Tensor::constant([0u32])
             } else {
@@ -1333,21 +1811,33 @@ pub async fn generate(
         let pixels = Channel::new([rows, 3], dtype::f32);
         pass.epilogue(move || {
             part.take();
+            if let Some((noise, ..)) = noise {
+                noise.take();
+            }
             pixels.put(intrinsics::output_rows(0, "pixels", rows));
         });
         Ok((pass, pixels))
     };
-    let plan = decode_passes(vae.state, lt, frames, grid, least);
+    let plan = whole(lt, frames);
     // A clip its release reads frame-wise, past one run: each run decoded
     // as a clip of its own, a row of its tiles (where its meta tiles a
     // frame past one fire) as many a fire as the fire seats, its frames
     // stitched as the release stitches them.
-    if let Some(runs) = clip_tiling.filter(|runs| runs.runs(lt).len() > 1) {
-        let widest = widest_pass(lt, frames);
+    let read_in = runs_at(lt, lh * lw);
+    let widest_of = |runs: Option<tile::ClipRuns>| runs.map_or(0, |runs| widest_run(runs, lt));
+    said.extend(InRuns::of(widest_of(read_in), widest_of(clip_tiling)).map(InRuns::header));
+    if let Some(runs) = read_in.filter(|runs| runs.by_runs(lt)) {
+        let widest = widest_pass(lt, frames, lh * lw);
         let space = tiling
             .filter(|t| t.always || one_fire.is_some_and(|most| widest * lh * lw > most))
             .map(|t| one_fire.map_or(t, |most| t.seated(most / widest, lh, lw)));
-        if let Some(refused) = crate::decode_refusal(space, one_fire, widest, lh * lw) {
+        let refused = match ramps {
+            Some(ramps) => {
+                crate::tile_refusal(one_fire, widest, ramps.tile(lh, lw)?.iter().product())
+            }
+            None => crate::decode_refusal(space, one_fire, widest, lh * lw),
+        };
+        if let Some(refused) = refused {
             return Err(refused.into());
         }
         let whole = tile::Tile {
@@ -1367,9 +1857,15 @@ pub async fn generate(
         let shape = (height as usize, width as usize, 3);
         let mut stitched = tile::Stitcher::new(runs, frames as usize, shape);
         for (start, n) in runs.runs(lt) {
-            let (latent, pixel) = grid.run_pass(n, least);
+            let (latent, pixel) = match runs {
+                tile::ClipRuns::Framewise(_) | tile::ClipRuns::Ramped(_) => grid.run_pass(n, least),
+                tile::ClipRuns::Chunked(chunks) => (n.max(least), chunks.run_frames()),
+            };
             stitched.begin(pixel as usize);
-            let rows = space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw));
+            let rows = match ramps {
+                Some(ramps) => ramps.tiles(lh, lw)?,
+                None => space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw)),
+            };
             let mut above: Option<Vec<tile::Pixels>> = None;
             for (i, row) in rows.iter().enumerate() {
                 let decoded = decode_run_row(
@@ -1383,22 +1879,23 @@ pub async fn generate(
                     (&appended, one_fire),
                 )
                 .await?;
-                match space {
-                    Some(space) => {
-                        let made = tile::blend_row_into(
-                            &space,
-                            row,
-                            above.as_deref(),
-                            decoded,
-                            (shape.0, shape.1),
-                            |tile, kept| stitched.put(tile, kept),
-                        );
+                let (size, before) = ((shape.0, shape.1), above.as_deref());
+                let keep = |tile: &tile::Pixels, kept| stitched.put(tile, kept);
+                let made = match (ramps, &space) {
+                    (Some(ramps), _) => Ok(ramps.blend_row_into(row, before, decoded, size, keep)),
+                    (None, Some(space)) => Ok(tile::blend_row_into(
+                        space, row, before, decoded, size, keep,
+                    )),
+                    (None, None) => Err(decoded),
+                };
+                match made {
+                    Ok(made) => {
                         above = rows.get(i + 1).map(|below| {
                             let blend = below.first().map_or(0, |t| t.blend_top as usize);
                             made.iter().map(|t| t.last_rows(blend)).collect()
                         });
                     }
-                    None => {
+                    Err(decoded) => {
                         let run = decoded.first().ok_or("a run decoded no pixels")?;
                         let kept = tile::Kept {
                             top: 0,
@@ -1418,6 +1915,8 @@ pub async fn generate(
         return Ok(Clip {
             frames,
             sound,
+            smaller,
+            said,
             reply: req.reply,
         });
     }
@@ -1434,17 +1933,15 @@ pub async fn generate(
         if let Some(refused) = crate::decode_refusal(Some(tiling), one_fire, widest, lh * lw) {
             return Err(refused.into());
         }
-        let mut clip_pixels = tile::Pixels {
-            frames: frames as usize,
-            height: height as usize,
-            width: width as usize,
-            colours: 3,
-            values: vec![0.0; (frames * height * width * 3) as usize],
-        };
+        // Its frames finished as 8 bits a row of tiles at a time; of a row
+        // only what the row below it blends from kept.
+        let size = (height as usize, width as usize);
+        let mut finished = tile::Finished::new(frames as usize, size);
         let mut above: Option<Vec<tile::Pixels>> = None;
-        for row in tiling.tiles(lh, lw) {
+        let rows = tiling.tiles(lh, lw);
+        for (at, row) in rows.iter().enumerate() {
             let mut decoded = Vec::with_capacity(row.len());
-            for &t in &row {
+            for &t in row {
                 // Each tile its own decode, its state from none.
                 let ws = WorkingSet::new();
                 let sets: Vec<WorkingSet> =
@@ -1466,20 +1963,21 @@ pub async fn generate(
                     values,
                 });
             }
-            above = Some(tile::blend_row(
-                &tiling,
-                &row,
-                above.as_deref(),
-                decoded,
-                &mut clip_pixels,
-            ));
+            let keep = |tile: &tile::Pixels, kept| finished.put(tile, kept);
+            let made = tile::blend_row_into(&tiling, row, above.as_deref(), decoded, size, keep);
+            above = rows.get(at + 1).map(|below| {
+                let blend = below.first().map_or(0, |t| t.blend_top as usize);
+                made.iter().map(|t| t.last_rows(blend)).collect()
+            });
         }
         pipe.close();
         let frames =
-            inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
+            inferlet::frames::Frames::from_rgb8(&finished.rgb8, width, height, frames, fps)?;
         return Ok(Clip {
             frames,
             sound,
+            smaller,
+            said,
             reply: req.reply,
         });
     }
@@ -1496,18 +1994,26 @@ pub async fn generate(
         keep_width: lw * sc,
     };
     let j = Channel::new([1], dtype::u32).queued();
-    let head = decode(j, &ws, &sets, whole, true, plan[0])?;
+    let mut head = Some(decode(j, &ws, &sets, whole, true, plan[0])?);
     let rest = (plan.get(1))
         .map(|&p| decode(j, &ws, &sets, whole, false, p))
         .transpose()?;
     let mut parts = Vec::with_capacity(plan.len());
     for (i, &(_, pixel)) in plan.iter().enumerate() {
-        let (pass, pixels) = match &rest {
-            Some(rest) if i > 0 => rest,
-            _ => &head,
+        let (pass, pixels) = match (&rest, &head) {
+            (Some(rest), _) if i > 0 => rest,
+            (_, Some(head)) => head,
+            _ => return Err("a clip's decode has no pass to fire".into()),
         };
         pass.submit(&pipe)?;
         parts.push(pixels.take_frames(width, height, pixel, fps)?);
+        // The first pass's program goes before the others' binds: beside the
+        // decoder's state the pool may hold one of the two.
+        if rest.is_some()
+            && let Some((_, pixels)) = head.take()
+        {
+            pixels.release();
+        }
     }
     pipe.close();
     j.release();
@@ -1515,8 +2021,20 @@ pub async fn generate(
     Ok(Clip {
         frames,
         sound,
+        smaller,
+        said,
         reply: req.reply,
     })
+}
+
+/// The host room a pass's pixels take at most, where more than one tile's are
+/// read out in it: an engine lays a tile's pass its room, not a row of them.
+const PIXELS_A_PASS: u64 = 256 << 20;
+
+/// The tiles one pass reads out, each `pixels` of three colours as f32: as
+/// many as [`PIXELS_A_PASS`] holds, one where it holds none.
+fn tiles_a_pass(pixels: u64) -> u32 {
+    u32::try_from(PIXELS_A_PASS / (pixels * 12).max(1)).map_or(u32::MAX, |n| n.max(1))
 }
 
 /// A row of tiles (`row`) of one run of a clip's latent `x` (`[lt, lh, lw,
@@ -1543,7 +2061,11 @@ async fn decode_run_row(
     let each = row
         .first()
         .map_or(1, |t| latent * t.height * t.width + beside);
-    let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+    let seats = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+    let fits = row.first().map_or(1, |t| {
+        let frame = u64::from(t.height * sc) * u64::from(t.width * sc);
+        seats.min(tiles_a_pass(frame * u64::from(pixel)))
+    });
     let mut decoded = Vec::with_capacity(row.len());
     for chunk in row.chunks(fits as usize) {
         let pass = ForwardPass::new();
@@ -1628,6 +2150,15 @@ mod tests {
 
     use super::*;
 
+    /// A row of small tiles is read out in one pass, and of tiles whose runs
+    /// take more than a pass's room each in a pass of its own.
+    #[test]
+    fn a_pass_reads_out_the_tiles_its_room_holds() {
+        assert_eq!(tiles_a_pass(256 * 256), 341, "tiles of a picture");
+        assert_eq!(tiles_a_pass(65 * 256 * 256), 5);
+        assert_eq!(tiles_a_pass(73 * 768 * 512), 1, "a run past the room alone");
+    }
+
     /// A run shorter than the latents a pass decodes at the least is
     /// decoded at that least, its last latent repeated, and reads out the
     /// pixel frames of its own latents alone, as a whole clip's pass does.
@@ -1661,7 +2192,7 @@ mod tests {
         assert_eq!(SoundDecode::of(&json!({"latent": {}})), Ok(None));
         let stated = json!({"latent": {"sound": {
             "stream": "audio", "reading": "audio.decode", "output": "audio",
-            "rate": 24000, "channels": 2, "hop": 960,
+            "rate": 24000, "channels": 2,
         }}});
         assert_eq!(
             SoundDecode::of(&stated),
@@ -1671,32 +2202,58 @@ mod tests {
                 output: "audio".into(),
                 rate: 24000,
                 channels: 2,
-                hop: 960,
-                fewer: 0,
+                tracks: 1,
             }))
         );
-        // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
-        // 48 kHz, 1920 a latent row and 1440 fewer in all.
-        let mut causal = stated.clone();
-        causal["latent"]["sound"]["hop"] = json!(1920);
-        causal["latent"]["sound"]["fewer"] = json!(1440);
-        let causal = SoundDecode::of(&causal).unwrap().unwrap();
-        assert_eq!((causal.fewer, causal.samples(9)), (1440, 480 * (4 * 9 - 3)));
-        assert_eq!(
-            SoundDecode::of(&stated).unwrap().unwrap().samples(9),
-            9 * 960
-        );
-        for (key, bad) in [
-            ("reading", json!(null)),
-            ("rate", json!(0)),
-            ("hop", json!("x")),
-            ("fewer", json!(-1)),
-        ] {
+        for (key, bad) in [("reading", json!(null)), ("rate", json!(0))] {
             let mut meta = stated.clone();
             meta["latent"]["sound"][key] = bad;
             let why = SoundDecode::of(&meta).unwrap_err();
             assert!(why.contains(&format!("`{key}`")), "{key}: {why}");
         }
+    }
+
+    /// A sound of a stream of several tracks (MiniMax H3's stereo: 40
+    /// rows a second a track, the left's then the right's, each decoded
+    /// alone) is decoded a frame of its tracks a latent row: each frame's
+    /// rows the left's then the right's,
+    /// never a track's row beside its own next; its rows refused by name
+    /// where its tracks don't share them. A stream of one track (LTX-2's)
+    /// reads as it did.
+    #[test]
+    fn a_sound_of_tracks_is_decoded_a_frame_of_them_a_row() {
+        let meta = |channels: Value| {
+            json!({"latent": {
+                "stream_channels": channels,
+                "sound": {
+                    "stream": "audio", "reading": "sound.decode", "output": "wave",
+                    "rate": 32000, "channels": 2,
+                },
+            }})
+        };
+        let stereo = SoundDecode::of(&meta(json!({"audio": 2})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stereo.tracks, 2);
+        assert_eq!(stereo.track_rows(80), Ok(40));
+        let why = stereo.track_rows(81).unwrap_err();
+        assert!(why.contains("`audio`") && why.contains("81"), "{why}");
+        // Frame `t` reads the left's row `t`, then the right's (row
+        // `rows + t`): three frames of two tracks.
+        let rows = |frames: u32, tracks: u32| -> Vec<u32> {
+            (0..frames * tracks)
+                .map(|r| by_frame(r, (frames, tracks)))
+                .collect()
+        };
+        assert_eq!(rows(3, 2), [0, 3, 1, 4, 2, 5]);
+        assert_eq!(rows(3, 1), [0, 1, 2]);
+        // Another stream's channels, or none stated, leave it one track.
+        for channels in [json!({"latents": 2}), json!(null)] {
+            let one = SoundDecode::of(&meta(channels.clone())).unwrap().unwrap();
+            assert_eq!((one.tracks, one.track_rows(81)), (1, Ok(81)), "{channels}");
+        }
+        let why = SoundDecode::of(&meta(json!({"audio": 0}))).unwrap_err();
+        assert!(why.contains("`latent.stream_channels`"), "{why}");
     }
 
     /// One clip a request: `n` 1, or none, passes; more is refused by name.
@@ -1795,25 +2352,19 @@ mod tests {
         }
     }
 
-    /// A server with no H.264 encoder (a card with no NVENC) cannot serve an
-    /// `mp4` at any size: the 501 of what the deployment cannot serve, its
-    /// reason and the replies it has, not a server failure.
+    /// A server that encodes no `mp4` at all (a browser's) cannot serve one
+    /// at any size: the 501 of what the deployment cannot serve, by the
+    /// host's own reason, not a server failure.
     #[test]
-    fn an_mp4_where_the_server_has_no_encoder_is_unservable_naming_y4m_and_png() {
-        let none = Encodes::Nothing(
-            "device 0 has no NVIDIA encoder (nvEncOpenEncodeSessionEx failed: NO_ENCODE_DEVICE)"
-                .to_string(),
-        );
+    fn an_mp4_where_the_server_encodes_none_is_unservable_by_its_reason() {
+        let none = Encodes::Nothing("the browser's encodes none. Encode `y4m`".to_string());
         let refused = encoder_refusal(&none, (512, 320), 32).expect("refused");
         assert_eq!((refused.status, refused.param()), (501, None));
-        let why = refused.message();
-        for part in [
-            "this server encodes no `mp4`",
-            "NO_ENCODE_DEVICE",
-            "`response_format` of `y4m` or `png`",
-        ] {
-            assert!(why.contains(part), "{why}");
-        }
+        assert!(
+            refused.message().contains("the browser's encodes none"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[test]
@@ -1833,9 +2384,19 @@ mod tests {
             steps: Some(8),
             guidance: Some(3.0),
             size: Some((960, 544)),
+            frames: None,
+            least_frames: None,
         };
         assert_eq!(clip_size(&req, stated), (640, DEFAULT_SIZE.1));
         let named = parse(&json!({"prompt": "a", "steps": 4, "guidance": 1.5})).unwrap();
+        for (key, past) in [("guidance", 1e39), ("guidance", 101.0), ("fps", 1e39)] {
+            let refused = parse(&json!({"prompt": "a", key: past})).unwrap_err();
+            assert_eq!(
+                (refused.status, refused.param()),
+                (400, Some(key)),
+                "{past}"
+            );
+        }
         assert_eq!(clip_sampling(&named, stated).ok(), Some((4, 1.5)));
         assert_eq!(clip_size(&named, stated), (960, 544));
         assert_eq!(
@@ -2043,10 +2604,10 @@ mod tests {
         };
         let rows = |k: u32, (w, h): (u32, u32)| grid.at(k).1 * w * h + 512;
         let asked = grid.periods(21); // 81 frames
-        let check = |max: u32, default: bool| {
+        let check_of = |max: u32, asked: u32, default: bool| {
             let mut probes = 0;
             let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
-            let refusal = clip_refusal(&grid, at, asked, default, |k, size| {
+            let refusal = clip_refusal((&grid, 24.0), at, asked, default, |k, size| {
                 probes += 1;
                 let rows = rows(k, size);
                 Ok((rows > max)
@@ -2054,22 +2615,23 @@ mod tests {
             });
             (refusal.ok().flatten(), probes)
         };
+        let check = |max: u32| check_of(max, asked, false);
         // Fits: no refusal, one check.
-        let (refusal, probes) = check(40_000, false);
+        let (refusal, probes) = check(40_000);
         assert!(refusal.is_none());
         assert_eq!(probes, 1);
         // Fits with fewer: the count named is the longest clip that fits,
         // one more period past it does not; a handful of checks.
-        let (refusal, probes) = check(20_000, true);
+        let (refusal, probes) = check(20_000);
         let refusal = refusal.expect("81 frames past 20000 rows");
         assert_eq!((refusal.status, refusal.param()), (400, Some("frames")));
         assert!(
-            refusal.message().contains("at most 45 frames at 832x480"),
+            (refusal.message()).contains("at most 45 frames at 832x480 and 24 `fps`"),
             "{}",
             refusal.message()
         );
         assert!(
-            refusal.message().contains("no `frames` gets is 81"),
+            refusal.message().contains("this one is 81"),
             "{}",
             refusal.message()
         );
@@ -2080,19 +2642,152 @@ mod tests {
         // size in its shape the shortest clip fits at is, in pixels: 29x16
         // patches of 16 pixels (464 rows and the context's 512), as 30x17
         // (510) are past 1000.
-        let (refusal, _) = check(1_000, false);
+        let (refusal, _) = check(1_000);
         let refusal = refusal.expect("not even one frame");
         assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
         for said in ["no clip of 832x480 fits", "at most 464x256 in this shape"] {
             assert!(refusal.message().contains(said), "{}", refusal.message());
         }
+        // Naming no length, cut to 17 frames at least: past that it names the
+        // size they fit at, 38x21 patches (3990 rows and the context's), and
+        // the frames that fit at its own; at none, the size alone.
+        let (refusal, _) = check_of(4_502, grid.periods(5), true);
+        let refusal = refusal.expect("17 frames past 4502 rows");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        for said in [
+            "at most 5 at 832x480",
+            "at most 608x336, which it draws 17 frames at",
+            "at most 5 `frames`",
+        ] {
+            assert!(refusal.message().contains(said), "{}", refusal.message());
+        }
+        let (refusal, _) = check_of(2_000, grid.periods(5), true);
+        let refusal = refusal.expect("not even one frame");
+        assert!(
+            refusal.message().contains("not even its shortest, of 17"),
+            "{}",
+            refusal.message()
+        );
         // Fits none at any size: memory would, no size named.
-        let (refusal, _) = check(500, false);
+        let (refusal, _) = check(500);
         let refusal = refusal.expect("not even one patch");
         assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
         for said in ["serves no clip", "budget_device", "not a smaller `size`"] {
             assert!(refusal.message().contains(said), "{}", refusal.message());
         }
+    }
+
+    #[test]
+    fn a_clip_naming_no_length_is_as_much_of_its_default_as_fits() {
+        // Wan's 81 frames at 832x480 (1560 tokens a latent frame) beside 512
+        // context rows, and MiniMax-H3's 124 at 1344x768 (1008).
+        let h3 = FrameGrid {
+            first_frames: 5,
+            first_latents: 2,
+            frame_period: 17,
+            latent_period: 5,
+        };
+        for (grid, default, least, frame, seats, frames) in [
+            (WAN, 81, 17, 1560, 33_272, Some(81)),
+            (WAN, 81, 17, 1560, 33_271, Some(77)),
+            (WAN, 81, 17, 1560, 20_000, Some(45)),
+            (WAN, 81, 17, 1560, 8_312, Some(17)),
+            // (fewer than its shortest, though a still fits)
+            (WAN, 81, 17, 1560, 8_311, None),
+            (WAN, 81, 17, 1560, 2_071, None),
+            (h3, 124, 22, 1008, 37 * 1008 + 512, Some(124)),
+            (h3, 124, 22, 1008, 37 * 1008 + 511, Some(107)),
+            (h3, 124, 22, 1008, 7 * 1008 + 512, Some(22)),
+            (h3, 124, 22, 1008, 7 * 1008 + 511, None),
+        ] {
+            let periods = |frames| grid.periods(grid.clip(Some(frames)).expect("a clip").1);
+            let drawn = most_drawn(periods(default), periods(least), |k| {
+                Ok(grid.at(k).1 * frame + 512 <= seats)
+            });
+            assert_eq!(
+                drawn.ok().flatten().map(|k| grid.at(k).0),
+                frames,
+                "{default} frames in {seats} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clip_is_cut_then_shrunk_only_where_it_names_neither() {
+        // Wan's grid at 832x480, 52x30 patches a latent frame beside 512
+        // context rows; 81 frames, 17 the fewest of one naming none.
+        let clip = |seats: u32, frames: Option<u32>, sized: bool| {
+            let periods = |frames| WAN.periods(WAN.clip(Some(frames)).expect("a clip").1);
+            let least = frames.is_none().then(|| periods(17));
+            let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
+            let asked = periods(frames.unwrap_or(81));
+            drawn_at((&WAN, 24.0), at, asked, least, sized, |k, (w, h)| {
+                let rows = WAN.at(k).1 * w * h + 512;
+                Ok((rows > seats)
+                    .then(|| images::rows_fit(rows, rows, seats, 0).expect_err("past the fire")))
+            })
+            .ok()
+            .expect("the clip is checked")
+            .map(|(k, (w, h))| (WAN.at(k).0, w * 16, h * 16))
+            .map_err(|refused| {
+                (
+                    refused.param().map(String::from),
+                    refused.message().to_owned(),
+                )
+            })
+        };
+        let whole = 81 / 4 * 1560 + 1560 + 512;
+        for sized in [false, true] {
+            assert_eq!(clip(whole, None, sized), Ok((81, 832, 480)));
+            assert_eq!(clip(whole, Some(81), sized), Ok((81, 832, 480)));
+            // cut, its size kept
+            assert_eq!(clip(20_000, None, sized), Ok((45, 832, 480)));
+            assert_eq!(clip(8_312, None, sized), Ok((17, 832, 480)));
+        }
+        // past its shortest: the size shrinks where none is named
+        assert_eq!(clip(4_502, None, false), Ok((17, 608, 336)));
+        let (param, why) = clip(4_502, None, true).expect_err("its size is named");
+        assert_eq!(param.as_deref(), Some("size"));
+        assert!(
+            why.contains("at most 608x336, which it draws 17 frames"),
+            "{why}"
+        );
+        // a named length is never cut: its size shrinks, or it is refused
+        let (frames, width, height) = clip(20_000, Some(81), false).expect("a smaller size");
+        assert_eq!(frames, 81);
+        assert!(width < 832 && height < 480, "{width}x{height}");
+        let (param, why) = clip(20_000, Some(81), true).expect_err("both are named");
+        assert_eq!(param.as_deref(), Some("frames"));
+        assert!(why.contains("at most 45 frames at 832x480"), "{why}");
+    }
+
+    /// Wan 2.2 5B's denoiser seats 111616 latents a clip where its default
+    /// fits, 121 frames of 1280x704: a longer one is refused by its length,
+    /// naming the longest drawn, not by the host's voxels.
+    #[test]
+    fn a_clip_longer_than_its_denoiser_seats_names_the_longest_drawn() {
+        let drawn = |size: (u32, u32), frames, sized| {
+            let at = (
+                SizeStep { sc: 16, grid: 2 },
+                size,
+                (size.0 / 16, size.1 / 16),
+            );
+            let asked = WAN.periods(WAN.clip(Some(frames)).expect("a clip").1);
+            drawn_at((&WAN, 24.0), at, asked, None, sized, |k, (w, h)| {
+                Ok(seat_refusal(Some(111_616), WAN.at(k).1 * w * h))
+            })
+            .ok()
+            .expect("the clip is checked")
+            .map(|(k, at)| (WAN.at(k).0, at))
+        };
+        assert_eq!(drawn((1280, 704), 121, true).ok(), Some((121, (80, 44))));
+        let refused = drawn((1280, 704), 961, true).expect_err("past its seats");
+        assert_eq!(refused.param(), Some("frames"));
+        let why = refused.message();
+        assert!(why.contains("at most 121 frames at 1280x704"), "{why}");
+        // (a smaller size takes a longer clip)
+        assert_eq!(drawn((640, 352), 481, true).ok(), Some((481, (40, 22))));
+        assert!(seat_refusal(None, u32::MAX).is_none());
     }
 
     #[test]
@@ -2108,7 +2803,7 @@ mod tests {
             latent_period: 1,
         };
         let at = (SizeStep { sc: 16, grid: 1 }, (1280, 1280), (80, 80));
-        let refusal = clip_refusal(&grid, at, grid.periods(21), false, |_, (w, h)| {
+        let refusal = clip_refusal((&grid, 24.0), at, grid.periods(21), false, |_, (w, h)| {
             Ok(crate::decode_refusal(None, Some(3520), 1, w * h))
         })
         .ok()
@@ -2145,7 +2840,7 @@ mod tests {
         let step = SizeStep { sc: 8, grid: 2 };
         let said = |seat: u32| {
             clip_refusal(
-                &grid,
+                (&grid, 24.0),
                 (step, (840, 472), (105, 59)),
                 0,
                 false,

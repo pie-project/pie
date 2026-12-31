@@ -68,7 +68,7 @@ impl Shell {
     /// time, so a time can never change a product's numbers: a kernel whose
     /// order is opaque (a cuBLASLt algorithm) never displaces the stated
     /// kernel and serves only where it is the stated one, and a saved
-    /// profile (`pie tune`'s, or a past load's) picks within the same
+    /// profile (`pie-tune`'s, or a past load's) picks within the same
     /// group. A shape whose stated kernel has no rival of its order is not
     /// timed.
     pub(super) fn routes_measured(&mut self, profiles: Option<&std::path::Path>) -> Result<()> {
@@ -294,6 +294,11 @@ impl Shell {
         let fitted = self
             .pools
             .fit_the_card(0, self.held_for_fires, true, &resident)?;
+        tracing::info!(
+            "its graph bodies armed, the pool takes the room they left: {} MiB, from {}",
+            self.pools.declared_bytes() >> 20,
+            before.0 >> 20,
+        );
         if super::super::diag::on().arm_trace {
             eprintln!(
                 "[arm-trace] settled at the starting weight residency: cache rows {} -> {} MiB \
@@ -313,7 +318,7 @@ impl Shell {
 
 /// The decode product banks a load's picks read a figure stored under a
 /// stale key of (`Routes::behind`, noted by its arming), said: they serve by
-/// those figures, a decode body's times, until `pie tune` or a re-export
+/// those figures, a decode body's times, until `pie-tune` or a re-export
 /// times them again; nothing times them before ready or behind serving.
 pub(super) fn say_stale_banks(
     noted: &std::collections::BTreeMap<

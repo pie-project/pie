@@ -456,7 +456,7 @@ impl Layout {
     /// The state room, in bytes, a pool of this layout states for
     /// `seats` seat-addressed lanes of `pages` kv pages each and a fire's
     /// `rows_pages` pages landing past them, fired directly with no runtime
-    /// (`pie tune --check-estimate`'s shells): their pages in list chunks and
+    /// (`pie-tune --check-estimate`'s shells): their pages in list chunks and
     /// their records' pieces in fixed chunks, a recurrent model's state rows
     /// in its rs chunks, each window list's slots, at least one working set
     /// ([`Layout::least_chunks`]). The null chunk, the tables run and that
@@ -496,7 +496,7 @@ impl Layout {
                 slot_bytes(self.fixed),
                 slot_bytes(self.rs),
             ],
-            self.pieces,
+            Self::least_record_slots(self.pieces),
             u32::try_from(pages).unwrap_or(u32::MAX),
             windows
                 .iter()
@@ -523,14 +523,14 @@ impl Layout {
     }
 
     /// The chunks one working set at `pages` kv pages takes beside the null
-    /// chunk: its pages, its record and one a fire writes copy-on-write, a
-    /// recurrent model's state rows (a row a page) and each window list's
+    /// chunk: its pages, the `records` slots of its record (and of one a fire
+    /// writes copy-on-write, [`Self::least_record_slots`]), a recurrent model's state rows (a row a page) and each window list's
     /// `(slot bytes, slots)`.
     #[must_use]
     pub fn least_chunks(
         chunk_bytes: u64,
         [list, fixed, rs]: [u64; 3],
-        pieces: u32,
+        records: u32,
         pages: u32,
         windows: impl IntoIterator<Item = (u64, u32)>,
     ) -> u32 {
@@ -545,10 +545,7 @@ impl Layout {
             .into_iter()
             .map(|(bytes, slots)| chunks(slots, bytes))
             .sum();
-        1 + chunks(pages, list)
-            + chunks(Self::least_record_slots(pieces), fixed)
-            + chunks(pages, rs)
-            + windows
+        1 + chunks(pages, list) + chunks(records, fixed) + chunks(pages, rs) + windows
     }
 
     /// Slots for the active record and one checkpoint or copy-on-write record.
@@ -670,6 +667,7 @@ impl Layout {
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,
             run_chunks: 0,
+            pass_room: None,
             segments: SegmentFacts {
                 committed: if growth == Growth::Fixed {
                     segments
@@ -702,7 +700,7 @@ impl Layout {
             // copies after the forward.
             snapshots_per_lane: true,
             // A lane's table reads its ring pages for its rows `[0, end)`
-            // alone (`store::windowed::WindowedLane::pages`), and its folds,
+            // alone (`poem_exec::fire::rings`), and its folds,
             // fills and snapshot copies stay within them: a record's ring
             // holds the pieces its rows reach, the rest padding no fire
             // touches.

@@ -37,8 +37,7 @@ primitive!(
     poem_ir::Elemwise,
     poem_ir::Gather,
     poem_ir::Collective,
-    poem_ir::Conv,
-    poem_ir::Extern
+    poem_ir::Conv
 );
 
 /// A value recorded once a trace, by its parts.
@@ -71,6 +70,16 @@ pub struct Recorder {
     /// The dtype each weight's products compute in (their activations'),
     /// by the weight's name: a weight is read dequantized to one.
     computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
+
+    /// How the values' token rows lie, the fire's order or packed.
+    orders: Rc<RefCell<crate::order::Orders>>,
+
+    /// The arm each guest input was first read on, by its id.
+    arms: Rc<RefCell<Vec<Guard>>>,
+
+    /// What a package said of each guest input's rows, and every arm it is
+    /// read on ([`crate::handed`]).
+    said: Rc<RefCell<std::collections::BTreeMap<usize, crate::handed::Stated>>>,
 }
 
 /// [`Recorder::firsts`]: the values read so far, and the first of each
@@ -104,6 +113,35 @@ impl Firsts {
     }
 }
 
+/// Whether no lane is on both of the arms `a` and `b`: a switch takes one value
+/// on one, and on the other another or any but that.
+fn apart(facts: &poem_ir::Facts, a: &Guard, b: &Guard) -> bool {
+    let switches: Vec<(Guard, &str, &str)> = (facts.table.iter().enumerate())
+        .filter_map(|(bit, fact)| match fact {
+            poem_ir::Fact::Switch { name, value } => Some((
+                Guard::Fact(u8::try_from(bit).ok()?),
+                name.as_str(),
+                value.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let refuses = |arm: &Guard, name: &str, value: &str| {
+        switches.iter().any(|(fact, other, held)| {
+            *other == name
+                && if *held == value {
+                    arm.implies(&!fact.clone())
+                } else {
+                    arm.implies(fact)
+                }
+        })
+    };
+    let parted = |a: &Guard, b: &Guard| {
+        (switches.iter()).any(|(fact, name, value)| a.implies(fact) && refuses(b, name, value))
+    };
+    parted(a, b) || parted(b, a)
+}
+
 impl Recorder {
     pub(crate) fn new(name: &str, platform: Platform, caches: Vec<CacheRow>) -> Recorder {
         let drafting = caches
@@ -125,10 +163,9 @@ impl Recorder {
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting,
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             })),
@@ -137,6 +174,9 @@ impl Recorder {
             firsts: Rc::default(),
             numbers: Rc::default(),
             computes: Rc::default(),
+            orders: Rc::default(),
+            arms: Rc::default(),
+            said: Rc::default(),
         }
     }
 
@@ -223,35 +263,6 @@ impl Recorder {
         );
     }
 
-    /// Number of IR nodes recorded so far.
-    #[must_use]
-    pub fn node_len(&self) -> u32 {
-        self.inner.borrow().nodes.len() as u32
-    }
-
-    /// Record a Stage-0 provenance [`poem_ir::CoverHint`] tagging `nodes` with
-    /// an expected `.piepack` Cover role.
-    pub fn push_cover_hint(&self, role: impl Into<String>, nodes: std::ops::Range<u32>) {
-        if nodes.start < nodes.end {
-            self.inner
-                .borrow_mut()
-                .cover_hints
-                .push(poem_ir::CoverHint {
-                    role: role.into(),
-                    nodes,
-                });
-        }
-    }
-
-    /// Run `f` and attach a [`poem_ir::CoverHint`] over all nodes recorded by `f`.
-    pub fn with_cover_hint<R>(&self, role: impl Into<String>, f: impl FnOnce() -> R) -> R {
-        let start = self.node_len();
-        let out = f();
-        let end = self.node_len();
-        self.push_cover_hint(role, start..end);
-        out
-    }
-
     /// The platform this trace is recorded for.
     #[must_use]
     pub fn platform(&self) -> Platform {
@@ -281,6 +292,16 @@ impl Recorder {
 
     pub fn push(&self, op: impl Primitive, ins: &[&Value]) {
         let op = op.into();
+        if !matches!(
+            op,
+            Operation::Elemwise(
+                poem_ir::Elemwise::Binary { .. } | poem_ir::Elemwise::Select { .. }
+            )
+        ) {
+            for v in ins {
+                v.unwidened(op.name());
+            }
+        }
         let cond = if joins_arms(&op) {
             join(ins)
         } else {
@@ -298,6 +319,10 @@ impl Recorder {
         };
         let mut outs = Vec::new();
         op.outputs(&mut outs);
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            self.orders.borrow_mut().land(&trace, &op, &outs);
+        }
         let mut p = self.inner.borrow_mut();
         let index = p.nodes.len() as u32;
         for id in outs {
@@ -386,7 +411,9 @@ impl Recorder {
                 seen as u32
             }
             None => {
-                if drafts(&w.name) {
+                // (a bank lies under the path of what it corrects)
+                let path = w.name.rsplit_once('.').map_or("", |(path, _)| path);
+                if drafts(&w.name) || drafts(path) || drafts(&format!("{path}.w")) {
                     p.drafting.insert(w.name.clone());
                 }
                 p.banks.push(poem_ir::BankDecl {
@@ -588,11 +615,94 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
+    /// The rows the model keeps, as its trace declares them.
+    pub(crate) fn caches(&self) -> Vec<CacheRow> {
+        self.inner.borrow().caches.clone()
+    }
+
     /// The patch token grid `id` cuts its clips by, where it is one.
     pub fn token_patch(&self, id: ValueId) -> Option<[u32; 3]> {
         match self.inner.borrow().values.get(id.0 as usize)?.def {
             Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
             _ => None,
+        }
+    }
+
+    /// The patch that cuts the picture `y` is made of, whose lanes bring
+    /// `past` rows beyond its patches from here on ([`RowCount::PatchesPlus`]),
+    /// and its patches where the picture is of one size.
+    ///
+    /// [`RowCount::PatchesPlus`]: poem_ir::RowCount::PatchesPlus
+    pub(crate) fn picture_past(
+        &self,
+        y: ValueId,
+        past: u32,
+    ) -> anyhow::Result<([u32; 3], Option<u32>)> {
+        use poem_ir::{Conv, RowCount};
+        let (mut cuts, mut pictures) = (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let mut p = self.inner.borrow_mut();
+        {
+            let (mut left, mut seen) = (vec![y], std::collections::BTreeSet::new());
+            while let Some(id) = left.pop() {
+                if !seen.insert(id.0) {
+                    continue;
+                }
+                match &p.values[id.0 as usize].def {
+                    Def::Op(node) => {
+                        let op = &p.nodes[*node as usize].op;
+                        if let Operation::Conv(Conv::Patchify { tgrid, .. }) = op {
+                            cuts.insert(tgrid.0);
+                        }
+                        op.inputs(&mut left);
+                    }
+                    Def::Merge(arms) => left.extend(arms.iter().map(|(arm, _)| *arm)),
+                    Def::Input(RuntimeInput::Guest {
+                        id,
+                        axis: InputAxis::Voxel,
+                        ..
+                    }) => {
+                        pictures.insert(*id as usize);
+                    }
+                    _ => {}
+                }
+            }
+            let (Some(&grid), 1, Some(&input), 1) =
+                (cuts.first(), cuts.len(), pictures.first(), pictures.len())
+            else {
+                anyhow::bail!(
+                    "`append` lays rows past the patches of one picture, and these are of {} cut \
+                     by {} grids",
+                    pictures.len(),
+                    cuts.len()
+                );
+            };
+            let Def::Input(RuntimeInput::TokenGrid { p: patch }) = p.values[grid as usize].def
+            else {
+                anyhow::bail!("`append` lays rows past the patches a token grid cuts");
+            };
+            let volume: u32 = patch.iter().product();
+            let input = &mut p.inputs[input];
+            let patches = input.grid.map(|[h, w]| h * w / volume);
+            let stated = RowCount::PatchesPlus {
+                rows: past,
+                patches,
+            };
+            let silent = match input.grid {
+                Some([h, w]) => RowCount::Most(h * w),
+                None => RowCount::Unbounded,
+            };
+            anyhow::ensure!(
+                [None, Some(silent), Some(stated)].contains(&input.rows),
+                "`append` lays {past} rows past the patches of `{}`, whose rows are stated \
+                 otherwise: {:?}",
+                input.name,
+                input.rows
+            );
+            input.rows = Some(stated);
+            Ok((patch, patches))
         }
     }
 
@@ -623,14 +733,11 @@ impl Recorder {
         }
     }
 
-    /// States the token rows `over` holds for as a pass no fire may cut,
-    /// `lanes` of them read whole together, each at most `most` rows where
-    /// stated ([`poem_ir::Trace::whole_tokens`]).
-    pub fn whole_tokens(&self, over: poem_ir::Guard, lanes: u32, most: Option<u32>) {
+    /// States a token lane's rows ([`poem_ir::Trace::token_rows`]).
+    pub fn token_rows(&self, stated: poem_ir::TokenRows) {
         let mut p = self.inner.borrow_mut();
-        let stated = poem_ir::WholeTokens { over, lanes, most };
-        if !p.whole_tokens.contains(&stated) {
-            p.whole_tokens.push(stated);
+        if !p.token_rows.contains(&stated) {
+            p.token_rows.push(stated);
         }
     }
 
@@ -642,17 +749,25 @@ impl Recorder {
 
     /// The guest input `name` as stated: a read stated alike is the same
     /// input, one stated otherwise another, which no reading may read beside it.
-    pub fn guest(
+    /// So is a clip a request sizes (one stating no `grid`) that arms no lane
+    /// is on both of read (`over`; a denoiser and its decode): each is seated,
+    /// and bounded, by the passes asked of it.
+    pub(crate) fn guest(
         &self,
         stated: poem_ir::GuestInput,
+        said: Option<crate::handed::Said>,
+        over: &Guard,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
     ) -> Value {
         let id = {
             let mut p = self.inner.borrow_mut();
+            let mut arms = self.arms.borrow_mut();
+            let sized = axis == InputAxis::Voxel && stated.grid.is_none();
             let alike = |p: &Trace, id: usize| {
                 p.inputs[id] == stated
+                    && !(sized && apart(&p.facts, &arms[id], over))
                     && p.values.iter().any(|v| {
                         v.def
                             == Def::Input(RuntimeInput::Guest {
@@ -667,10 +782,18 @@ impl Recorder {
                 Some(id) => id,
                 None => {
                     p.inputs.push(stated);
+                    arms.push(over.clone());
                     p.inputs.len() - 1
                 }
             }
         };
+        if let Some(said) = said {
+            let mut held = self.said.borrow_mut();
+            let held = held.entry(id).or_insert((said, Vec::new()));
+            if !held.1.contains(over) {
+                held.1.push(over.clone());
+            }
+        }
         self.input(
             RuntimeInput::Guest {
                 id: u32::try_from(id).expect("fewer than 2^32 inputs"),
@@ -708,6 +831,11 @@ impl Recorder {
         grid: Option<&Value>,
         planes: &[u32],
     ) {
+        value.unwidened("output");
+        if !self.pattern {
+            let trace = self.inner.borrow();
+            (self.orders.borrow()).in_place(&trace, &[value.id], &format!("output {name}"));
+        }
         self.inner.borrow_mut().outputs.push(Output {
             name: name.to_string(),
             value: value.id,
@@ -738,12 +866,15 @@ impl Recorder {
             self.output("attn.scores.pages", &pages, None);
         }
         self.once.borrow_mut().clear();
+        crate::handed::follow(&mut self.inner.borrow_mut(), &self.said.borrow(), apart);
         let plan = Rc::try_unwrap(self.inner)
             .unwrap_or_else(|_| panic!("a Value outlived its trace"))
             .into_inner();
         if let Some(why) = unguarded_read(&plan) {
             panic!("`{}` did not trace to a valid plan: {why}", plan.name);
         }
+        // An arm read again keeps a column of its own.
+        let plan = poem_ir::arms::kept(plan);
         // The readings a program states in any order: each row axis's ops
         // run as one stretch where their dependencies allow.
         let mut plan = poem_ir::units::gather(plan);
@@ -877,6 +1008,10 @@ fn place(plan: &mut Trace) {
 }
 
 thread_local! {
+    /// The dtype the program running computes in: its first stated dtype's
+    /// (`compute`), a weight's where it states none.
+    pub(crate) static COMPUTE: std::cell::Cell<Option<Dtype>> =
+        const { std::cell::Cell::new(None) };
     /// The names of the weights and states the program being traced states
     /// its drafting heads hold alone (`program(..., drafting = ...)`).
     static DRAFTING: RefCell<std::collections::BTreeSet<String>> =
@@ -1032,6 +1167,57 @@ impl Value {
         }
     }
 
+    /// These rows as an op beside `width`-wide ones reads them, each column
+    /// or the whole row `n` times: the same value, at the width it is read.
+    pub(crate) fn widened(&self, n: u32) -> Value {
+        if self.rec.is_pattern() {
+            return self.clone();
+        }
+        assert!(n > 0, "a row read no time at all");
+        let mut wide = self.clone();
+        let Ty::Tensor { shape, dtype } = &self.ty else {
+            panic!("a struct value has no width");
+        };
+        let shape = match shape.as_slice() {
+            [Dim::Const(w)] => vec![Dim::Const(w * u64::from(n))],
+            [rows, ..] => vec![*rows, Dim::Const(self.width() * u64::from(n))],
+            [] => panic!("a rank-0 value has no width"),
+        };
+        wide.ty = Ty::Tensor {
+            shape,
+            dtype: *dtype,
+        };
+        wide
+    }
+
+    /// The columns a row of this value is computed with, where it is
+    /// [`Self::widened`] to more.
+    pub(crate) fn widened_from(&self) -> Option<u64> {
+        let count = |ty: &Ty| match ty {
+            Ty::Tensor { shape, .. } => shape
+                .iter()
+                .filter_map(|dim| match dim {
+                    Dim::Const(n) => Some(*n),
+                    _ => None,
+                })
+                .product(),
+            Ty::Struct(_) => 1u64,
+        };
+        let held = count(&self.rec.type_of(self.id));
+        (count(&self.ty) != held).then_some(held)
+    }
+
+    /// Refuses a [`Self::widened`] read by `op`, which reads a row as it is.
+    fn unwidened(&self, op: &str) {
+        if let Some(held) = self.widened_from() {
+            panic!(
+                "`{op}` reads a row as it is: `spread` and `tiled` say how an elementwise op \
+                 reads {held} columns beside {}",
+                self.width()
+            );
+        }
+    }
+
     #[must_use]
     pub fn dtype(&self) -> Dtype {
         let Ty::Tensor { dtype, .. } = &self.ty else {
@@ -1066,6 +1252,9 @@ impl Value {
     #[must_use]
     pub fn merge(arms: Vec<Value>) -> Value {
         assert!(arms.len() >= 2, "a merge wants at least two arms");
+        for arm in &arms {
+            arm.unwidened("merge");
+        }
         let writes: Vec<Vec<(i64, Option<Guard>)>> = (arms.iter())
             .map(|a| {
                 let mut sink = Vec::new();

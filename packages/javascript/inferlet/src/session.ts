@@ -1,8 +1,8 @@
 // Session functions — wraps pie:inferlet/session WIT interface.
 // Handles communication with the remote user client.
 
-import * as _session from 'pie:inferlet/session@0.3.0';
-import * as _blob from 'pie:inferlet/blob@0.3.0';
+import * as _session from 'pie:inferlet/session@0.7.0';
+import * as _blob from 'pie:inferlet/blob@0.7.0';
 
 /** Sends a message to the remote user client.
  *

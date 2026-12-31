@@ -9,6 +9,10 @@
 use serde::Deserialize;
 use std::f64::consts::PI;
 
+mod lanes;
+
+use lanes::{LANES, Lanes};
+
 /// A periodic Hann window of `len` taps (torch's `hann_window(len)`).
 #[must_use]
 pub fn hann(len: usize) -> Vec<f32> {
@@ -107,24 +111,34 @@ impl Stft {
             magnitude: Vec::with_capacity(frames * bins),
             phase: Vec::with_capacity(frames * bins),
         };
-        let mut re = vec![0.0f64; n];
-        let mut im = vec![0.0f64; n];
-        for f in 0..frames {
-            let start = (f * self.hop) as isize - half as isize;
-            for k in 0..n {
-                re[k] = f64::from(at(start + k as isize) * w[k]);
-                im[k] = 0.0;
+        out.magnitude.resize(frames * bins, 0.0);
+        out.phase.resize(frames * bins, 0.0);
+        let mut re = vec![[0.0; LANES]; n];
+        let mut im = vec![[0.0; LANES]; n];
+        let mut hold = Hold::default();
+        for from in (0..frames).step_by(LANES) {
+            let count = LANES.min(frames - from);
+            im.fill([0.0; LANES]);
+            for (k, re) in re.iter_mut().enumerate() {
+                for (lane, re) in re.iter_mut().enumerate().take(count) {
+                    let start = ((from + lane) * self.hop) as isize - half as isize;
+                    *re = f64::from(at(start + k as isize) * w[k]);
+                }
             }
-            dft.run(&mut re, &mut im, false);
+            dft.of(&mut re, &mut im, false, &mut hold);
             // A real signal's DC and Nyquist bins are real: their angle is
             // 0 or π, never the -π a rounding's sign makes of it.
-            im[0] = 0.0;
+            im[0] = [0.0; LANES];
             if n.is_multiple_of(2) {
-                im[half] = 0.0;
+                im[half] = [0.0; LANES];
             }
             for k in 0..bins {
-                out.magnitude.push(re[k].hypot(im[k]) as f32);
-                out.phase.push(im[k].atan2(re[k]) as f32);
+                let angle = lanes::atan2(&im[k], &re[k]);
+                for lane in 0..count {
+                    let at = (from + lane) * bins + k;
+                    out.magnitude[at] = re[k][lane].hypot(im[k][lane]) as f32;
+                    out.phase[at] = angle[lane] as f32;
+                }
             }
         }
         out
@@ -180,10 +194,15 @@ impl Overlap {
     /// The samples settled by the frames of `magnitude` and `phase`.
     pub fn push(&mut self, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
         assert_eq!(magnitude.len(), phase.len(), "a phase a magnitude");
-        self.push_bins(magnitude.len(), |b| {
-            let (m, p) = (f64::from(magnitude[b]), f64::from(phase[b]));
-            (m * p.cos(), m * p.sin())
-        })
+        let mut bins = Vec::with_capacity(magnitude.len() + LANES);
+        for (magnitude, phase) in magnitude.chunks(LANES).zip(phase.chunks(LANES)) {
+            let mut angle = [0.0; LANES];
+            (angle.iter_mut().zip(phase)).for_each(|(angle, &p)| *angle = f64::from(p));
+            let (sin, cos) = lanes::sin_cos(&angle);
+            let turned = magnitude.iter().zip(cos.iter().zip(&sin));
+            bins.extend(turned.map(|(&m, (cos, sin))| (f64::from(m) * cos, f64::from(m) * sin)));
+        }
+        self.push_bins(magnitude.len(), |b| bins[b])
     }
 
     /// The samples settled by the frames whose `len` bins `bin` gives the
@@ -197,31 +216,38 @@ impl Overlap {
         );
         assert!(len.is_multiple_of(bins), "a frame holds {bins} bins");
         let mut out = Vec::with_capacity(len / bins * hop);
-        let (mut re, mut im) = (vec![0.0f64; n], vec![0.0f64; n]);
-        for frame in (0..len).step_by(bins) {
+        let (mut re, mut im) = (vec![[0.0; LANES]; n], vec![[0.0; LANES]; n]);
+        let mut hold = Hold::default();
+        let frames = len / bins;
+        for from in (0..frames).step_by(LANES) {
+            let count = LANES.min(frames - from);
             // the full spectrum, Hermitian: a one-sided spectrum's DC and
             // Nyquist bins read as real (as irfft reads them)
             for k in 0..n {
                 let (b, conj) = if k < bins { (k, false) } else { (n - k, true) };
-                let (real, imaginary) = bin(frame + b);
                 let real_only = b == 0 || (n % 2 == 0 && b == half);
-                re[k] = real;
-                im[k] = if real_only {
-                    0.0
-                } else if conj {
-                    -imaginary
-                } else {
-                    imaginary
-                };
+                for lane in 0..count {
+                    let (real, imaginary) = bin((from + lane) * bins + b);
+                    re[k][lane] = real;
+                    im[k][lane] = if real_only {
+                        0.0
+                    } else if conj {
+                        -imaginary
+                    } else {
+                        imaginary
+                    };
+                }
             }
-            self.dft.run(&mut re, &mut im, true);
-            for k in 0..n {
-                let wk = f64::from(self.window[k]);
-                self.sum[k] += re[k] / n as f64 * wk;
-                self.env[k] += wk * wk;
+            self.dft.of(&mut re, &mut im, true, &mut hold);
+            for lane in 0..count {
+                for (k, re) in re.iter().enumerate() {
+                    let wk = f64::from(self.window[k]);
+                    self.sum[k] += re[lane] / n as f64 * wk;
+                    self.env[k] += wk * wk;
+                }
+                self.settle(hop, &mut out);
+                self.frames += 1;
             }
-            self.settle(hop, &mut out);
-            self.frames += 1;
         }
         out
     }
@@ -547,6 +573,61 @@ pub struct Dft {
     sin: Vec<f64>,
 }
 
+/// What a [`Dft`] transforms: a value, or one of each of several signals.
+trait Point: Copy {
+    const ZERO: Self;
+    fn by(self, factor: f64) -> Self;
+    fn and(self, other: Self) -> Self;
+    fn less(self, other: Self) -> Self;
+}
+
+impl Point for f64 {
+    const ZERO: f64 = 0.0;
+    #[inline(always)]
+    fn by(self, factor: f64) -> f64 {
+        self * factor
+    }
+    #[inline(always)]
+    fn and(self, other: f64) -> f64 {
+        self + other
+    }
+    #[inline(always)]
+    fn less(self, other: f64) -> f64 {
+        self - other
+    }
+}
+
+impl Point for Lanes {
+    const ZERO: Lanes = [0.0; LANES];
+    #[inline(always)]
+    fn by(self, factor: f64) -> Lanes {
+        std::array::from_fn(|i| self[i] * factor)
+    }
+    #[inline(always)]
+    fn and(self, other: Lanes) -> Lanes {
+        std::array::from_fn(|i| self[i] + other[i])
+    }
+    #[inline(always)]
+    fn less(self, other: Lanes) -> Lanes {
+        std::array::from_fn(|i| self[i] - other[i])
+    }
+}
+
+/// A [`Dft`]'s scratch: the signal it came from, and the parts of a prime.
+struct Hold<T> {
+    from: (Vec<T>, Vec<T>),
+    part: Vec<(T, T)>,
+}
+
+impl<T> Default for Hold<T> {
+    fn default() -> Hold<T> {
+        Hold {
+            from: (Vec::new(), Vec::new()),
+            part: Vec::new(),
+        }
+    }
+}
+
 impl Dft {
     #[must_use]
     pub fn new(n: usize) -> Dft {
@@ -574,34 +655,38 @@ impl Dft {
     /// `re + i·im` transformed in place, `e^(-2πikn/N)` (or `+` if
     /// `inverse`), unscaled.
     pub fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let from = (re.to_vec(), im.to_vec());
+        self.of(re, im, inverse, &mut Hold::default());
+    }
+
+    /// [`Dft::run`] of one signal or of several side by side, its scratch
+    /// kept in `hold`.
+    fn of<T: Point>(&self, re: &mut [T], im: &mut [T], inverse: bool, hold: &mut Hold<T>) {
+        let Hold { from, part } = hold;
+        from.0.clear();
+        from.0.extend_from_slice(re);
+        from.1.clear();
+        from.1.extend_from_slice(im);
         let widest = self.factors.last().copied().unwrap_or(1);
-        let mut part = vec![(0.0, 0.0); widest];
+        part.resize(widest, (T::ZERO, T::ZERO));
         let sign = if inverse { 1.0 } else { -1.0 };
-        self.split(
-            &self.factors,
-            (&from.0, &from.1),
-            1,
-            sign,
-            re,
-            im,
-            &mut part,
-        );
+        let from = (&from.0[..], &from.1[..]);
+        self.split(&self.factors, from, 1, sign, re, im, part);
     }
 
     /// The transform of every `stride`-th point of `from` into `re` and
     /// `im`, whose length is the product of `factors`: `p` transforms of
     /// every `p`-th of those points, joined.
     #[allow(clippy::too_many_arguments)]
-    fn split(
+    #[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+    fn split<T: Point>(
         &self,
         factors: &[usize],
-        from: (&[f64], &[f64]),
+        from: (&[T], &[T]),
         stride: usize,
         sign: f64,
-        re: &mut [f64],
-        im: &mut [f64],
-        part: &mut [(f64, f64)],
+        re: &mut [T],
+        im: &mut [T],
+        part: &mut [(T, T)],
     ) {
         let Some((&p, rest)) = factors.split_first() else {
             (re[0], im[0]) = (from.0[0], from.1[0]);
@@ -628,24 +713,25 @@ impl Dft {
             let (im, im_odd) = im.split_at_mut(m);
             for k in 0..m {
                 let (c, s) = root(k);
-                let tr = re_odd[k] * c - im_odd[k] * s;
-                let ti = re_odd[k] * s + im_odd[k] * c;
-                (re_odd[k], im_odd[k]) = (re[k] - tr, im[k] - ti);
-                (re[k], im[k]) = (re[k] + tr, im[k] + ti);
+                let tr = re_odd[k].by(c).less(im_odd[k].by(s));
+                let ti = re_odd[k].by(s).and(im_odd[k].by(c));
+                (re_odd[k], im_odd[k]) = (re[k].less(tr), im[k].less(ti));
+                (re[k], im[k]) = (re[k].and(tr), im[k].and(ti));
             }
             return;
         }
         for k in 0..m {
             for (i, held) in part[..p].iter_mut().enumerate() {
                 let ((c, s), at) = (root(i * k), i * m + k);
-                *held = (re[at] * c - im[at] * s, re[at] * s + im[at] * c);
+                let real = re[at].by(c).less(im[at].by(s));
+                *held = (real, re[at].by(s).and(im[at].by(c)));
             }
             for q in 0..p {
                 let (mut sr, mut si) = part[0];
                 for (i, &(a, b)) in part[..p].iter().enumerate().skip(1) {
                     let (c, s) = root(i * q % p * m);
-                    sr += a * c - b * s;
-                    si += a * s + b * c;
+                    sr = sr.and(a.by(c).less(b.by(s)));
+                    si = si.and(a.by(s).and(b.by(c)));
                 }
                 (re[q * m + k], im[q * m + k]) = (sr, si);
             }
@@ -687,83 +773,98 @@ impl SineSource {
         let rate = f64::from(self.rate);
         // a sample's phase step, a cycle's fraction, per harmonic
         let mut rad = vec![0.0f64; len * h];
-        for t in 0..len {
-            for k in 0..h {
-                rad[t * h + k] = (f64::from(f0[t]) * (k + 1) as f64 / rate).rem_euclid(1.0);
+        for (rad, &f0) in rad.chunks_mut(h).zip(f0) {
+            for (k, r) in rad.iter_mut().enumerate() {
+                let turn = f64::from(f0) * (k + 1) as f64 / rate;
+                let under = (0.0..1.0).contains(&turn);
+                *r = if under { turn } else { turn.rem_euclid(1.0) };
             }
         }
         // the first sample's overtones start at a random phase
         for r in rad.iter_mut().take(h).skip(1) {
             *r += rng.uniform();
         }
-        let mut phase = vec![0.0f64; len * h];
+        let mut phase = vec![0.0f64; (len * h).next_multiple_of(LANES)];
         let u = self.integrate.max(1);
+        let down = len / u;
+        let mut acc = vec![0.0; h];
         if u == 1 {
-            for k in 0..h {
-                let mut acc = 0.0;
-                for t in 0..len {
-                    acc += rad[t * h + k];
-                    phase[t * h + k] = acc * 2.0 * PI;
+            for (phase, rad) in phase.chunks_mut(h).zip(rad.chunks(h)) {
+                for ((p, acc), r) in phase.iter_mut().zip(&mut acc).zip(rad) {
+                    *acc += r;
+                    *p = *acc * 2.0 * PI;
                 }
             }
         } else {
-            let down = len / u;
-            for k in 0..h {
-                let col: Vec<f64> = (0..len).map(|t| rad[t * h + k]).collect();
-                let mut acc = 0.0;
-                let coarse: Vec<f64> = linear(&col, down)
-                    .into_iter()
-                    .map(|r| {
-                        acc += r;
-                        acc * 2.0 * PI * u as f64
-                    })
-                    .collect();
-                for (t, p) in linear(&coarse, down * u).into_iter().enumerate() {
-                    phase[t * h + k] = p;
+            let mut coarse = vec![0.0; down * h];
+            for (coarse, at) in coarse.chunks_mut(h).zip(between(len, down)) {
+                for (k, (c, acc)) in coarse.iter_mut().zip(&mut acc).enumerate() {
+                    *acc += at.of(&rad, h, k);
+                    *c = *acc * 2.0 * PI * u as f64;
+                }
+            }
+            for (phase, at) in phase.chunks_mut(h).zip(between(down, down * u)) {
+                for (k, p) in phase.iter_mut().enumerate() {
+                    *p = at.of(&coarse, h, k);
                 }
             }
         }
         let amp = f64::from(self.sine_amp);
         let mut out = vec![0.0f32; len * h];
-        for t in 0..len {
-            let voiced = f0[t] > self.voiced_threshold;
-            let noise_amp = if voiced {
-                f64::from(self.noise_std)
-            } else {
-                amp / 3.0
-            };
-            for k in 0..h {
-                let sine = if voiced {
-                    phase[t * h + k].sin() * amp
-                } else {
-                    0.0
+        let voiced = |at: usize| f0.get(at / h).is_some_and(|&f0| f0 > self.voiced_threshold);
+        for (from, out) in (0..).step_by(LANES).zip(out.chunks_mut(LANES)) {
+            let mut draws = [[1.0; LANES], [0.0; LANES]];
+            for lane in 0..out.len() {
+                draws[0][lane] = rng.uniform().max(1e-300);
+                draws[1][lane] = 2.0 * PI * rng.uniform();
+            }
+            let (logs, (_, turned)) = (lanes::ln(&draws[0]), lanes::sin_cos(&draws[1]));
+            let held = std::array::from_fn(|lane| phase[from + lane]);
+            let (sines, _) = lanes::sin_cos(&held);
+            for (lane, out) in out.iter_mut().enumerate() {
+                let (sine, noise_amp) = match voiced(from + lane) {
+                    true => (sines[lane] * amp, f64::from(self.noise_std)),
+                    false => (0.0, amp / 3.0),
                 };
-                out[t * h + k] = (sine + noise_amp * rng.normal()) as f32;
+                let normal = (-2.0_f64 * logs[lane]).sqrt() * turned[lane];
+                *out = (sine + noise_amp * normal) as f32;
             }
         }
         out
     }
 }
 
-/// `x` resampled to `len` points linearly, as torch's
-/// `interpolate(mode = "linear", align_corners = False)` resamples it.
-fn linear(x: &[f64], len: usize) -> Vec<f64> {
-    if x.is_empty() {
-        return vec![0.0; len];
-    }
-    let scale = x.len() as f64 / len as f64;
-    (0..len)
-        .map(|i| {
-            let src = ((i as f64 + 0.5) * scale - 0.5).max(0.0);
-            let lo = (src.floor() as usize).min(x.len() - 1);
-            let hi = (lo + 1).min(x.len() - 1);
-            let l = src - lo as f64;
-            x[lo] * (1.0 - l) + x[hi] * l
-        })
-        .collect()
+/// Where a point lies between two of a row of them.
+struct Between {
+    low: usize,
+    high: usize,
+    share: f64,
 }
 
-/// A small seeded generator: SplitMix64 draws, Box-Muller normals.
+impl Between {
+    /// Column `k` there of rows of `h`.
+    #[inline(always)]
+    fn of(&self, rows: &[f64], h: usize, k: usize) -> f64 {
+        rows[self.low * h + k] * (1.0 - self.share) + rows[self.high * h + k] * self.share
+    }
+}
+
+/// Where the points of `from` resampled to `len` linearly lie, as torch's
+/// `interpolate(mode = "linear", align_corners = False)` resamples them.
+fn between(from: usize, len: usize) -> impl Iterator<Item = Between> {
+    let scale = from as f64 / len as f64;
+    (0..len).map(move |i| {
+        let at = ((i as f64 + 0.5) * scale - 0.5).max(0.0);
+        let low = (at.floor() as usize).min(from.saturating_sub(1));
+        Between {
+            low,
+            high: (low + 1).min(from.saturating_sub(1)),
+            share: at - low as f64,
+        }
+    })
+}
+
+/// A small seeded generator: SplitMix64 draws.
 struct Rng(u64);
 
 impl Rng {
@@ -782,12 +883,6 @@ impl Rng {
     /// Uniform in `[0, 1)`.
     fn uniform(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn normal(&mut self) -> f64 {
-        let u = self.uniform().max(1e-300);
-        let v = self.uniform();
-        (-2.0 * u.ln()).sqrt() * (2.0 * PI * v).cos()
     }
 }
 
@@ -827,6 +922,7 @@ mod tests {
             assert_eq!(s.bins, stft.n_fft / 2 + 1);
             let y = stft.inverse(s.frames, &s.magnitude, &s.phase);
             assert_eq!(y.len(), x.len());
+            assert!(y.iter().all(|v| v.is_finite()));
             let worst = x
                 .iter()
                 .zip(&y)

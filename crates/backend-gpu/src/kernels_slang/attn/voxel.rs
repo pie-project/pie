@@ -6,7 +6,7 @@ use dtype::Dtype;
 use crate::kernels_slang::conv::{clips_of, even_row, row_grid};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const VOXEL: &str = "attn/voxel.slang";
 
@@ -20,11 +20,12 @@ fn entry(channels: u32) -> Result<&'static str, Error> {
         1..=256 => Ok("attn_voxel_bf16_c_256"),
         257..=512 => Ok("attn_voxel_bf16_c_512"),
         513..=1024 => Ok("attn_voxel_bf16_c_1024"),
+        1025..=1536 => Ok("attn_voxel_bf16_c_1536"),
         other => Err(refuse(
             OP,
             format!(
                 "no attention is instantiated for a {other}-wide head; this one holds 256, \
-                 512 and 1024"
+                 512, 1024 and 1536"
             ),
         )),
     }
@@ -35,13 +36,13 @@ fn entry(channels: u32) -> Result<&'static str, Error> {
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     ctx: &Ctx<'_>,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    grid: Tensor,
+    q: Placed,
+    k: Placed,
+    v: Placed,
+    grid: Placed,
     segment: poem_ir::VoxelSegment,
     sm_scale: f32,
-    y: Tensor,
+    y: Placed,
     base: u32,
 ) -> Result<(), Error> {
     for t in [q, k, v, y] {
@@ -52,7 +53,7 @@ pub fn attention(
             });
         }
     }
-    let clips = clips_of(OP, grid)?;
+    let clips = clips_of(OP, grid.of)?;
     let channels = q.width;
     if k.width != channels || v.width != channels || y.width != channels {
         return Err(refuse(
@@ -87,15 +88,8 @@ pub fn attention(
     let entry = match (one_view, entry(channels)?) {
         (true, "attn_voxel_bf16_c_256") => "attn_voxel_self_bf16_c_256",
         (true, "attn_voxel_bf16_c_512") => "attn_voxel_self_bf16_c_512",
-        (true, other) => {
-            return Err(refuse(
-                OP,
-                format!(
-                    "one value at the query, key and value of a {channels}-wide head, which \
-                     `{other}` reads through three views this host refuses to overlap"
-                ),
-            ));
-        }
+        (true, "attn_voxel_bf16_c_1024") => "attn_voxel_self_bf16_c_1024",
+        (true, _) => "attn_voxel_self_bf16_c_1536",
         (false, entry) => entry,
     };
     let (shape, span) = row_grid(THREADS, q.rows, THREADS);
@@ -114,6 +108,11 @@ pub fn attention(
             q.rows.arg(),
             span.arg(),
             stated(OP, base)?.arg(),
+            q.at.arg(),
+            k.at.arg(),
+            v.at.arg(),
+            y.at.arg(),
+            grid.at.arg(),
         ],
     )
 }

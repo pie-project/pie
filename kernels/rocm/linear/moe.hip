@@ -6,6 +6,7 @@
 // token r / top_k's pick r % top_k, and a window states live tokens.
 
 #include "linear/moe_kit.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -13,7 +14,7 @@ namespace pie::linear {
 
 // A router holds a token's scores in registers, kRouterSlots a lane (score
 // j in lane j % kWave, slot j / kWave), and one wavefront picks.
-constexpr int kRouterMax = 512;
+constexpr int kRouterMax = 1024;
 constexpr int kRouterSlots = kRouterMax / kWave;
 
 struct Ranked {
@@ -92,13 +93,6 @@ __device__ __forceinline__ int router_pick(Ranked& s, float& weight) {
     return bi;
 }
 
-// Row `n` of a windowed router launch, or -1 when the window has it dead.
-__device__ __forceinline__ long long router_row(const u32* win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return -1;
-    return window.plane(blockIdx.x);
-}
-
 // Loads a row's `E` scores through f(x) -> (rank, keep).
 template <class T, class F>
 __device__ __forceinline__ Ranked router_load(const T* __restrict__ row, int E, F&& f) {
@@ -122,12 +116,11 @@ __device__ __forceinline__ Ranked router_load(const T* __restrict__ row, int E, 
 // softmax over the row, the top K by probability, renormalized over the
 // picks (and scaled by `gain[expert]` when given). One wavefront a row.
 template <class T>
-__device__ __forceinline__ void topk_softmax_row(const T* __restrict__ logits, const T* __restrict__ gain,
-                                                 i32* __restrict__ topk_idx, float* __restrict__ topk_w, int E, int K,
-                                                 const u32* __restrict__ win) {
+__device__ __forceinline__ void topk_softmax_row(Live live, const T* __restrict__ logits, const T* __restrict__ gain,
+                                                 i32* __restrict__ topk_idx, float* __restrict__ topk_w, int E, int K) {
     if (threadIdx.x >= kWave) return;
-    const long long row = router_row(win);
-    if (row < 0) return;
+    if (live.past<u32>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     Ranked s = router_load(logits + row * E, E, [](int, float x, float& r, float& k) { r = k = x; });
     float m = neg_inf();
 #pragma unroll
@@ -168,33 +161,50 @@ __device__ __forceinline__ void topk_softmax_row(const T* __restrict__ logits, c
 }
 
 template <class T>
-__global__ __launch_bounds__(64) void moe_topk_softmax(const T* __restrict__ logits, const T* __restrict__,
-                                                       const T* __restrict__, i32* __restrict__ topk_idx,
-                                                       float* __restrict__ topk_w, int num_experts, int K, int,
-                                                       const u32* __restrict__ win) {
-    topk_softmax_row<T>(logits, nullptr, topk_idx, topk_w, num_experts, K, win);
+__device__ __forceinline__ void moe_topk_softmax_rows(
+    Live live, const T* __restrict__ logits, const T* __restrict__ act, const T* __restrict__ bias,
+    i32* __restrict__ topk_idx, float* __restrict__ topk_w, int num_experts, int K, int hidden) {
+    topk_softmax_row<T>(live, logits, nullptr, topk_idx, topk_w, num_experts, K);
 }
 
 template <class T>
-__global__ __launch_bounds__(64) void moe_topk_softmax_scaled(const T* __restrict__ logits, const T* __restrict__,
-                                                              const T* __restrict__ per_expert_scale,
-                                                              i32* __restrict__ topk_idx, float* __restrict__ topk_w,
-                                                              int num_experts, int K, int,
-                                                              const u32* __restrict__ win) {
-    topk_softmax_row<T>(logits, per_expert_scale, topk_idx, topk_w, num_experts, K, win);
+__global__ __launch_bounds__(64) void moe_topk_softmax(
+        const T* __restrict__ logits, const T* __restrict__ act, const T* __restrict__ bias,
+        i32* __restrict__ topk_idx, float* __restrict__ topk_w, int num_experts, int K, int hidden,
+        FireWindow win) {
+    windowed<&moe_topk_softmax_rows<T>>(
+        win, by_rows(logits, num_experts), act, bias, by_rows(topk_idx, K), by_rows(topk_w, K),
+        num_experts, K, hidden);
+}
+
+template <class T>
+__device__ __forceinline__ void moe_topk_softmax_scaled_rows(
+    Live live, const T* __restrict__ logits, const T* __restrict__ act,
+    const T* __restrict__ per_expert_scale, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    int num_experts, int K, int hidden) {
+    topk_softmax_row<T>(live, logits, per_expert_scale, topk_idx, topk_w, num_experts, K);
+}
+
+template <class T>
+__global__ __launch_bounds__(64) void moe_topk_softmax_scaled(
+        const T* __restrict__ logits, const T* __restrict__ act,
+        const T* __restrict__ per_expert_scale, i32* __restrict__ topk_idx,
+        float* __restrict__ topk_w, int num_experts, int K, int hidden, FireWindow win) {
+    windowed<&moe_topk_softmax_scaled_rows<T>>(
+        win, by_rows(logits, num_experts), act, per_expert_scale, by_rows(topk_idx, K),
+        by_rows(topk_w, K), num_experts, K, hidden);
 }
 
 // The top K by score + bias (no bias: by score), weighed by the score;
 // renormalized to `scaling` over the picks when asked, else scaled by it.
 // Picks past E land expert 0 at weight 0.
 template <class T, class F>
-__device__ __forceinline__ void topk_biased_row(const T* __restrict__ logits, i32* __restrict__ topk_idx,
+__device__ __forceinline__ void topk_biased_row(Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx,
                                                 float* __restrict__ topk_w, const float* __restrict__ bias, int E,
-                                                int K, bool renormalize, float scaling, const u32* __restrict__ win,
-                                                F&& score) {
+                                                int K, bool renormalize, float scaling, F&& score) {
     if (threadIdx.x >= kWave) return;
-    const long long row = router_row(win);
-    if (row < 0) return;
+    if (live.past<u32>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     Ranked s = router_load(logits + row * E, E, [&](int e, float x, float& r, float& k) {
         k = score(x);
         r = bias != nullptr ? k + bias[e] : k;
@@ -227,37 +237,52 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 }
 
 template <class T>
-__global__ __launch_bounds__(64) void moe_topk_sigmoid(const T* __restrict__ logits, i32* __restrict__ topk_idx,
-                                                       float* __restrict__ topk_w,
-                                                       const float* __restrict__ correction_bias, int E, int K,
-                                                       bool renormalize, float routed_scaling_factor,
-                                                       const u32* __restrict__ win) {
-    topk_biased_row(logits, topk_idx, topk_w, correction_bias, E, K, renormalize, routed_scaling_factor, win,
-                    router_sigmoid);
+__device__ __forceinline__ void moe_topk_sigmoid_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    const float* __restrict__ correction_bias, int E, int K, bool renormalize,
+    float routed_scaling_factor) {
+    topk_biased_row(live, logits, topk_idx, topk_w, correction_bias, E, K, renormalize, routed_scaling_factor, router_sigmoid);
 }
 
 template <class T>
-__global__ __launch_bounds__(64) void moe_topk_sqrt_softplus(const T* __restrict__ logits, i32* __restrict__ topk_idx,
-                                                             float* __restrict__ topk_w,
-                                                             const float* __restrict__ correction_bias, int E, int K,
-                                                             bool renormalize, float routed_scaling_factor,
-                                                             const u32* __restrict__ win) {
-    topk_biased_row(logits, topk_idx, topk_w, correction_bias, E, K, renormalize, routed_scaling_factor, win,
-                    sqrt_softplus);
+__global__ __launch_bounds__(64) void moe_topk_sigmoid(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        const float* __restrict__ correction_bias, int E, int K, bool renormalize,
+        float routed_scaling_factor, FireWindow win) {
+    windowed<&moe_topk_sigmoid_rows<T>>(
+        win, by_rows(logits, E), by_rows(topk_idx, K), by_rows(topk_w, K), correction_bias, E, K,
+        renormalize, routed_scaling_factor);
+}
+
+template <class T>
+__device__ __forceinline__ void moe_topk_sqrt_softplus_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    const float* __restrict__ correction_bias, int E, int K, bool renormalize,
+    float routed_scaling_factor) {
+    topk_biased_row(live, logits, topk_idx, topk_w, correction_bias, E, K, renormalize, routed_scaling_factor, sqrt_softplus);
+}
+
+template <class T>
+__global__ __launch_bounds__(64) void moe_topk_sqrt_softplus(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        const float* __restrict__ correction_bias, int E, int K, bool renormalize,
+        float routed_scaling_factor, FireWindow win) {
+    windowed<&moe_topk_sqrt_softplus_rows<T>>(
+        win, by_rows(logits, E), by_rows(topk_idx, K), by_rows(topk_w, K), correction_bias, E, K,
+        renormalize, routed_scaling_factor);
 }
 
 // A row of E routed + S sink scores: the top K routed by sigmoid + bias,
 // then every sink, all weighed by sigmoid and normalized together to
 // scaling · global_scale. Picks past E land expert -1 at weight 0.
 template <class T>
-__global__ __launch_bounds__(64) void moe_topk_sigmoid_sink(const T* __restrict__ logits, i32* __restrict__ topk_idx,
-                                                            float* __restrict__ topk_w,
-                                                            const float* __restrict__ correction_bias,
-                                                            const float* __restrict__ global_scale, int E, int S,
-                                                            int K, float scaling, const u32* __restrict__ win) {
+__device__ __forceinline__ void moe_topk_sigmoid_sink_rows(
+    Live live, const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+    const float* __restrict__ correction_bias, const float* __restrict__ global_scale, int E, int S,
+    int K, float scaling) {
     if (threadIdx.x >= kWave) return;
-    const long long row = router_row(win);
-    if (row < 0) return;
+    if (live.past<u32>(blockIdx.x)) return;
+    const long long row = blockIdx.x;
     const int W = E + S;
     const T* x = logits + row * W;
     Ranked s = router_load(x, E, [&](int e, float v, float& r, float& k) {
@@ -294,6 +319,16 @@ __global__ __launch_bounds__(64) void moe_topk_sigmoid_sink(const T* __restrict_
     }
 }
 
+template <class T>
+__global__ __launch_bounds__(64) void moe_topk_sigmoid_sink(
+        const T* __restrict__ logits, i32* __restrict__ topk_idx, float* __restrict__ topk_w,
+        const float* __restrict__ correction_bias, const float* __restrict__ global_scale, int E,
+        int S, int K, float scaling, FireWindow win) {
+    windowed<&moe_topk_sigmoid_sink_rows<T>>(
+        win, by_rows(logits, 1ull * (E + S)), by_rows(topk_idx, 1ull * (K + S)),
+        by_rows(topk_w, 1ull * (K + S)), correction_bias, global_scale, E, S, K, scaling);
+}
+
 // ---------------------------------------------------------------- folds --
 
 // y[n][h] = Σ_k weights[n][k] · routed[n·top_k + k][h], in rank order;
@@ -302,24 +337,26 @@ __global__ __launch_bounds__(64) void moe_topk_sigmoid_sink(const T* __restrict_
 // gate is act[n] · gate_w, rounded, the block's own. VEC elements a thread
 // (8: hidden a multiple of 8, the rows 16-byte aligned).
 template <class T, int VEC>
-__global__ void moe_weighted_sum(T* __restrict__ out, const T* __restrict__ src, const float* __restrict__ weights,
-                                 int top_k, int hidden, const T* __restrict__ shared, const T* __restrict__ gate,
-                                 int gate_stride, const u32* __restrict__ win, const T* __restrict__ gate_w,
-                                 const T* __restrict__ act, int k) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+__device__ __forceinline__ void moe_weighted_sum_rows(
+    Live live, T* __restrict__ out, const T* __restrict__ src, const float* __restrict__ weights,
+    int top_k, int hidden, const T* __restrict__ shared, const T* __restrict__ gate,
+    int gate_stride, const T* __restrict__ gate_w, const T* __restrict__ act, int k) {
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     float logit = 0.f;
     if (gate_w != nullptr) {
-        __shared__ float red[kWave];
-        float dot = 0.f;
-        for (int c = static_cast<int>(threadIdx.x) * 8; c < k; c += static_cast<int>(blockDim.x) * 8) {
-            const Pack8<T> a = *reinterpret_cast<const Pack8<T>*>(act + n * k + c);
-            const Pack8<T> w = *reinterpret_cast<const Pack8<T>*>(gate_w + c);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) dot = fmaf(to_f32(a.v[j]), to_f32(w.v[j]), dot);
+        // (a fused gate's, which reads eight 2-byte elements a pack)
+        if constexpr (sizeof(T) == 2) {
+            __shared__ float red[kWave];
+            float dot = 0.f;
+            for (int c = static_cast<int>(threadIdx.x) * 8; c < k; c += static_cast<int>(blockDim.x) * 8) {
+                const Pack8<T> a = *reinterpret_cast<const Pack8<T>*>(act + n * k + c);
+                const Pack8<T> w = *reinterpret_cast<const Pack8<T>*>(gate_w + c);
+    #pragma unroll
+                for (int j = 0; j < 8; ++j) dot = fmaf(to_f32(a.v[j]), to_f32(w.v[j]), dot);
+            }
+            logit = to_f32(from_f32<T>(block_sum(dot, red)));
         }
-        logit = to_f32(from_f32<T>(block_sum(dot, red)));
     } else if (shared != nullptr) {
         logit = to_f32(gate[n * gate_stride]);
     }
@@ -353,15 +390,27 @@ __global__ void moe_weighted_sum(T* __restrict__ out, const T* __restrict__ src,
     }
 }
 
+template <class T, int VEC>
+__global__ void moe_weighted_sum(
+        T* __restrict__ out, const T* __restrict__ src, const float* __restrict__ weights,
+        int top_k, int hidden, const T* __restrict__ shared, const T* __restrict__ gate,
+        int gate_stride, FireWindow win, const T* __restrict__ gate_w, const T* __restrict__ act,
+        int k) {
+    windowed<&moe_weighted_sum_rows<T, VEC>>(
+        win, by_rows(out, hidden), by_rows(src, 1ull * top_k * hidden), by_rows(weights, top_k),
+        top_k, hidden, by_rows(shared, hidden), by_rows(gate, gate_stride), gate_stride, gate_w,
+        by_rows(act, k), k);
+}
+
 // y[n][h] = Σ_k src[n·top_k + k][h] + shared[n][h], the routed rows already
 // weighted, summed in f32 and rounded once; VEC columns a lane (8: one
 // 16-byte pack of every row, the width a whole number of them).
 template <class T, int VEC>
-__global__ void moe_sum_add(T* __restrict__ out, const T* __restrict__ src, const T* __restrict__ shared,
-                            int top_k, int hidden, const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+__device__ __forceinline__ void moe_sum_add_rows(
+    Live live, T* __restrict__ out, const T* __restrict__ src, const T* __restrict__ shared,
+    int top_k, int hidden) {
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     const int h = (blockIdx.y * blockDim.x + threadIdx.x) * VEC;
     if (h >= hidden) return;
     const long long base = n * top_k;
@@ -383,16 +432,25 @@ __global__ void moe_sum_add(T* __restrict__ out, const T* __restrict__ src, cons
     }
 }
 
+template <class T, int VEC>
+__global__ void moe_sum_add(
+        T* __restrict__ out, const T* __restrict__ src, const T* __restrict__ shared, int top_k,
+        int hidden, FireWindow win) {
+    windowed<&moe_sum_add_rows<T, VEC>>(
+        win, by_rows(out, hidden), by_rows(src, 1ull * top_k * hidden), by_rows(shared, hidden),
+        top_k, hidden);
+}
+
 // y[n][h] = x[n][h] + Σ_k weights[n][k] · bias[routes[n][k]][h]; a dead
 // route (expert < 0) adds nothing. The bias is a one-plane bank, read
 // through `expert_table` where the weight cache places it.
 template <class T>
-__global__ void moe_bias_sum(T* __restrict__ out, const T* __restrict__ x, const T* __restrict__ bias,
-                             const i32* __restrict__ topk_idx, const float* __restrict__ weights, int top_k,
-                             int hidden, const u32* __restrict__ win, const u64* __restrict__ expert_table) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+__device__ __forceinline__ void moe_bias_sum_rows(
+    Live live, T* __restrict__ out, const T* __restrict__ x, const T* __restrict__ bias,
+    const i32* __restrict__ topk_idx, const float* __restrict__ weights, int top_k, int hidden,
+    const u64* __restrict__ expert_table) {
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     const int h = blockIdx.y * blockDim.x + threadIdx.x;
     if (h >= hidden) return;
     const long long base = n * top_k, i = n * hidden + h;
@@ -403,6 +461,16 @@ __global__ void moe_bias_sum(T* __restrict__ out, const T* __restrict__ x, const
         acc += weights[base + k] * to_f32(expert_plane(bias, hidden, expert_table, 1, 0, e)[h]);
     }
     out[i] = from_f32<T>(acc);
+}
+
+template <class T>
+__global__ void moe_bias_sum(
+        T* __restrict__ out, const T* __restrict__ x, const T* __restrict__ bias,
+        const i32* __restrict__ topk_idx, const float* __restrict__ weights, int top_k, int hidden,
+        FireWindow win, const u64* __restrict__ expert_table) {
+    windowed<&moe_bias_sum_rows<T>>(
+        win, by_rows(out, hidden), by_rows(x, hidden), bias, by_rows(topk_idx, top_k),
+        by_rows(weights, top_k), top_k, hidden, expert_table);
 }
 
 // -------------------------------------------------- the aligned legs ----
@@ -541,43 +609,101 @@ __global__ void build_moe_leg_ptrs(const i32* __restrict__ expert_ids, const T* 
 // routes).
 // Grid (routes, ⌈N / (4·R)⌉), 256 threads; see stream_rows.
 template <class T, bool BY_TOKEN>
-__device__ __forceinline__ void select_gemv(const i32* __restrict__ topk_idx, const T* __restrict__ act,
+__device__ __forceinline__ void select_gemv(Live live, const i32* __restrict__ topk_idx, const T* __restrict__ act,
                                             const T* __restrict__ weight_base, T* __restrict__ out, int top_k, int K,
                                             int N, long long expert_stride, const u64* __restrict__ expert_table,
-                                            unsigned int* __restrict__ expert_hits, int rows_per_wave,
-                                            const u32* __restrict__ win) {
+                                            unsigned int* __restrict__ expert_hits, int rows_per_wave) {
     extern __shared__ __align__(16) unsigned char stream_smem[];
     const int route = blockIdx.x;
-    if (win != nullptr && route >= static_cast<int>(win[0]) * top_k) return;
-    const long long plane_route = win != nullptr ? route + static_cast<long long>(win[1]) * top_k : route;
-    const int expert = topk_idx[plane_route];
-    T* y = out + plane_route * N;
+    if (live.past(route, top_k)) return;
+    const long long at = route;
+    const int expert = topk_idx[at];
+    T* y = out + at * N;
     if (expert < 0) {
         stream_zero(y, N, rows_per_wave);
         return;
     }
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, 1u);
     const T* w = expert_plane(weight_base, expert_stride, expert_table, 1, 0, expert);
-    const T* x = act + (BY_TOKEN ? plane_route / top_k : plane_route) * K;
+    const T* x = act + (BY_TOKEN ? at / top_k : at) * K;
     stream_rows<StreamDense<T>, T>({w}, x, y, nullptr, N, K, rows_per_wave, stream_smem);
 }
 
 template <class T>
+__device__ __forceinline__ void moe_matmul_select_gemv_by_token_rows(
+    Live live, const i32* __restrict__ topk_idx, const T* __restrict__ act,
+    const T* __restrict__ weight_base, T* __restrict__ out, int top_k, int K, int N,
+    long long expert_stride, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits, int rows_per_wave) {
+    select_gemv<T, true>(live, topk_idx, act, weight_base, out, top_k, K, N, expert_stride, expert_table, expert_hits,
+                         rows_per_wave);
+}
+
+template <class T>
 __global__ __launch_bounds__(256) void moe_matmul_select_gemv_by_token(
-    const i32* __restrict__ topk_idx, const T* __restrict__ act, const T* __restrict__ weight_base,
-    T* __restrict__ out, int top_k, int K, int N, long long expert_stride, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits, int rows_per_wave, const u32* __restrict__ win) {
-    select_gemv<T, true>(topk_idx, act, weight_base, out, top_k, K, N, expert_stride, expert_table, expert_hits,
-                         rows_per_wave, win);
+        const i32* __restrict__ topk_idx, const T* __restrict__ act,
+        const T* __restrict__ weight_base, T* __restrict__ out, int top_k, int K, int N,
+        long long expert_stride, const u64* __restrict__ expert_table,
+        unsigned int* __restrict__ expert_hits, int rows_per_wave, FireWindow win) {
+    windowed<&moe_matmul_select_gemv_by_token_rows<T>>(
+        win, by_rows(topk_idx, top_k), by_rows(act, K), weight_base, by_rows(out, 1ull * top_k * N),
+        top_k, K, N, expert_stride, expert_table, expert_hits, rows_per_wave);
+}
+
+template <class T>
+__device__ __forceinline__ void moe_matmul_select_gemv_by_route_rows(
+    Live live, const i32* __restrict__ topk_idx, const T* __restrict__ act,
+    const T* __restrict__ weight_base, T* __restrict__ out, int top_k, int K, int N,
+    long long expert_stride, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits, int rows_per_wave) {
+    select_gemv<T, false>(live, topk_idx, act, weight_base, out, top_k, K, N, expert_stride, expert_table, expert_hits,
+                          rows_per_wave);
 }
 
 template <class T>
 __global__ __launch_bounds__(256) void moe_matmul_select_gemv_by_route(
-    const i32* __restrict__ topk_idx, const T* __restrict__ act, const T* __restrict__ weight_base,
-    T* __restrict__ out, int top_k, int K, int N, long long expert_stride, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits, int rows_per_wave, const u32* __restrict__ win) {
-    select_gemv<T, false>(topk_idx, act, weight_base, out, top_k, K, N, expert_stride, expert_table, expert_hits,
-                          rows_per_wave, win);
+        const i32* __restrict__ topk_idx, const T* __restrict__ act,
+        const T* __restrict__ weight_base, T* __restrict__ out, int top_k, int K, int N,
+        long long expert_stride, const u64* __restrict__ expert_table,
+        unsigned int* __restrict__ expert_hits, int rows_per_wave, FireWindow win) {
+    windowed<&moe_matmul_select_gemv_by_route_rows<T>>(
+        win, by_rows(topk_idx, top_k), by_rows(act, 1ull * top_k * K), weight_base,
+        by_rows(out, 1ull * top_k * N), top_k, K, N, expert_stride, expert_table, expert_hits,
+        rows_per_wave);
+}
+
+// The same over rows of any element, a wave a row, for the ones no 16-byte
+// pack of eight holds. Grid (routes, ⌈N / waves⌉).
+template <class T>
+__device__ __forceinline__ void moe_matmul_select_plain_rows(
+    Live live, const i32* __restrict__ routes, const T* __restrict__ act, const T* __restrict__ bank, T* __restrict__ out,
+    int top_k, int act_div, int K, int N, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits) {
+    const long long route = blockIdx.x;
+    if (live.past<long long>(route, top_k)) return;
+    const int c = blockIdx.y * (blockDim.x / kWave) + threadIdx.x / kWave;
+    if (c >= N) return;
+    const int expert = routes[route];
+    float acc = 0.f;
+    if (expert >= 0) {
+        if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, expert, 1u);
+        const T* w = expert_plane(bank, static_cast<long long>(N) * K, expert_table, 1, 0, expert)
+                     + static_cast<long long>(c) * K;
+        const T* x = act + route / act_div * K;
+        for (int i = lane(); i < K; i += kWave) acc = fmaf(to_f32(x[i]), to_f32(w[i]), acc);
+        acc = wave_sum(acc);
+    }
+    if (lane() == 0) out[route * N + c] = from_f32<T>(acc);
+}
+
+template <class T>
+__global__ __launch_bounds__(256) void moe_matmul_select_plain(
+    const i32* __restrict__ routes, const T* __restrict__ act, const T* __restrict__ bank, T* __restrict__ out,
+    int top_k, int act_div, int K, int N, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits, FireWindow win) {
+    windowed<&moe_matmul_select_plain_rows<T>>(
+        win, by_rows(routes, top_k), by_rows(act, 1ull * (top_k / act_div) * K), bank,
+        by_rows(out, 1ull * top_k * N), top_k, act_div, K, N, expert_table, expert_hits);
 }
 
 // A one-token fire's routed MLP in two launches, a wave a row: each lane
@@ -622,14 +748,14 @@ __device__ __forceinline__ void decode_row(const T* row, moe_u4* w) {
 // h[route][i] = silu(G·x)·(U·x), G row i and U row I + i of the route's
 // packed [gate | up] expert; a dead route lands zeros.
 template <class T, int CH, int RPW>
-__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_glu(
-    const i32* __restrict__ topk_idx, const T* __restrict__ act, const T* __restrict__ bank, T* __restrict__ h,
-    int top_k, int I, long long expert_stride, const u32* __restrict__ win, const u64* __restrict__ expert_table,
-    unsigned int* __restrict__ expert_hits) {
+__device__ __forceinline__ void moe_decode_glu_rows(
+    Live live, const i32* __restrict__ topk_idx, const T* __restrict__ act,
+    const T* __restrict__ bank, T* __restrict__ h, int top_k, int I, long long expert_stride,
+    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
     constexpr int K = 512 * CH;
     const int route = blockIdx.x;
-    if (win != nullptr && route >= static_cast<int>(win[0]) * top_k) return;
-    const long long plane_route = win != nullptr ? route + static_cast<long long>(win[1]) * top_k : route;
+    if (live.past(route, top_k)) return;
+    const long long plane_route = route;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
     const int row0 = (blockIdx.y * kDecodeWaves + wave) * RPW;
     if (row0 >= I) return;
@@ -668,19 +794,29 @@ __global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_glu(
     }
 }
 
+template <class T, int CH, int RPW>
+__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_glu(
+        const i32* __restrict__ topk_idx, const T* __restrict__ act, const T* __restrict__ bank,
+        T* __restrict__ h, int top_k, int I, long long expert_stride, FireWindow win,
+        const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_decode_glu_rows<T, CH, RPW>>(
+        win, by_rows(topk_idx, top_k), by_rows(act, 512ull * CH), bank,
+        by_rows(h, 1ull * top_k * I), top_k, I, expert_stride, expert_table, expert_hits);
+}
+
 // y[token][j] = Σ_k w_k · (D[e_k] row j)·h[route k], plus shared[token][j]·
 // sigmoid(gate[token·gate_stride]) where `shared` is given; a dead route
 // adds nothing.
 template <class T, int CH, int TOPK, int RPW>
-__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_down(
-    const i32* __restrict__ topk_idx, const float* __restrict__ weights, const T* __restrict__ h,
-    const T* __restrict__ bank, T* __restrict__ out, const T* __restrict__ shared, const T* __restrict__ gate,
-    int gate_stride, int H, long long expert_stride, const u32* __restrict__ win,
-    const u64* __restrict__ expert_table, unsigned int* __restrict__ expert_hits) {
+__device__ __forceinline__ void moe_decode_down_rows(
+    Live live, const i32* __restrict__ topk_idx, const float* __restrict__ weights,
+    const T* __restrict__ h, const T* __restrict__ bank, T* __restrict__ out,
+    const T* __restrict__ shared, const T* __restrict__ gate, int gate_stride, int H,
+    long long expert_stride, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits) {
     constexpr int K = 512 * CH;
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long token = window.plane(blockIdx.x);
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long token = blockIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
     const int row0 = (blockIdx.y * kDecodeWaves + wave) * RPW;
     if (row0 >= H) return;
@@ -729,6 +865,19 @@ __global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_down(
             out[token * H + row] = from_f32<T>(acc);
         }
     }
+}
+
+template <class T, int CH, int TOPK, int RPW>
+__global__ __launch_bounds__(kDecodeWaves* kWave) void moe_decode_down(
+        const i32* __restrict__ topk_idx, const float* __restrict__ weights,
+        const T* __restrict__ h, const T* __restrict__ bank, T* __restrict__ out,
+        const T* __restrict__ shared, const T* __restrict__ gate, int gate_stride, int H,
+        long long expert_stride, FireWindow win, const u64* __restrict__ expert_table,
+        unsigned int* __restrict__ expert_hits) {
+    windowed<&moe_decode_down_rows<T, CH, TOPK, RPW>>(
+        win, by_rows(topk_idx, TOPK), by_rows(weights, TOPK), by_rows(h, 512ull * TOPK * CH), bank,
+        by_rows(out, H), by_rows(shared, H), by_rows(gate, gate_stride), gate_stride, H,
+        expert_stride, expert_table, expert_hits);
 }
 
 constexpr int kDenseXcds = 8;
@@ -1056,12 +1205,11 @@ __global__ __launch_bounds__(64) void dense_lt_live_args(const u32* __restrict__
 // sorted[pos[n·top_k + k]][h], summed in f32 and rounded once; a dead route
 // (expert < 0) adds nothing. As moe_weighted_sum, over the staged window.
 template <class T>
-__global__ void moe_lt_fold(T* __restrict__ out, const T* __restrict__ sorted, const i32* __restrict__ pos,
-                            const i32* __restrict__ routes, const float* __restrict__ weights, int top_k, int hidden,
-                            const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+__device__ __forceinline__ void moe_lt_fold_rows(
+    Live live, T* __restrict__ out, const T* __restrict__ sorted, const i32* __restrict__ pos,
+    const i32* __restrict__ routes, const float* __restrict__ weights, int top_k, int hidden) {
+    if (live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     const int h = blockIdx.y * blockDim.x + threadIdx.x;
     if (h >= hidden) return;
     const long long base = n * top_k;
@@ -1071,6 +1219,16 @@ __global__ void moe_lt_fold(T* __restrict__ out, const T* __restrict__ sorted, c
         acc += weights[base + k] * to_f32(sorted[static_cast<long long>(pos[base + k]) * hidden + h]);
     }
     out[n * hidden + h] = from_f32<T>(acc);
+}
+
+template <class T>
+__global__ void moe_lt_fold(
+        T* __restrict__ out, const T* __restrict__ sorted, const i32* __restrict__ pos,
+        const i32* __restrict__ routes, const float* __restrict__ weights, int top_k, int hidden,
+        FireWindow win) {
+    windowed<&moe_lt_fold_rows<T>>(
+        win, by_rows(out, hidden), sorted, by_rows(pos, top_k), by_rows(routes, top_k),
+        by_rows(weights, top_k), top_k, hidden);
 }
 
 }  // namespace pie::linear

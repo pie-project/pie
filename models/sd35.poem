@@ -5,19 +5,16 @@
 # pre-only final context block), CLIP-L, OpenCLIP bigG and T5-XXL text
 # encoders and the 16-channel AutoencoderKL VAE. Its readings: `text`,
 # `text_2`, `text_3`, `denoise`, `vae.decode`, `vae.encode` and `schedule`,
-# the flow schedule it samples under (its trained range at its shift, over
-# the steps asked). Its joint blocks' attention projections and
-# feed-forwards are the group `blocks`, their modulation `modulation`, the
-# rest of its DiT's and its encoders' projections and tables `proj`; the VAE
-# states its own dtypes. Read from Stability's (ComfyUI's) single file or a
-# diffusers pipeline.
+# the flow schedule it samples under (its trained range at its shift, over the
+# steps asked). Read from Stability's (ComfyUI's) single file or a diffusers
+# pipeline.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
+load("./lib/skips.poem", "skipped", "skipping", "unless")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -25,8 +22,8 @@ load("./lib/vae.poem", "vae")
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep or pooled CLIP conditioning."""
     s = struct(
-        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
-        linear_2 = linear(dim, dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -37,16 +34,16 @@ def embedder(in_dim, dim):
 def dual_image_attn(dim, head_dim, eps):
     """SD3.5 Medium secondary image-only self-attention (`x_block.attn2` / `attn2`)."""
     s = struct(
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "blocks", bias = True),
+        out = linear(dim, dim, bias = True),
     )
 
-    def forward(s, h, img_attn):
-        return s.out(img_attn(s.q_norm(s.q(h)), s.k_norm(s.k(h)), s.v(h)))
+    def forward(s, h, attention):
+        return s.out(attention(s.q_norm(s.q(h)), s.k_norm(s.k(h)), s.v(h)))
 
     return module(s, forward)
 
@@ -58,28 +55,28 @@ def joint_block(c, has_dual, pre_only):
     img_mod_w = (9 if has_dual else 6) * dim
     txt_mod_w = (2 if pre_only else 6) * dim
     s = struct(
-        img_mod = linear(dim, img_mod_w, group = "modulation", bias = True),
-        img_q = linear(dim, dim, group = "blocks", bias = True),
-        img_k = linear(dim, dim, group = "blocks", bias = True),
-        img_v = linear(dim, dim, group = "blocks", bias = True),
+        img_mod = linear(dim, img_mod_w, bias = True),
+        img_q = linear(dim, dim, bias = True),
+        img_k = linear(dim, dim, bias = True),
+        img_v = linear(dim, dim, bias = True),
         img_q_norm = rmsnorm_head(hd, eps = eps),
         img_k_norm = rmsnorm_head(hd, eps = eps),
-        img_out = linear(dim, dim, group = "blocks", bias = True),
+        img_out = linear(dim, dim, bias = True),
         dual = dual_image_attn(dim, hd, eps) if has_dual else None,
-        img_ff_in = linear(dim, c.inter, group = "blocks", bias = True),
-        img_ff_out = linear(c.inter, dim, group = "blocks", bias = True),
-        txt_mod = linear(dim, txt_mod_w, group = "modulation", bias = True),
-        txt_q = linear(dim, dim, group = "blocks", bias = True),
-        txt_k = linear(dim, dim, group = "blocks", bias = True),
-        txt_v = linear(dim, dim, group = "blocks", bias = True),
+        img_ff_in = linear(dim, c.inter, bias = True),
+        img_ff_out = linear(c.inter, dim, bias = True),
+        txt_mod = linear(dim, txt_mod_w, bias = True),
+        txt_q = linear(dim, dim, bias = True),
+        txt_k = linear(dim, dim, bias = True),
+        txt_v = linear(dim, dim, bias = True),
         txt_q_norm = rmsnorm_head(hd, eps = eps),
         txt_k_norm = rmsnorm_head(hd, eps = eps),
-        txt_out = None if pre_only else linear(dim, dim, group = "blocks", bias = True),
-        txt_ff_in = None if pre_only else linear(dim, c.inter, group = "blocks", bias = True),
-        txt_ff_out = None if pre_only else linear(c.inter, dim, group = "blocks", bias = True),
+        txt_out = None if pre_only else linear(dim, dim, bias = True),
+        txt_ff_in = None if pre_only else linear(dim, c.inter, bias = True),
+        txt_ff_out = None if pre_only else linear(c.inter, dim, bias = True),
     )
 
-    def forward(s, carried, stemb_txt, stemb_img, lanes_txt, lanes_img, text, joint_attn, img_attn):
+    def forward(s, carried, stemb_txt, stemb_img, text, attention):
         txt, img = carried
 
         i_mods = s.img_mod(stemb_img)
@@ -95,7 +92,7 @@ def joint_block(c, has_dual, pre_only):
             i_a2g = None
 
         img_normed = layernorm_no_scale(img, eps)
-        ih = modulate(img_normed, i_ass, lanes_img, "scale_shift")
+        ih = modulate(img_normed, i_ass, "scale_shift")
         iq, ik, iv = s.img_q_norm(s.img_q(ih)), s.img_k_norm(s.img_k(ih)), s.img_v(ih)
 
         if pre_only:
@@ -107,24 +104,24 @@ def joint_block(c, has_dual, pre_only):
             t_ag, t_rem = ops.gather.split_cols(t_rem, dim)
             t_mss, t_mg = ops.gather.split_cols(t_rem, 2 * dim)
 
-        th = modulate(layernorm_no_scale(txt, eps), t_ass, lanes_txt, "scale_shift")
+        th = modulate(layernorm_no_scale(txt, eps), t_ass, "scale_shift")
         tq, tk, tv = s.txt_q_norm(s.txt_q(th)), s.txt_k_norm(s.txt_k(th)), s.txt_v(th)
 
-        o = joint_attn(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
+        o = attention(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
         o_img = o.on(~text)
 
-        img = gated_residual_add(img, i_ag, s.img_out(o_img), lanes_img)
+        img = gated_residual_add(img, i_ag, s.img_out(o_img))
         if s.dual != None:
-            ih2 = modulate(img_normed, i_a2ss, lanes_img, "scale_shift")
-            img = gated_residual_add(img, i_a2g, s.dual(ih2, img_attn), lanes_img)
-        imh = modulate(layernorm_no_scale(img, eps), i_mss, lanes_img, "scale_shift")
-        img = gated_residual_add(img, i_mg, s.img_ff_out(ops.elemwise.gelu(s.img_ff_in(imh), True)), lanes_img)
+            ih2 = modulate(img_normed, i_a2ss, "scale_shift")
+            img = gated_residual_add(img, i_a2g, s.dual(ih2, attention))
+        imh = modulate(layernorm_no_scale(img, eps), i_mss, "scale_shift")
+        img = gated_residual_add(img, i_mg, s.img_ff_out(ops.elemwise.gelu(s.img_ff_in(imh), True)))
 
         if not pre_only:
             o_txt = o.on(text)
-            txt = gated_residual_add(txt, t_ag, s.txt_out(o_txt), lanes_txt)
-            tmh = modulate(layernorm_no_scale(txt, eps), t_mss, lanes_txt, "scale_shift")
-            txt = gated_residual_add(txt, t_mg, s.txt_ff_out(ops.elemwise.gelu(s.txt_ff_in(tmh), True)), lanes_txt)
+            txt = gated_residual_add(txt, t_ag, s.txt_out(o_txt))
+            tmh = modulate(layernorm_no_scale(txt, eps), t_mss, "scale_shift")
+            txt = gated_residual_add(txt, t_mg, s.txt_ff_out(ops.elemwise.gelu(s.txt_ff_in(tmh), True)))
 
         return (txt, img)
 
@@ -139,25 +136,22 @@ def denoiser(c):
     pos_len = c.pos_max * c.pos_max
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        x_embed = linear(in_ch, dim, group = "proj", bias = True),
-        pos_embed = weight([pos_len, dim], dtype.bf16),
-        context_embed = linear(c.context_in, dim, group = "proj", bias = True),
+        x_embed = linear(in_ch, dim, bias = True),
+        pos_embed = weight([pos_len, dim]),
+        context_embed = linear(c.context_in, dim, bias = True),
         t_embed = embedder(256, dim),
         y_embed = embedder(c.pooled_in, dim),
         blocks = [
             joint_block(c, i < c.dual_attn_layers, i + 1 == c.joint_blocks)
             for i in range(c.joint_blocks)
         ],
-        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
-        proj_out = linear(dim, in_ch, group = "proj", bias = True),
+        norm_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, in_ch, bias = True),
     )
 
     def forward(s, arm):
         text = fact.switch("stream", "context")
         txt_in, img_in = arm.on(text), arm.on(~text)
-        lanes = arm.request_of_token()
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        img_g = struct(perm = img_in.row_permutation(), csr = img_in.group_indptr())
 
         def column(v, slot):
             tail = v if slot == 0 else ops.gather.split_cols(v, slot)[1]
@@ -171,51 +165,33 @@ def denoiser(c):
             at = lambda axis: column(cells, axis) + ((column(size, axis) * -1.0 + c.pos_max) * 0.5).floor()
             return (at(1) * c.pos_max + at(2)).cast(dtype.i32)
 
-        def joint_attn(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, joint.perm),
-                ops.gather.pack_rows(k, joint.perm),
-                ops.gather.pack_rows(v, joint.perm),
-                joint.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, joint.perm)
+        def attention(q, k, v):
+            return ops.attention(q, k, v, hd, sm_scale)
 
-        def img_attn(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, img_g.perm),
-                ops.gather.pack_rows(k, img_g.perm),
-                ops.gather.pack_rows(v, img_g.perm),
-                img_g.csr,
-                img_g.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, img_g.perm)
-
-        t = arm.input("timestep", dtype.f32, "lane", 1)
-        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
-        pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
+        t = arm.input("timestep", "lane", 1, dtype.f32)
+        # (its release hands each sinusoid to its embedder in the weights'
+        # dtype, bf16, and the modulations read what they make)
+        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0).cast())
+        pooled = arm.input("pooled", "lane", c.pooled_in)
         stemb = ops.elemwise.silu(ops.elemwise.add(temb, s.y_embed(pooled)))
 
         stemb_txt, stemb_img = stemb.on(text), stemb.on(~text)
-        lanes_txt, lanes_img = lanes.on(text), lanes.on(~text)
 
-        txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
+        txt = s.context_embed(txt_in.input("context", "row", c.context_in))
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)), default = default_voxels(c.sampling, 8))
+        latents = img_in.input("latents", "voxel", c.latent_ch, default = default_size(c, 8))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
         img = residual_add(img, ops.gather.embed(table_rows(arm, arm.token_grid(patch)), s.pos_embed, pos_len).on(~text))
 
-        for b in s.blocks:
-            txt, img = b((txt, img), stemb_txt, stemb_img, lanes_txt, lanes_img, text, joint_attn, img_attn)
+        for skip, b in zip(skipped(arm, c.joint_blocks), s.blocks):
+            was_txt, was_img = txt, img
+            txt, img = b((txt, img), stemb_txt, stemb_img, text, attention)
+            img = unless(skip.on(~text), was_img, img)
+            # (the last block leaves no text)
+            txt = unless(skip.on(text), was_txt, txt) if txt != None else None
 
         mod_out = s.norm_out(stemb_img)
-        h = modulate(layernorm_no_scale(img, c.eps), mod_out, lanes_img, "scale_shift")
+        h = modulate(layernorm_no_scale(img, c.eps), mod_out, "scale_shift")
         velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch, grid)
         output("velocity", velocity)
         return velocity
@@ -256,7 +232,7 @@ def sd35(c, kv = dtype.bf16):
             readout = "split",
         ),
         te3 = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8, latents_default = default_voxels(c.sampling, 8)),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents_default = default_size(c, 8)),
         # A miniature's encoders embed too few rows to spell the releases' pieces.
         tokenizer = CLIP_L_TOKENIZER if c.clip1_vocab >= 49408 else None,
         tokenizer_2 = CLIP_G_TOKENIZER if c.clip2_vocab >= 49408 else None,
@@ -292,7 +268,13 @@ def sd35(c, kv = dtype.bf16):
         # (`enforced`: its release's code refuses a larger one; else it is
         # its makers' word, and a deployment serves past it what it holds)
         "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE, "enforced": True},
-        "sampling": c.sampling,
+        # And the largest it is made for, where its makers state one under
+        # that bound: what a fire top holds where a rung can.
+        "made_for": c.made_for,
+        # (`from_picture`: an edit starts from its picture noised to 0.6 of
+        # the steps where it names no `strength`, as diffusers'
+        # StableDiffusion3Img2ImgPipeline draws)
+        "sampling": dict(c.sampling, from_picture = {"strength": 0.6, "steps": "up"}),
         "latent": {
             "channels": c.latent_ch,
             "spatial_compression": 8,
@@ -305,6 +287,9 @@ def sd35(c, kv = dtype.bf16):
             # beside the unconditional where `guidance` is past 1)
             "guidance": "cfg",
         },
+        # (skip-layer guidance, which Medium's makers advise: layers 7, 8 and
+        # 9 at 2.5, from 0.01 to 0.2 of the steps. Left to a request)
+        "skips": skipping(c.joint_blocks),
     }
     if reads_text:
         meta["conditions"] = [
@@ -322,19 +307,9 @@ def sd35(c, kv = dtype.bf16):
             },
         ]
 
-    # Imported to a target, the joint blocks' attention projections (the dual
-    # image attention's among them) and feed-forwards are held at it, their
-    # modulation at 8 bits under a narrower target; the embedders, the final
-    # layer, the three text encoders and the VAE stay wide. Stability's one
-    # quantized SD3.5 is its TensorRT repository's FP8 transformer, an ONNX
-    # graph not read here: the set is ours, P-Image's rule.
-    def precisions(target):
-        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, meta),
     )
 
@@ -361,6 +336,10 @@ SIZES = {
         # samples one (a guidance it leaves at 1, unguided, stated by none).
         # (and its size, 1024x1024: diffusers@64e6f04 pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at its default sample size of 128)
         sampling = {"steps": 28, "guidance": 3.5, "size": {"width": 1024, "height": 1024}},
+        # (made for 1 megapixel: "ideal for professional use cases at 1
+        # megapixel resolution", Stability AI, "Introducing Stable Diffusion
+        # 3.5")
+        made_for = {"pixels": 1024 * 1024, "source": "Stability AI, Introducing Stable Diffusion 3.5: Large at 1 megapixel"},
         layers = 38,
         vocab = 32128,
         dim = 2432,
@@ -414,7 +393,15 @@ SIZES = {
     "medium": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 40, "guidance": 4.5},
+        # (and its size, 1024x1024: the same pipeline, diffusers@64e6f04
+        # pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at
+        # SD3Transformer2DModel's default sample size of 128, models/transformers/
+        # transformer_sd3.py:122; its release's own transformer config not read here)
+        sampling = {"steps": 40, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
+        # (made for 2 megapixels at most: "capable of generating images
+        # ranging between 0.25 and 2 megapixel resolution", Stability's word
+        # quoted at `latents_read`)
+        made_for = {"pixels": 2 * 1024 * 1024, "source": "Stability AI, Introducing Stable Diffusion 3.5: Medium 0.25 to 2 megapixel"},
         layers = 24,
         vocab = 32128,
         dim = 1536,
@@ -471,11 +458,11 @@ FORMATS = {"large": "plain", "medium": "plain"}
 
 def config(size = "large", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides, format = FORMATS.get(size), context = 256)
 
 def model(size = "large", kv_dtype = None, **overrides):
     """Stable Diffusion 3.5 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return sd35(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return sd35(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

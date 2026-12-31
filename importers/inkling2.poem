@@ -1,10 +1,9 @@
 # How a release of Inkling 2 is read onto the program `models/inkling2.poem`
 # makes, its routed experts widened or packed as the program holds them
-# (`config(**m.args).packed`). Each weight is read under its canonical name, the path
+# (`c.packed`). Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
-load("../models/inkling2.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "packed_bank", "packed_codes", "recip", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "notes_leaf", "packed_bank", "packed_codes", "read_expr", "read_from", "read_tensor", "recip")
 
 # Which layers attend in full, and which the loop runs, as the program
 # lays them out.
@@ -227,15 +226,15 @@ def coded_projection(b, w, l, leaf, side, factor = 1.0):
     layer = "L{}{}.".format("0" if l < 10 else "", l)
     stem = layer + "attn." + leaf
     low_rank = stem + ".eora_A"
-    if not b.reads_weights:
-        b.reads_leaf(w, [stem + ".pay"], yields = dtype.bf16)
-        return
-    at = w.name
-    values = on_levels(b, at + ".turned", stem + ".pay", stem + ".sc", w.shape[0], w.shape[1], factor)
-    values = turned_back(b, at + ".f32", values, layer + "sg." + side, layer + "Q." + side)
-    if has(low_rank):
-        values = computed(b, at + ".whole", values.plus_product(beside(b, at + ".a", low_rank, factor), beside(b, at + ".b", stem + ".eora_B")))
-    landed(b, w, values)
+    def lay():
+        at = w.name
+        values = on_levels(b, at + ".turned", stem + ".pay", stem + ".sc", w.shape[0], w.shape[1], factor)
+        values = turned_back(b, at + ".f32", values, layer + "sg." + side, layer + "Q." + side)
+        if has(low_rank):
+            values = computed(b, at + ".whole", values.plus_product(beside(b, at + ".a", low_rank, factor), beside(b, at + ".b", stem + ".eora_B")))
+        landed(b, w, values)
+
+    read_from(b, [(w, stem + ".pay")], lay, held = dtype.bf16)
 
 def router_bias(l, n_experts):
     """The first `n_experts` of layer `l`'s router biases, one row a layer."""
@@ -262,83 +261,83 @@ def coded_bank(b, w, l, leaf, column, factor = 1.0):
     table; a gate and up bank's gate rows are stored first."""
     layer = "L{}{}.".format("0" if l < 10 else "", l)
     stem = layer + "moe." + leaf
-    if not b.reads_weights:
-        b.reads_leaf(w, [stem + "_pay"], yields = dtype.bf16)
-        return
-    at = w.name
-    values = computed(b, at + ".turned", src(stem + "_pay").trellis(
-        table = beside(b, at + ".table", "exp_lut_i8"),
-        gains = beside(b, at + ".gains", stem + "_al", factor, first = w.shape[0]),
-        rates = beside(b, at + ".rates", layer + "moe.meta", first = w.shape[0]),
-        rate = column,
-        at = column + 2,
-        cols = w.shape[2],
-        tiles = TRELLIS_TILES,
-        **TRELLIS
-    ))
-    landed(b, w, turned_back(b, at + ".f32", values, layer + "sg." + leaf, layer + "Q." + leaf))
+    def lay():
+        at = w.name
+        values = computed(b, at + ".turned", src(stem + "_pay").trellis(
+            table = beside(b, at + ".table", "exp_lut_i8"),
+            gains = beside(b, at + ".gains", stem + "_al", factor, first = w.shape[0]),
+            rates = beside(b, at + ".rates", layer + "moe.meta", first = w.shape[0]),
+            rate = column,
+            at = column + 2,
+            cols = w.shape[2],
+            tiles = TRELLIS_TILES,
+            **TRELLIS
+        ))
+        landed(b, w, turned_back(b, at + ".f32", values, layer + "sg." + leaf, layer + "Q." + leaf))
+
+    read_from(b, [(w, stem + "_pay")], lay, held = dtype.bf16)
 
 def coded_embedding(b, w):
     """The embedding: its tokens in tiers, four bits a weight, three, a
     trellis of seven bits a step and, last, a few stored plain; the rows past
     the tokens it holds zero."""
-    if not b.reads_weights:
-        b.reads_leaf(w, ["embed.q4_q"], yields = dtype.bf16)
-        return
-    F32 = raw(dtype.f32)
-    at, cols = w.name, w.shape[1]
-    tiers = []
-    for bits in [4, 3]:
-        stem = "embed.q{}".format(bits)
-        tiers.append(computed(b, "{}.q{}".format(at, bits), src(stem + "_q").levels(
-            LEVELS[bits],
-            gains = beside(b, "{}.q{}.gains".format(at, bits), stem + "_sc"),
+    def lay():
+        F32 = raw(dtype.f32)
+        at, cols = w.name, w.shape[1]
+        tiers = []
+        for bits in [4, 3]:
+            stem = "embed.q{}".format(bits)
+            tiers.append(computed(b, "{}.q{}".format(at, bits), src(stem + "_q").levels(
+                LEVELS[bits],
+                gains = beside(b, "{}.q{}.gains".format(at, bits), stem + "_sc"),
+                cols = cols,
+                group = cols // shape(stem + "_sc")[1],
+                planes = [(bits, cols)],
+            )))
+        streams = shape("embed.tail_p")
+        tiers.append(computed(b, at + ".tail", src("embed.tail_p").trellis(
+            table = beside(b, at + ".table", "vocab_lut_i8"),
+            gains = beside(b, at + ".tail.gains", "embed.tail_al"),
+            rate = streams[1] * streams[2] * 8 * 4 // cols,
             cols = cols,
-            group = cols // shape(stem + "_sc")[1],
-            planes = [(bits, cols)],
+            **TRELLIS
         )))
-    streams = shape("embed.tail_p")
-    tiers.append(computed(b, at + ".tail", src("embed.tail_p").trellis(
-        table = beside(b, at + ".table", "vocab_lut_i8"),
-        gains = beside(b, at + ".tail.gains", "embed.tail_al"),
-        rate = streams[1] * streams[2] * 8 * 4 // cols,
-        cols = cols,
-        **TRELLIS
-    )))
-    turned = turned_back(b, at + ".coded", computed(b, at + ".turned", concat(0, tiers)), "embed.sg", "embed.Q")
-    held = computed(b, at + ".tiers", concat(0, [turned, src("embed.t0_w")]))
-    starts = [0]
-    for tier in ["embed.q4_q", "embed.q3_q", "embed.tail_p"]:
-        starts.append(starts[-1] + shape(tier)[0])
-    tokens = shape("embed.row_of_tok")[0]
-    rows = computed(b, at + ".rows", held.rows_at(beside(b, at + ".row", "embed.row_of_tok"), tables = beside(b, at + ".tier", "embed.tier_of_tok"), starts = starts))
-    if tokens < w.shape[0]:
-        rows = computed(b, at + ".f32", concat(0, [rows, fill(0.0, [w.shape[0] - tokens, cols], F32)]))
-    landed(b, w, rows)
+        turned = turned_back(b, at + ".coded", computed(b, at + ".turned", concat(0, tiers)), "embed.sg", "embed.Q")
+        held = computed(b, at + ".tiers", concat(0, [turned, src("embed.t0_w")]))
+        starts = [0]
+        for tier in ["embed.q4_q", "embed.q3_q", "embed.tail_p"]:
+            starts.append(starts[-1] + shape(tier)[0])
+        tokens = shape("embed.row_of_tok")[0]
+        rows = computed(b, at + ".rows", held.rows_at(beside(b, at + ".row", "embed.row_of_tok"), tables = beside(b, at + ".tier", "embed.tier_of_tok"), starts = starts))
+        if tokens < w.shape[0]:
+            rows = computed(b, at + ".f32", concat(0, [rows, fill(0.0, [w.shape[0] - tokens, cols], F32)]))
+        landed(b, w, rows)
+
+    read_from(b, [(w, "embed.q4_q")], lay, held = dtype.bf16)
 
 def coded_head(b, w):
     """The head: its rows in tiers as the embedding's, the trellis's of eight
     bits a step, `inv_perm` each token's row."""
-    if not b.reads_weights:
-        b.reads_leaf(w, ["head.t1_pay"], yields = dtype.bf16)
-        return
-    F32 = raw(dtype.f32)
-    at, cols = w.name, w.shape[1]
-    gained = lambda tier: shape("head.{}_sc".format(tier))[0] * 128 // cols
-    tiers = [on_levels(b, "{}.{}".format(at, tier), "head.{}_pay".format(tier), "head.{}_sc".format(tier), gained(tier), cols) for tier in ["t1", "t2"]]
-    rows = shape("head.t3_al")[0]
-    tiers.append(computed(b, at + ".t3", src("head.t3_pay").trellis(
-        table = beside(b, at + ".table", "vocab_lut_i8"),
-        gains = beside(b, at + ".t3.gains", "head.t3_al"),
-        rate = shape("head.t3_pay")[0] * 8 * 4 // (rows * cols),
-        cols = cols,
-        tiles = TRELLIS_TILES,
-        **TRELLIS
-    )))
-    turned = turned_back(b, at + ".coded", computed(b, at + ".turned", concat(0, tiers)), "head.sg", "head.Q")
-    plain = computed(b, at + ".t0", src("head.t0_w").cast(F32))
-    held = computed(b, at + ".tiers", concat(0, [turned, plain]))
-    landed(b, w, computed(b, at + ".f32", held.rows_at(beside(b, at + ".row", "head.inv_perm"))))
+    def lay():
+        F32 = raw(dtype.f32)
+        at, cols = w.name, w.shape[1]
+        gained = lambda tier: shape("head.{}_sc".format(tier))[0] * 128 // cols
+        tiers = [on_levels(b, "{}.{}".format(at, tier), "head.{}_pay".format(tier), "head.{}_sc".format(tier), gained(tier), cols) for tier in ["t1", "t2"]]
+        rows = shape("head.t3_al")[0]
+        tiers.append(computed(b, at + ".t3", src("head.t3_pay").trellis(
+            table = beside(b, at + ".table", "vocab_lut_i8"),
+            gains = beside(b, at + ".t3.gains", "head.t3_al"),
+            rate = shape("head.t3_pay")[0] * 8 * 4 // (rows * cols),
+            cols = cols,
+            tiles = TRELLIS_TILES,
+            **TRELLIS
+        )))
+        turned = turned_back(b, at + ".coded", computed(b, at + ".turned", concat(0, tiers)), "head.sg", "head.Q")
+        plain = computed(b, at + ".t0", src("head.t0_w").cast(F32))
+        held = computed(b, at + ".tiers", concat(0, [turned, plain]))
+        landed(b, w, computed(b, at + ".f32", held.rows_at(beside(b, at + ".row", "head.inv_perm"))))
+
+    read_from(b, [(w, "head.t1_pay")], lay, held = dtype.bf16)
 
 # The names its plain tensors have, of those mlx_lm gives them.
 SIDE = [
@@ -355,6 +354,36 @@ def side_name(leaf):
         leaf = leaf.replace(given, stored_as)
     return leaf
 
+def read_tower(b, t, mlx):
+    """The tower `t`, the part `vision`: the release's names under
+    `model.visual.`, or transformers' under `model.vision_tower.`, as mlx_lm
+    keeps them; None where the part is cut."""
+    pick = lambda native, renamed: "model.vision_tower." + renamed if mlx else "model.visual." + native
+    one = lambda w, native, renamed: read_tensor(b, w, pick(native, renamed), part = "vision")
+    one(t.patch_embed if t != None else None, "backbone.embeddings.patch_embedding.weight", "embeddings.patch_embedding.weight")
+    if t == None:
+        return
+    one(t.pos_embed, "backbone.embeddings.position_embedding", "embeddings.position_embedding.weight")
+    one(t.cls, "backbone.embeddings.class_embedding", "embeddings.class_embedding")
+    one(t.cls_pos, "backbone.embeddings.cls_position_embedding", "embeddings.cls_position_embedding")
+    both = lambda w, native, renamed: [
+        one(half, native + leaf, renamed + leaf)
+        for half, leaf in [(w.w, ".weight"), (w.bias, ".bias")]
+    ]
+    both(t.pre_norm, "backbone.ln_pre", "pre_layernorm")
+    for l, blk in enumerate(t.blocks):
+        native, renamed = "backbone.layers.{}.".format(l), "layers.{}.".format(l)
+        both(blk.norm1, native + "ln_1", renamed + "layernorm_before")
+        both(blk.norm2, native + "ln_2", renamed + "layernorm_after")
+        for w, leaf in [(blk.q_proj, "q_proj"), (blk.k_proj, "k_proj"), (blk.v_proj, "v_proj"), (blk.o_proj, "out_proj")]:
+            both(w, native + "self_attn." + leaf, renamed + "self_attn." + leaf)
+        both(blk.fc1, native + "mlp.c_fc", renamed + "mlp.fc1")
+        both(blk.fc2, native + "mlp.c_proj", renamed + "mlp.fc2")
+        one(blk.attn_scale, native + "ls_1.gamma", renamed + "lambda_1")
+        one(blk.mlp_scale, native + "ls_2.gamma", renamed + "lambda_2")
+    one(t.proj_in, "proj_in.weight", "merger.linear_1.weight")
+    one(t.proj_out, "proj_out.weight", "merger.linear_2.weight")
+
 # How an Inkling 2 checkpoint is laid out: the release's own, the language
 # model under `model.llm.`; its experts' gate and up projections
 # interleaved row by row, NVFP4 on the first layers and MXFP8 on the last,
@@ -367,8 +396,7 @@ def side_name(leaf):
 # projection its input comes from (a 4-bit one's scales and biases), and
 # each attention residual's `1 / sqrt(hidden)` into its query. Or, `coded`,
 # Neutrino 2: mlx_lm's names but for a few (`SIDE`), its projections, experts,
-# embedding and head in codes of its own. While the
-# reads are probed, each weight notes the tensors it reads.
+# embedding and head in codes of its own.
 
 def read_hf(b, m, c, mlx, packed, cut, coded = False):
     conv_scale = conv_residual_scale(c)
@@ -376,36 +404,25 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
     attn_scale = 1.0 / sqrt(c.hidden)
     F32 = raw(dtype.f32)
     BF16 = raw(dtype.bf16)
-    probing = not b.reads_weights
     trunk = "side." if coded else "model.language_model." if mlx else "model.llm."
     at = lambda leaf: trunk + (side_name(leaf) if coded else leaf)
     # A name as the release states it, or as mlx_lm renames it.
     pick = lambda native, renamed: renamed if mlx else native
 
-    def note(w, names):
-        notes_leaf(b, w, names)
-
-    def read(w, name):
-        if probing:
-            note(w, name)
-        else:
-            b.read(w, name)
-
-    def expr(w, names, fn):
-        if probing:
-            note(w, names)
-        else:
-            b.read_expr(w, fn())
+    read = lambda w, name: read_tensor(b, w, name)
+    expr = lambda w, names, fn: read_expr(b, w, names, fn)
 
     # An attention residual's query: stored f32, `1 / sqrt(hidden)` folded
     # in, landed bf16.
     def query(w, name, fn):
-        if probing:
-            note(w, name)
-            return
-        b.push(tensor(w.name + ".scaled", fn().scale(attn_scale), F32, shape = [c.hidden], internal = True))
-        b.push(tensor(w.name, out(w.name + ".scaled").cast(BF16), BF16, shape = [c.hidden]))
+        def scaled_in():
+            b.push(tensor(w.name + ".scaled", fn().scale(attn_scale), F32, shape = [c.hidden], internal = True))
+            b.push(tensor(w.name, out(w.name + ".scaled").cast(BF16), BF16, shape = [c.hidden]))
 
+        read_from(b, [(w, name)], scaled_in)
+
+    if c.vision != None:
+        read_tower(b, m.tower, mlx)
     n_experts = c.experts
     if coded:
         coded_embedding(b, m.embed)
@@ -417,15 +434,11 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
     out_q = at(pick("attn_res.output_query", "final_input.query"))
     query(m.out_q, out_q, lambda: src(out_q))
     # The blends' unit gain: no checkpoint tensor, ones in the query's shape.
-    if not probing:
-        b.push(tensor(m.ones.name + ".f32", fill(0.0, [c.hidden], F32).bias(1.0), F32, shape = [c.hidden], internal = True))
-        b.push(tensor(m.ones.name, out(m.ones.name + ".f32").cast(BF16), BF16, shape = [c.hidden]))
+    notes_leaf(b, m.ones, [])
+    b.push(tensor(m.ones.name + ".f32", fill(0.0, [c.hidden], F32).bias(1.0), F32, shape = [c.hidden], internal = True))
+    b.push(tensor(m.ones.name, out(m.ones.name + ".f32").cast(BF16), BF16, shape = [c.hidden]))
     unembed = pick(at("unembed.weight"), "lm_head.weight")
-    if coded:
-        pass
-    elif probing:
-        note(m.unembed, unembed)
-    else:
+    if not coded:
         b.read_rows(m.unembed, unembed, 0, c.vocab)
     for l, w in enumerate(m.layers):
         n = lambda leaf: at("layers.{}.{}".format(l, leaf))
@@ -495,12 +508,8 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         expr(a.q_scale, q_scale, lambda: flattened(q_scale, a.q_scale.shape))
         kv_scale = own_scale if full else conv_scale
         for proj, name in [(a.k_proj, attn("wk_dv.weight", "k_proj.weight")), (a.v_proj, attn("wv_dv.weight", "v_proj.weight"))]:
-            if coded:
-                pass
-            elif probing:
-                note(proj, name)
-            else:
-                scaled(b, proj, name, kv_scale)
+            if not coded:
+                read_from(b, [(proj, name)], lambda: scaled(b, proj, name, kv_scale))
         if full:
             w_taps = c.conv_width
             newest_last = []
@@ -509,10 +518,7 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
             kv_w = c.kv_heads * c.head_dim
             for taps, conv, x in [(a.k_taps, a.k_conv, "k"), (a.v_taps, a.v_conv, "v")]:
                 proj = attn("{}_sconv.weight_proj".format(x), "{}_sconv.weight_proj.weight".format(x))
-                if probing:
-                    note(taps, proj)
-                else:
-                    b.read_gathered(taps, proj, newest_last)
+                b.read_gathered(taps, proj, newest_last)
                 static = attn("{}_sconv.static_w".format(x), "{}_sconv.static_weight".format(x))
                 expr(conv.w, static, lambda: src(static).permute([w_taps, kv_w], [1, 0], stored(static), flip = [1]))
         else:
@@ -524,12 +530,8 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         read(a.rel_proj, attn("rel_logits_proj.proj", "rel_logits_proj.proj"))
         read(a.sink_proj, attn("attn_sink_proj.weight", "sink_proj.weight"))
         o_proj = attn("wo_ud.weight", "o_proj.weight")
-        if coded:
-            pass
-        elif probing:
-            note(a.o_proj, o_proj)
-        else:
-            scaled(b, a.o_proj, o_proj, conv_scale)
+        if not coded:
+            read_from(b, [(a.o_proj, o_proj)], lambda: scaled(b, a.o_proj, o_proj, conv_scale))
         for conv, native, renamed in [
             (w.attn_conv, "attn_sconv.weight", "post_attention_convolution.conv1d.weight"),
             (w.mlp_conv, "mlp_sconv.weight", "post_mlp_convolution.conv1d.weight"),
@@ -550,46 +552,45 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         bias = pick("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
         expr(f.bias, n(bias), lambda: first(bias))
         stems = [n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")] if mlx else [n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")]
-        if probing:
-            # Kept packed, in the layer's format; else, whatever codes the
-            # release keeps them in, widened.
-            held = packed_experts(c, l) if packed else dtype.bf16
-            b.reads_leaf(f.gate_up, stems[0], yields = held)
-            b.reads_leaf(f.down, stems[1], yields = held)
-            continue
-        # Gate and up are stored interleaved row by row: the even rows
-        # first, then the odd.
-        apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
-        if packed:
-            landed = mlx_experts_packed if mlx else experts_packed
-            landed(b, f.gate_up, stems[0], n_experts, cut, apart)
-            landed(b, f.down, stems[1], n_experts, cut)
-            continue
-        widened = mlx_experts_widened if mlx else experts_widened
-        gate_up = widened(b, stems[0], n_experts, 1.0, cut, apart)
-        down = widened(b, stems[1], n_experts, conv_scale, cut)
-        land(b, f.gate_up, gate_up)
-        land(b, f.down, down)
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+        def experts():
+            # Gate and up are stored interleaved row by row: the even rows
+            # first, then the odd.
+            apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
+            if packed:
+                landed = mlx_experts_packed if mlx else experts_packed
+                landed(b, f.gate_up, stems[0], n_experts, cut, apart)
+                landed(b, f.down, stems[1], n_experts, cut)
+                return
+            widened = mlx_experts_widened if mlx else experts_widened
+            gate_up = widened(b, stems[0], n_experts, 1.0, cut, apart)
+            down = widened(b, stems[1], n_experts, conv_scale, cut)
+            land(b, f.gate_up, gate_up)
+            land(b, f.down, down)
+
+        # Kept packed, in the layer's format; else, whatever codes the
+        # release keeps them in, widened.
+        held = packed_experts(c, l) if packed else dtype.bf16
+        codes = [stem + ".weight" for stem in stems] if mlx else stems
+        read_from(b, [(f.gate_up, codes[0]), (f.down, codes[1])], experts, held = held)
+
+def checkpoints(b, s, c):
     states = {"text_config.rms_norm_eps": c.norm_eps}
     packed = c.packed
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("the head that drafts its next tokens", ["mask_embed", "fuse_weight", "markov_head."])
     if not getattr(c, "packs", True):
         # Neutrino 2, by its experts' table of rates and its message
         # queries' table.
         return [checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("L00.moe.meta") and has("side.message_input.query"),
-            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m), coded = True),
+            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(c), coded = True),
         )]
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             # Its relative-bias projection and its attention residuals are
             # its own, and its loop's message queries only a looped size's.
@@ -598,19 +599,34 @@ def checkpoints(b, s, m):
                 and has("model.llm.attn_res.output_query")
                 and has("model.llm.middle_cycle_cross_pass_queries") == (c.passes > 1)
             ),
-            extra = lambda b, s: read_hf(b, s, c, False, packed, cuts_experts(m)),
+            extra = lambda b, s: read_hf(b, s, c, False, packed, cuts_experts(c)),
         ),
         # mlx_lm's renaming, by its quantized embedding, its attention
         # residuals and, a looped size's, its message queries' table.
         checkpoint(
             "mlx",
-            told = told,
             states = states,
             recognizes = lambda ckpt: (
                 has("model.language_model.embed_tokens.scales")
                 and has("model.language_model.final_input.query")
                 and has("model.language_model.message_input.query") == (c.passes > 1)
             ),
-            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m)),
+            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(c)),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    rules = {
+        "embed": target,
+        "unembed": target,
+        "layers.*.gates.**": compute(target),
+    }
+    if c.packed:
+        for l in range(c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = packed_experts(c, l)
+    return rules
+
+# The file that answers for it.
+serves = "inkling.wasm"

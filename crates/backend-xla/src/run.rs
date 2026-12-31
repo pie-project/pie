@@ -8,7 +8,8 @@
 
 use crate::emit::Ctx;
 use crate::handle::{Bank, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor};
-use poem_exec::fire::At;
+use poem_exec::fire::operand::Operands;
+use poem_exec::fire::{At, reach};
 use poem_ir::{Def, Dim, Dtype, GeomKind, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
 use crate::store::{CachePool, CacheTable};
@@ -59,6 +60,10 @@ pub struct PatchBindings {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    /// Each patch row's place in its run's mosaic and the patch rows by run,
+    /// where the plan reads them.
+    pub places: Option<Tensor>,
+    pub run_segments: Option<Tensor>,
 }
 
 /// One packing of a fire's rows by attention group (`poem_exec::fire::pack`),
@@ -136,6 +141,9 @@ pub struct FireBindings {
     /// lanes'.
     pub readout_indptr: Vec<u32>,
 
+    /// Where each clip's rows start in every value they make.
+    pub clip_starts: poem_exec::fire::clips::ClipStarts,
+
     /// The readout rows the fire's planes take, where its padding lanes'
     /// rows are left out (a fire whose lanes read more than their last row,
     /// padded): each plane row's index in `readout_rows`. `None`: the
@@ -150,9 +158,17 @@ pub struct FireBindings {
 
     pub mrope_positions: Option<Tensor>,
 
-    /// The slot of each clip (voxel lane), i32, for the frame caches of
-    /// causal video convolutions; `None` when the fire stages no voxels.
-    pub clip_slots: Option<Tensor>,
+    /// Each token row's image mark, where the plan reads them.
+    pub image_marks: Option<Tensor>,
+
+    /// The last key each token row reads (`inputs.picture_ends()`), where the
+    /// plan reads them: a picture's rows its last row's, any other its own.
+    pub picture_ends: Option<Tensor>,
+
+    /// The slot of each clip (voxel lane), i32, of each record piece, for
+    /// the frame caches of causal video convolutions; none when the fire
+    /// stages no voxels.
+    pub clip_slots: Vec<Tensor>,
 
     pub patches: Option<PatchBindings>,
 
@@ -218,13 +234,9 @@ pub struct Run<'c> {
     /// the projection landing one keeps the heads' sums of squares for it.
     head_norms: Vec<(ValueId, u32)>,
 
-    /// Token-declared values on a readout-rowed path, cut to the readout
-    /// rows (`crate::rows`), and a readout-rowed value telling them.
-    readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
-
-    /// Per value: a selection's packing table, or made of them alone
-    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
-    packing_rowed: std::sync::Arc<Vec<bool>>,
+    /// How the values lie by row, which a window cuts them by, and a value
+    /// of the rows read out, telling how many this program lays.
+    laid: (std::sync::Arc<reach::Rows>, Option<ValueId>),
 
     /// Index selections that list every key their rows see, and the ratio
     /// they were ranked at: the index pool's page bound holds no more keys
@@ -238,9 +250,6 @@ pub struct Run<'c> {
     /// Routes `linear.group_routes` built (every row's slot `g` routed to
     /// group `g`), with their group count.
     pub(crate) group_routes: Vec<(ValueId, u32)>,
-    /// Boundary positions a compressor gathered at, with the ratio their
-    /// blocks close at.
-    pub(crate) boundaries: Vec<(ValueId, u32)>,
     /// Routed results the grouped-matmul kernel left in its tile order, by
     /// value, with the routes value and the span they were cut on: the next
     /// routed op on the same routes reads them as they are.
@@ -304,12 +313,10 @@ impl<'c> Run<'c> {
             probes: Vec::new(),
             probed: std::cell::RefCell::new(Vec::new()),
             head_norms: Vec::new(),
-            readout_rowed: (std::sync::Arc::new(Vec::new()), None),
-            packing_rowed: std::sync::Arc::new(Vec::new()),
+            laid: (std::sync::Arc::default(), None),
             full_selections: Vec::new(),
             appended: Vec::new(),
             group_routes: Vec::new(),
-            boundaries: Vec::new(),
             tiled: std::cell::RefCell::new(Vec::new()),
             staged: std::cell::RefCell::new(Vec::new()),
             streamed: None,
@@ -533,22 +540,10 @@ impl<'c> Run<'c> {
             .map(|e| e.1)
     }
 
-    /// Cuts the token-declared values of a readout-rowed path to the
-    /// fire's readout rows (see `crate::rows`).
+    /// How the trace's values lie by row, and a value of the rows read out.
     #[must_use]
-    pub fn with_readout_rowed(
-        mut self,
-        rowed: &(std::sync::Arc<Vec<bool>>, Option<ValueId>),
-    ) -> Self {
-        self.readout_rowed = (std::sync::Arc::clone(&rowed.0), rowed.1);
-        self
-    }
-
-    /// Leaves whole a selection's packing tables, and what is made of them
-    /// alone ([`poem_ir::packing_rowed`]).
-    #[must_use]
-    pub fn with_packing_rowed(mut self, rowed: &std::sync::Arc<Vec<bool>>) -> Self {
-        self.packing_rowed = std::sync::Arc::clone(rowed);
+    pub fn with_laid(mut self, laid: &(std::sync::Arc<reach::Rows>, Option<ValueId>)) -> Self {
+        self.laid = (std::sync::Arc::clone(&laid.0), laid.1);
         self
     }
 
@@ -620,15 +615,15 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn qo_indptr_host(&self) -> &'c [i32] {
-        &self.window().indptr_host
+        &self.window().bounds
     }
 
     /// Whether every lane in the active window carries exactly 1 token
     /// (single-token decode step regime vs. multi-token / ragged chunked regime).
     pub(crate) fn is_step_window(&self) -> bool {
         let window = self.window();
-        if window.indptr_host.len() >= 2 {
-            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        if window.bounds.len() >= 2 {
+            window.bounds.windows(2).all(|w| w[1] - w[0] == 1)
         } else {
             window.span.rows == window.span.lanes
         }
@@ -687,6 +682,14 @@ impl<'c> Run<'c> {
             .copied()
     }
 
+    /// The fire's table of the clips' slots of the record piece `state` lies
+    /// in, cut to this window's clips.
+    pub(crate) fn clip_slots(&self, state: ValueId) -> Option<Tensor> {
+        let voxel = self.window().voxel;
+        let slots = *self.fire.clip_slots.get(self.record_of(state))?;
+        Some(self.slice(slots, voxel.lane_offset, voxel.lanes))
+    }
+
     /// A fresh per-fire array of `rows × width` `dtype`, zeros until
     /// written: the scratch a GPU dispatch would carve from its arena.
     pub(crate) fn temp(&self, rows: u32, width: u32, dtype: Dtype) -> Tensor {
@@ -702,62 +705,43 @@ impl<'c> Run<'c> {
         self.handles.cut(handle, skip, keep)
     }
 
+    /// What the launch in hand reads of each value ([`Operands`]).
+    fn asked(&self) -> Operands<'_> {
+        Operands {
+            values: self.values,
+            laid: &self.laid.0,
+            window: self.window(),
+            read_out: self.read_out(),
+            clips: &self.fire.clip_starts,
+            piece: None,
+        }
+    }
+
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
-        let at = id.0 as usize;
-        // A selection's packing tables are indexed by group, or by the
-        // selection's own lanes in packing order, never by the fire's lanes:
-        // a window's lane offset slices neither them nor what is made of
-        // them alone (a group's bounds scaled to a coarser grid).
-        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
-            || self.packing_rowed.get(at).copied().unwrap_or(false)
-        {
-            return handle;
+        match self.asked().span(id) {
+            Some((skip, keep)) => self.slice(handle, skip, keep),
+            None => handle,
         }
-        let Ty::Tensor { shape, .. } = &self.values[at].ty else {
-            return handle;
-        };
-        if self.readout_rowed.0.get(at).copied().unwrap_or(false)
-            && let Some(probe) = self.readout_rowed.1
-        {
-            let (first, readouts) = self.readout_span().unwrap_or((0, self.whole(probe).rows));
-            match shape.first() {
-                Some(Dim::Tokens) => return self.slice(handle, first, readouts),
-                Some(Dim::TokensTimes(k)) => {
-                    return self.slice(handle, first * k, readouts * k);
-                }
-                _ => {}
-            }
+    }
+
+    /// The row `segments` counts `rows`' first at ([`reach::Rows::segments_base`]).
+    pub(crate) fn segments_base(
+        &self,
+        op: &'static str,
+        segments: ValueId,
+        rows: ValueId,
+    ) -> Result<u32, crate::lower::stablehlo::Error> {
+        (self.asked().segments_base(segments, rows))
+            .map_err(|detail| crate::lower::stablehlo::Error::Backend { op, detail })
+    }
+
+    /// The fire's readouts; a window whose lanes hold every one cuts
+    /// nothing, whatever their count.
+    fn read_out(&self) -> reach::Readouts<'_> {
+        reach::Readouts {
+            bounds: &self.fire.readout_indptr,
+            every: (self.laid.1).map_or(u32::MAX, |probe| self.whole(probe).rows),
         }
-        let seated = self.window();
-        let window = seated.span;
-        let patch = seated.patch;
-        let voxel = seated.voxel;
-        let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
-            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
-            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => match self.readout_span() {
-                Some(span) => span,
-                None => return handle,
-            },
-            Some(Dim::Const(_)) | None => return handle,
-            // A capturing fire is refused before a value of either is cut.
-            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return handle,
-            Some(Dim::Patches) => (patch.row_offset, patch.rows),
-            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
-            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (voxel.row_offset, voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, voxel.row_offset, voxel.rows)
-            }
-            Some(Dim::Clips) => (voxel.lane_offset, voxel.lanes),
-            Some(Dim::ClipsPlus(k)) => (voxel.lane_offset, voxel.lanes + k),
-            Some(&Dim::Ragged { num, den, .. }) => {
-                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
-            }
-        };
-        self.slice(handle, skip, keep)
     }
 
     /// `mask`'s bits, or the fire's when a non-causal prefill states none.
@@ -769,28 +753,16 @@ impl<'c> Run<'c> {
         self.cut(id, self.whole(id))
     }
 
-    /// This window's readouts, `(first, count)` in the fire's, when its
-    /// lanes hold fewer than all of them; `None` when they hold every one.
-    fn readout_span(&self) -> Option<(u32, u32)> {
-        let indptr = &self.fire.readout_indptr;
-        let span = self.window().span;
-        let at = |lane: u32| {
-            indptr
-                .get(lane as usize)
-                .or(indptr.last())
-                .copied()
-                .unwrap_or(0)
-        };
-        let (first, end) = (at(span.lane_offset), at(span.lane_offset + span.lanes));
-        let all = indptr.last().copied().unwrap_or(0);
-        (first > 0 || end < all).then_some((first, end - first))
-    }
-
     /// The fire's readout rows this window's lanes read out.
     pub(crate) fn readouts(&self) -> Tensor {
         let rows = self.fire.readout_rows;
-        self.readout_span()
-            .map_or(rows, |(first, count)| self.slice(rows, first, count))
+        let read_out = reach::Readouts {
+            every: rows.rows,
+            ..self.read_out()
+        };
+        let span = self.window().tokens;
+        let (first, count) = read_out.of(span.lane_offset, span.lanes);
+        self.slice(rows, first, count)
     }
 
     /// Whether `id`'s rows are the fire's readouts rather than its tokens.
@@ -831,17 +803,14 @@ impl<'c> Run<'c> {
         self.tensor(id)
     }
 
-    /// The row `grid` addresses `rows`' row 0 at: the window's first row for the fire's
-    /// fire-wide grids, 0 for a grid an op derived.
-    pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
-        if !matches!(
-            self.values[grid.0 as usize].def,
-            Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
-        ) {
-            return 0;
-        }
-        let at = |t: Tensor| self.handles.locate(t.buf).map_or(0, |(_, row)| row);
-        at(self.tensor(rows)).saturating_sub(at(self.whole(rows)))
+    /// The row `grid` counts `rows`' first at ([`reach::Rows::grid_base`]).
+    pub(crate) fn grid_base(
+        &self,
+        grid: ValueId,
+        rows: ValueId,
+    ) -> std::result::Result<u32, crate::lower::stablehlo::Error> {
+        (self.asked().grid_base(grid, rows))
+            .map_err(|why| crate::lower::stablehlo::error::refuse("a clip's grid", why))
     }
 
     fn whole(&self, id: ValueId) -> Tensor {
@@ -849,9 +818,7 @@ impl<'c> Run<'c> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.positions,
+            Def::Input(RuntimeInput::Positions) => self.fire.positions,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {
@@ -917,19 +884,19 @@ impl<'c> Run<'c> {
                     )
                 })
             }
-            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
-                "value {at} reads this fire's image marks, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
-            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => unreachable!(
-                "value {at} reads this fire's patch places, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's picture ends, which it staged none of")
+            }),
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's image marks, which it staged none of")
+            }),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments
                 | RuntimeInput::PatchRoutes
                 | RuntimeInput::PatchPositions
+                | RuntimeInput::PatchPlaces
+                | RuntimeInput::RunSegments
                 | RuntimeInput::ImageGrids),
             ) => {
                 let seat = self.fire.patches.unwrap_or_else(|| {
@@ -940,6 +907,15 @@ impl<'c> Run<'c> {
                     RuntimeInput::PatchSegments => seat.segments,
                     RuntimeInput::PatchRoutes => seat.routes,
                     RuntimeInput::PatchPositions => seat.positions,
+                    RuntimeInput::PatchPlaces | RuntimeInput::RunSegments => {
+                        let held = match which {
+                            RuntimeInput::PatchPlaces => seat.places,
+                            _ => seat.run_segments,
+                        };
+                        held.unwrap_or_else(|| {
+                            panic!("value {at} reads {which:?}, which this fire staged none of")
+                        })
+                    }
                     _ => seat.grids,
                 }
             }

@@ -134,10 +134,19 @@ impl Response {
     /// # Errors
     /// The host does not open the stream.
     pub fn sse() -> Result<SseStream, Response> {
-        let headers = [
+        Response::sse_with(&[])
+    }
+
+    /// [`Response::sse`], `more` among its headers.
+    ///
+    /// # Errors
+    /// As [`Response::sse`]'s.
+    pub fn sse_with(more: &[(String, String)]) -> Result<SseStream, Response> {
+        let mut headers = vec![
             ("content-type".to_string(), "text/event-stream".to_string()),
             ("cache-control".to_string(), "no-cache".to_string()),
         ];
+        headers.extend_from_slice(more);
         Ok(SseStream {
             body: Response::stream(200, &headers)?,
         })

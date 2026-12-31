@@ -11,7 +11,10 @@
 //! answered in the request's
 //! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
 //! only moves these between the request and the response. A clip past the
-//! longest the model hears is heard a piece at a time ([`cut`]).
+//! longest the model hears is heard a piece at a time ([`cut`]), or, where
+//! its segments are asked of a model that times them, a window at a time
+//! ([`windows`]). A model that says who speaks ([`speakers`]) numbers them
+//! within a pass, so a clip past its longest is refused.
 //!
 //! The route's args: `max_tokens`, the most a pass of a transcript writes
 //! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
@@ -26,15 +29,17 @@ pub mod cut;
 pub mod ear;
 pub mod format;
 pub mod request;
+pub mod speakers;
 pub mod transcriber;
 pub mod transducer;
+pub mod windows;
 
 use compat::ApiError;
 use format::Transcript;
 use inferlet::media::Audio;
 use inferlet::serve::Method;
 use inferlet::{Request, Response};
-use request::{Task, Transcription};
+use request::{Format, Task, Transcription};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -47,10 +52,6 @@ pub struct Args {
     pub max_tokens: Option<usize>,
     pub chunks_a_pass: Option<usize>,
 }
-
-/// The most bytes of a form this driver takes: OpenAI's own limit on an
-/// audio upload, 25 MB.
-pub const MAX_BODY: u64 = 25 * 1000 * 1000;
 
 /// The task a request's `path` asks for.
 pub fn task_of(path: &str) -> Result<Task, ApiError> {
@@ -73,17 +74,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     }
     let task = task_of(&req.path)?;
     let body = compat::incoming::whole(&req).await?;
-    let size = body.len();
-    if size > MAX_BODY {
-        return Err(ApiError::openai(
-            format!("the form is {size} bytes, past the {MAX_BODY} this driver takes"),
-            Some("file"),
-        )
-        .with_status(413));
-    }
     let content_type = req.header("content-type").unwrap_or_default();
     let ask = request::parse(task, content_type, &body)?;
     let file = ask.file.blob(&body)?;
+    compat::models::serve(ask.model.as_deref(), &serde_json::Value::Null)
+        .map_err(ApiError::openai_no_model)?;
     answer(&ask, &file, &args).await
 }
 
@@ -98,7 +93,7 @@ async fn answer(
         ))
     })?;
     let clip = Audio::decode(file).map_err(|why| ApiError::openai(why, Some("file")))?;
-    if ask.task == Task::Translate {
+    if ask.task == Task::Translate && !program.translates() {
         return Err(ApiError::openai(
             "this model transcribes, and does not translate: send it to /v1/audio/transcriptions",
             Some("model"),
@@ -136,6 +131,8 @@ async fn answer(
     let wanted = transcriber::Wanted {
         mode: ask.mode.as_deref(),
         words: ask.words,
+        segments: ask.segments && !matches!(ask.format, Format::Json | Format::Text),
+        task: ask.task,
     };
     let duration = clip.seconds();
     let seed = seed();
@@ -147,6 +144,18 @@ async fn answer(
     let context_bound = program
         .context_seconds(&clip, context, language, args.max_tokens)
         .map_err(|why| ApiError::openai(why, Some("prompt")))?;
+    let longest = cut::Span::bound(program.seated_seconds(&clip), context_bound)
+        .map_err(ApiError::openai_server)?
+        .and_then(|span| span.limit());
+    if let Some(longest) = longest.filter(|s| program.names_speakers() && duration > *s) {
+        return Err(ApiError::openai(
+            format!(
+                "[context_length_exceeded] this model numbers a clip's speakers within one pass, \
+                 and one pass here hears at most {longest:.0} s: the clip is {duration:.1} s"
+            ),
+            Some("file"),
+        ));
+    }
     let transcript = |heard: transcriber::Heard| Transcript {
         text: heard.text,
         language: heard.language,
@@ -155,6 +164,7 @@ async fn answer(
         temperature: ask.temperature,
         segments: ask.segments,
         words: ask.words.then_some(heard.words),
+        cues: heard.segments,
     };
     let a_second = f64::from(clip.length()) / duration.max(f64::MIN_POSITIVE);
     // Each piece of the clip heard on its own, the whole where it is one.
@@ -163,6 +173,7 @@ async fn answer(
         let span = cut::Span::bound(program.seated_seconds(&clip), context_bound)?;
         let read = |start: usize, len: usize| clip.samples(start as u32, len as u32);
         let pieces = match &span {
+            _ if program.follows(wanted) => vec![whole.clone()],
             Some(span) => span.pieces(whole.len(), read)?,
             None => vec![whole.clone()],
         };
@@ -190,11 +201,16 @@ async fn answer(
                     word.start += before;
                     word.end += before;
                 }
+                for segment in &mut heard.segments {
+                    segment.seek += before;
+                    segment.start += before;
+                    segment.end += before;
+                }
                 Ok(heard)
             },
             |piece, capped| match &span {
-                Some(span) => span.halves(piece, capped, read),
-                None => Ok(None),
+                Some(span) if !program.names_speakers() => span.halves(piece, capped, read),
+                _ => Ok(None),
             },
             on_text,
         )
@@ -336,6 +352,7 @@ async fn hear_all(
             all.text.push_str(&heard.text);
         }
         all.words.extend(heard.words);
+        all.segments.extend(heard.segments);
         all.language = all.language.take().or(heard.language);
         all.tokens.extend(heard.tokens);
         all.capped |= heard.capped;
@@ -443,11 +460,10 @@ mod tests {
 
     fn heard(text: &str, capped: bool) -> Heard {
         Heard {
-            language: None,
             text: text.to_string(),
             tokens: vec![0; text.split(' ').count()],
-            words: Vec::new(),
             capped,
+            ..Heard::default()
         }
     }
 

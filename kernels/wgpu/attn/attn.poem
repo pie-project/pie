@@ -80,7 +80,7 @@ def _wgpu_mla_latents(call, dev):
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6)],
+        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6), WINDOW],
     )
 
 kernel(
@@ -119,14 +119,14 @@ def _wgpu_mla_latents_rope(call, dev):
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             smem = 1024,
-            args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6)],
+            args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6), WINDOW],
         ),
         launch(
             source = "elemwise/rope.slang",
             entry = "elemwise_rope_neox_bf16",
             grid = [gx, 1, rows],
             block = [64, 1, 1],
-            args = [OUT("k_pe"), IN("positions"), _wgpu_attn_log2(theta), i32_val(rope), i32_val(pairs), i32_val(pairs), i32_val(1), 0, 0],
+            args = [OUT("k_pe"), IN("positions"), _wgpu_attn_log2(theta), i32_val(rope), i32_val(pairs), i32_val(pairs), i32_val(1), WINDOW, WINDOW],
         ),
     ])
 
@@ -159,7 +159,7 @@ def _wgpu_mla_absorb_q(call, dev):
         entry = "attn_mla_absorb_q_bf16",
         grid = [(pairs + 63) // 64, heads, rows],
         block = [64, 1, 1],
-        args = [IN("q_nope"), IN("kv_b", offset = False), OUT("q_latent"), i32_val(heads), i32_val(rank), i32_val(nope), i32_val(v_dim)],
+        args = [IN("q_nope"), IN("kv_b", offset = False), OUT("q_latent"), i32_val(heads), i32_val(rank), i32_val(nope), i32_val(v_dim), WINDOW],
     )
 
 kernel(
@@ -191,7 +191,7 @@ def _wgpu_mla_absorb_out(call, dev):
         entry = "attn_mla_absorb_out_bf16",
         grid = [(pairs + 63) // 64, heads, rows],
         block = [64, 1, 1],
-        args = [IN("latent"), IN("kv_b", offset = False), OUT("o"), i32_val(heads), i32_val(rank), i32_val(v_dim), i32_val(nope)],
+        args = [IN("latent"), IN("kv_b", offset = False), OUT("o"), i32_val(heads), i32_val(rank), i32_val(v_dim), i32_val(nope), WINDOW],
     )
 
 kernel(
@@ -205,6 +205,22 @@ kernel(
 )
 
 # 5. attn.dense (5 storage buffers, <= 6 KB smem)
+# The head widths the tiled kernel is compiled at.
+DENSE_TILES = [64, 72, 80, 96, 128]
+
+# The head widths the block kernel is compiled at, and the rows a segment holds
+# in the mean from which it is ahead of the tiled one: it answers a workgroup's
+# segments one after another. It folds by subgroups of 32; a device without them
+# keeps the tiled one (Metal's, where it was behind at every shape).
+DENSE_BLOCKS = {64: 32, 128: 12}
+
+def _wgpu_dense_block(call, dev, head_dim, segments, rows, keys):
+    """Whether the block kernel runs `rows` over `keys`, or the tiled one."""
+    if head_dim not in DENSE_BLOCKS or dev.max_storage_buffers < 6 or dev.max_smem < 8200:
+        return False
+    least = DENSE_BLOCKS[head_dim] * segments
+    return call.tuning("has_subgroup", False) and rows >= least and keys >= least
+
 def _wgpu_attn_dense(call, dev):
     if dev.max_storage_buffers < 5:
         return None
@@ -215,6 +231,9 @@ def _wgpu_attn_dense(call, dev):
     rows = call.rows("q")
     qw = call.cols("q")
     kw = call.cols("k")
+    # Bound whole: the launch's boundaries start at `first_segment`.
+    segments = IN("segments", offset = False)
+    first_segment = i32_val(call.attr("first_segment", 0))
     images = call.rows("segments") - 1
     if rows <= 0 or head_dim <= 0 or head_dim % 2 != 0 or head_dim > 256 or images <= 0:
         return None
@@ -224,6 +243,25 @@ def _wgpu_attn_dense(call, dev):
     kv_heads = kw // head_dim
     if q_heads % kv_heads != 0:
         return None
+    if _wgpu_dense_block(call, dev, head_dim, images, rows, rows):
+        return launch(
+            source = "attn/dense_block.slang",
+            entry = "attn_dense_block_bf16_d_{}".format(head_dim),
+            tier = "subgroup",
+            grid = [q_heads, (rows + 31) // 32, 1],
+            block = [128, 1, 1],
+            smem = 8200,
+            args = [IN("q"), IN("k"), IN("v"), OUT("o"), segments, NULL_PTR, i32_val(images), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 1, GRID_BASE(0), WINDOW, i32_val(rows), first_segment],
+        )
+    if head_dim in DENSE_TILES and dev.max_storage_buffers >= 6 and dev.max_smem >= 12288:
+        return launch(
+            source = "attn/dense_tiled.slang",
+            entry = "attn_dense_tiled_ragged_bf16_d_{}".format(head_dim),
+            grid = [q_heads, (rows + 31) // 32, 1],
+            block = [128, 1, 1],
+            smem = 12288,
+            args = [IN("q"), IN("k"), IN("v"), OUT("o"), segments, NULL_PTR, i32_val(images), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 1, GRID_BASE(0), WINDOW, i32_val(rows), first_segment],
+        )
     stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
     smem = (5 * stamp + 160) * 4
     if dev.max_smem < smem:
@@ -234,7 +272,7 @@ def _wgpu_attn_dense(call, dev):
         grid = [q_heads, rows, 1],
         block = [128, 1, 1],
         smem = smem,
-        args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("segments"), i32_val(images), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 0, GRID_BASE(0)],
+        args = [IN("q"), IN("k"), IN("v"), OUT("o"), segments, i32_val(images), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 0, GRID_BASE(0), WINDOW, i32_val(rows), first_segment],
     )
 
 kernel(
@@ -243,7 +281,7 @@ kernel(
     stage = "pre",
     ins = ["q", "k", "v", "segments"],
     outs = ["o"],
-    attrs = ["head_dim", "sm_scale"],
+    attrs = ["head_dim", "sm_scale", "first_segment"],
     variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _wgpu_attn_dense)],
 )
 
@@ -289,14 +327,24 @@ def _wgpu_attn_ragged(call, dev):
         return None
     kv_arg = NULL_PTR if self_kv else IN("kv_indptr", offset = False)
     args = [IN("q", offset = False), IN("k", offset = False), IN("v", offset = False), OUT("o", offset = False), IN("q_indptr", offset = False), kv_arg, i32_val(segments), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 1 if self_kv else 0]
-    if dt == dtype.bf16 and (head_dim == 64 or head_dim == 128) and dev.max_smem >= 12288:
+    if dt == dtype.bf16 and _wgpu_dense_block(call, dev, head_dim, segments, fire_rows, call.rows("k")):
+        return launch(
+            source = "attn/dense_block.slang",
+            entry = "attn_dense_block_bf16_d_{}".format(head_dim),
+            tier = "subgroup",
+            grid = [q_heads, (fire_rows + 31) // 32, 1],
+            block = [128, 1, 1],
+            smem = 8200,
+            args = args + [0, 0, i32_val(fire_rows), 0],
+        )
+    if dt == dtype.bf16 and head_dim in DENSE_TILES and dev.max_smem >= 12288:
         return launch(
             source = "attn/dense_tiled.slang",
             entry = "attn_dense_tiled_ragged_bf16_d_{}".format(head_dim),
             grid = [q_heads, (fire_rows + 31) // 32, 1],
             block = [128, 1, 1],
             smem = 12288,
-            args = args,
+            args = args + [0, 0, i32_val(fire_rows), 0],
         )
     stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
     smem = (5 * stamp + 160) * 4
@@ -309,7 +357,7 @@ def _wgpu_attn_ragged(call, dev):
         grid = [q_heads, fire_rows, 1],
         block = [128, 1, 1],
         smem = smem,
-        args = args + [0],
+        args = args + [0, 0, i32_val(fire_rows), 0],
     )
 
 kernel(
@@ -325,7 +373,7 @@ kernel(
     ],
 )
 
-# 7. attn.voxel (c_256 and c_512 on WGPU; c_1024 is SPIR-V only; self-qkv without binds_overlap declines to Rust _self fallback)
+# 7. attn.voxel (c_256, c_512, and c_1024 and c_1536 landing their answer in rounds of 512; self-qkv without binds_overlap declines to Rust _self fallback)
 def _wgpu_attn_voxel(call, dev):
     if dev.max_storage_buffers < 5:
         return None
@@ -336,12 +384,12 @@ def _wgpu_attn_voxel(call, dev):
     channels = call.cols("q")
     rows = call.rows("q")
     clips = call.rows("grid")
-    if rows <= 0 or clips <= 0 or channels <= 0 or channels % 2 != 0 or channels > 512:
+    if rows <= 0 or clips <= 0 or channels <= 0 or channels % 2 != 0 or channels > 1536:
         return None
     if call.cols("k") != channels or call.cols("v") != channels or call.cols("o") != channels or call.rows("o") != rows:
         return None
-    c_max = 256 if channels <= 256 else 512
-    smem = (5 * c_max + 160) * 4
+    c_max = 256 if channels <= 256 else (512 if channels <= 512 else (1024 if channels <= 1024 else 1536))
+    smem = (c_max + 4 * min(c_max, 512) + 160) * 4
     if dev.max_smem < smem:
         return None
     seg_frames = call.attr("seg_frames", 0)
@@ -354,7 +402,7 @@ def _wgpu_attn_voxel(call, dev):
         grid = [1, span, gy],
         block = [128, 1, 1],
         smem = smem,
-        args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("grid"), channels, clips, i32_val(seg_frames), sm_scale, rows, span, GRID_BASE(0)],
+        args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("grid"), channels, clips, i32_val(seg_frames), sm_scale, rows, span, GRID_BASE(0), FIRST("q"), FIRST("k"), FIRST("v"), FIRST("o"), FIRST("grid")],
     )
 
 kernel(
@@ -477,7 +525,7 @@ def _wgpu_attn_mla_kv_append(call, dev):
             IN("kv_c"), k_pe_arg, IN("write_page"), IN("write_offset"),
             POOL_SEGMENTS("kv", mutable = True),
             pool_words, k_origin, v_origin, k_stride, v_stride,
-            i32_val(page_size), i32_val(kv_c_w), i32_val(k_pe_w), i32_val(rows),
+            i32_val(page_size), i32_val(kv_c_w), i32_val(k_pe_w), i32_val(rows), WINDOW, WINDOW,
         ],
     )
 
@@ -518,7 +566,7 @@ def _wgpu_attn_index_block_mean(call, dev):
             IN_AUX("keys", 2), IN_AUX("keys", 3),
             POOL_SEGMENTS("keys", mutable = False),
             pool_words, k_origin, k_stride,
-            i32_val(head_dim), i32_val(ratio), i32_val(page_size), i32_val(rows),
+            i32_val(head_dim), i32_val(ratio), i32_val(page_size), i32_val(rows), WINDOW,
         ],
     )
 

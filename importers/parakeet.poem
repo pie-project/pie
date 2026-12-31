@@ -2,7 +2,6 @@
 # `models/parakeet.poem` makes: Transformers' `ParakeetForTDT` safetensors,
 # or mlx-community's repack of NeMo's own names.
 
-load("./lib/codec.poem", "told")
 load("./lib/conformer.poem", "ATTN_HF", "ATTN_NEMO", "read_biased", "read_conformer_layer", "read_zero_bias", "read_subsampler")
 
 def read_hf(b, s):
@@ -41,21 +40,27 @@ def read_mlx(b, s):
     read_biased(b, s.decoder.dec_proj, "joint.pred")
     read_biased(b, s.decoder.joint_head, "joint.joint_net.2")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("encoder.subsampling.layers.0.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
             extra = read_hf,
         ),
         checkpoint(
             "mlx",
-            told = told,
             recognizes = lambda ckpt: has("encoder.pre_encode.conv.0.weight") and has("joint.joint_net.2.weight") and has("decoder.prediction.dec_rnn.lstm.0.Wx"),
             extra = read_mlx,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"decoder.**": compute(target)}
+
+# The file that answers for it.
+serves = "asr.wasm"

@@ -3,6 +3,7 @@
 # in `kernels/vulkan/` (`crates/backend-gpu/src/kernels_slang/`).
 
 load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "moe_bias_sum")
 
 W = 64
 
@@ -11,6 +12,14 @@ def _pat_matmul_bias(p):
     p.name("y", y)
     y_out = add_bias(p.weight("bias", [W]), y)
     p.export("y_out", y_out)
+
+def _pat_moe_bias_sum(p):
+    p.free("vocab")
+    x = p.rows("x", W)
+    bias = p.weight("bias", [W, W])
+    routes = p.tensor("routes", ["tokens", W], dtype.i32)
+    weights = p.tensor("weights", ["tokens", W], dtype.f32)
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
 
 def _pat_lora_shrink_expand(scaled, residual, flip_add):
     def trace(p):
@@ -41,6 +50,28 @@ pattern_def(
     priority = 440,
 )
 
+# The weight cache streams the bias with its bank, so the engine's dispatch
+# fires this one, through the expert table (`linear/moe/combine.slang`); a
+# launch from here, or the gather this op fuses, would bind the bias as a plane.
+pattern_def(
+    symbol = "fused.moe_bias_sum",
+    patterns = [_pat_moe_bias_sum],
+    ins = ["x", "bias", "routes", "weights"],
+    outs = ["y"],
+    priority = 50,
+)
+
+def _vk_moe_bias_sum(call, dev):
+    return None
+
+kernel(
+    "fused.moe_bias_sum",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_moe_bias_sum)],
+)
+
 pattern_def(
     symbol = "fused.lora_shrink_expand",
     patterns = [
@@ -67,14 +98,17 @@ def _vk_matmul_bias_bf16(call, dev):
     n = call.cols("y_out")
     if m <= 0 or n <= 0 or k <= 0 or n % 2 != 0:
         return None
+    # (lanes past 65535 workgroups ride y, `PIE_FLAT_LANE`)
+    lanes = m * n // 2 + 1
+    grid = [(lanes + 255) // 256, 1, 1] if lanes <= 65535 * 256 else [32768, (lanes + 32768 * 256 - 1) // (32768 * 256), 1]
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
         launch(
             source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_add_bias_bf16",
-            grid = [((n // 2) + 255) // 256, m, 1],
+            grid = grid,
             block = [256, 1, 1],
-            args = [OUT("y_out"), IN("bias", offset = False), n],
+            args = [OUT("y_out"), IN("bias", offset = False), m * n, n, FIRST("y_out")],
         ),
     ])
 
@@ -86,43 +120,8 @@ kernel(
 )
 
 # ---------------------------------------------------------------------------
-# Direct Primitive Ops (Step 7): linear.{moe_combine,group_routes}
+# Direct Primitive Ops (Step 7): linear.group_routes
 # ---------------------------------------------------------------------------
-
-# P1. linear.moe_combine
-def _vk_moe_combine(call, dev):
-    if call.has("shared"):
-        return None
-    if call.dtype("routed") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("weights") != dtype.f32:
-        return None
-    y_rows = call.rows("y")
-    routed_rows = call.rows("routed")
-    width = call.cols("y")
-    if y_rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % y_rows != 0:
-        return None
-    top_k = routed_rows // y_rows
-    if call.cols("routed") != width or call.rows("weights") != y_rows or call.cols("weights") != top_k:
-        return None
-    words = (width * y_rows + 1) // 2
-    return launch(
-        source = "linear/moe/combine.slang",
-        entry = "linear_moe_combine_weighted_sum_bf16",
-        grid = [(words + 255) // 256, 1, 1],
-        block = [256, 1, 1],
-        args = [IN("routed"), IN("weights"), OUT("y"), i32_val(width), i32_val(y_rows), i32_val(top_k)],
-    )
-
-kernel(
-    "linear.weighted_sum",
-    target = "vulkan",
-    stage = "pre",
-    ins = ["routed", "weights", "shared"],
-    outs = ["y"],
-    attrs = ["aligned16"],
-    variants = [
-        variant(when = {"routed.dtype": dtype.bf16}, configure = _vk_moe_combine),
-    ],
-)
 
 # P2. linear.group_routes
 def _vk_group_routes(call, dev):
@@ -137,7 +136,7 @@ def _vk_group_routes(call, dev):
         entry = "linear_moe_route_group_routes",
         grid = [(groups + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [OUT("routes"), groups],
+        args = [OUT("routes"), groups, FIRST("routes")],
     )
 
 kernel(
@@ -152,9 +151,15 @@ kernel(
     ],
 )
 
-# P3. linear.moe_route (all 6 score kinds: softmax, softmax_scaled, sigmoid, sigmoid_biased, sqrt_softplus, predict, hash)
+# P3. linear.moe_route (score kinds: softmax, softmax_scaled, sigmoid, sigmoid_biased, sqrt_softplus, hash)
 def _vk_moe_route(call, dev):
     if call.dtype("logits") != dtype.bf16 or call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    # A pick from the best of its groups of experts, or one that takes sinks,
+    # is not laid here, nor is a call that does not state it has neither: the
+    # sigmoid routers end with 0 groups, 0 kept and 0 sinks, which is a pick
+    # from every expert.
+    if call.attr("groups", None) != 0 or call.attr("sinks", None) != 0:
         return None
     kind = call.attr("score_kind", "softmax")
     rows = call.rows("logits")
@@ -175,10 +180,10 @@ def _vk_moe_route(call, dev):
             entry = "linear_moe_route_hash_bf16",
             grid = [(rows + 255) // 256, 1, 1],
             block = [256, 1, 1],
-            args = [IN("ids"), IN("table", offset = False), IN("logits"), OUT("routes"), OUT("weights"), vocab, experts, top_k, renorm, scaling, rows],
+            args = [IN("ids"), IN("table", offset = False), IN("logits"), OUT("routes"), OUT("weights"), vocab, experts, top_k, renorm, scaling, rows, FIRST("ids"), FIRST("logits"), FIRST("routes"), FIRST("weights")],
         )
     experts = call.attr("experts", call.cols("logits"))
-    if experts <= 0 or experts > 1024 or top_k > 16:
+    if experts <= 0 or experts > 1024 or top_k > 32:
         return None
     if kind == "softmax":
         if call.has("scale"):
@@ -188,7 +193,7 @@ def _vk_moe_route(call, dev):
                 grid = [1, rows, 1],
                 block = [256, 1, 1],
                 smem = 4096,
-                args = [IN("logits"), OUT("routes"), OUT("weights"), IN("scale", offset = False), experts, top_k, 0, experts],
+                args = [IN("logits"), OUT("routes"), OUT("weights"), IN("scale", offset = False), experts, top_k, 0, experts, FIRST("logits"), FIRST("routes"), FIRST("weights")],
             )
         return launch(
             source = "linear/moe/route.slang",
@@ -196,7 +201,7 @@ def _vk_moe_route(call, dev):
             grid = [1, rows, 1],
             block = [256, 1, 1],
             smem = 4096,
-            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, 0, experts],
+            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, 0, experts, FIRST("logits"), FIRST("routes"), FIRST("weights")],
         )
     renorm = 1 if call.attr("renormalize", False) else 0
     scaling = call.attr("scaling", 1.0)
@@ -210,7 +215,7 @@ def _vk_moe_route(call, dev):
                 grid = [1, rows, 1],
                 block = [256, 1, 1],
                 smem = 4096,
-                args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling],
+                args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling, 0, 0, 0, FIRST("logits"), FIRST("routes"), FIRST("weights")],
             )
         return launch(
             source = "linear/moe/route.slang",
@@ -218,20 +223,18 @@ def _vk_moe_route(call, dev):
             grid = [1, rows, 1],
             block = [256, 1, 1],
             smem = 4096,
-            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling],
+            args = [IN("logits"), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling, 0, 0, 0, FIRST("logits"), FIRST("routes"), FIRST("weights")],
         )
-    if kind == "sqrt_softplus" or kind == "predict":
+    if kind == "sqrt_softplus":
         if not call.has("bias") or call.dtype("bias") != dtype.f32:
             return None
-        r_flag = 0 if kind == "predict" else renorm
-        s_val = 1.0 if kind == "predict" else scaling
         return launch(
             source = "linear/moe/route.slang",
             entry = "linear_moe_route_topk_sqrt_softplus_bf16",
             grid = [1, rows, 1],
             block = [256, 1, 1],
             smem = 4096,
-            args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, r_flag, s_val],
+            args = [IN("logits"), IN("bias", offset = False), OUT("routes"), OUT("weights"), experts, top_k, renorm, scaling, 0, 0, 0, FIRST("logits"), FIRST("routes"), FIRST("weights")],
         )
     return None
 
@@ -241,7 +244,7 @@ kernel(
     stage = "pre",
     ins = ["logits", "bias", "scale", "ids", "table"],
     outs = ["routes", "weights"],
-    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "vocab"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "vocab", "groups", "sinks"],
     variants = [variant(when = {"logits.dtype": dtype.bf16}, configure = _vk_moe_route)],
 )
 
@@ -270,7 +273,7 @@ def _vk_lora_shrink_expand(call, dev):
         grid = [1, rows, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("x"), IN("bank_a", offset = False), IN("bank_b", offset = False), IN("routes"), OUT("y_out"), i32_val(in_w), i32_val(out_w), i32_val(rank), f32_val(scaling)],
+        args = [IN("x"), IN("bank_a", offset = False), IN("bank_b", offset = False), IN("routes"), OUT("y_out"), i32_val(in_w), i32_val(out_w), i32_val(rank), f32_val(scaling), FIRST("x"), FIRST("routes"), FIRST("y_out")],
     )
 
 kernel(
@@ -376,25 +379,29 @@ def _vk_matmul(call, dev):
             args = [IN("w", offset = False), IN("act"), OUT("y"), n, k],
         )
     # Dense f32 activation: hc_project or gemm_lane
-    if act_dt == dtype.f32:
-        if w_dt == dtype.f32 and y_dt == dtype.f32:
+    if act_dt == dtype.f32 or (act_dt == dtype.bf16 and y_dt == dtype.f32):
+        if act_dt == dtype.f32 and w_dt == dtype.f32 and y_dt == dtype.f32:
             for s in range(1, 9):
                 if n == 2 * s + s * s or n == s:
                     return launch(
                         source = "elemwise/hc_project.slang",
                         entry = "elemwise_hc_project_f32",
-                        grid = [m * n, 1, 1],
+                        grid = [n, m, 1],
                         block = [256, 1, 1],
                         smem = 4096,
-                        args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(k), i32_val(n)],
+                        args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(k), i32_val(n), FIRST("act"), FIRST("y")],
                     )
-        if w_dt == dtype.bf16 and y_dt == dtype.f32:
+        if act_dt == dtype.bf16 and w_dt == dtype.bf16:
+            lane_entry = "linear_gemm_lane_bf16_bf16_f32"
+        elif act_dt == dtype.bf16 and w_dt == dtype.f32:
+            lane_entry = "linear_gemm_lane_bf16_f32_f32"
+        elif act_dt == dtype.f32 and w_dt == dtype.bf16 and y_dt == dtype.f32:
             lane_entry = "linear_gemm_lane_f32_bf16_f32"
-        elif w_dt == dtype.f32 and y_dt == dtype.f32:
+        elif act_dt == dtype.f32 and w_dt == dtype.f32 and y_dt == dtype.f32:
             lane_entry = "linear_gemm_lane_f32_f32_f32"
-        elif w_dt == dtype.bf16 and y_dt == dtype.bf16:
+        elif act_dt == dtype.f32 and w_dt == dtype.bf16 and y_dt == dtype.bf16:
             lane_entry = "linear_gemm_lane_f32_bf16_bf16"
-        elif w_dt == dtype.f32 and y_dt == dtype.bf16:
+        elif act_dt == dtype.f32 and w_dt == dtype.f32 and y_dt == dtype.bf16:
             lane_entry = "linear_gemm_lane_f32_f32_bf16"
         else:
             return None
@@ -403,7 +410,7 @@ def _vk_matmul(call, dev):
             entry = lane_entry,
             grid = [(n + 63) // 64, (m + 3) // 4, 1],
             block = [64, 4, 1],
-            args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k)],
+            args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), FIRST("act"), FIRST("y")],
         )
     # Dense bf16 activation & weight
     if act_dt != dtype.bf16 or w_dt != dtype.bf16 or y_dt != dtype.bf16:
@@ -427,13 +434,17 @@ def _vk_matmul(call, dev):
             args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), i32_val(fixed), WINDOW],
         )
     if call.tuning("has_coopmat", False):
+        bf16_matrix = call.tuning("has_bf16_matrix", False) and k % 8 == 0
+        # The shorter side is walked first: the rows where fewer than the columns, past one tile of those.
+        rows_first = bf16_matrix and m < n and n > 64
+        tiles = [(n + 63) // 64, (m + 63) // 64]
         return launch(
             source = "linear/gemm.slang",
-            entry = "linear_gemm_tiled_bm_64_bf16",
-            tier = "coopmat",
-            grid = [(n + 63) // 64, (m + 63) // 64, 1],
+            entry = "linear_gemm_tiled_bm_64_rows_bf16" if rows_first else "linear_gemm_tiled_bm_64_bf16",
+            tier = "bf16matrix" if bf16_matrix else "coopmat",
+            grid = [tiles[1], tiles[0], 1] if rows_first else [tiles[0], tiles[1], 1],
             block = [32, 4, 1],
-            smem = 16384,
+            smem = 24576 if bf16_matrix else 16384,
             args = [IN("act"), IN("w", offset = False), OUT("y"), i32_val(m), i32_val(n), i32_val(k), i32_val(fixed), WINDOW],
         )
     if k % 16 == 0:

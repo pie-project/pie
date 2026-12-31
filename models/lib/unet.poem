@@ -5,11 +5,9 @@
 # 0, conditioned on a sinusoidal timestep embedding and, where it has one,
 # an added micro-conditioning embedding.
 #
-# Its projections and transformer weights are the group `proj`; its
-# convolutions hold bf16 taps beside an f32 bias. Each field is named as the
-# importers read it.
+# Each field is named as the importers read it.
 
-load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/schedules.poem", "epsilon_velocity")
@@ -18,8 +16,8 @@ load("//lib/vae.poem", "group_norm")
 def embedder(in_dim, out_dim):
     """Two-layer SiLU embedder for timestep or micro-conditioning embeddings."""
     s = struct(
-        linear_1 = linear(in_dim, out_dim, group = "proj", bias = True),
-        linear_2 = linear(out_dim, out_dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, out_dim, bias = True),
+        linear_2 = linear(out_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
@@ -33,11 +31,11 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
     shape1 = conv([1, 1], [1, 1], [0, 0])
     s = struct(
         norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        time_proj = linear(time_dim, c_out, group = "proj", bias = True),
+        conv1 = conv3d(c_in, c_out, 9, bias = dtype.f32),
+        time_proj = linear(time_dim, c_out, bias = True),
         norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+        conv2 = conv3d(c_out, c_out, 9, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
 
     def forward(s, x, grid, emb):
@@ -56,45 +54,27 @@ def transformer_block(ch, head_dim, context_dim, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(ch, eps = eps),
-        attn1_q = linear(ch, ch, group = "proj"),
-        attn1_k = linear(ch, ch, group = "proj"),
-        attn1_v = linear(ch, ch, group = "proj"),
-        attn1_out = linear(ch, ch, group = "proj", bias = True),
+        attn1_q = linear(ch, ch),
+        attn1_k = linear(ch, ch),
+        attn1_v = linear(ch, ch),
+        attn1_out = linear(ch, ch, bias = True),
         norm2 = layernorm(ch, eps = eps),
-        attn2_q = linear(ch, ch, group = "proj"),
-        attn2_k = linear(context_dim, ch, group = "proj"),
-        attn2_v = linear(context_dim, ch, group = "proj"),
-        attn2_out = linear(ch, ch, group = "proj", bias = True),
+        attn2_q = linear(ch, ch),
+        attn2_k = linear(context_dim, ch),
+        attn2_v = linear(context_dim, ch),
+        attn2_out = linear(ch, ch, bias = True),
         norm3 = layernorm(ch, eps = eps),
-        ff_in = linear(ch, 2 * inter, group = "proj", bias = True),
-        ff_out = linear(inter, ch, group = "proj", bias = True),
+        ff_in = linear(ch, 2 * inter, bias = True),
+        ff_out = linear(inter, ch, bias = True),
     )
 
-    def forward(s, x, kv_ctx, vg_csr, cg_csr):
+    def forward(s, x, kv_ctx, at):
         h1 = s.norm1(x)
-        o1 = ops.attn.ragged(
-            s.attn1_q(h1),
-            s.attn1_k(h1),
-            s.attn1_v(h1),
-            vg_csr,
-            vg_csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
+        o1 = ops.attention(s.attn1_q(h1), s.attn1_k(h1), s.attn1_v(h1), head_dim, sm_scale, grid = at)
         x = residual_add(s.attn1_out(o1), x)
 
         h2 = s.norm2(x)
-        o2 = ops.attn.ragged(
-            s.attn2_q(h2),
-            kv_ctx[0],
-            kv_ctx[1],
-            vg_csr,
-            cg_csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
+        o2 = ops.attention(s.attn2_q(h2), kv_ctx[0], kv_ctx[1], head_dim, sm_scale, grid = at)
         x = residual_add(s.attn2_out(o2), x)
 
         val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
@@ -107,15 +87,15 @@ def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
     `proj_out` (the 1x1 projections held as linears) and its residual."""
     s = struct(
         norm = group_norm(ch, groups, 1e-6),
-        proj_in = linear(ch, ch, group = "proj", bias = True),
+        proj_in = linear(ch, ch, bias = True),
         blocks = [transformer_block(ch, head_dim, context_dim, eps) for _ in range(depth)],
-        proj_out = linear(ch, ch, group = "proj", bias = True),
+        proj_out = linear(ch, ch, bias = True),
     )
 
-    def forward(s, x, grid, kvs, vg_csr, cg_csr):
+    def forward(s, x, grid, kvs, at):
         h = s.proj_in(s.norm(x, grid, False))
         for b, kv_ctx in zip(s.blocks, kvs):
-            h = b(h, kv_ctx, vg_csr, cg_csr)
+            h = b(h, kv_ctx, at)
         return ops.elemwise.add(x, s.proj_out(h))
 
     return module(s, forward)
@@ -127,7 +107,7 @@ def unet_grid(channels):
     many halvings divide reaches exactly."""
     return 1 << (len(channels) - 1)
 
-def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False, latents_default = None):
+def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, latents_default = None):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
     `context_dim`, `latent_ch`, `unet_groups`, `unet_eps`), its stages'
@@ -139,13 +119,10 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     of that width is embedded (`s.add_embed`) and added to the timestep's
     embedding: SDXL's, each lane's `pooled` text embedding beside the
     256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
-    pixels) it is made at, uncropped, at that size. Where `latents` is
-    given, it states what a lane reads (`most(n)`, `made_for(n)`), and
-    `latents_default` what it reads at the program's default size; where
+    pixels) it is made at, uncropped, at that size. Where `latents_default` is
+    given, it is what a lane reads at the program's default size; where
     `context`, its prompt is
-    that many rows (`rows = n`); a guided `pair` (the conditional beside the
-    unconditional) is denoised in one pass that is never cut, as two lanes
-    of each."""
+    that many rows (`rows = n`)."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     # (diffusers pads 1 on each side; on the even extents a UNet takes, the
     # far pad is never read, and padding the near side alone keeps the
@@ -172,7 +149,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         down_res.append(stage_r)
         down_attn.append(stage_a)
         if i + 1 < n_stages:
-            down_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32))
+            down_conv.append(conv3d(ch, ch, 9, bias = dtype.f32))
             skip_chs.append(ch)
         else:
             down_conv.append(None)
@@ -198,13 +175,13 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
             c_prev = ch
         up_res.append(stage_r)
         up_attn.append(stage_a)
-        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < n_stages else None)
+        up_conv.append(conv3d(ch, ch, 9, bias = dtype.f32) if i + 1 < n_stages else None)
 
     fields = dict(time_embed = embedder(chs[0], c.time_dim))
     if add_embed_in != None:
         fields["add_embed"] = embedder(add_embed_in, c.time_dim)
     fields.update(
-        conv_in = conv3d(c.latent_ch, chs[0], 9, dtype.bf16, bias = dtype.f32),
+        conv_in = conv3d(c.latent_ch, chs[0], 9, bias = dtype.f32),
         down_res = down_res,
         down_attn = down_attn,
         down_conv = down_conv,
@@ -215,7 +192,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         up_attn = up_attn,
         up_conv = up_conv,
         conv_norm_out = group_norm(chs[0], c.unet_groups, c.unet_eps),
-        conv_out = conv3d(chs[0], c.latent_ch, 9, dtype.bf16, bias = dtype.f32),
+        conv_out = conv3d(chs[0], c.latent_ch, 9, bias = dtype.f32),
     )
     s = struct(**fields)
 
@@ -223,22 +200,15 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
 
-        cg_perm = ctx_in.row_permutation()
-        cg_csr = ctx_in.group_indptr()
-
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
-        # (a guided pair is denoised in one pass: its two lanes, each its
-        # picture's latents beside its prompt's `context` rows)
-        pass_lanes = 2 if pair else 1
-        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim, rows = context, lanes = pass_lanes if context != None else None)
+        ctx = ctx_in.input("context", "row", c.context_dim, rows = context)
 
         def project_kvs(st):
             if st == None:
                 return None
             out = []
             for b in st.blocks:
-                cb = copy(ctx)
-                out.append((ops.gather.pack_rows(b.attn2_k(cb), cg_perm), ops.gather.pack_rows(b.attn2_v(cb), cg_perm)))
+                out.append((b.attn2_k(ctx), b.attn2_v(ctx)))
             return out
 
         down_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.down_attn]
@@ -246,46 +216,44 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         up_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.up_attn]
 
         grid = img_in.grid()
-        lanes = img_in.request_of_token()
-        t = img_in.input("timestep", dtype.f32, "lane", 1)
-        temb = s.time_embed(sinusoid(t, chs[0], 10000.0, True, 1.0).cast(dtype.bf16))
+        t = img_in.input("timestep", "lane", 1, dtype.f32)
+        temb = s.time_embed(sinusoid(t, chs[0], 10000.0, True, 1.0).cast())
         if add_embed_in != None:
             ids = 256
-            size = img_in.input("image_size", dtype.f32, "lane", 2)
-            pooled = img_in.input("pooled", dtype.bf16, "lane", add_embed_in - 6 * ids)
+            size = img_in.input("image_size", "lane", 2, dtype.f32)
+            pooled = img_in.input("pooled", "lane", add_embed_in - 6 * ids)
             h, w = ops.gather.split_cols(size, 1)
             crop = h * 0.0
             # (original size, crop's top-left, target size)
-            times = [sinusoid(x, ids, 10000.0, True, 1.0).cast(dtype.bf16) for x in [h, w, crop, crop, h, w]]
+            times = [sinusoid(x, ids, 10000.0, True, 1.0).cast() for x in [h, w, crop, crop, h, w]]
             temb = ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
         # (each lane's embedding and timestep on each of its voxels, through
         # its unpatched token rows: the timestep as two bf16 columns, its
         # bf16 and what that leaves, so a whole step's count lands exact)
         cells = img_in.token_grid([1, 1, 1])
-        t = ops.gather.rows(t, lanes)
-        hi = t.cast(dtype.bf16)
-        lo = (t - hi.cast(dtype.f32)).cast(dtype.bf16)
-        rows = ops.gather.concat_cols([ops.gather.rows(ops.elemwise.silu(temb), lanes).cast(dtype.bf16), hi, lo])
+        t = t.expand_as(img_in)
+        hi = t.cast()
+        lo = (t - hi.cast(dtype.f32)).cast()
+        rows = ops.gather.concat_cols([ops.elemwise.silu(temb).expand_as(img_in).cast(), hi, lo])
         emb_rows, t = ops.gather.split_cols(ops.conv.unpatchify(rows, cells, [1, 1, 1], grid), c.time_dim)
         hi, lo = ops.gather.split_cols(t, 1)
         t = hi.cast(dtype.f32) + lo.cast(dtype.f32)
 
         def predict(lat):
             g, emb = grid, emb_rows
-            x = s.conv_in(lat.cast(dtype.bf16), g, shape3)[0]
+            x = s.conv_in(lat.cast(), g, shape3)[0]
             skips = [x]
             stage_embs = [emb]
-            # (each group's latent rows at each stage's grid, the up path's
-            # stage reading its down path twin's)
-            stage_csrs = []
+            # (each stage's grid as the down path halved to it: the up path's
+            # stage reads its twin's)
+            stage_grids = []
 
             for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
-                csr = img_in.group_indptr_at(g)
-                stage_csrs.append(csr)
+                stage_grids.append(g)
                 for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
                     x = res(x, g, emb)
                     if attn != None:
-                        x = attn(x, g, kvs, csr, cg_csr)
+                        x = attn(x, g, kvs, g)
                     skips.append(x)
                 if dnc != None:
                     emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
@@ -294,7 +262,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
                     stage_embs.append(emb)
 
             x = s.mid_res0(x, g, emb)
-            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr)
+            x = s.mid_attn(x, g, mid_kvs, stage_grids[-1])
             x = s.mid_res1(x, g, emb)
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
@@ -303,14 +271,14 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
                     x = ops.gather.concat_cols([x, skips.pop()])
                     x = res(x, g, u_emb)
                     if attn != None:
-                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr)
+                        x = attn(x, g, kvs, stage_grids[n_stages - 1 - i])
                 if upc != None:
                     x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
                     x = upc(x, g, shape3)[0]
 
             return s.conv_out(s.conv_norm_out(x, g, True), g, shape3)[0]
 
-        z = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents, lanes = pass_lanes if latents != None else None, default = latents_default).cast(dtype.f32)
+        z = img_in.input("latents", "voxel", c.latent_ch, default = latents_default).cast(dtype.f32)
         velocity = epsilon_velocity(z, t, betas, predict)
         output("velocity", velocity, grid = grid)
         return velocity

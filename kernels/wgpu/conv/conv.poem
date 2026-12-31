@@ -47,6 +47,9 @@ def _wgpu_conv_grid(call, dev):
             i32_val(call.attr("d2", 0)),
             i32_val(call.attr("flag", 0)),
             i32_val(clips),
+            GRID_BASE(1),
+            FIRST("grid"),
+            FIRST("y"),
         ],
     )
 
@@ -78,7 +81,7 @@ def _wgpu_conv_cells(call, dev):
         entry = "conv_cells_rows",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
-        args = [IN("tgrid"), IN("positions"), OUT("y"), clips, axis, y_w, y_rows, GRID_BASE(0)],
+        args = [IN("tgrid", offset = False), IN("positions"), OUT("y"), clips, axis, y_w, y_rows, GRID_BASE(0), WINDOW, call.attr("first_clip", 0)],
     )
 
 kernel(
@@ -87,7 +90,7 @@ kernel(
     stage = "pre",
     ins = ["tgrid", "positions"],
     outs = ["y"],
-    attrs = ["axis"],
+    attrs = ["axis", "first_clip"],
     variants = [variant(when = {"tgrid.dtype": dtype.i32}, configure = _wgpu_conv_cells)],
 )
 
@@ -137,6 +140,10 @@ def _wgpu_conv_upsample(call, dev):
             span,
             GRID_BASE(0),
             GRID_BASE(1),
+            FIRST("x"),
+            FIRST("grid"),
+            FIRST("y"),
+            FIRST("y_grid"),
         ],
     )
 
@@ -196,6 +203,10 @@ def _wgpu_conv_shuffle(call, dev):
             span,
             GRID_BASE(0),
             GRID_BASE(1),
+            FIRST("x"),
+            FIRST("grid"),
+            FIRST("y"),
+            FIRST("y_grid"),
         ],
     )
 
@@ -268,6 +279,10 @@ def _wgpu_conv_unshuffle(call, dev):
             span,
             GRID_BASE(0),
             GRID_BASE(1),
+            FIRST("x"),
+            FIRST("grid"),
+            FIRST("y"),
+            FIRST("y_grid"),
         ],
     )
 
@@ -316,9 +331,9 @@ def _wgpu_conv_avg_down(call, dev):
     block = r1 * r2 * r3
     if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
         return None
-    if y_rows <= 0 or x_w <= 0 or group <= 0 or block <= 0 or block % group != 0:
+    if y_rows <= 0 or x_w <= 0 or group <= 0 or block <= 0 or (x_w * block) % group != 0:
         return None
-    if y_w != x_w * (block // group) or y_w % 2 != 0:
+    if y_w != (x_w * block) // group or y_w % 2 != 0:
         return None
     g, span = _wgpu_row_grid(y_w // 2, y_rows, 256)
     return launch(
@@ -341,6 +356,10 @@ def _wgpu_conv_avg_down(call, dev):
             span,
             GRID_BASE(0),
             GRID_BASE(1),
+            FIRST("x"),
+            FIRST("grid"),
+            FIRST("y"),
+            FIRST("y_grid"),
         ],
     )
 
@@ -371,6 +390,9 @@ def _wgpu_conv_group_norm(call, dev):
     if groups <= 0 or channels % groups != 0 or call.rows("y") != rows or call.cols("y") != channels:
         return None
     splits = 32
+    # Bound whole: the launch's clips start at `first_clip`.
+    grid_whole = IN("grid", offset = False)
+    first_clip = call.attr("first_clip", 0)
     partials_bytes = clips * splits * groups * 4 * 4
     stats_bytes = clips * groups * 2 * 4
     g_apply, span = _wgpu_row_grid(channels // 2, rows, 256)
@@ -382,7 +404,7 @@ def _wgpu_conv_group_norm(call, dev):
                 grid = [splits, clips, groups],
                 block = [256, 1, 1],
                 smem = 4096,
-                args = [IN("x"), IN("grid"), SCRATCH, channels, groups, splits, GRID_BASE(0)],
+                args = [IN("x"), grid_whole, SCRATCH, channels, groups, splits, GRID_BASE(0), WINDOW, first_clip],
             ),
             launch(
                 source = "conv/group_norm.slang",
@@ -399,7 +421,7 @@ def _wgpu_conv_group_norm(call, dev):
                 block = [256, 1, 1],
                 args = [
                     IN("x"),
-                    IN("grid"),
+                    grid_whole,
                     SCRATCH_AT(partials_bytes),
                     IN("weight", offset = False),
                     IN("bias", offset = False),
@@ -411,6 +433,8 @@ def _wgpu_conv_group_norm(call, dev):
                     rows,
                     span,
                     GRID_BASE(0),
+                    WINDOW,
+                    first_clip,
                 ],
             ),
         ],
@@ -423,7 +447,7 @@ kernel(
     stage = "pre",
     ins = ["x", "grid", "weight", "bias"],
     outs = ["y"],
-    attrs = ["groups", "eps", "silu"],
+    attrs = ["groups", "eps", "silu", "first_clip"],
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_group_norm)],
 )
 
@@ -504,17 +528,18 @@ def _wgpu_conv3d(call, dev):
             grid = [(c_out + 63) // 64, tiles, 1],
             block = [16, 16, 1],
             smem = 16384,
-            args = base_args + [GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw)],
+            args = base_args + [GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), FIRST("x"), FIRST("grid"), FIRST("y"), FIRST("y_grid")],
         )
     if flat:
-        groups = (rows_out * c_out + 3) // 4
+        # (one output more: a window's first may be its word's second)
+        groups = (rows_out * c_out + 4) // 4
         g, span = _wgpu_row_grid(128, groups, 128)
         return launch(
             source = "conv/conv3d.slang",
             entry = "conv_conv3d_flat_bf16",
             grid = g,
             block = [128, 1, 1],
-            args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0)],
+            args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0), FIRST("x"), FIRST("grid"), FIRST("y"), FIRST("y_grid")],
         )
     cols_g = (c_out + 3) // 4
     g, span = _wgpu_row_grid(cols_g * 128, rows_out, 128)
@@ -523,7 +548,7 @@ def _wgpu_conv3d(call, dev):
         entry = "conv_conv3d_bf16",
         grid = g,
         block = [128, 1, 1],
-        args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0)],
+        args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0), FIRST("x"), FIRST("grid"), FIRST("y"), FIRST("y_grid")],
     )
 
 kernel(

@@ -6,6 +6,24 @@ use std::fmt;
 /// the text is wrapped on the way, as its own to change.
 pub const REQUEST_REFUSED: &str = "invalid_request";
 
+/// The code a refusal leads with (`[unserved] ...`) of what no retry and no
+/// change of the request lands, because this load serves none of it (a pass
+/// its kernels refuse): the client reads why, as the server's own lack.
+pub const UNSERVED: &str = "unserved";
+
+/// The code what is told of work the device lost leads its client's sentence
+/// with: the device's failure, which the same request may outlive.
+pub const DEVICE_LOST: &str = "device_lost";
+
+/// `why`, a failure of the device, with what its client is told of it.
+#[must_use]
+pub fn device_lost(why: &str) -> String {
+    if why.contains(&format!("[{DEVICE_LOST}] ")) {
+        return why.to_string();
+    }
+    format!("{why} [{DEVICE_LOST}] the device failed under this request; it may be sent again")
+}
+
 /// The resource an [`Error::Exhausted`] names where a fire's rows need a
 /// wider activation rung than stands and the pool cannot make the room
 /// for it: the fires it carries fit the rung standing apart, where
@@ -112,6 +130,19 @@ pub enum Error {
     /// holder stands as it stood ([`crate::guest_claims`]).
     #[error("`guest::claims` refused: {0}")]
     Claimed(crate::guest_claims::Refusal),
+}
+
+impl Error {
+    /// The refusal of a guest program one step of which takes `bytes` of the
+    /// device in one piece, past the `limit` it gives one: the request's to
+    /// shrink, whatever else is served.
+    #[must_use]
+    pub fn step_past(bytes: u64, limit: u64) -> Error {
+        Error::Impossible(format!(
+            "a step of this program takes {bytes} bytes of the device in one piece, past the \
+             {limit} it gives one; send fewer rows at once, or fewer scores of each"
+        ))
+    }
 }
 
 fn guest_short(runs: &[(u32, u32)], singles: u32, free: u32, lacks: u32) -> String {

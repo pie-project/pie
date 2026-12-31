@@ -8,11 +8,11 @@
 use dtype::Dtype;
 
 use crate::kernels_slang::encode::{
-    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::ssm::RowSpan;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const NORM: &str = "elemwise/norm.slang";
 
@@ -28,7 +28,17 @@ fn first(window: RowSpan) -> u32 {
     window.row0
 }
 
-fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<Grid, Error> {
+/// Workgroups an RMS norm's x axis carries before its runs ride y
+/// (`PIE_NORM_FOLD` in `elemwise/norm.slang`), under the 65535 a dimension
+/// may launch.
+const FOLD: u32 = 32_768;
+
+/// The grid of an RMS norm's runs, one workgroup a run (`width / axis` of
+/// each of `rows`), and the runs: along x where they fit one dimension
+/// (65535, the most wgpu and many Vulkan drivers launch), else rows of
+/// [`FOLD`] over y, the kernel reading its run as `x + y * FOLD` and the
+/// runs past the last idle.
+fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<(Grid, u32), Error> {
     nonzero(op, "width", width)?;
     nonzero(op, "rows", rows)?;
     nonzero(op, "the normed axis", axis)?;
@@ -47,10 +57,36 @@ fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<Grid, Erro
     let groups = (width / axis)
         .checked_mul(rows)
         .ok_or_else(|| refuse(op, format!("{rows} rows of {width} will not launch")))?;
-    let lanes = groups
+    let along = if groups <= 65_535 { groups } else { FOLD };
+    let lanes = along
         .checked_mul(GROUP)
         .ok_or_else(|| refuse(op, format!("{groups} workgroups will not launch")))?;
-    Ok(Grid::of([lanes, 1, 1], [GROUP, 1, 1]))
+    Ok((
+        Grid::of([lanes, groups.div_ceil(along), 1], [GROUP, 1, 1]),
+        groups,
+    ))
+}
+
+/// Whether the learned planes a norm of bf16 rows reads are f32, or the rows'
+/// own element; two unlike, or another element, no form reads.
+fn wide_planes(op: &'static str, rows: Tensor, planes: &[Tensor]) -> Result<bool, Error> {
+    if rows.dtype != Dtype::Bf16 {
+        return Err(Error::DtypeUnsupported {
+            op,
+            dtype: rows.dtype,
+        });
+    }
+    if planes.iter().all(|plane| plane.dtype == Dtype::Bf16) {
+        return Ok(false);
+    }
+    if planes.iter().all(|plane| plane.dtype == Dtype::F32) {
+        return Ok(true);
+    }
+    let of: Vec<_> = planes.iter().map(|plane| plane.dtype).collect();
+    Err(refuse(
+        op,
+        format!("learned planes of {of:?} on bf16 rows: a norm reads them all bf16, or all f32"),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,10 +102,14 @@ fn rms(
     window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_bf16" });
+    let entry = match wide_planes(OP, x, &[weight])? {
+        true => "elemwise_norm_rms_f32_planes_bf16",
+        false => "elemwise_norm_rms_bf16",
+    };
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, axis, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, axis, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             weight.arg(),
@@ -80,6 +120,7 @@ fn rms(
             u32::from(plus_one).arg(),
             1.0f32.arg(),
             (x.width / axis).arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )
@@ -168,10 +209,14 @@ pub fn rmsnorm_grouped_plus_one(
             ),
         ));
     }
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_grouped_bf16" });
+    let entry = match wide_planes(OP, x, &[weight])? {
+        true => "elemwise_norm_rms_grouped_f32_planes_bf16",
+        false => "elemwise_norm_rms_grouped_bf16",
+    };
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, axis, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, axis, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             weight.arg(),
@@ -182,6 +227,7 @@ pub fn rmsnorm_grouped_plus_one(
             1u32.arg(),
             1.0f32.arg(),
             stated(OP, groups)?.arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )
@@ -199,17 +245,45 @@ pub fn rmsnorm_no_scale(
     const OP: &str = "elemwise.rmsnorm";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_unscaled_bf16" });
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, head_dim, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, head_dim, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             y.arg_mut(),
             eps.arg(),
             stated(OP, head_dim)?.arg(),
             (x.width / head_dim).arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )
+}
+
+/// The gated norm's kernel, of f32 rows or bf16 ones, weighted or not, their
+/// gate a sigmoid or a SiLU.
+fn gated_entry(
+    op: &'static str,
+    x: Tensor,
+    gate: Tensor,
+    weighted: bool,
+    sigmoid: bool,
+) -> Result<&'static str, Error> {
+    dtype_dispatch!(op, gate.dtype, { Bf16 => () });
+    Ok(dtype_dispatch!(op, x.dtype, {
+        F32 => match (weighted, sigmoid) {
+            (true, true) => "elemwise_norm_gated_rms_sigmoid_bf16",
+            (true, false) => "elemwise_norm_gated_rms_bf16",
+            (false, true) => "elemwise_norm_gated_rms_unscaled_sigmoid_bf16",
+            (false, false) => "elemwise_norm_gated_rms_unscaled_bf16",
+        },
+        Bf16 => match (weighted, sigmoid) {
+            (true, true) => "elemwise_norm_gated_rms_sigmoid_rows_bf16",
+            (true, false) => "elemwise_norm_gated_rms_rows_bf16",
+            (false, true) => "elemwise_norm_gated_rms_unscaled_sigmoid_rows_bf16",
+            (false, false) => "elemwise_norm_gated_rms_unscaled_rows_bf16",
+        }
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,59 +293,46 @@ fn gated(
     entry: &'static str,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     vd: u32,
     eps: f32,
     y: Tensor,
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
-    debug_assert_eq!(x.dtype, Dtype::F32, "`{op}` norms an f32 accumulator");
-    debug_assert_eq!(weight.dtype, Dtype::F32, "`{op}` scales by an f32 weight");
+    debug_assert!(
+        weight.is_none_or(|w| w.dtype == Dtype::F32),
+        "`{op}` scales by an f32 weight"
+    );
     nonzero(op, "rows", x.rows)?;
-    if x.width == 0 || !x.width.is_multiple_of(vd) {
-        return Err(refuse(
-            op,
-            format!(
-                "the {}-wide row is not a whole number of {vd}-wide heads",
-                x.width
-            ),
-        ));
-    }
-    if !vd.is_multiple_of(2) {
-        return Err(refuse(
-            op,
-            format!("a {vd}-wide head is odd; the landing is two values a word"),
-        ));
-    }
     let rows = span.rows(op, &[x, gate, y])?;
-    let groups = (x.width / vd)
-        .checked_mul(rows)
-        .and_then(|g| g.checked_mul(GROUP))
-        .ok_or_else(|| refuse(op, "the grid will not launch"))?;
+    let (grid, runs) = grid(op, x.width, vd, rows)?;
     let first = first(span);
     ctx.fire(
-        Fire::at(NORM, entry).apply(Grid::of([groups, 1, 1], [GROUP, 1, 1])),
+        Fire::at(NORM, entry).apply(grid),
         &[
-            x.arg(),
-            gate.arg(),
-            weight.arg(),
-            y.arg_mut(),
-            eps.arg(),
-            stated(op, vd)?.arg(),
-            (x.width / vd).arg(),
-            first.arg(),
-        ],
+            &[x.arg(), gate.arg()][..],
+            weight.map(|w| w.arg()).as_slice(),
+            &[
+                y.arg_mut(),
+                eps.arg(),
+                stated(op, vd)?.arg(),
+                (x.width / vd).arg(),
+                runs.arg(),
+                first.arg(),
+            ],
+        ]
+        .concat(),
     )
 }
 
-/// `y = x / rms(x) * weight * gate`, each `head_dim`-wide head normed alone;
+/// `y = x / rms(x) * weight * gate` (no weight, 1), each `head_dim`-wide head normed alone;
 /// the gate is `z * sigmoid(z)`, or `sigmoid(z)` with `sigmoid_gate`.
 #[allow(clippy::too_many_arguments)]
 pub fn rmsnorm_gated(
     ctx: &Ctx<'_>,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     head_dim: u32,
     eps: f32,
     sigmoid_gate: bool,
@@ -279,11 +340,7 @@ pub fn rmsnorm_gated(
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm_gated";
-    let entry = if sigmoid_gate {
-        dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_sigmoid_bf16" })
-    } else {
-        dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_bf16" })
-    };
+    let entry = gated_entry(OP, x, gate, weight.is_some(), sigmoid_gate)?;
     let vd = nonzero(OP, "the stated value-head width", head_dim)?;
     gated(ctx, OP, entry, x, gate, weight, vd, eps, y, span)
 }
@@ -294,14 +351,14 @@ pub fn rmsnorm_gated_by(
     ctx: &Ctx<'_>,
     x: Tensor,
     gate: Tensor,
-    weight: Tensor,
+    weight: Option<Tensor>,
     heads: u32,
     eps: f32,
     y: Tensor,
     span: crate::kernels_slang::ssm::RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm_gated_by";
-    let entry = dtype_dispatch!(OP, gate.dtype, { Bf16 => "elemwise_norm_gated_rms_sigmoid_bf16" });
+    let entry = gated_entry(OP, x, gate, weight.is_some(), true)?;
     nonzero(OP, "the stated head count", heads)?;
     if x.width == 0 || !x.width.is_multiple_of(heads) {
         return Err(refuse(
@@ -355,7 +412,10 @@ pub fn layernorm(
     window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.layernorm";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_layernorm_bf16" });
+    let entry = match wide_planes(OP, x, &[weight, bias])? {
+        true => "elemwise_norm_layernorm_f32_planes_bf16",
+        false => "elemwise_norm_layernorm_bf16",
+    };
     ctx.fire(
         Fire::at(NORM, entry).apply(row_grid(OP, x, window)?),
         &[
@@ -399,18 +459,22 @@ pub fn layernorm_no_scale(
 pub const MAX_BLEND_BLOCKS: usize = 32;
 
 /// `y` blended from `prefix` and `blocks`, which the caller lays as stacked
-/// planes (`blocks[0]` the first, each `y.rows x y.width` after it).
+/// planes (`blocks[0]` the first, each `y.rows x y.width` after it), the first
+/// from element `first` of its binding.
 pub fn res_blend(
     ctx: &Ctx<'_>,
-    prefix: Tensor,
-    blocks: &[Tensor],
+    prefix: Placed,
+    (blocks, first): (&[Tensor], u32),
     weight: Tensor,
     eps: f32,
     proj: Tensor,
-    y: Tensor,
+    y: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.res_blend";
     let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "elemwise_norm_res_blend_bf16" });
+    if wide_planes(OP, *y, &[weight, proj])? {
+        return Err(refuse(OP, "its planes are f32 and its one form reads bf16"));
+    }
     if blocks.len() > MAX_BLEND_BLOCKS {
         return Err(refuse(
             OP,
@@ -452,31 +516,41 @@ pub fn res_blend(
             stated(OP, hidden)?.arg(),
             stated(OP, rows)?.arg(),
             eps.arg(),
+            prefix.at.arg(),
+            first.arg(),
+            y.at.arg(),
         ],
     )
 }
 
-pub fn standardize(ctx: &Ctx<'_>, bias: Tensor, scale: Tensor, out: Tensor) -> Result<(), Error> {
+/// `out = (out - bias) * scale` by column, in place. Rows of odd width may
+/// start mid-word.
+pub fn standardize(
+    ctx: &Ctx<'_>,
+    bias: Tensor,
+    scale: Tensor,
+    out: impl Into<Placed>,
+) -> Result<(), Error> {
     const OP: &str = "elemwise.standardize";
-    let entry = dtype_dispatch!(OP, out.dtype, { Bf16 => "elemwise_norm_standardize_bf16" });
+    let out: Placed = out.into();
+    let odd = !out.width.is_multiple_of(2);
+    let entry = match (odd, wide_planes(OP, *out, &[bias, scale])?) {
+        (false, true) => "elemwise_norm_standardize_f32_planes_bf16",
+        (false, false) => "elemwise_norm_standardize_bf16",
+        (true, true) => "elemwise_norm_standardize_halves_f32_planes_bf16",
+        (true, false) => "elemwise_norm_standardize_halves_bf16",
+    };
     let [width, rows, _] = elementwise_rows(OP, out.width, out.rows)?;
-    if !width.is_multiple_of(2) {
+    if !odd && !out.at.is_multiple_of(2) {
         return Err(refuse(
             OP,
-            format!("a {width}-wide bf16 row is odd; rows land two values a word"),
+            format!(
+                "{} values before rows of {width}, which start at a word",
+                out.at
+            ),
         ));
     }
     for (what, plane) in [("bias", bias), ("scale", scale)] {
-        if plane.dtype != out.dtype {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} plane is {:?} and the rows it standardizes are {:?}; \
-                     both planes ride the activation's element",
-                    plane.dtype, out.dtype
-                ),
-            ));
-        }
         if u64::from(plane.rows) * u64::from(plane.width) != u64::from(width) {
             return Err(refuse(
                 OP,
@@ -488,6 +562,23 @@ pub fn standardize(ctx: &Ctx<'_>, bias: Tensor, scale: Tensor, out: Tensor) -> R
             ));
         }
     }
+    if odd {
+        // (a word more where the rows start inside one, on every launch: a
+        // recording serves rows that start either way)
+        let [n, _, _] = elementwise(OP, width, rows)?;
+        let grid = crate::kernels_slang::encode::flat_grid(n / 2 + 1);
+        return ctx.fire(
+            Fire::at(NORM, entry).apply(grid),
+            &[
+                out.arg_mut(),
+                bias.arg(),
+                scale.arg(),
+                rows.arg(),
+                width.arg(),
+                out.at.arg(),
+            ],
+        );
+    }
     ctx.fire(
         Fire::at(NORM, entry).apply(Grid::of([width.div_ceil(2), rows, 1], [GROUP, 1, 1])),
         &[
@@ -496,6 +587,32 @@ pub fn standardize(ctx: &Ctx<'_>, bias: Tensor, scale: Tensor, out: Tensor) -> R
             scale.arg(),
             stated(OP, width)?.arg(),
             stated(OP, rows)?.arg(),
+            out.at.arg(),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels_slang::Target;
+    use crate::kernels_slang::ssm::RowSpan;
+
+    /// A gated norm launches a workgroup a head: past what one axis takes,
+    /// its heads ride another.
+    #[test]
+    fn a_gated_norm_s_heads_past_one_axis_ride_another() {
+        let names = crate::naming::Names::new(Target::Wgsl);
+        names.max_groups.set(Some([65_535; 3]));
+        for rows in [8_191, 8_192, 10_240] {
+            let (heads, vd) = (8, 128);
+            let plane = |dtype| Tensor::new(0, rows, heads * vd, dtype);
+            let x = plane(Dtype::F32);
+            let weight = Tensor::new(0, 1, vd, Dtype::F32);
+            let (gate, y) = (plane(Dtype::Bf16), plane(Dtype::Bf16));
+            let span = RowSpan::whole(x);
+            rmsnorm_gated(&names, x, gate, Some(weight), vd, 1e-6, false, y, span)
+                .unwrap_or_else(|why| panic!("{rows} rows: {why:?}"));
+        }
+    }
 }

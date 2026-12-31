@@ -1,29 +1,22 @@
-# Inkling 2: `def model(size, layers, experts, packed, kv_dtype)` is the program its
-# arguments name (`-a size=mini`), `inkling2(c)` the model of dimensions
-# `c`. The text tower: a
-# transformer whose middle layers, where `c` loops any, run `c.passes`
-# passes over shared weights, each pass with caches of its own (Small loops
-# none). No rotary: each attention
-# reads a relative bias drawn from its row, sinks of its row and a sigmoid
-# gate; short causal convolutions on its keys and values and on both
-# residual branches (their taps a row's own on the full-attention layers'
-# keys and values); attention residuals that blend each layer's input from
-# the blocks before it, and the later passes' message gates from the pass
-# before. Its weights state no dtype: the deployment's precisions hold
-# them; its caches are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. Groups: the
-# attention projections, the embedding and the head (`proj`, 4-bit codes
-# where mlx-community's conversion stores them); the routed experts
-# (`experts`, widened from the release's codes); the message gates (`dense`)
-# and the router (`router`), always at the compute dtype. With `packed` the routed experts are kept as
-# mlx-community's 4-bit release packs them instead: NVFP4 before the layer
-# `c.mx_from`, MXFP8 from it on. A release is read onto it by
+# Inkling 2: `def model(size, layers, experts, packed, kv_dtype)` is the
+# program its arguments name (`-a size=mini`), `inkling2(c)` the model of
+# dimensions `c`. The text tower: a transformer whose middle layers, where `c`
+# loops any, run `c.passes` passes over shared weights, each pass with caches
+# of its own (Small loops none). No rotary: each attention reads a relative
+# bias drawn from its row, sinks of its row and a sigmoid gate; short causal
+# convolutions on its keys and values and on both residual branches (their
+# taps a row's own on the full-attention layers' keys and values); attention
+# residuals that blend each layer's input from the blocks before it, and the
+# later passes' message gates from the pass before. Its vision tower, where
+# `c.vision` states one, is the part `vision`. With `packed` the routed
+# experts are kept as mlx-community's 4-bit release packs them instead: NVFP4
+# before the layer `c.mx_from`, MXFP8 from it on. A release is read onto it by
 # importers/inkling2.poem.
 
 load("./lib/attn.poem", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "residual_add")
 load("./lib/mlp.poem", "gating")
-load("./lib/nn.poem", "moe", "rmsnorm")
+load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "widened_heads", "windowed_dense")
 load("./lib/norm.poem", "l2_clip", "rmsnorm_no_scale")
 load("./lib/sizes.poem", "amended", "sized", "published")
 
@@ -90,11 +83,11 @@ def passes_of(c, l):
 def short_conv(channels, width, passes):
     s = struct(
         w = weight([channels, width]),
-        state = [state([width, channels], dtype.bf16) for _ in range(passes)],
+        state = [state([width, channels]) for _ in range(passes)],
     )
 
-    def forward(s, x, inputs, p, coeff = None):
-        return ops.ssm.short_conv(x, s.w, inputs.state(s.state[p]), width, coeff = coeff)
+    def forward(s, x, p, coeff = None):
+        return ops.ssm.short_conv(x, s.w, s.state[p], width, coeff = coeff)
 
     return module(s, forward)
 
@@ -104,10 +97,10 @@ def short_conv(channels, width, passes):
 
 def message_gate(c):
     s = struct(
-        down_h = linear(c.hidden, c.gate_rank, group = "dense"),
-        down_m = linear(c.hidden, c.gate_rank, group = "dense"),
-        forget = linear(c.gate_rank, c.hidden, group = "dense"),
-        gain = linear(c.gate_rank, c.hidden, group = "dense"),
+        down_h = linear(c.hidden, c.gate_rank),
+        down_m = linear(c.hidden, c.gate_rank),
+        forget = linear(c.gate_rank, c.hidden),
+        gain = linear(c.gate_rank, c.hidden),
     )
 
     def forward(s, h, m):
@@ -123,27 +116,25 @@ def attention(c, l):
     q_w = c.heads * hd
     kv_w = c.kv_heads * hd
     s = struct(
-        q_proj = linear(c.hidden, q_w, group = "proj"),
+        q_proj = linear(c.hidden, q_w),
         q_scale = weight([q_w]),
-        k_proj = linear(c.hidden, kv_w, group = "proj"),
-        v_proj = linear(c.hidden, kv_w, group = "proj"),
-        k_taps = linear(c.hidden, c.kv_heads * c.conv_width, group = "proj") if full else None,
-        v_taps = linear(c.hidden, c.kv_heads * c.conv_width, group = "proj") if full else None,
+        k_proj = linear(c.hidden, kv_w),
+        v_proj = linear(c.hidden, kv_w),
+        k_taps = linear(c.hidden, c.kv_heads * c.conv_width) if full else None,
+        v_taps = linear(c.hidden, c.kv_heads * c.conv_width) if full else None,
         k_conv = short_conv(kv_w, c.conv_width, passes),
         v_conv = short_conv(kv_w, c.conv_width, passes),
-        r_proj = linear(c.hidden, c.heads * c.d_rel, group = "proj"),
+        r_proj = linear(c.hidden, c.heads * c.d_rel),
         r_scale = weight([c.heads * c.d_rel]),
         rel_proj = weight([c.d_rel, c.extent]),
-        sink_proj = linear(c.hidden, c.heads, group = "proj"),
-        gate_proj = linear(c.hidden, q_w, group = "proj"),
-        o_proj = linear(q_w, c.hidden, group = "proj"),
+        sink_proj = linear(c.hidden, c.heads),
+        gate_proj = linear(c.hidden, q_w),
+        o_proj = linear(q_w, c.hidden),
         # A pass's keys and values, two planes of its kv heads a token.
         kv = [state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)) for _ in range(passes)],
     )
 
-    def forward(s, xq, xk, xv, inputs, p, plans):
-        reading = 1 if full else 0
-        pages = inputs.kv(s.kv[p])
+    def forward(s, xq, xk, xv, p):
         q = l2_clip(s.q_proj(xq), hd, c.qk_clip, scale = s.q_scale)
         k_lin, v_lin = s.k_proj(xk), s.v_proj(xv)
         k_own = s.k_taps(xk) if full else None
@@ -151,19 +142,18 @@ def attention(c, l):
         # A short conv adds its input back; each conv's input carries the
         # sum's scale (`1 / sqrt(taps + 1)`, `1 / sqrt(2 taps + 1)` with a
         # row's own taps), folded into the projection feeding it.
-        k = l2_clip(s.k_conv(k_lin, inputs, p, k_own), hd, c.qk_clip)
-        v = rmsnorm_no_scale(s.v_conv(v_lin, inputs, p, v_own), hd, c.norm_eps)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv[p]), inputs.write_offset(s.kv[p]))
+        k = l2_clip(s.k_conv(k_lin, p, k_own), hd, c.qk_clip)
+        v = rmsnorm_no_scale(s.v_conv(v_lin, p, v_own), hd, c.norm_eps)
+        k, v = s.kv[p].append(k, v)
         r = l2_clip(s.r_proj(xq), c.d_rel, c.rel_clip, scale = s.r_scale)
         bias = ops.linear.rel_bias(r, s.rel_proj, c.heads, c.d_rel, c.extent)
-        o, lse = ops.attn.paged(
+        o, lse = ops.attention(
             q,
-            plans[reading],
-            pages,
-            None if full else c.window,
+            k,
+            v,
             hd,
-            c.kv_heads,
             f32(1.0 / sqrt(hd)),
+            window = None if full else c.window,
             lse = True,
             bias = bias,
             extent = c.extent,
@@ -174,7 +164,7 @@ def attention(c, l):
 
     return module(s, forward)
 
-def decoder_layer(c, l, packed, route_scale):
+def decoder_layer(c, l, route_scale):
     full = is_full(c, l)
     loop = is_loop(c, l)
     passes = passes_of(c, l)
@@ -187,13 +177,10 @@ def decoder_layer(c, l, packed, route_scale):
         attn_conv = short_conv(c.hidden, c.conv_width, passes),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = moe(
-            c.hidden, c.moe_inter, c.experts, c.top_k, packed_experts(c, l) if packed else None,
-            score = routing.sigmoid(renormalize = True, scaling = route_scale),
+            c.hidden, c.moe_inter, c.experts, c.top_k, score = routing.sigmoid(renormalize = True, scaling = route_scale),
             bias = True,
             packed = True,
             act = gating.situ(c.gate_cap, up_cap = c.up_cap),
-            group = "experts",
-            router_group = "router",
         ),
         mlp_conv = short_conv(c.hidden, c.conv_width, passes),
         # The messages a later pass reads: the queries of its query, key,
@@ -204,7 +191,7 @@ def decoder_layer(c, l, packed, route_scale):
 
     # `blocks` are the closed blocks, normed; `mlp_blocks` those the MLP's
     # blend reads (a block's first layer closes the one its input ends).
-    def forward(s, h, blocks, mlp_blocks, msgs, inputs, p, plans, ones):
+    def forward(s, h, blocks, mlp_blocks, msgs, p, ones):
         if reads_blocks:
             nh = normed(c, h)
             ins = [blend(c, nh, blocks, q, ones) for q in s.attn_q]
@@ -219,8 +206,8 @@ def decoder_layer(c, l, packed, route_scale):
         else:
             xq = s.norms[0](ins[0])
             xk, xv = xq, xq
-        o = s.attn(xq, xk, xv, inputs, p, plans)
-        a = s.attn_conv(o, inputs, p)
+        o = s.attn(xq, xk, xv, p)
+        a = s.attn_conv(o, p)
 
         # A block's first layer starts the block afresh from its attention;
         # the others add it to their input.
@@ -229,20 +216,106 @@ def decoder_layer(c, l, packed, route_scale):
         if msgs != None:
             m = s.gates[3](m, msgs[3])
         f = s.mlp(s.mlp_norm(m))
-        return residual_add(s.mlp_conv(f, inputs, p), residual)
+        return residual_add(s.mlp_conv(f, p), residual)
 
     return module(s, forward)
-
-# A packed bank's format, the layer's: NVFP4 before `c.mx_from`, MXFP8
-# from it on. The release quantizes these experts' activations likewise; here
-# they stay bf16.
-def packed_experts(c, l):
-    return dtype.nvfp4 if l < c.mx_from else dtype.mxfp8
 
 # The residual scale of a short conv over a projection's output (the
 # attention's or the MLP's): what that projection's weights carry.
 def conv_residual_scale(c):
     return 1.0 / sqrt(c.conv_width + 1)
+
+# The tower: a ViT over 20-pixel patches, each still's class row before them.
+# The class row takes a still of its own in the picture's run (one block, all
+# four of its patches the class, one of them a key), placed at no row of the
+# run, so that its rows are attended with the picture's and land nowhere.
+
+def vision_block(v):
+    """A pre-norm ViT block, its attention's and its MLP's outputs each
+    scaled a channel."""
+    th = v.hidden
+    hd = th // v.heads
+    s = struct(
+        norm1 = layernorm(th, eps = v.eps),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        o_proj = linear(th, th, bias = True),
+        attn_scale = weight([th]),
+        norm2 = layernorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter, bias = True),
+        fc2 = linear(v.inter, th, bias = True),
+        mlp_scale = weight([th]),
+    )
+
+    def forward(s, y, at, keys):
+        n = s.norm1(y)
+        turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [v.theta, v.theta, 0.0, 0.0], "interleaved", hd, hd)
+        o = windowed_dense(turned(s.q_proj(n)), turned(s.k_proj(n)), s.v_proj(n), hd, f32(1.0 / f32(sqrt(hd))), keys, within = "run")
+        y = residual_add(s.o_proj(o) * s.attn_scale, y)
+        f = s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False))
+        return residual_add(f * s.mlp_scale, y)
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    th = v.hidden
+    patch_width = 3 * v.patch * v.patch
+    positions = v.grid_side * v.grid_side
+    s = struct(
+        patch_embed = linear(patch_width, th),
+        pos_embed = weight([positions, th]),
+        # The class row and its position.
+        cls = weight([th]),
+        cls_pos = weight([th]),
+        pre_norm = layernorm(th, eps = v.eps),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        proj_in = linear(v.merge * v.merge * th, v.projector),
+        proj_out = linear(v.projector, out),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), HALF, HALF, "hwc", 1)
+        grid = inputs.patch_positions()
+        _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        placed, _ = ops.gather.split_cols(inputs.patch_places().cast(dtype.f32), [1, 3])
+        is_cls = placed.ge(0.0)
+        patch = fill_like(is_cls, 1.0) - is_cls
+
+        # Sampled at a patch's centre, the taps past the table's edge left out.
+        ids, weights = ops.gather.grid_taps(grid, "centres_zeros", v.grid_side)
+        weights = weights * weights.sum_row().recip()
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), s.patch_embed(x))
+        y = (y.cast(dtype.f32) * patch + (is_cls * s.cls + is_cls * s.cls_pos)).cast(y.dtype)
+        y = s.pre_norm(y)
+
+        # A patch turns by its column and its row from one, the class by none.
+        at = ops.gather.concat_cols([(col + 1.0) * patch, (row + 1.0) * patch])
+        key = patch + is_cls * (row + col).eq(0.0)
+        big = 32.0
+        none = fill_like(key, 0.0)
+        keys = widened_heads(th, v.heads, ops.gather.concat_cols([fill_like(key, big), none]), ops.gather.concat_cols([(key - 1.0) * big, none]))
+        for b in s.blocks:
+            y = b(y, at, keys)
+        return s.proj_out(ops.elemwise.gelu(s.proj_in(ops.gather.merge_rows(y, v.merge)), False))
+
+    return module(s, forward)
+
+# How a still is cut: into 20x20 patches in 2x2 blocks, a token each.
+HALF = [0.5, 0.5, 0.5]
+
+def image(v):
+    return media.image(patch = v.patch, block = v.merge, mrope = False, mean = HALF, std = HALF)
+
+# How a picture is read: as it is, at the top left of a canvas of whole
+# blocks, beside a class row; one that shows through over a checkerboard.
+PICTURE = {
+    "frame": {"ceil": {"factor": 40, "min_pixels": 0, "max_pixels": 0xFFFFFFFF, "padded": True}},
+    "filter": "bicubic",
+    "span": ["", "<|unused_200054|>", ""],
+    "class": 40,
+    "ground": {"checkers": {"greys": [204, 153], "side": 8, "nearest": True}},
+}
 
 # The weights and forward of Inkling 2: the layers before the loop, the
 # loop's layers `passes` times (each later pass restarting from the loop's
@@ -258,15 +331,15 @@ def inkling2(c, packed = False):
     # bank folds into its weights) rides on the routing weights instead:
     # the weighted sum is linear in both.
     route_scale = c.route_scale * conv_residual_scale(c) if packed else c.route_scale
-    geometry = [(c.kv_heads, c.window), (c.kv_heads, None)]
     s = struct(
-        embed = embed(c.embed_vocab, c.hidden, group = "proj"),
+        embed = embed(c.embed_vocab, c.hidden),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        layers = [decoder_layer(c, l, packed, route_scale) for l in range(c.layers)],
+        layers = [decoder_layer(c, l, route_scale) for l in range(c.layers)],
         out_q = weight([c.hidden]),
         ones = weight([c.hidden]),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        unembed = linear(c.hidden, c.vocab, group = "proj"),
+        unembed = linear(c.hidden, c.vocab),
+        tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
         tokenizer = TOKENIZER,
     )
 
@@ -277,8 +350,11 @@ def inkling2(c, packed = False):
     runs += [(l, 0) for l in range(c.loop_end, c.layers)]
 
     def forward(s, inputs):
-        plans = [ops.attn.plan(inputs, c.heads, kv_heads, c.head_dim, win) for kv_heads, win in geometry]
+        # The tower runs ahead of the trunk that reads its rows.
+        towered = s.tower(inputs) if s.tower != None else None
         x0 = s.embed_norm(s.embed(inputs.tokens()))
+        if towered != None:
+            x0 = x0.on(fact.media).place(towered).everywhere()
         steps = [(s.layers[l], l, p) for l, p in runs]
 
         def step(run, carried):
@@ -299,46 +375,43 @@ def inkling2(c, packed = False):
                 # loop's first) is the output.
                 msgs = [blend(c, np_h, prev_blocks, q, s.ones) if prev_blocks else np_h for q in layer.msg_q]
             closed = blocks + [normed(c, h)] if l % c.block == 0 else blocks
-            out = layer(h, blocks, closed, msgs, inputs, p, plans, s.ones)
+            out = layer(h, blocks, closed, msgs, p, s.ones)
             return (out, closed, pre, prev)
 
         carried = (x0, [], None, None)
         for run in steps:
             carried = step(run, carried)
         h, blocks, _, _ = carried
-        rows = inputs.readout_rows()
-        h = ops.gather.rows(h, rows)
-        blocks = [ops.gather.rows(b, rows) for b in blocks]
+        h = h.read()
+        blocks = [b.read() for b in blocks]
         x = s.final_norm(blend(c, normed(c, h), blocks, s.out_q, s.ones))
         output("logits", logit_softcap(ops.linear.lm_head(x, s.unembed), c.logit_cap))
-
-    # Imported to `target`: the message gates and the router at the compute
-    # dtype, packed experts in their layers' formats; the attention
-    # projections, the experts otherwise, the embedding and the head at the
-    # target.
-    def precisions(target):
-        held = compute(target)
-        stated = {"router": held}
-        # The loop's gates.
-        if c.loop_start < c.loop_end:
-            stated["dense"] = held
-        if packed:
-            # Packed banks are declared in the formats their layers state,
-            # and a declaration holds its weight: the group at the compute
-            # dtype lays none of them out at the target's codes.
-            stated["experts"] = held
-        return stated
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = published(c, getattr(c, "chat", {})),
+        parts = {"vision": "tower"} if c.vision != None else {},
+        media = {"vision": image(c.vision)} if c.vision != None else {},
+        meta = published(c, getattr(c, "chat", {}) | ({"picture": PICTURE} if c.vision != None else {})),
     )
+
+# The tower both sizes release.
+TOWER = struct(
+    depth = 23,
+    hidden = 1024,
+    heads = 16,
+    inter = 4096,
+    patch = 20,
+    merge = 2,
+    grid_side = 32,
+    projector = 4096,
+    theta = 10000.0,
+    eps = 1e-5,
+)
 
 # The sizes of the release, each its dimensions.
 SIZES = {
-    # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini), the text tower: 24
+    # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini): 24
     # layers, the middle twelve looped three passes over shared weights, 128
     # routed experts, eight a token.
     "mini": struct(
@@ -374,8 +447,9 @@ SIZES = {
         log_alpha = 0.1,
         logit_cap = 30.0,
         norm_eps = 1e-6,
+        vision = TOWER,
     ),
-    # Inkling 2 Small (thinkingmachines/Inkling-2-Small), the text tower: 48
+    # Inkling 2 Small (thinkingmachines/Inkling-2-Small): 48
     # layers, none looped, 384 routed experts, eight a token.
     "small": struct(
         layers = 48,
@@ -408,15 +482,17 @@ SIZES = {
         log_alpha = 0.1,
         logit_cap = 30.0,
         norm_eps = 1e-6,
+        vision = TOWER,
     ),
 }
 
 # Neutrino 2 (FermionResearch/Neutrino-2): Inkling 2 Mini in codes of its own,
-# read out as values, so there is no packed bank to keep. It writes Inkling 2's
+# read out as values, so there is no packed bank to keep, and without a tower. It writes Inkling 2's
 # chat format with efforts and an identity of its own.
 SIZES["neutrino2"] = amended(
     SIZES["mini"],
     packs = False,
+    vision = None,
     chat = {
         "efforts": {"minimal": 0.1, "low": 0.2, "medium": 0.45, "high": 0.8, "xhigh": 0.95},
         "default_effort": "medium",
@@ -428,29 +504,36 @@ SIZES["neutrino2"] = amended(
     },
 )
 
-# Its routed experts follow the release: packed where it holds them so.
+# Its routed experts follow the release: packed where it holds them so, and as
+# values where an import recodes them.
 FORMS = {"packed": [True, False]}
 
-def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"mini": 1048576, "neutrino2": 131072, "small": 1048576}
+
+def config(size = "mini", layers = None, experts = None, packed = False, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling2")
+    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling2", context = CONTEXT.get(size))
     if layers != None:
         c = amended(c, loop_end = min(c.loop_end, layers))
     if experts != None:
         c = amended(c, experts = experts)
+    if not vision:
+        c = amended(c, vision = None)
     if packed and not getattr(c, "packs", True):
         fail("Inkling 2: the size `{}` has no packed form: leave `packed` out".format(size))
     # Its importer reads the experts as they are held.
     return amended(c, packed = packed)
 
-def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+def model(size = "mini", layers = None, experts = None, packed = False, vision = True, kv_dtype = None, **overrides):
     """Inkling 2 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts, the loop cut where the layers
     end), its routed experts widened, or kept as mlx-community's 4-bit
-    release packs them where `packed`; its caches at the dtype `kv_dtype`
+    release packs them where `packed`; with the tower of a size that has one
+    unless `vision` is false; its caches at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    c = config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides)
+    c = config(size = size, layers = layers, experts = experts, packed = packed, vision = vision, kv_dtype = kv_dtype, **overrides)
     return inkling2(c, packed = c.packed)

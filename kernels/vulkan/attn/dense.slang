@@ -53,9 +53,14 @@ struct Params {
     float sm_scale;
     // The key CSR is the query's (self-attention): `kv_segments` is a stand-in.
     int self_kv;
-    // The row `segments` counts `q`'s row 0 at: a fire table counts the
-    // fire's rows, `q` its window's.
+    // The row `segments` counts the launch's first at: a fire table counts
+    // the fire's rows, an op's its window's.
     int seg_base;
+    // The launch answers rows `row0` on, `rows` of them, by the boundaries
+    // from `seg0` on: every operand is bound whole.
+    uint row0;
+    uint rows;
+    uint seg0;
 #ifdef PIE_BIASED
     int max_len;
     int gated;
@@ -63,9 +68,9 @@ struct Params {
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
-// Boundary `i` of the query CSR, counted from `q`'s row 0.
+// Boundary `i` of the query CSR, as a row of `q`.
 int q_seg(uint i) {
-    return segments[i] - PIE_FIRE(seg_base);
+    return segments[PIE_FIRE(seg0) + i] - PIE_FIRE(seg_base) + int(PIE_FIRE(row0));
 }
 
 #ifdef PIE_RAGGED
@@ -98,7 +103,9 @@ bool mask_keeps(int seg, int row, int j) {
 [numthreads(PIE_THREADS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     int head = int(group.x);
-    int row = int(group.y);
+    // (rows past the groups one axis launches ride z; one past the last lies
+    // in no segment)
+    int row = int(PIE_FIRE(row0) + group.y + group.z * 65535u);
     uint tid = local.x;
     uint strip = tid / uint(PIE_LANES);
     uint lane = tid % uint(PIE_LANES);
@@ -109,7 +116,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int begin = -1;
         int end = -1;
         int seg = -1;
-        if (row >= q_seg(0u) && row < q_seg(uint(PIE_FIRE(num_segments)))) {
+        if (row < int(PIE_FIRE(row0) + PIE_FIRE(rows)) && row >= q_seg(0u) && row < q_seg(uint(PIE_FIRE(num_segments)))) {
             int lo = 0;
             int hi = PIE_FIRE(num_segments) - 1;
             while (lo < hi) {

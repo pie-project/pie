@@ -142,6 +142,7 @@ pattern_def(
     patterns = [_pat_matmul_glu(gating.geglu_tanh())],
     ins = ["act", "w"],
     outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter", "quant"],
     priority = 590,
 )
 
@@ -654,14 +655,14 @@ def _rocm_mlp_down(m, n, inter, cus):
 # add) the rows norm first, a block each, into scratch past the gated rows:
 # staged in every block of the product, the two norms' reductions held its
 # weight stream back longer than the separate pass takes.
-def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = None):
     if k <= 0 or k % 8 != 0 or k // 8 > 1024 or 2 * inter < _ROCM_QUAD_MIN_ROWS:
         return None
     cus = max(dev.sm_count, 1)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
     gated = m * inter * 2
-    if pre:
+    if pre_eps != None:
         packs = k // 8
         block = 64
         for _ in range(3):
@@ -687,7 +688,7 @@ def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
                 WINDOW,
                 LIVE_ROWS,
                 k,
-                call.attr("pre_eps", 1e-5),
+                pre_eps,
                 0,
                 eps,
                 plus_one,
@@ -777,10 +778,10 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi)
 
 # One to four rows of a normed MLP: the gate_up on the skinny kernel, the
-# residual add and RMSNorm (under `pre`, the sublayer norm ahead of them too)
+# residual add and RMSNorm (under `pre_eps`, the sublayer norm ahead of them too)
 # staging its rows and the gating in its store, into scratch; the down pass
 # on the skinny kernel.
-def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
+def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = None):
     if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
         return None
     if m * k * 2 + m * 16 > 65536:
@@ -796,10 +797,10 @@ def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
     smem2 = 0 if act_g2 else (m * inter * 2)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
-    if pre:
+    if pre_eps != None:
         name = "pie_skinny_prenorm_bf16"
         rows = [IN("x"), IN("y"), IN("pre_weight", offset = False), IN("weight", offset = False), OUT("t")]
-        norm = [call.attr("pre_eps", 1e-5), 0, eps, plus_one]
+        norm = [pre_eps, 0, eps, plus_one]
     else:
         name = "pie_skinny_norm_bf16"
         rows = [IN("x"), IN("y"), IN("weight", offset = False)]
@@ -860,12 +861,12 @@ def _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16(call, dev):
     inter = call.attr("intermediate", 0)
     n = call.cols("z")
     if m <= 4:
-        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = call.attr("pre_eps", 1e-5))
     if m > 8 or inter <= 0 or n <= 0 or inter % 8 != 0 or 2 * inter >= 65536:
         return None
     if _rocm_turned_norm_mlp(call, dev, m, k, inter, n) != None:
         return None
-    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre_eps = call.attr("pre_eps", 1e-5))
 
 kernel(
     "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
@@ -996,9 +997,7 @@ def _rocm_linear_matmul_bf16(call, dev):
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
     return None
 
-def _rocm_linear_matmul_f32(call, dev):
-    if call.attr("logits", False):
-        return None
+def _rocm_linear_matmul_elements(call, dev):
     if not call.has("act") or not call.has("w") or not call.has("y"):
         return None
     act_dt = call.dtype("act")
@@ -1033,6 +1032,7 @@ def _rocm_linear_matmul_f32(call, dev):
             i32_val(rows),
             i32_val(n),
             i32_val(k),
+            WINDOW,
         ],
     )
 
@@ -1045,7 +1045,8 @@ kernel(
     attrs = ["logits", "aligned16"],
     variants = [
         variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_linear_matmul_bf16),
-        variant(when = {"act.dtype": dtype.f32}, configure = _rocm_linear_matmul_f32),
+        variant(when = {"act.dtype": dtype.f32}, configure = _rocm_linear_matmul_elements),
+        variant(when = {"act.dtype": dtype.f16}, configure = _rocm_linear_matmul_elements),
     ],
 )
 
@@ -1054,7 +1055,7 @@ def _rocm_linear_rel_bias(call, dev):
     if not call.has("x") or not call.has("w") or not call.has("y"):
         return None
     dt = call.dtype("x")
-    t = _bf16_f16(dt)
+    t = _f32_bf16_f16(dt)
     if t == None or call.dtype("w") != dt or call.dtype("y") != dtype.f32:
         return None
     rows = call.rows("x")
@@ -1099,6 +1100,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_linear_rel_bias),
         variant(when = {"x.dtype": dtype.f16}, configure = _rocm_linear_rel_bias),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rocm_linear_rel_bias),
     ],
 )
 
@@ -1152,9 +1154,17 @@ def _rocm_linear_moe_route(call, dev):
         return None
     logits_dt = call.dtype("logits")
 
+    # A pick limited to its best groups: only the ranked sigmoid and
+    # sqrt-softplus picks take one, a group of at least two of 32 at most.
+    groups = call.attr("groups", 0)
+    kept = call.attr("kept", 0)
+    if groups > 0 and sk != "sigmoid" and sk != "sqrt_softplus":
+        return None
+    if groups > 0 and (groups > 32 or experts % groups != 0 or experts // groups < 2 or kept <= 0 or kept > groups):
+        return None
     if sk == "softmax" or sk == "softmax_scaled":
         t = _f32_bf16_f16(logits_dt)
-        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+        if t == None or experts <= 0 or experts > 1024 or call.cols("logits") != experts:
             return None
         if call.cols("routes") != top_k or call.cols("weights") != top_k:
             return None
@@ -1190,7 +1200,7 @@ def _rocm_linear_moe_route(call, dev):
     if sk == "sigmoid" or sk == "sqrt_softplus":
         t = _f32_bf16_f16(logits_dt)
         softplus = (sk == "sqrt_softplus")
-        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+        if t == None or experts <= 0 or experts > 1024 or call.cols("logits") != experts:
             return None
         if call.cols("routes") != top_k or call.cols("weights") != top_k:
             return None
@@ -1201,6 +1211,27 @@ def _rocm_linear_moe_route(call, dev):
             return None
         renorm = 1 if call.attr("renormalize", False) else 0
         scaling = call.attr("scaling", 1.0)
+        if groups > 0:
+            return launch(
+                source = "rocm/linear/moe_route.hip",
+                entry = "::pie::linear::moe_topk_grouped<{}, {}>".format(t, "true" if softplus else "false"),
+                grid = [rows, 1, 1],
+                block = [64, 1, 1],
+                smem = 8 * experts,
+                args = [
+                    IN("logits", offset = False),
+                    OUT("routes", offset = False),
+                    OUT("weights", offset = False),
+                    IN("bias", offset = False) if has_bias else NULL_PTR,
+                    i32_val(experts),
+                    i32_val(top_k),
+                    i32_val(renorm),
+                    f32_val(scaling),
+                    i32_val(groups),
+                    i32_val(kept),
+                    WINDOW,
+                ],
+            )
         entry = (
             "::pie::linear::moe_topk_sqrt_softplus<{}>".format(t)
             if softplus
@@ -1231,7 +1262,7 @@ def _rocm_linear_moe_route(call, dev):
             return None
         width = experts + sink
         fan = top_k + sink
-        if width > 512 or call.cols("logits") != width:
+        if width > 1024 or call.cols("logits") != width:
             return None
         if call.cols("routes") != fan or call.cols("weights") != fan:
             return None
@@ -1304,7 +1335,7 @@ kernel(
     stage = "pre",
     ins = ["logits", "bias", "scale", "ids", "table"],
     outs = ["routes", "weights"],
-    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab", "groups", "kept"],
     variants = [
         variant(when = {"logits.dtype": dtype.bf16}, configure = _rocm_linear_moe_route),
         variant(when = {"logits.dtype": dtype.f16}, configure = _rocm_linear_moe_route),
@@ -1317,7 +1348,7 @@ def _rocm_linear_moe_combine(call, dev):
     if not call.has("routed") or not call.has("y"):
         return None
     dt = call.dtype("routed")
-    t = _bf16_f16(dt)
+    t = _f32_bf16_f16(dt)
     if t == None or call.dtype("y") != dt:
         return None
     rows = call.rows("y")
@@ -1331,7 +1362,7 @@ def _rocm_linear_moe_combine(call, dev):
 
     has_weights = call.has("weights")
     has_shared = call.has("shared")
-    vec = 8 if (width % 8 == 0 and call.attr("aligned16", False)) else 1
+    vec = 8 if (dt != dtype.f32 and width % 8 == 0 and call.attr("aligned16", False)) else 1
     threads = (width // 8) if vec == 8 else width
     if has_weights and not has_shared:
         if call.dtype("weights") != dtype.f32:
@@ -1389,6 +1420,7 @@ kernel(
     variants = [
         variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_linear_moe_combine),
         variant(when = {"routed.dtype": dtype.f16}, configure = _rocm_linear_moe_combine),
+        variant(when = {"routed.dtype": dtype.f32}, configure = _rocm_linear_moe_combine),
     ],
 )
 

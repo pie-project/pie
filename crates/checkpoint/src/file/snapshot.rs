@@ -20,17 +20,41 @@ pub const CONFIG: &str = "config";
 /// The attribute a snapshot's `generation_config.json` rides under.
 pub const GENERATION_CONFIG: &str = "generation_config";
 
+/// The attribute a snapshot's `preprocessor_config.json` rides under.
+pub const PREPROCESSOR_CONFIG: &str = "preprocessor_config";
+
 /// The attribute the chat template a snapshot ships rides under: its
 /// `chat_template.jinja`, or what its `tokenizer_config.json` states, several
 /// one after another.
 pub const CHAT_TEMPLATE: &str = "chat_template";
+
+/// `source` with a leg stored packed (`{stem}.weight_packed`, its scales
+/// beside it) under the leg's own name, `{stem}.weight`: what every reader of
+/// the leg asks for. How it is packed, the planes beside it say.
+#[cfg(feature = "import")]
+pub(crate) fn legs_by_name(source: ztensor::Source) -> Result<ztensor::Source, Error> {
+    let own = |name: &str| {
+        let leg = name.strip_suffix("_packed")?;
+        (leg.ends_with(".weight") && source.get(leg).is_none()).then(|| leg.to_string())
+    };
+    let packed: std::collections::BTreeMap<String, String> = (source.names())
+        .filter_map(|name| Some((name.to_string(), own(name)?)))
+        .collect();
+    if packed.is_empty() {
+        return Ok(source);
+    }
+    source
+        .renamed(|name| packed.get(name).cloned().unwrap_or(name.to_string()))
+        .map_err(Error::from)
+}
 
 /// The container at `path`: any format this build reads.
 fn opened(path: &Path) -> Result<ztensor::Source, Error> {
     #[cfg(feature = "import")]
     return ztensor_compat::index(path)
         .or_else(|_| ztensor::Source::open(path))
-        .map_err(Error::from);
+        .map_err(Error::from)
+        .and_then(legs_by_name);
     #[cfg(not(feature = "import"))]
     crate::file::zt::native(path)
 }
@@ -48,7 +72,8 @@ fn opened_all(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
     #[cfg(feature = "import")]
     return ztensor_compat::index_all(paths)
         .or_else(|_| ztensor::Source::open_all(paths))
-        .map_err(Error::from);
+        .map_err(Error::from)
+        .and_then(legs_by_name);
     #[cfg(not(feature = "import"))]
     {
         let sources = (paths.iter())
@@ -95,6 +120,7 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
             ))
         })?
     };
+    let source = whole_split(source, &containers)?;
     if path.is_dir() {
         stating(source, path)
     } else {
@@ -102,20 +128,88 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
     }
 }
 
+/// `source`, of the files `containers`, refused where they are some of the
+/// parts a split GGUF states it is of (`split.count`), or hold not as many
+/// tensors as it states (`split.tensors.count`).
+fn whole_split(source: ztensor::Source, containers: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    let stated = |key: &str| source.attributes()?.get(key)?.as_u64();
+    let (parts, tensors) = (stated("split.count"), stated("split.tensors.count"));
+    let first = containers.first().map(|path| path.display());
+    let first = first.map(|path| path.to_string()).unwrap_or_default();
+    if let Some(parts) = parts.filter(|parts| *parts > 1 && *parts != containers.len() as u64) {
+        return Err(Error::Checkpoint(format!(
+            "{first} is one of the {parts} parts of a split GGUF, and its name says of which it \
+             is none: put them all in one folder under the names they were released by \
+             (`...-00001-of-{parts:05}.gguf`)"
+        )));
+    }
+    let held = source.names().count() as u64;
+    if let Some(tensors) = tensors.filter(|tensors| parts > Some(1) && *tensors != held) {
+        return Err(Error::Checkpoint(format!(
+            "the {} parts of the split GGUF {first} hold {held} tensors, and it states {tensors}: \
+             they are not of one split",
+            containers.len()
+        )));
+    }
+    Ok(source)
+}
+
 /// The checkpoint in the directory `dir` as one source of the files `files`
 /// alone (each relative to `dir`), its configuration attached: what an import
 /// naming the files it reads opens (a release shipping several checkpoints
-/// beside each other, their tensors named alike).
-pub fn open_files(dir: &Path, files: &[String]) -> Result<ztensor::Source, Error> {
+/// beside each other, their tensors named alike). A file naming a tensor
+/// another of them names too is read under its own stem: a head saved alone
+/// as `sparse_linear.pt` beside another holds `sparse_linear.weight`. A
+/// tensor saved alone, of no name, is named by its file's: `af_heart.pt`
+/// holds `af_heart`.
+pub fn open_files(dir: &Path, files: &[Vec<String>]) -> Result<ztensor::Source, Error> {
     let containers = named_files(dir, files)?;
-    let source = opened_all(&containers).map_err(|why| {
+    let source = opened_apart(&containers).map_err(|why| {
         Error::Checkpoint(format!(
             "cannot open {} under {} as one tensor name space: {why}",
-            files.join(", "),
+            (files.iter().map(|names| names.join(" or ")))
+                .collect::<Vec<_>>()
+                .join(", "),
             dir.display()
         ))
     })?;
     stating(source, dir)
+}
+
+/// The containers `paths` as one name space ([`opened_all`]), each whose names
+/// meet another's under its stem.
+fn opened_apart(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    let stem_of = |path: &PathBuf| Some(path.file_stem()?.to_str()?.to_string());
+    let mut alone = false;
+    let sources = (paths.iter())
+        .map(|path| {
+            let source = opened(path)?;
+            match stem_of(path).filter(|_| source.names().eq([""])) {
+                Some(stem) => {
+                    alone = true;
+                    source.under(&stem).map_err(Error::from)
+                }
+                None => Ok(source),
+            }
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut holders: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for name in sources.iter().flat_map(ztensor::Source::names) {
+        *holders.entry(name.to_string()).or_default() += 1;
+    }
+    let meets = |source: &ztensor::Source| source.names().any(|name| holders[name] > 1);
+    if !alone && !sources.iter().any(meets) {
+        return opened_all(paths);
+    }
+    let apart = (sources.into_iter().zip(paths))
+        .map(
+            |(source, path)| match stem_of(path).filter(|_| meets(&source)) {
+                Some(stem) => source.under(&format!("{stem}.")),
+                None => Ok(source),
+            },
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    ztensor::Source::merge(apart).map_err(Error::from)
 }
 
 /// `source` with what the snapshot `dir` states of itself beside its weights.
@@ -124,9 +218,11 @@ fn stating(mut source: ztensor::Source, dir: &Path) -> Result<ztensor::Source, E
     if config.is_file() {
         source = source.with_attribute(CONFIG, json_file(&config)?);
     }
-    let generation = dir.join("generation_config.json");
-    if generation.is_file() {
-        source = source.with_attribute(GENERATION_CONFIG, json_file(&generation)?);
+    for beside in [GENERATION_CONFIG, PREPROCESSOR_CONFIG] {
+        let file = dir.join(format!("{beside}.json"));
+        if file.is_file() {
+            source = source.with_attribute(beside, json_file(&file)?);
+        }
     }
     if let Some(template) = chat_template(dir)? {
         source = source.with_attribute(CHAT_TEMPLATE, Value::Text(template));
@@ -161,34 +257,41 @@ fn chat_template(dir: &Path) -> Result<Option<String>, Error> {
 /// The checkpoint at `path` as a program reads it: of a directory, the files
 /// `files` its import names alone ([`open_files`]), where it names them;
 /// else all of it ([`open`]).
-pub fn open_read(path: &Path, files: Option<&[String]>) -> Result<ztensor::Source, Error> {
+pub fn open_read(path: &Path, files: Option<&[Vec<String>]>) -> Result<ztensor::Source, Error> {
     match files {
         Some(files) if path.is_dir() => open_files(path, files),
         _ => open(path),
     }
 }
 
-/// The files `files` under `dir`, each refused by name where it lacks.
-pub(crate) fn named_files(dir: &Path, files: &[String]) -> Result<Vec<PathBuf>, Error> {
-    files
+/// The files `files` under `dir`, each the first of its names that `dir`
+/// holds, an index the shards it names; refused by all of them where it holds
+/// none.
+pub(crate) fn named_files(dir: &Path, files: &[Vec<String>]) -> Result<Vec<PathBuf>, Error> {
+    let found: Vec<Vec<PathBuf>> = files
         .iter()
-        .map(|file| {
-            let path = dir.join(file);
-            if path.is_file() {
-                Ok(path)
-            } else {
-                Err(Error::Checkpoint(format!(
-                    "the import reads `{file}`, which {} does not hold",
+        .map(|names| {
+            let held = (names.iter().map(|name| dir.join(name))).find(|path| path.is_file());
+            let Some(path) = held else {
+                return Err(Error::Checkpoint(format!(
+                    "the import reads `{}`, which {} does not hold",
+                    names.join("` or `"),
                     dir.display()
-                )))
+                )));
+            };
+            if path.to_string_lossy().ends_with(crate::file::read::INDEX) {
+                crate::file::read::indexed_shards(path.parent().unwrap_or(dir), &path)
+            } else {
+                Ok(vec![path])
             }
         })
-        .collect()
+        .collect::<Result<_, Error>>()?;
+    Ok(found.concat())
 }
 
 fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
     if !path.is_dir() {
-        return Ok(vec![path.to_path_buf()]);
+        return crate::file::read::gguf_shard_set(path);
     }
     let root = path.join("model.zt");
     if root.is_file() {
@@ -222,7 +325,28 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
     found.sort();
     let copy = crate::file::read::whole_copy(path);
     found.retain(|container| !copy.contains(container));
+    #[cfg(feature = "import")]
+    if found.is_empty()
+        && let Some(torch) = crate::file::read::torch_files(path)?
+    {
+        return Ok(torch);
+    }
     if found.is_empty() {
+        let ggufs = crate::file::read::gguf_files(path);
+        if let Some(gguf) = ggufs.first() {
+            // (one checkpoint alone, whole or in its parts)
+            if let Some(parts) = crate::file::read::discover_gguf_files(path)?
+                && parts.len() == ggufs.len()
+            {
+                return Ok(parts);
+            }
+            return Err(Error::Checkpoint(format!(
+                "{} holds several GGUF checkpoints, and one is read at a time: name it, as \
+                 {}",
+                path.display(),
+                gguf.display()
+            )));
+        }
         return Err(Error::Checkpoint(format!(
             "{} holds no `.safetensors` and no `.zt` container",
             path.display()

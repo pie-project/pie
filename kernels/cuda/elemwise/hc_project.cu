@@ -1,27 +1,22 @@
 #include "prim/device.cuh"
 #include "prim/mma.cuh"
 #include "elemwise/row.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
 template <int BLOCK = 256>
-__global__ void hc_project(
-    const float* __restrict__ normed,
-    const float* __restrict__ hc_fn,
-    float* __restrict__ mixes,
-    int fan_in,
-    int mix_hc,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_project_rows(Live live, const float* __restrict__ normed,
+                                                const float* __restrict__ hc_fn,
+                                                float* __restrict__ mixes, int fan_in, int mix_hc)
 {
     const int o = static_cast<int>(blockIdx.x) % mix_hc;
     const int n = static_cast<int>(blockIdx.x) / mix_hc;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
-    const float* src = normed + static_cast<long long>(row) * fan_in;
+    const float* src = normed + static_cast<long long>(n) * fan_in;
     const float* w = hc_fn + static_cast<long long>(o) * fan_in;
 
     float local_sum = 0.f;
@@ -39,30 +34,32 @@ __global__ void hc_project(
         float total = 0.f;
         const int nwarps = (blockDim.x + 31) / 32;
         for (int i = 0; i < nwarps; ++i) total += warp_sums[i];
-        mixes[static_cast<long long>(row) * mix_hc + o] = total;
+        mixes[static_cast<long long>(n) * mix_hc + o] = total;
     }
+}
+
+template <int BLOCK = 256>
+__global__ void hc_project(const float* __restrict__ normed, const float* __restrict__ hc_fn,
+                           float* __restrict__ mixes, int fan_in, int mix_hc, FireWindow win)
+{
+    windowed<&hc_project_rows<BLOCK>>(win, by_rows(normed, fan_in), hc_fn, by_rows(mixes, mix_hc),
+                                      fan_in, mix_hc);
 }
 
 // `hc_project` a block `kRows` rows of one of `gridDim.y` column slices: a
 // warp a mix column at a time, a row read once for every column. Several
 // slices land `partial[slice][row][col]` for `hc_project_fold`.
 template <int kRows, int kCols>
-__global__ void __launch_bounds__(256) hc_project_split(
-    const float* __restrict__ normed,
-    const float* __restrict__ hc_fn,
-    float* __restrict__ out,
-    int fan_in,
-    int mix_hc,
-    int rows,
-    int slice,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_project_split_rows(Live live, const float* __restrict__ normed,
+                                                      const float* __restrict__ hc_fn,
+                                                      float* __restrict__ out, int fan_in,
+                                                      int mix_hc, int rows, int slice)
 {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int n0 = static_cast<int>(blockIdx.x) * kRows;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (n0 >= live) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (n0 >= live_rows) return;
     const int d0 = static_cast<int>(blockIdx.y) * slice;
     const int d1 = min(d0 + slice, fan_in);
 
@@ -70,7 +67,7 @@ __global__ void __launch_bounds__(256) hc_project_split(
 #pragma unroll
     for (int r = 0; r < kRows; ++r)
         xr[r] = reinterpret_cast<const float4*>(
-            normed + static_cast<long long>(base + min(n0 + r, live - 1)) * fan_in);
+            normed + static_cast<long long>(min(n0 + r, live_rows - 1)) * fan_in);
     const float4* wc[kCols];
     bool on[kCols];
 #pragma unroll
@@ -108,13 +105,13 @@ __global__ void __launch_bounds__(256) hc_project_split(
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
             const int n = n0 + r;
-            if (n >= live) break;
+            if (n >= live_rows) break;
 #pragma unroll
             for (int c = 0; c < kCols; ++c) {
                 if (!on[c]) continue;
                 const int o = warp + 8 * c;
                 if (gridDim.y == 1) {
-                    out[static_cast<long long>(base + n) * mix_hc + o] = acc[r][c];
+                    out[static_cast<long long>(n) * mix_hc + o] = acc[r][c];
                 } else {
                     out[(static_cast<long long>(blockIdx.y) * rows + n) * mix_hc + o] = acc[r][c];
                 }
@@ -123,22 +120,33 @@ __global__ void __launch_bounds__(256) hc_project_split(
     }
 }
 
+template <int kRows, int kCols>
+__global__ void __launch_bounds__(256) hc_project_split(const float* __restrict__ normed, const float* __restrict__ hc_fn,
+                                 float* __restrict__ out, int fan_in, int mix_hc, int rows,
+                                 int slice, FireWindow win)
+{
+    windowed<&hc_project_split_rows<kRows, kCols>>(win, by_rows(normed, fan_in), hc_fn,
+                                                   by_rows(out, gridDim.y == 1 ? mix_hc : 0),
+                                                   fan_in, mix_hc, rows, slice);
+}
+
 // The slices' partial projections summed in slice order into `mixes`.
-__global__ void hc_project_fold(
-    const float* __restrict__ partial,
-    float* __restrict__ mixes,
-    int mix_hc,
-    int rows,
-    int slices,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_project_fold_rows(Live live, const float* __restrict__ partial,
+                                                     float* __restrict__ mixes, int mix_hc,
+                                                     int rows, int slices)
 {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (i >= live * mix_hc) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (i >= live_rows * mix_hc) return;
     float sum = 0.f;
     for (int s = 0; s < slices; ++s) sum += partial[static_cast<long long>(s) * rows * mix_hc + i];
-    mixes[static_cast<long long>(base) * mix_hc + i] = sum;
+    mixes[i] = sum;
+}
+
+__global__ void hc_project_fold(const float* __restrict__ partial, float* __restrict__ mixes,
+                                int mix_hc, int rows, int slices, FireWindow win)
+{
+    windowed<&hc_project_fold_rows>(win, partial, by_rows(mixes, mix_hc), mix_hc, rows, slices);
 }
 
 // `hc_project` tiled: a block `BR` rows of every mix column (up to 24) over
@@ -153,15 +161,10 @@ __device__ __forceinline__ void hc_cp16(void* smem, const void* gmem)
 }
 
 template <int BR, int KG, int KT, int STAGES>
-__global__ void __launch_bounds__(BR * KG) hc_project_tile(
-    const float* __restrict__ normed,
-    const float* __restrict__ hc_fn,
-    float* __restrict__ out,
-    int fan_in,
-    int mix_hc,
-    int rows,
-    int slice,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_project_tile_rows(Live live, const float* __restrict__ normed,
+                                                     const float* __restrict__ hc_fn,
+                                                     float* __restrict__ out, int fan_in,
+                                                     int mix_hc, int rows, int slice)
 {
     constexpr int S = KT + 4;
     constexpr int NT = BR * KG;
@@ -181,9 +184,8 @@ __global__ void __launch_bounds__(BR * KG) hc_project_tile(
     const int tr = t >> 2;
     const int tc = t & 3;
     const int n0 = static_cast<int>(blockIdx.x) * BR;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (n0 >= live) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (n0 >= live_rows) return;
     const int d0 = static_cast<int>(blockIdx.y) * slice;
     const int d1 = min(d0 + slice, fan_in);
     const int tiles = (d1 - d0) / KT;
@@ -195,8 +197,8 @@ __global__ void __launch_bounds__(BR * KG) hc_project_tile(
         for (int c = tid; c < XC; c += NT) {
             const int row = c / Q;
             const int q = c % Q;
-            const int n = min(n0 + row, live - 1);
-            hc_cp16(xd + row * S + q * 4, normed + static_cast<long long>(base + n) * fan_in + k0 + q * 4);
+            const int n = min(n0 + row, live_rows - 1);
+            hc_cp16(xd + row * S + q * 4, normed + static_cast<long long>(n) * fan_in + k0 + q * 4);
         }
         for (int c = tid; c < WC; c += NT) {
             const int col = c / Q;
@@ -268,13 +270,13 @@ __global__ void __launch_bounds__(BR * KG) hc_project_tile(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int n = n0 + tr + i * (BR / 4);
-        if (n >= live) continue;
+        if (n >= live_rows) continue;
 #pragma unroll
         for (int j = 0; j < 6; ++j) {
             const int o = tc * 6 + j;
             if (o >= mix_hc) continue;
             if (gridDim.y == 1) {
-                out[static_cast<long long>(base + n) * mix_hc + o] = acc[i][j];
+                out[static_cast<long long>(n) * mix_hc + o] = acc[i][j];
             } else {
                 out[(static_cast<long long>(blockIdx.y) * rows + n) * mix_hc + o] = acc[i][j];
             }
@@ -282,21 +284,24 @@ __global__ void __launch_bounds__(BR * KG) hc_project_tile(
     }
 }
 
+template <int BR, int KG, int KT, int STAGES>
+__global__ void __launch_bounds__(BR * KG) hc_project_tile(const float* __restrict__ normed, const float* __restrict__ hc_fn,
+                                float* __restrict__ out, int fan_in, int mix_hc, int rows,
+                                int slice, FireWindow win)
+{
+    windowed<&hc_project_tile_rows<BR, KG, KT, STAGES>>(win, by_rows(normed, fan_in), hc_fn,
+                                                        by_rows(out, gridDim.y == 1 ? mix_hc : 0),
+                                                        fan_in, mix_hc, rows, slice);
+}
+
 // The stream norm and the mix projection in one pass over the bf16 streams:
 // `mixes = (x . w) * rsqrt(mean(x^2) + eps)`, `hc_project_tile`'s tiles with
 // the sums of squares beside the dot. Several slices land
 // `partial[slice][row][mix_hc + 1]` for `hc_prenorm_project_fold`.
 template <int BR, int KG, int KT, int STAGES>
-__global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(
-    const bf16* __restrict__ streams,
-    const float* __restrict__ hc_fn,
-    float* __restrict__ out,
-    int fan_in,
-    int mix_hc,
-    int rows,
-    int slice,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_prenorm_project_tile_rows(
+    Live live, const bf16* __restrict__ streams, const float* __restrict__ hc_fn,
+    float* __restrict__ out, int fan_in, int mix_hc, int rows, int slice, float eps)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
@@ -321,9 +326,8 @@ __global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(
     const int tr = t >> 2;
     const int tc = t & 3;
     const int n0 = static_cast<int>(blockIdx.x) * BR;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (n0 >= live) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (n0 >= live_rows) return;
     const int d0 = static_cast<int>(blockIdx.y) * slice;
     const int d1 = min(d0 + slice, fan_in);
     const int tiles = (d1 - d0) / KT;
@@ -335,8 +339,8 @@ __global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(
         for (int c = tid; c < XC; c += NT) {
             const int row = c / O;
             const int q = c % O;
-            const int n = min(n0 + row, live - 1);
-            hc_cp16(xd + row * SX + q * 8, streams + static_cast<long long>(base + n) * fan_in + k0 + q * 8);
+            const int n = min(n0 + row, live_rows - 1);
+            hc_cp16(xd + row * SX + q * 8, streams + static_cast<long long>(n) * fan_in + k0 + q * 8);
         }
         for (int c = tid; c < WC; c += NT) {
             const int col = c / (KT / 4);
@@ -426,13 +430,13 @@ __global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int n = n0 + tr + i * (BR / 4);
-        if (n >= live) continue;
+        if (n >= live_rows) continue;
         if (gridDim.y == 1) {
             const float s = rsqrtf(sq[i] / static_cast<float>(fan_in) + eps);
 #pragma unroll
             for (int j = 0; j < 6; ++j) {
                 const int o = tc * 6 + j;
-                if (o < mix_hc) out[static_cast<long long>(base + n) * mix_hc + o] = acc[i][j] * s;
+                if (o < mix_hc) out[static_cast<long long>(n) * mix_hc + o] = acc[i][j] * s;
             }
         } else {
             float* p = out + (static_cast<long long>(blockIdx.y) * rows + n) * (mix_hc + 1);
@@ -446,25 +450,29 @@ __global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(
     }
 }
 
+template <int BR, int KG, int KT, int STAGES>
+__global__ void __launch_bounds__(BR * KG) hc_prenorm_project_tile(const bf16* __restrict__ streams,
+                                        const float* __restrict__ hc_fn, float* __restrict__ out,
+                                        int fan_in, int mix_hc, int rows, int slice, float eps,
+                                        FireWindow win)
+{
+    windowed<&hc_prenorm_project_tile_rows<BR, KG, KT, STAGES>>(
+    win, by_rows(streams, fan_in), hc_fn, by_rows(out, gridDim.y == 1 ? mix_hc : 0), fan_in, mix_hc,
+    rows, slice, eps);
+}
+
 // The slices' partial dots and sums of squares summed and the dots scaled
 // by the row's norm: a warp a mix, its lanes over the slices.
-__global__ void __launch_bounds__(256) hc_prenorm_project_fold(
-    const float* __restrict__ partial,
-    float* __restrict__ mixes,
-    int mix_hc,
-    int rows,
-    int slices,
-    int fan_in,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_prenorm_project_fold_units(
+    Live live, const float* __restrict__ partial, float* __restrict__ mixes, int mix_hc, int rows,
+    int slices, int fan_in, float eps)
 {
     const int i = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (i >= live * mix_hc) return;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (i >= live_rows * mix_hc) return;
     const int n = i / mix_hc;
     const int o = i % mix_hc;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int w = mix_hc + 1;
     float dot = 0.f, sq = 0.f;
     for (int s = lane; s < slices; s += 32) {
@@ -478,8 +486,16 @@ __global__ void __launch_bounds__(256) hc_prenorm_project_fold(
         sq += __shfl_xor_sync(0xffffffffu, sq, off);
     }
     if (lane == 0)
-        mixes[static_cast<long long>(base + n) * mix_hc + o] =
+        mixes[static_cast<long long>(n) * mix_hc + o] =
             dot * rsqrtf(sq / static_cast<float>(fan_in) + eps);
+}
+
+__global__ void __launch_bounds__(256) hc_prenorm_project_fold(const float* __restrict__ partial,
+                                        float* __restrict__ mixes, int mix_hc, int rows, int slices,
+                                        int fan_in, float eps, FireWindow win)
+{
+    windowed<&hc_prenorm_project_fold_units>(win, partial, by_rows(mixes, mix_hc), mix_hc, rows,
+                                             slices, fan_in, eps);
 }
 
 // `hc_fn` (f32, [mix_hc][fan_in]) as two bf16 planes summing to it, for the
@@ -509,16 +525,9 @@ __global__ void __launch_bounds__(256) hc_fn_split(
 // a warp's 8 NT stream rows its columns; a row's sum of squares comes off its
 // B fragments. Several slices land `partial` as the tiled form does.
 template <int STAGES, int NT>
-__global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(
-    const bf16* __restrict__ streams,
-    const bf16* __restrict__ split,
-    float* __restrict__ out,
-    int fan_in,
-    int mix_hc,
-    int rows,
-    int slice,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_prenorm_project_mma_t_rows(
+    Live live, const bf16* __restrict__ streams, const bf16* __restrict__ split,
+    float* __restrict__ out, int fan_in, int mix_hc, int rows, int slice, float eps)
 {
     constexpr int BR = 4 * 8 * NT;
     constexpr int KT = 64;
@@ -532,9 +541,8 @@ __global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int n0 = static_cast<int>(blockIdx.x) * BR;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (n0 >= live) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (n0 >= live_rows) return;
     const int d0 = static_cast<int>(blockIdx.y) * slice;
     const int d1 = min(d0 + slice, fan_in);
     const int tiles = (d1 - d0) / KT;
@@ -546,8 +554,8 @@ __global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(
         for (int c = tid; c < BR * (KT / 8); c += 128) {
             const int row = c / (KT / 8);
             const int q = c % (KT / 8);
-            const int n = min(n0 + row, live - 1);
-            hc_cp16(xd + row * LD + q * 8, streams + static_cast<long long>(base + n) * fan_in + k0 + q * 8);
+            const int n = min(n0 + row, live_rows - 1);
+            hc_cp16(xd + row * LD + q * 8, streams + static_cast<long long>(n) * fan_in + k0 + q * 8);
         }
         for (int c = tid; c < NC * (KT / 8); c += 128) {
             const int col = c / (KT / 8);
@@ -627,14 +635,14 @@ __global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(
         for (int c = 0; c < 2; ++c) {
             const int n = n0 + warp * 8 * NT + nt * 8 + pc + c;
             const float rsq = __shfl_sync(0xffffffffu, sq[nt], (pc + c) * 4);
-            if (n >= live) continue;
+            if (n >= live_rows) continue;
             const float v0 = acc[0][nt][c] + acc[1][nt][2 + c];
             const float v1 = acc[0][nt][2 + c] + acc[2][nt][c];
             const float v2 = acc[1][nt][c] + acc[2][nt][2 + c];
             float* o_row;
             float s = 1.f;
             if (gridDim.y == 1) {
-                o_row = out + static_cast<long long>(base + n) * mix_hc;
+                o_row = out + static_cast<long long>(n) * mix_hc;
                 s = rsqrtf(rsq / static_cast<float>(fan_in) + eps);
             } else {
                 o_row = out + (static_cast<long long>(blockIdx.y) * rows + n) * (mix_hc + 1);
@@ -647,23 +655,27 @@ __global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(
     }
 }
 
+template <int STAGES, int NT>
+__global__ void __launch_bounds__(128) hc_prenorm_project_mma_t(const bf16* __restrict__ streams,
+                                         const bf16* __restrict__ split, float* __restrict__ out,
+                                         int fan_in, int mix_hc, int rows, int slice, float eps,
+                                         FireWindow win)
+{
+    windowed<&hc_prenorm_project_mma_t_rows<STAGES, NT>>(win, by_rows(streams, fan_in), split,
+                                                         by_rows(out, gridDim.y == 1 ? mix_hc : 0),
+                                                         fan_in, mix_hc, rows, slice, eps);
+}
+
 // `hc_prenorm_project_fold` for a few slices (a prefill's): a thread a row,
 // its slices' dots and sums of squares summed in slice order, the dots
 // scaled by the row's norm.
-__global__ void __launch_bounds__(256) hc_prenorm_project_fold_rows(
-    const float* __restrict__ partial,
-    float* __restrict__ mixes,
-    int mix_hc,
-    int rows,
-    int slices,
-    int fan_in,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_prenorm_project_fold_columns(
+    Live live, const float* __restrict__ partial, float* __restrict__ mixes, int mix_hc, int rows,
+    int slices, int fan_in, float eps)
 {
     const int n = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    if (n >= live) return;
-    const int base = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
+    if (n >= live_rows) return;
     const int w = mix_hc + 1;
     float sq = 0.f;
     for (int s = 0; s < slices; ++s) sq += partial[(static_cast<long long>(s) * rows + n) * w + mix_hc];
@@ -671,8 +683,16 @@ __global__ void __launch_bounds__(256) hc_prenorm_project_fold_rows(
     for (int o = 0; o < mix_hc; ++o) {
         float dot = 0.f;
         for (int s = 0; s < slices; ++s) dot += partial[(static_cast<long long>(s) * rows + n) * w + o];
-        mixes[static_cast<long long>(base + n) * mix_hc + o] = dot * scale;
+        mixes[static_cast<long long>(n) * mix_hc + o] = dot * scale;
     }
+}
+
+__global__ void __launch_bounds__(256) hc_prenorm_project_fold_rows(const float* __restrict__ partial,
+                                             float* __restrict__ mixes, int mix_hc, int rows,
+                                             int slices, int fan_in, float eps, FireWindow win)
+{
+    windowed<&hc_prenorm_project_fold_columns>(win, partial, by_rows(mixes, mix_hc), mix_hc, rows,
+                                               slices, fan_in, eps);
 }
 
 }

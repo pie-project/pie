@@ -16,10 +16,11 @@ const CONTEXT: u32 = 2048;
 const SLOTS: u32 = 8;
 
 fn shell(name: &str) -> Shell {
-    shell_of(name, None)
+    shell_of(name, None, (64, 2048))
 }
 
-fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
+/// `name` loaded for fires of so many lanes and tokens.
+fn shell_of(name: &str, steps: Option<&engine::StepRules>, (lanes, tokens): (u32, u32)) -> Shell {
     let deployment = poem_compiler::catalog::deployment(name).expect("the deployment is listed");
     let trace = deployment.trace(Platform::Xla);
     let paging =
@@ -31,7 +32,7 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
     let patches = backend_xla::api::patch_ladder(
         &trace,
         &engine::load::Budgets {
-            max_tokens: 2048,
+            max_tokens: tokens,
             ..engine::load::Budgets::default()
         },
     );
@@ -47,10 +48,9 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
             contract: &contract,
             checkpoint: Path::new("/dev/null"),
             budget: Budget {
-                max_lanes: 64,
-                max_tokens: 2048,
+                max_lanes: lanes,
+                max_tokens: tokens,
                 buckets: Vec::new(),
-                max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
                 lane_readouts: 0,
             },
@@ -147,7 +147,7 @@ fn a_masked_prompt_runs_the_ladders_programs() {
         draft_depth: depth,
         ..engine::StepRules::runtime()
     };
-    let mut shell = shell_of(name, Some(&rules));
+    let mut shell = shell_of(name, Some(&rules), (64, 2048));
     shell
         .warm_maintenance()
         .expect("the maintenance programs lay");
@@ -271,6 +271,61 @@ fn a_masked_prompt_runs_the_ladders_programs() {
         missed.is_empty(),
         "fires (prompts, decodes, masked, buffered, drafting, rows) past the {laid} programs laid: {missed:?}"
     );
+}
+
+/// A program whose rows differ for a masked lane gives that lane a class of
+/// its own: its steps after the ladder run programs the ladder laid, and one
+/// beside plain steps, which no ladder lays, is built and not refused.
+#[test]
+fn a_masked_step_of_a_class_of_its_own_runs_the_ladders_programs() {
+    use engine::chunk::{SlotKind, SlotRole};
+    use engine::fire::{Mask, Masking};
+    const HELD: u32 = 64;
+    let name = "gemma4(audio=false,layers=17,size=e2b,vision=false)-bf16-kv-bf16";
+    let mut shell = shell_of(name, None, (SLOTS, 64));
+    shell.prewarm().expect("the ladder lays");
+    shell.device().seal();
+    let facts = shell.trace().facts.clone();
+    let word = |masked| facts.word(&Request::new(1, masked));
+    assert_ne!(word(true), word(false), "the program reads the mask fact");
+    let mut refs = Refs::of_facts(shell.chunk_facts());
+    let lanes: Vec<_> = (0..4)
+        .map(|at| {
+            let held = vec![0; HELD as usize + 1];
+            let lane = Seq::new(at).lane_of(CONTEXT, word(false), &mut refs, held);
+            let mut fixed = lane.record.pieces().to_vec();
+            for ring in refs.shapes(|s| s.role == SlotRole::Ring) {
+                let SlotKind::Fixed { pieces } = ring.kind else {
+                    unreachable!("a ring is pieces")
+                };
+                let slots = (0..pieces).map(|_| refs.take(ring.id));
+                fixed.push((ring.id, slots.map(|slot| [slot, slot]).collect()));
+            }
+            (lane, fixed)
+        })
+        .collect();
+    let mask = Masking::Extent(Mask::new(vec![0, HELD + 1], u64::from(HELD + 1)));
+    for (masked, plain) in [(1, 0), (3, 0), (4, 0), (0, 4), (1, 3)] {
+        let steps: Vec<Seated<'_>> = (lanes.iter().take(masked + plain).enumerate())
+            .map(|(at, (lane, fixed))| {
+                let mut step = seated(lane, word(at < masked), &[7], HELD + 1);
+                step.fixed = fixed;
+                step.held = Some(HELD);
+                step.mask = (at < masked).then_some(&mask);
+                step
+            })
+            .collect();
+        let before = shell.device().dry_texts().len();
+        shell
+            .fire_full(&steps)
+            .unwrap_or_else(|why| panic!("{masked} masked beside {plain}: {why}"));
+        let built = shell.device().dry_texts().len() - before;
+        assert_eq!(
+            built,
+            usize::from(masked > 0 && plain > 0),
+            "{masked} masked beside {plain}: programs built after the ladder"
+        );
+    }
 }
 
 #[test]

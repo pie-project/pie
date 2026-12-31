@@ -149,11 +149,12 @@ pub struct BeamStaged {
     pub rs_copy_count: u32,
 }
 
-/// A fire's beam fault words, read once its command buffer completes
-/// (on the completion handler's thread): their host address in this arm's
-/// inputs, which no later fire writes before the flight is harvested.
+/// Words of a fire's inputs the device writes, its beam fault words or the
+/// token ids it was fed, read once its command buffer completes (on the
+/// completion handler's thread): their host address in this arm's inputs,
+/// which no later fire writes before the flight is harvested.
 #[derive(Debug, Clone, Copy)]
-pub struct FaultReader {
+pub struct WordReader {
     at: usize,
     words: usize,
 }
@@ -161,11 +162,11 @@ pub struct FaultReader {
 // SAFETY: a shared heap's host alias, read only after the GPU completed the
 // fire that wrote it, and written again only by a fire staged on this arm
 // after the flight is harvested.
-unsafe impl Send for FaultReader {}
+unsafe impl Send for WordReader {}
 // SAFETY: as for `Send`: no two fires touch the alias at once.
-unsafe impl Sync for FaultReader {}
+unsafe impl Sync for WordReader {}
 
-impl FaultReader {
+impl WordReader {
     /// The words, as the GPU left them.
     #[must_use]
     pub fn read(&self) -> Vec<u32> {
@@ -885,23 +886,32 @@ impl Inputs {
 
     /// A reader of the fire's `lanes` beam fault words, for its completion
     /// handler. The words lie in one host run (they are taken together).
-    pub fn beam_fault_reader(&self, lanes: u32) -> Result<FaultReader> {
+    pub fn beam_fault_reader(&self, lanes: u32) -> Result<WordReader> {
+        self.word_reader(self.beam.faults, lanes)
+    }
+
+    /// A reader of the id at the fire's token row `row`, for its completion
+    /// handler: the one its forward embeds.
+    pub fn token_reader(&self, row: u32) -> Result<WordReader> {
+        self.word_reader(self.tokens + 4 * u64::from(row), 1)
+    }
+
+    fn word_reader(&self, first: u64, words: u32) -> Result<WordReader> {
         let mut at = None;
-        let len = u64::from(lanes) * 4;
-        self.store
-            .walk(self.beam.faults, len, |address, done, take| {
-                if done == 0 && take == len {
-                    at = Some(address.as_ptr() as usize);
-                }
-            })?;
+        let len = u64::from(words) * 4;
+        self.store.walk(first, len, |address, done, take| {
+            if done == 0 && take == len {
+                at = Some(address.as_ptr() as usize);
+            }
+        })?;
         let at = at.ok_or(Fault::Ceiling {
-            what: "one host run holding a fire's beam fault words",
+            what: "one host run holding the words a fire's completion reads",
             need: len,
             have: 0,
         })?;
-        Ok(FaultReader {
+        Ok(WordReader {
             at,
-            words: lanes as usize,
+            words: words as usize,
         })
     }
 
@@ -2060,6 +2070,8 @@ impl Inputs {
         let mut page_tables = Vec::with_capacity(self.page_tables.len());
         for (at, geometry) in self.page_tables.iter().zip(fire.page_tables) {
             self.store.write(at.indptr, bytes_of(&geometry.indptr))?;
+            let staged = self.laid.iter().filter(|field| field.0 == at.indices);
+            geometry.fits(staged.map(|field| field.1 / 4).max().unwrap_or(0))?;
             self.store.write(at.indices, bytes_of(&geometry.indices))?;
             self.store
                 .write(at.last_page_len, bytes_of(&geometry.last_page_len))?;
@@ -2431,7 +2443,6 @@ mod rung_tests {
             max_lanes: 512,
             max_tokens: 8192,
             buckets: vec![8192],
-            max_adapters: 0,
             readouts_per_lane: 1,
             lane_readouts: 0,
         };
@@ -2499,7 +2510,6 @@ mod rung_tests {
             max_lanes: 4,
             max_tokens: 4,
             buckets: vec![4],
-            max_adapters: 0,
             readouts_per_lane: 1,
             lane_readouts: 0,
         };

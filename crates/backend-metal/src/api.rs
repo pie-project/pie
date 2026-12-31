@@ -29,7 +29,7 @@ pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceBoot {
-    /// `$PIE_HOME/profiles`, where a user's device profiles live.
+    /// `<cache_dir>/profiles`, where a user's device profiles live.
     pub profiles: Option<std::path::PathBuf>,
     /// `[metal] cache`: pie's engine cache directory, where the Neural
     /// Engine's compiled programs are kept between runs. `None` (a test or
@@ -75,6 +75,7 @@ pub struct Metal {
     next_fire: u64,
     next_frame: u64,
     sink: Option<engine::CompletionSink>,
+    fault_sink: Option<engine::DeviceFaultSink>,
     pending: Option<(FrameId, Vec<PendingStep>)>,
     /// The adapter id each instance's lanes route by.
     adapters: BTreeMap<InstanceId, u32>,
@@ -152,6 +153,7 @@ impl Metal {
             next_fire: 1,
             next_frame: 1,
             sink: None,
+            fault_sink: None,
             pending: None,
             adapters: BTreeMap::new(),
             live: engine::live::Live::armed(),
@@ -296,6 +298,7 @@ fn fault(fault: Fault) -> Error {
         | Fault::AdapterWord { .. }
         | Fault::GeometryLanes { .. }
         | Fault::Untabled { .. }
+        | Fault::ReadoutRoom { .. }
         | Fault::OutputRows { .. } => Error::Invalid(fault.to_string()),
         Fault::AdapterSlots { .. } => Error::Exhausted {
             resource: "adapter slots",
@@ -374,6 +377,12 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
 /// fit narrows it to the device's room.
 const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
 
+/// The next fire tried where one of `tokens` does not fit: half of it, and
+/// [`FIRE_CEILING`]'s own before any under it.
+pub(crate) fn halved(tokens: u32) -> u32 {
+    engine::load::halved(tokens, FIRE_CEILING.tokens)
+}
+
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
     LoadBudgets {
@@ -385,18 +394,24 @@ pub(crate) fn ceiling_budgets() -> LoadBudgets {
     }
 }
 
-/// The sequence layout, resident weight bytes and streamable weight bytes; a
-/// weight `contract` computes rather than reads is resident.
+/// The sequence layout, resident weight bytes (what a load derives beside the
+/// weights it stores too) and streamable weight bytes; a weight `contract`
+/// computes rather than reads is resident. `adapter_plane` as
+/// [`crate::chunks::recipe_near`] takes it.
 pub(crate) fn load_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
     caches: bool,
     contract: Option<&checkpoint::contract::ModelContract>,
+    adapter_plane: u64,
 ) -> crate::error::Result<(crate::store::Rows, u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
-    let recipe = crate::chunks::recipe(
+    let derived = crate::weights::derived_bytes(trace);
+    let recipe = crate::chunks::recipe_near(
         trace,
         &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
+        None,
+        adapter_plane,
     )?;
     let facts = crate::store::kv::probe(trace)?;
     let rs = crate::rs::Layout::read(trace)?;
@@ -405,14 +420,29 @@ pub(crate) fn load_demand(
         let whole = planes
             .iter()
             .map(|plane| plane.next_multiple_of(crate::weights::ALIGN))
-            .sum();
+            .sum::<u64>()
+            + derived;
         return Ok((rows, whole, 0));
     }
     let (held, streamable) =
         crate::store::streamed::resident_demand(trace, &recipe, &planes, |at| {
             contract.is_some_and(|contract| !contract.reads_as_stored(&trace.params[at].name))
         });
-    Ok((rows, held, streamable))
+    Ok((rows, held + derived, streamable))
+}
+
+/// `trace` with its kernels fused as a load on this device fuses them.
+fn fused_as_loaded(
+    trace: &Trace,
+    profiles: Option<&std::path::Path>,
+) -> crate::error::Result<Trace> {
+    let device = crate::device::Context::bind()?;
+    let facts = crate::chip::measured(&device, crate::chip::perf_cores());
+    let (chip, _) = crate::chip::resolve_keyed(device.name(), &facts, profiles);
+    Ok(crate::serve::fused(
+        trace.clone(),
+        &crate::serve::kernels(&chip),
+    ))
 }
 
 /// What one sequence of `context` tokens takes of the pool.
@@ -432,7 +462,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
@@ -571,8 +600,13 @@ fn adapter_of(
                     role.bank()
                 ))
             })?;
-        built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
+        let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
+        built.extend(planes.map_err(fault)?);
     }
+    poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
+        built.iter().any(|(filled, _)| filled == bank)
+    })
+    .map_err(Error::Load)?;
     let planes: Vec<AdapterPlane<'_>> = built
         .iter()
         .map(|(bank, bytes)| AdapterPlane {
@@ -752,6 +786,11 @@ impl Engine for Metal {
             .map(crate::serve::Shell::cover_fingerprint)
     }
 
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        self.shell.as_ref()?;
+        Some(poem_compiler::kernels::loaded_consensus_digest("metal"))
+    }
+
     fn committed_covers(&self) -> &'static [&'static str] {
         crate::chip::COVERS
     }
@@ -882,22 +921,33 @@ impl Engine for Metal {
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
+        // (each pool is closed by the thread that opened it, last first:
+        // `engine::memory::Drained`)
+        #[cfg(target_vendor = "apple")]
+        engine::memory::on_drained(engine::memory::Drain {
+            // SAFETY: it takes nothing, and opens a pool of the calling thread.
+            open: || unsafe { objc2::ffi::objc_autoreleasePoolPush() },
+            // SAFETY: `pool` is what `open` gave this thread, closed once and
+            // after every pool opened past it, as `Drained` drops.
+            close: |pool| unsafe { objc2::ffi::objc_autoreleasePoolPop(pool) },
+        });
         if self.shell.is_some() {
             return Err(Error::Load(
                 "this metal engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        engine::load::refuse_packed_kv("metal", &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
-            budgets,
+            mut budgets,
             residency,
             ordinal,
             frames_in_flight,
             steps,
             contract,
         } = request;
-        let trace = poem_exec::metal::a16(trace);
+        let trace = poem_exec::leaving_out(trace, |line| tracing::warn!("{line}"));
 
         if ordinal > 0 {
             return Err(Error::unsupported("metal", "device ordinal selection"));
@@ -914,6 +964,19 @@ impl Engine for Metal {
         let contract = match contract {
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
+
+        let (rank, world) = self.tp;
+        let adapters = residency.adapters.shares(&trace, rank, world)?;
+        let plan = || {
+            experts::Plan::default()
+                .with_partition(rank, world)
+                .with_adapters(&adapters)
+                .with_brought_adapters(residency.adapters.brought)
+        };
+        let adapter_plane = match residency.adapters.brought {
+            true => crate::chunks::widest_adapter_plane(&trace),
+            false => 0,
         };
 
         let (memory, caches, one_buffer) = {
@@ -933,7 +996,9 @@ impl Engine for Metal {
         // must: the rest leaves the device under streaming, and a held set
         // seats it in the pool.
         let (rows, weights, streamable) =
-            load_demand(&trace, &budgets, caches, Some(&contract)).map_err(fault)?;
+            load_demand(&trace, &budgets, caches, Some(&contract), adapter_plane).map_err(fault)?;
+        // (theirs for the load's life, as a weight is)
+        let weights = weights + crate::weights::served_bytes(&adapters);
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // A context the model declares, none stated, is shortened to the
         // longest whose one sequence the budget holds beside the weights
@@ -987,14 +1052,12 @@ impl Engine for Metal {
         // reserves pushes the load past the device (a 12B on a 16 GB Mac),
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
-        let mut budgets = budgets;
         // A pass its program states is never cut (a guided pair at the
-        // largest picture) is one fire, and so is a picture of the one size
-        // its program reads: the top offered holds them, and narrows below
-        // as any other. A narrower fire asked is kept.
+        // largest picture, a still at its largest) is one fire, and so is a
+        // picture of the one size its program reads: the top offered holds
+        // them, and narrows below as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass =
-                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
+            let pass = (trace.whole_pictures()).max(u64::from(trace.facts.fire_rows.unwrap_or(0)));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
             // A clip whose program states no most a lane is read whole too:
             // its fire is as wide as the room leaves, to this top.
@@ -1030,33 +1093,100 @@ impl Engine for Metal {
         // The weights and one sequence alone are past the device: no narrower
         // fire helps, so none is tried.
         let narrows = fire_admission(0).is_ok();
+        // The trace as the load lays its fires, its kernels fused: what the
+        // fit prices.
+        let fired = fused_as_loaded(&trace, self.boot.profiles.as_deref()).map_err(fault)?;
+        let snapshots = crate::rs::snapshots(&trace) > 0;
+        let own_rows = |tokens: &Budget| {
+            let (rung, lanes) = (tokens.max_tokens, tokens.max_lanes);
+            u64::from(crate::serve::own_row_chunks(&rows, rung, lanes, snapshots))
+                * rows.chunk_bytes
+        };
+        // The voxel rows a load of these budgets is fitted beside `sequence`
+        // bytes of state, the bytes they take, and the room they were fitted
+        // in: at most `most` of it, `uncounted` of a buffer's laid besides.
+        let voxels_beside = |budgets: &LoadBudgets, sequence: u64, most: u64, uncounted: u64| {
+            // What a fire may lay beside the weights and one sequence:
+            // the frame caches a load fits (no stated slots) take the
+            // other half, and the span lies in one buffer.
+            let beside = accounting(weights, 0).pool.saturating_sub(sequence);
+            // (a token-id table held whole takes the pool's room too)
+            let shared = beside - streamable.min(beside / 2);
+            let room = if slots == 0 { shared / 2 } else { shared };
+            let room = room.min(most);
+            crate::voxels::fit(
+                &fired,
+                poem_compiler::Budgets {
+                    tokens: bake_budgets(budgets, &trace),
+                    patches: patch_ladder(&trace, budgets),
+                    voxels: poem_compiler::VoxelLadder::of(
+                        &trace,
+                        budgets.max_voxels,
+                        budgets.max_clips,
+                        budgets.max_lanes,
+                    ),
+                },
+                &DeviceProfile::default(),
+                room.min(one_buffer.saturating_sub(uncounted)),
+                beside / 4,
+                u64::from(frames_in_flight.max(1)),
+                MIN_FITTED_FORWARD_TOKENS,
+                own_rows,
+            )
+            .map(|(fitted, voxels)| (fitted, voxels, room))
+            .map_err(fault)
+        };
+        // What such a fit serves of each clip.
+        let clips_of = |fitted: &poem_compiler::Budgets| {
+            poem_compiler::compile_axes(&fired, fitted, &DeviceProfile::default())
+                .map(|plan| crate::voxels::seats(&fired, &plan))
+                .map_err(|why| fault(why.into()))
+        };
+        let given = budgets.max_voxels.is_none()
+            && !trace.facts.draws
+            && (trace.inputs.iter()).any(|input| poem_exec::feeds::clip_most(input).is_some());
+        // The most of each clip a program is given goes before a context its
+        // model alone declares: that is cut to the longest of a few tried that
+        // leaves them whole, or to the least one is cut to.
+        if fits && given {
+            let context = fit_context(accounting(weights, 0).pool)?.min(budgets.max_context);
+            let short = |context: u32| -> std::result::Result<bool, Error> {
+                let sequence = demand(context).map_err(fault)?;
+                let (fitted, ..) = voxels_beside(&budgets, sequence, u64::MAX, 0)?;
+                let seats = clips_of(&fitted)?;
+                Ok(!poem_exec::feeds::short_clips(&trace.facts, &trace.inputs, &seats).is_empty())
+            };
+            let served = poem_exec::feeds::context_beside(context, page_size, short)?;
+            if served < context {
+                tracing::warn!(
+                    context,
+                    served,
+                    "the context the model declares is cut for the clips its program is given"
+                );
+            }
+            budgets.max_context = served;
+            kv_pool.set(demand(served).map_err(fault)?);
+        }
         let mut shell = loop {
             let (mut prepared, patch_rows, voxels) = loop {
-                // What a fire may lay beside the weights and one sequence:
-                // the frame caches a load fits (no stated slots) take the
-                // other half, and the span lies in one buffer.
-                let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
-                let room = if slots == 0 { beside / 2 } else { beside };
-                let room = room.min(most_voxels);
-                let (mut fitted, voxels) = crate::voxels::fit(
-                    &trace,
-                    poem_compiler::Budgets {
-                        tokens: bake_budgets(&budgets, &trace),
-                        patches: patch_ladder(&trace, &budgets),
-                        voxels: poem_compiler::VoxelLadder::of(
-                            &trace,
-                            budgets.max_voxels,
-                            budgets.max_clips,
-                            budgets.max_lanes,
+                let (mut fitted, voxels, room) =
+                    voxels_beside(&budgets, kv_pool.get(), most_voxels, uncounted)?;
+                if given
+                    && let Some(why) = poem_exec::feeds::refuses_clips(
+                        &trace.facts,
+                        &trace.inputs,
+                        &clips_of(&fitted)?,
+                    )
+                {
+                    let beside = match fits {
+                        true => String::new(),
+                        false => format!(
+                            "; one sequence at the stated {}-token context goes before it",
+                            budgets.max_context
                         ),
-                    },
-                    &DeviceProfile::default(),
-                    room.min(one_buffer.saturating_sub(uncounted)),
-                    beside / 4,
-                    u64::from(frames_in_flight.max(1)),
-                    MIN_FITTED_FORWARD_TOKENS,
-                )
-                .map_err(fault)?;
+                    };
+                    return Err(fault(Fault::Residency(format!("{why}{beside}"))));
+                }
                 budgets.max_tokens = fitted.tokens.max_tokens;
                 budgets.max_lanes = fitted.tokens.max_lanes;
                 budgets.buckets.clone_from(&fitted.tokens.buckets);
@@ -1086,13 +1216,13 @@ impl Engine for Metal {
                     kv_budget: residency.device_kv_budget,
                     allowance: residency.device,
                     runahead: engine::runahead::Runahead::of(frames_in_flight),
-                    residency: experts::Plan::default().with_partition(self.tp.0, self.tp.1),
+                    residency: plan(),
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
                 };
                 let prepared = Shell::prepare(boot).map_err(fault)?;
-                let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+                let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
                 if narrower >= budgets.max_tokens
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || !narrows
@@ -1120,13 +1250,9 @@ impl Engine for Metal {
                 }
             }
 
-            prepared.set_residency(
-                experts::Plan::default()
-                    .with_weights_held(residency.weights_held)
-                    .with_partition(self.tp.0, self.tp.1),
-            );
+            prepared.set_residency(plan().with_weights_held(residency.weights_held));
             prepared.set_ane_cache(self.boot.cache.clone());
-            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            let narrower = halved(budgets.max_tokens).max(MIN_FITTED_FORWARD_TOKENS);
             match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
@@ -1152,8 +1278,10 @@ impl Engine for Metal {
                     })
                     | Fault::DoesNotFit { needed, room, .. },
                 ) if narrows && voxels > 0 && voxels <= most_voxels => {
-                    // A segment more: the span ends on a whole one.
-                    let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
+                    // Two segments more: the span and the pool each end on
+                    // a whole one.
+                    let lacked =
+                        needed.saturating_sub(room) + 2 * crate::store::pool::SEGMENT_BYTES;
                     most_voxels = voxels.saturating_sub(lacked);
                     tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
                 }
@@ -1193,35 +1321,64 @@ impl Engine for Metal {
                 }
                 Err(other) => {
                     let mut error = fault(other);
-                    // The budget its least takes: fitted voxel rows are at
-                    // their floor here, and the pool ends on whole segments.
                     if let Error::DoesNotFit {
                         needed,
                         room,
                         detail,
                     } = &mut error
-                        && let Some(budget) = residency.device.budget
                     {
-                        let least = budget
-                            + needed.saturating_sub(*room)
-                            + crate::store::pool::SEGMENT_BYTES;
-                        detail.push_str(&format!("; a budget of {least} bytes holds it"));
-                    }
-                    if let Error::DoesNotFit { detail, .. } = &mut error
-                        && memory.system_wide
-                        && memory.used > 0
-                    {
-                        let used = memory.used;
-                        let left = crate::store::accounting::capacity(
+                        let free = crate::store::accounting::capacity(
                             memory.working_set,
-                            used,
-                            residency.device.budget,
+                            memory.used,
+                            None,
                         );
-                        *detail = format!(
-                            "At startup, {used} bytes of graphics memory were in use, leaving \
-                             {left} bytes for this load. If other apps are using the GPU, try \
-                             again when they are idle. {detail}"
-                        );
+                        match residency.device.budget {
+                            // The budget its least takes: fitted voxel rows
+                            // are at their floor here, and the pool ends on
+                            // whole segments.
+                            Some(budget) if budget <= free => {
+                                let least = budget
+                                    + needed.saturating_sub(*room)
+                                    + crate::store::pool::SEGMENT_BYTES;
+                                *detail = format!(
+                                    "`[engine.memory] budget_device` holds this load to {budget} \
+                                     bytes: {detail} A budget of {least} bytes holds it, and \
+                                     {free} are free."
+                                );
+                            }
+                            _ if memory.system_wide && memory.used > 0 => {
+                                *detail = format!(
+                                    "At startup, {} bytes of graphics memory were in use, leaving \
+                                     {free} bytes for this load. If other apps are using the GPU, \
+                                     try again when they are idle. {detail}",
+                                    memory.used
+                                );
+                            }
+                            _ => {}
+                        }
+                        // Chunks widened for a program's adapters take what
+                        // smaller ones would leave: the rank that needs none.
+                        if adapter_plane > 0 {
+                            let (plain, ..) =
+                                load_demand(&trace, &budgets, caches, Some(&contract), 0)
+                                    .map_err(fault)?;
+                            let context = if fits { page_size } else { budgets.max_context };
+                            let sequence = |rows| sequence_demand(rows, page_size, context);
+                            let spared = (sequence(&rows).map_err(fault)?)
+                                .saturating_sub(sequence(&plain).map_err(fault)?);
+                            let rank = crate::chunks::rank_within(&trace, plain.chunk_bytes);
+                            if let Some(rank) = rank
+                                && rank > 0
+                                && needed.saturating_sub(*room) <= spared
+                            {
+                                *detail = format!(
+                                    "{detail} The places kept for programs' adapters widen \
+                                     every chunk to {} bytes: at a rank of at most {rank} they \
+                                     take none wider than {}, and this load fits.",
+                                    rows.chunk_bytes, plain.chunk_bytes
+                                );
+                            }
+                        }
                     }
                     return Err(error);
                 }
@@ -1359,7 +1516,10 @@ impl Engine for Metal {
             classes: shell.classes(),
             // Metal states no bound on one submission yet
             // (`crate::rates::at_load`).
-            guest_cost: engine::GuestCost::default(),
+            guest_cost: engine::GuestCost {
+                sizes_stages: true,
+                ..engine::GuestCost::default()
+            },
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
             // Each ring is laid at its own size (`capacity + 1` cells).
@@ -1462,6 +1622,9 @@ impl Engine for Metal {
         // Counted from ready on: what the load's own fires read is not.
         shell.take_weights_read();
         self.vocab = engine::ports::token_rows(shell.trace());
+        if let Some(sink) = &self.fault_sink {
+            shell.on_device_loss(sink.clone());
+        }
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -1581,6 +1744,17 @@ impl engine::Completion for Metal {
 
     fn on_complete(&mut self, sink: engine::CompletionSink) {
         self.sink = Some(sink);
+    }
+
+    fn on_device_fault(&mut self, sink: engine::DeviceFaultSink) {
+        if let Some(shell) = self.shell.as_ref() {
+            shell.on_device_loss(sink.clone());
+        }
+        self.fault_sink = Some(sink);
+    }
+
+    fn ask_device(&mut self, told: engine::DeviceAnswer) -> EngineResult<()> {
+        self.loaded_mut()?.ask_device(told).map_err(fault)
     }
 
     /// Commits the epilogues of every landed step (their sink was told from
@@ -1710,7 +1884,10 @@ impl engine::Programs for Metal {
     ) -> EngineResult<engine::GuestState> {
         self.loaded()?
             .guest_state(program, &extents(at))
-            .map_err(fault)
+            .map_err(|why| match why {
+                Fault::Ceiling { need, have, .. } => Error::step_past(need, have),
+                why => fault(why),
+            })
     }
 
     fn rebind(&mut self, rebind: engine::Rebind) -> EngineResult<()> {
@@ -2103,19 +2280,6 @@ impl Metal {
         let id = FireId(self.next_fire);
         self.next_fire = self.next_fire.wrapping_add(1);
 
-        for (index, lane) in submission.lanes.iter().enumerate() {
-            let listed = matches!(lane.readout, Readout::Rows(_));
-            let served = attached.iter().any(|a| {
-                let first = a.lane as usize;
-                let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
-                index >= first && index < first + count && !a.adapter_only
-            });
-            // Guests attach on the shard that reads out alone.
-            if listed && !served && self.reads_out {
-                return Err(Error::unsupported("metal", "row-selected readout"));
-            }
-        }
-
         let sink = self.sink.clone();
         let mut lane_adapters: Vec<Option<u32>> = vec![None; submission.lanes.len()];
         if !self.adapters.is_empty() {
@@ -2128,6 +2292,7 @@ impl Metal {
                 }
             }
         }
+        let reads_out = self.reads_out;
         let shell = self.loaded_mut()?;
         let mut words: Vec<u64> = submission.lanes.iter().map(|lane| lane.word).collect();
         for (at, slot) in lane_adapters.iter().enumerate() {
@@ -2151,6 +2316,7 @@ impl Metal {
         // pool, so the runtime states them. A device-geometry lane's list
         // table is its working set's whole mapped table, which its ports'
         // page indexes translate through.
+        let pages_kv = shell.pool_layout().list.is_some();
         let mut pages_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut record_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut run_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
@@ -2229,6 +2395,7 @@ impl Metal {
                 }
             }
         }
+        shell.forget_fire_copies();
         if !forks.is_empty() || !ring_forks.is_empty() {
             shell.copy_records(&forks, &ring_forks).map_err(fault)?;
         }
@@ -2255,12 +2422,17 @@ impl Metal {
                     group: lane.group,
                     inputs: &lane.inputs,
                     pages: pages_of[at].as_deref().unwrap_or(&[]),
-                    held: pages_of[at].is_some().then_some(lane.kv.held),
+                    // Stated with the lane's page list, or, on a load that holds no
+                    // pages, by its ledger alone.
+                    held: (pages_of[at].is_some() || !pages_kv || lane.pageless)
+                        .then_some(lane.kv.held),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,
                     mask: lane.mask.as_ref(),
                     kv_less: lane.kv_less,
+                    recordless: lane.record == engine::fire::LaneRecord::Null,
+                    pageless: lane.pageless,
                     adapter: lane_adapters[at].or(lane.adapter),
                     positions: &lane.positions,
                     readout: match &lane.readout {
@@ -2295,15 +2467,26 @@ impl Metal {
             })
             .collect::<EngineResult<Vec<_>>>()?;
 
-        let wants_host_rows = submission
-            .lanes
-            .iter()
-            .any(|lane| matches!(lane.readout, Readout::Last))
-            && attached.iter().all(|a| a.adapter_only);
+        // A lane's listed rows go to the guest attached to it, or else to the
+        // host. Guests attach on the shard that reads out alone.
+        let served = |index: usize| {
+            attached.iter().any(|a| {
+                let first = a.lane as usize;
+                let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
+                index >= first && index < first + count && !a.adapter_only
+            })
+        };
+        let lanes = || submission.lanes.iter().enumerate();
+        let listed = reads_out
+            && lanes().any(|(at, lane)| matches!(lane.readout, Readout::Rows(_)) && !served(at));
+        let wants_host_rows = listed
+            || lanes().any(|(_, lane)| matches!(lane.readout, Readout::Last))
+                && attached.iter().all(|a| a.adapter_only);
 
         let landed = {
             use engine::frame::Shell as FrameShell;
             let done = sink.map(|sink| Done { at, sink });
+            shell.set_rows_wanted(wants_host_rows);
             let prepared = FrameShell::prepare(
                 shell,
                 StepView {
@@ -2314,10 +2497,8 @@ impl Metal {
                     done,
                 },
                 None,
-            )
-            .map_err(fault)?;
-            shell.set_rows_wanted(wants_host_rows);
-            let enqueued = FrameShell::enqueue(shell, prepared);
+            );
+            let enqueued = prepared.and_then(|prepared| FrameShell::enqueue(shell, prepared));
             shell.set_rows_wanted(false);
             let enqueued = enqueued.map_err(fault)?;
             FrameShell::settle(shell, enqueued).map_err(fault)?
@@ -2641,7 +2822,6 @@ mod told {
             max_lanes: asked.max_lanes,
             max_tokens: asked.max_tokens,
             buckets: asked.buckets.clone(),
-            max_adapters: 0,
             readouts_per_lane: 1,
             lane_readouts: 0,
         };
@@ -2781,13 +2961,14 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@experts=mxfp4,layers.*.engram.table=mxfp8";
         let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
-        let (_, whole, _) = load_demand(&trace, &budgets, false, None).expect("whole demand");
-        let (_, held, streamable) = load_demand(&trace, &budgets, true, None).expect("held demand");
+        let (_, whole, _) = load_demand(&trace, &budgets, false, None, 0).expect("whole demand");
+        let (_, held, streamable) =
+            load_demand(&trace, &budgets, true, None, 0).expect("held demand");
         let recipe = crate::chunks::recipe(
             &trace,
             &poem_compiler::Budgets::of(bake_budgets(&budgets, &trace)),
@@ -2842,7 +3023,7 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@experts=mxfp4,layers.*.engram.table=mxfp8";
         let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
             .recorded(poem_ir::Platform::Metal)
@@ -2883,5 +3064,52 @@ mod held_tables {
                 two.params[p].name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod brought_adapters {
+    use super::{ceiling_budgets, load_demand, sequence_demand};
+
+    /// An 8B's `mlp.down` at rank 256: a chunk holds a program's plane of it,
+    /// a load that only serves adapters keeps the chunks of one without any,
+    /// and the rank a refusal names needs none wider.
+    #[test]
+    fn a_chunk_holds_the_widest_plane_a_program_brings() {
+        let trace = |rank: Option<u32>| {
+            let deploy = poem::star::Deploy {
+                layers: Some(2),
+                ..poem_compiler::catalog::one_rank(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)
+            };
+            let sites = rank.map(|rank| ("layers.1.mlp.down".to_string(), rank));
+            poem_compiler::catalog::target("qwen3(size=8b)", deploy)
+                .and_then(|model| {
+                    (model.adapting(sites.into_iter().collect())).recorded(poem_ir::Platform::Metal)
+                })
+                .unwrap_or_else(|why| panic!("{}", why.0))
+        };
+        let budgets = ceiling_budgets();
+        let rows = |trace: &poem_ir::Trace, plane: u64| {
+            load_demand(trace, &budgets, true, None, plane)
+                .expect("the demand")
+                .0
+        };
+        let (none, wide) = (trace(None), trace(Some(256)));
+        let plane = crate::chunks::widest_adapter_plane(&wide);
+        assert_eq!(plane, 12_288 * 256 * 2);
+        assert_eq!(crate::chunks::widest_adapter_plane(&none), 0);
+
+        let (plain, served, brought) = (rows(&none, 0), rows(&wide, 0), rows(&wide, plane));
+        assert_eq!(served.chunk_bytes, plain.chunk_bytes);
+        assert!(plain.chunk_bytes < plane && brought.chunk_bytes >= plane);
+        let page = budgets.page_size;
+        let least = |rows| sequence_demand(rows, page, page).expect("a page's sequence");
+        assert!(least(&brought) > least(&plain));
+
+        let rank = crate::chunks::rank_within(&wide, plain.chunk_bytes).expect("too wide");
+        assert!(rank > 0 && rank < 256);
+        assert!(plane / 256 * rank <= plain.chunk_bytes);
+        assert!(plane / 256 * (rank + 1) > plain.chunk_bytes);
+        assert_eq!(crate::chunks::rank_within(&wide, plane), None);
     }
 }

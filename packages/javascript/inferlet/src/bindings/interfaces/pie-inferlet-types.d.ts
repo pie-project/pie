@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/types@0.3.0 **/
+/** @module Interface pie:inferlet/types@0.7.0 **/
 export type Error = string;
 /**
  * ── Shape-typed tensor primitives, shared with the `forward` interface

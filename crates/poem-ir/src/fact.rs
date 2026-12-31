@@ -143,6 +143,11 @@ pub struct Facts {
     /// refused them.
     #[serde(default)]
     pub picture_ceilings: bool,
+    /// Its load takes rows back from every state, short convolutions' alone
+    /// too: their rows wait in a buffer until they are folded, where a load
+    /// that takes none back folds them as they run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracts: bool,
     /// The token rows of the largest still the model reads in one fire,
     /// where it states one: what a fire top holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,12 +156,138 @@ pub struct Facts {
     /// states them: a memory beside the decoder's tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fire_rows: Option<u32>,
+    /// The rows of that fire at the model's default sizes (its default picture
+    /// beside its longest text; a clip's, which a guest cuts to what a load
+    /// seats, its shortest at its default size), below [`Self::fire_rows`];
+    /// what its inputs state (0: nothing) where only its position table goes
+    /// past it, an encoder's longest document; `None` where its one size is
+    /// its default. Read through [`Self::default_pass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_rows: Option<u32>,
+    /// The rows of that fire at each length a guest may cut it to (a clip's
+    /// frames, on its program's grid), ascending, [`Self::fire_rows`] the
+    /// last; empty where no guest cuts it to a length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_rows: Vec<u32>,
+    /// What a request naming nothing but its prompt fires; `None` where the
+    /// model states no default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fire: Option<DefaultFire>,
+    /// The state the model keeps is its prompt encoders' alone, which a guest
+    /// lets go of with the pass that fills it: no lane holds any between its
+    /// fires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_state: bool,
+    /// The model draws: it publishes a latent space, a picture's, a clip's or a
+    /// sound's, or fires a default size of its own ([`Self::default_fire`]). A load seats what it holds of the clips such a model reads,
+    /// which it reads again in pieces or draws smaller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draws: bool,
+    /// Every clip the model hears is padded to the whole of one pass of its
+    /// ear: a load that seats less of it hears none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_clips: bool,
+    /// The model speaks, and hears nothing: its clips are of the sound it makes
+    /// of a text, which is spoken in as many as a load's seats ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speaks: bool,
+    /// The voxel inputs the model hears or speaks a clip by, each one's id and
+    /// its voxels a second of sound: what a load says a seat in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seconds: Vec<(u32, u32)>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,
 }
 
+/// What a still or a clip at its default size fires together
+/// ([`Facts::default_fire`]): the denoiser's lanes, a decode of the same
+/// request being one. A clip's length is the whole its release states, not
+/// the shortest a load may cut it to ([`Facts::default_rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DefaultFire {
+    /// Its lanes: two where it is guided, its prompt's beside its negative's
+    /// (which fire apart where they do not fit together), else one.
+    pub lanes: u32,
+    /// A lane's picture, in tokens.
+    pub patches: u32,
+    /// The same in voxels of the input those tokens are patches of.
+    pub voxels: u32,
+    /// A lane's text, in every stream that reads it.
+    pub text: u32,
+    /// A lane's other streams (a clip's sound).
+    pub streams: u32,
+    /// What its decode reads and makes; none where it states no latent space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode: Option<Decode>,
+}
+
+fn is_none(bytes: &u64) -> bool {
+    *bytes == 0
+}
+
+/// What the decode of a request at its default size holds beside its
+/// decoder's own state ([`DefaultFire::decode`]), one that carries state read
+/// a period of frames a pass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Decode {
+    /// A frame, in pixels.
+    pub frame: u32,
+    /// The whole latent, in bytes as a program holds it.
+    pub latent: u64,
+    /// What its widest pass is fed beside the latent (the noise it draws
+    /// from), in bytes as a program holds it.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub beside: u64,
+    /// The frames its first pass makes, and each one after (none: the first
+    /// makes them all).
+    pub frames: [u32; 2],
+}
+
+/// Its `Debug` text leaves out a `beside` of nothing, so a trace stating none
+/// reads, and is digested, as before the field was.
+impl std::fmt::Debug for Decode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Decode {
+            frame,
+            latent,
+            beside,
+            frames,
+        } = self;
+        let mut s = f.debug_struct("Decode");
+        s.field("frame", frame).field("latent", latent);
+        if *beside > 0 {
+            s.field("beside", beside);
+        }
+        s.field("frames", frames).finish()
+    }
+}
+
+impl Decode {
+    /// Whether one pass makes a clip's every frame.
+    #[must_use]
+    pub fn in_one_pass(&self) -> bool {
+        self.frames[0] > 1 && self.frames[1] == 0
+    }
+}
+
+impl DefaultFire {
+    /// The rows of one lane.
+    #[must_use]
+    pub fn lane(&self) -> u32 {
+        (self.patches.saturating_add(self.text)).saturating_add(self.streams)
+    }
+}
+
 impl Facts {
+    /// The rows of the widest pass no guest cuts at the model's default
+    /// sizes: what a fire top must hold ([`Self::default_rows`], else
+    /// [`Self::fire_rows`]); past it, `fire_rows` is held where a rung can.
+    #[must_use]
+    pub fn default_pass(&self) -> Option<u32> {
+        self.default_rows.or(self.fire_rows)
+    }
+
     /// The guard over the rows `builtin` holds for, giving it a bit if the
     /// trace has not read it yet.
     pub fn builtin(&mut self, builtin: Builtin) -> Guard {

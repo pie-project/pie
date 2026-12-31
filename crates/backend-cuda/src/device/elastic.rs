@@ -84,6 +84,13 @@ pub fn room_under(ceiling: u64, free: u64, total: u64) -> u64 {
     let in_use = crate::device::own::in_use(free, total);
     #[cfg(not(feature = "device"))]
     let in_use = total.saturating_sub(free);
+    room_past(ceiling, in_use, free, total)
+}
+
+/// What `ceiling` leaves of a card with `free` of `total` bytes free, `in_use`
+/// of them counted held, past the driver's safety floor.
+#[must_use]
+pub fn room_past(ceiling: u64, in_use: u64, free: u64, total: u64) -> u64 {
     ceiling
         .min(total)
         .saturating_sub(in_use)
@@ -841,6 +848,10 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
         #[cfg(feature = "device")]
         {
             use crate::device::dr;

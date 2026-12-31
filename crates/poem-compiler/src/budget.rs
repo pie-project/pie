@@ -3,7 +3,6 @@ pub struct Budget {
     pub max_lanes: u32,
     pub max_tokens: u32,
     pub buckets: Vec<u32>,
-    pub max_adapters: u32,
     /// The vocab-wide logit rows a lane may read out in one fire: the
     /// readout planes are carved for `max_lanes` of them, and a fire that
     /// reads more is refused. [`crate::arena::readouts_per_lane`] sizes it
@@ -199,6 +198,21 @@ pub struct Ladder<'a> {
 pub const PATCH_LATTICE_FLOOR: u32 = 64;
 
 impl Budget {
+    /// This budget for fires of at most `tokens` tokens over `lanes` lanes:
+    /// one activation rung's. A fire reads out as many rows as the whole
+    /// budget's ceiling lets it, a bucket past `tokens` counted, and never
+    /// more than its tokens.
+    #[must_use]
+    pub fn rung(&self, tokens: u32, lanes: u32) -> Budget {
+        let readouts = crate::arena::readouts_ceiling(self).min(u64::from(tokens));
+        let mut narrow = self.clone();
+        narrow.max_tokens = self.max_tokens.min(tokens);
+        narrow.max_lanes = self.max_lanes.min(lanes);
+        narrow.buckets.retain(|&rows| rows <= tokens);
+        narrow.lane_readouts = u32::try_from(readouts).unwrap_or(u32::MAX);
+        narrow
+    }
+
     #[must_use]
     pub fn ladder(&self) -> Ladder<'_> {
         Ladder {
@@ -214,7 +228,6 @@ impl Budget {
             max_lanes,
             max_tokens,
             buckets: Vec::new(),
-            max_adapters: 0,
             readouts_per_lane: crate::arena::READOUTS_PER_LANE,
             lane_readouts: 0,
         }
@@ -261,6 +274,10 @@ pub struct DeviceProfile {
     /// `fused.anchored` ops (`fuse::anchor`, `compiler.synth_anchors`).
     pub synth_anchors: bool,
 
+    /// Whether a WebGPU device binds overlapping views in one dispatch, as
+    /// every other platform's do: a browser's refuses them.
+    pub overlap: bool,
+
     pub family_us: FamilyCosts,
 
     pub exclusive: Vec<String>,
@@ -297,7 +314,6 @@ impl FamilyCosts {
             poem_ir::Operation::Sampling(_) => self.sampling,
             poem_ir::Operation::Ssm(_) => self.ssm,
             poem_ir::Operation::Conv(_) => self.conv,
-            poem_ir::Operation::Extern(_) => self.linear,
         }
     }
 }
@@ -333,6 +349,7 @@ impl Default for DeviceProfile {
             dag_streams_until: 0,
             synth_regions: false,
             synth_anchors: false,
+            overlap: false,
             family_us: FamilyCosts::default(),
             exclusive: Vec::new(),
             grouped: Vec::new(),
@@ -455,16 +472,12 @@ pub fn fit_frame_slots(
     least: u32,
     frames_in_flight: u8,
 ) -> u32 {
-    let slot: u64 = trace
-        .caches
-        .iter()
-        .filter_map(|row| match row {
-            poem_ir::CacheRow::State { slab, dtype, .. } => {
-                Some(slab.iter().product::<u64>() * crate::arena::elem_bytes(*dtype).unwrap_or(2))
-            }
-            poem_ir::CacheRow::Kv { .. } => None,
-        })
-        .sum();
+    let slot = crate::frames::record_bytes(trace, |row| match &trace.caches[row] {
+        poem_ir::CacheRow::State { slab, dtype, .. } => {
+            slab.iter().product::<u64>() * crate::arena::elem_bytes(*dtype).unwrap_or(2)
+        }
+        poem_ir::CacheRow::Kv { .. } => 0,
+    });
     let slots = u32::try_from(room / slot.max(1))
         .unwrap_or(u32::MAX)
         .max(least);

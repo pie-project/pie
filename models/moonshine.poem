@@ -14,10 +14,8 @@
 # themselves, along the stem's first axis (`grid`), through its
 # convolutions (`convs`, kernel, stride and padding over the samples), and
 # the decoder's prompt.
-#
-# Its projections are the group `proj`, its token table `table`.
 
-load("./lib/attn.poem", "attend")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -57,9 +55,9 @@ def audio_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", 1, rows = most(c.largest * RATE))
+        x = arm.input("audio", "voxel", 1, rows = most([c.largest * RATE, 1, 1]))
         x, grid = s.conv1(x, grid, s_conv1)
-        x = x.cast(dtype.f32).tanh().cast(dtype.bf16)
+        x = x.cast(dtype.f32).tanh().cast()
         x = ops.conv.group_norm(x, grid, 1, s.gn_w, s.gn_b, c.eps, False)
         x, grid = s.conv2(x, grid, s_conv2)
         x = ops.elemwise.gelu(x, False)
@@ -76,30 +74,20 @@ def encoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps, bias = False),
-        q = linear(dim, dim, group = "proj"),
-        k = linear(dim, dim, group = "proj"),
-        v = linear(dim, dim, group = "proj"),
-        out = linear(dim, dim, group = "proj"),
+        q = linear(dim, dim),
+        k = linear(dim, dim),
+        v = linear(dim, dim),
+        out = linear(dim, dim),
         ln2 = layernorm(dim, eps = c.eps, bias = False),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
-    def forward(s, y, positions, g):
+    def forward(s, y, positions):
         n = s.ln1(y)
         q, k, v = s.q(n), s.k(n), s.v(n)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        o = ops.gather.unpack_rows(o, g.perm)
+        o = ops.attention(q, k, v, hd, sm_scale, within = "stream")
         y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
 
@@ -113,12 +101,11 @@ def moonshine_encoder(c):
 
     def forward(s, arm):
         positions = arm.positions()
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("features", dtype.bf16, "row", c.d_model, rows = most(stem_rows(c.largest * RATE)))
+        y = arm.input("features", "row", c.d_model)
         for layer in s.layers:
-            y = layer(y, positions, g)
+            y = layer(y, positions)
         h = s.final_norm(y)
-        output("hidden", h)
+        output("memory", h)
         return h
 
     return module(s, forward)
@@ -129,42 +116,33 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps, bias = False),
-        self_q = linear(dim, dim, group = "proj"),
-        self_k = linear(dim, dim, group = "proj"),
-        self_v = linear(dim, dim, group = "proj"),
-        self_o = linear(dim, dim, group = "proj"),
+        self_q = linear(dim, dim),
+        self_k = linear(dim, dim),
+        self_v = linear(dim, dim),
+        self_o = linear(dim, dim),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps, bias = False),
-        cross_q = linear(dim, dim, group = "proj"),
-        cross_k = linear(dim, dim, group = "proj"),
-        cross_v = linear(dim, dim, group = "proj"),
-        cross_o = linear(dim, dim, group = "proj"),
+        cross_q = linear(dim, dim),
+        cross_k = linear(dim, dim),
+        cross_v = linear(dim, dim),
+        cross_o = linear(dim, dim),
         ln3 = layernorm(dim, eps = c.eps, bias = False),
-        fc1 = linear(dim, 2 * c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, 2 * c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
     )
 
-    def forward(s, y, dec_arm, positions, mem, dec_g, mem_g):
+    def forward(s, y, positions, mem, first, last):
+        # The memory's cross keys and values, once, at the lane's first slots.
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
+
         n1 = s.ln1(y)
         q, k, v = s.self_q(n1), s.self_k(n1), s.self_v(n1)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        so = attend(q, dec_arm, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, v)
+        so = attend_tokens(q, k, v, hd, sm_scale, first)
         y = residual_add(s.self_o(so), y)
 
-        n2 = s.ln2(y)
-        cq, ck, cv = s.cross_q(n2), s.cross_k(mem), s.cross_v(mem)
-        co = ops.attn.ragged(
-            ops.gather.pack_rows(cq, dec_g.perm),
-            ops.gather.pack_rows(ck, mem_g.perm),
-            ops.gather.pack_rows(cv, mem_g.perm),
-            dec_g.csr,
-            mem_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        co = ops.gather.unpack_rows(co, dec_g.perm)
+        co = attend_memory(s.cross_q(s.ln2(y)), k, v, hd, sm_scale, first, last)
         y = residual_add(s.cross_o(co), y)
 
         # The MLP splits fc1's output into [value, gate], the gate second.
@@ -176,7 +154,7 @@ def decoder_layer(c):
 def moonshine_decoder(c):
     dim = c.d_model
     s = struct(
-        tok_embed = embed(c.vocab, dim, group = "table"),
+        tok_embed = embed(c.vocab, dim),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         final_norm = layernorm(dim, eps = c.eps, bias = False),
     )
@@ -184,15 +162,14 @@ def moonshine_decoder(c):
     def forward(s, arm):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        mem = mem_arm.input("memory", "row", dim)
+        first, last = memory_rows(dec_arm)
         positions = dec_arm.positions()
 
         y = s.tok_embed(dec_arm.tokens())
         for layer in s.layers:
-            y = layer(y, dec_arm, positions, mem, dec_g, mem_g)
-        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+            y = layer(y, positions, mem, first, last)
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.tok_embed))
 
     return module(s, forward)
@@ -215,24 +192,20 @@ def moonshine(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def precisions(target):
-        return {"table": compute(target)}
-
     # Its release's generate, as its model card writes it:
     # `token_limit_factor = 6.5 / sampling_rate`, `max_length =
     # int(seq_lens * token_limit_factor)`, the prompt counted.
     a_second = 6.5
 
-    # The context it serves: the encoder's rows (the memory, the stem's of
-    # its longest clip) and the decoder's tokens (its prompt and the
-    # transcript its release caps, then the stop) each fill a set of their
-    # own, and the context holds the larger, 2665 tokens. Its config's
+    # The context it serves: a lane holds the encoder's rows (the memory,
+    # the stem's of its longest clip) and then the decoder's tokens (its
+    # prompt and the transcript its release caps, then the stop). Its config's
     # `max_position_embeddings` (194) reads as a context, and is none: it
     # holds not even a 6 s clip's memory, and the decoder's positions are
     # rotary, which Transformers computes for any length (its `generate`
     # only warns past 194; the release writes 405 tokens of a 62 s clip).
     meta = {
-        "context": max(stem_rows(c.largest * RATE), int(c.largest * a_second) + 1),
+        "context": stem_rows(c.largest * RATE) + int(c.largest * a_second) + 1,
         "audio": {
             "rate": RATE,
             "features": "samples",
@@ -248,7 +221,7 @@ def moonshine(c):
             "default_language": "en",
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -292,7 +265,7 @@ SIZES = {
 
 def config(size = "tiny", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Moonshine", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 

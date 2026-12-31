@@ -45,7 +45,6 @@ pub type Pixels = (Vec<f32>, Vec<[u32; 3]>);
 struct VoxelSeat {
     /// Each voxel input, by id: staged at its own width and element.
     inputs: Vec<Seat>,
-    token_patch: Option<[u32; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,16 +60,19 @@ pub struct Dit {
     feeds: Feeds,
     voxel: Option<VoxelSeat>,
     pixels: Vec<PixelsExport>,
-    /// The token patch each class reads its cells by, and its first read of
+    /// The token patch each class cuts its clips and reads its cells by, and its first read of
     /// a clip's own grid or rows (`poem_exec::feeds`), where it has one.
     token_patches: Vec<Option<[u32; 3]>>,
     clip_reads: Vec<Option<u32>>,
+    /// The classes that keep a convolution's frames in a lane's record.
+    frame_caches: ClassSet,
 }
 
 /// One lane's feeds, as the fire hands them to [`Dit::stage`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Feed<'a> {
-    pub slot: u32,
+    /// The lane's slot of each record piece (`crate::store::Pools::records`).
+    pub slots: &'a [u32],
     pub group: Option<u32>,
     pub inputs: &'a [InputCell<'a>],
     pub clips: Option<Clips<'a>>,
@@ -102,9 +104,15 @@ pub struct PixelsSeat {
 #[derive(Debug, Default)]
 pub struct Staged {
     pub bindings: DitBindings,
-    pub clip_slots: Option<Tensor>,
+    /// The fire's clips' boxes, as its grid states them.
+    pub clip_boxes: Vec<i32>,
+    /// Each record piece's table of the clips' slots.
+    pub clip_slots: Vec<Tensor>,
     pub lands: Vec<Land>,
     pub pixels: Option<PixelsSeat>,
+    /// Where a lane states a mask over its group, the lane that asks for the
+    /// most of the fire's, the bytes of its own group's, and of them all.
+    pub masked: Option<(u32, u64, u64)>,
     /// What of this staging the program text depends on.
     pub key: String,
 }
@@ -172,6 +180,15 @@ impl Dit {
             feeds: Feeds::of(trace, compiled),
             token_patches: poem_exec::feeds::token_patches(trace, &compiled.classes),
             clip_reads: poem_exec::feeds::clip_reads(trace, &compiled.classes),
+            frame_caches: poem_exec::feeds::classes_running(trace, compiled, |op| {
+                matches!(
+                    op,
+                    poem_ir::Operation::Conv(
+                        poem_ir::Conv::Conv3d { cache: Some(_), .. }
+                            | poem_ir::Conv::CacheStore { .. }
+                    )
+                )
+            }),
             ..Dit::default()
         };
         if let Some(value) = dit.feeds.unlanded.first() {
@@ -183,32 +200,13 @@ impl Dit {
             )));
         }
         let inputs = poem_exec::feeds::voxel_inputs(trace);
-        let mut voxel = (!inputs.is_empty()).then_some(VoxelSeat {
-            inputs,
-            token_patch: None,
+        let grids = trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
+            )
         });
-        let mut grid = false;
-        for decl in &trace.values {
-            match decl.def {
-                Def::Input(RuntimeInput::TokenGrid { p }) => {
-                    voxel
-                        .get_or_insert_with(|| VoxelSeat {
-                            inputs: Vec::new(),
-                            token_patch: None,
-                        })
-                        .token_patch = Some(p);
-                }
-                Def::Input(RuntimeInput::Grid) => grid = true,
-                _ => {}
-            }
-        }
-        if grid && voxel.is_none() {
-            voxel = Some(VoxelSeat {
-                inputs: Vec::new(),
-                token_patch: None,
-            });
-        }
-        dit.voxel = voxel;
+        dit.voxel = (grids || !inputs.is_empty()).then_some(VoxelSeat { inputs });
 
         dit.pixels = trace
             .outputs
@@ -275,6 +273,7 @@ impl Dit {
         if composition.voxel_rows() > 0 {
             let (tables, pixels) = self.stage_voxels(composition, feeds)?;
             staged.bindings.grid = Some(inputs.i32s(handles, &tables.grid, 4));
+            staged.clip_boxes = tables.grid;
             if !tables.token_grid.is_empty() {
                 staged.bindings.token_grid = Some(inputs.i32s(handles, &tables.token_grid, 4));
             }
@@ -296,7 +295,9 @@ impl Dit {
                 staged.bindings.voxels.push((fed.id, tensor));
             }
             key.push(';');
-            staged.clip_slots = Some(inputs.i32s(handles, &tables.slots, 1));
+            staged.clip_slots = (tables.slots.iter())
+                .map(|slots| inputs.i32s(handles, slots, 1))
+                .collect();
             staged.pixels = pixels;
         } else {
             for (at, feed) in feeds.iter().enumerate() {
@@ -432,6 +433,11 @@ impl Dit {
         }
 
         // ---- attention-group packings
+        (self.feeds)
+            .check_group_masks(lanes, |lane| {
+                (feeds.get(lane as usize)).is_some_and(|feed| feed.mask.is_some())
+            })
+            .map_err(poem_exec::Error::Fire)?;
         if !self.feeds.selections.is_empty() {
             let facts: Vec<LaneFacts> = (0..lanes
                 .iter()
@@ -482,7 +488,17 @@ impl Dit {
                 packings.push(packed);
             }
             key.push_str(&format!("pk{};", self.feeds.selections.len()));
-            for (q, kv, mask) in self.group_masks_of(lanes, &groups, &packings, feeds)? {
+            let masks = self.group_masks_of(lanes, &groups, &packings, feeds)?;
+            let states =
+                |row: &LaneRow| (feeds.get(row.source as usize)).is_some_and(|f| f.mask.is_some());
+            let bits = masks.iter().map(|(_, _, mask)| mask);
+            let bytes = bits.clone().map(|mask| mask.bits.len() as u64).sum();
+            staged.masked = poem_exec::fire::widest_masked(lanes, &groups, bits.clone(), states)
+                .map(|lane| {
+                    let own = poem_exec::fire::masked_bytes(lanes, &groups, bits, lane);
+                    (lane, own, bytes)
+                });
+            for (q, kv, mask) in masks {
                 let len = u32::try_from(mask.bits.len().max(1)).unwrap_or(u32::MAX);
                 // A byte offset a segment, as the packings' tables are laid: the
                 // padding lanes' segments are empty, from the mask's end.
@@ -499,14 +515,6 @@ impl Dit {
                     indptr: inputs.i32s(handles, &mask_indptr, 1),
                 });
             }
-        } else if feeds.iter().any(|feed| feed.mask.is_some()) {
-            return Err(Fault::Program {
-                at: "serve::mask",
-                why: "a kv-less lane states an attention mask and this model packs no \
-                      attention group; the mask applies to group-packed `attention.ragged` \
-                      only"
-                    .to_string(),
-            });
         }
 
         staged.key = key;
@@ -542,7 +550,6 @@ impl Dit {
         if stated.iter().all(Option::is_none) {
             return Ok(Vec::new());
         }
-        let patch = self.voxel.as_ref().and_then(|seat| seat.token_patch);
         // A guest row a lane the fire seats, its padding lanes too: a group's
         // mask walks every lane of it (`group_mask`), not only the fed ones.
         let seats = (lanes.iter())
@@ -555,9 +562,12 @@ impl Dit {
             let Some(guest) = guests.get_mut(row.source as usize) else {
                 continue;
             };
+            // A lane outside the token grid reads its rows as they are.
+            let patch = self.token_patches[row.class as usize];
             let clips = feeds
                 .get(row.source as usize)
                 .and_then(|feed| feed.clips)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.clips);
             *guest =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(poem_exec::Error::Fire)?;
@@ -649,12 +659,14 @@ impl Dit {
             ));
         }
         let mut grid = vec![0i32; clips_total * 4];
-        let mut token_grid = if seat.token_patch.is_some() {
+        let mut token_grid = if self.token_patches.iter().any(Option::is_some) {
             vec![0i32; clips_total * 4]
         } else {
             Vec::new()
         };
-        let mut slots = vec![0i32; clips_total];
+        // A padding clip's slot is none: it holds no voxel.
+        let pieces = feeds.iter().map(|f| f.slots.len()).max().unwrap_or(0);
+        let mut slots = vec![vec![-1i32; clips_total]; pieces];
         for row in lanes {
             let Some(feed) = feeds.get(row.source as usize) else {
                 continue;
@@ -668,6 +680,14 @@ impl Dit {
                     row.source
                 )));
             }
+            if shot.clips.len() > 1 && self.frame_caches.contains(row.class as usize) {
+                return Err(program(format!(
+                    "lane {} carries {} clips, and its record keeps one clip's frames for its \
+                     convolutions' next fire: a streamed clip takes a lane of its own",
+                    row.source,
+                    shot.clips.len()
+                )));
+            }
             if feed.shots.iter().any(|other| other.clips != shot.clips) {
                 return Err(program(format!(
                     "lane {}: its records lay other clips",
@@ -676,9 +696,12 @@ impl Dit {
             }
             let mut voxel_row = i64::from(row.voxel_offset);
             let mut token_row = i64::from(row.row_offset);
+            let patch = self.token_patches[row.class as usize];
             for (c, [t, h, w]) in shot.clips.iter().enumerate() {
                 let clip = row.clip_offset as usize + c;
-                slots[clip] = feed.slot as i32;
+                for (table, &slot) in slots.iter_mut().zip(feed.slots) {
+                    table[clip] = slot as i32;
+                }
                 grid[clip * 4..clip * 4 + 4].copy_from_slice(&[
                     *t as i32,
                     *h as i32,
@@ -686,10 +709,10 @@ impl Dit {
                     voxel_row as i32,
                 ]);
                 voxel_row += i64::from(*t) * i64::from(*h) * i64::from(*w);
-                if let Some(p) = seat.token_patch {
+                if let Some(p) = patch {
                     if p.contains(&0) || t % p[0] != 0 || h % p[1] != 0 || w % p[2] != 0 {
                         return Err(program(format!(
-                            "lane {}: a clip's box {:?} does not divide by the plan's token \
+                            "lane {}: a clip's box {:?} does not divide by its class's token \
                              patch {p:?}",
                             row.source,
                             [t, h, w]
@@ -705,11 +728,7 @@ impl Dit {
                     token_row += i64::from(tt) * i64::from(th) * i64::from(tw);
                 }
             }
-            // A lane whose class reads no token grid is one row (a VAE's).
-            if seat.token_patch.is_some()
-                && row.rows != 1
-                && token_row > i64::from(row.row_offset) + i64::from(row.rows)
-            {
+            if token_row > i64::from(row.row_offset) + i64::from(row.rows) {
                 return Err(program(format!(
                     "lane {}: its {} token rows are fewer than its clips' patches",
                     row.source, row.rows
@@ -779,7 +798,7 @@ struct VoxelTables {
     token_grid: Vec<i32>,
     /// Each voxel input the fire is fed, in the order first laid.
     fed: Vec<FedVoxels>,
-    slots: Vec<i32>,
+    slots: Vec<Vec<i32>>,
 }
 
 pub fn land(
@@ -860,4 +879,64 @@ pub fn pixels_of(
         out[lane] = (values, boxes);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::{ForwardHybrid, Input, Platform, StateRows};
+    use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+    use poem_exec::fire::{Lane, compose_axes};
+
+    use super::*;
+
+    struct Plane;
+
+    impl ForwardHybrid for Plane {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let grid = inputs.grid();
+            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Voxel, 2, None);
+            poem::output("x", &x, Some(&grid));
+        }
+    }
+
+    /// Caches of two sizes lie in two pieces of a lane's record: each piece's
+    /// table names every clip's slot of that piece, a lane's clips the lane's.
+    #[test]
+    fn each_record_piece_names_the_clips_slots_of_its_own() {
+        let trace = poem::trace_hybrid("a plane", &Plane, Platform::Xla);
+        let budgets = Budgets::of(Budget::new(4, 16)).with_voxels(VoxelLadder::new(64, 4));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let dit = Dit::of(&trace, &compiled).unwrap();
+        let lanes = [Lane::with_clips(0, 1, 2, 12), Lane::with_clips(0, 1, 1, 4)];
+        let fire = compose_axes(&compiled, &budgets, &lanes).unwrap();
+        let payload = [0u8; 12 * 4];
+        let boxes: [&[[u32; 3]]; 2] = [&[[2, 2, 2], [1, 2, 2]], &[[4, 1, 1]]];
+        let shots = [0usize, 1].map(|lane| Clips {
+            lane: lane as u32,
+            clips: boxes[lane],
+            payload: &payload[..if lane == 0 { 48 } else { 16 }],
+            input: 0,
+        });
+        let feeds = [0usize, 1].map(|lane| Feed {
+            slots: [&[5, 70], &[6, 80]][lane],
+            clips: Some(shots[lane]),
+            shots: std::slice::from_ref(&shots[lane]),
+            ..Feed::default()
+        });
+        let (tables, _) = dit.stage_voxels(&fire, &feeds).unwrap();
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for row in fire.lanes() {
+            let at = row.clip_offset as usize..(row.clip_offset + row.clips) as usize;
+            first.push((row.source, tables.slots[0][at.clone()].to_vec()));
+            second.push((row.source, tables.slots[1][at].to_vec()));
+        }
+        first.sort_unstable();
+        second.sort_unstable();
+        assert_eq!(first, [(0, vec![5, 5]), (1, vec![6])]);
+        assert_eq!(second, [(0, vec![70, 70]), (1, vec![80])]);
+    }
 }

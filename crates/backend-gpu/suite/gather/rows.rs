@@ -147,9 +147,9 @@ fn the_row_movers_answer_the_reference() {
             g.run(|c| {
                 backend_gpu::kernels_slang::gather::rows::pool_rows(
                     c,
-                    t(sb, 8, W, Dtype::Bf16),
+                    t(sb, 8, W, Dtype::Bf16).into(),
                     2,
-                    t(o[0].0, 2, W, Dtype::Bf16),
+                    t(o[0].0, 2, W, Dtype::Bf16).into(),
                 )
             })
         },
@@ -344,4 +344,77 @@ fn a_copy_lands_its_run_at_its_offsets_and_no_further() {
         }
         Ok(())
     });
+}
+
+/// Rows of an odd count of bf16 values start or end mid-word: each named row
+/// is gathered value for value, and the value past an odd output's last kept.
+#[test]
+fn rows_of_an_odd_width_are_gathered() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    for width in [1usize, 3, 257] {
+        let (x, held) = gpu.up(&noise(31, (7 * width).next_multiple_of(2)));
+        let pick = [4i32, 0, 6];
+        let index = gpu.up_i32(&pick);
+        let (y, was) = gpu.up(&noise(32, 3 * width + 1));
+        let t = |b, rows: u32| Tensor::new(b, rows, width as u32, Dtype::Bf16);
+        let it = Tensor::new(index, 3, 1, Dtype::I32);
+        gpu.run(|c| backend_gpu::kernels_slang::gather::rows::gather_rows(c, t(x, 7), it, t(y, 3)));
+        let mut want: Vec<f32> = (pick.iter())
+            .flat_map(|&r| held[r as usize * width..][..width].to_vec())
+            .collect();
+        want.push(was[3 * width]);
+        assert_eq!(gpu.down(y, 3 * width + 1), want, "rows of {width}");
+    }
+}
+
+/// Runs of rows of an odd count of 16-bit values, two of them ending and
+/// starting in one word: each lands its values and keeps its neighbours'.
+#[test]
+fn runs_that_end_inside_a_word_land_their_values_alone() {
+    use backend_gpu::kernels_slang::gather::rows::{CopyRun, Laid, Space, copy_runs};
+    use backend_gpu::kernels_slang::{ABSENT, Segments};
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HALVES: usize = 4096;
+    let (arena, from) = gpu.up(&noise(61, HALVES));
+    let (pool, mut into) = gpu.up(&noise(62, HALVES));
+    let whole = |buf| Tensor::new(buf, HALVES as u32 / 2, 1, Dtype::U32);
+    let runs: Vec<CopyRun> = [
+        (9, 27, 27),
+        (100, 54, 9),
+        (201, 63, 1),
+        (300, 64, 1),
+        (401, 101, 2050),
+        (0, 3000, 18),
+        (7, 3019, 0),
+    ]
+    .map(|(at, to, halves)| CopyRun {
+        from: (Space::ArenaA, at),
+        to: (Space::Segment(0), to),
+        halves,
+    })
+    .to_vec();
+    for run in &runs {
+        let (at, to, halves) = (run.from.1 as usize, run.to.1 as usize, run.halves as usize);
+        into[to..][..halves].copy_from_slice(&from[at..][..halves]);
+    }
+    let none = Tensor::new(ABSENT, 1, 1, Dtype::U32);
+    let segments = Segments::one(pool, HALVES as u32 / 2);
+    gpu.run(|c| {
+        copy_runs(
+            c,
+            whole(arena),
+            none,
+            segments,
+            &runs,
+            Laid::Most(runs.len()),
+            true,
+        )
+    });
+    assert_eq!(gpu.down(pool, HALVES), into);
 }

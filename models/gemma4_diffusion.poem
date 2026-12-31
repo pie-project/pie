@@ -1,43 +1,43 @@
-# DiffusionGemma: `def model(size, layers, experts, kv_dtype)` is the
+# DiffusionGemma: `def model(size, layers, experts, vision, kv_dtype)` is the
 # program its arguments name, `diffusion_gemma(c)` the model of dimensions
 # `c`. Gemma 4 26B-A4B's trunk as a
 # block-diffusion text model: one switch `mode`, `encode` (causal, the
 # prompt's rows) or `denoise` (bidirectional, a canvas's rows, each embedding
 # mixed with a self-conditioning signal: the soft embedding of the previous
 # step's distribution, which the guest hands in as `self_cond_ids` and
-# `self_cond_weights`, through a GeGLU and a norm). The model states no
-# schedule: how many steps, at what temperature, is the guest's.
+# `self_cond_weights`, through a GeGLU and a norm). Its meta's `canvas` is how
+# its release denoises: the rows of a block, the most steps, the temperature
+# they fall by and when a canvas is done. Its picture
+# tower, Gemma 4's (`./lib/gemma_towers.poem`), is the part `vision`: a
+# picture stands in the prompt, which `encode` reads.
 #
-# Its weights state no dtype: the deployment's precisions hold them, by group:
-# `proj` (attention and the dense MLP), `experts` and `router` (routed),
-# `selfcond` (the self-conditioning MLP), `table` (the embedding, at the
-# compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.poem`
-# reads a release onto it.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. `importers/gemma4_diffusion.poem` reads a release onto it.
 
-load("./lib/attn.poem", "logit_softcap", _attend = "attend")
+load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/gemma_towers.poem", "PICTURE", "image", "vision_tower")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
-load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
+load("./gemma4.poem", GEMMA4 = "SIZES")
 
 def self_conditioning(c):
     """Block-diffusion self-conditioning signal mixed into denoised embeddings."""
     root = f32(sqrt(c.hidden))
     s = struct(
         pre_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, group = "selfcond"),
+        mlp = geglu(c.hidden, c.inter),
     )
 
     def forward(s, y, embed, inputs, denoise):
         den, enc = y.on(denoise), y.on(~denoise)
         input_den = inputs.on(denoise)
         soft = ops.gather.embed_weighted(
-            input_den.input("self_cond_ids", dtype.i32, "row", c.self_cond_taps),
-            input_den.input("self_cond_weights", dtype.f32, "row", c.self_cond_taps),
+            input_den.input("self_cond_ids", "row", c.self_cond_taps, dtype.i32),
+            input_den.input("self_cond_weights", "row", c.self_cond_taps, dtype.f32),
             embed,
             c.vocab,
         ) * root
@@ -57,37 +57,35 @@ def attention(c, is_global, kv):
     q_w = c.q_heads * head_dim
     kv_w = kv_heads * head_dim
     s = struct(
-        q = linear(c.hidden, q_w, group = "proj"),
-        k = linear(c.hidden, kv_w, group = "proj"),
-        v = linear(c.hidden, kv_w, group = "proj"),
-        o = linear(q_w, c.hidden, group = "proj"),
+        q = linear(c.hidden, q_w),
+        k = linear(c.hidden, kv_w),
+        v = linear(c.hidden, kv_w),
+        o = linear(q_w, c.hidden),
         q_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         k_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         kv = kv,
     )
 
     def forward(s, x, inputs, positions, causal):
-        pages = inputs.kv(s.kv)
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
         q, k, v = s.q(x), s.k(x), s.v(x)
         v = rmsnorm_no_scale(v, head_dim, c.norm_eps)
         q = s.q_norm(q)
         k = s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k)
-        ops.attn.kv_append(k, v, pages, write_page, write_offset)
-        a = _attend(
+        k, v = s.kv.append(k, v)
+        a = attend(
             q,
-            inputs,
-            s.kv,
-            c.q_heads,
-            kv_heads,
+            k,
+            v,
             head_dim,
             c.sm_scale,
             window = win,
             causal = causal,
             mask = True,
             scores = is_global,
+            # On every layer, where Gemma 4's own global layers read a
+            # picture's rows causally.
+            pictures = getattr(c, "vision", None) != None,
         )
         return s.o(a)
 
@@ -98,14 +96,14 @@ def moe(c, experts):
     mi = c.moe_inter
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        router = linear(c.hidden, experts, group = "router"),
+        router = linear(c.hidden, experts),
         per_expert_scale = weight([experts]),
         pre_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_1 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
-        gate = expert_bank(experts, mi, c.hidden, group = "experts"),
-        up = expert_bank(experts, mi, c.hidden, group = "experts"),
-        down = expert_bank(experts, c.hidden, mi, group = "experts"),
+        gate = expert_bank(experts, mi, c.hidden),
+        up = expert_bank(experts, mi, c.hidden),
+        down = expert_bank(experts, c.hidden, mi),
     )
 
     def forward(s, y, dense_out):
@@ -131,22 +129,21 @@ def moe(c, experts):
     return module(s, forward)
 
 def decoder_layer(c, is_global, experts, kv):
-    """DiffusionGemma MoE decoder layer with pre/post norms, LoRA, and layer scalar."""
+    """DiffusionGemma MoE decoder layer with pre/post norms and layer scalar."""
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, group = "proj"),
+        mlp = geglu(c.hidden, c.inter),
         moe = moe(c, experts),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, causal):
         normed = s.attn_norm(y)
-        o = s.lora(normed, s.attn(normed, inputs, positions, causal))
+        o = s.attn(normed, inputs, positions, causal)
         y = residual_add(s.post_attn_norm(o), y)
         f = s.mlp(s.pre_ffw_norm(y))
         f = s.moe(y, f)
@@ -166,8 +163,10 @@ def diffusion_gemma(c):
             return state([tokens, 2, c.global_kv_heads, c.global_head_dim], kv)
         return state([tokens, 2, c.kv_heads, c.head_dim], kv)
 
+    t = getattr(c, "vision", None)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
+        tower = vision_tower(t, c.hidden) if t != None else None,
         self_cond = self_conditioning(c),
         layers = [
             decoder_layer(c, full_at(l), c.experts, kv_state(full_at(l)))
@@ -184,27 +183,33 @@ def diffusion_gemma(c):
         positions = inputs.positions()
 
         y = s.embed(inputs.tokens()) * root
+        if s.tower != None:
+            y = y.on(fact.media).place(s.tower(inputs)).everywhere()
         y = s.self_cond(y, s.embed, inputs, denoise)
 
         for layer in s.layers:
             y = layer(y, inputs, positions, causal)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)
-
-    # Imported to `target`: the embedding at the compute dtype, the router
-    # 8-bit under 4-bit codes.
-    def precisions(target):
-        return {
-            "table": compute(target),
-            "router": dtype.u8g64 if target == dtype.u4g64 else target,
-        }
 
     return program(
         s,
         forward,
-        precisions = precisions,
+        parts = {"vision": "tower"} if t != None else {},
+        media = {"vision": image(t)} if t != None else {},
+        meta = published(c, {"canvas": CANVAS} | ({"picture": PICTURE} if t != None else {})),
     )
+
+# What the release denoises a block by (`canvas_length` of its `config.json`,
+# the rest of its `generation_config.json`).
+CANVAS = {
+    "rows": 256,
+    "steps": 48,
+    "temperature": [0.8, 0.4],
+    "entropy_bound": 0.1,
+    "confidence": 0.005,
+}
 
 SIZES = {
     # Gemma 4 26B-A4B as a block-diffusion text model, self-conditioned
@@ -231,19 +236,25 @@ SIZES = {
         top_k = 8,
         moe_inter = 704,
         self_cond_taps = 64,
+        # Gemma 4 26B-A4B's tower.
+        vision = GEMMA4["26b_a4b"].vision,
     ),
 }
 
-def config(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
+def config(size = "26b_a4b", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    return sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    # Its template is Gemma 4's that closes no empty thought for the model:
+    # a canvas opens on the one it writes itself.
+    c = sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "gemma4_e", context = 262144, **stated)
+    return c if vision else amended(c, vision = None)
 
-def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
+def model(size = "26b_a4b", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """DiffusionGemma of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
-    its checkpoint's first), its kv rows at the dtype `kv_dtype` names
+    its checkpoint's first), with its picture tower unless `vision` is
+    false, its kv rows at the dtype `kv_dtype` names
     (`"e4m3"`), the deployment's where none."""
-    return diffusion_gemma(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))
+    return diffusion_gemma(config(size = size, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))

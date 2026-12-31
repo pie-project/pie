@@ -21,7 +21,7 @@ pub mod sampling;
 pub use crate::demux::{
     Calls, Event, Held, Named, Read, Unnamed, held_whole, past_thinking, reasons_first,
 };
-use crate::error::reply;
+use crate::error::{reply, reply_with};
 use crate::models;
 use crate::prompt::Prompt;
 use crate::{
@@ -47,13 +47,16 @@ pub struct Call {
     pub req: ChatRequest,
     /// The response's id: this instance's.
     pub short_id: String,
+    /// The model it is answered under ([`models::serve`]).
+    pub model: String,
 }
 
 /// The route's request read (its pictures read where `pictured`), and the
 /// model `load` makes of the route's `args` (all but the `model` the list
 /// names) at the request's arrival time;
 /// or the response that already answers it: the model list a
-/// `GET /v1/models` asks for, the request's mistake in its protocol's
+/// `GET /v1/models` asks for, whether the model is served at all, which an
+/// `OPTIONS` asks (the server asks it once, as it starts), the request's mistake in its protocol's
 /// shape, or `load`'s refusal (the server's setup, which no request
 /// changes) as a 501 in that shape, its reason the client's to read
 /// ([`ChatProtocol::unservable`]).
@@ -64,9 +67,19 @@ pub async fn open<M>(
     load: impl FnOnce(&Value, u64) -> Result<M, String>,
 ) -> Result<(Call, M), Response> {
     let incoming = Incoming::of(req).await?;
+    let (family, beside) =
+        route(args).map_err(|why| Response::from(ApiError::openai_unservable(why)))?;
     if models::asked(&incoming) {
         let id = models::id(args, &inferlet::model::name());
-        return Err(reply(&models::list(&id, incoming.time).to_string()));
+        return Err(reply(
+            &models::list(&id, &inferlet::model::adapters(), incoming.time).to_string(),
+        ));
+    }
+    if incoming.asks_options() {
+        return Err(load(&family, incoming.time).map_or_else(
+            |why| ApiError::openai_unservable(why).into(),
+            |_| crate::served(),
+        ));
     }
     let parse = if pictured {
         parse_chat_pictured
@@ -74,20 +87,17 @@ pub async fn open<M>(
         parse_chat
     };
     let (protocol, mut req) = parse(&incoming)?;
+    let served = models::serve(protocol.asked(&incoming), args)
+        .map_err(|why| Response::from(protocol.not_found(why)))?;
     inferlet::meta::meta_value()
         .and_then(|meta| req.sampling.or_release(&meta))
         .map_err(|why| Response::from(protocol.server(why)))?;
+    req.sampling.speculative_beside = beside;
     let short_id = inferlet::runtime::instance_id()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(12)
         .collect();
-    // The deployment's model: its config, never the request. The route's
-    // `model` is the id the list gives, no family's to read.
-    let mut family = args.clone();
-    if let Some(table) = family.as_object_mut() {
-        table.remove("model");
-    }
     let model =
         load(&family, incoming.time).map_err(|why| Response::from(protocol.unservable(why)))?;
     let call = Call {
@@ -95,8 +105,34 @@ pub async fn open<M>(
         protocol,
         req,
         short_id,
+        model: served,
     };
     Ok((call, model))
+}
+
+/// The deployment's model: its config, never the request, without what every
+/// chat route may state and no family reads: `model`, the id the list gives,
+/// and `speculative = "always"`, whether a chat that asks for it drafts by the
+/// model's own head beside other requests too.
+///
+/// # Errors
+///
+/// `speculative` is something else.
+fn route(args: &Value) -> Result<(Value, bool), String> {
+    let mut family = args.clone();
+    let mut beside = None;
+    if let Some(table) = family.as_object_mut() {
+        table.remove("model");
+        beside = table.remove("speculative");
+    }
+    match beside {
+        None => Ok((family, false)),
+        Some(Value::String(when)) if when == "always" => Ok((family, true)),
+        Some(other) => Err(format!(
+            "a route's `speculative` is \"always\", where a chat that asks to be drafted is \
+             beside other requests too, not {other}"
+        )),
+    }
 }
 
 /// `call` served: its pictures and clips given by URL fetched, each choice opened by
@@ -114,6 +150,7 @@ pub async fn serve<R: Read>(
         protocol,
         mut req,
         short_id,
+        model,
     } = call;
     if let Err(why) = crate::fetch::media(&mut req).await {
         return protocol.invalid(why).into();
@@ -126,16 +163,45 @@ pub async fn serve<R: Read>(
             Err(why) => return protocol.server(why).into(),
         }
     }
+    // Each video is read once, ahead of every choice.
+    let mut headers = Vec::new();
+    if req.messages.iter().any(|m| !m.videos.is_empty()) {
+        let seen = match crate::clips::Eye::of_model() {
+            Ok(Ok(eye)) => crate::clips::seen(&mut req.messages, &eye),
+            Ok(Err(why)) => Err(why),
+            Err(why) => return protocol.server(why).into(),
+        };
+        match seen {
+            Ok(unheard) if unheard => {
+                req.options.unheard = true;
+                headers.push((crate::clips::SOUND.to_string(), "unheard".to_string()));
+            }
+            Ok(_) => {}
+            Err(why) => return protocol.invalid(why).into(),
+        }
+    }
+    let shared = crate::vision::Vision::of_model().map(|vision| {
+        let vision = vision.filter(|vision| vision.budget.is_some());
+        vision.map_or(Ok(()), |vision| vision.share(&mut req.messages))
+    });
+    match shared {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => return protocol.invalid(why).into(),
+        Err(why) => return protocol.server(why).into(),
+    }
     let mut host = Host {
         short_id,
         created: incoming.time,
-        model: inferlet::model::name(),
+        model,
         prefix_tokens: 0,
     };
     // Each choice's prompt is the request's: what stands ahead of a
     // completion's text is the same in every one.
     let prefix = std::cell::Cell::new(0);
-    let out = RefCell::new(Out::default());
+    let out = RefCell::new(Out {
+        headers: headers.clone(),
+        ..Out::default()
+    });
     let outcomes = join_all((0..req.options.n).map(|index| {
         let choice = req.choice_request(index);
         let (protocol, host, open, out, prefix) = (&protocol, &host, &open, &out, &prefix);
@@ -166,7 +232,7 @@ pub async fn serve<R: Read>(
             out.send(sse_done(&protocol, &req, &host, &outcomes));
             out.finish()
         }
-        Ok(outcomes) => reply(&emit_json(&protocol, &req, &host, &outcomes)),
+        Ok(outcomes) => reply_with(&emit_json(&protocol, &req, &host, &outcomes), &headers),
     }
 }
 
@@ -214,6 +280,8 @@ pub fn whole_frames(
 /// A reply's stream: opened at its first frame.
 #[derive(Default)]
 struct Out {
+    /// Among its headers.
+    headers: Vec<(String, String)>,
     stream: Option<SseStream>,
     /// The host refused to open it.
     refused: Option<Response>,
@@ -225,7 +293,7 @@ impl Out {
             return;
         }
         if self.stream.is_none() {
-            match Response::sse() {
+            match Response::sse_with(&self.headers) {
                 Ok(stream) => self.stream = Some(stream),
                 Err(refused) => {
                     self.refused = Some(refused);
@@ -420,6 +488,26 @@ impl<R: Read> Output<R> {
     }
 }
 
+/// Refuses what a model that writes a block of tokens at once has no step
+/// for: a choice token by token, or a score of one.
+fn written_whole(req: &ChatRequest, guided: bool) -> Result<(), String> {
+    let s = &req.sampling;
+    let asked = [
+        ("a response held to a grammar or a forced call", guided),
+        ("penalties", sampling(s).penalized()),
+        (
+            "log probabilities",
+            s.logprobs.is_some() || s.prompt_logprobs.is_some(),
+        ),
+    ];
+    match asked.iter().find(|(_, asked)| *asked) {
+        Some((what, _)) => Err(format!(
+            "this model writes a block of tokens at once, and takes no {what}"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// One choice, start to finish: its prompt, its generation a token at a
 /// time, and the frames it streams on the way.
 async fn generate<R: Read>(
@@ -440,6 +528,10 @@ async fn generate<R: Read>(
     // Ahead of the stream's first frame, so a prompt past the context is
     // refused by its status; an answer that fills the context ends there.
     let room = step::answer_room(prompt_len).map_err(|why| protocol.server(why))?;
+    let canvas = step::Canvas::of_model().map_err(|why| protocol.server(why))?;
+    if canvas.is_some() {
+        written_whole(&req, matcher.is_some()).map_err(|why| protocol.invalid(why))?;
+    }
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
         out: out_,
@@ -473,71 +565,121 @@ async fn generate<R: Read>(
         }
         let s = sampling(&req.sampling);
         let pipe = Pipeline::new();
-        // Drafting where it pays: greedy (or sampled under
-        // `speculative_sampled`, by temperature alone), with nothing a
-        // draft cannot carry (penalties, a grammar, logprobs, pictures).
-        let sampled_at = (s.temperature > 0.0).then_some((s.temperature, s.seed));
-        let draft = (req.sampling.speculative
-            && (sampled_at.is_none() || (req.sampling.speculative_sampled && s.untruncated()))
+        // Drafting where it pays, with nothing a draft cannot carry
+        // (penalties, a grammar, logprobs, pictures).
+        let carried = canvas.is_none()
+            && req.sampling.speculative
             && !s.penalized()
             && matcher.is_none()
             && s.logprobs.is_none()
             && s.prompt_logprobs.is_none()
             && prompt.images.is_empty()
-            && prompt.clips.is_empty())
-        .then(|| step::drafter(&pipe))
-        .transpose()?
-        .flatten();
-        let mut generation = match draft {
-            Some(draft) => {
+            && prompt.clips.is_empty();
+        let draft = carried.then(|| step::drafter(&pipe)).transpose()?.flatten();
+        // The model's own head drafts where the request asks for it outright and
+        // begins alone, or its route says always: a step holds drafting lanes or
+        // plain ones, never both, so beside others each waits for the other's fires.
+        let own = draft.is_none() && carried && step::head_depth() > 0;
+        let asked = req.sampling.speculative_asked;
+        let headed =
+            own && asked && (req.sampling.speculative_beside || pipe.speculation_advised());
+        if own && !asked {
+            eprintln!(
+                "the model's own draft head (`mtp.drafts`) is loaded and this answer is written \
+                 a token a pass: a chat drafts by it where it says `\"speculative\": true`"
+            );
+        }
+        let mut generation = match (draft, canvas) {
+            (None, _) if headed => Generation::Headed(Box::new(step::headed_prefill(
+                pipe,
+                &prompt.tokens,
+                &prompt.ends,
+                s,
+                budget,
+            )?)),
+            (Some(draft), _) => {
                 let (m, anchor) =
-                    step::dflash_prefill(pipe, &prompt.tokens, &prompt.ends, draft, sampled_at)
-                        .await?;
+                    step::dflash_prefill(pipe, &prompt.tokens, &prompt.ends, draft, s).await?;
                 Generation::Drafted {
                     m: Box::new(m),
                     anchor,
                     first: true,
                 }
             }
-            None => {
+            (None, Some(canvas)) => Generation::Canvas(Box::new(step::canvas_prefill(
+                pipe,
+                &prompt.tokens,
+                (&prompt.images, &prompt.at),
+                &prompt.ends,
+                (canvas, req.sampling.temperature),
+                s,
+                budget,
+            )?)),
+            (None, None) => {
                 // What earlier turns left of the conversation is there: only
                 // a clip past it is encoded.
-                let mut heard: Vec<step::Heard> = (prompt.clips.iter())
-                    .map(|(at, clip)| step::Heard {
-                        at: *at,
-                        rows: clip.rows as u32,
-                        clip: &clip.audio,
-                        how: crate::hear::HOW,
-                        values: Vec::new(),
+                let hows: Vec<_> = prompt.clips.iter().map(|(_, clip)| clip.how()).collect();
+                let mut heard: Vec<step::Heard> = (prompt.clips.iter().zip(&hows))
+                    .flat_map(|((at, clip), hows)| {
+                        (clip.runs.iter().zip(hows)).map(move |(&(run, rows), how)| step::Heard {
+                            at: at + run,
+                            rows: rows as u32,
+                            clip: &clip.audio,
+                            how,
+                            values: Vec::new(),
+                        })
                     })
                     .collect();
                 let mut kept = None;
                 if !heard.is_empty() {
-                    let holds = step::hold(&pipe, &prompt.tokens, &heard)?;
-                    for (row, (_, clip)) in heard.iter_mut().zip(&prompt.clips) {
-                        if row.at + row.rows > holds.rows {
-                            row.values = clip.hear(&pipe).await?;
+                    let holds =
+                        step::hold(&pipe, &prompt.tokens, &heard, prompt.at.first().copied())?;
+                    let mut runs = heard.iter_mut();
+                    for (_, clip) in &prompt.clips {
+                        let runs: Vec<_> = runs.by_ref().take(clip.runs.len()).collect();
+                        if runs.iter().all(|run| run.at + run.rows <= holds.rows) {
+                            continue;
+                        }
+                        let values = clip.hear(&pipe).await?;
+                        let width = values.len() / clip.rows;
+                        let mut rest = &values[..];
+                        for run in runs {
+                            // Its own rows alone: a clip may be hundreds of runs.
+                            let (its, after) = rest.split_at(run.rows as usize * width);
+                            run.values = its.to_vec();
+                            rest = after;
                         }
                     }
                     kept = Some(holds);
                 }
                 let mask = matcher.as_ref().map(Guide::mask);
-                let run = step::prefill(
-                    pipe,
-                    step::Prompt {
-                        tokens: &prompt.tokens,
-                        images: &prompt.images,
-                        at: &prompt.at,
-                        ends: &prompt.ends,
-                        heard: &heard,
-                        kept,
-                        inputs: None,
-                    },
-                    s,
-                    budget,
-                    mask.as_deref(),
-                )
-                .await?;
+                let mut laid = step::Prompt {
+                    tokens: &prompt.tokens,
+                    images: &prompt.images,
+                    at: &prompt.at,
+                    ends: &prompt.ends,
+                    heard: &heard,
+                    kept,
+                    inputs: None,
+                };
+                let ahead = match crate::vision::Vision::of_model()? {
+                    Some(vision) if vision.ahead && !laid.images.is_empty() => {
+                        Some(step::ahead(&pipe, laid.tokens, laid.images, laid.at).await?)
+                    }
+                    _ => None,
+                };
+                if let Some(ahead) = &ahead {
+                    laid = step::Prompt {
+                        tokens: &ahead.tokens,
+                        images: &[],
+                        at: &[],
+                        ends: &[],
+                        heard: &[],
+                        kept: Some(ahead.kept.clone()),
+                        inputs: Some(ahead.inputs.clone()),
+                    };
+                }
+                let run = step::prefill(pipe, laid, s, budget, mask.as_deref()).await?;
                 Generation::Plain(Box::new(run))
             }
         };
@@ -582,6 +724,14 @@ async fn generate<R: Read>(
                     *anchor = *tokens.last().unwrap_or(anchor);
                     tokens.into_iter().map(|t| (t, None)).collect()
                 }
+                Generation::Headed(m) => match step::headed_take(m).await? {
+                    Some(tokens) => tokens.into_iter().map(|t| (t, None)).collect(),
+                    None => break,
+                },
+                Generation::Canvas(m) => match step::canvas_take(m).await? {
+                    Some(tokens) => tokens.into_iter().map(|t| (t, None)).collect(),
+                    None => break,
+                },
             };
             for (id, lp) in batch {
                 sampled += 1;
@@ -605,11 +755,13 @@ async fn generate<R: Read>(
                 generated += 1;
                 let ended = out.token(id, generated, &req, stops, &mut sink);
                 // A drafted generation keeps its own count of the budget.
-                let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
+                let spent = !matches!(generation, Generation::Plain(_)) && sampled == budget;
                 if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {
                     match &mut generation {
                         Generation::Plain(run) => step::stop(run),
                         Generation::Drafted { m, .. } => step::dflash_stop(m),
+                        Generation::Headed(m) => step::headed_stop(m),
+                        Generation::Canvas(m) => step::canvas_stop(m),
                     }
                     break 'generation;
                 }
@@ -665,4 +817,25 @@ async fn generate<R: Read>(
         sink.send(frames);
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::route;
+
+    /// What every chat route may state is read before its family's own, which
+    /// would refuse it by name.
+    #[test]
+    fn a_route_says_whether_its_chats_draft_beside_others() {
+        let over = json!({"model": "mine", "stop": "</s>"});
+        assert_eq!(route(&over), Ok((json!({"stop": "</s>"}), false)));
+        let always = json!({"speculative": "always", "stop": "</s>"});
+        assert_eq!(route(&always), Ok((json!({"stop": "</s>"}), true)));
+        for other in [json!(true), json!("never")] {
+            let why = route(&json!({ "speculative": other })).unwrap_err();
+            assert!(why.contains("\"always\""), "{why}");
+        }
+    }
 }

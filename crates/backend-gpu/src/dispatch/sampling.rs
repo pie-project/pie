@@ -1,7 +1,8 @@
 use poem_exec::{DispatchSampling, KernelError};
-use poem_ir::{Operands, Sampling};
+use poem_ir::Sampling;
 
 use crate::backend::GpuApi;
+use crate::kernels_slang::sampling::{markov_walk, selector_walk, topk};
 use crate::run::Run;
 
 impl<B: GpuApi> DispatchSampling for Run<'_, B> {
@@ -56,16 +57,68 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     crate::kernels_slang::sampling::argmax::argmax(
                         self.ctx,
-                        self.tensor(*x),
+                        self.placed(*x),
                         col,
-                        self.tensor(*y),
+                        self.placed(*y),
                     )?;
                 }
                 Ok(())
             }
-            Sampling::TopK { .. } | Sampling::MarkovWalk { .. } | Sampling::SelectorWalk { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Sampling::TopK {
+                x,
+                k,
+                values,
+                indices,
+            } => topk::top_k(
+                self.ctx,
+                self.placed(*x),
+                *k,
+                self.placed(*values),
+                self.placed(*indices),
+            ),
+            Sampling::MarkovWalk {
+                logits,
+                tokens,
+                positions,
+                ends,
+                embed,
+                head,
+                block,
+                biased,
+                picks,
+            } => markov_walk::markov_walk(
+                self.ctx,
+                self.placed(*logits),
+                self.placed(*tokens),
+                self.placed(*positions),
+                self.placed(*ends),
+                self.tensor(*embed),
+                self.tensor(*head),
+                *block,
+                self.placed(*biased),
+                self.placed(*picks),
+            ),
+            Sampling::SelectorWalk {
+                cand,
+                unary,
+                hp,
+                tokens,
+                pred,
+                succ,
+                first,
+                picks,
+            } => selector_walk::selector_walk(
+                self.ctx,
+                self.placed(*cand),
+                self.csr(),
+                self.placed(*unary),
+                hp.map(|hp| self.placed(hp)),
+                self.placed(*tokens),
+                self.tensor(*pred),
+                self.tensor(*succ),
+                *first,
+                self.placed(*picks),
+            ),
         }
     }
 }

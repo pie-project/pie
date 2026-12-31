@@ -8,6 +8,9 @@ use dtype::Dtype;
 
 const RAGGED: &str = "attn/ragged.hip";
 
+/// The threads the plain kernel, of f32 rows, scores keys on.
+const PLAIN_THREADS: u32 = 128;
+
 const OP: &str = "attn.ragged";
 
 /// Wavefronts a block runs, 16 query rows each.
@@ -95,7 +98,9 @@ pub fn ragged(
     mask: RaggedMask,
     o: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
+    // (no matrix core reads f32)
+    let plain = q.dtype == Dtype::F32;
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     let Some(stamp) = STAMPS.into_iter().find(|stamp| head_dim <= *stamp) else {
@@ -226,12 +231,40 @@ pub fn ragged(
         }
     };
 
+    if plain {
+        return ctx.fire(
+            OP,
+            Fire::at(kernel(RAGGED, &format!("::pie::attn::ragged_plain<{t}>"))).apply(
+                Launch::grid([q.rows, num_q_heads, 1], [PLAIN_THREADS, 1, 1])
+                    .smem((2 * head_dim + PLAIN_THREADS) * 4),
+            ),
+            &[
+                q.arg(),
+                k.arg(),
+                v.arg(),
+                o.arg(),
+                q_indptr.arg(),
+                kv_indptr.arg(),
+                groups.arg(),
+                stated(OP, num_q_heads)?.arg(),
+                stated(OP, num_kv_heads)?.arg(),
+                stated(OP, head_dim)?.arg(),
+                sm_scale.arg(),
+                operands.bits,
+                operands.mask_indptr,
+                operands.bias,
+                stated(OP, operands.max_len)?.arg(),
+                operands.gate,
+            ],
+        );
+    }
+
     ctx.fire(
         OP,
         Fire::at(kernel(
             RAGGED,
             &format!(
-                "::pie::attn::ragged<{stamp}, {WAVES}, {}>",
+                "::pie::attn::ragged<{stamp}, {WAVES}, {}, {t}>",
                 operands.arm as u32
             ),
         ))

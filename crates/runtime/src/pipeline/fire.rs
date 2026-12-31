@@ -118,19 +118,20 @@ impl PendingFireQueue {
         }
     }
 
-    /// How many of `cell`'s unread cells can still be a pending fire's. A
-    /// fire writes at most one cell of a channel (its one ring ticket) and
-    /// the pending fires are the newest, so unread cells beyond this count
-    /// are the oldest ones, and their fires are finalized.
-    pub(crate) fn writers_of(
+    /// Whether the fire that writes `cell`'s value `index` (counted from its
+    /// first) is still to be finalized. Fires are finalized in order, so
+    /// once it isn't, neither is any before it: what one of those failed by
+    /// has poisoned the value. Asked under the finalizer gate, or a fire off
+    /// the queue whose failure isn't written yet goes unseen.
+    pub(crate) fn owes(
         &self,
         cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>,
-    ) -> usize {
+        index: u64,
+    ) -> bool {
         self.lock()
             .unwrap()
             .iter()
-            .filter(|op| op.binds(cell))
-            .count()
+            .any(|PendingOp::Fire(fire)| fire.reads.iter().any(|read| read.of(cell, index)))
     }
 
     pub(crate) fn try_finalize_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -202,8 +203,12 @@ fn settled_off_lane(settle: impl FnOnce() + Send + 'static) {
             crate::rt::thread::Builder::new()
                 .name("pie-kv-settle".to_string())
                 .spawn(move || {
+                    // (one that panics takes no settle behind it along)
                     while let Ok(settle) = rx.recv() {
-                        settle();
+                        let settle = std::panic::AssertUnwindSafe(settle);
+                        if std::panic::catch_unwind(settle).is_err() {
+                            tracing::error!("a fire's settle panicked");
+                        }
                     }
                 })
                 .expect("the settle thread starts");
@@ -482,14 +487,18 @@ fn alone_demands(
         .collect()
 }
 
+/// None where no lane of `fwd` reads a record: its sets take none, whatever
+/// the load's others hold.
 fn bound_rs_working_sets<C: FireContext>(
     ctx: &mut C,
-    ws: &KvWorkingSet,
+    fwd: &Resource<ForwardPass>,
+    kv: &[KvWorkingSet],
     rs_reps: &[u32],
     qo_indptr: &[u32],
     scope: &crate::store::PipelineScope,
 ) -> Anyhow<Result<Vec<crate::store::rs::RsWorkingSetId>, String>> {
     let has_state = crate::model::model().rs_caps().has_state();
+    let ws = &kv[0];
     if let Err(error) = rs::validate_count(rs_reps.len(), qo_indptr, has_state) {
         return Ok(Err(format!("pipeline: recurrent-state binding: {error}")));
     }
@@ -509,7 +518,115 @@ fn bound_rs_working_sets<C: FireContext>(
         }
         ids.push(rs.id);
     }
+    if ctx
+        .resources()
+        .get(fwd)?
+        .facts
+        .iter()
+        .all(|lane| lane.recordless)
+    {
+        return Ok(Ok(Vec::new()));
+    }
     Ok(Ok(ids))
+}
+
+/// Stands the state of `kv`'s set, which holds none yet, where the rows end
+/// that passes reading no state wrote. Where a fire folds them by a count the
+/// device makes, it settles first: this fire depends on that count as on any
+/// fire before it. The set is `scope`'s from here, or refused, so every such
+/// fire is its pipeline's; and a set is marked only once the engine has taken
+/// the fire ([`unsettle`]), so none of them waits on this one. One no longer
+/// among `fires` lifts its mark as its completion resolves or goes. Refused
+/// where a fire failed, or never told what it folded.
+async fn state_stands<C: FireContext>(
+    ctx: &mut C,
+    (fires, failure, scope): (
+        &PendingFires,
+        &PipelineFailure,
+        &crate::store::PipelineScope,
+    ),
+    kv: &KvWorkingSet,
+    rs: &RsWorkingSet,
+) -> Anyhow<Result<(), String>> {
+    let claimed = kv.claim_pipeline_scope(scope);
+    if let Err(refusal) = claimed.and_then(|()| rs.claim_pipeline_scope(scope)) {
+        return Ok(Err(format!("pipeline: working set {refusal}")));
+    }
+    let stores = crate::store::registry::get(kv.model, kv.engine);
+    if !stores.rs.lock().unwrap().holds_nothing(rs.id) {
+        return Ok(Ok(()));
+    }
+    let unsettled = || {
+        crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| {
+            store.unsettled(kv.id)
+        })
+    };
+    if unsettled()? > 0 {
+        let pid = ctx.process_id();
+        let settled = async {
+            // No frame waits for this process's lanes meanwhile.
+            let _parked = crate::inferlet::process::parks_here();
+            drain_pipeline_fires(ctx, fires).await?;
+            let folds = stores.kv.lock().folds_settled();
+            loop {
+                let mut settles = std::pin::pin!(folds.notified());
+                settles.as_mut().enable();
+                if unsettled()? == 0 {
+                    return Anyhow::Ok(());
+                }
+                settles.await;
+            }
+        };
+        crate::inferlet::process::said("submit: the rows before it, counted", pid, settled).await?;
+    }
+    let _gate = fires.finalize_guard().await;
+    if let Some(reason) = failure.lock().unwrap().clone() {
+        return Ok(Err(format!("pipeline failed: {reason}")));
+    }
+    let (folded, exact) =
+        crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| {
+            Ok::<_, crate::store::kv::KvStoreError>((
+                store.folded(kv.id)?,
+                store.folded_exact(kv.id)?,
+            ))
+        })?;
+    if !exact {
+        let unplaced = crate::store::kv::page_table::UNPLACED;
+        return Ok(Err(format!("pipeline: working set: {unplaced}")));
+    }
+    let folded = u32::try_from(folded).unwrap_or(u32::MAX);
+    let stood = stores.rs.lock().unwrap().stand_at(rs.id, folded);
+    Ok(stood.map_err(|error| format!("pipeline: recurrent state: {error}")))
+}
+
+/// [`state_stands`] of every set `fwd` binds, ahead of the pass being laid
+/// out: from the rows its sets hold once they are counted.
+async fn states_stand<C: FireContext>(
+    ctx: &mut C,
+    fwd: &Resource<ForwardPass>,
+    on: (
+        &PendingFires,
+        &PipelineFailure,
+        &crate::store::PipelineScope,
+    ),
+) -> Anyhow<Result<(), String>> {
+    let (kv, rs) = {
+        let pass = ctx.resources().get(fwd)?;
+        if pass.facts.iter().all(|lane| lane.recordless) {
+            return Ok(Ok(()));
+        }
+        (pass.kv_lanes.clone(), pass.rs_ws.clone())
+    };
+    for (kv, rs) in kv.into_iter().zip(rs) {
+        let kv: Resource<KvWorkingSet> = Resource::new_borrow(kv);
+        let kv = ctx.resources().get(&kv)?.clone();
+        let rs: Resource<RsWorkingSet> = Resource::new_borrow(rs);
+        let rs = ctx.resources().get(&rs)?.clone();
+        if let Err(error) = state_stands(ctx, on, &kv, &rs).await? {
+            return Ok(Err(error));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// A working set one lane writes from where its state ends, folding all it
@@ -676,12 +793,6 @@ impl PendingOp {
     pub(crate) fn is_settled(&self) -> bool {
         match self {
             PendingOp::Fire(fire) => fire.completion.is_settled(),
-        }
-    }
-
-    fn binds(&self, cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>) -> bool {
-        match self {
-            PendingOp::Fire(fire) => fire.cells.iter().any(|bound| Arc::ptr_eq(bound, cell)),
         }
     }
 
@@ -1252,6 +1363,9 @@ pub struct PendingFire {
     engine: usize,
     fwd_rep: u32,
     cells: BoundCells,
+    /// The values it publishes to the host: none for a piece of a pass before
+    /// its last, which binds the channels and writes none.
+    reads: Vec<crate::inferlet::host::working_set::HostRead>,
     failure: PipelineFailure,
     /// A dropped pass whose last fire this is; it closes when the fire settles.
     retired: Option<Box<crate::pipeline::instance::BoundForwardPass>>,
@@ -1407,6 +1521,9 @@ pub(crate) struct Switched {
     pub(crate) tails: Vec<u32>,
     /// It reads a row output a cut fire would not hold whole.
     pub(crate) rows_read: bool,
+    /// One of them is of another pass than its tokens name: any but the
+    /// drafts beside the readout, which the trunk's rows know nothing of.
+    pub(crate) other_rows: bool,
 }
 
 impl Switched {
@@ -1419,12 +1536,13 @@ impl Switched {
             .collect();
         let mut on = vec![Vec::new(); lanes.len()];
         let mut tails = vec![0; lanes.len()];
-        let mut rows_read = false;
+        let (mut rows_read, mut other_rows) = (false, false);
         for (name, lane) in &pass.instance.program.reads {
             let switches = model.output_switches(name);
             if let Some(decl) = model.output(name) {
-                rows_read |= decl.axis != poem_ir::InputAxis::Lane
-                    && (!decl.readout || !switches.is_empty());
+                let (rows, other) = Switched::reads(decl, &switches);
+                rows_read |= rows;
+                other_rows |= other;
                 if let Some(tail) = tails.get_mut(*lane as usize) {
                     *tail = (*tail).max(decl.tail);
                 }
@@ -1442,19 +1560,42 @@ impl Switched {
             on,
             tails,
             rows_read,
+            other_rows,
         }
+    }
+
+    /// Whether output `decl`, which `switches` its writers on, is of rows a
+    /// cut fire would not hold whole, and whether a pass reading it is another
+    /// than its tokens name.
+    fn reads(decl: &poem_ir::OutputDecl, switches: &[poem_ir::Builtin]) -> (bool, bool) {
+        let rows = decl.axis != poem_ir::InputAxis::Lane && (!decl.readout || !switches.is_empty());
+        let drafts = decl.readout && switches == [poem_ir::Builtin::Drafts];
+        (rows, rows && !drafts)
     }
 
     /// Whether the pass's rows may be cut, keyed and logged by their tokens.
     pub(crate) fn plain(&self) -> bool {
+        !self.rows_read && self.by_default()
+    }
+
+    /// Whether the pass's rows are named by their tokens, cut or not: one
+    /// that reads its drafts writes what a plain one writes, and its head's
+    /// rows beside. (It maps nothing in by itself: a plain pass's pages hold
+    /// none of those, and which it may map is its program's to know,
+    /// `working-set.hold`.)
+    pub(crate) fn keyed(&self) -> bool {
+        !self.other_rows && self.by_default()
+    }
+
+    /// Every switch stands at its default.
+    fn by_default(&self) -> bool {
         let model = crate::model::model();
         let facts = model.facts();
-        !self.rows_read
-            && self.lanes.iter().flatten().all(|(name, value)| {
-                facts
-                    .declared(name)
-                    .is_some_and(|decl| decl.default_value() == value)
-            })
+        self.lanes.iter().flatten().all(|(name, value)| {
+            facts
+                .declared(name)
+                .is_some_and(|decl| decl.default_value() == value)
+        })
     }
 }
 
@@ -1479,6 +1620,10 @@ mod mixed_lane_tests;
 mod rung_wait_tests;
 
 #[cfg(test)]
+#[path = "fire/tests/seat_wait_tests.rs"]
+mod seat_wait_tests;
+
+#[cfg(test)]
 #[path = "fire/tests/cut_tests.rs"]
 mod cut_tests;
 
@@ -1497,3 +1642,7 @@ mod writable_tests;
 #[cfg(test)]
 #[path = "fire/tests/alone_tests.rs"]
 mod alone_tests;
+
+#[cfg(test)]
+#[path = "fire/tests/landed_tests.rs"]
+mod landed_tests;

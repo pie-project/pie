@@ -32,11 +32,11 @@ pub struct DeviceBoot {
 
     pub pipeline_cache: Option<PathBuf>,
 
-    /// `$PIE_HOME/profiles`, where a user's device profiles live.
+    /// `<cache_dir>/profiles`, where a user's device profiles live.
     pub profiles: Option<PathBuf>,
 
     /// Whether the load times what no stored or committed profile states
-    /// under a matching key (`[engine] measure`, `pie serve --no-measure`):
+    /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// skipped, each rate, curve and settle is served by the estimate, named.
     pub measure: engine::rates::Measuring,
 
@@ -49,6 +49,35 @@ pub struct DeviceBoot {
     /// only (`test-limits`): no config or profile reaches it.
     #[cfg(feature = "test-limits")]
     pub max_buffer: Option<u64>,
+
+    /// A test's device that launches fewer workgroups on an axis of one
+    /// dispatch, below the device's own. Test builds only (`test-limits`):
+    /// no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub max_groups: Option<u32>,
+
+    /// A test's device that asks more of where a storage view starts: this
+    /// `minStorageBufferOffsetAlignment`, past the device's own. Test builds
+    /// only (`test-limits`): no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub view_align: Option<u64>,
+
+    /// A test's device whose descriptor pools hold fewer sets, so a small
+    /// program's fire takes several. Test builds only (`test-limits`): no
+    /// config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub sets_per_pool: Option<u32>,
+
+    /// A test's device that gives a workgroup less memory than its own. Test
+    /// builds only (`test-limits`): no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub max_workgroup_bytes: Option<u32>,
+
+    /// A test's device whose matrices of these tiers cut their answers off
+    /// where they should round (`backend_gpu::matrices::cut_off`). Test builds
+    /// only (`test-limits`): no config or profile reaches it.
+    #[cfg(feature = "test-limits")]
+    pub cut_matrices: Vec<backend_gpu::kernels_slang::Tier>,
 
     /// A test's device whose platform states a bound on one GPU submission
     /// (as Android's KGSL states 2 s): the bound every serving step is held
@@ -167,6 +196,7 @@ impl Host for Api {
                 faulted: std::mem::take(&mut step_pending.faulted),
                 next_tokens: Vec::new(),
                 outbound_cells: Vec::new(),
+                lost: None,
             };
             // Its rows are read: the forward landed.
             if let Some(fed) = step_pending.fed.take() {
@@ -182,6 +212,7 @@ impl Host for Api {
                 faulted: std::mem::take(&mut step_pending.faulted),
                 next_tokens: Vec::new(),
                 outbound_cells: Vec::new(),
+                lost: None,
             };
             step_pending.faulted = merged(held, faulted).faulted;
         }
@@ -426,7 +457,7 @@ fn lane_seats<'a>(
                     },
                 )
                 .collect();
-            if let Some((seat, at, width, dtype, output)) = shell.pixels_row(landed, lane) {
+            for (seat, at, width, dtype, output) in shell.pixels_rows(landed, lane) {
                 seats.push(crate::guest::run::Readout {
                     output,
                     seat,

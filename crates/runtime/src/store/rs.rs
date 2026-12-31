@@ -87,6 +87,8 @@ pub enum RsError {
     CheckpointUnsettled,
     #[error("a checkpoint asked here is not kept: its state is parked on the host")]
     CheckpointOnHost,
+    #[error("another move holds a slot of this one's")]
+    MoveInFlight,
 }
 
 pub const RS_TRANSLATION_UNMAPPED: u32 = u32::MAX;
@@ -301,6 +303,8 @@ pub struct RsExport {
     /// A hybrid's window-buffer table and its base.
     pub wbuffer: Vec<Option<RsSlotId>>,
     pub wbase: u32,
+    /// The group of a clip's frames the record holds.
+    pub frames: Option<u32>,
 }
 
 /// Token `t` of page `p` holds slot `base + p * page + t`.
@@ -326,6 +330,9 @@ struct RsEntry {
     /// refused a fork, a checkpoint and an export by it, and its record
     /// stays where the engine holds it.
     device_fold_failed: Option<String>,
+    /// The group of a clip's frames its record holds
+    /// ([`poem_ir::LaneClass::frames`]): the first it ran.
+    frames: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -347,21 +354,6 @@ struct Touch {
     reads: Vec<RsSlotId>,
 }
 
-#[derive(Debug, Default)]
-pub struct VmRsRestore {
-    pub slots: Vec<RsSlotId>,
-    pub pages: Vec<RsSlotId>,
-    pub wpages: Vec<RsSlotId>,
-    pub pin_ops: Vec<::engine::wire::ShardMutation>,
-}
-
-#[derive(Debug, Default, Clone)]
-struct VmSuspendedRs {
-    slots: Vec<RsSlotId>,
-    pages: Vec<RsSlotId>,
-    wpages: Vec<RsSlotId>,
-}
-
 /// One numbering covers four pools: device state slots from 0, then device
 /// buffer pages, then host slots and pages. An engine numbers each kind from 0
 /// ([`RsStore::engine_id`]).
@@ -373,7 +365,9 @@ pub struct RsStore {
     pages_at: u32,
     refs: HashMap<RsSlotId, u32>,
     working_sets: GenMap<RsWsMarker, RsEntry>,
-    vm_suspended: HashMap<RsWorkingSetId, VmSuspendedRs>,
+    /// The slots put out ([`Self::vm_suspend`]): the slot alone says so,
+    /// whichever set it left with, and whichever names it since.
+    out: HashSet<RsSlotId>,
     /// The slots of suspended sets a fire on its way still reads (another
     /// set's, folded on from them), each with its set and how often the sets
     /// suspended with it name it: suspended once that fire settles.
@@ -419,6 +413,10 @@ pub struct RsStore {
     /// 21): an empty buffer starts where a fire's rows first stay unfolded
     /// ([`Self::own_folds_unbuffered`]), not where the set is folded.
     window_buffer: bool,
+    /// The record holds recurrent state no buffer carries (short convs alone:
+    /// a load with no rs list), whether windowed layers have a buffer of
+    /// their own beside it or not: such state folds every row a fire writes.
+    folds_as_run: bool,
     /// A hybrid's window buffer (an rs list beside it, CONTRACT-BC 19, 21):
     /// its device slots numbered past the pages, its host rows past the host
     /// pages', and its slot's rows. Empty pools and `None` elsewhere.
@@ -518,7 +516,11 @@ impl RsStore {
         };
         let mut store = Self::build(slots, pages, host_slots, host_pages, records);
         store.rs_tokens = rs_list.map(|list| list.tokens.max(1));
-        store.window_buffer = shared.lock().unwrap().window_buffer().is_some();
+        {
+            let pool = shared.lock().unwrap();
+            store.window_buffer = pool.window_buffer().is_some();
+            store.folds_as_run = pool.recurrent() && pool.rs_list().is_none();
+        }
         store.wpages = wpages;
         store.host_wpages = host_wpages;
         store.w_tokens = hybrid.map(|list| list.tokens.max(1));
@@ -721,7 +723,7 @@ impl RsStore {
             pages_at,
             refs: HashMap::new(),
             working_sets: GenMap::new(),
-            vm_suspended: HashMap::new(),
+            out: HashSet::new(),
             suspending: HashMap::new(),
             seq: 0,
             inflight: BTreeMap::new(),
@@ -738,6 +740,7 @@ impl RsStore {
             rs_tokens: None,
             disk: None,
             window_buffer: false,
+            folds_as_run: false,
             wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
             host_wpages: ShapePool::new(ShapeKind::List, 0, 0, 0),
             w_tokens: None,
@@ -977,11 +980,18 @@ impl RsStore {
         (reach.max(wanted), wanted.saturating_sub(live))
     }
 
-    /// Rows can stand unfolded in a set: in its buffer pages. A state with
-    /// none (a pool with no rs list: Inkling's short conv state, which no
-    /// buffered plane carries) folds every row a fire writes.
+    /// Rows can stand unfolded in a set: in its buffer pages, unless its
+    /// recurrent state folds as it runs ([`Self::folds_as_run`]): what the
+    /// windowed layers beside it could hold back, it has folded.
     pub fn holds_unfolded(&self) -> bool {
-        self.pages.capacity() > 0
+        self.pages.capacity() > 0 && !self.folds_as_run
+    }
+
+    /// The recurrent state folds every row a fire writes, whatever the pass
+    /// states.
+    #[must_use]
+    pub fn folds_as_run(&self) -> bool {
+        self.folds_as_run
     }
 
     /// What is held and wanted of the device's state slots and buffer
@@ -1139,6 +1149,7 @@ impl RsStore {
             wbase: 0,
             device_folds: 0,
             device_fold_failed: None,
+            frames: None,
         })
     }
 
@@ -1156,6 +1167,7 @@ impl RsStore {
             frozen: entry.frozen,
             wbuffer: entry.wbuffer.clone(),
             wbase: entry.wbase,
+            frames: entry.frames,
         })
     }
 
@@ -1295,6 +1307,7 @@ impl RsStore {
             wbase: set.wbase,
             device_folds: 0,
             device_fold_failed: None,
+            frames: set.frames,
         })
     }
 
@@ -1308,6 +1321,16 @@ impl RsStore {
             *self.refs.entry(id).or_insert(1) += 1;
         }
         Ok(self.working_sets.insert(entry))
+    }
+
+    /// `ws` is to run a pass keeping the clip's frames of `group`: one that
+    /// holds another group's, which lie where these would, is refused.
+    pub fn keep_frames(&mut self, ws: RsWorkingSetId, group: u32) -> Result<bool, RsError> {
+        let entry = self.entry_mut(ws)?;
+        if entry.folded.is_none() {
+            entry.frames = Some(group);
+        }
+        Ok(*entry.frames.get_or_insert(group) == group)
     }
 
     /// A fire that folds `ws` by a count the device computes was submitted:
@@ -1393,6 +1416,12 @@ impl RsStore {
         std::sync::Arc::clone(&self.moved)
     }
 
+    /// Whether `ws` is still a set of this store.
+    #[must_use]
+    pub fn holds(&self, ws: RsWorkingSetId) -> bool {
+        self.working_sets.contains(ws)
+    }
+
     /// Whether a move holds a slot `ws` names.
     pub fn in_move(&self, ws: RsWorkingSetId) -> bool {
         self.entry(ws)
@@ -1401,19 +1430,47 @@ impl RsStore {
 
     /// Releases `ws`, returning how many slots it was the last holder of.
     pub fn release_working_set(&mut self, ws: RsWorkingSetId) -> usize {
-        self.vm_suspended.remove(&ws);
-        self.suspending.retain(|_, (of, _)| *of != ws);
+        let suspending: Vec<_> = (self.suspending)
+            .extract_if(|_, (of, _)| *of == ws)
+            .map(|(id, (_, within))| (id, within))
+            .collect();
         let Some(entry) = self.working_sets.remove(ws) else {
             return 0;
         };
+        self.hand_on_suspending(&entry, suspending);
         if entry.device_folds > 0 {
             // Nothing is left to wait for.
             self.device_folded.notify_waiters();
         }
         let ids: Vec<RsSlotId> = Self::slots(&entry).collect();
         let freed = self.decref_all(&ids);
+        // What is to go once read, and stands under a set still here, is held
+        // by one set fewer.
+        for id in &ids {
+            let held = self.ref_count(*id);
+            if let Some((_, within)) = self.suspending.get_mut(id) {
+                *within = (*within).min(held);
+            }
+        }
         self.unpin_idle_checkpoint_slots(&ids);
         freed
+    }
+
+    /// What was to be suspended once read under a set now gone (`entry`), and
+    /// another set still holds, stands under that one from here.
+    fn hand_on_suspending(&mut self, entry: &RsEntry, suspending: Vec<(RsSlotId, u32)>) {
+        for (id, within) in suspending {
+            let named = Self::slots(entry).filter(|&of| of == id).count() as u32;
+            if self.ref_count(id) <= named {
+                // (its last holder's slot goes with it)
+                continue;
+            }
+            let mut sets = self.working_sets.iter();
+            let heir = sets.find(|(_, set)| Self::slots(set).any(|of| of == id));
+            if let Some((heir, _)) = heir {
+                self.suspending.insert(id, (heir, within - named));
+            }
+        }
     }
 
     /// The tokens a set's state stands at: the count its state holds.
@@ -2043,6 +2100,7 @@ impl RsStore {
         entry.frozen = from.frozen;
         entry.wbuffer = from.wbuffer;
         entry.wbase = from.wbase;
+        entry.frames = from.frames;
         if let Some(entry) = self.checkpoints.get_mut(key) {
             entry.last_use = Instant::now();
         }
@@ -2069,6 +2127,7 @@ impl RsStore {
             entry.frozen = 0;
             // No record is left for a frozen length to be behind.
             entry.device_fold_failed = None;
+            entry.frames = None;
             (
                 entry.folded.take(),
                 std::mem::take(&mut entry.buffer),
@@ -2544,9 +2603,9 @@ impl RsStore {
         snapshots: &mut Vec<RsSnapshot>,
     ) {
         let ws = prepared.ws;
-        let (geom, frozen) = {
+        let (geom, frozen, frames) = {
             let entry = self.entry(ws).expect("batch prevalidated");
-            (entry.geom, entry.frozen)
+            (entry.geom, entry.frozen, entry.frames)
         };
         for &(row, slot) in &prepared.snapshots {
             self.refs.insert(slot, 1);
@@ -2560,6 +2619,7 @@ impl RsStore {
                 wbase: frozen + row,
                 device_folds: 0,
                 device_fold_failed: None,
+                frames,
             });
             snapshots.push(RsSnapshot {
                 ws,
@@ -2694,6 +2754,27 @@ impl RsStore {
         for id in dropped {
             self.decref(id);
         }
+        Ok(())
+    }
+
+    /// Whether `ws` holds neither a state nor a row past one.
+    pub fn holds_nothing(&self, ws: RsWorkingSetId) -> bool {
+        (self.working_sets.get(ws)).is_none_or(|entry| Self::slots(entry).next().is_none())
+    }
+
+    /// `ws`, which holds nothing yet, holds nothing of its first `rows`
+    /// either: passes that read no state wrote them. No change to a set that
+    /// holds a state or rows.
+    pub fn stand_at(&mut self, ws: RsWorkingSetId, rows: u32) -> Result<(), RsError> {
+        let tokens = self.rs_tokens;
+        let wpage = self.wpage_tokens();
+        let entry = self.entry_mut(ws)?;
+        if entry.frozen >= rows || Self::slots(entry).next().is_some() {
+            return Ok(());
+        }
+        entry.frozen = rows;
+        entry.base = tokens.map_or(rows, |tokens| rows - rows % tokens);
+        entry.wbase = rows - rows % wpage;
         Ok(())
     }
 
@@ -2893,13 +2974,7 @@ impl RsStore {
 
     pub fn swapped_units(&self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
         let mut out = self.units(self.swapped(working_sets));
-        for ws in working_sets {
-            if let Some(s) = self.vm_suspended.get(ws) {
-                out.slots += s.slots.len() as u32;
-                out.pages += (s.pages.len() + s.wpages.len()) as u32;
-                out.wbuf += s.wpages.len() as u32;
-            }
-        }
+        out = out.add(self.units(self.away(working_sets)));
         // Suspended by the time it is asked for, or not: the room is lent.
         let leaving = self
             .suspending
@@ -2909,58 +2984,51 @@ impl RsStore {
         out.add(leaving)
     }
 
+    /// The slots `working_sets` name that are put out, each once.
+    fn away(&self, working_sets: &HashSet<RsWorkingSetId>) -> Vec<RsSlotId> {
+        let mut named = self.held_within(working_sets);
+        named.retain(|id, _| self.out.contains(id));
+        named.into_keys().collect()
+    }
+
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
     /// device credits while keeping logical record / buffer IDs in `VmPool`.
     /// What a fire on its way still reads goes once that fire settles, and
-    /// is counted here: unpinned before, the fire is refused.
+    /// is counted here: unpinned before, the fire is refused. What a set
+    /// outside these names stays.
     pub fn vm_suspend(&mut self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
-        let mut within_counts: HashMap<RsSlotId, u32> = HashMap::new();
-        for &ws in working_sets {
-            if let Some(entry) = self.working_sets.get(ws) {
-                for id in Self::slots(entry) {
-                    *within_counts.entry(id).or_default() += 1;
-                }
-            }
-        }
+        let within = self.held_within(working_sets);
         let mut seen = HashSet::new();
-        let mut leaving = Vec::new();
-        let mut freed = RsUnits::default();
+        let (mut going, mut leaving) = (Vec::new(), Vec::new());
         for &ws in working_sets {
-            let Some(entry) = self.working_sets.get(ws) else {
-                continue;
-            };
-            let mut susp = VmSuspendedRs::default();
-            for id in Self::slots(entry) {
-                let within = within_counts.get(&id).copied().unwrap_or(0);
-                if self.ref_count(id) == within && seen.insert(id) {
-                    if self.touched_on_card(id) {
-                        leaving.push((id, (ws, within)));
-                    } else if self.slots.owns(id) {
-                        susp.slots.push(id);
-                    } else if self.wpages.owns(id) {
-                        susp.wpages.push(id);
-                    } else if self.pages.owns(id) {
-                        susp.pages.push(id);
-                    }
+            for id in (self.working_sets.get(ws).into_iter()).flat_map(Self::slots) {
+                if self.is_host(id)
+                    || self.out.contains(&id)
+                    || self.ref_count(id) != within[&id]
+                    || !seen.insert(id)
+                {
+                    continue;
                 }
-            }
-            let mode = ::engine::wire::UnpinMode::Preserve;
-            let s_un = self.slots.vm_suspend(&susp.slots, mode);
-            let p_un = self.pages.vm_suspend(&susp.pages, mode);
-            let w_un = self.wpages.vm_suspend(&susp.wpages, mode);
-            freed.slots += s_un.len() as u32;
-            freed.pages += (p_un.len() + w_un.len()) as u32;
-            freed.wbuf += w_un.len() as u32;
-            if !susp.slots.is_empty() || !susp.pages.is_empty() || !susp.wpages.is_empty() {
-                let dst = self.vm_suspended.entry(ws).or_default();
-                dst.slots.extend(susp.slots);
-                dst.pages.extend(susp.pages);
-                dst.wpages.extend(susp.wpages);
+                if self.touched_on_card(id) {
+                    leaving.push((id, (ws, within[&id])));
+                } else {
+                    going.push(id);
+                }
             }
         }
         let left = self.units(leaving.iter().map(|&(id, _)| id));
         self.suspending.extend(leaving);
-        freed.add(left)
+        self.put_out(&going).add(left)
+    }
+
+    fn put_out(&mut self, ids: &[RsSlotId]) -> RsUnits {
+        let of = self.by_pool(ids.iter().copied());
+        let mode = ::engine::wire::UnpinMode::Preserve;
+        self.slots.vm_suspend(&of.slots, mode);
+        self.pages.vm_suspend(&of.pages, mode);
+        self.wpages.vm_suspend(&of.wpages, mode);
+        self.out.extend(ids);
+        of.units()
     }
 
     /// Suspends those of `settled`, slots no fire on its way touches any
@@ -2977,59 +3045,45 @@ impl RsStore {
             if !named || self.ref_count(*id) != within {
                 continue;
             }
-            let mode = ::engine::wire::UnpinMode::Preserve;
-            let dst = self.vm_suspended.entry(ws).or_default();
-            if self.slots.owns(*id) {
-                self.slots.vm_suspend(&[*id], mode);
-                dst.slots.push(*id);
-            } else if self.wpages.owns(*id) {
-                self.wpages.vm_suspend(&[*id], mode);
-                dst.wpages.push(*id);
-            } else if self.pages.owns(*id) {
-                self.pages.vm_suspend(&[*id], mode);
-                dst.pages.push(*id);
-            }
+            self.put_out(&[*id]);
         }
     }
 
-    /// Transfers granted device credits onto VM-suspended RS slots/buffers and
-    /// returns `(resumed_slots, resumed_pages, resumed_wpages, pin_ops)`.
+    /// Gives granted device credits to every slot `working_sets` name that is
+    /// put out, and answers those with the pins to apply. Until
+    /// [`Self::vm_commit_restore`] or [`Self::vm_abort_restore`] they are in
+    /// this move alone, held by it: another restore that wants one waits
+    /// ([`RsError::MoveInFlight`]).
     pub fn vm_prepare_restore(
         &mut self,
         working_sets: &HashSet<RsWorkingSetId>,
         grant: &mut RsGrant,
-    ) -> Result<VmRsRestore, String> {
-        let (mut slots, mut pages, mut wpages) = (Vec::new(), Vec::new(), Vec::new());
-        for &ws in working_sets {
-            if let Some(s) = self.vm_suspended.get(&ws) {
-                slots.extend_from_slice(&s.slots);
-                pages.extend_from_slice(&s.pages);
-                wpages.extend_from_slice(&s.wpages);
-            }
+    ) -> Result<(RsGrant, Vec<::engine::wire::ShardMutation>), RsError> {
+        if working_sets.iter().any(|&ws| self.in_move(ws)) {
+            return Err(RsError::MoveInFlight);
         }
-        if grant.slots.len() < slots.len()
-            || grant.pages.len() < pages.len()
-            || grant.wpages.len() < wpages.len()
-        {
-            return Err(format!(
-                "rs vm restore grant mismatch: need ({},{},{}) got ({},{},{})",
-                slots.len(),
-                pages.len(),
-                wpages.len(),
-                grant.slots.len(),
-                grant.pages.len(),
-                grant.wpages.len(),
-            ));
+        let ids = self.away(working_sets);
+        let given = self.by_pool(ids.iter().copied());
+        if !grant.units().covers(given.units()) {
+            return Err(RsError::GrantMismatch {
+                required: given.units(),
+                granted: grant.units(),
+            });
         }
         // Not gone yet, and wanted again: it stays.
         self.suspending
             .retain(|_, (ws, _)| !working_sets.contains(ws));
-        let dummy_s: Vec<_> = grant.slots.drain(..slots.len()).collect();
-        let dummy_p: Vec<_> = grant.pages.drain(..pages.len()).collect();
-        let dummy_w: Vec<_> = grant.wpages.drain(..wpages.len()).collect();
-        let s_lids = self.slots.vm_resume(&slots, dummy_s);
-        let p_lids = self.pages.vm_resume(&pages, dummy_p);
-        let w_lids = self.wpages.vm_resume(&wpages, dummy_w);
+        for id in ids {
+            self.out.remove(&id);
+            self.moving.insert(id);
+            *self.refs.entry(id).or_insert(1) += 1;
+        }
+        let dummy_s: Vec<_> = grant.slots.drain(..given.slots.len()).collect();
+        let dummy_p: Vec<_> = grant.pages.drain(..given.pages.len()).collect();
+        let dummy_w: Vec<_> = grant.wpages.drain(..given.wpages.len()).collect();
+        let s_lids = self.slots.vm_resume(&given.slots, dummy_s);
+        let p_lids = self.pages.vm_resume(&given.pages, dummy_p);
+        let w_lids = self.wpages.vm_resume(&given.wpages, dummy_w);
         let mut ops = Vec::new();
         if !s_lids.is_empty() {
             ops.push(::engine::wire::ShardMutation::PinPages {
@@ -3054,30 +3108,32 @@ impl RsStore {
                 pages: w_lids,
             });
         }
-        Ok(VmRsRestore {
-            slots,
-            pages,
-            wpages,
-            pin_ops: ops,
-        })
+        Ok((given, ops))
     }
 
-    pub fn vm_commit_restore(&mut self, working_sets: &HashSet<RsWorkingSetId>) {
-        for &ws in working_sets {
-            self.vm_suspended.remove(&ws);
+    pub fn vm_commit_restore(&mut self, given: RsGrant) {
+        self.end_vm_restore(given);
+    }
+
+    /// Takes back what [`Self::vm_prepare_restore`] gave, and nothing else.
+    pub fn vm_abort_restore(&mut self, given: RsGrant) {
+        self.slots.vm_abort_resume(&given.slots);
+        self.pages.vm_abort_resume(&given.pages);
+        self.wpages.vm_abort_resume(&given.wpages);
+        let ids = (given.slots.iter())
+            .chain(&given.pages)
+            .chain(&given.wpages);
+        self.out.extend(ids);
+        self.end_vm_restore(given);
+    }
+
+    /// What no set names any more goes now.
+    fn end_vm_restore(&mut self, given: RsGrant) {
+        let ids = [given.slots, given.pages, given.wpages].concat();
+        for id in &ids {
+            self.moving.remove(id);
         }
-        self.moved.notify_waiters();
-    }
-
-    pub fn vm_abort_restore(
-        &mut self,
-        slots: &[RsSlotId],
-        pages: &[RsSlotId],
-        wpages: &[RsSlotId],
-    ) {
-        self.slots.vm_abort_resume(slots);
-        self.pages.vm_abort_resume(pages);
-        self.wpages.vm_abort_resume(wpages);
+        self.decref_all(&ids);
         self.moved.notify_waiters();
     }
 
@@ -3090,16 +3146,7 @@ impl RsStore {
     /// Checkpoints set aside are none of them: they yield their place there.
     #[must_use]
     pub fn vm_suspended_units(&self) -> RsUnits {
-        let count = |of: fn(&VmSuspendedRs) -> usize| {
-            u32::try_from(self.vm_suspended.values().map(of).sum::<usize>()).unwrap_or(u32::MAX)
-        };
-        let (slots, pages) = (count(|s| s.slots.len()), count(|s| s.pages.len()));
-        let wbuf = count(|s| s.wpages.len());
-        RsUnits {
-            slots,
-            pages: pages.saturating_add(wbuf),
-            wbuf,
-        }
+        self.units(self.out.iter().copied())
     }
 
     /// Converts shard-autonomous `vm_swap_pages` (reported in KV page units) into
@@ -3501,6 +3548,7 @@ impl RsStore {
                 continue;
             }
             self.refs.remove(&id);
+            self.out.remove(&id);
             freed += 1;
             if self.is_host(id) {
                 self.release_host([id]);
@@ -3655,6 +3703,7 @@ impl RsStore {
             return false;
         }
         self.refs.remove(&id);
+        self.out.remove(&id);
         if self.is_host(id) {
             self.release_host([id]);
             return true;

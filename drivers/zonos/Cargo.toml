@@ -1,0 +1,29 @@
+[package]
+name = "zonos"
+version = "0.7.0"
+edition = "2024"
+description = "The tts driver, with ZONOS3's text normalizer: its tables are read by every request, so no other model's driver holds them."
+
+# The tts driver's own source, which is tested there.
+[lib]
+path = "../tts/src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["spoken"]
+spoken = []
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+compat = { path = "../compat" }
+english = { path = "../english" }
+kana = { path = "../kana" }
+media = { path = "../../crates/media" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+pinyin = { path = "../pinyin" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-normalization = "0.1"
+zyphra-textnorm = "0.4.3"

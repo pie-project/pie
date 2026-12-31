@@ -2,6 +2,7 @@
 pub mod diffusers;
 pub mod emit;
 pub mod formats;
+mod lanes;
 pub mod read;
 pub mod serve;
 pub mod snapshot;
@@ -9,6 +10,22 @@ pub mod write;
 pub mod zt;
 
 pub use zt::{encoding_of, plane_in, typed_factors};
+
+/// The first of `names`, a checkpoint's tensors, that is a scale of the weight
+/// stored as `codes`: a tensor of its own that is called one (`X.scale_weight`
+/// or `X.weight_scale_inv` beside `X.weight`). What tells codes some factor
+/// scales from plain float8, whose bare values are the weight's, for the
+/// planner and for an importer's library alike.
+pub fn scale_beside<'a>(names: impl IntoIterator<Item = &'a str>, codes: &str) -> Option<&'a str> {
+    let module = codes.strip_suffix(".weight");
+    names.into_iter().find(|name| {
+        let own = name.strip_prefix(codes).or_else(|| {
+            let leaf = name.strip_prefix(module?)?.strip_prefix('.')?;
+            (!leaf.contains('.')).then_some(leaf)
+        });
+        own.is_some_and(|own| own.contains("scale"))
+    })
+}
 
 use crate::types::{CheckpointFormat, Encoding, FileId, TensorId};
 

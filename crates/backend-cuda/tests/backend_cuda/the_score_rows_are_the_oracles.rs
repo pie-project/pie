@@ -26,6 +26,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -154,7 +155,7 @@ fn reader() -> TraceContainer {
             shape: Shape::vector(1),
             dtype: ChanDType::Concrete(EtaDtype::F32),
             capacity: 2,
-            host_role: HostRole::None,
+            host_role: HostRole::Reader,
             seeded: false,
         }],
         ports: Vec::new(),
@@ -176,7 +177,8 @@ fn reader() -> TraceContainer {
     }
 }
 
-fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
+/// The reader bound, and the first `Instance` slot of its own state.
+fn bind(shell: &mut Shell, rows: u32) -> (engine::InstanceId, u32) {
     let decl = OutputDecl {
         name: "attn.scores".into(),
         axis: Axis::Lane,
@@ -223,6 +225,7 @@ fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
             .guest_state(program, extents)
             .expect("the program's guest state"),
     );
+    let first = slots.0[0];
     let backed = shell.footprint().1;
     let instance = shell
         .bind_program(
@@ -248,7 +251,7 @@ fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
         backed,
         "the bind of a score reader backed activation"
     );
-    instance
+    (instance, first)
 }
 
 fn floats(at: u64, count: u32) -> Vec<f32> {
@@ -262,14 +265,6 @@ fn floats(at: u64, count: u32) -> Vec<f32> {
         .iter()
         .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
         .collect()
-}
-
-fn apart(got: &[f32], want: &[f32]) -> f32 {
-    assert_eq!(got.len(), want.len(), "rows of one width");
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| (g - w).abs())
-        .fold(0.0, f32::max)
 }
 
 #[test]
@@ -324,7 +319,7 @@ fn the_score_rows_are_the_oracles() {
 
     // One capturing lane among 256, its reader attached.
     open_all(&mut shell);
-    let instance = bind(&mut shell, prompt.len() as u32);
+    let (instance, first) = bind(&mut shell, prompt.len() as u32);
     let seated: Vec<Seated<'_>> = (0..LANES)
         .map(|slot| {
             Seated::of(Lane {
@@ -344,7 +339,7 @@ fn the_score_rows_are_the_oracles() {
         .fire_media(&seated, &attached, &[])
         .expect("the mixed fire lands");
     for slot in (0..LANES).filter(|&slot| slot != CAPTURING) {
-        let off = apart(&mixed[slot as usize], &alone[slot as usize]);
+        let off = testing::worst(&mixed[slot as usize], &alone[slot as usize]);
         assert!(
             off <= 1e-2,
             "plain lane {slot} beside a capturing one answers {off} away from it in a fire of \
@@ -381,7 +376,10 @@ fn the_score_rows_are_the_oracles() {
     };
     let (want_keys, want_pages) = (oracle_row("attn.scores"), oracle_row("attn.scores.pages"));
     let mass: f32 = keys.iter().sum();
-    let (keys_apart, pages_apart) = (apart(&keys, &want_keys), apart(&page_rows, &want_pages));
+    let (keys_apart, pages_apart) = (
+        testing::worst(&keys, &want_keys),
+        testing::worst(&page_rows, &want_pages),
+    );
     eprintln!(
         "the row against the oracle: keys {keys_apart:e}, pages {pages_apart:e} apart at most, a \
          row of mass {mass} (the layers' count, {LAYERS})"
@@ -397,5 +395,55 @@ fn the_score_rows_are_the_oracles() {
     assert!(
         pages_apart < 4e-2,
         "the page row is not the oracle's: {pages_apart} apart"
+    );
+
+    // The kept row follows its instance through an evacuation, another
+    // owner writing over the place it left: a pass capturing nothing reads
+    // what the pass before it captured.
+    let put = |shell: &mut Shell| -> Vec<u8> {
+        shell.drain().expect("the device drains");
+        shell
+            .program_instance(instance)
+            .expect("the instance settles")
+            .expect("the instance")
+            .take(0)
+            .expect("its channel reads")
+            .expect("its epilogue put a cell")
+    };
+    let captured = put(&mut shell);
+    let facts = shell.chunk_facts().expect("the chunk facts");
+    let per_chunk = facts
+        .shapes
+        .iter()
+        .find(|shape| shape.role == engine::chunk::SlotRole::Instance)
+        .expect("the load states the guest shapes")
+        .slots_per_chunk;
+    let backed = (facts.segments.committed * facts.segment_chunks).min(facts.state_chunks() + 1);
+    shell
+        .evacuate(&engine::chunk::Evacuation {
+            moves: vec![(first / per_chunk, backed - 1)],
+        })
+        .expect("the reader's chunk moves");
+    assert_ne!(shell.score_rows(instance), Some(at), "the rows moved");
+    let other = 1000f32.to_le_bytes().repeat(CONTEXT as usize);
+    backend_cuda::device::alloc::stage_raw(shell.stream(), at, &other)
+        .expect("another owner writes the place left");
+    open_all(&mut shell);
+    let seated: Vec<Seated<'_>> = (0..LANES)
+        .map(|slot| {
+            Seated::of(Lane {
+                slot,
+                word: word(tokens(slot), false),
+                tokens: tokens(slot),
+            })
+        })
+        .collect();
+    shell
+        .fire_media(&seated, &attached, &[])
+        .expect("the plain fire lands beside the reader");
+    assert_eq!(
+        put(&mut shell),
+        captured,
+        "the reader read another owner's bytes for its row"
     );
 }

@@ -1017,8 +1017,8 @@ pub fn next_cut(
             alone.keys
         ));
     };
-    let piece_rows = fit.min(rows - 1);
-    let (piece, rest) = split_lane(step, at, facts, piece_rows)?;
+    let (piece, rest) = split_lane(step, at, facts, fit.min(rows - 1))?;
+    let piece_rows = piece.lanes[0].rows();
     Ok(Some((piece, rest, piece_rows)))
 }
 
@@ -1131,8 +1131,9 @@ pub fn split_rows(
 }
 
 /// [`split_rows`] of lane `at` of `step`, whatever other prompt lanes it
-/// carries: that lane alone over its first `rows` rows, and `step` with the
-/// lane's rows past them in its place, the other lanes as stated.
+/// carries: that lane alone over its first `rows` rows (one fewer where its
+/// state is to land as of that row), and `step` with the lane's rows past
+/// them in its place, the other lanes as stated.
 pub fn split_lane(
     step: &engine::fire::Step,
     at: usize,
@@ -1151,7 +1152,15 @@ pub fn split_lane(
         return Err(format!("its prompt lane cannot be cut by rows: {why}"));
     }
     let total = lane.rows();
-    let rows = rows.clamp(1, total - 1);
+    let mut rows = rows.clamp(1, total - 1);
+    // A fire lands a state inside a lane, not at its last row: a cut on such
+    // a row falls a row before it, and the next piece lands it.
+    if lane.rs_snapshots.iter().any(|snap| snap.row == rows) {
+        rows -= 1;
+        if rows == 0 {
+            return Err("a piece of one row ends where its lane's state is to land".into());
+        }
+    }
     let readout = match &lane.readout {
         Readout::Last => Readout::Last,
         Readout::None => Readout::None,
@@ -1252,6 +1261,7 @@ pub fn is_slice_anchor(op: &poem_ir::Operation) -> bool {
                 | poem_ir::Attn::Dense { .. }
                 | poem_ir::Attn::Ragged { .. }
                 | poem_ir::Attn::Voxel { .. }
+                | poem_ir::Attn::VoxelWindow { .. }
                 | poem_ir::Attn::MlaPaged { .. }
         ) | poem_ir::Operation::Ssm(
             poem_ir::Ssm::GatedDelta { .. }
@@ -1543,5 +1553,36 @@ mod tests {
         b.landed(t0 + ms(10_000), 256, fire, (fire * 2.3) as u64, None);
         let probed = SubmitBound { scale: 1.2, ..b };
         assert!((probed.ratio_now() - worst * 1.2).abs() < 1e-6);
+    }
+
+    /// A prompt cut where its state is to land as of a row lands it inside
+    /// a piece: a fire lands the rows inside a lane, not its last.
+    #[test]
+    fn a_cut_falls_on_no_row_a_state_lands_at() {
+        let snap = |row| engine::fire::RsSnapshot {
+            row,
+            fixed: Vec::new(),
+        };
+        let step = engine::fire::Step {
+            lanes: vec![engine::fire::Lane {
+                tokens: vec![1; 40],
+                rs_snapshots: vec![snap(16), snap(32)],
+                ..engine::fire::Lane::default()
+            }],
+            ..engine::fire::Step::default()
+        };
+        let (mut pieces, last) =
+            row_pieces(&step, &poem_ir::Facts::default(), 16).expect("it is cut by rows");
+        pieces.push(last);
+        let (mut from, mut landed) = (0, Vec::new());
+        for lane in pieces.iter().map(|piece| &piece.lanes[0]) {
+            assert!(lane.rows() <= 16);
+            for snap in &lane.rs_snapshots {
+                assert!(0 < snap.row && snap.row < lane.rows(), "row {}", snap.row);
+                landed.push(from + snap.row);
+            }
+            from += lane.rows();
+        }
+        assert_eq!((from, landed), (40, vec![16, 32]));
     }
 }

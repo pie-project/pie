@@ -17,13 +17,7 @@ use crate::lower::stablehlo::hlo::{Cmp, Elem, GatherDims, Val};
 use crate::lower::stablehlo::lanes::ci;
 use crate::lower::stablehlo::tensor::{Operand, Stored};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Yarn {
-    pub factor: f32,
-    pub beta_fast: f32,
-    pub beta_slow: f32,
-    pub original_max_position: u32,
-}
+pub use poem_ir::Yarn;
 
 const FLOATS: &[Dtype] = &[Dtype::Bf16, Dtype::F16, Dtype::F32];
 
@@ -56,6 +50,13 @@ impl Turn {
         self.sign[hi] = 1.0;
         self.freq[axis][lo] = freq;
         self.freq[axis][hi] = freq;
+    }
+
+    /// Turns `lo` and `hi` each by its own angle, `pos[axis] · freq[0]` and
+    /// `pos[axis] · freq[1]`.
+    pub(crate) fn pair_apart(&mut self, lo: usize, hi: usize, axis: usize, freq: [f32; 2]) {
+        self.pair(lo, hi, axis, freq[0]);
+        self.freq[axis][hi] = freq[1];
     }
 
     /// A pair the table names but leaves unturned (a ladder's identity pad).
@@ -861,29 +862,6 @@ fn turn_normed(f: &mut Func, n: &Normed, c: Val, s: Val, r: i64) -> Result<Val, 
     Ok(kc.call(f, &[n.x.val, g, c, s]).map_err(Error::from)?[0])
 }
 
-/// YaRN ramp bounds over a `head_dim`-wide rotation, as kernels-cuda
-/// `ramp_bounds` computes them.
-#[allow(clippy::cast_precision_loss)]
-fn ramp_bounds(
-    head_dim: u32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: u32,
-) -> (f32, f32) {
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        head_dim as f32 * (original_max_position as f32 / (rot * TWO_PI)).ln() / (2.0 * ln_theta)
-    };
-    let low_dim = corr_dim(beta_fast).floor().max(0.0);
-    let high_dim = corr_dim(beta_slow)
-        .ceil()
-        .min((head_dim / 2) as f32 - 1.0)
-        .max(low_dim);
-    (low_dim, high_dim)
-}
-
 /// kernels-cuda `yarn_original_freq`.
 fn yarn_freq(base: f32, factor: f32, low: f32, high: f32, i: usize) -> f32 {
     let denom = if high == low {
@@ -919,13 +897,7 @@ pub fn partial_last(
             if y.original_max_position == 0 {
                 return Err(refuse(OP, "the YaRN ramp states a zero position span"));
             }
-            let (low, high) = ramp_bounds(
-                rotary_dim,
-                theta,
-                y.beta_fast,
-                y.beta_slow,
-                y.original_max_position,
-            );
+            let (low, high) = y.ramp(rotary_dim, theta);
             Some((y.factor, low, high))
         }
         None => None,
@@ -962,11 +934,8 @@ pub fn yarn(
     positions: Operand,
     head_dim: u32,
     theta: f32,
-    factor: f32,
-    beta_fast: f32,
-    beta_slow: f32,
+    yarn: Yarn,
     attention_factor: f32,
-    original_max_position: u32,
     interleaved: bool,
 ) -> Result<[Option<Val>; 2], Error> {
     const OP: &str = "elemwise.rope";
@@ -974,14 +943,14 @@ pub fn yarn(
     rotary_within(OP, head_dim, head_dim)?;
     heads(OP, q.width, head_dim)?;
     heads(OP, k.width, head_dim)?;
-    if original_max_position == 0 {
+    if yarn.original_max_position == 0 {
         return Err(refuse(OP, "the YaRN block states a zero position span"));
     }
-    let (low, high) = ramp_bounds(head_dim, theta, beta_fast, beta_slow, original_max_position);
+    let (low, high) = yarn.ramp(head_dim, theta);
     let half = (head_dim / 2) as usize;
     let mut t = Turn::new(head_dim as usize, 1);
     for i in 0..half {
-        let fq = yarn_freq(inv_freq(theta, i, head_dim), factor, low, high, i);
+        let fq = yarn_freq(inv_freq(theta, i, head_dim), yarn.factor, low, high, i);
         let (lo, hi) = if interleaved {
             (2 * i, 2 * i + 1)
         } else {

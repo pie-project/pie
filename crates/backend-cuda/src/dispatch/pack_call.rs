@@ -5,6 +5,19 @@
 
 use poem_ir::{Attn, BoundAttr, BoundCall, Conv, Operation, ValueId};
 
+/// The voxels `attn.voxel_window` takes a block, `[frames, height, width]`:
+/// neighbours share their boxes' keys.
+const VOXEL_TILE: [u32; 3] = [4, 4, 4];
+
+/// How many tiles `boxes` hold, counted from each clip's first voxel.
+#[cfg(feature = "device")]
+pub(crate) fn voxel_tiles(boxes: &[[u32; 3]]) -> u32 {
+    let along = |cells: &[u32; 3], axis: usize| cells[axis].div_ceil(VOXEL_TILE[axis]);
+    (boxes.iter())
+        .map(|cells| (0..3).map(|axis| along(cells, axis)).product::<u32>())
+        .sum()
+}
+
 /// `op`'s pack call where it runs on a pack over voxel clips, its row-derived
 /// attributes read from `rows` (a value's rows in the fire); `None` for an
 /// op bound otherwise.
@@ -64,6 +77,34 @@ pub(crate) fn attn_call(op: &Attn, rows: &dyn Fn(ValueId) -> u32) -> Option<Boun
                 BoundAttr::U32(*head_dim),
                 BoundAttr::U32(rows(*q)),
                 BoundAttr::U32(rows(*grid)),
+            ],
+        ),
+        Attn::VoxelWindow {
+            q,
+            k,
+            v,
+            grid,
+            window,
+            head_dim,
+            sm_scale,
+            o,
+        } => (
+            "attn.voxel_window",
+            vec![*q, *k, *v, *grid],
+            vec![*o],
+            vec![
+                BoundAttr::U32(window[0]),
+                BoundAttr::U32(window[1]),
+                BoundAttr::U32(window[2]),
+                BoundAttr::U32(*head_dim),
+                BoundAttr::F32(*sm_scale),
+                BoundAttr::U32(rows(*q)),
+                BoundAttr::U32(rows(*grid)),
+                BoundAttr::U32(VOXEL_TILE[0]),
+                BoundAttr::U32(VOXEL_TILE[1]),
+                BoundAttr::U32(VOXEL_TILE[2]),
+                // (its tiles: a row each at the most, until a fire counts them)
+                BoundAttr::U32(rows(*q)),
             ],
         ),
         _ => return None,
@@ -221,7 +262,7 @@ pub(crate) struct Paged {
 }
 
 /// The `attn.paged` call a plain paged attention binds (`Attn::Paged` with
-/// no selection, bias, floor, blocks, relative bias or log-sum-exp out):
+/// no selection, bias, blocks, relative bias or log-sum-exp out):
 /// what its dispatch hands the pack and what a load asks the pack's
 /// `configure` the scratch of, one call for both. `None` for any other op.
 pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
@@ -239,7 +280,7 @@ pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
         causal,
         selection: None,
         bias: None,
-        floor: None,
+        floor,
         selected: None,
         rel: None,
         ..
@@ -250,7 +291,7 @@ pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
     Some(BoundCall {
         symbol: "attn.paged".to_owned(),
         alt: 0,
-        ins: vec![Some(*q), Some(*cache), None, *ceiling].into(),
+        ins: vec![Some(*q), Some(*cache), None, *ceiling, *floor].into(),
         outs: vec![Some(*o), None].into(),
         attrs: vec![
             BoundAttr::U32(*head_dim),

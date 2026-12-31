@@ -1,20 +1,22 @@
 //! The deployments tests name, in every crate that compiles a model: those
 //! [`crate::catalog::deployment`] spells, and a program held at a mix of
 //! precisions, which no one target is. A server reads a mix from the
-//! checkpoint that stores it; a test without one names the precision of each
-//! group itself, after an `@`:
-//! `{deployment}@{group}={precision},...`, e.g.
-//! `gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4`. A group is a group of the
-//! program's weights, or every weight whose name ends so (`.gate_up.gate`),
-//! the later over the earlier; a group not named is bf16. A family may hold
+//! checkpoint that stores it; a test without one names the dtype of its
+//! weights itself, after an `@`: `{deployment}@{weights}={dtype},...`, e.g.
+//! `gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4`. The weights are the
+//! routed experts' (`experts`), or those a path names as an importer's
+//! `precisions` does (`embed`, `layers.**`, which reaches no expert), the later
+//! over the earlier; one not named is laid as an import to the first dtype. A family may hold
 //! sizes of the tests' own, which no release has, beside the tests
 //! ([`SIZES`]): `flux2(size=mini)-bf16-kv-bf16` spells one as any size.
+
+pub mod paired;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use poem::Precision;
-use poem::star::{Deploy, Knobs, Program, Source, precision_of};
+use poem::star::{Deploy, Knobs, Program, Source, dtype_of};
 use poem_ir::{Dtype, Platform, Trace};
 
 use crate::catalog::{self, Deployment};
@@ -120,7 +122,7 @@ fn with_sizes(stem: &str) -> Option<Program> {
 }
 
 /// `name` with deploy `words` (`-tp2`, `-l1`) after its own, before the
-/// groups a mix states.
+/// weights a mix states.
 #[must_use]
 pub fn with(name: &str, words: &str) -> String {
     match name.split_once('@') {
@@ -129,22 +131,22 @@ pub fn with(name: &str, words: &str) -> String {
     }
 }
 
-/// The mix `name` spells (`{deployment}@{group}={precision},...`), named
-/// as the deployment before the `@`; `None` where it states no groups.
+/// The mix `name` spells (`{deployment}@{weights}={dtype},...`), named
+/// as the deployment before the `@`; `None` where it states none.
 ///
 /// # Panics
 ///
-/// Where the deployment before the `@` is spelled by no program, a group is
-/// not `group=precision`, or its program does not serve it.
+/// Where the deployment before the `@` is spelled by no program, a mix
+/// is not `weights=dtype`, or its program does not serve it.
 #[must_use]
 pub fn mixed(name: &str) -> Option<Deployment> {
-    let (name, groups) = name.split_once('@')?;
-    let groups: Vec<(&str, &str)> = groups
+    let (name, mix) = name.split_once('@')?;
+    let mix: Vec<(&str, &str)> = mix
         .split(',')
-        .map(|group| {
-            group
+        .map(|stated| {
+            stated
                 .split_once('=')
-                .unwrap_or_else(|| panic!("`{group}` of `{name}` is no `group=precision`"))
+                .unwrap_or_else(|| panic!("`{stated}` of `{name}` is no `weights=dtype`"))
         })
         .collect();
     let (entry, rest) = name
@@ -161,12 +163,12 @@ pub fn mixed(name: &str) -> Option<Deployment> {
             sized().ok_or(why)
         })
         .unwrap_or_else(|why| panic!("`{name}` spells no deployment of `{entry}`: {}", why.0));
-    Some(of_groups(name, entry, deploy, &groups))
+    Some(of_mix(name, entry, deploy, &mix))
 }
 
 /// The repository's program `entry` served as `deploy` states under `name`,
-/// each of `groups` held at its precision.
-fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
+/// the weights each of `mix` names stored at its dtype.
+fn of_mix(name: &str, entry: &str, deploy: Deploy, mix: &[(&str, &str)]) -> Deployment {
     let (stem, args) =
         catalog::spelled_program(entry).unwrap_or_else(|| panic!("`{entry}` spells no program"));
     let program = with_sizes(entry).unwrap_or_else(|| {
@@ -183,30 +185,19 @@ fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -
         parts: Some((deploy.parts.iter().chain(&deploy.drafter).cloned()).collect()),
         layers: deploy.layers,
         yarn: deploy.yarn,
-        // Exactly the activations the words spell: a group no word quantizes
-        // reads them as they are, whatever the model states of its release.
-        act: Some(Default::default()),
         ..Knobs::default()
     };
-    for (group, word) in groups {
-        let precision =
-            precision_of(word).unwrap_or_else(|| panic!("no precision is spelled `{word}`"));
-        let of = |weight: &str, g: &str| {
-            g == *group || (group.starts_with('.') && weight.ends_with(group))
-        };
+    knobs.precisions = program
+        .laid(deploy.weights[0].dtype, &knobs)
+        .unwrap_or_else(|why| panic!("`{name}`: {why:#}"));
+    for (weights, word) in mix {
+        let stored = dtype_of(word).unwrap_or_else(|| panic!("no dtype is spelled `{word}`"));
         let mut held = 0;
-        for (weight, _) in program.groups().iter().filter(|(w, g)| of(w, g)) {
-            let stored = Precision::of(precision.dtype);
-            knobs.precisions.insert(weight.clone(), stored);
+        for weight in program.named(weights) {
+            knobs.precisions.insert(weight, Precision::of(stored));
             held += 1;
         }
-        assert!(held > 0, "`{entry}` has no group `{group}`");
-        if let Some(act) = precision.act {
-            knobs
-                .act
-                .get_or_insert_default()
-                .insert((*group).to_string(), act);
-        }
+        assert!(held > 0, "`{entry}` has no weight `{weights}`");
     }
     let digest = program
         .digest()
@@ -359,6 +350,111 @@ pub fn over_traced<T: Send>(
         .collect()
 }
 
+/// The sizes of a program that ask an op in a form no program's own default
+/// size does, by what [`refused`] of every size finds past the defaults.
+const OF_THEIR_OWN: &[&str] = &[
+    "apertus(size=8b)",
+    "deepseek4(size=v4p1_flash)",
+    "flito(size=4step_dmdinit)",
+    "glm5(size=v5p4)",
+    "hunyuan4(size=v4p1_flash)",
+    "mistral3(size=ministral3_3b)",
+    "nomic_embed(size=gte_multilingual_base)",
+    "phi4(size=mini_3p8b)",
+    "qwen36_bonsai(size=27b_loyal)",
+    "t5(size=flan_large)",
+    "wav2vec2(size=wavlm_large)",
+];
+
+/// What `refuses` says of each program the repository ships, as `platform`
+/// traces it with every part it has, its weights as it computes in them (an
+/// import told nothing) and at four bits: a line for each it says anything
+/// of, by the program's name. At its default size and the few of
+/// [`OF_THEIR_OWN`]; at every size where `every_size`.
+///
+/// # Panics
+///
+/// Where a program does not open.
+#[must_use]
+pub fn refused(
+    platform: Platform,
+    every_size: bool,
+    refuses: impl Fn(&Trace) -> Option<String> + Sync,
+) -> Vec<String> {
+    let mut stems: Vec<String> = catalog::entries().iter().map(ToString::to_string).collect();
+    if every_size {
+        let source = Source::dir(catalog::models_dir());
+        let sized = stems.iter().flat_map(|stem| {
+            let program = Program::open(&source, &format!("{stem}.poem"))
+                .unwrap_or_else(|why| panic!("`{stem}` does not open: {why:#}"));
+            let sizes = program.sizes();
+            // (an entry of one size states none)
+            if sizes.is_empty() {
+                return vec![stem.clone()];
+            }
+            (sizes.iter())
+                .map(|size| format!("{stem}(size={size})"))
+                .collect()
+        });
+        stems = sized.collect();
+    } else {
+        stems.extend(OF_THEIR_OWN.iter().map(ToString::to_string));
+    }
+    let asked: Vec<(&String, bool)> = (stems.iter())
+        .flat_map(|stem| [(stem, false), (stem, true)])
+        .collect();
+    let said = Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(asked.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&(stem, coded)) = asked.get(at) else {
+                break;
+            };
+            let held = |weights| {
+                let deploy = catalog::one_rank(weights, Dtype::Bf16);
+                catalog::spelled_target(&format!("{stem}-{deploy}"), stem, deploy)
+            };
+            // (a format its program refuses is none to ask of)
+            let Ok(row) = held(if coded { Dtype::U4g64 } else { Dtype::Bf16 }) else {
+                continue;
+            };
+            // Told nothing, an import stores the weights as they compute, but
+            // for those the family's importer states in codes; and a platform
+            // with no f16 kernels computes in bf16 what is f16 by default.
+            let program = &row.served.program;
+            let halves = catalog::f16_unstated(program, platform);
+            let row = match program.compute() {
+                _ if !halves.is_empty() => {
+                    let args = (halves.iter()).fold(program.args().clone(), |args, name| {
+                        args.with(name, poem::Arg::Str("bf16".into()))
+                    });
+                    let (entry, _) = stem.split_once('(').unwrap_or((stem.as_str(), ""));
+                    let stem = catalog::program_spelling(entry, &args);
+                    let name = format!("{stem}-{}", row.deploy);
+                    catalog::spelled_target(&name, &stem, row.deploy.clone())
+                        .unwrap_or_else(|why| panic!("`{stem}`: {}", why.0))
+                }
+                Some(computes) if !coded && computes != Dtype::Bf16 => {
+                    held(computes).unwrap_or_else(|why| panic!("`{stem}`: {}", why.0))
+                }
+                _ => row,
+            };
+            let why = match whole(row).try_trace(platform) {
+                Ok(trace) => refuses(&trace),
+                Err(why) => Some(format!("no trace: {}", why.0)),
+            };
+            if let Some(why) = why {
+                let at = if coded { " at u4g64" } else { "" };
+                (said.lock().expect("the lines' lock")).push(format!("{stem}{at}: {why}"));
+            }
+        }
+    });
+    let mut said = said.into_inner().expect("the lines' lock");
+    said.sort_unstable();
+    said
+}
+
 /// `work` on as many threads as `items` and the machine allow, up to 32, each
 /// taking items until none are left. On wasm32, which spawns no thread, the
 /// caller's thread takes them all.
@@ -407,4 +503,36 @@ pub fn sweep_over<'a, T: Send>(
         .into_iter()
         .filter_map(|slot| slot.into_inner().expect("sweep slot"))
         .collect()
+}
+
+/// The largest difference of `got` from `want`, values of one length. A
+/// maximum passes a NaN over, so a value of either that is not finite
+/// panics by its index.
+///
+/// # Panics
+///
+/// On values of unlike lengths, or one that is not finite.
+#[must_use]
+#[track_caller]
+pub fn worst(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "values of one length");
+    let mut worst = 0f32;
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        assert!(
+            got.is_finite() && want.is_finite(),
+            "value {at} is {got} against {want}"
+        );
+        worst = worst.max((got - want).abs());
+    }
+    worst
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "value 1 is NaN against 2")]
+    fn a_nan_is_no_small_difference() {
+        assert_eq!(super::worst(&[1.0, 2.5], &[1.0, 2.0]), 0.5);
+        let _ = super::worst(&[1.0, f32::NAN], &[1.0, 2.0]);
+    }
 }

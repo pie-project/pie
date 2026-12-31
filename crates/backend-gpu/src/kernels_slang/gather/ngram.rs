@@ -6,9 +6,9 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::ssm::{Committed, StatePool};
+use crate::kernels_slang::ssm::{Committed, RowSpan, StatePool};
 use crate::kernels_slang::tensor::Tensor;
 
 const NGRAM: &str = "gather/ngram.slang";
@@ -118,6 +118,21 @@ fn id_planes(op: &'static str, ids: Tensor, ngram_ids: Tensor) -> Result<(), Err
     Ok(())
 }
 
+/// The table each window's ids are read through before they are hashed, where
+/// there is one.
+fn map_arg(op: &'static str, map: Option<Tensor>) -> Result<Vec<ArgValue>, Error> {
+    match map {
+        Some(map) if map.dtype != Dtype::I64 => Err(refuse(
+            op,
+            format!(
+                "the id map is {:?}, and this hasher reads an i64 table",
+                map.dtype
+            ),
+        )),
+        map => Ok(map.map(|map| map.arg()).into_iter().collect()),
+    }
+}
+
 fn lanes_of(op: &'static str, indptr: Tensor) -> Result<u32, Error> {
     if indptr.dtype != Dtype::I32 {
         return Err(refuse(
@@ -136,7 +151,8 @@ fn lanes_of(op: &'static str, indptr: Tensor) -> Result<u32, Error> {
 
 /// Each decoded token's n-gram table rows, one token a lane, the lane's
 /// recurrent window rolled forward: `state.slots` is the fire's table, the
-/// window's row 0 at its row `row0`.
+/// window's row 0 at its row `row0`; `window` its rows of `ids` and of
+/// `ngram_ids`, bound whole.
 pub fn ngram_ids(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -147,8 +163,10 @@ pub fn ngram_ids(
     primes: &[u64],
     offsets: &[u64],
     heads_per_ngram: u32,
+    map: Option<Tensor>,
     ngram_ids: Tensor,
     row0: u32,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids";
     id_planes(OP, ids, ngram_ids)?;
@@ -163,9 +181,17 @@ pub fn ngram_ids(
         shape.ngram - 1,
         "the window a lane keeps is the n-gram context, one i32 per trailing id"
     );
-    let rows = nonzero(OP, "rows", ids.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     ctx.fire(
-        Fire::at(NGRAM, "gather_ngram_update").apply(Grid::of([rows, 1, 1], [GROUP, 1, 1])),
+        Fire::at(
+            NGRAM,
+            if map.is_some() {
+                "gather_ngram_update_mapped"
+            } else {
+                "gather_ngram_update"
+            },
+        )
+        .apply(Grid::of([rows, 1, 1], [GROUP, 1, 1])),
         &[
             &[
                 ids.arg(),
@@ -173,6 +199,7 @@ pub fn ngram_ids(
                 hash.arg(),
                 ngram_ids.arg_mut(),
             ][..],
+            &map_arg(OP, map)?,
             &state.piece_args(true),
             &[
                 stated(OP, shape.ngram)?.arg(),
@@ -181,6 +208,7 @@ pub fn ngram_ids(
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, rows)?.arg(),
                 row0.arg(),
+                window.row0.arg(),
             ],
         ]
         .concat(),
@@ -189,7 +217,7 @@ pub fn ngram_ids(
 
 /// Each request's run of tokens hashed in order, one request of the i32
 /// CSR `indptr` a lane, its slot at row `row0 + indptr[lane]` of
-/// `state.slots`.
+/// `state.slots`, `window` its rows of `ids` and of `ngram_ids`, bound whole.
 pub fn ngram_ids_chunked(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -201,8 +229,10 @@ pub fn ngram_ids_chunked(
     primes: &[u64],
     offsets: &[u64],
     heads_per_ngram: u32,
+    map: Option<Tensor>,
     ngram_ids: Tensor,
     row0: u32,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids_chunked";
     id_planes(OP, ids, ngram_ids)?;
@@ -217,10 +247,18 @@ pub fn ngram_ids_chunked(
         shape.ngram - 1,
         "the window a lane keeps is the n-gram context, one i32 per trailing id"
     );
-    nonzero(OP, "rows", ids.rows)?;
+    nonzero(OP, "rows", window.rows)?;
     let lanes = lanes_of(OP, indptr)?;
     ctx.fire(
-        Fire::at(NGRAM, "gather_ngram_chunked").apply(Grid::of([lanes, 1, 1], [GROUP, 1, 1])),
+        Fire::at(
+            NGRAM,
+            if map.is_some() {
+                "gather_ngram_chunked_mapped"
+            } else {
+                "gather_ngram_chunked"
+            },
+        )
+        .apply(Grid::of([lanes, 1, 1], [GROUP, 1, 1])),
         &[
             &[
                 ids.arg(),
@@ -229,6 +267,7 @@ pub fn ngram_ids_chunked(
                 hash.arg(),
                 ngram_ids.arg_mut(),
             ][..],
+            &map_arg(OP, map)?,
             &state.piece_args(true),
             &[
                 stated(OP, shape.ngram)?.arg(),
@@ -237,6 +276,7 @@ pub fn ngram_ids_chunked(
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, lanes)?.arg(),
                 row0.arg(),
+                window.row0.arg(),
             ],
         ]
         .concat(),
@@ -248,7 +288,8 @@ pub fn ngram_ids_chunked(
 /// request's `committed.replay` buffered rows, then its own), only its own
 /// rows land in `ngram_ids` (at the CSR's rows), and its window is kept as
 /// of row `committed.commit`, the state after commit `k` the last
-/// `ngram - 1` ids of (window ++ ids[0..k]).
+/// `ngram - 1` ids of (window ++ ids[0..k]). The window's rows of `ngram_ids`
+/// lie from its row `first`.
 pub fn ngram_ids_committed(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -261,7 +302,9 @@ pub fn ngram_ids_committed(
     primes: &[u64],
     offsets: &[u64],
     heads_per_ngram: u32,
+    map: Option<Tensor>,
     ngram_ids: Tensor,
+    first: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids_committed";
     id_planes(OP, ids, ngram_ids)?;
@@ -279,7 +322,15 @@ pub fn ngram_ids_committed(
     nonzero(OP, "extended rows", ids.rows)?;
     let lanes = lanes_of(OP, indptr)?;
     ctx.fire(
-        Fire::at(NGRAM, "gather_ngram_committed").apply(Grid::of([lanes, 1, 1], [GROUP, 1, 1])),
+        Fire::at(
+            NGRAM,
+            if map.is_some() {
+                "gather_ngram_committed_mapped"
+            } else {
+                "gather_ngram_committed"
+            },
+        )
+        .apply(Grid::of([lanes, 1, 1], [GROUP, 1, 1])),
         &[
             &[
                 ids.arg(),
@@ -290,6 +341,7 @@ pub fn ngram_ids_committed(
                 hash.arg(),
                 ngram_ids.arg_mut(),
             ][..],
+            &map_arg(OP, map)?,
             &state.piece_args(true),
             &[
                 stated(OP, committed.lane0)?.arg(),
@@ -298,6 +350,7 @@ pub fn ngram_ids_committed(
                 stated(OP, shape.heads_per_ngram)?.arg(),
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, lanes)?.arg(),
+                first.arg(),
             ],
         ]
         .concat(),

@@ -85,13 +85,6 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
     row[i] = row0 + sc.y + 8 * i;
     q_row[i] = q + (ulong(min(row[i], rows - 1)) * heads + head) * D + share;
   }
-  nax_frag<float> of[LANDED];
-#pragma unroll
-  for (short d = 0; d < LANDED; ++d)
-    of[d] = 0;
-  float maxima[2] = {NONE, NONE}, totals[2] = {0, 0};
-  // A row of no segment is another lane's, whose memory this may be: unwritten.
-  bool ours[2] = {false, false};
   int parity = 0;
 
   const int held = min(16, rows - row0);
@@ -108,8 +101,14 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
 #pragma unroll
     for (short i = 0; i < 2; ++i) {
       mine[i] = sc.y + 8 * i >= sub && sc.y + 8 * i < until;
-      ours[i] = ours[i] || (mine[i] && span.segment >= 0);
     }
+    // Each run sums from zero and lands its own rows, so a row's
+    // answer is its own run's alone.
+    nax_frag<float> of[LANDED];
+#pragma unroll
+    for (short d = 0; d < LANDED; ++d)
+      of[d] = 0;
+    float maxima[2] = {NONE, NONE}, totals[2] = {0, 0};
     const bool plain = MASK == kMaskNone && sub == 0 && until == 16;
 
     // One 32-key step from `base`: a generic one drops the scores its rows do
@@ -263,22 +262,22 @@ nax_attend(const device T *q, const device T *k, const device T *v, device T *o,
         step(false_type{}, base);
     for (; base < span.end; base += 32)
       step(true_type{}, base);
-    sub = until;
-  }
-
 #pragma unroll
-  for (short i = 0; i < 2; ++i) {
-    if (!ours[i])
-      continue;
-    const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
-    device T *to = o + (ulong(row[i]) * heads + head) * D + share;
+    for (short i = 0; i < 2; ++i) {
+      // (a row of no segment is another lane's, whose memory this may be)
+      if (!mine[i] || span.segment < 0)
+        continue;
+      const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
+      device T *to = o + (ulong(row[i]) * heads + head) * D + share;
 #pragma unroll
-    for (short d = 0; d < SCORED; ++d) {
-      const int column = d * 16 + sc.x;
-      if (column < W)
-        *reinterpret_cast<device vec<T, 4> *>(to + column) =
-            vec<T, 4>((i == 0 ? of[d].lo : of[d].hi) * inverse);
+      for (short d = 0; d < SCORED; ++d) {
+        const int column = d * 16 + sc.x;
+        if (column < W)
+          *reinterpret_cast<device vec<T, 4> *>(to + column) =
+              vec<T, 4>((i == 0 ? of[d].lo : of[d].hi) * inverse);
+      }
     }
+    sub = until;
   }
 }
 

@@ -154,14 +154,27 @@ impl Staging {
             let Residency::Expert(atom) = classes[w] else {
                 continue;
             };
-            let Some(Some(crate::run::WeightRow::Planes {
-                codes,
-                scales,
-                biases,
-                ..
-            })) = table.0.get(w)
-            else {
-                continue;
+            let (codes, scales, biases) = match table.0.get(w) {
+                Some(Some(crate::run::WeightRow::Planes {
+                    codes,
+                    scales,
+                    biases,
+                    ..
+                })) => (codes, scales, biases),
+                // A dense select reads its bank where it lies.
+                Some(Some(crate::run::WeightRow::Dense(bank)))
+                    if !tabled.contains(&(w as u32))
+                        && host(bank.ptr)
+                        && !crate::device::alloc::is_mapped(bank.ptr)
+                        && !crate::experts::pageable_access() =>
+                {
+                    return Err(Fault::Residency(format!(
+                        "the routed bank `{}` lies where the device cannot read it, with no \
+                         table of the weight cache to read it through",
+                        param.name
+                    )));
+                }
+                _ => continue,
             };
             if tabled.contains(&(w as u32)) || !host(codes.ptr) {
                 continue;

@@ -198,7 +198,7 @@ impl<'a> OnDevice<'a> {
         }
         let mut frame = match self.deferral.as_mut().and_then(|d| d.frame.take()) {
             Some(frame) => frame,
-            None => self.device.frame()?,
+            None => self.device.guest_frame()?,
         };
         // The stage's bf16 rows, widened together once its roots are seen:
         // a seat, the byte there, the byte into the heap, and the values.

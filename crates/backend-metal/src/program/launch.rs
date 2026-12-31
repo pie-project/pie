@@ -137,9 +137,20 @@ fn layout_of(
     plan: &LaunchStagePlan,
     regions: &[Region],
     descriptors: &[ValueDesc],
-) -> std::result::Result<Layout, String> {
-    let launches = launches(plan, regions, descriptors).map_err(|why| why.to_string())?;
-    lay_out_launches(plan, &launches, descriptors).map_err(|why: TooLarge| format!("{why:?}"))
+) -> Result<Layout> {
+    let launches = launches(plan, regions, descriptors)
+        .map_err(|why| Fault::program("program::launch", why.to_string()))?;
+    lay_out_launches(plan, &launches, descriptors).map_err(|why| match why {
+        TooLarge::Bound { bytes, limit } => Fault::Ceiling {
+            what: "bytes in one piece for a step of a guest's program",
+            need: bytes,
+            have: limit,
+        },
+        why @ TooLarge::Overflow => Fault::program(
+            "program::launch",
+            format!("a stage's scratch does not fit: {why}"),
+        ),
+    })
 }
 
 /// The layout [`layout_of`] takes, over `run`: a view's offset its
@@ -228,6 +239,25 @@ fn row_table_bytes(plan: &LaunchStagePlan, rows: u32) -> u64 {
         .filter(|op| op.tag == tags::OUTPUT && op.dtype != Dtype::I32)
         .count() as u64;
     (reads * u64::from(rows.max(1)) * 8).max(8)
+}
+
+/// The readout rows a grouped stage of `plan` indexes a lane, at most `rows`:
+/// none, and so one entry, where no output it reads is a plane of them (a
+/// prologue's, whose program may state a clip's voxels as its rows).
+fn indexed_rows(plan: &LaunchStagePlan, rows: u32) -> u32 {
+    let mut result = 0usize;
+    let plane = plan.ops.iter().any(|op| {
+        let at = result;
+        result += op.result_count as usize;
+        op.tag == tags::OUTPUT && plan.value_types.get(at).is_some_and(is_readout_plane)
+    });
+    if plane { rows.max(1) } else { 1 }
+}
+
+/// Whether a value is a plane of the readout's rows.
+fn is_readout_plane(value: &eta_ir::artifact::LaunchPlanValue) -> bool {
+    use eta_compiler::plan::{Dimension, SymbolicExtent};
+    value.axes.first() == Some(&Dimension::Symbolic(SymbolicExtent::SampledRows))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,14 +730,10 @@ impl Grouped {
         let lane_scratch = tables.take(LaneScratch::bytes(GROUPED_LANES))?;
 
         let row_meta = tables.take((GROUPED_LANES as u64) * size_of::<RowMeta>() as u64)?;
-        let row_indices = tables.take(u64::from(rows_bound.max(1)) * size_of::<u32>() as u64)?;
+        let row_indices =
+            tables.take(u64::from(indexed_rows(plan, rows_bound)) * size_of::<u32>() as u64)?;
 
-        let scratch_layout = layout_of(plan, regions, descriptors).map_err(|why| {
-            Fault::program(
-                "program::launch",
-                format!("this fire's scratch does not fit: {why}"),
-            )
-        })?;
+        let scratch_layout = layout_of(plan, regions, descriptors)?;
         // Zero descriptor, parameter, and channel strides share each table across lanes.
         let base = GroupLayout {
             lane_count: GROUPED_LANES,
@@ -1221,14 +1247,7 @@ impl Prepared {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let total = layout_of(plan, regions, &descriptors)
-            .map_err(|why| {
-                Fault::program(
-                    "program::launch",
-                    format!("a stage's scratch does not fit: {why}"),
-                )
-            })?
-            .total;
+        let total = layout_of(plan, regions, &descriptors)?.total;
         lane_word(LANE_SCRATCH, total)
     }
 
@@ -1260,7 +1279,7 @@ impl Prepared {
                 u64::from(GROUPED_LANES) * size_of::<u32>() as u64,
                 LaneScratch::bytes(GROUPED_LANES),
                 u64::from(GROUPED_LANES) * size_of::<RowMeta>() as u64,
-                u64::from(rows.max(1)) * size_of::<u32>() as u64,
+                u64::from(indexed_rows(plan, rows)) * size_of::<u32>() as u64,
             ]);
             sizes.extend(plan.fused.iter().map(|_| size_of::<GroupLayout>() as u64));
         }
@@ -1292,12 +1311,7 @@ impl Prepared {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let scratch_layout = layout_of(plan, regions, &descriptors).map_err(|why| {
-            Fault::program(
-                "program::launch",
-                format!("this fire's scratch does not fit: {why}"),
-            )
-        })?;
+        let scratch_layout = layout_of(plan, regions, &descriptors)?;
         let scratch_stride = lane_word(LANE_SCRATCH, scratch_layout.total)?;
         let temporary_offset = lane_word(LANE_TEMPORARY, scratch_layout.temporary)?;
 
@@ -1343,10 +1357,7 @@ impl Prepared {
                 let plane = plan
                     .value_types
                     .get(record.o0 as usize)
-                    .and_then(|value| value.axes.first())
-                    == Some(&eta_compiler::plan::Dimension::Symbolic(
-                        eta_compiler::plan::SymbolicExtent::SampledRows,
-                    ));
+                    .is_some_and(is_readout_plane);
                 // The first output whose readout rows the stage reads is the
                 // plane its kernels bind; another's are read at its seat.
                 let read = if plane && readout.is_none_or(|first| first == slot) {
@@ -1661,6 +1672,48 @@ impl Prepared {
         self.seat_rows(first)?;
         self.regroup()?;
         Ok(true)
+    }
+
+    /// The bytes that lay at `from` lie in `held` now: every output seated
+    /// inside them is read there.
+    pub fn move_seats(&mut self, from: u64, held: &super::held::Held) -> Result<()> {
+        let follow = |seat: &mut Slot| -> bool {
+            let apart = (seat.base.address_at(seat.offset))
+                .and_then(|at| at.checked_sub(from))
+                .filter(|&apart| apart < held.bytes());
+            if let Some(apart) = apart {
+                seat.base = held.buffer().clone();
+                seat.offset = held.offset() + apart;
+            }
+            apart.is_some()
+        };
+        let mut moved = Vec::new();
+        for (slot, seat) in self.outputs.iter_mut().enumerate() {
+            let Some(seat) = seat else {
+                continue;
+            };
+            if !follow(seat) {
+                continue;
+            }
+            self.seats[slot].at = address_of(&seat.base, seat.offset)?;
+            self.addresses.write(
+                (slot * size_of::<OutputSeat>()) as u64,
+                &record_bytes(&self.seats[slot]),
+            )?;
+            moved.push(slot);
+        }
+        for (&(first, _), seat) in &mut self.row_seats {
+            if follow(seat) {
+                moved.push(first);
+            }
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        for first in moved {
+            self.seat_rows(first)?;
+        }
+        self.regroup()
     }
 
     /// Whether this stage reads output `name` at a lane past 0: its lanes'
@@ -2309,7 +2362,7 @@ impl Batch {
                 values * size_of::<u32>() as u64,
                 (plan.channel_bindings.len() * size_of::<u32>()) as u64,
             ),
-            rows.max(1),
+            indexed_rows(plan, rows),
             ((plan.output_pitch as usize).max(1) * size_of::<OutputSeat>()) as u64,
             plan.fused.len(),
         ))

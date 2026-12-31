@@ -1,0 +1,22 @@
+# Blocks a lane of a denoiser passes over (`load("./lib/skips.poem", ...)`):
+# what a release guides by where its unconditional, or a prediction beside it,
+# is denoised without some of the blocks. A lane reads the input `skips`, a
+# number a block, 1 where it leaves the block out; the model's meta states it
+# (`skips = skipping(blocks, unconditional)`), and whoever samples binds it.
+
+def skipping(blocks, unconditional = []):
+    """What a model's meta states of the `blocks` a lane may skip: the input
+    that says which, and those its release's `unconditional` lanes skip where
+    a request says nothing."""
+    return {"input": "skips", "blocks": blocks, "unconditional": unconditional}
+
+def skipped(arm, blocks):
+    """Whether each lane of `arm` skips each of its `blocks`: a column a block."""
+    skips = arm.input("skips", "lane", blocks, dtype.f32)
+    return [skips.gather_cols(fill_like(skips, float(i))).gt(0.5) for i in range(blocks)]
+
+def unless(skip, before, after):
+    """`after`, a block's rows, or `before`, what the block read, in the lanes
+    that `skip` it: chosen, not scaled, so nothing of a skipped block is left,
+    whatever it holds."""
+    return skip.expand_as(after).select(before.cast(dtype.f32), after.cast(dtype.f32)).cast(after.dtype)

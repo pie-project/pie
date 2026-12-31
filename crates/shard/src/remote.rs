@@ -494,6 +494,27 @@ async fn run_client_stream_loop<S>(
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
+            ev = write_ev_rx.recv() => match ev {
+                Some(ClientWriteEv::PingFlushed) => {
+                    if matches!(ping_state, PingState::Queued) {
+                        let timeout = heartbeat_timeout_for_tx_bytes(tx_bytes_since_rx.load(Ordering::Relaxed));
+                        ping_state = PingState::AwaitingPong { sent_at: tokio::time::Instant::now(), timeout };
+                    }
+                }
+                Some(ClientWriteEv::Failed(e)) => {
+                    let r = format!("remote shard {addr_io} write failed: {e}");
+                    tracing::warn!("{r}");
+                    disc_io.store(true, Ordering::Release);
+                    let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
+                    push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                    break;
+                }
+                // The goodbye is out: the shard's end is no fault from here.
+                None => {
+                    let _ = (&mut shutdown_rx).await;
+                    break;
+                }
+            },
             frame = in_rx.recv() => match frame {
                 Some(Ok((TAG_PONG, _))) => {
                     last_rx = tokio::time::Instant::now();
@@ -536,23 +557,6 @@ async fn run_client_stream_loop<S>(
                     push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
                     break;
                 }
-            },
-            ev = write_ev_rx.recv() => match ev {
-                Some(ClientWriteEv::PingFlushed) => {
-                    if matches!(ping_state, PingState::Queued) {
-                        let timeout = heartbeat_timeout_for_tx_bytes(tx_bytes_since_rx.load(Ordering::Relaxed));
-                        ping_state = PingState::AwaitingPong { sent_at: tokio::time::Instant::now(), timeout };
-                    }
-                }
-                Some(ClientWriteEv::Failed(e)) => {
-                    let r = format!("remote shard {addr_io} write failed: {e}");
-                    tracing::warn!("{r}");
-                    disc_io.store(true, Ordering::Release);
-                    let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
-                    push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
-                    break;
-                }
-                None => {}
             },
             _ = hb_tick.tick() => match ping_state {
                 PingState::AwaitingPong { sent_at, timeout } => {
@@ -597,6 +601,11 @@ impl RemoteClient {
     {
         let rt = shared_remote_runtime()?;
         let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<ClientOutMsg>();
+        {
+            let mut leads = LEADS.lock().expect("leads poisoned");
+            leads.retain(|lead| lead.strong_count() > 0);
+            leads.push(out_tx.downgrade());
+        }
         let (reply_tx, reply_rx) = mpsc::channel::<ClientInReply>();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -773,6 +782,34 @@ impl RemoteClient {
     }
 }
 
+/// The leaders' ends of the connections to shards of other processes.
+static LEADS: Mutex<Vec<tokio_mpsc::WeakUnboundedSender<ClientOutMsg>>> = Mutex::new(Vec::new());
+
+/// Tells every shard this process leads that it goes in order, and waits up
+/// to `within` for the words to be out: for a process that leaves before its
+/// clients are dropped. A shard told nothing takes the end of its connection
+/// for its leader's fault.
+pub fn say_goodbye(within: Duration) {
+    let leads: Vec<_> = {
+        let leads = LEADS.lock().expect("leads poisoned");
+        (leads
+            .iter()
+            .filter_map(tokio_mpsc::WeakUnboundedSender::upgrade))
+        .collect()
+    };
+    goodbye(&leads, within);
+}
+
+fn goodbye(leads: &[tokio_mpsc::UnboundedSender<ClientOutMsg>], within: Duration) {
+    for lead in leads {
+        let _ = lead.send(ClientOutMsg::Shutdown);
+    }
+    let began = std::time::Instant::now();
+    while began.elapsed() < within && !leads.iter().all(|lead| lead.is_closed()) {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Drop for RemoteClient {
     fn drop(&mut self) {
         let _ = self.out_tx.send(ClientOutMsg::Shutdown);
@@ -811,7 +848,7 @@ enum ServerWorkerReq {
 }
 
 /// Serves `backend` over an already-authenticated bidirectional stream (dialed
-/// by a `pie serve --join` shard follower), enforcing `ABORT_GRACE` hard-exit
+/// by a `pie-worker --join` shard follower), enforcing `ABORT_GRACE` hard-exit
 /// on ungraceful coordinator loss after open.
 pub async fn serve_connected_shard<S>(
     stream: S,
@@ -842,6 +879,7 @@ pub async fn serve_connected_shard<S>(
         .spawn(move || {
             let _ = backend.bind_thread();
             while let Ok(msg) = req_rx.recv() {
+                let _drained = engine::memory::drained();
                 match msg {
                     ServerWorkerReq::Sync(buf) => {
                         let (response, opened_ok) = dispatch_sync(backend.as_mut(), &buf);
@@ -1054,6 +1092,39 @@ mod tests {
         );
         drop(client);
         let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), srv_task).await });
+    }
+
+    /// A leader that leaves with its clients undropped has told its shards
+    /// so, and takes their ends for no fault.
+    #[test]
+    fn a_goodbye_reaches_a_shard_and_its_end_is_no_fault() {
+        let rt = shared_remote_runtime().unwrap();
+        let (mut shard_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut client = RemoteClient::from_stream(
+            client_io,
+            ConnectedShardMeta {
+                peer_label: "follower".into(),
+                backend_kind: "cpu".into(),
+                data_port: None,
+                comm_advertise: Vec::new(),
+                fire_ceiling: None,
+            },
+        )
+        .unwrap();
+        let faults = Arc::new(AtomicUsize::new(0));
+        let heard = Arc::clone(&faults);
+        client.set_event_sink(Arc::new(move |ev| {
+            if matches!(ev, ShardEvent::Fault(_)) {
+                heard.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+        goodbye(&[client.out_tx.clone()], Duration::from_secs(5));
+        let told = rt.block_on(async { read_tagged_frame(&mut shard_io).await });
+        assert_eq!(told.expect("a frame").0, TAG_SHUTDOWN);
+        drop(shard_io);
+        // Past the client's next look at a connection that is gone.
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(faults.load(Ordering::Acquire), 0);
     }
 
     /// States a new kv target from inside every apply, as a pool does when

@@ -1,7 +1,7 @@
 //! Hardware gate: uneven pipeline parallelism (auto-weighted from per-device
 //! VRAM budgets) and `TP x PP` over pull-rendezvous on one GPU:
-//! `pie serve --join` processes for every rank except the leader, and
-//! `pie serve --pp P [--tp T] --rendezvous` as stage 0's rank 0, connected to
+//! `pie-worker --join` processes for every rank except the leader, and
+//! `pie-worker --pp P [--tp T] --rendezvous` as stage 0's rank 0, connected to
 //! an external `pie-controller` and `pie-gateway`.
 //!
 //! Run: `cargo test --release --features metal --test pp_topology_serve_gate -- --nocapture --test-threads=1`
@@ -297,13 +297,13 @@ fn one_rank(zt: &Path, home: &Path, what: &str) -> Vec<Position> {
 }
 
 fn reference(zt: &Path, tmp: &Path) -> (Vec<Position>, Option<RelRmseStats>) {
-    let reference = one_rank(zt, &tmp.join("one-home"), "1-rank pie serve");
+    let reference = one_rank(zt, &tmp.join("one-home"), "1-rank pie-server");
     let baseline = BACKEND.nudge.and_then(|make_nudge| {
         let (device, dumped) = probe_profile_dump(&tmp.join("probe-home"), BACKEND.engine)?;
         let nudge = make_nudge(&dumped);
         let home = tmp.join("one-nudged-home");
         write_user_profile_override(&home, BACKEND.engine, &device, &nudge);
-        let nudged = one_rank(zt, &home, "1-rank nudged pie serve");
+        let nudged = one_rank(zt, &home, "1-rank nudged pie-server");
         Some(compare("1-rank nudged", &reference, &nudged).0)
     });
     (reference, baseline)
@@ -393,7 +393,7 @@ fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, pp: u32, tp: u32, member_budgets
             BACKEND.device,
             Some(zt),
             Some(fb),
-            &format!("{} {tag} follower {idx} pie serve --join", BACKEND.label),
+            &format!("{} {tag} follower {idx} pie-worker --join", BACKEND.label),
         ));
     }
 
@@ -416,7 +416,7 @@ fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, pp: u32, tp: u32, member_budgets
     let serve = ProcessGuard::spawn_and_wait(
         &mut cmd,
         "Cluster runtime ready",
-        format!("{} {tag} pie serve --rendezvous", BACKEND.label),
+        format!("{} {tag} pie-worker --rendezvous", BACKEND.label),
         Duration::from_secs(600),
     );
     cluster
@@ -462,7 +462,7 @@ fn uneven_pp3_by_auto_vram_weights_answers_one_rank_bit_for_bit() {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
-    let reference = one_rank(&zt, &tmp.path().join("one-home"), "1-rank pie serve");
+    let reference = one_rank(&zt, &tmp.path().join("one-home"), "1-rank pie-server");
 
     let b = BACKEND.dev_gib << 30;
     let weights = spawn_mesh(&zt, tmp.path(), "pp3-auto-weights", 3, 1, &[b, 2 * b, b]);

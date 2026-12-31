@@ -1,7 +1,7 @@
 //! A registration binds within what the device serving it states
-//! (`validate::bind_within`): a guest that declares a stage whose values
-//! pass an instance's state room is refused by name, at its bind, before
-//! the host evaluates any of it or the device lays any of it.
+//! (`validate::bind_within`): where that device holds a stage's values whole,
+//! a guest that declares a stage whose values pass an instance's state room is
+//! refused by name, before the host evaluates any of it or the device lays any.
 
 use eta_ir::container::{StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -28,6 +28,7 @@ fn broadcast(shape: Shape) -> TraceContainer {
 fn a_stage_past_its_budget_is_refused_by_name() {
     let room = Budget {
         room_bytes: 1 << 20,
+        stages_whole: true,
         submit: None,
     };
     let fits = bind_within(
@@ -56,10 +57,18 @@ fn a_stage_past_its_budget_is_refused_by_name() {
         }
     );
     assert!(refused.to_string().contains("state room"), "{refused}");
+    // Where the engine sizes a stage at its bind, the bind refuses it.
+    let sized = Budget {
+        stages_whole: false,
+        ..room
+    };
+    let wide = broadcast(Shape::matrix(1 << 16, 1 << 20));
+    assert!(bind_within(wide, vec![], EngineCaps::default(), sized).is_ok());
 
     // The exact room binds; a byte less does not.
     let exact = Budget {
         room_bytes: 4 + 4 * 1024,
+        stages_whole: true,
         submit: None,
     };
     assert!(
@@ -73,6 +82,7 @@ fn a_stage_past_its_budget_is_refused_by_name() {
     );
     let short = Budget {
         room_bytes: 3 + 4 * 1024,
+        stages_whole: true,
         submit: None,
     };
     assert!(matches!(
@@ -97,6 +107,7 @@ fn a_stage_past_a_u64_of_bytes_is_refused_by_name() {
         EngineCaps::default(),
         Budget {
             room_bytes: u64::MAX,
+            stages_whole: true,
             submit: None,
         },
     )

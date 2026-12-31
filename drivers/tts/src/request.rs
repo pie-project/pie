@@ -1,10 +1,16 @@
 //! OpenAI's speech request, `/v1/audio/speech`'s JSON body: `model`,
 //! `input`, `voice`, `response_format`, `speed`, `instructions` and
-//! `stream_format`, and `language` (not OpenAI's: the language spoken,
-//! where the model is told one) and `seed` (not OpenAI's: the seed of its
-//! draws, as a response's `x-seed` answered it, to speak it again). A field
-//! OpenAI documents and this driver cannot honour is refused by name; a key
-//! it does not know is passed over, as on every route.
+//! `stream_format`, and, not OpenAI's, `language` (the language spoken,
+//! where the model is told one), `seed` (the seed of its draws, as a
+//! response's `x-seed` answered it, to speak it again), `seconds` (how long
+//! the speech is wished to last, for a model told so), `normalize` (`false`
+//! speaks a text as it is given, for a model whose release cleans one),
+//! `phonemes` (`true` where `input` is those a model reads, not text),
+//! `early_end` (`true` ends speech however soon, as the release of a model held
+//! from that does, and says a long text whole) and `context` (the turns spoken before,
+//! for a model that goes on from them).
+//! A field OpenAI documents and this driver cannot honour is refused by name;
+//! a key it does not know is passed over, as on every route.
 
 use compat::ApiError;
 use serde::Deserialize;
@@ -23,15 +29,56 @@ pub enum Encoding {
 pub struct SpeechRequest {
     pub model: Option<String>,
     pub input: String,
+    /// The voice it names; until one is taken for it, none where it names none.
     pub voice: String,
+    /// Whether `voice` was taken for it, which names none.
+    pub unnamed: bool,
     pub encoding: Encoding,
     pub language: Option<String>,
     /// How much faster than as the model speaks, from 0.25 to 4 (1 unless
     /// the request says): a model that cannot honour it refuses it.
     pub speed: f64,
     pub seed: Option<u64>,
+    /// The seconds it is wished to last: a model that is told no length
+    /// refuses them.
+    pub seconds: Option<f32>,
+    /// Whether the text is cleaned before it is spoken, where a model's
+    /// release cleans one (it is unless the request says): a model whose
+    /// release does not refuses it.
+    pub normalize: Option<bool>,
+    /// Whether `input` is phonemes, not text: a model that reads none refuses
+    /// them.
+    pub phonemes: bool,
+    /// Whether speech may end too soon to have said its text, for a model whose
+    /// program holds it from that (it may not unless the request says): any
+    /// other refuses it.
+    pub early_end: Option<bool>,
     /// How it is to be said: a model that reads none refuses them.
     pub instructions: Option<String>,
+    /// The turns spoken before, the first first: a model that hears none
+    /// refuses them.
+    pub context: Vec<Spoken>,
+}
+
+/// Whose a turn of a conversation is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// A turn spoken before the request's: whose voice, or, for a model that
+/// answers a user, whose turn, what it says and its audio (a base64 sound
+/// file).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spoken {
+    #[serde(default)]
+    pub voice: String,
+    pub role: Option<Role>,
+    pub text: String,
+    pub audio: String,
 }
 
 /// The most characters `input` holds, as OpenAI's.
@@ -48,17 +95,34 @@ struct Wire {
     stream_format: Option<String>,
     language: Option<String>,
     seed: Option<u64>,
+    seconds: Option<f64>,
+    normalize: Option<bool>,
+    early_end: Option<bool>,
+    #[serde(default)]
+    phonemes: bool,
+    #[serde(default)]
+    context: Vec<Spoken>,
 }
 
 /// The request in `body`.
 pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
+    let ask = opening(body)?;
+    if ask.input.trim().is_empty() {
+        return Err(ApiError::openai(
+            "the request says no `input`",
+            Some("input"),
+        ));
+    }
+    Ok(ask)
+}
+
+/// The request in `body`, whose text may be still to come: its `input` then
+/// says nothing yet.
+pub fn opening(body: &[u8]) -> Result<SpeechRequest, ApiError> {
     let wire: Wire = serde_json::from_slice(body).map_err(|why| {
         ApiError::openai(format!("the body is not a speech request: {why}"), None)
     })?;
-    let input = wire
-        .input
-        .filter(|i| !i.trim().is_empty())
-        .ok_or_else(|| ApiError::openai("the request says no `input`", Some("input")))?;
+    let input = wire.input.unwrap_or_default();
     if input.chars().count() > MAX_INPUT {
         return Err(ApiError::openai(
             format!("`input` is longer than {MAX_INPUT} characters"),
@@ -73,12 +137,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
                 Some("voice"),
             ));
         }
-        _ => {
-            return Err(ApiError::openai(
-                "the request names no `voice`",
-                Some("voice"),
-            ));
-        }
+        _ => String::new(),
     };
     // OpenAI's default is mp3, which is not encoded here: unsaid, a WAV.
     let encoding = match wire.response_format.as_deref() {
@@ -100,11 +159,15 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         }
     };
     let speed = wire.speed.unwrap_or(1.0);
-    if !(0.25..=4.0).contains(&speed) {
-        return Err(ApiError::openai(
-            format!("speed {speed} is not from 0.25 to 4"),
-            Some("speed"),
-        ));
+    compat::numbers::held("speed", speed, &(0.25..=4.0))
+        .map_err(|why| ApiError::openai(why, Some("speed")))?;
+    let refuse = |why| ApiError::openai(why, Some("seconds"));
+    let seconds = (wire.seconds)
+        .map(|x| compat::numbers::held("seconds", x, &(0.0..=compat::numbers::LARGEST)))
+        .transpose()
+        .map_err(refuse)?;
+    if seconds == Some(0.0) {
+        return Err(refuse("`seconds` must be more than 0".to_string()));
     }
     match wire.stream_format.as_deref() {
         None | Some("audio") => {}
@@ -124,12 +187,18 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
     Ok(SpeechRequest {
         model: wire.model,
         input,
+        unnamed: voice.is_empty(),
         voice,
         encoding,
         language: wire.language.filter(|l| !l.trim().is_empty()),
         speed,
         seed: wire.seed,
+        seconds,
+        normalize: wire.normalize,
+        phonemes: wire.phonemes,
+        early_end: wire.early_end,
         instructions: wire.instructions.filter(|i| !i.trim().is_empty()),
+        context: wire.context,
     })
 }
 
@@ -149,7 +218,8 @@ mod tests {
         };
         assert_eq!(param(r#"{"voice": "ryan"}"#), "input");
         assert_eq!(param(r#"{"input": " ", "voice": "ryan"}"#), "input");
-        assert_eq!(param(r#"{"input": "Hi"}"#), "voice");
+        let unnamed = parsed(r#"{"input": "Hi"}"#).unwrap();
+        assert!(unnamed.unnamed && unnamed.voice.is_empty());
         assert_eq!(param(r#"{"input": "Hi", "voice": {"id": "v1"}}"#), "voice");
         assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "response_format": "mp3"}"#),
@@ -164,6 +234,10 @@ mod tests {
             "speed"
         );
         assert_eq!(
+            param(r#"{"input": "Hi", "voice": "ryan", "seconds": 0}"#),
+            "seconds"
+        );
+        assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "stream_format": "sse"}"#),
             "stream_format"
         );
@@ -173,6 +247,15 @@ mod tests {
         );
         assert_eq!(param(&long), "input");
         assert_eq!(parsed("not json").unwrap_err().status, 400);
+        // An earlier turn says whose it is, what it says and its audio.
+        let turn = |context: &str| {
+            parsed(&format!(
+                r#"{{"input": "Hi", "voice": "0", "context": [{context}]}}"#
+            ))
+        };
+        let heard = turn(r#"{"voice": "1", "text": "Hello.", "audio": "UklG"}"#).unwrap();
+        assert_eq!(heard.context[0].voice, "1");
+        assert!(turn(r#"{"voice": "1", "text": "Hello."}"#).is_err());
     }
 
     #[test]

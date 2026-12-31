@@ -5,16 +5,13 @@
 # Llama-3 8B and CLIP-L text encoders, and the 16-channel causal 3D VAE. Its
 # readings: `text` (Llama), `clip`, `denoise`, `vae.decode`, `vae.encode` and
 # `schedule`, the flow schedule it samples under (the steps asked, at its
-# shift). The double- and single-stream blocks' linears, their modulation
-# among them, are the group `blocks`; the refiner, the embedders, the final
-# layer and both encoders' projections the group `proj`; the VAE states its
-# own dtypes. Read from a diffusers pipeline.
+# shift). Read from a diffusers pipeline.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "published", "sized")
+load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
@@ -22,8 +19,8 @@ load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled vector, or guidance."""
     s = struct(
-        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
-        linear_2 = linear(dim, dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -38,32 +35,23 @@ def refiner_block(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
-        out = linear(dim, dim, group = "proj", bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = c.eps),
-        ff_in = linear(dim, c.inter, group = "proj", bias = True),
-        ff_out = linear(c.inter, dim, group = "proj", bias = True),
-        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
+        ff_in = linear(dim, c.inter, bias = True),
+        ff_out = linear(c.inter, dim, bias = True),
+        norm_out = linear(dim, 2 * dim, bias = True),
     )
 
-    def forward(s, x, ref_c, lanes_txt, txt_g):
+    def forward(s, x, ref_c):
         gate_msa, gate_mlp = ops.gather.split_cols(s.norm_out(ref_c), dim)
         h = s.norm1(x)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(h), txt_g.perm),
-            ops.gather.pack_rows(s.k(h), txt_g.perm),
-            ops.gather.pack_rows(s.v(h), txt_g.perm),
-            txt_g.csr,
-            txt_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        x = gated_residual_add(x, gate_msa, s.out(ops.gather.unpack_rows(o, txt_g.perm)), lanes_txt)
+        o = ops.attention(s.q(h), s.k(h), s.v(h), hd, sm_scale)
+        x = gated_residual_add(x, gate_msa, s.out(o))
         ff = s.ff_out(ops.elemwise.silu(s.ff_in(s.norm2(x))))
-        return gated_residual_add(x, gate_mlp, ff, lanes_txt)
+        return gated_residual_add(x, gate_mlp, ff)
 
     return module(s, forward)
 
@@ -71,23 +59,23 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (video or text) of a HunyuanVideo double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, group = "blocks", bias = True),
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        mod = linear(dim, 6 * dim, bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "blocks", bias = True),
-        ff_in = linear(dim, inter, group = "blocks", bias = True),
-        ff_out = linear(inter, dim, group = "blocks", bias = True),
+        out = linear(dim, dim, bias = True),
+        ff_in = linear(dim, inter, bias = True),
+        ff_out = linear(inter, dim, bias = True),
     )
 
-    def forward(s, x, stemb, lanes, positions, apply_rope):
+    def forward(s, x, stemb, positions, apply_rope):
         mods = s.mod(stemb)
         a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
         a_gate, rem = ops.gather.split_cols(rem, dim)
         m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
-        h = modulate(layernorm_no_scale(x, eps), a_ss, lanes, "scale_shift")
+        h = modulate(layernorm_no_scale(x, eps), a_ss, "scale_shift")
         q, k = s.q_norm(s.q(h)), s.k_norm(s.k(h))
         if apply_rope:
             q = ops.elemwise.rope_axes(q, positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
@@ -104,20 +92,20 @@ def double_block(c):
         txt = stream_side(c.dim, c.head_dim, c.inter, c.rope_dims, c.rope_theta, eps),
     )
 
-    def forward(s, carried, stemb_txt, stemb_vid, lanes_txt, lanes_vid, pos_vid, text, attention):
+    def forward(s, carried, stemb_txt, stemb_vid, pos_vid, text, attention):
         txt, vid = carried
-        tq, tk, tv, t_ag, t_mss, t_mg = s.txt(txt, stemb_txt, lanes_txt, None, False)
-        vq, vk, vv, v_ag, v_mss, v_mg = s.vid(vid, stemb_vid, lanes_vid, pos_vid, True)
+        tq, tk, tv, t_ag, t_mss, t_mg = s.txt(txt, stemb_txt, None, False)
+        vq, vk, vv, v_ag, v_mss, v_mg = s.vid(vid, stemb_vid, pos_vid, True)
         o = attention(merge([tq, vq]), merge([tk, vk]), merge([tv, vv]))
         o_txt, o_vid = o.on(text), o.on(~text)
 
-        txt = gated_residual_add(txt, t_ag, s.txt.out(o_txt), lanes_txt)
-        th = modulate(layernorm_no_scale(txt, eps), t_mss, lanes_txt, "scale_shift")
-        txt = gated_residual_add(txt, t_mg, s.txt.ff_out(ops.elemwise.gelu(s.txt.ff_in(th), True)), lanes_txt)
+        txt = gated_residual_add(txt, t_ag, s.txt.out(o_txt))
+        th = modulate(layernorm_no_scale(txt, eps), t_mss, "scale_shift")
+        txt = gated_residual_add(txt, t_mg, s.txt.ff_out(ops.elemwise.gelu(s.txt.ff_in(th), True)))
 
-        vid = gated_residual_add(vid, v_ag, s.vid.out(o_vid), lanes_vid)
-        vh = modulate(layernorm_no_scale(vid, eps), v_mss, lanes_vid, "scale_shift")
-        vid = gated_residual_add(vid, v_mg, s.vid.ff_out(ops.elemwise.gelu(s.vid.ff_in(vh), True)), lanes_vid)
+        vid = gated_residual_add(vid, v_ag, s.vid.out(o_vid))
+        vh = modulate(layernorm_no_scale(vid, eps), v_mss, "scale_shift")
+        vid = gated_residual_add(vid, v_mg, s.vid.ff_out(ops.elemwise.gelu(s.vid.ff_in(vh), True)))
         return (txt, vid)
 
     return module(s, forward)
@@ -129,26 +117,26 @@ def single_block(c):
     eps = c.eps
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod = linear(dim, 3 * dim, group = "blocks", bias = True),
-        q = linear(dim, dim, group = "blocks", bias = True),
-        k = linear(dim, dim, group = "blocks", bias = True),
-        v = linear(dim, dim, group = "blocks", bias = True),
+        mod = linear(dim, 3 * dim, bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, group = "blocks", bias = True),
-        out_attn = linear(dim, dim, group = "blocks", bias = True),
-        out_mlp = linear(c.inter, dim, group = "blocks"),
+        mlp_in = linear(dim, c.inter, bias = True),
+        out_attn = linear(dim, dim, bias = True),
+        out_mlp = linear(c.inter, dim),
     )
 
-    def forward(s, x, stemb, lanes, positions, attention):
+    def forward(s, x, stemb, positions, attention):
         ss, gate = ops.gather.split_cols(s.mod(stemb), 2 * dim)
-        h = modulate(layernorm_no_scale(x, eps), ss, lanes, "scale_shift")
+        h = modulate(layernorm_no_scale(x, eps), ss, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         o = attention(q, k, s.v(h))
         a = s.out_attn(o)
         f = s.out_mlp(ops.elemwise.gelu(s.mlp_in(h), True))
-        return gated_residual_add(x, gate, residual_add(a, f), lanes)
+        return gated_residual_add(x, gate, residual_add(a, f))
 
     return module(s, forward)
 
@@ -160,8 +148,8 @@ def denoiser(c):
     patch = [c.patch_t, c.patch, c.patch]
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        x_embed = linear(in_ch, dim, group = "proj", bias = True),
-        context_proj = linear(c.text_dim, dim, group = "proj", bias = True),
+        x_embed = linear(in_ch, dim, bias = True),
+        context_proj = linear(c.text_dim, dim, bias = True),
         ref_t_embed = embedder(256, dim),
         ref_vec_embed = embedder(c.text_dim, dim),
         refiner = [refiner_block(c) for _ in range(c.refiner_layers)],
@@ -170,55 +158,43 @@ def denoiser(c):
         g_embed = embedder(256, dim) if c.guidance_embeds else None,
         double = [double_block(c) for _ in range(c.double_blocks)],
         single = [single_block(c) for _ in range(c.single_blocks)],
-        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
-        proj_out = linear(dim, in_ch, group = "proj", bias = True),
+        norm_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, in_ch, bias = True),
     )
 
     def forward(s, arm):
         text = fact.switch("stream", "context")
         txt_in, vid_in = arm.on(text), arm.on(~text)
-        lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
         # A text row's index lands in the fourth column, past the three kept:
         # it reads (0, 0, 0) and turns by none, as its release rotates the
         # picture's rows alone (`query[:, :-text]`, diffusers'
         # transformer_hunyuan_video.py:84-105).
         cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
-
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        txt_g = struct(perm = txt_in.row_permutation(), csr = txt_in.group_indptr())
+        positions = merge([arm.on(given).input("positions", "row", 3, dtype.f32), cells.on(~given)])
 
         def attention(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, joint.perm),
-                ops.gather.pack_rows(k, joint.perm),
-                ops.gather.pack_rows(v, joint.perm),
-                joint.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, joint.perm)
+            return ops.attention(q, k, v, hd, sm_scale)
 
-        t = arm.input("timestep", dtype.f32, "lane", 1)
-        t_sin = sinusoid(t, 256, 10000.0, True, 1.0)
+        t = arm.input("timestep", "lane", 1, dtype.f32)
+        # (its release hands each sinusoid to its embedder in the weights'
+        # dtype, and the modulations read what they make: hyvideo/modules/
+        # embed_layers.py:153-155)
+        t_sin = sinusoid(t, 256, 10000.0, True, 1.0).cast()
         temb = s.t_embed(t_sin)
-        pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
+        pooled = arm.input("pooled", "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
             # Its release hands the guidance over in the transformer's
             # dtype times 1000, a product of that dtype: bf16(bf16(g) * 1000),
             # 6016 at its 6.0 (hyvideo/diffusion/pipelines/
             # pipeline_hunyuan_video.py:976-985).
-            g = arm.input("guidance", dtype.f32, "lane", 1)
-            g = ((g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16)).cast(dtype.f32)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True)))
+            g = arm.input("guidance", "lane", 1, dtype.f32)
+            g = ((g.cast().cast(dtype.f32) * 1000.0).cast()).cast(dtype.f32)
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True).cast()))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_vid = stemb.on(text), stemb.on(~text)
-        lanes_txt, lanes_vid = lanes.on(text), lanes.on(~text)
         pos_vid = positions.on(~text)
 
         # The refiner's pooled text: the mean of a prompt's own rows, before
@@ -226,30 +202,26 @@ def denoiser(c):
         # hyvideo/modules/token_refiner.py:222-229): here the rows of its
         # lane, read unpadded.
         # (at most the 256 rows its release reads past its template's 95)
-        context = txt_in.input("context", dtype.bf16, "row", c.text_dim, rows = most(256))
-        pooled_txt = ops.gather.segment_pool(
-            ops.gather.pack_rows(context, txt_in.row_permutation()),
-            txt_in.lane_indptr(),
-            "mean",
-        ).cast(dtype.bf16)
+        context = txt_in.input("context", "row", c.text_dim, rows = most(256))
+        pooled_txt = context.pool("mean").cast()
         ref_c = ops.elemwise.silu(ops.elemwise.add(s.ref_t_embed(t_sin.on(text)), s.ref_vec_embed(pooled_txt)))
         txt = s.context_proj(context)
         for rb in s.refiner:
-            txt = rb(txt, ref_c, lanes_txt, txt_g)
+            txt = rb(txt, ref_c)
 
         grid, tgrid = vid_in.grid(), vid_in.token_grid(patch)
-        latents = vid_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(latents_read(c)))
+        latents = vid_in.input("latents", "voxel", c.latent_ch, default = default_clip(c))
         vid = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
-            txt, vid = b((txt, vid), stemb_txt, stemb_vid, lanes_txt, lanes_vid, pos_vid, text, attention)
+            txt, vid = b((txt, vid), stemb_txt, stemb_vid, pos_vid, text, attention)
         x = merge([txt, vid])
         for b in s.single:
-            x = b(x, stemb, lanes, positions, attention)
+            x = b(x, stemb, positions, attention)
 
         target = x.on(~text)
         mod_out = s.norm_out(stemb_vid)
-        h = modulate(layernorm_no_scale(target, c.eps), mod_out, lanes_vid, "scale_shift")
+        h = modulate(layernorm_no_scale(target, c.eps), mod_out, "scale_shift")
         velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch, grid)
         output("velocity", velocity)
         return velocity
@@ -262,9 +234,9 @@ def llama_layer(c, kv):
     kv_state = state([tokens, 2, c.te_kv_heads, c.te_head_dim], kv)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False, group = "proj"),
+        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, kv_state, c.te_theta, eps = c.te_eps, scores = False),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
-        mlp = swiglu(hidden, c.te_inter, group = "proj"),
+        mlp = swiglu(hidden, c.te_inter),
     )
 
     def forward(s, y, arm, positions):
@@ -280,14 +252,14 @@ def llama_encoder(c, kv):
     hyvideo/config.py:125-135: skip 2, no `--apply-final-norm`). The
     layers past them, and its final norm, are not run."""
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
+        embed = embed(c.te_vocab, c.te_hidden),
         layers = [llama_layer(c, kv) for _ in range(c.te_layers - c.te_skip)],
     )
 
     def forward(s, arm):
         positions = arm.positions()
-        # (one prompt a pass, at most the 351 tokens its release cuts at)
-        y = s.embed(arm.tokens(lanes = 1, most = 351))
+        # (at most the 351 tokens its release cuts a prompt at)
+        y = s.embed(arm.tokens(most = 351))
         for layer in s.layers:
             y = layer(y, arm, positions)
         output("hidden", y)
@@ -318,7 +290,7 @@ def vae(c):
             stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         up_res.append(stage)
-        up_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
+        up_conv.append(conv3d(ch, ch, 27, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
 
     dn_res, dn_conv = [], []
     c_prev = c.vae_blocks[0]
@@ -328,28 +300,28 @@ def vae(c):
             stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         dn_res.append(stage)
-        dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
+        dn_conv.append(conv3d(ch, ch, 27, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
 
     s = struct(
-        quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
-        post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
-        dec_in = conv3d(c.latent_ch, top, 27, dtype.bf16, bias = dtype.f32),
+        quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, bias = dtype.f32),
+        post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, bias = dtype.f32),
+        dec_in = conv3d(c.latent_ch, top, 27, bias = dtype.f32),
         dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
         dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
-        dec_out = conv3d(c.vae_blocks[0], 3, 27, dtype.bf16, bias = dtype.f32),
-        enc_in = conv3d(3, c.vae_blocks[0], 27, dtype.bf16, bias = dtype.f32),
+        dec_out = conv3d(c.vae_blocks[0], 3, 27, bias = dtype.f32),
+        enc_in = conv3d(3, c.vae_blocks[0], 27, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
         enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         enc_norm = group_norm(top, c.vae_groups, c.eps),
-        enc_out = conv3d(top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
+        enc_out = conv3d(top, 2 * c.latent_ch, 27, bias = dtype.f32),
     )
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(decode_run(c), of = latents_read(c)))
+        z = decode_arm.input("latents", "voxel", c.latent_ch, default = default_clip(c))
         z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast(z.dtype)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for i, (stage, upc) in enumerate(zip(s.dec_up_res, s.dec_up_conv)):
@@ -364,7 +336,7 @@ def vae(c):
         output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(encode_run(c), of = c.largest * c.largest_frames)), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", "voxel", 3), egrid, shape3)[0]
         for i, (stage, dnc) in enumerate(zip(s.enc_dn_res, s.enc_dn_conv)):
             for res in stage:
                 eh = res(eh, egrid)
@@ -394,9 +366,6 @@ def hunyuan_video(c, kv = dtype.bf16):
             c.clip_max_pos,
             c.clip_eps,
             kv,
-            embed_dtype = dtype.bf16,
-            # (its prompt cut or padded to its 77 positions)
-            most = c.clip_max_pos,
         ),
         vae = vae(c),
         tokenizer = LLAMA3_TOKENIZER,
@@ -418,29 +387,22 @@ def hunyuan_video(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    # Imported to a target, the blocks' linears are held at it and the
-    # rest wide: the set Tencent's own FP8 export quantizes (every Linear
-    # under `double_blocks` or `single_blocks`, weights only). Both text
-    # encoders stay wide, as the release ships them; quantized blocks seat the
-    # 13B on one 46 GB card without them.
-    def precisions(target):
-        return {"proj": compute(target)}
-
     # A prompt is Llama's rows in its format's template, the template's own
     # cut, and CLIP-L's pooled at its end of text over the prompt as given,
     # cut or padded to 77 (hyvideo/text_encoder/__init__.py:248-249, :174).
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             # Its release cuts the templated prompt at 256 tokens past the
             # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
             # pipeline_hunyuan_video.py:80, :206, :231-241) and pads it out,
             # but masks the pads in its encoder (:247) and as keys in the
             # denoiser's attention (transformer_hunyuan_video.py:1054-1062):
-            # read as unpadded.
-            "text": {"tokenizer": "tokenizer", "max_tokens": 351, "cut": "end", "pad": "none"},
+            # read as unpadded. It strips the prompt first
+            # (Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/inference.py:599,
+            # :610).
+            "text": {"reading": "text", "clean": ["strip"], "tokenizer": "tokenizer", "max_tokens": 351, "cut": "end", "pad": "none"},
             # The largest clip it serves, a frame's pixels and its frames,
             # and the documentation that states it.
             # (`enforced`: its release's code refuses a larger one; else it is
@@ -454,69 +416,20 @@ def hunyuan_video(c, kv = dtype.bf16):
                 "size_multiple": 8 * c.patch,
                 "temporal_compression": 4,
                 "first_frames": 1,
-                # A clip past what one run reads is decoded in time tiles,
-                # each run alone, its first frame dropped past the first run
-                # and blended into the run before, by the first of these
-                # whose run a fire seats: its maker's, runs of 17 latent
-                # frames every 12 blended over 16 (Tencent-Hunyuan/
-                # HunyuanVideo hyvideo/vae/autoencoder_kl_causal_3d.py:
-                # 500-527, vae/config.json sample_tsize 64, on by default
-                # hyvideo/config.py:75-79), else its diffusers port's, runs of
-                # 5 every 3 blended over 4 (autoencoder_kl_hunyuan_video.py:
-                # 711-722, :1014-1048).
-                "decode_clip_tile": [
-                    {"latents": c.vae_tile_frames // 4, "stride": c.vae_tile_frames // 4 * 3 // 4, "blend": c.vae_tile_frames // 4},
-                    {"latents": 4, "stride": 3, "blend": 4},
-                ],
-                # And a frame in tiles of `vae_tile`, `vae_tile_stride` apart,
-                # as both read it (`enable_tiling`,
-                # autoencoder_kl_hunyuan_video.py:725-762, :925-977), here only
-                # past what one fire seats.
-                "decode_tile": {
-                    "pixels": c.vae_tile,
-                    "stride": c.vae_tile_stride,
-                    "blend": c.vae_tile_blend,
-                    "source": c.vae_tile_source,
-                },
-                # And its tiled encode, the same tiles, each of a run of
-                # `vae_tile_frames` frames past its first.
-                "encode_tile": {
-                    "pixels": c.vae_tile,
-                    "stride": c.vae_tile_stride,
-                    "blend": c.vae_tile_blend,
-                    "source": c.vae_encode_tile_source,
-                },
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "embedded" if c.guidance_embeds else "cfg",
             },
-            # Its release's defaults: its steps and its embedded guidance
-            # (hyvideo/config.py:266-269, :343-346); its unembedded
-            # `cfg_scale` is 1, no negative (:340).
-            "sampling": {"steps": c.steps, "guidance": 6.0},
             "conditions": [
                 {"input": "pooled", "blocks": [[encoding("clip", "tokenizer_2", c.clip_max_pos, rows = "end")]]},
             ],
         }),
     )
 
-def encode_run(c):
-    """The most pixels a fire of its encode reads: its maker's run, a tile of
-    `vae_tile` pixels a side over `vae_tile_frames` frames past its first
-    (hyvideo/vae/autoencoder_kl_causal_3d.py:361-415, :465-498)."""
-    return (c.vae_tile_frames + 1) * c.vae_tile * c.vae_tile
-
-def decode_run(c):
-    """The most latents a fire of its decode reads: its maker's run, a tile
-    of `vae_tile` pixels a side, 8 pixels a latent, over the
-    `vae_tile_frames // 4` latent frames past its first
-    (hyvideo/vae/autoencoder_kl_causal_3d.py:417-463, :500-531)."""
-    return (c.vae_tile_frames // 4 + 1) * (c.vae_tile // 8) * (c.vae_tile // 8)
-
-def latents_read(c):
-    """The most latents a lane reads: the largest clip's, 8 pixels a side and
-    4 frames to a latent past its first."""
-    return ((c.largest_frames - 1) // 4 + 1) * (c.largest // 64)
+def default_clip(c):
+    """The latents a lane reads at the default size, 8 pixels a side and 4
+    frames to a latent past its first."""
+    return default_size(c, 8, lambda n: (n - 1) // 4 + 1)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -550,7 +463,17 @@ SIZES = {
         rope_theta = 256.0,
         eps = 1e-6,
         shift = 7.0,
-        steps = 50,
+        # Its release's defaults: its steps and its embedded guidance
+        # (hyvideo/config.py:266-269, :343-346); its unembedded
+        # `cfg_scale` is 1, no negative (:340). Its 129 frames are its
+        # default (:311-313); its size is the smaller its release lists
+        # (README.md:320, 540p), not the 1280x720 it defaults to (:302-305).
+        # A clip naming no frames is cut to `least_frames` at the fewest,
+        # four latent frames past the first: ours, not its release's.
+        # (a clip drawn over another is noised to 0.8 of the steps where its
+        # request names no `strength`, as diffusers' WanVideoToVideoPipeline
+        # draws: its release has none that starts from one)
+        sampling = {"steps": 50, "guidance": 6.0, "size": {"width": 960, "height": 544}, "frames": 129, "least_frames": 17, "from_clip": {"strength": 0.8, "steps": "down"}},
         te_vocab = 128320,
         te_hidden = 4096,
         te_q_heads = 32,
@@ -576,17 +499,6 @@ SIZES = {
         # Its VAE's `scaling_factor`, which its import holds its release's
         # vae/config.json to.
         vae_scale = 0.476986,
-        # Its VAE's tile, a side's pixels, a quarter of it blended into the
-        # tiles above and left of it, and a run's frames past its first
-        # (tencent/HunyuanVideo@6204ad6a hunyuan-video-t2v-720p/vae/
-        # config.json `sample_size`, `sample_tsize`; hyvideo/vae/
-        # autoencoder_kl_causal_3d.py:122-132)
-        vae_tile = 256,
-        vae_tile_stride = 192,
-        vae_tile_blend = 256 - 192,
-        vae_tile_frames = 64,
-        vae_tile_source = "Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/vae/autoencoder_kl_causal_3d.py:122-132,417-463,500-531 (AutoencoderKLCausal3D.temporal_tiled_decode, spatial_tiled_decode)",
-        vae_encode_tile_source = "Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/vae/autoencoder_kl_causal_3d.py:122-132,361-415,465-498 (AutoencoderKLCausal3D.temporal_tiled_encode, spatial_tiled_encode)",
     ),
 }
 
@@ -596,11 +508,11 @@ FORMATS = {"13b": "hunyuan_video"}
 
 def config(size = "13b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("HunyuanVideo", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides, format = FORMATS.get(size), context = 351)
 
 def model(size = "13b", kv_dtype = None, **overrides):
     """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return hunyuan_video(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return hunyuan_video(config(size = size, **overrides), kv = dtype_named(kv_dtype or "bf16"))

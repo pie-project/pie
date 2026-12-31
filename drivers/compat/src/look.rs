@@ -59,7 +59,12 @@ fn size(v: &Value, what: &str) -> Result<(u32, u32), String> {
     ))
 }
 
-fn filter(name: &str) -> Result<media::Filter, String> {
+/// The filter a model's meta names.
+///
+/// # Errors
+///
+/// One the host has not.
+pub(crate) fn filter(name: &str) -> Result<media::Filter, String> {
     Ok(match name {
         "box" => media::Filter::Box,
         "bilinear" => media::Filter::Bilinear,
@@ -67,12 +72,17 @@ fn filter(name: &str) -> Result<media::Filter, String> {
         "bicubic" => media::Filter::Bicubic,
         "lanczos" => media::Filter::Lanczos,
         "bilinear_no_antialias" => media::Filter::BilinearNoAntialias,
+        "bicubic_no_antialias" => media::Filter::BicubicNoAntialias,
         other => {
-            return Err(format!(
-                "the model's `image.filter` names no filter: `{other}`"
-            ));
+            return Err(format!("the model's `filter` names none: `{other}`"));
         }
     })
+}
+
+/// [`filter`], of a name in a table read by its fields.
+pub(crate) fn named<'de, D: serde::Deserializer<'de>>(names: D) -> Result<media::Filter, D::Error> {
+    let name = <String as serde::Deserialize>::deserialize(names)?;
+    filter(&name).map_err(serde::de::Error::custom)
 }
 
 impl Look {
@@ -151,10 +161,12 @@ impl Look {
     /// cropped and cut to whole patches as the model reads it.
     pub fn frames(&self, bytes: &[u8]) -> Result<media::Frames, String> {
         let blob = inferlet::frames::Blob::from_bytes(bytes, "");
-        let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
+        let mut frames = media::Frames::decode_rgba(&blob).map_err(|e| format!("image: {e}"))?;
         if frames.count() > 1 {
             frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
         }
+        // (one that shows through is read over white, as its processor's)
+        frames = frames.over((255, 255, 255));
         let (h, w) = self.resized(frames.height(), frames.width());
         if (h, w) != (frames.height(), frames.width()) {
             frames = frames

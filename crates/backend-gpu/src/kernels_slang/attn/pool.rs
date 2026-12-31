@@ -5,9 +5,11 @@
 
 use dtype::Dtype;
 
+use super::kv_append::Rows;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::{KvPool, RaggedTensor, Segments, Tensor};
+use crate::kernels_slang::ssm::RowSpan;
+use crate::kernels_slang::tensor::{KvPool, RaggedTensor, Ring, Segments, Tensor};
 
 /// A compressor's state, rows of the list slots of the kv row its gather
 /// keys by (in the chunk pool): page `p`'s projection rows from word
@@ -19,6 +21,33 @@ pub struct PoolState {
     pub origin: [u32; 2],
     pub page_stride: u32,
     pub pitch: u32,
+    /// Beside a windowed row, its ring as that row's: `keys` the projection
+    /// rows, `values` the score rows.
+    pub ring: Option<Ring>,
+}
+
+impl PoolState {
+    /// The state as the ring's fold moves it, a kv row of the pages `row`
+    /// lies in: its projections the keys, its scores the values.
+    #[must_use]
+    pub fn as_rows(&self, row: &KvPool) -> KvPool {
+        let plane = |t: Tensor| Tensor {
+            width: self.pitch,
+            dtype: Dtype::Bf16,
+            ..t
+        };
+        KvPool {
+            keys: plane(row.keys),
+            values: plane(row.values),
+            seq_stride: u64::from(self.pitch),
+            head_stride: u64::from(self.pitch),
+            pool: self.pool,
+            page_stride: [self.page_stride; 2],
+            origin: self.origin,
+            ring: self.ring,
+            ..*row
+        }
+    }
 }
 
 const POOL: &str = "attn/pool.slang";
@@ -74,15 +103,16 @@ pub fn boundary_decode(
     boundary_pos: Tensor,
     boundary_req: Tensor,
     boundary_rope: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_boundary";
     boundary_tables(OP, &boundary_pos, &boundary_req);
     boundary_rope_table(OP, &boundary_pos, &boundary_rope);
-    let n = stated(OP, nonzero(OP, "rows", boundary_pos.rows)?)?;
+    let n = stated(OP, nonzero(OP, "rows", window.rows)?)?;
     let ratio = stated(OP, nonzero(OP, "the pooling ratio", ratio)?)?;
     ctx.fire(
         Fire::at(POOL, "attn_pool_boundary")
-            .apply(Grid::of([boundary_pos.rows, 1, 1], [META_BLOCK, 1, 1])),
+            .apply(Grid::of([window.rows, 1, 1], [META_BLOCK, 1, 1])),
         &[
             positions.arg(),
             boundary_pos.arg_mut(),
@@ -92,8 +122,7 @@ pub fn boundary_decode(
             request_of_token.arg(),
             n.arg(),
             ratio.arg(),
-            // Its own cut of every row-shaped value: row 0 of each.
-            0u32.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -107,15 +136,16 @@ pub fn boundary_prefill(
     boundary_pos: Tensor,
     boundary_req: Tensor,
     boundary_rope: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_boundary";
     boundary_tables(OP, &boundary_pos, &boundary_req);
     boundary_rope_table(OP, &boundary_pos, &boundary_rope);
-    let n = stated(OP, nonzero(OP, "rows", boundary_pos.rows)?)?;
+    let n = stated(OP, nonzero(OP, "rows", window.rows)?)?;
     let ratio = stated(OP, nonzero(OP, "the pooling ratio", ratio)?)?;
     ctx.fire(
         Fire::at(POOL, "attn_pool_boundary")
-            .apply(Grid::of([boundary_pos.rows, 1, 1], [META_BLOCK, 1, 1])),
+            .apply(Grid::of([window.rows, 1, 1], [META_BLOCK, 1, 1])),
         &[
             positions.data.arg(),
             boundary_pos.arg_mut(),
@@ -125,8 +155,7 @@ pub fn boundary_prefill(
             request_of_token.arg(),
             n.arg(),
             ratio.arg(),
-            // Its own cut of every row-shaped value: row 0 of each.
-            0u32.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -141,6 +170,7 @@ pub fn state_write(
     head_dim: u32,
     ratio: u32,
     state: PoolState,
+    at: Rows,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_state_write";
     let entry = dtype_dispatch!(OP, kv.dtype, { Bf16 => "attn_pool_state_write_bf16" });
@@ -183,7 +213,7 @@ pub fn state_write(
             ),
         ));
     }
-    let rows = nonzero(OP, "rows", kv.rows)?;
+    let rows = nonzero(OP, "rows", at.window.rows)?;
     let pairs = super::even_lanes(OP, "compressor row", width)?;
     super::even_lanes(OP, "state pitch", pitch)?;
     let [s0, s1, s2, s3] = state.pool.args(true);
@@ -206,6 +236,8 @@ pub fn state_write(
             pages.page_size.arg(),
             stated(OP, pitch)?.arg(),
             stated(OP, rows)?.arg(),
+            at.window.row0.arg(),
+            at.tables.arg(),
         ],
     )
 }
@@ -220,9 +252,12 @@ pub fn gather(
     state: PoolState,
     ape: Option<Tensor>,
     entries: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_gather";
-    let entry = dtype_dispatch!(OP, entries.dtype, { Bf16 => "attn_pool_gather_bf16" });
+    let entry = dtype_dispatch!(OP, entries.dtype, {
+        Bf16 => if state.ring.is_some() { "attn_pool_gather_ring_bf16" } else { "attn_pool_gather_bf16" }
+    });
     boundary_tables(OP, &boundary_pos, &boundary_req);
     if pages.page_size <= 0 {
         return Err(refuse(OP, "the pooled space's page size is zero"));
@@ -237,7 +272,7 @@ pub fn gather(
             ),
         ));
     }
-    let rows = nonzero(OP, "rows", boundary_pos.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let ratio = nonzero(OP, "the pooling ratio", ratio)?;
     let coff = match ape {
         None => compressor_coff(ratio),
@@ -282,35 +317,69 @@ pub fn gather(
     let pairs = super::even_lanes(OP, "pooled head", head_dim)?;
     super::even_lanes(OP, "state pitch", pitch)?;
     let [s0, s1, s2, s3] = state.pool.args(false);
+    let lanes: Vec<_> = state.ring.iter().map(|ring| ring.lanes.arg()).collect();
     ctx.fire(
         Fire::at(POOL, entry).apply(Grid::of([pairs, rows, 1], [LANE_GROUP, 1, 1])),
         &[
-            ape.map_or(
-                crate::kernels_slang::ArgValue::Buffer(crate::kernels_slang::ABSENT),
-                Tensor::arg,
-            ),
-            boundary_pos.arg(),
-            boundary_req.arg(),
-            pages.page_indices.arg(),
-            pages.page_indptr.arg(),
-            entries.arg_mut(),
-            s0,
-            s1,
-            s2,
-            s3,
-            state.pool.words.arg(),
-            state.origin[0].arg(),
-            state.origin[1].arg(),
-            state.page_stride.arg(),
-            stated(OP, head_dim)?.arg(),
-            stated(OP, ratio)?.arg(),
-            coff.arg(),
-            pages.page_size.arg(),
-            i32::from(ape.is_some()).arg(),
-            stated(OP, pitch)?.arg(),
-            stated(OP, rows)?.arg(),
-        ],
+            &[
+                ape.map_or(
+                    crate::kernels_slang::ArgValue::Buffer(crate::kernels_slang::ABSENT, None),
+                    Tensor::arg,
+                ),
+                boundary_pos.arg(),
+                boundary_req.arg(),
+                pages.page_indices.arg(),
+                pages.page_indptr.arg(),
+                entries.arg_mut(),
+            ][..],
+            lanes.as_slice(),
+            &[
+                s0,
+                s1,
+                s2,
+                s3,
+                state.pool.words.arg(),
+                state.origin[0].arg(),
+                state.origin[1].arg(),
+                state.page_stride.arg(),
+                stated(OP, head_dim)?.arg(),
+                stated(OP, ratio)?.arg(),
+                coff.arg(),
+                pages.page_size.arg(),
+                i32::from(ape.is_some()).arg(),
+                stated(OP, pitch)?.arg(),
+                stated(OP, rows)?.arg(),
+                window.row0.arg(),
+            ],
+            &super::sdpa::ring_params(OP, &state.as_rows(pages))?,
+        ]
+        .concat(),
     )
+}
+
+/// The positions an entry of `pool` stands for, each entry a `row`-wide row
+/// at its block's last position: 1, or where the pool's positions are a
+/// share of a row wide (a program that keeps an entry every few tokens) the
+/// positions its pages pack one by.
+pub(super) fn packing(op: &'static str, pool: &KvPool, row: u32) -> Result<i32, Error> {
+    if pool.seq_stride >= u64::from(row) {
+        return Ok(1);
+    }
+    let pack = u64::from(row).checked_div(pool.seq_stride).unwrap_or(0);
+    let pack = stated(op, u32::try_from(pack).unwrap_or(0))?;
+    if pack == 0
+        || pool.seq_stride * u64::from(pack.unsigned_abs()) != u64::from(row)
+        || pool.page_size % pack != 0
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "a {row}-wide entry does not pack into a pool {} wide a position at {} a page",
+                pool.seq_stride, pool.page_size
+            ),
+        ));
+    }
+    Ok(pack)
 }
 
 pub fn kv_append(
@@ -321,6 +390,7 @@ pub fn kv_append(
     pool: &KvPool,
     write_page: Tensor,
     write_offset: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_kv_append";
     let _ = (write_page, write_offset);
@@ -330,8 +400,9 @@ pub fn kv_append(
         return Err(refuse(OP, "the compressed cache page size is zero"));
     }
     let head_dim = nonzero(OP, "the pooled entry's width", entries.width)?;
-    let rows = nonzero(OP, "rows", entries.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let pairs = super::even_lanes(OP, "pooled entry", head_dim)?;
+    let pack = packing(OP, pool, head_dim)?;
     ctx.fire(
         Fire::at(POOL, entry).apply(Grid::of([pairs, rows, 1], [LANE_GROUP, 1, 1])),
         &[
@@ -350,6 +421,8 @@ pub fn kv_append(
             stated(OP, head_dim)?.arg(),
             pool.page_size.arg(),
             stated(OP, rows)?.arg(),
+            pack.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -381,6 +454,7 @@ pub fn attention_lse(
     sm_scale: f32,
     o: Tensor,
     lse: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_lse";
     dtype_dispatch!(OP, q.dtype, { Bf16 => () });
@@ -397,8 +471,9 @@ pub fn attention_lse(
     if entries.page_size <= 0 {
         return Err(refuse(OP, "the compressed cache page size is zero"));
     }
+    let pack = packing(OP, entries, head_dim)?;
     let (num_q_heads, head_dim) = reader_head(OP, heads, head_dim)?;
-    let rows = nonzero(OP, "rows", o.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let ratio = stated(OP, nonzero(OP, "the pooling ratio", ratio)?)?;
     ctx.fire(
         Fire::at(POOL, "attn_pool_lse_bf16")
@@ -423,6 +498,8 @@ pub fn attention_lse(
             ratio.arg(),
             entries.page_size.arg(),
             sm_scale.arg(),
+            pack.arg(),
+            window.row0.arg(),
         ],
     )
 }
@@ -441,6 +518,7 @@ pub fn attention_lse_selected(
     sm_scale: f32,
     o: Tensor,
     lse: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_lse";
     dtype_dispatch!(OP, q.dtype, { Bf16 => () });
@@ -462,8 +540,9 @@ pub fn attention_lse_selected(
     if entries.page_size <= 0 {
         return Err(refuse(OP, "the compressed cache page size is zero"));
     }
+    let pack = packing(OP, entries, head_dim)?;
     let (num_q_heads, head_dim) = reader_head(OP, heads, head_dim)?;
-    let rows = nonzero(OP, "rows", o.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     let ratio = nonzero(OP, "the pooling ratio", ratio)?;
     let top_k = nonzero(OP, "the selection budget this reader states", top_k)?;
     if selection.width != top_k {
@@ -509,6 +588,8 @@ pub fn attention_lse_selected(
             stated(OP, top_k)?.arg(),
             entries.page_size.arg(),
             sm_scale.arg(),
+            pack.arg(),
+            window.row0.arg(),
         ],
     )
 }

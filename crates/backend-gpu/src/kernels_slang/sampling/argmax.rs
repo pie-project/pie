@@ -5,7 +5,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const ARGMAX: &str = "sampling/argmax.slang";
 
@@ -13,8 +13,14 @@ const ARGMAX: &str = "sampling/argmax.slang";
 const GROUP: u32 = 256;
 
 /// `y[r, column] = argmax(x[r])`, NaNs skipped.
-pub fn argmax(ctx: &Ctx<'_>, x: Tensor, column: u32, y: Tensor) -> Result<(), Error> {
+pub fn argmax(
+    ctx: &Ctx<'_>,
+    x: impl Into<Placed>,
+    column: u32,
+    y: impl Into<Placed>,
+) -> Result<(), Error> {
     const OP: &str = "sampling.argmax";
+    let (x, y): (Placed, Placed) = (x.into(), y.into());
     debug_assert_eq!(y.dtype, Dtype::I32, "`{OP}` writes i32 column indices");
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "sampling_argmax_bf16",
@@ -40,6 +46,8 @@ pub fn argmax(ctx: &Ctx<'_>, x: Tensor, column: u32, y: Tensor) -> Result<(), Er
             stated(OP, x.width)?.arg(),
             stated(OP, y.width)?.arg(),
             stated(OP, column)?.arg(),
+            x.at.arg(),
+            y.at.arg(),
         ],
     )
 }

@@ -2,15 +2,11 @@
 # pre-LayerNorm Vision Transformer over a Conv2d patch stem, a CLS token and
 # register tokens, axial 2D RoPE (no position table), a fused biasless QKV,
 # per-block LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU MLP, read
-# from timm safetensors.
-#
-# Its weights state no dtype but the stem's and the LayerScales': the
-# deployment's precisions hold them, the encoder's projections the group
-# `proj`.
+# from timm's or Transformers' safetensors.
 #
 # A lane carries a still as its clip, handed in [-1, 1] and normalized as the
 # release's transform normalizes it: its rows are the still's patches, then
-# the register rows and the CLS row it makes (`patches_plus`). Each lane's
+# the register rows and the CLS row. Each lane's
 # `embeddings` is its CLS row after the final LayerNorm. Its `meta` states
 # how a picture is sized, as the release's transform sizes it.
 
@@ -27,19 +23,19 @@ STD = [0.229, 0.224, 0.225]
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
     s = struct(
-        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+        proj = conv3d(3, c.hidden, c.patch * c.patch, bias = dtype.f32),
     )
 
     def forward(s, x, grid):
-        return s.proj(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_p)
+        return s.proj(pixels_normalized(x, MEAN, STD).cast(), grid, shape_p)
 
     return module(s, forward)
 
 def dinov3_mlp(c):
     if c.use_swiglu:
         s = struct(
-            fc1 = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
-            fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+            fc1 = linear(c.hidden, 2 * c.inter, bias = True),
+            fc2 = linear(c.inter, c.hidden, bias = True),
         )
 
         def forward(s, x):
@@ -49,8 +45,8 @@ def dinov3_mlp(c):
         return module(s, forward)
 
     s = struct(
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
     )
 
     def forward(s, x):
@@ -67,30 +63,21 @@ def dinov3_block(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        qkv = linear(dim, 3 * dim, group = "proj"),
-        proj = linear(dim, dim, bias = True, group = "proj"),
+        qkv = linear(dim, 3 * dim),
+        proj = linear(dim, dim, bias = True),
         gamma_1 = weight([dim], dtype.f32),
         norm2 = layernorm(dim, eps = c.eps),
         mlp = dinov3_mlp(c),
         gamma_2 = weight([dim], dtype.f32),
     )
 
-    def forward(s, y, g, hw):
+    def forward(s, y, hw):
         n = s.norm1(y)
         q, k, v = ops.gather.split_qkv(s.qkv(n), dim, dim)
         q = ops.elemwise.rope_axes(q, hw, rope_dims, thetas, "neox", hd, hd)
         k = ops.elemwise.rope_axes(k, hw, rope_dims, thetas, "neox", hd, hd)
-        a = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        ao = s.proj(ops.gather.unpack_rows(a, g.perm))
+        a = ops.attention(q, k, v, hd, sm_scale, within = "stream")
+        ao = s.proj(a)
         y = residual_add((ao.cast(dtype.f32) * s.gamma_1).cast(ao.dtype), y)
         ff = s.mlp(s.norm2(y))
         return residual_add((ff.cast(dtype.f32) * s.gamma_2).cast(ff.dtype), y)
@@ -107,51 +94,34 @@ def dinov3_encoder(c, n_layers):
     )
 
     def forward(s, arm):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-
         # A lane's clip is its still; its rows the still's patches, in
         # order, then the register rows and last the CLS row.
-        r = c.num_register_tokens
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1 + r))
+        x = arm.input("pixels", "voxel", 3, dtype.f32, default = [1, c.image_size, c.image_size])
         v, vgrid = s.stem(x, arm.grid())
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
 
-        # Each row's patch `(row, col)` and its still's patch rows and
-        # columns; past the patches zeros, but the row's index at `at`. The
-        # CLS row's index is the lane's patches (`lane_hw`).
+        # Each patch's `(row, col)` and its still's patch rows and columns;
+        # zeros past the patches.
         cells = ops.conv.cells(tgrid, arm.positions(), 0)
-        at, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
-        is_patch = gh.ge(1.0)
-        lane_hw = ops.gather.rows(
-            ops.gather.segment_pool(ops.gather.pack_rows(gh * gw, g.perm), g.csr, "first"),
-            arm.request_of_token(),
-        )
-        prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
-        is_cls = prefix.eq(float(r))
-        is_reg = prefix.ge(0.0) * prefix.le(float(r - 1))
-        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        reg_idx = prefix.max(0.0).min(float(r - 1)).cast(dtype.i32)
-        reg_row = ops.gather.embed(reg_idx, s.reg_token, r)
-        y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
-        y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        y = y.append([s.reg_token, s.cls_token])
 
         # Axial 2D coordinates `(row, col)` for spatial patches, each cell's
         # centre mapped to [-1, 1] over its still's patch rows and columns
         # and turned by 2π (the release's periods are the rope's
         # wavelengths); `(0, 0)` for CLS & registers, which the release
-        # leaves unrotated.
+        # leaves unrotated: the centre of the one cell past them.
         turn = 2.0 * 3.141592653589793
         centred = lambda cell, side: ((cell + 0.5) * 2.0 / side.max(1.0) - 1.0) * turn
-        hw = ops.gather.concat_cols([centred(row, gh) * is_patch, centred(col, gw) * is_patch])
+        hw = ops.gather.concat_cols([centred(row, gh), centred(col, gw)])
 
         for blk in s.blocks:
-            y = blk(y, g, hw)
+            y = blk(y, hw)
         h = s.norm(y)
 
         # A lane's vector is its CLS row: its last.
-        rows = ops.gather.pack_rows(h, g.perm)
-        out = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
+        out = h.pool("last").cast(h.dtype)
         output("embeddings", out)
         return out
 
@@ -166,15 +136,14 @@ def dino3(c, layers = None):
     def forward(s, inputs):
         s.encoder(inputs)
 
-    # How a picture is sized: scaled, aspect kept, to the release's side,
-    # then that square cut from its center (bicubic, as the transform
-    # resamples, which crops the whole of it: `crop_pct` is 1); a lane reads
-    # its register and CLS rows past the patches.
+    # How a picture is sized: scaled whole, bilinear, to the square the
+    # makers' own processor states (`DINOv3ViTImageProcessor`), whichever
+    # layout its weights came in; timm's files state another sizing. A lane
+    # reads its register and CLS rows past the patches.
     meta = {
         "image": {
-            "resize": {"shortest_edge": c.image_size},
-            "crop": {"height": c.image_size, "width": c.image_size},
-            "filter": "bicubic",
+            "resize": {"height": c.image_size, "width": c.image_size},
+            "filter": "bilinear",
             "patch": c.patch,
             "plus": 1 + c.num_register_tokens,
         },
@@ -196,9 +165,23 @@ SIZES = {
         head_dim = 64,
         inter = 1536,
         patch = 16,
-        image_size = 256,
+        image_size = 224,
         num_register_tokens = 4,
         use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dinov3-vits16plus: the release's dimensions.
+    "small_plus": struct(
+        layers = 12,
+        hidden = 384,
+        heads = 6,
+        head_dim = 64,
+        inter = 1536,
+        patch = 16,
+        image_size = 224,
+        num_register_tokens = 4,
+        use_swiglu = True,
         rope_theta = 100.0,
         eps = 1e-5,
     ),
@@ -210,7 +193,7 @@ SIZES = {
         head_dim = 64,
         inter = 3072,
         patch = 16,
-        image_size = 256,
+        image_size = 224,
         num_register_tokens = 4,
         use_swiglu = False,
         rope_theta = 100.0,
@@ -224,9 +207,23 @@ SIZES = {
         head_dim = 64,
         inter = 4096,
         patch = 16,
-        image_size = 256,
+        image_size = 224,
         num_register_tokens = 4,
         use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dinov3-vith16plus: the release's dimensions.
+    "huge_plus": struct(
+        layers = 32,
+        hidden = 1280,
+        heads = 20,
+        head_dim = 64,
+        inter = 5120,
+        patch = 16,
+        image_size = 224,
+        num_register_tokens = 4,
+        use_swiglu = True,
         rope_theta = 100.0,
         eps = 1e-5,
     ),
@@ -238,7 +235,7 @@ SIZES = {
         head_dim = 128,
         inter = 8192,
         patch = 16,
-        image_size = 256,
+        image_size = 224,
         num_register_tokens = 4,
         use_swiglu = True,
         rope_theta = 100.0,
@@ -248,12 +245,11 @@ SIZES = {
 
 def config(size = "base", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("dino3", SIZES, size, layers = layers, overrides = overrides)
 
 def model(size = "base", layers = None, **overrides):
-    """The dino3 model at the size `size` names (`small`, `base`, `large`,
-    `giant`, `mini`), `layers` deep where it is given (a miniature reading
-    its checkpoint's first layers)."""
+    """The dino3 model at the size `size` names (`SIZES`), `layers` deep where
+    it is given (a miniature reading its checkpoint's first layers)."""
     return dino3(config(size = size, layers = layers, **overrides))

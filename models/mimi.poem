@@ -4,22 +4,18 @@
 # decoder transformers with LayerScale, a 2x causal convolution downsampler
 # and a depthwise transposed-convolution upsampler, and a split RVQ (semantic
 # and acoustic codebooks). Eight readings, one a stage, each fired in turn.
-#
-# The transformers' projections are the group `proj`; the quantizer's
-# projections and codebooks `dense`, which an import to a quantized target
-# keeps at the compute dtype.
 
-load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_fields", "mimi_forward", "mimi_frame_samples")
+load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_clip", "mimi_fields", "mimi_forward", "mimi_frame_samples")
 load("./lib/sizes.poem", "sized")
 
 def mimi(c):
     """The Mimi codec of dimensions `c`."""
     # Its release states no longest clip: Transformers' `MimiModel` encodes
     # and decodes a clip of any length (its transformers attend in a sliding
-    # window, their positions rotary), and neither card nor config bounds
-    # one (`max_position_embeddings` bounds no check). Each deployment
-    # seats it.
-    s = struct(**mimi_fields(c, None))
+    # window, their positions rotary). Its context is its config's
+    # `max_position_embeddings`, `down_stride` of them a code frame: the clip
+    # it is made for.
+    s = struct(**mimi_fields(c, made_for(mimi_clip(c, c.context // c.down_stride))))
 
     def forward(s, inputs):
         switch("reading", [
@@ -45,21 +41,19 @@ def mimi(c):
             reading("audio.decode"),
         )
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     # What a guest that codes through it reads: the audio's rate, a code
     # frame's samples, and the codebooks (each one's codes, and the books
     # of each group of the split quantizer: a group's codes decode into its
     # own block of `hidden`'s columns); its release states no longest clip
     # (`largest`).
     meta = {
+        "context": c.context,
         "rate": 24000,
         "largest": None,
         "frame_samples": mimi_frame_samples(c),
         "codebooks": {"size": c.codebook_size, "groups": [c.semantic_books, c.acoustic_books]},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -69,9 +63,9 @@ SIZES = {
 
 def config(size = "24khz", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mimi", SIZES, size, overrides = overrides)
+    return sized("Mimi", SIZES, size, overrides = overrides, context = 8000)
 
 def model(size = "24khz", **overrides):
     """Mimi of the size `size` names (`SIZES`)."""

@@ -1,13 +1,12 @@
 use poem_exec::{DispatchGather, KernelError};
-use poem_ir::Gather;
-use poem_ir::Operands;
+use poem_ir::{Gather, Operands, Operation};
 
 use crate::backend::GpuApi;
-use crate::run::Run;
+use crate::run::{Run, WeightRow};
 
 impl<B: GpuApi> DispatchGather for Run<'_, B> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
-        self.gather(op).map_err(crate::error::kernel)
+        self.op_in_pieces(op, || Operation::Gather(op.clone()), |run| run.gather(op))
     }
 }
 
@@ -62,15 +61,13 @@ impl<B: GpuApi> Run<'_, B> {
                 // lane's buffered ones, its own rows hash, and the window is
                 // kept as of the fold, as a committed conv's history is.
                 const OP: &str = "gather.ngram_ids_committed";
-                if map.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
                 let seat = self.rs_seat().expect("guarded");
                 let ext_ids = self.rs_extend(OP, &seat, *ids)?;
                 let pool = self.recurrent(*state);
+                let ([landed], span) = self.windowed([*ngram_ids]);
                 crate::kernels_slang::gather::ngram::ngram_ids_committed(
                     self.ctx,
                     ext_ids,
@@ -93,7 +90,9 @@ impl<B: GpuApi> Run<'_, B> {
                     primes,
                     offsets,
                     *heads_per_ngram,
-                    self.tensor(*ngram_ids),
+                    map.map(|map| self.tensor(map)),
+                    landed,
+                    span.row0,
                 )
             }
             Gather::NgramIds {
@@ -107,10 +106,6 @@ impl<B: GpuApi> Run<'_, B> {
                 map,
                 ngram_ids,
             } => {
-                if map.is_some() {
-                    // Engram's id map is not carried by this backend's hasher yet.
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
                     return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
@@ -126,10 +121,11 @@ impl<B: GpuApi> Run<'_, B> {
                     piece_atoms: pool.piece_atoms,
                     snapshots: None,
                 };
+                let ([ids, landed], span) = self.windowed([*ids, *ngram_ids]);
                 if self.is_step_window() {
                     crate::kernels_slang::gather::ngram::ngram_ids(
                         self.ctx,
-                        self.tensor(*ids),
+                        ids,
                         &state_pool,
                         hash,
                         *eos,
@@ -137,15 +133,16 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
-                        self.tensor(*ngram_ids),
+                        map.map(|map| self.tensor(map)),
+                        landed,
                         self.row0(),
+                        span,
                     )
                 } else {
-                    let ids = self.ragged(*ids);
                     crate::kernels_slang::gather::ngram::ngram_ids_chunked(
                         self.ctx,
-                        ids.data,
-                        ids.indptr,
+                        ids,
+                        self.qo_indptr(),
                         &state_pool,
                         hash,
                         *eos,
@@ -153,8 +150,10 @@ impl<B: GpuApi> Run<'_, B> {
                         primes,
                         offsets,
                         *heads_per_ngram,
-                        self.tensor(*ngram_ids),
+                        map.map(|map| self.tensor(map)),
+                        landed,
                         self.row0(),
+                        span,
                     )
                 }
             }
@@ -168,17 +167,25 @@ impl<B: GpuApi> Run<'_, B> {
                 concat: false,
                 ..
             } => match self.banked(*table) {
-                // A bank past one binding lands a run of its rows at a time.
-                Some(_) if !self.bank_pieces(*table).is_empty() => {
-                    for &(first, bank) in self.bank_pieces(*table) {
-                        crate::kernels_slang::gather::embed::embed_banked_rows(
-                            self.ctx,
-                            self.tensor(*ids),
-                            bank,
-                            first,
-                            bank.codes.rows.min(vocab.saturating_sub(first)),
-                            self.tensor(*y),
-                        )?;
+                // A table past one binding lands a run of its rows at a time.
+                _ if !self.row_pieces(*table).is_empty() => {
+                    use crate::kernels_slang::gather::embed;
+                    for &(first, piece) in self.row_pieces(*table) {
+                        let ([y, ids], window) = self.windowed([*y, *ids]);
+                        match piece {
+                            WeightRow::Planes(bank) => embed::embed_banked_rows(
+                                self.ctx,
+                                ids,
+                                bank,
+                                first,
+                                bank.codes.rows.min(vocab.saturating_sub(first)),
+                                y,
+                                window,
+                            )?,
+                            WeightRow::Dense(rows) => {
+                                embed::embed_rows(self.ctx, ids, rows, first, *vocab, y, window)?;
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -202,22 +209,21 @@ impl<B: GpuApi> Run<'_, B> {
                     )? {
                         return Ok(());
                     }
+                    let ([y, ids], window) = self.windowed([*y, *ids]);
                     crate::kernels_slang::gather::embed::embed_banked(
-                        self.ctx,
-                        self.tensor(*ids),
-                        bank,
-                        *vocab,
-                        self.tensor(*y),
+                        self.ctx, ids, bank, *vocab, y, window,
                     )
                 }
                 // A table the weight cache streams by its rows.
                 None if let Some(rows) = self.row_table(*table, *ids)? => {
+                    let ([y], window) = self.windowed([*y]);
                     crate::kernels_slang::gather::embed::embed_tabled(
                         self.ctx,
-                        self.tensor(*ids),
+                        self.placed(*ids),
                         &rows,
                         *vocab,
-                        self.tensor(*y),
+                        y,
+                        window,
                     )
                 }
                 None => {
@@ -240,12 +246,14 @@ impl<B: GpuApi> Run<'_, B> {
                     )? {
                         return Ok(());
                     }
+                    let ([y, ids], window) = self.windowed([*y, *ids]);
                     crate::kernels_slang::gather::embed::embed(
                         self.ctx,
-                        self.tensor(*ids),
+                        ids,
                         self.tensor(*table),
                         *vocab,
-                        self.tensor(*y),
+                        y,
+                        window,
                     )
                 }
             },
@@ -268,21 +276,38 @@ impl<B: GpuApi> Run<'_, B> {
                 concat: true,
             } => match self.banked(*table) {
                 Some(bank) => {
-                    let (bank, ids) = match self.gathered_table(bank, self.tensor(*ids))? {
-                        Some(seated) => seated,
-                        None => (bank, self.tensor(*ids)),
-                    };
+                    // (a gathered table's ids are its own, the window's rows)
+                    let (bank, ids, y, window) =
+                        match self.gathered_table(WeightRow::Planes(bank), self.tensor(*ids))? {
+                            Some((WeightRow::Planes(bank), ids)) => {
+                                let y = self.tensor(*y);
+                                (bank, ids, y, crate::kernels_slang::ssm::RowSpan::whole(y))
+                            }
+                            _ => {
+                                let ([y, ids], window) = self.windowed([*y, *ids]);
+                                (bank, ids, y, window)
+                            }
+                        };
                     let guard = bank.codes.rows.min(*vocab);
                     crate::kernels_slang::gather::embed::embed_concat_banked(
-                        self.ctx,
-                        ids,
-                        bank,
-                        guard,
-                        self.tensor(*y),
+                        self.ctx, ids, bank, guard, y, window,
                     )
                 }
                 None => {
                     let plane = self.tensor(*table);
+                    if let Some((WeightRow::Dense(rows), ids)) =
+                        self.gathered_table(WeightRow::Dense(plane), self.tensor(*ids))?
+                    {
+                        let y = self.tensor(*y);
+                        return crate::kernels_slang::gather::embed::embed_concat(
+                            self.ctx,
+                            ids,
+                            rows,
+                            rows.rows.min(*vocab),
+                            y,
+                            crate::kernels_slang::ssm::RowSpan::whole(y),
+                        );
+                    }
                     let guard = plane.rows.min(*vocab);
                     if self.try_gather_primitive(
                         "gather.embed",
@@ -303,12 +328,9 @@ impl<B: GpuApi> Run<'_, B> {
                     )? {
                         return Ok(());
                     }
+                    let ([y, ids], window) = self.windowed([*y, *ids]);
                     crate::kernels_slang::gather::embed::embed_concat(
-                        self.ctx,
-                        self.tensor(*ids),
-                        plane,
-                        guard,
-                        self.tensor(*y),
+                        self.ctx, ids, plane, guard, y, window,
                     )
                 }
             },
@@ -334,22 +356,14 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 if left_dim == right_dim {
+                    let [x, left, right] = self.led([*x, *left, *right]);
                     crate::kernels_slang::gather::rows::split_q_gate(
-                        self.ctx,
-                        self.tensor(*x),
-                        *left_dim,
-                        self.tensor(*left),
-                        self.tensor(*right),
+                        self.ctx, x, *left_dim, left, right,
                     )
                 } else {
+                    let ([x, left, right], span) = self.windowed([*x, *left, *right]);
                     crate::kernels_slang::attn::mla::split_q_b(
-                        self.ctx,
-                        self.tensor(*x),
-                        *heads,
-                        *left_dim,
-                        *right_dim,
-                        self.tensor(*left),
-                        self.tensor(*right),
+                        self.ctx, x, *heads, *left_dim, *right_dim, left, right, span,
                     )
                 }
             }
@@ -365,12 +379,9 @@ impl<B: GpuApi> Run<'_, B> {
                         )? {
                             return Ok(());
                         }
+                        let [x, left, right] = self.led([*x, *left, *right]);
                         crate::kernels_slang::gather::rows::split_rows(
-                            self.ctx,
-                            src,
-                            *w0,
-                            self.tensor(*left),
-                            self.tensor(*right),
+                            self.ctx, x, *w0, left, right,
                         )
                     }
                     ([q_width, kv_width, kv_width2], [q, k, v])
@@ -384,26 +395,16 @@ impl<B: GpuApi> Run<'_, B> {
                         )? {
                             return Ok(());
                         }
+                        let [x, q, k, v] = self.led([*x, *q, *k, *v]);
                         crate::kernels_slang::gather::rows::split_qkv(
-                            self.ctx,
-                            src,
-                            *q_width,
-                            *kv_width,
-                            self.tensor(*q),
-                            self.tensor(*k),
-                            self.tensor(*v),
+                            self.ctx, x, *q_width, *kv_width, q, k, v,
                         )
                     }
                     _ => {
                         let mut offset = 0u32;
                         for (&w, &out) in widths.iter().zip(outs.iter()) {
-                            crate::kernels_slang::gather::rows::slice(
-                                self.ctx,
-                                src,
-                                offset,
-                                w,
-                                self.tensor(out),
-                            )?;
+                            let [x, out] = self.led([*x, out]);
+                            crate::kernels_slang::gather::rows::slice(self.ctx, x, offset, w, out)?;
                             offset += w;
                         }
                         Ok(())
@@ -422,9 +423,9 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::gather::rows::pool_rows(
                     self.ctx,
-                    self.tensor(*x),
+                    self.placed(*x),
                     *side,
-                    self.tensor(*y),
+                    self.placed(*y),
                 )
             }
 
@@ -475,13 +476,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::gather::pixels::pixels(
                     self.ctx,
-                    self.tensor(*x),
+                    self.placed(*x),
                     *patch,
                     *mean,
                     *std,
                     *order == poem_ir::PixelOrder::Chw,
                     *temporal,
-                    self.tensor(*y),
+                    self.placed(*y),
                 )
             }
 
@@ -505,8 +506,8 @@ impl<B: GpuApi> Run<'_, B> {
                     self.uncut(*x),
                     self.tensor(*csr),
                     self.tensor(*groups),
-                    self.tensor(*lanes),
-                    self.tensor(*y),
+                    self.placed(*lanes),
+                    self.placed(*y),
                 )
             }
             Gather::GroupRows {
@@ -527,29 +528,42 @@ impl<B: GpuApi> Run<'_, B> {
                     self.ctx,
                     self.tensor(*csr),
                     self.tensor(*groups),
-                    self.tensor(*lanes),
-                    self.tensor(*y),
+                    self.placed(*lanes),
+                    self.placed(*y),
                 )
             }
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
-                    let x0 = self.tensor(xs[0]);
+                    let x0 = self.placed(xs[0]);
                     // (a whole-word fan: an odd width lands as any concat)
-                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width % 2 == 0 {
+                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width.is_multiple_of(2) {
                         return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
                             xs.len() as u32,
-                            self.tensor(*y),
+                            self.placed(*y),
                         );
                     }
                 }
-                let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
-                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
+                let xs: Vec<_> = xs.iter().map(|x| self.led([*x])[0]).collect();
+                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.led([*y])[0])
             }
-            Gather::SplitQkvPadded { .. } => Err(crate::kernels_slang::Error::Unsupported {
-                op: "gather.split_qkv_padded",
-            }),
+            Gather::SplitQkvPadded {
+                packed,
+                heads,
+                widths,
+                head_dim,
+                q,
+                k,
+                v,
+            } => crate::kernels_slang::gather::qkv_padded::split_qkv_padded(
+                self.ctx,
+                self.placed(*packed),
+                *heads,
+                *widths,
+                *head_dim,
+                [self.placed(*q), self.placed(*k), self.placed(*v)],
+            ),
             Gather::GridTaps {
                 positions,
                 grids,
@@ -572,13 +586,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::gather::pixels::grid_taps(
                     self.ctx,
-                    self.tensor(*positions),
-                    self.tensor(*grids),
-                    self.tensor(*segments),
+                    self.placed(*positions),
+                    self.placed(*grids),
+                    self.placed(*segments),
                     kind.code(),
                     *side,
-                    self.tensor(*ids),
-                    self.tensor(*weights),
+                    self.placed(*ids),
+                    self.placed(*weights),
                 )
             }
 
@@ -596,10 +610,11 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let [src, routes] = self.led([*src, *routes]);
                 crate::kernels_slang::gather::rows::scatter_live_rows(
                     self.ctx,
-                    self.tensor(*src),
-                    self.tensor(*routes),
+                    src,
+                    routes,
                     self.uncut(*y),
                 )
             }
@@ -633,13 +648,15 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
+                let ([y, ids, weights], window) = self.windowed([*y, *ids, *weights]);
                 crate::kernels_slang::gather::embed::embed_weighted(
                     self.ctx,
-                    self.tensor(*ids),
-                    self.tensor(*weights),
+                    ids,
+                    weights,
                     self.tensor(*table),
                     *vocab,
-                    self.tensor(*y),
+                    y,
+                    window,
                 )
             }
 
@@ -655,12 +672,14 @@ impl<B: GpuApi> Run<'_, B> {
                             .to_string(),
                     });
                 };
+                let ([y], window) = self.windowed([*y]);
                 crate::kernels_slang::gather::rows::segment_pool(
                     self.ctx,
                     self.uncut(*x),
                     bounds,
                     pooling.code(),
-                    self.tensor(*y),
+                    y,
+                    window,
                 )
             }
 
@@ -676,12 +695,8 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::gather::rows::pack_rows(
-                    self.ctx,
-                    self.uncut(*x),
-                    self.tensor(*perm),
-                    self.tensor(*y),
-                )
+                let [perm, y] = self.led([*perm, *y]);
+                crate::kernels_slang::gather::rows::pack_rows(self.ctx, self.uncut(*x), perm, y)
             }
             Gather::UnpackRows { x, perm, y } => {
                 if self.try_gather_primitive(
@@ -695,27 +710,24 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::gather::rows::unpack_rows(
-                    self.ctx,
-                    self.tensor(*x),
-                    self.tensor(*perm),
-                    self.uncut(*y),
-                )
+                let [x, perm] = self.led([*x, *perm]);
+                crate::kernels_slang::gather::rows::unpack_rows(self.ctx, x, perm, self.uncut(*y))
             }
             Gather::Rows { x, rows, y } => {
                 if self.is_adapter_bank(*x) {
                     let t = self.tensor(*x);
                     let bank_t = crate::kernels_slang::Tensor::new(
                         t.buf,
-                        crate::weights::ADAPTER_IDS,
+                        self.adapter_seats().saturating_mul(t.rows),
                         t.width,
                         t.dtype,
                     );
+                    let [mut rows, y] = self.led([*rows, *y]);
+                    // (a token's routes name a row each)
+                    rows.rows.rows = rows.rows.rows.saturating_mul(rows.rows.width);
+                    rows.rows.width = 1;
                     return crate::kernels_slang::gather::rows::gather_rows(
-                        self.ctx,
-                        bank_t,
-                        self.tensor(*rows),
-                        self.tensor(*y),
+                        self.ctx, bank_t, rows, y,
                     );
                 }
                 if self.try_gather_primitive(
@@ -730,12 +742,8 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::gather::rows::gather_rows(
-                    self.ctx,
-                    self.uncut(*x),
-                    self.tensor(*rows),
-                    self.tensor(*y),
-                )
+                let [rows, y] = self.led([*rows, *y]);
+                crate::kernels_slang::gather::rows::gather_rows(self.ctx, self.uncut(*x), rows, y)
             }
             Gather::Slice {
                 x,
@@ -754,25 +762,12 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::gather::rows::slice(
-                    self.ctx,
-                    self.tensor(*x),
-                    *offset,
-                    *width,
-                    self.tensor(*y),
-                )
+                let [x, y] = self.led([*x, *y]);
+                crate::kernels_slang::gather::rows::slice(self.ctx, x, *offset, *width, y)
             }
             Gather::Transpose { x, dims, perm, y } => {
-                crate::kernels_slang::gather::rows::transpose(
-                    self.ctx,
-                    self.tensor(*x),
-                    dims,
-                    perm,
-                    self.tensor(*y),
-                )
-            }
-            Gather::CodebookLut { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+                let [x, y] = self.led([*x, *y]);
+                crate::kernels_slang::gather::rows::transpose(self.ctx, x, dims, perm, y)
             }
         }
     }

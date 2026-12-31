@@ -1,0 +1,9 @@
+[package]
+name = "kana"
+version = "0.7.0"
+edition = "2024"
+description = "Japanese text as it is read, by IPADIC: kanji to hiragana, and all of it to phonemes."
+
+[dependencies]
+flate2 = "1"
+unicode-normalization = "0.1"

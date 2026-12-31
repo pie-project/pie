@@ -76,18 +76,55 @@ pub fn role(role: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("this model's tokenizer gives no token the role `{role}`"))
 }
 
+/// The bytes `token` says in an answer, as the host's `decode` writes it:
+/// none where it is mute (the roles `pad` and `unk`).
+#[must_use]
+pub fn said(token: u32) -> Vec<u8> {
+    static MUTE: OnceLock<Vec<u32>> = OnceLock::new();
+    let mute = MUTE.get_or_init(|| {
+        (["pad", "unk"].into_iter().filter_map(crate::model::role))
+            .filter(|&id| crate::model::decode(&[id]).is_ok_and(|text| text.is_empty()))
+            .collect()
+    });
+    if mute.contains(&token) {
+        return Vec::new();
+    }
+    crate::model::token_bytes(&[token]).concat()
+}
+
+/// The text of `tokens` without any special token's: what a model that
+/// writes no markers says.
+///
+/// # Errors
+///
+/// The host's, where it cannot decode them.
+pub fn spoken(tokens: &[u32]) -> Result<String, String> {
+    crate::model::decode(&unmarked(specials(), tokens)).map_err(|why| format!("{why:?}"))
+}
+
+fn unmarked(specials: &[(Vec<u8>, u32)], tokens: &[u32]) -> Vec<u32> {
+    let special = |token: &u32| specials.iter().any(|(_, id)| id == token);
+    (tokens.iter().copied())
+        .filter(|token| !special(token))
+        .collect()
+}
+
 /// The id of the special token that spells `literal`, if the model's
 /// tokenizer has one.
 #[must_use]
 pub fn special_id(literal: &str) -> Option<u32> {
+    find_special(specials(), literal)
+}
+
+/// The special tokens of the model's tokenizer, asked for once.
+fn specials() -> &'static [(Vec<u8>, u32)] {
     static SPECIALS: OnceLock<Vec<(Vec<u8>, u32)>> = OnceLock::new();
-    let specials = SPECIALS.get_or_init(|| {
+    SPECIALS.get_or_init(|| {
         crate::model::special_tokens()
             .into_iter()
             .map(|token| (token.bytes, token.id))
             .collect()
-    });
-    find_special(specials, literal)
+    })
 }
 
 fn find_special(specials: &[(Vec<u8>, u32)], literal: &str) -> Option<u32> {
@@ -100,7 +137,8 @@ fn find_special(specials: &[(Vec<u8>, u32)], literal: &str) -> Option<u32> {
 /// Sampled tokens to text, a token at a time: the bytes each token stands
 /// for are appended, and what forms whole UTF-8 goes out. A sequence that
 /// can never be UTF-8 goes out as U+FFFD; one cut short waits for the bytes
-/// that finish it. Special tokens go out as their literals.
+/// that finish it. Special tokens go out as their literals, the mute ones
+/// ([`said`]) not at all.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextDecoder {
     pending: Vec<u8>,
@@ -121,7 +159,7 @@ impl TextDecoder {
     pub fn feed(&mut self, tokens: &[u32]) -> String {
         self.feed_over(
             tokens,
-            |tokens| crate::model::token_bytes(tokens).concat(),
+            |tokens| tokens.iter().flat_map(|&token| said(token)).collect(),
             |tokens| crate::model::decode(tokens).unwrap_or_default(),
         )
     }
@@ -293,5 +331,10 @@ mod tests {
         assert_eq!(text(&replies[1]), "Hi world Hello Hi");
         assert_eq!(text(&replies[5]), "Hi\u{5317}\u{1f321} world");
         assert_eq!(text(&replies[7]), "</s> Hi world");
+        // An answer of no markers keeps none: neither the unknown piece.
+        let specials: Vec<_> = (t.special_tokens())
+            .map(|(id, bytes)| (bytes.to_vec(), id))
+            .collect();
+        assert_eq!(unmarked(&specials, &[hello, 0, world, 2]), [hello, world]);
     }
 }

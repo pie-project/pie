@@ -166,6 +166,14 @@ impl Source {
         }
     }
 
+    /// Whether a file is at `key`.
+    pub(crate) fn holds(&self, key: &str) -> bool {
+        match self {
+            Source::Files(files) => files.contains_key(key),
+            Source::Dir(root) => root.join(key).is_file(),
+        }
+    }
+
     /// The text of the file at `key`, a key [`Source::resolve`] answered.
     pub(crate) fn read(&self, key: &str) -> anyhow::Result<String> {
         match self {

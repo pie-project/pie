@@ -1,20 +1,21 @@
 # How a release of Pi0 is read onto the program `models/pi0.poem` makes:
 # LeRobot's safetensors, the PaliGemma backbone and the Gemma action expert
-# under `paligemma_with_expert.`, the policy's projections beside. Each
+# under `paligemma_with_expert.`, the policy's projections beside, all of
+# them bare (`lerobot/pi0_base`) or under `model.` (`lerobot/pi0`). Each
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
 
-def read_tower(b, t):
+def read_tower(b, t, p):
     """The tower `t` (None where the part is cut), from PaliGemma's
-    `vision_tower.vision_model.` and its projector."""
+    `vision_tower.vision_model.` and its projector, under the prefix `p`."""
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     weight = lambda w, name: read_weight(b, w, name, part = "vision")
-    vp = lambda leaf: "paligemma_with_expert.paligemma.model.vision_tower.vision_model." + leaf
+    vp = lambda leaf: p + "paligemma_with_expert.paligemma.model.vision_tower.vision_model." + leaf
 
     def ln(m, stem):
         tensor(pick(m, "w"), stem + ".weight")
@@ -30,7 +31,7 @@ def read_tower(b, t):
     tensor(pick(pick(t, "patch_embed"), "bias"), vp("embeddings.patch_embedding.bias"))
     tensor(pick(t, "pos_embed"), vp("embeddings.position_embedding.weight"))
     ln(pick(t, "post_norm"), vp("post_layernorm"))
-    biased(pick(t, "mm_proj"), "paligemma_with_expert.paligemma.model.multi_modal_projector.linear")
+    biased(pick(t, "mm_proj"), p + "paligemma_with_expert.paligemma.model.multi_modal_projector.linear")
     for l, blk in enumerate(t.blocks if t != None else []):
         bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
         ln(blk.norm1, bn("layer_norm1"))
@@ -42,26 +43,26 @@ def read_tower(b, t):
         biased(blk.fc1, bn("mlp.fc1"))
         biased(blk.fc2, bn("mlp.fc2"))
 
-def read_hf(b, s):
-    """LeRobot's release: `paligemma_with_expert.*` and the policy's
-    projections beside. Its `lm_head` is the table, tied; where the table
-    itself is left out of the safetensors, the head holds it. The expert's
-    `lm_head`, an artifact of Gemma's instantiation, is not read."""
+def read_hf(b, s, p):
+    """LeRobot's release under the prefix `p`: `paligemma_with_expert.*` and
+    the policy's projections beside. Its `lm_head` is the table, tied; where
+    the table itself is left out of the safetensors, the head holds it. The
+    expert's `lm_head`, an artifact of Gemma's instantiation, is not read."""
     def biased(m, stem):
         read_weight(b, m.w, stem + ".weight")
         b.read(m.bias, stem + ".bias")
 
-    table = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
-    head = "paligemma_with_expert.paligemma.lm_head.weight"
+    table = p + "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    head = p + "paligemma_with_expert.paligemma.lm_head.weight"
     read_expr(b, s.embed, [table, head], lambda: src(table if has(table) else head))
-    biased(s.state_proj, "state_proj")
-    biased(s.action_in_proj, "action_in_proj")
-    biased(s.action_time_mlp_in, "action_time_mlp_in")
-    biased(s.action_time_mlp_out, "action_time_mlp_out")
-    biased(s.action_out_proj, "action_out_proj")
+    biased(s.state_proj, p + "state_proj")
+    biased(s.action_in_proj, p + "action_in_proj")
+    biased(s.action_time_mlp_in, p + "action_time_mlp_in")
+    biased(s.action_time_mlp_out, p + "action_time_mlp_out")
+    biased(s.action_out_proj, p + "action_out_proj")
 
-    v_pfx = "paligemma_with_expert.paligemma.model.language_model."
-    e_pfx = "paligemma_with_expert.gemma_expert.model."
+    v_pfx = p + "paligemma_with_expert.paligemma.model.language_model."
+    e_pfx = p + "paligemma_with_expert.gemma_expert.model."
     b.read(s.vlm_norm.w, v_pfx + "norm.weight")
     b.read(s.exp_norm.w, e_pfx + "norm.weight")
     for l, layer in enumerate(s.layers):
@@ -86,17 +87,27 @@ def read_hf(b, s):
         read_weight(b, layer.exp_mlp.gate, en("mlp.gate_proj.weight"))
         read_weight(b, layer.exp_mlp.up, en("mlp.up_proj.weight"))
         read_weight(b, layer.exp_mlp.down, en("mlp.down_proj.weight"))
-    read_tower(b, s.tower)
+    read_tower(b, s.tower, p)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(
+        s.tokenizer,
+        ["tokenizer.json"],
+        elsewhere = "google/paligemma-3b-pt-224@35e4f46485b4d07967e7e9935bc3786aad50687c",
+    )
+    expert = "paligemma_with_expert.gemma_expert.model.norm.weight"
     return [
         checkpoint(
             "hf",
-            told = told,
-            recognizes = lambda ckpt: has("action_in_proj.weight"),
-            extra = read_hf,
+            recognizes = lambda ckpt: has(expert),
+            extra = lambda b, s: read_hf(b, s, ""),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model." + expert),
+            extra = lambda b, s: read_hf(b, s, "model."),
         ),
     ]
 

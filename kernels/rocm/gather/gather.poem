@@ -56,11 +56,16 @@ def _move_unit(row_bytes, aligned16, aligned4):
         return ("::pie::i32", 4)
     return ("::pie::u8", 1)
 
+# A split moves bits: an f32 column goes as two of 2 bytes.
+def _halves(dt):
+    return {dtype.bf16: 1, dtype.f16: 1, dtype.f32: 2}.get(dt, 0)
+
 # 1. gather.split_heads
 def _split_heads(call, dev):
     dt = call.dtype("x")
-    t = _bf16_f16(dt)
-    if t == None:
+    t = "::pie::f16" if dt == dtype.f16 else "::pie::bf16"
+    wide = _halves(dt)
+    if wide == 0:
         return None
     heads = call.attr("heads", 0)
     left_dim = call.attr("left_dim", 0)
@@ -74,6 +79,8 @@ def _split_heads(call, dev):
         return None
     if call.cols("x") != heads * (left_dim + right_dim) or call.rows("right") != rows:
         return None
+    left_dim = left_dim * wide
+    right_dim = right_dim * wide
 
     if left_dim == right_dim and dt == dtype.bf16:
         blk = 64 if left_dim < 128 else 128
@@ -125,6 +132,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _split_heads),
         variant(when = {"x.dtype": dtype.f16}, configure = _split_heads),
+        variant(when = {"x.dtype": dtype.f32}, configure = _split_heads),
     ],
 )
 
@@ -218,11 +226,16 @@ def _split_qkv_padded(call, dev):
     rows = call.rows("q")
     if rows <= 0 or q_heads < 0 or kv_heads < 0 or head_dim <= 0:
         return None
-    if not aligned16 or qk_w % 8 != 0 or v_w % 8 != 0 or head_dim % 8 != 0:
+    dt = call.dtype("packed")
+    wide = _halves(dt)
+    qk_w = qk_w * wide
+    v_w = v_w * wide
+    head_dim = head_dim * wide
+    if wide == 0 or not aligned16 or qk_w % 8 != 0 or v_w % 8 != 0 or head_dim % 8 != 0:
         return None
     if qk_w > head_dim or v_w > head_dim:
         return None
-    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16:
+    if call.dtype("q") != dt or call.dtype("k") != dt or call.dtype("v") != dt:
         return None
     out8 = (q_heads + 2 * kv_heads) * (head_dim // 8)
     if out8 <= 0:
@@ -255,6 +268,8 @@ kernel(
     attrs = ["q_heads", "kv_heads", "qk_width", "v_width", "head_dim", "aligned16"],
     variants = [
         variant(when = {"packed.dtype": dtype.bf16}, configure = _split_qkv_padded),
+        variant(when = {"packed.dtype": dtype.f16}, configure = _split_qkv_padded),
+        variant(when = {"packed.dtype": dtype.f32}, configure = _split_qkv_padded),
     ],
 )
 
@@ -327,6 +342,8 @@ def _concat_cols(call, dev):
                         stride,
                         at,
                         wide,
+                        1,
+                        NULL_PTR,
                     ],
                 )
             )
@@ -384,6 +401,8 @@ def _gather_rows(call, dev):
             OUT("y", offset = False),
             IN("rows", offset = False),
             per_row,
+            call.fan,
+            WINDOW,
         ],
     )
 
@@ -688,7 +707,7 @@ kernel(
 # 13. gather.pool_rows
 def _pool_rows(call, dev):
     dt = call.dtype("x")
-    t = _bf16_f16(dt)
+    t = _bf16_f16_f32(dt)
     if t == None or call.dtype("y") != dt:
         return None
     side = call.attr("side", 0)
@@ -725,6 +744,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pool_rows),
         variant(when = {"x.dtype": dtype.f16}, configure = _pool_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pool_rows),
     ],
 )
 
@@ -776,7 +796,7 @@ kernel(
 # 14. gather.merge_rows
 def _merge_rows(call, dev):
     dt = call.dtype("x")
-    t = _bf16_f16(dt)
+    t = _bf16_f16_f32(dt)
     if t == None or call.dtype("y") != dt:
         return None
     side = call.attr("side", 0)
@@ -813,12 +833,14 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _merge_rows),
         variant(when = {"x.dtype": dtype.f16}, configure = _merge_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _merge_rows),
     ],
 )
 
 # 15. gather.pixels
 def _pixels(call, dev):
-    if call.dtype("y") != dtype.bf16:
+    elem = _bf16_f16_f32(call.dtype("y"))
+    if elem == None:
         return None
     patch = call.attr("patch", 0)
     temporal = call.attr("temporal", 0)
@@ -835,7 +857,7 @@ def _pixels(call, dev):
         return None
     return launch(
         source = "pixels.hip",
-        entry = "::pie::layout::pixels<::pie::bf16>",
+        entry = "::pie::layout::pixels<{}>".format(elem),
         grid = [x_rows, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -923,21 +945,19 @@ def _embed(call, dev):
     if rows <= 0 or y_width <= 0 or vocab <= 0 or call.rows("ids") != rows:
         return None
 
-    # Mode 0: plain bf16 resident
+    # Mode 0: plain resident
     if mode == 0:
-        if call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        t = _bf16_f16_f32(call.dtype("table"))
+        if t == None or call.dtype("y") != call.dtype("table"):
             return None
-        vec = (y_width % 8 == 0) and call.attr("aligned16", False)
-        per_row = (y_width // 8) if vec else y_width
+        lanes = 16 // _elem_bytes(call.dtype("table"))
+        vec = (y_width % lanes == 0) and call.attr("aligned16", False)
+        per_row = (y_width // lanes) if vec else y_width
         total = rows * per_row
         blocks = (total + 255) // 256
         if blocks > 2147483647:
             return None
-        entry = (
-            "::pie::layout::embed<::pie::true_type::value>"
-            if vec
-            else "::pie::layout::embed<::pie::false_type::value>"
-        )
+        entry = "::pie::layout::embed<::pie::{}::value, {}>".format("true_type" if vec else "false_type", t)
         return launch(
             source = "rows.hip",
             entry = entry,
@@ -959,16 +979,17 @@ def _embed(call, dev):
             ],
         )
 
-    # Mode 1: plain bf16 vocab shard
+    # Mode 1: plain vocab shard
     if mode == 1:
-        if call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        t = _bf16_f16_f32(call.dtype("table"))
+        if t == None or call.dtype("y") != call.dtype("table"):
             return None
         local = call.rows("table")
         if local <= 0:
             return None
         return launch(
             source = "rows.hip",
-            entry = "::pie::layout::embed_vocab_shard",
+            entry = "::pie::layout::embed_vocab_shard<{}>".format(t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -982,9 +1003,9 @@ def _embed(call, dev):
             ],
         )
 
-    # Mode 2: concat dense (bf16 / f16)
+    # Mode 2: concat dense
     if mode == 2:
-        t = _bf16_f16(call.dtype("table"))
+        t = _bf16_f16_f32(call.dtype("table"))
         if t == None or call.dtype("y") != call.dtype("table"):
             return None
         heads = call.cols("ids")
@@ -1015,9 +1036,9 @@ def _embed(call, dev):
             ],
         )
 
-    # Mode 3: weighted (bf16 / f16) with optional ExpertTable
+    # Mode 3: weighted with optional ExpertTable
     if mode == 3:
-        t = _bf16_f16(call.dtype("table"))
+        t = _bf16_f16_f32(call.dtype("table"))
         if t == None or call.dtype("y") != call.dtype("table"):
             return None
         if not call.has("weights") or call.dtype("weights") != dtype.f32:

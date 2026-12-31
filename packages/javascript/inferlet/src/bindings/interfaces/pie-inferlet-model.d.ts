@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/model@0.3.0 **/
+/** @module Interface pie:inferlet/model@0.7.0 **/
 /**
  * The engine serves exactly one model; these are global functions over
  * that single bound model (no `model` resource handle). Identity + memory-
@@ -15,6 +15,11 @@ export function name(): string;
  * passes it on unread. Static.
  */
 export function meta(): string;
+/**
+ * The adapters served beside the model, by the names `forward.adapter`
+ * takes; empty where none is.
+ */
+export function adapters(): Array<string>;
 /**
  * Every switch the bound model declares; empty for a one-path model.
  */
@@ -33,6 +38,31 @@ export function maxPassRows(): number;
  * The voxel clips one fire binds, 0 for no bound.
  */
 export function maxPassClips(): number;
+/**
+ * The voxel rows one pass of lanes of these switches binds, across all
+ * its clips; 0 for a lane that reads none. Static.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+ */
+export function maxPassVoxels(switches: Array<[string, string]>): number;
+/**
+ * The passes that make output `output`, of a clip of `extent` cells bound
+ * to the voxel input `input` of a lane of these switches, just as one
+ * pass of the whole clip makes it: that pass alone where one fire holds
+ * the clip. Only its frames from `made` on, where a clip goes on from one
+ * already read: `at` still counts from the whole's first, and no more of
+ * the cells before is read than reaches them. Refused, naming what reads
+ * the whole of it, where the clip is past a fire and can't be cut.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+ */
+export function cutClip(switches: Array<[string, string]>, input: string, output: string, extent: [number, number, number], made: number): ClipCut;
+/**
+ * Whether this deployment ever holds a pass that reads a value of `read`
+ * bytes an earlier pass left in a channel, and puts one of `made` bytes
+ * for the guest to take: false for one no wait makes room for. Static.
+ */
+export function holdsPass(read: bigint, made: bigint): boolean;
 /**
  * The most blocks (one token each) one picture's run may carry: the
  * engine's patch limit over a block's patches and, where no fire may
@@ -207,4 +237,30 @@ export interface LaneDecl {
   state: boolean,
   embeds: boolean,
   outputs: Array<OutputDecl>,
+}
+/**
+ * A box of a clip's cells, along time, height and width.
+ */
+export interface Cells {
+  start: [number, number, number],
+  extent: [number, number, number],
+}
+/**
+ * One pass of a clip read in several: the cells it is given, and what is
+ * kept of the output it makes (counted from that output's own first
+ * cell), which goes at `at` in the whole clip's.
+ */
+export interface ClipPiece {
+  read: Cells,
+  kept: Cells,
+  at: [number, number, number],
+}
+/**
+ * `extent`: the output's, of the whole clip; `settled`: the first of its
+ * frames that stay as they are where the clip goes on past its end.
+ */
+export interface ClipCut {
+  extent: [number, number, number],
+  settled: number,
+  pieces: Array<ClipPiece>,
 }

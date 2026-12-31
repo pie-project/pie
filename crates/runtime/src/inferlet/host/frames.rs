@@ -1,10 +1,12 @@
 use super::blob::Blob;
+use super::reading::{reading, reading_clip};
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, Filter, ImageFormat, MirrorEdge};
 use anyhow::Result;
 use media::{gif, mp4, still, wav, y4m};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use wasmtime::component::Resource;
 use wasmtime_wasi::WasiView;
 
@@ -17,6 +19,8 @@ pub enum FrameStore {
 #[derive(Clone)]
 pub struct Frames {
     pub store: FrameStore,
+    /// Each pixel's alpha, a byte a pixel, where the frames have one.
+    pub alpha: Option<Arc<Vec<u8>>>,
     pub width: u32,
     pub height: u32,
     pub count: u32,
@@ -55,6 +59,13 @@ impl std::fmt::Debug for Pcm {
     }
 }
 
+/// A client's clip, and the bytes it is decoded from.
+#[derive(Clone)]
+pub struct Clip {
+    bytes: bytes::Bytes,
+    clip: Arc<media::video::Clip>,
+}
+
 /// The CUDA device a media encode runs on ([`crate::bootstrap::ModelConfig::media_device`]).
 static MEDIA_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -85,14 +96,14 @@ pub type H264Bounds = fn(usize) -> Result<media::Encodes, String>;
 
 static H264_ENCODER: std::sync::OnceLock<H264Encoder> = std::sync::OnceLock::new();
 
-/// The frames `format` is encoded at on this server, as its encoder answers them: an
-/// `mp4-h264`'s by its encoder (nothing where the server has none); any size for every other
-/// format.
+/// The frames `format` is encoded at on this server, as its encoder answers them: an `mp4`'s
+/// by the card's H.264 encoder where it has one, else by the software one (AV1); any size for
+/// every other format.
 pub(crate) fn encode_bounds(format: ImageFormat) -> Result<media::Encodes, String> {
     match format {
-        ImageFormat::Mp4H264 => match H264_ENCODER.get() {
-            Some(encoder) => (encoder.bounds)(nvenc_device()),
-            None => Ok(media::Encodes::Nothing(no_h264_encoder())),
+        ImageFormat::Mp4 => match mp4_encoder()? {
+            Mp4Encoder::Card(bounds) => Ok(bounds),
+            Mp4Encoder::Software => software_bounds(),
         },
         ImageFormat::Png
         | ImageFormat::Jpeg
@@ -102,10 +113,37 @@ pub(crate) fn encode_bounds(format: ImageFormat) -> Result<media::Encodes, Strin
     }
 }
 
-fn no_h264_encoder() -> String {
-    "mp4-h264 needs a CUDA server's encoder (NVENC) or a Metal server's \
-     on macOS (VideoToolbox), and this server is neither. Encode `y4m` \
-     for an uncompressed clip."
+/// Which encoder writes an `mp4` here: the card's H.264 encoder where the server registered one
+/// and the card has it (its bounds), else the software AV1 encoder.
+enum Mp4Encoder {
+    Card(media::Encodes),
+    Software,
+}
+
+fn mp4_encoder() -> Result<Mp4Encoder, String> {
+    Ok(match H264_ENCODER.get() {
+        Some(encoder) => match (encoder.bounds)(nvenc_device())? {
+            media::Encodes::Nothing(_) => Mp4Encoder::Software,
+            bounds => Mp4Encoder::Card(bounds),
+        },
+        None => Mp4Encoder::Software,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn software_bounds() -> Result<media::Encodes, String> {
+    Ok(media::av1::encodes())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn software_bounds() -> Result<media::Encodes, String> {
+    Ok(media::Encodes::Nothing(browser_encodes_no_mp4()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_encodes_no_mp4() -> String {
+    "mp4 is encoded by the server's card or in software on a native server; \
+     the browser's encodes none. Encode `y4m` for an uncompressed clip."
         .to_string()
 }
 
@@ -115,6 +153,17 @@ pub fn register_h264_encoder(encoder: H264Encoder) {
 
 fn nvenc_device() -> usize {
     MEDIA_DEVICE.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+/// `bytes` as RGB and an alpha where they are the RGBA of `want` bytes of
+/// RGB, else as they are.
+fn split_alpha(bytes: Vec<u8>, want: u64) -> (Vec<u8>, Option<Vec<u8>>) {
+    if bytes.len() as u64 != want / 3 * 4 {
+        return (bytes, None);
+    }
+    let pixels = bytes.as_chunks::<4>().0;
+    let rgb = pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+    (rgb, Some(pixels.iter().map(|&[.., a]| a).collect()))
 }
 
 impl Frames {
@@ -131,22 +180,31 @@ impl Frames {
         }
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+    /// [`decode`](Self::decode), a still's alpha kept.
+    pub fn decode_rgba(bytes: &[u8], gone: &AtomicBool) -> Result<Self, String> {
+        let frames = Self::decode(bytes, gone)?;
+        if frames.count > 1 || bytes.starts_with(b"GIF8") || bytes.starts_with(b"YUV4MPEG2 ") {
+            return Ok(frames);
+        }
+        Ok(frames.with_alpha(still::alpha(bytes)?))
+    }
+
+    /// The frames `bytes` hold; a clip's are read until `gone` is set.
+    pub fn decode(bytes: &[u8], gone: &AtomicBool) -> Result<Self, String> {
         if bytes.get(4..8) == Some(b"ftyp") {
-            return Err("mp4 is not decoded; convert it: \
-                        ffmpeg -i in.mp4 -pix_fmt yuv420p in.y4m"
-                .to_string());
+            return Err("an mp4 is a video, and a picture is asked for".to_string());
         }
         let (rgb, width, height, count, fps) = if bytes.starts_with(b"YUV4MPEG2 ") {
             y4m::decode(bytes)?
         } else if bytes.starts_with(b"GIF8") {
-            Self::gif(bytes)?
+            Self::gif(bytes, gone)?
         } else {
             let (rgb, width, height) = still::decode(bytes)?;
             (rgb, width, height, 1, 0.0)
         };
         Ok(Frames {
             store: FrameStore::Host(Arc::new(rgb)),
+            alpha: None,
             width,
             height,
             count,
@@ -157,8 +215,8 @@ impl Frames {
     /// An animated GIF's frames, at the rate its first delay states (0 for
     /// none); a still GIF is one frame.
     #[allow(clippy::type_complexity)]
-    fn gif(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32, u32, f32), String> {
-        let frames = gif::frames(bytes)?;
+    fn gif(bytes: &[u8], gone: &AtomicBool) -> Result<(Vec<u8>, u32, u32, u32, f32), String> {
+        let frames = gif::frames(bytes, gone)?;
         let (width, height) = (frames[0].width, frames[0].height);
         if let Some(odd) = frames
             .iter()
@@ -176,6 +234,61 @@ impl Frames {
         let count = u32::try_from(frames.len()).map_err(|_| "a GIF of too many frames")?;
         let rgb = frames.into_iter().flat_map(|f| f.rgb).collect();
         Ok((rgb, width, height, count, fps))
+    }
+
+    /// These frames with `alpha`, a byte a pixel.
+    fn with_alpha(self, alpha: Option<Vec<u8>>) -> Self {
+        Self {
+            alpha: alpha.map(Arc::new),
+            ..self
+        }
+    }
+
+    /// The alpha as frames of its own, grey, or none.
+    fn grey(&self) -> Result<Option<Self>, String> {
+        let Some(alpha) = &self.alpha else {
+            return Ok(None);
+        };
+        let grey = alpha.iter().flat_map(|&a| [a; 3]).collect();
+        Self::from_rgb8(grey, self.width, self.height, self.count, self.fps).map(Some)
+    }
+
+    /// [`each`](Self::each) of the frames and of their alpha alike.
+    fn alike(
+        &self,
+        to: (u32, u32),
+        each: impl Fn(&media::front::Rgb8, bool) -> media::front::Rgb8,
+    ) -> Result<Self, String> {
+        let alpha = match self.grey()? {
+            None => None,
+            Some(grey) => {
+                let grey = grey.each(to, |rgb| each(rgb, true))?;
+                Some(grey.rgb8()?.iter().step_by(3).copied().collect())
+            }
+        };
+        Ok(self.each(to, |rgb| each(rgb, false))?.with_alpha(alpha))
+    }
+
+    /// The frames set over the colour `fill`, opaque.
+    pub fn over(&self, fill: [u8; 3]) -> Result<Self, String> {
+        let Some(alpha) = &self.alpha else {
+            return Ok(self.clone());
+        };
+        let rgb = still::over(self.rgb8()?, alpha, fill);
+        Self::from_rgb8(rgb, self.width, self.height, self.count, self.fps)
+    }
+
+    /// The frames set over `ground`, opaque.
+    pub fn over_checkers(&self, ground: still::Checkers) -> Result<Self, String> {
+        let Some(alpha) = &self.alpha else {
+            return Ok(self.clone());
+        };
+        let one = self.width as usize * self.height as usize;
+        let rgb = (self.rgb8()?.chunks_exact(one * 3))
+            .zip(alpha.chunks_exact(one))
+            .flat_map(|(rgb, alpha)| still::over_checkers(rgb, alpha, self.width, ground))
+            .collect();
+        Self::from_rgb8(rgb, self.width, self.height, self.count, self.fps)
     }
 
     /// Each frame, as `each` makes it of a frame's `Rgb8`, into a handle of
@@ -206,8 +319,27 @@ impl Frames {
                 "frames.resize: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        if let Some(alpha) = &self.alpha
+            && (width, height) != (self.width, self.height)
+        {
+            let one = self.width as usize * self.height as usize;
+            let (mut rgb, mut out) = (Vec::new(), Vec::new());
+            for (frame, alpha) in (self.rgb8()?.chunks_exact(one * 3)).zip(alpha.chunks_exact(one))
+            {
+                let from = (self.width, self.height);
+                let (colours, a) = still::resize_rgba(frame, alpha, from, (width, height), filter)?;
+                rgb.extend(colours);
+                out.extend(a);
+            }
+            let sized = Self::from_rgb8(rgb, width, height, self.count, self.fps)?;
+            return Ok(sized.with_alpha(Some(out)));
+        }
+        let sized = self.each((width, height), |rgb| {
             super::media::decode::resized(rgb, (height, width), filter)
+        })?;
+        Ok(Self {
+            alpha: self.alpha.clone(),
+            ..sized
         })
     }
 
@@ -224,12 +356,13 @@ impl Frames {
                 "frames.crop: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        // (past the picture `fill` is opaque)
+        self.alike((width, height), |rgb, alpha| {
             super::media::decode::cropped(
                 rgb,
                 (i64::from(top), i64::from(left)),
                 (height, width),
-                fill,
+                if alpha { [255; 3] } else { fill },
             )
         })
     }
@@ -247,7 +380,7 @@ impl Frames {
                 "frames.mirror: to {width}x{height}, which is no picture"
             ));
         }
-        self.each((width, height), |rgb| {
+        self.alike((width, height), |rgb, _| {
             let data = still::mirror(&rgb.data, rgb.w, rgb.h, left, top, width, height, edge)
                 .expect("an Rgb8 always holds h · w · 3 bytes");
             media::front::Rgb8 {
@@ -269,7 +402,8 @@ impl Frames {
         let one = self.width as usize * self.height as usize * 3;
         let at = index as usize * one;
         let bytes = self.rgb8()?[at..at + one].to_vec();
-        Self::from_rgb8(bytes, self.width, self.height, 1, 0.0)
+        let alpha = (self.alpha.as_ref()).map(|a| a[at / 3..(at + one) / 3].to_vec());
+        Ok(Self::from_rgb8(bytes, self.width, self.height, 1, 0.0)?.with_alpha(alpha))
     }
 
     pub fn concat(parts: &[&Frames]) -> Result<Self, String> {
@@ -278,6 +412,8 @@ impl Frames {
         };
         let mut bytes = Vec::new();
         let mut count = 0u32;
+        // (a part with no alpha beside one that has it is opaque)
+        let mut alpha = parts.iter().any(|p| p.alpha.is_some()).then(Vec::new);
         for (i, part) in parts.iter().enumerate() {
             if (part.width, part.height) != (first.width, first.height) {
                 return Err(format!(
@@ -292,10 +428,17 @@ impl Frames {
                 ));
             }
             bytes.extend_from_slice(part.rgb8()?);
+            if let Some(alpha) = &mut alpha {
+                match &part.alpha {
+                    Some(own) => alpha.extend_from_slice(own),
+                    None => alpha.resize(bytes.len() / 3, 255),
+                }
+            }
             count += part.count;
         }
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width: first.width,
             height: first.height,
             count,
@@ -303,12 +446,19 @@ impl Frames {
         })
     }
 
-    pub fn to_pixels(&self) -> Result<Vec<f32>, String> {
-        Ok(self
-            .rgb8()?
-            .iter()
-            .map(|b| f32::from(*b) / 255.0 * 2.0 - 1.0)
-            .collect())
+    /// The pixels in [-1, 1], RGB, or with `alpha` RGBA, an opaque frame's
+    /// alpha 1.
+    pub fn to_pixels(&self, alpha: bool) -> Result<Vec<f32>, String> {
+        let level = |b: &u8| f32::from(*b) / 255.0 * 2.0 - 1.0;
+        let rgb = self.rgb8()?;
+        if !alpha {
+            return Ok(rgb.iter().map(level).collect());
+        }
+        let rgba = match &self.alpha {
+            Some(alpha) => still::rgba(rgb, alpha),
+            None => still::rgba(rgb, &vec![255; rgb.len() / 3]),
+        };
+        Ok(rgba.iter().map(level).collect())
     }
 
     pub fn from_rgb8(
@@ -325,15 +475,17 @@ impl Frames {
             ));
         }
         let want = (width as u64) * (height as u64) * (count as u64) * 3;
+        let (bytes, alpha) = split_alpha(bytes, want);
         if bytes.len() as u64 != want {
             return Err(format!(
                 "frames.from-rgb8: {} bytes for {count} frames of {width}x{height} RGB8 \
-                 (expected {want})",
+                 (expected {want}, or a fourth more with an alpha)",
                 bytes.len()
             ));
         }
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width,
             height,
             count,
@@ -355,11 +507,11 @@ impl Frames {
             ));
         }
         let want = (width as u64) * (height as u64) * (count as u64) * 3;
-        if values.len() as u64 != want {
+        if values.len() as u64 != want && values.len() as u64 != want / 3 * 4 {
             return Err(format!(
                 "frames.from-channel: the cell holds {} f32 and {count} frame(s) of \
                  {width}x{height} RGB is {want}; a `pixels` seam lands one row per \
-                 output voxel, three wide",
+                 output voxel, three wide, or four with an alpha",
                 values.len()
             ));
         }
@@ -367,8 +519,10 @@ impl Frames {
             .iter()
             .map(|v| (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
+        let (bytes, alpha) = split_alpha(bytes, want);
         Ok(Self {
             store: FrameStore::Host(Arc::new(bytes)),
+            alpha: alpha.map(Arc::new),
             width,
             height,
             count,
@@ -380,17 +534,26 @@ impl Frames {
     /// only an mp4 carries one, and any other format beside a sound is
     /// refused by name rather than encoded silent.
     pub fn encode(&self, format: ImageFormat, sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
-        if sound.is_some() && format != ImageFormat::Mp4H264 {
+        if sound.is_some() && format != ImageFormat::Mp4 {
             return Err(format!(
-                "{} carries no sound track; a sound rides only in mp4-h264",
+                "{} carries no sound track; a sound rides only in mp4",
                 image_extension(format)
             ));
         }
-        let rgb = self.rgb8()?;
+        // (a format that carries no alpha shows the picture over white)
+        let flat;
+        let rgb = match format {
+            ImageFormat::Png | ImageFormat::Webp | ImageFormat::RawRgb8 => self.rgb8()?,
+            _ => {
+                flat = self.over([255; 3])?;
+                flat.rgb8()?
+            }
+        };
+        let alpha = self.alpha.as_ref().map(|a| a.as_slice());
         let still_only = |what: &str| {
             format!(
                 "{what} is a still format and this handle has {} frames; \
-                 use y4m or mp4-h264",
+                 use y4m or mp4",
                 self.count
             )
         };
@@ -399,7 +562,7 @@ impl Frames {
                 if self.count != 1 {
                     return Err(still_only("png"));
                 }
-                still::png(rgb, self.width, self.height)
+                still::png(rgb, alpha, self.width, self.height)
             }
             ImageFormat::Jpeg => {
                 if self.count != 1 {
@@ -411,33 +574,52 @@ impl Frames {
                 if self.count != 1 {
                     return Err(still_only("webp"));
                 }
-                still::webp(rgb, self.width, self.height)
+                still::webp(rgb, alpha, self.width, self.height)
             }
             ImageFormat::RawRgb8 => Ok(rgb.to_vec()),
             ImageFormat::Y4m => y4m::encode(rgb, self.width, self.height, self.count, self.fps),
-            ImageFormat::Mp4H264 => self.mp4_h264(rgb, sound),
+            ImageFormat::Mp4 => self.mp4(rgb, sound),
         }
     }
 
-    fn mp4_h264(&self, rgb: &[u8], sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
-        let Some(encoder) = H264_ENCODER.get() else {
-            let _ = &mp4::mux_annexb;
-            return Err(no_h264_encoder());
-        };
-        let pictures = (encoder.encode)(
-            rgb,
-            self.width,
-            self.height,
-            self.count,
-            self.fps,
-            nvenc_device(),
-        )?;
+    /// The pictures as an mp4: H.264 by the card's encoder where it has one, else AV1 in
+    /// software.
+    fn mp4(&self, rgb: &[u8], sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
         let sound = sound.map(|pcm| mp4::Sound {
             samples: &pcm.samples,
             rate: pcm.rate,
             channels: pcm.channels,
         });
-        mp4::mux_annexb(self.width, self.height, self.fps, &pictures, sound.as_ref())
+        if let (Some(encoder), Mp4Encoder::Card(_)) = (H264_ENCODER.get(), mp4_encoder()?) {
+            let pictures = (encoder.encode)(
+                rgb,
+                self.width,
+                self.height,
+                self.count,
+                self.fps,
+                nvenc_device(),
+            )?;
+            return mp4::mux_annexb(self.width, self.height, self.fps, &pictures, sound.as_ref());
+        }
+        self.software_mp4(rgb, sound.as_ref())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn software_mp4(&self, rgb: &[u8], sound: Option<&mp4::Sound<'_>>) -> Result<Vec<u8>, String> {
+        let coded = media::av1::encode(rgb, self.width, self.height, self.count, self.fps)?;
+        mp4::mux_av1(
+            self.width,
+            self.height,
+            self.fps,
+            &coded.config,
+            &coded.units,
+            sound,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn software_mp4(&self, _: &[u8], _: Option<&mp4::Sound<'_>>) -> Result<Vec<u8>, String> {
+        Err(browser_encodes_no_mp4())
     }
 }
 
@@ -470,6 +652,18 @@ impl Pcm {
     }
 }
 
+fn sampled(filter: Filter) -> still::Filter {
+    match filter {
+        Filter::Box => still::Filter::Box,
+        Filter::Bilinear => still::Filter::Bilinear,
+        Filter::Hamming => still::Filter::Hamming,
+        Filter::Bicubic => still::Filter::Bicubic,
+        Filter::Lanczos => still::Filter::Lanczos,
+        Filter::BilinearNoAntialias => still::Filter::BilinearNoAntialias,
+        Filter::BicubicNoAntialias => still::Filter::BicubicNoAntialias,
+    }
+}
+
 /// A format by the name a client writes it.
 pub(crate) fn image_format(name: &str) -> Option<ImageFormat> {
     Some(match name {
@@ -478,7 +672,7 @@ pub(crate) fn image_format(name: &str) -> Option<ImageFormat> {
         "webp" => ImageFormat::Webp,
         "raw-rgb8" => ImageFormat::RawRgb8,
         "y4m" => ImageFormat::Y4m,
-        "mp4" | "mp4-h264" => ImageFormat::Mp4H264,
+        "mp4" => ImageFormat::Mp4,
         _ => return None,
     })
 }
@@ -498,7 +692,7 @@ pub fn image_extension(format: ImageFormat) -> &'static str {
         ImageFormat::Webp => "webp",
         ImageFormat::RawRgb8 => "rgb",
         ImageFormat::Y4m => "y4m",
-        ImageFormat::Mp4H264 => "mp4",
+        ImageFormat::Mp4 => "mp4",
     }
 }
 
@@ -510,7 +704,7 @@ pub fn image_content_type(format: ImageFormat) -> &'static str {
         ImageFormat::Webp => "image/webp",
         ImageFormat::RawRgb8 => "application/octet-stream",
         ImageFormat::Y4m => "video/x-yuv4mpeg",
-        ImageFormat::Mp4H264 => "video/mp4",
+        ImageFormat::Mp4 => "video/mp4",
     }
 }
 
@@ -601,8 +795,20 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
     }
 
     async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Frames>, String>> {
-        let decoded = Frames::decode(&self.ctx().table.get(&b)?.data);
-        match decoded {
+        let bytes = self.ctx().table.get(&b)?.data.clone();
+        match reading(self.reads_as(), move |gone| Frames::decode(&bytes, gone)).await {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn decode_rgba(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Frames>, String>> {
+        let bytes = self.ctx().table.get(&b)?.data.clone();
+        match reading(self.reads_as(), move |gone| {
+            Frames::decode_rgba(&bytes, gone)
+        })
+        .await
+        {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
             Err(why) => Ok(Err(why)),
         }
@@ -628,7 +834,19 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         this: Resource<Frames>,
         ch: Resource<super::forward::Channel>,
     ) -> Result<Result<(), String>> {
-        let values = match self.ctx().table.get(&this)?.to_pixels() {
+        let cell = self.ctx().table.get(&ch)?.cell.clone();
+        let frames = self.ctx().table.get(&this)?;
+        // (a cell four wide reads the alpha too)
+        let pixels = frames.width as usize * frames.height as usize * frames.count as usize;
+        let alpha = cell
+            .lock()
+            .unwrap()
+            .shape
+            .iter()
+            .map(|&n| n as usize)
+            .product::<usize>()
+            == pixels * 4;
+        let values = match frames.to_pixels(alpha) {
             Ok(values) => values,
             Err(why) => return Ok(Err(why)),
         };
@@ -636,7 +854,6 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         for v in &values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let cell = self.ctx().table.get(&ch)?.cell.clone();
         let result = cell
             .lock()
             .unwrap()
@@ -652,15 +869,8 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         height: u32,
         filter: Filter,
     ) -> Result<Result<Resource<Frames>, String>> {
-        let filter = match filter {
-            Filter::Box => still::Filter::Box,
-            Filter::Bilinear => still::Filter::Bilinear,
-            Filter::Hamming => still::Filter::Hamming,
-            Filter::Bicubic => still::Filter::Bicubic,
-            Filter::Lanczos => still::Filter::Lanczos,
-            Filter::BilinearNoAntialias => still::Filter::BilinearNoAntialias,
-        };
-        match self.ctx().table.get(&this)?.resize(width, height, filter) {
+        let sized = (self.ctx().table.get(&this)?).resize(width, height, sampled(filter));
+        match sized {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
             Err(why) => Ok(Err(why)),
         }
@@ -711,6 +921,31 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         }
     }
 
+    async fn over(
+        &mut self,
+        this: Resource<Frames>,
+        fill: (u8, u8, u8),
+    ) -> Result<Resource<Frames>> {
+        let over = self.ctx().table.get(&this)?.over(fill.into());
+        Ok(self.ctx().table.push(over.map_err(anyhow::Error::msg)?)?)
+    }
+
+    async fn over_checkers(
+        &mut self,
+        this: Resource<Frames>,
+        greys: (u8, u8),
+        side: u32,
+        nearest: bool,
+    ) -> Result<Resource<Frames>> {
+        let ground = still::Checkers {
+            greys: greys.into(),
+            side,
+            nearest,
+        };
+        let over = self.ctx().table.get(&this)?.over_checkers(ground);
+        Ok(self.ctx().table.push(over.map_err(anyhow::Error::msg)?)?)
+    }
+
     async fn frame(
         &mut self,
         this: Resource<Frames>,
@@ -759,6 +994,68 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
     }
 
     async fn drop(&mut self, this: Resource<Frames>) -> Result<()> {
+        self.ctx().table.delete(this)?;
+        Ok(())
+    }
+}
+
+impl pie::inferlet::frames::HostClip for ProcessCtx {
+    async fn open(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Clip>, String>> {
+        let bytes = self.ctx().table.get(&b)?.data.clone();
+        let read = bytes.clone();
+        match reading_clip(self.reads_as(), move |gone| {
+            media::video::Clip::open(&read, gone)
+        })
+        .await
+        {
+            Ok(clip) => Ok(Ok(self.ctx().table.push(Clip {
+                bytes,
+                clip: Arc::new(clip),
+            })?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn width(&mut self, this: Resource<Clip>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.clip.width)
+    }
+
+    async fn height(&mut self, this: Resource<Clip>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.clip.height)
+    }
+
+    async fn count(&mut self, this: Resource<Clip>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.clip.count)
+    }
+
+    async fn fps(&mut self, this: Resource<Clip>) -> Result<f64> {
+        Ok(self.ctx().table.get(&this)?.clip.fps)
+    }
+
+    async fn has_sound(&mut self, this: Resource<Clip>) -> Result<bool> {
+        Ok(self.ctx().table.get(&this)?.clip.sound)
+    }
+
+    async fn frames(
+        &mut self,
+        this: Resource<Clip>,
+        at: Vec<u32>,
+        width: u32,
+        height: u32,
+        filter: Filter,
+    ) -> Result<Result<Resource<Frames>, String>> {
+        let Clip { bytes, clip } = self.ctx().table.get(&this)?.clone();
+        let read = move |gone: &AtomicBool| {
+            let rgb = clip.pictures(&bytes, &at, (width, height), sampled(filter), gone)?;
+            Frames::from_rgb8(rgb, width, height, at.len() as u32, 0.0)
+        };
+        match reading_clip(self.reads_as(), read).await {
+            Ok(frames) => Ok(Ok(self.ctx().table.push(frames)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn drop(&mut self, this: Resource<Clip>) -> Result<()> {
         self.ctx().table.delete(this)?;
         Ok(())
     }

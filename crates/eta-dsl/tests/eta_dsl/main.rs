@@ -3,5 +3,6 @@
 mod authoring_errors;
 mod bf16;
 mod inferlet_goldens;
+mod logprobs;
 mod lowering;
 mod outputs;

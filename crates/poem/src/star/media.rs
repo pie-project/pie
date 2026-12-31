@@ -27,23 +27,23 @@ pub enum Media {
 
 /// How a still is read: cut into `patch`-square patches merged in
 /// `block`-square blocks, its tokens placed by M-RoPE where `mrope`, each
-/// channel normalized by `mean` and `std`. Its tokens are a block's each,
+/// channel normalized by `mean` and `std`; a patch row holds the pixels of
+/// `frames` frames of a clip, a still's its one frame as often. Its tokens are a block's each,
 /// row by row, `row_end` more after each row of blocks and `end` more after
 /// the last (the rows' and the still's learned ends, which a model's forward
-/// writes). Where `split_rows`, the trunk may take a still's rows across
-/// several fires, each carrying the still's whole tower input. `most`
+/// writes). `most`
 /// states the blocks of the largest still it reads, in `most_rows` rows
 /// (as many as its blocks where unstated); zero where it states none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub patch: u32,
+    pub frames: u32,
     pub block: u32,
     pub mrope: bool,
     pub mean: Vec<f64>,
     pub std: Vec<f64>,
     pub row_end: u32,
     pub end: u32,
-    pub split_rows: bool,
     pub most: u32,
     pub most_rows: u32,
 }
@@ -67,8 +67,7 @@ impl Image {
     }
 
     /// The token rows of the largest still it reads whole: its blocks, a
-    /// row's ends and the still's; `None` where it states no largest still
-    /// or may take a still's rows across fires.
+    /// row's ends and the still's; `None` where it states no largest still.
     #[must_use]
     pub fn largest_span(&self) -> Option<u32> {
         let rows = if self.most_rows == 0 {
@@ -76,7 +75,7 @@ impl Image {
         } else {
             self.most_rows
         };
-        (self.most > 0 && !self.split_rows).then(|| self.most + rows * self.row_end + self.end)
+        (self.most > 0).then(|| self.most + rows * self.row_end + self.end)
     }
 }
 
@@ -103,35 +102,36 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
     /// blocks, each channel normalized by `mean` and `std`; `mrope`, their
     /// tokens placed by M-RoPE. A still's tokens are a block's each,
     /// `row_end` more after each row of blocks and `end` more after the
-    /// last; `split_rows`, its rows may span several fires; `most`, the
-    /// blocks of the largest still it reads, in `most_rows` rows.
+    /// last; `frames`, the frames of a clip a patch row holds, one after the
+    /// next; `most`, the blocks of the largest still it reads, in
+    /// `most_rows` rows.
     fn image(
         #[starlark(require = named)] patch: u32,
         #[starlark(require = named)] block: u32,
         #[starlark(require = named)] mrope: bool,
         #[starlark(require = named)] mean: UnpackList<UnpackFloat>,
         #[starlark(require = named)] std: UnpackList<UnpackFloat>,
+        #[starlark(require = named, default = 1)] frames: u32,
         #[starlark(require = named, default = 0)] row_end: u32,
         #[starlark(require = named, default = 0)] end: u32,
-        #[starlark(require = named, default = false)] split_rows: bool,
         #[starlark(require = named, default = 0)] most: u32,
         #[starlark(require = named, default = 0)] most_rows: u32,
     ) -> anyhow::Result<MediaValue> {
-        if patch == 0 || block == 0 {
-            anyhow::bail!("`media.image`: `patch` and `block` are counts above zero");
+        if patch == 0 || block == 0 || frames == 0 {
+            anyhow::bail!("`media.image`: `patch`, `block` and `frames` are counts above zero");
         }
         if mean.items.len() != std.items.len() || mean.items.is_empty() {
             anyhow::bail!("`media.image`: `mean` and `std` give each channel one value");
         }
         Ok(MediaValue(Media::Image(Image {
             patch,
+            frames,
             block,
             mrope,
             mean: mean.items.into_iter().map(|x| x.0).collect(),
             std: std.items.into_iter().map(|x| x.0).collect(),
             row_end,
             end,
-            split_rows,
             most,
             most_rows,
         })))
@@ -150,13 +150,13 @@ mod tests {
     fn a_still_s_tokens_are_its_blocks_and_the_ends_of_its_rows() {
         let image = |row_end, end| Image {
             patch: 16,
+            frames: 1,
             block: 2,
             mrope: false,
             mean: vec![0.5],
             std: vec![0.5],
             row_end,
             end,
-            split_rows: false,
             most: 0,
             most_rows: 0,
         };

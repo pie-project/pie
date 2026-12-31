@@ -53,6 +53,11 @@ fn get_state() -> Result<Arc<ServerState>> {
         .ok_or_else(|| anyhow!("server not initialized; call server::init first"))
 }
 
+/// The most bytes of a request's body.
+pub(crate) fn max_upload() -> usize {
+    get_state().map_or(usize::MAX, |state| state.max_upload_bytes)
+}
+
 /// `allow_upload` false refuses every client's program: the system's alone
 /// run.
 pub(crate) fn init(max_upload_bytes: usize, allow_upload: bool, allow_weight_reload: bool) {

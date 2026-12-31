@@ -9,7 +9,7 @@ mod load;
 mod measured;
 
 /// The bodies records under `cache_dir` this build made, copied into
-/// `out`'s `bodies/` for a build to carry (`pie tune export --engine cuda`).
+/// `out`'s `bodies/` for a build to carry (`pie-tune export --engine cuda`).
 pub fn export_bodies(
     cache_dir: &std::path::Path,
     out: &std::path::Path,
@@ -27,6 +27,8 @@ mod segments;
 mod settle;
 mod stats;
 
+#[cfg(test)]
+pub(crate) use arming::targets::scored_prefill_buckets;
 pub use arming::{Armed, Kind, Seal};
 pub use boot::{Boot, EveryRung, Golden, Graphs, Knobs, QueueMasks, Recording, WeightPin};
 pub use diag::Diagnostics;
@@ -47,6 +49,40 @@ pub(crate) fn launched_rows(pad: bool, received: bool, rows: u32, bucket: u32) -
     } else {
         rows
     }
+}
+
+/// The arena a fire keyed `key` lays, and whether it is the one its side
+/// streams run on (`CompiledModel::arena_forked`): a fire that runs them
+/// carves the arena laid out for them, the rest the one in order.
+pub(crate) fn fire_arena<'c>(
+    compiled: &'c CompiledModel,
+    side_streams: bool,
+    key: &crate::record::BodyKey,
+) -> (&'c poem_compiler::ArenaMap, bool) {
+    match &compiled.arena_forked {
+        Some(forked) if side_streams && crate::record::forks(compiled, key) => (forked, true),
+        _ => (&compiled.arena, false),
+    }
+}
+
+/// The lanes a fire carves its lane values for, of `lanes` and the `reach`
+/// its body lays its tables at: the load's at most, and in the side streams'
+/// arena, which is carved for `max_lanes.min(forked_until)` lanes
+/// (`temporal::plan`), those; a fire that forks has `bucket <=
+/// forked_until`, so its live lanes fit within that narrowed ceiling.
+pub(crate) fn carved_lanes(
+    compiled: &CompiledModel,
+    budget: &Budget,
+    forked: bool,
+    reach: u32,
+    lanes: u32,
+) -> u32 {
+    let cap = if forked {
+        budget.max_lanes.min(compiled.streams.forked_until)
+    } else {
+        budget.max_lanes
+    };
+    reach.max(lanes).min(cap)
 }
 
 use engine::frame::{
@@ -191,6 +227,8 @@ pub struct Shell {
     /// `exports::regions_host_comm`: regions containing host-bridged `comm`
     /// collectives, admitted as `Admit::Island` inside captured CUDA graph bodies.
     host_comm_regions: Vec<bool>,
+    /// `exports::regions_reading_voxels`.
+    voxel_regions: Vec<bool>,
     schedule_readers: Vec<Option<u32>>,
     adapter_fact: Option<u32>,
     /// The classes only adapted requests land in (`exports::adapted_of`): a
@@ -217,6 +255,15 @@ pub struct Shell {
     /// Per value: a selection's packing table, or made of them alone
     /// ([`poem_ir::packing_rowed`]).
     packing_rowed: Vec<bool>,
+    /// The patches one row of each value is made of
+    /// ([`poem_ir::Trace::patch_folds`]).
+    patch_folds: Vec<u32>,
+    /// How each value lies clip by clip.
+    clip_rows: poem_exec::fire::clips::ClipRows,
+    /// The class sets of the fires held to their lanes' rows, by whether
+    /// the arena under side streams laid them, and whether a class of them had
+    /// several lanes.
+    held_rows: std::collections::BTreeSet<(bool, bool, Vec<u32>)>,
     /// Where a fire's capturing lanes write their readers' rows: `None`
     /// where the trace captures none (`crate::scores`).
     capture: Option<crate::scores::CaptureLayout>,
@@ -270,10 +317,10 @@ pub struct Shell {
     /// computed from the load request's rules before
     /// arming: what the arm walk takes its targets from, in its order.
     steps: engine::StepShapes,
-    /// What the last whole arming recorded, by treatment and bucket:
-    /// whether every body of the compositions it walked there is held.
+    /// What the last whole arming recorded, by treatment and bucket: how many
+    /// of the compositions it walked there hold a body, and how many it walked.
     /// What the load states eager is read from it ([`Shell::stated_steps`]).
-    walked: std::collections::HashMap<(engine::Treatment, u32), bool>,
+    walked: std::collections::HashMap<(engine::Treatment, u32), (usize, usize)>,
     /// What the last arming's captures took, which a re-arm within the
     /// same load is allowed.
     bodies_took: u64,
@@ -525,6 +572,7 @@ impl Shell {
                 self,
                 StepView {
                     lanes: &[],
+                    cleared: engine::fire::TOP_RUNG,
                     attachments: &[],
                     media: &[],
                     voxels: &[],
@@ -1148,11 +1196,13 @@ impl Shell {
                 self.evict_landing(key);
             }
         }
-        let id = match pick_adapter_id_or_lru_victim(&self.landings, crate::weights::ADAPTER_IDS) {
+        // (the ids below are the adapters' the load serves)
+        let ids = self.adapters.served()..crate::weights::ADAPTER_IDS;
+        let id = match pick_adapter_id_or_lru_victim(&self.landings, ids.clone()) {
             AdapterSlotPick::Free(id) => id,
             AdapterSlotPick::EvictIdle(victim_key) => {
                 self.evict_landing(victim_key);
-                match pick_adapter_id_or_lru_victim(&self.landings, crate::weights::ADAPTER_IDS) {
+                match pick_adapter_id_or_lru_victim(&self.landings, ids.clone()) {
                     AdapterSlotPick::Free(id) => id,
                     _ => {
                         return Err(Fault::Ceiling {
@@ -1769,10 +1819,6 @@ impl Shell {
         self.programs.close_instance(instance_id)
     }
 
-    fn keyable_units(compiled: &CompiledModel) -> bool {
-        compiled.units.len() <= 2
-    }
-
     pub(crate) fn wide(&self, word: u64) -> bool {
         let classes = &self.compiled.classes;
         classes
@@ -1856,6 +1902,7 @@ impl Shell {
             self,
             StepView {
                 lanes,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media: &[],
                 voxels,
@@ -1882,6 +1929,7 @@ impl Shell {
             self,
             StepView {
                 lanes: &seated,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media: &[],
                 voxels: &[],
@@ -1905,6 +1953,7 @@ impl Shell {
     ) -> Result<Vec<Vec<f32>>> {
         self.fire_step(StepView {
             lanes,
+            cleared: engine::fire::TOP_RUNG,
             attachments,
             media,
             voxels: &[],
@@ -1922,6 +1971,7 @@ impl Shell {
     ) -> Result<Vec<Vec<f32>>> {
         self.fire_step(StepView {
             lanes,
+            cleared: engine::fire::TOP_RUNG,
             attachments: &[],
             media,
             voxels,
@@ -1945,6 +1995,7 @@ impl Shell {
             self,
             StepView {
                 lanes,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media,
                 voxels,
@@ -1976,6 +2027,7 @@ impl Shell {
             self,
             StepView {
                 lanes,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media: &[],
                 voxels: &[],
@@ -1997,6 +2049,7 @@ impl Shell {
             self,
             StepView {
                 lanes,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media: &[],
                 voxels: &[],
@@ -2023,6 +2076,7 @@ impl Shell {
             self,
             StepView {
                 lanes,
+                cleared: engine::fire::TOP_RUNG,
                 attachments: &[],
                 media: &[],
                 voxels,
@@ -2085,6 +2139,9 @@ pub type Pixels = (Vec<f32>, Vec<[u32; 3]>);
 #[derive(Clone, Copy)]
 pub struct StepView<'a> {
     pub lanes: &'a [Seated<'a>],
+    /// The rows its frame is cleared for
+    /// ([`engine::FrameSubmission::cleared`]).
+    pub cleared: u32,
     pub attachments: &'a [Attached],
     pub media: &'a [Media<'a>],
     pub voxels: &'a [Clips<'a>],
@@ -2159,6 +2216,7 @@ pub struct Prepared<'a> {
     descriptor: FireDescriptor,
     patch_payload: Vec<u8>,
     voxel_tables: crate::voxels::Tables,
+    clip_starts: poem_exec::fire::clips::ClipStarts,
     patch_segments: Vec<i32>,
     patch_routes: Vec<i32>,
     patch_positions: Vec<i32>,
@@ -2388,6 +2446,26 @@ struct AdapterLanding {
     last_used: u64,
 }
 
+/// Each plane of a landed adapter: its bank, its id there and where `pools`
+/// has it.
+fn landed_planes(
+    landings: &std::collections::BTreeMap<u64, AdapterLanding>,
+    pools: &crate::store::Pools,
+) -> Result<Vec<(String, u32, u64)>> {
+    landings
+        .values()
+        .flat_map(|landing| {
+            let slots = landing.planes.iter().zip(&landing.refs);
+            slots.map(move |((bank, plane), slot)| {
+                let slot = std::slice::from_ref(slot);
+                pools
+                    .guest_span(engine::chunk::SlotRole::Adapter, slot, plane.len() as u64)
+                    .map(|at| (bank.clone(), landing.id, at))
+            })
+        })
+        .collect()
+}
+
 fn landing_matches(
     landing: &AdapterLanding,
     slots: &[u32],
@@ -2407,9 +2485,9 @@ enum AdapterSlotPick {
 
 fn pick_adapter_id_or_lru_victim(
     landings: &std::collections::BTreeMap<u64, AdapterLanding>,
-    limit: u32,
+    mut ids: std::ops::Range<u32>,
 ) -> AdapterSlotPick {
-    if let Some(id) = (0..limit).find(|id| !landings.values().any(|landing| landing.id == *id)) {
+    if let Some(id) = ids.find(|id| !landings.values().any(|landing| landing.id == *id)) {
         return AdapterSlotPick::Free(id);
     }
     if let Some((&victim_key, _)) = landings
@@ -2424,7 +2502,7 @@ fn pick_adapter_id_or_lru_victim(
 
 /// The extended rows up to which a recurrent replay lays its short body
 /// and takes the serial gated-delta scan (`RsBody::ReplaysShort`). ROCm
-/// has no chunked gated-delta kernel to set the bound against: none.
+/// chooses its scan by the heads' width alone: none.
 pub(crate) fn gdn_scan_until(tuning: crate::kernels_cuda::tuning::Tuning) -> u32 {
     #[cfg(feature = "rocm")]
     {

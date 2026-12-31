@@ -14,13 +14,30 @@ use crate::trace::{Signature, storage};
 /// A compiled program and the signature it was traced with.
 pub struct Program {
     /// `None` on a dry device that traced the program without compiling it.
-    pub exe: Option<Executable>,
+    pub exe: Option<Arc<Executable>>,
     pub sig: Signature,
     pub text_bytes: usize,
     /// What the compiled program takes on the device (default on a dry
     /// device): its temp shares the runtime's one reservation, which the
     /// largest loaded program's sizes.
     pub memory: crate::pjrt::CompiledMemory,
+}
+
+impl Program {
+    /// This compiled program for a fire of the same text traced with `sig`:
+    /// a text names no weight, so two classes of one shape may lower to one
+    /// text and each bind its own.
+    fn bound(self: &Arc<Program>, sig: Signature) -> Arc<Program> {
+        if self.sig == sig {
+            return Arc::clone(self);
+        }
+        Arc::new(Program {
+            exe: self.exe.clone(),
+            sig,
+            text_bytes: self.text_bytes,
+            memory: self.memory,
+        })
+    }
 }
 
 /// Fields drop in order: the compiled programs go before the client that
@@ -365,7 +382,7 @@ impl Device {
     ) -> Result<Arc<Program>> {
         let key = *blake3::hash(text.as_bytes()).as_bytes();
         if let Some(hit) = self.cache.lock().expect("cache lock poisoned").get(&key) {
-            return Ok(Arc::clone(hit));
+            return Ok(hit.bound(sig));
         }
         if serving.is_some()
             && let Some(live) = self.live.get()
@@ -418,11 +435,13 @@ impl Device {
                 .and_then(|e| e.compiled_memory().ok())
                 .unwrap_or_default();
             let program = Arc::new(Program {
-                exe,
+                exe: exe.map(Arc::new),
                 sig,
                 text_bytes: text.len(),
                 memory,
             });
+            #[cfg(test)]
+            crate::exec::ran::traced(&program, text);
             self.cache
                 .lock()
                 .expect("cache lock poisoned")
@@ -502,7 +521,7 @@ impl Device {
         self.temp_max
             .fetch_max(memory.temp, std::sync::atomic::Ordering::Relaxed);
         let program = Arc::new(Program {
-            exe: Some(exe),
+            exe: Some(Arc::new(exe)),
             sig,
             text_bytes: text.len(),
             memory,
@@ -601,7 +620,7 @@ impl Device {
         parked: bool,
     ) -> Result<Option<Arc<Program>>> {
         if let Some(hit) = self.cache.lock().expect("cache lock poisoned").get(hash) {
-            return Ok(Some(Arc::clone(hit)));
+            return Ok(Some(hit.bound(sig)));
         }
         // A fire waits on this load: loading behind serving starts no other
         // until it is done.
@@ -617,7 +636,7 @@ impl Device {
         );
         let _one = gate.lock().expect("a program's load gate poisoned");
         if let Some(hit) = self.cache.lock().expect("cache lock poisoned").get(hash) {
-            return Ok(Some(Arc::clone(hit)));
+            return Ok(Some(hit.bound(sig)));
         }
         let Some(dir) = self.disk.as_ref() else {
             return Ok(None);
@@ -646,7 +665,7 @@ impl Device {
         self.temp_max
             .fetch_max(memory.temp, std::sync::atomic::Ordering::Relaxed);
         let program = Arc::new(Program {
-            exe: Some(exe),
+            exe: Some(Arc::new(exe)),
             sig,
             text_bytes: len,
             memory,
@@ -890,7 +909,7 @@ impl Device {
     pub fn load_parked(&self, text: &str, sig: Signature) -> Result<Option<Arc<Program>>> {
         let key = *blake3::hash(text.as_bytes()).as_bytes();
         if let Some(hit) = self.cache.lock().expect("cache lock poisoned").get(&key) {
-            return Ok(Some(Arc::clone(hit)));
+            return Ok(Some(hit.bound(sig)));
         }
         let client = self.client()?;
         let started = std::time::Instant::now();
@@ -916,7 +935,7 @@ impl Device {
         );
         let memory = exe.compiled_memory().unwrap_or_default();
         let program = Arc::new(Program {
-            exe: Some(exe),
+            exe: Some(Arc::new(exe)),
             sig,
             text_bytes: text.len(),
             memory,
@@ -1724,5 +1743,29 @@ impl Drop for Demand<'_> {
         if *demand == 0 {
             self.device.quiet.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::Source;
+
+    #[test]
+    fn fires_of_one_text_bind_the_weights_each_was_traced_with() {
+        let device = Device::dry(None).expect("a dry device opens");
+        let of = |param| Signature {
+            params: vec![Source::Weight {
+                param,
+                plane: 0,
+                transposed: false,
+            }],
+            results: Vec::new(),
+        };
+        for param in [3, 5, 3] {
+            let program = device.prepare("one text", of(param)).expect("it traces");
+            assert_eq!(program.sig, of(param));
+        }
+        assert_eq!(device.dry_texts().len(), 1, "the text is compiled once");
     }
 }

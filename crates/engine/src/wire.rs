@@ -366,6 +366,9 @@ pub struct ShardFacts {
     pub supports_taps: bool,
     #[serde(default)]
     pub supports_vm_memory: bool,
+    /// The shard packs the records of partly filled chunks to free whole ones.
+    #[serde(default)]
+    pub vm_packs_records: bool,
     #[serde(default)]
     pub vm_swap_pages: u32,
     #[serde(default)]
@@ -766,6 +769,8 @@ pub struct FramePacket {
     pub frame_id: FrameId,
     pub wave_slot: WaveSlot,
     pub steps: Vec<StepPacket>,
+    /// [`crate::FrameSubmission::cleared`].
+    pub cleared: u32,
     #[serde(default)]
     pub barrier: bool,
 }
@@ -807,16 +812,25 @@ pub enum ShardMutation {
         instance: InstanceId,
         channel: u32,
     },
+    /// Pushes `pages` to a pool under `logical_keys`, and beside them what
+    /// the sequence holds where they end and no page does: its record
+    /// (`record`, a [`PageKind::Record`] id), which a load whose sequences
+    /// keep a recurrent state or a window must name.
     ExportKvToPool {
         pool_addr: String,
         logical_keys: Vec<[u8; 32]>,
         pages: Vec<u32>,
+        #[serde(default)]
+        record: Option<u32>,
     },
+    /// Fetches such a run into `local_pages`, and its record into `record`.
     ImportKvFromPool {
         pool_addr: String,
         src_layouts: Vec<state::ShardLayout>,
         logical_keys: Vec<[u8; 32]>,
         local_pages: Vec<u32>,
+        #[serde(default)]
+        record: Option<u32>,
     },
     /// Keeps the shard's share of `slots` in its snapshot store
     /// ([`SnapshotSlots`]): each unit's bytes under their content, linked
@@ -1262,6 +1276,7 @@ pub trait Backend: Send {
             frame_id,
             wave_slot: WaveSlot(0),
             steps,
+            cleared: frame.cleared,
             barrier,
         })?;
         Ok(crate::fire::FrameTicket {

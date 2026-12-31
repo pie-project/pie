@@ -20,6 +20,10 @@ const OP_ACCESS_CHAIN: u32 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COOPERATIVE_MATRIX_LOAD: u32 = 4457;
+const OP_COOPERATIVE_MATRIX_STORE: u32 = 4458;
+
+const MEMORY_ALIGNED: u32 = 2;
 
 const MODE_LOCAL_SIZE: u32 = 17;
 const DECORATION_ARRAY_STRIDE: u32 = 6;
@@ -29,6 +33,7 @@ const DECORATION_BINDING: u32 = 33;
 const DECORATION_OFFSET: u32 = 35;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 const DECORATION_BLOCK: u32 = 2;
 const DECORATION_BUFFER_BLOCK: u32 = 3;
@@ -36,6 +41,10 @@ const DECORATION_BUFFER_BLOCK: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
     pub local: [u32; 3],
+
+    /// The workgroup memory the module's variables take, laid one after
+    /// another as Vulkan counts it (the standard storage buffer layout).
+    pub shared: u32,
 
     pub bindings: u32,
     pub used: Vec<bool>,
@@ -105,6 +114,14 @@ pub enum Malformed {
     NotStorage {
         binding: u32,
     },
+    /// A workgroup variable of a size not read.
+    Workgroup,
+    /// A cooperative matrix read from or written to an array whose elements
+    /// keep no boundary of `needs` bytes, but one of `keeps`.
+    Matrix {
+        needs: u32,
+        keeps: u32,
+    },
     /// A second uniform block, or one whose size the parser cannot read:
     /// the fire block is one (`PIE_PARAMS_FIRED`).
     Fire {
@@ -123,12 +140,28 @@ impl std::fmt::Display for Malformed {
                 f,
                 "binding {binding} is not a storage buffer, and its pipeline layout binds one"
             ),
+            Self::Workgroup => f.write_str("a workgroup variable is of a size not read"),
+            Self::Matrix { needs, keeps } => write!(
+                f,
+                "a cooperative matrix lies on a boundary of {needs} bytes, and the elements of \
+                 the array it is read from or written to keep one of {keeps}"
+            ),
             Self::Fire { binding } => write!(
                 f,
                 "binding {binding} is a uniform block beside another, or of a size not read; \
                  a kernel reads its fire block from one (`PIE_PARAMS_FIRED`)"
             ),
         }
+    }
+}
+
+/// The boundary a cooperative matrix's load or store with these memory
+/// operands needs: the one it states, else the 16 bytes Vulkan asks of a row
+/// that long or longer.
+fn boundary(operands: &[u32]) -> u32 {
+    match operands {
+        [mask, stated, ..] if mask & MEMORY_ALIGNED != 0 => *stated,
+        _ => 16,
     }
 }
 
@@ -167,6 +200,12 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
     // BufferBlock (a storage buffer in the Uniform class, older SPIR-V).
     let mut variables: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut buffer_blocks: Vec<u32> = Vec::new();
+    // The pointer types of the workgroup variables, in the module's order.
+    let mut workgroup: Vec<u32> = Vec::new();
+    // Each access chain's pointer type by its id, and each cooperative
+    // matrix's pointer with the boundary its load or store needs.
+    let mut chained: HashMap<u32, u32> = HashMap::new();
+    let mut matrices: Vec<(u32, u32)> = Vec::new();
     let mut offsets: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut types: HashMap<u32, (u32, Vec<u32>)> = HashMap::new();
     let mut strides: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::new();
@@ -229,9 +268,19 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
             }
             OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if count >= 5 => {
                 chains.push((w[3], Some(w[4])));
+                chained.insert(w[2], w[1]);
+            }
+            OP_COOPERATIVE_MATRIX_LOAD if count >= 5 => {
+                matrices.push((w[3], boundary(&w[6.min(count)..])));
+            }
+            OP_COOPERATIVE_MATRIX_STORE if count >= 4 => {
+                matrices.push((w[1], boundary(&w[5.min(count)..])));
             }
             OP_LOAD if count >= 4 => {
                 chains.push((w[3], None));
+            }
+            OP_VARIABLE if count >= 4 && w[3] == STORAGE_WORKGROUP => {
+                workgroup.push(w[1]);
             }
             OP_VARIABLE if count >= 4 => {
                 variables.insert(w[2], (w[1], w[3]));
@@ -262,6 +311,20 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
         constants: &constants,
         offsets: &offsets,
     };
+    let shared = workgroup.iter().try_fold(0u32, |end, pointer| {
+        let ty = *pointers.get(pointer)?;
+        let at = end.checked_next_multiple_of(align_of(ty, &graph, 0)?)?;
+        at.checked_add(size_of(ty, &graph, 0)?)
+    });
+    let shared = shared.ok_or(Malformed::Workgroup)?;
+    for (pointer, needs) in matrices {
+        // (a pointer of no access chain is not read, and keeps none)
+        let element = chained.get(&pointer).and_then(|ty| pointers.get(ty));
+        let keeps = element.and_then(|&ty| align_of(ty, &graph, 0)).unwrap_or(0);
+        if keeps < needs {
+            return Err(Malformed::Matrix { needs, keeps });
+        }
+    }
     let bindings = highest.map_or(0, |h| h + 1);
     let mut used = vec![false; bindings as usize];
     let mut writable = vec![false; bindings as usize];
@@ -377,6 +440,7 @@ pub fn declared(words: &[u32]) -> Result<Declared, Malformed> {
 
     Ok(Declared {
         local: local.ok_or(Malformed::NoLocalSize)?,
+        shared,
         bindings,
         used,
         writable,
@@ -469,6 +533,24 @@ fn size_of(ty: u32, graph: &Graph<'_>, depth: u32) -> Option<u32> {
     }
 }
 
+/// The alignment of a scalar, a vector or an array of them in the standard
+/// storage buffer layout.
+fn align_of(ty: u32, graph: &Graph<'_>, depth: u32) -> Option<u32> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
+    let (op, operands) = graph.types.get(&ty)?;
+    match *op {
+        OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT => size_of(ty, graph, depth),
+        OP_TYPE_VECTOR => {
+            let element = size_of(*operands.first()?, graph, depth + 1)?;
+            element.checked_mul(operands.get(1)?.next_power_of_two())
+        }
+        OP_TYPE_ARRAY => align_of(*operands.first()?, graph, depth + 1),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +561,148 @@ mod tests {
         for (key, _, code) in backend_gpu::kernels_slang::SPIRV {
             let words = words(code).unwrap_or_else(|why| panic!("{key}: {why}"));
             declared(&words).unwrap_or_else(|why| panic!("{key}: {why}"));
+        }
+    }
+
+    /// A module that stores a cooperative matrix into a workgroup array, the
+    /// store stating 16 bytes, is refused where the array is of floats and
+    /// read where it is of four: nothing else holds the array's start to 16.
+    #[test]
+    fn a_matrix_is_stored_where_an_array_s_elements_keep_its_boundary() {
+        let module = |element: u32, stated: &[u32]| {
+            let mut words = vec![MAGIC, 0x0001_0600, 0, 20, 0];
+            let mut put = |op: u32, operands: &[u32]| {
+                words.push((operands.len() as u32 + 1) << 16 | op);
+                words.extend(operands);
+            };
+            put(OP_EXECUTION_MODE, &[19, MODE_LOCAL_SIZE, 32, 4, 1]);
+            put(OP_TYPE_FLOAT, &[1, 32]);
+            put(OP_TYPE_VECTOR, &[2, 1, 4]);
+            put(OP_TYPE_INT, &[3, 32, 0]);
+            put(OP_CONSTANT, &[3, 4, 256]);
+            put(OP_TYPE_ARRAY, &[5, element, 4]);
+            put(OP_TYPE_POINTER, &[6, STORAGE_WORKGROUP, 5]);
+            put(OP_TYPE_POINTER, &[7, STORAGE_WORKGROUP, element]);
+            put(OP_VARIABLE, &[6, 8, STORAGE_WORKGROUP]);
+            put(OP_ACCESS_CHAIN, &[7, 9, 8, 4]);
+            let store = [&[9, 10, 11, 12], stated].concat();
+            put(OP_COOPERATIVE_MATRIX_STORE, &store);
+            declared(&words)
+        };
+        let refused = Err(Malformed::Matrix {
+            needs: 16,
+            keeps: 4,
+        });
+        for stated in [&[MEMORY_ALIGNED, 16][..], &[]] {
+            assert_eq!(module(1, stated), refused);
+            assert!(module(2, stated).is_ok(), "{:?}", module(2, stated));
+        }
+    }
+
+    /// The scalar bytes a launch of the kernel catalog passes: each of its
+    /// arguments that is no buffer is a word.
+    fn scalar_bytes(pass: &poem_ir::LaunchPass) -> u32 {
+        use poem_ir::LaunchArg as A;
+        let words = pass.args.iter().filter(|arg| {
+            matches!(
+                arg,
+                A::ConstU32(_)
+                    | A::ConstI32(_)
+                    | A::ConstF32(_)
+                    | A::Attr { .. }
+                    | A::Cols { .. }
+                    | A::FirstElement { .. }
+                    | A::Stride { .. }
+                    | A::LiveRows
+                    | A::BucketRows
+                    | A::DeviceWindowPtr
+                    | A::GridBase { .. }
+            )
+        });
+        4 * u32::try_from(words.count()).unwrap_or(u32::MAX)
+    }
+
+    /// The catalog's RMS norm (`fused.rmsnorm`, Vulkan's and wgpu's), plain,
+    /// grouped and unscaled, passes the scalars its module declares, and its
+    /// runs past the 65,535 workgroups one axis launches ride y: 64 rows of
+    /// 8 heads, and 4,095 rows of 32 (a text encoder's queries at a top of
+    /// 4,096, 131,040 runs).
+    #[test]
+    fn the_catalog_s_rms_norm_passes_its_module_s_scalars_and_folds_past_one_axis() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::BoundAttr;
+        const HEAD: u32 = 128;
+        for target in ["vulkan", "wgpu"] {
+            let spec = poem_compiler::kernels::builtin_specs(target)
+                .iter()
+                .find(|spec| spec.symbol == "fused.rmsnorm")
+                .unwrap_or_else(|| panic!("{target}'s catalog has no `fused.rmsnorm`"));
+            let poem_ir::KernelImpl::PoemConfigure(configure) = &spec.impl_ else {
+                panic!("{target}'s `fused.rmsnorm` is laid by no `configure`");
+            };
+            for (axis, weight) in [("per_head", true), ("grouped", true), ("per_head", false)] {
+                for (rows, heads) in [(64u32, 8u32), (4095, 32)] {
+                    let mut call = CallSnapshot {
+                        symbol: spec.symbol.clone(),
+                        bucket_rows: rows,
+                        ..CallSnapshot::default()
+                    };
+                    call.cols.insert("x".into(), heads * HEAD);
+                    call.dtypes.insert("x".into(), poem_ir::Dtype::Bf16);
+                    if weight {
+                        call.dtypes.insert("weight".into(), poem_ir::Dtype::Bf16);
+                    }
+                    call.attrs
+                        .insert("axis".into(), BoundAttr::Str(axis.into()));
+                    call.attrs.insert("head_dim".into(), BoundAttr::U32(HEAD));
+                    call.attrs.insert("group_dim".into(), BoundAttr::U32(HEAD));
+                    let dev = DevSnapshot {
+                        target: target.into(),
+                        ..DevSnapshot::default()
+                    };
+                    let case = format!("{target}, {axis}, weight {weight}, {rows} rows of {heads}");
+                    let plan = eval_configure_variants(configure, &call, &dev)
+                        .unwrap_or_else(|why| panic!("{case}: {why}"))
+                        .unwrap_or_else(|| panic!("{case}: the catalog lays no launch"));
+                    for op in &plan.passes {
+                        let poem_ir::PassOp::Launch(pass) = op else {
+                            continue;
+                        };
+                        let key = backend_gpu::kernels_slang::key(
+                            &pass.entry,
+                            backend_gpu::kernels_slang::Tier::Baseline,
+                        )
+                        .unwrap_or_else(|| panic!("{case}: no module of `{}`", pass.entry));
+                        let code = backend_gpu::kernels_slang::spirv(key)
+                            .unwrap_or_else(|| panic!("{case}: no SPIR-V of `{key}`"));
+                        let module = declared(&words(code).unwrap()).unwrap();
+                        let declares = module
+                            .fire
+                            .as_ref()
+                            .map_or(0, |fire| fire.bytes)
+                            .max(module.push_bytes);
+                        assert_eq!(
+                            scalar_bytes(pass),
+                            declares,
+                            "{case}: `{}` passes the bytes of scalars its module declares",
+                            pass.entry
+                        );
+                        assert!(
+                            pass.grid.iter().all(|&groups| groups <= 65_535),
+                            "{case}: `{}` launches {:?} workgroups",
+                            pass.entry,
+                            pass.grid
+                        );
+                        let runs = rows * heads;
+                        assert!(
+                            pass.grid[0] * pass.grid[1] >= runs,
+                            "{case}: `{}` launches {:?} workgroups for {runs} runs",
+                            pass.entry,
+                            pass.grid
+                        );
+                    }
+                }
+            }
         }
     }
 }

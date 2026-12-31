@@ -1,6 +1,6 @@
 [package]
 name = "qwen4"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The Qwen 4 driver: chat in the release's own turn protocol, with <think> reasoning and <tool_call> calls, over OpenAI, Anthropic and Gemini."
 

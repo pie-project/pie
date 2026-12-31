@@ -1,6 +1,6 @@
 use poem_ir::{
-    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Elemwise, InputAxis, Operands, Operation,
-    Platform, RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
+    ClassSet, ClassTable, Conv, CoverId, Def, Dim, Dtype, InputAxis, Operands, Operation, RowAxis,
+    RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -354,6 +354,12 @@ pub struct Concurrency {
     /// Inclusive node bounding box `(min_start, max_end - 1)` across all
     /// concurrent peers of each active region.
     peer_bounds: Vec<(u32, u32)>,
+    /// Whether the class order parts each region's rows, on its own axis: a
+    /// fire may then run it over several stretches, where any other runs once.
+    parted: Vec<bool>,
+    /// Whether one dispatch may read a value and write another over it
+    /// ([`crate::DeviceProfile::overlap`]).
+    overlap: bool,
 }
 
 impl Concurrency {
@@ -365,6 +371,8 @@ impl Concurrency {
             active_bounds: Vec::new(),
             adj: Vec::new(),
             peer_bounds: Vec::new(),
+            parted: Vec::new(),
+            overlap: true,
         }
     }
 
@@ -435,6 +443,31 @@ impl Concurrency {
             active_bounds,
             adj,
             peer_bounds,
+            parted: Vec::new(),
+            overlap: true,
+        }
+    }
+
+    /// These regions, each `parted` or not by the class order, on a device
+    /// that lets a dispatch `overlap` what it binds or does not.
+    #[must_use]
+    pub(crate) fn over(mut self, parted: Vec<bool>, overlap: bool) -> Concurrency {
+        self.parted = parted;
+        self.overlap = overlap;
+        self
+    }
+
+    /// The same regions one after another.
+    #[must_use]
+    pub fn in_order(&self) -> Concurrency {
+        Concurrency {
+            region_of: self.region_of.clone(),
+            pairs: Vec::new(),
+            active_bounds: Vec::new(),
+            adj: Vec::new(),
+            peer_bounds: Vec::new(),
+            parted: self.parted.clone(),
+            overlap: self.overlap,
         }
     }
 
@@ -646,6 +679,12 @@ impl ArenaMap {
     #[must_use]
     pub fn root(&self, value: ValueId) -> ValueId {
         root(&self.placements, value)
+    }
+
+    /// Whether a fire of `classes` reads only what this carve holds.
+    #[must_use]
+    pub fn holds(&self, classes: &ClassSet) -> bool {
+        (self.classes.as_ref()).is_none_or(|kept| classes.iter().all(|class| kept.contains(class)))
     }
 
     /// Returns the statically carved ephemeral Arena scratch extent for `cover`,
@@ -936,6 +975,23 @@ pub(crate) fn carve_for_classes(
     carve_filtered(trace, budgets, classes, conc, Some(active))
 }
 
+/// Each value's rectangle, no column placed yet: a value sharing another's
+/// column (written in place over it, joined by its merge) an alias of it.
+pub fn columns(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+) -> Result<Vec<Placement>, Error> {
+    let mut placements = rectangles(trace, budgets, classes)?;
+    fold_in_place(trace, classes, &mut placements)?;
+    fold_merges(trace, classes, &mut placements)?;
+    flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, classes, conc, &mut placements);
+    flatten(&mut placements);
+    Ok(placements)
+}
+
 /// Returns `(blind_1d_bytes, shared_2d_bytes)` for evaluating 2D Class Aliasing.
 pub fn carve_blind_vs_shared(
     trace: &Trace,
@@ -943,21 +999,18 @@ pub fn carve_blind_vs_shared(
     classes: &ClassTable,
     conc: &Concurrency,
 ) -> Result<(u64, u64), Error> {
-    let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, classes, &mut placements)?;
-    fold_merges(trace, &mut placements)?;
-    flatten(&mut placements);
-    fold_dead_pointwise_in_place(trace, conc, &mut placements);
-    flatten(&mut placements);
+    let mut placements = columns(trace, budgets, classes, conc)?;
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
     let stacks = stacks(trace, &placements);
+    let by_clip = by_clip_rooted(trace, &placements);
     let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, None);
     let mut conservative = placements.clone();
     let mut scratch_blind = cover_scratch_init.clone();
     let blind = place(
         &mut conservative,
         &mut scratch_blind,
+        &by_clip,
         &spans,
         &live_in,
         &stacks,
@@ -968,6 +1021,7 @@ pub fn carve_blind_vs_shared(
     let shared = place(
         &mut placements,
         &mut scratch_shared,
+        &by_clip,
         &spans,
         &live_in,
         &stacks,
@@ -984,12 +1038,10 @@ fn carve_filtered(
     conc: &Concurrency,
     active: Option<&ClassSet>,
 ) -> Result<ArenaMap, Error> {
-    let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, classes, &mut placements)?;
-    fold_merges(trace, &mut placements)?;
-    flatten(&mut placements);
-    fold_dead_pointwise_in_place(trace, conc, &mut placements);
-    flatten(&mut placements);
+    let mut placements = columns(trace, budgets, classes, conc)?;
+    if let Some(read) = crate::overwrite::overwritten(trace, classes, &placements).first() {
+        return Err(Error::overwritten(trace, read));
+    }
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
     if let Some(active) = active {
@@ -1002,12 +1054,14 @@ fn carve_filtered(
     }
 
     let stacks = stacks(trace, &placements);
+    let by_clip = by_clip_rooted(trace, &placements);
     let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, active);
     let mut conservative = placements.clone();
     let mut scratch_blind = cover_scratch_init.clone();
     let blind = place(
         &mut conservative,
         &mut scratch_blind,
+        &by_clip,
         &spans,
         &live_in,
         &stacks,
@@ -1018,6 +1072,7 @@ fn carve_filtered(
     let shared = place(
         &mut placements,
         &mut scratch_shared,
+        &by_clip,
         &spans,
         &live_in,
         &stacks,
@@ -1230,6 +1285,36 @@ fn made_in(trace: &Trace, classes: &ClassTable) -> Vec<ClassSet> {
     sets
 }
 
+/// The classes each value is read in.
+fn read_in(trace: &Trace, classes: &ClassTable) -> Vec<ClassSet> {
+    let mut sets = vec![ClassSet::default(); trace.values.len()];
+    let mut read = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        read.clear();
+        node.op.inputs(&mut read);
+        for id in &read {
+            for class in mask.iter() {
+                sets[id.0 as usize].insert(class);
+            }
+        }
+    }
+    sets
+}
+
+/// The widest a value of `scale` is over the growths of the classes of
+/// `set`; its scale where none has one.
+fn widest(scale: (u32, u32), set: &ClassSet, growth: &[(u32, u32)]) -> (u32, u32) {
+    (set.iter().filter_map(|class| growth.get(class)))
+        .map(|&(n, d)| {
+            reduced(
+                u64::from(scale.0) * u64::from(d),
+                u64::from(scale.1) * u64::from(n),
+            )
+        })
+        .reduce(|a, b| if wider(b, a) { b } else { a })
+        .unwrap_or(scale)
+}
+
 fn scale_of(decl: &poem_ir::ValueDecl) -> Option<(u32, u32)> {
     match &decl.ty {
         Ty::Tensor { shape, .. } => shape.first()?.voxel_scale(),
@@ -1268,7 +1353,8 @@ fn reduced(n: u64, d: u64) -> (u32, u32) {
 /// scale over its class's growth, a vector of no runtime axis one row) at
 /// any fire's ceilings ([`RowExpr::max`]), each class at its carve's
 /// `growth` (`CompiledModel::voxel_growth`); `None` for a value with no
-/// rectangle (a struct, a symbolic width).
+/// rectangle (a struct, a symbolic width). An input, which no carve lays, is
+/// held at the rows of the classes that read it, as what they make of it is.
 #[must_use]
 pub fn value_rows(
     trace: &Trace,
@@ -1276,11 +1362,13 @@ pub fn value_rows(
     growth: &[(u32, u32)],
 ) -> Vec<Option<RowExpr>> {
     let carved = voxel_carve(trace, classes, growth);
-    trace
-        .values
-        .iter()
-        .zip(carved)
-        .map(|(decl, carve)| {
+    let read = read_in(trace, classes);
+    (trace.values.iter().zip(carved).zip(&read))
+        .map(|((decl, carve), read)| {
+            let carve = match decl.def {
+                Def::Input(_) => scale_of(decl).map(|scale| widest(scale, read, growth)),
+                _ => carve,
+            };
             let Ty::Tensor { shape, .. } = &decl.ty else {
                 return None;
             };
@@ -1481,7 +1569,11 @@ fn fold_in_place(
     Ok(())
 }
 
-fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error> {
+fn fold_merges(
+    trace: &Trace,
+    classes: &ClassTable,
+    placements: &mut [Placement],
+) -> Result<(), Error> {
     // The nodes writing each column, by the column's root.
     let mut writers: std::collections::HashMap<ValueId, Vec<(u32, ValueId)>> =
         std::collections::HashMap::new();
@@ -1496,7 +1588,7 @@ fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error>
             continue;
         };
         let merge = ValueId(id as u32);
-        keep_arms_apart(trace, placements, &writers, merge, arms)?;
+        keep_arms_apart(classes, placements, &writers, merge, arms)?;
         for (arm, _) in arms {
             let (held, was) = (root(placements, merge), root(placements, *arm));
             share(placements, Share::MergeArm, merge, *arm)?;
@@ -1512,11 +1604,11 @@ fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error>
 /// Refuses a merge one of whose arms, landing in place, would overwrite
 /// another's rows. Every node writing an arm's column (the arm's, and those
 /// of what it is written in place over) writes the merge's column once the
-/// arm lands there: one computed under a guard wider than the arm's, run
-/// after another arm has written there, overwrites that arm's rows. A guest
-/// input lands before every node.
+/// arm lands there: one run on rows of another arm's, after that arm has
+/// written there, overwrites them. (Rows of neither, as a class's own that
+/// joins further on, are free for it.) A guest input lands before every node.
 fn keep_arms_apart(
-    trace: &Trace,
+    classes: &ClassTable,
     placements: &[Placement],
     writers: &std::collections::HashMap<ValueId, Vec<(u32, ValueId)>>,
     merge: ValueId,
@@ -1533,12 +1625,18 @@ fn keep_arms_apart(
                 .unwrap_or(-1)
         })
         .collect();
-    for (i, (arm, guard)) in arms.iter().enumerate() {
+    // The arm each class's rows of the merge are.
+    let Some(arm_of) = classes.arms_of(merge) else {
+        return Ok(());
+    };
+    for (i, (arm, _)) in arms.iter().enumerate() {
         for &(node, value) in written(i) {
-            let wide = !trace.nodes[node as usize].guard.implies(guard);
-            let after =
-                (0..arms.len()).any(|j| columns[j] != columns[i] && first[j] < i64::from(node));
-            if wide && after {
+            let runs = &classes.node_mask[node as usize];
+            let overwrites = runs.iter().any(|class| {
+                (arm_of.get(class).copied().flatten().map(usize::from))
+                    .is_some_and(|j| columns[j] != columns[i] && first[j] < i64::from(node))
+            });
+            if overwrites {
                 return Err(Error::MergeArmOverwrites {
                     merge,
                     arm: *arm,
@@ -1551,17 +1649,24 @@ fn keep_arms_apart(
     Ok(())
 }
 
-/// Folds uncovered 1:1 pointwise `Elemwise::Unary` and `Elemwise::Binary` ops
-/// in place onto a dead last-use `Placement::Arena` operand of identical
-/// `(bytes, rows, width, dtype)` so retired in-place activations (`Elemwise::Act`)
-/// do not double peak arena memory when unfused.
+/// Folds an uncovered op's output onto an input that dies at it, where the op
+/// states it may be written over it ([`Operation::over`]) and the two are of
+/// one type and one `Placement::Arena` rectangle (nothing broadcast onto it).
 ///
-/// Skipped on `Platform::Wgpu` (WebGPU validation rejects binding the same
-/// storage buffer as both read-only and read-write in one dispatch).
-fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &mut [Placement]) {
-    if trace.platform == Platform::Wgpu {
+/// Not where the device refuses overlapping views in one dispatch, as a
+/// browser's WebGPU does; nor over rows laid clip by clip ([`by_clip`]) that
+/// classes made this op does not run for, whose clips its own rows count none
+/// of: the two would lie at different rows.
+fn fold_dead_pointwise_in_place(
+    trace: &Trace,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    placements: &mut [Placement],
+) {
+    if !conc.overlap {
         return;
     }
+    let by_clip = by_clip(trace);
     let n_vals = placements.len();
     let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
 
@@ -1622,34 +1727,12 @@ fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &
         }
     };
 
-    let is_scalar_or_weight = |v: ValueId| -> bool {
-        match trace.values.get(v.0 as usize).map(|d| &d.def) {
-            Some(Def::Weight(_)) => true,
-            Some(Def::Op(def_node)) => matches!(
-                trace.nodes.get(*def_node as usize).map(|n| &n.op),
-                Some(Operation::Elemwise(Elemwise::Fill { .. }))
-            ),
-            _ => false,
-        }
-    };
-
     for (at, node) in trace.nodes.iter().enumerate() {
         if cover_of[at].is_some() {
             continue;
         }
-        let (out, src): (ValueId, ValueId) = match &node.op {
-            Operation::Elemwise(Elemwise::Unary {
-                x,
-                y,
-                op: poem_ir::UnaryOp::Tanh,
-            }) => (*y, *x),
-            Operation::Elemwise(Elemwise::Binary {
-                x,
-                y,
-                z,
-                op: poem_ir::BinaryOp::Mul,
-            }) if is_scalar_or_weight(*y) => (*z, *x),
-            _ => continue,
+        let Some((out, over)) = node.op.over() else {
+            continue;
         };
         let r_out = root(placements, out);
         if r_out != out || !placements[out.0 as usize].is_arena() {
@@ -1660,22 +1743,35 @@ fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &
         }
         let j = at as u32;
         let reg_j = conc.region_of(j);
+        let ty = |v: ValueId| trace.values.get(v.0 as usize).map(|decl| &decl.ty);
+        let dies = |src: ValueId| {
+            let r_src = root(placements, src);
+            let made_alike = || {
+                let mut made = ClassSet::default();
+                for &w in &writers[r_src.0 as usize] {
+                    widen(&mut made, &classes.node_mask[w as usize]);
+                }
+                made == classes.node_mask[at]
+            };
+            let own = |v: &ValueId| root(placements, *v) != r_src || ty(*v) == ty(out);
+            r_src != r_out
+                && !is_output[r_src.0 as usize]
+                && same_arena_rect(placements, r_src, r_out)
+                && over.iter().all(own)
+                && readers[r_src.0 as usize]
+                    .iter()
+                    .all(|&k| k <= j && conc.region_of(k) == reg_j)
+                // (one no node writes is an input, landed once a fire)
+                && !writers[r_src.0 as usize].is_empty()
+                && writers[r_src.0 as usize]
+                    .iter()
+                    .all(|&w| w < j && conc.region_of(w) == reg_j)
+                && (!by_clip[out.0 as usize] || made_alike())
+        };
+        let Some(&src) = over.iter().find(|&&src| dies(src)) else {
+            continue;
+        };
         let r_src = root(placements, src);
-        if r_src == r_out || is_output[r_src.0 as usize] {
-            continue;
-        }
-        if !same_arena_rect(placements, r_src, r_out) {
-            continue;
-        }
-        let src_dead_after_j = readers[r_src.0 as usize]
-            .iter()
-            .all(|&k| k <= j && conc.region_of(k) == reg_j)
-            && writers[r_src.0 as usize]
-                .iter()
-                .all(|&w| w < j && conc.region_of(w) == reg_j);
-        if !src_dead_after_j {
-            continue;
-        }
         placements[out.0 as usize] = Placement::Alias(r_src);
         let out_readers = core::mem::take(&mut readers[out.0 as usize]);
         let out_writers = core::mem::take(&mut writers[out.0 as usize]);
@@ -1683,6 +1779,51 @@ fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &
         writers[r_src.0 as usize].extend(out_writers);
         is_output[r_src.0 as usize] |= is_output[out.0 as usize];
     }
+}
+
+/// Whether each value's rows lie clip by clip, by the rows its grid rules make
+/// of each clip: a value counts those of the classes that make it alone, so two
+/// classes' own rows may begin at one row, where rows of the fire's axes never
+/// do. (A value of any other rows may be told so too; it is asked of voxels'.)
+fn by_clip(trace: &Trace) -> Vec<bool> {
+    fn held(trace: &Trace, by_clip: &[bool], id: ValueId) -> bool {
+        match trace.values.get(id.0 as usize).map(|decl| &decl.def) {
+            Some(Def::Merge(arms)) => arms.iter().any(|(arm, _)| held(trace, by_clip, *arm)),
+            _ => by_clip.get(id.0 as usize) == Some(&true),
+        }
+    }
+    let mut by_clip = vec![false; trace.values.len()];
+    let (mut ins, mut outs) = (Vec::new(), Vec::new());
+    for node in &trace.nodes {
+        ins.clear();
+        outs.clear();
+        node.op.inputs(&mut ins);
+        node.op.outputs(&mut outs);
+        let of = |id: ValueId| held(trace, &by_clip, id);
+        let laid = match &node.op {
+            Operation::Conv(Conv::Grid { grid, rule, .. }) => !rule.keeps() || of(*grid),
+            Operation::Conv(Conv::Windows { .. }) => true,
+            Operation::Conv(op) => op.laid_on().is_some_and(of),
+            _ => ins.iter().any(|&id| of(id)),
+        };
+        for &out in &outs {
+            by_clip[out.0 as usize] = laid;
+        }
+    }
+    (0..trace.values.len() as u32)
+        .map(|id| held(trace, &by_clip, ValueId(id)))
+        .collect()
+}
+
+/// [`by_clip`] of each column: of the values it holds, any.
+fn by_clip_rooted(trace: &Trace, placements: &[Placement]) -> Vec<bool> {
+    let mut rooted = by_clip(trace);
+    for id in 0..rooted.len() as u32 {
+        if rooted[id as usize] {
+            rooted[root(placements, ValueId(id)).0 as usize] = true;
+        }
+    }
+    rooted
 }
 
 fn share(
@@ -1755,7 +1896,7 @@ fn share(
     Ok(())
 }
 
-fn root(placements: &[Placement], mut value: ValueId) -> ValueId {
+pub(crate) fn root(placements: &[Placement], mut value: ValueId) -> ValueId {
     for _ in 0..=placements.len() {
         match placements.get(value.0 as usize) {
             Some(Placement::Alias(to)) => value = *to,
@@ -1773,8 +1914,23 @@ fn flatten(placements: &mut [Placement]) {
     }
 }
 
+/// Keeps a value a region reads and another wrote live to the end of the
+/// region that reads it, where that region's ops may run more than once: over
+/// each stretch of rows its classes lie in, where the class order puts another
+/// class between two of them ([`Concurrency::over`]), or a routed segment over
+/// its experts' passes. Every run reads the value, so an op after its reader
+/// may not be seated on its bytes. Any other region runs once, an engine
+/// refusing it more: what it reads dies at its reader.
+///
+/// Keeps, too, a value such a region leaves for a later one from the region's
+/// start on: its next run writes every value of it again, one that died before
+/// this was born among them, and their rows may differ in width.
 fn outlive_the_region(trace: &Trace, conc: &Concurrency, spans: &mut [Option<Span>]) {
     let end = trace.nodes.len() as u32;
+    let mut region_start: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for at in (0..end).rev() {
+        region_start.insert(conc.region_of(at), at);
+    }
     let mut region_end: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
     for at in 0..end {
         let slot = region_end.entry(conc.region_of(at)).or_insert(at);
@@ -1786,12 +1942,34 @@ fn outlive_the_region(trace: &Trace, conc: &Concurrency, spans: &mut [Option<Spa
             passed.insert(conc.region_of(at as u32) + 1);
         }
     }
+    // (the region behind a router runs in its experts' passes too)
+    let mut repeats = passed.clone();
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let routed = matches!(
+            node.op,
+            Operation::Linear(
+                poem_ir::Linear::MoeRoute { .. }
+                    | poem_ir::Linear::IndexedMatmul { .. }
+                    | poem_ir::Linear::WeightedSum { .. }
+            )
+        );
+        let region = conc.region_of(at as u32);
+        if routed || conc.parted.get(region as usize) == Some(&true) {
+            repeats.insert(region);
+        }
+    }
     for span in spans.iter_mut().flatten() {
         if span.last >= end {
             continue;
         }
         let (born, read) = (conc.region_of(span.first), conc.region_of(span.last));
-        if born != read {
+        if born != read
+            && repeats.contains(&born)
+            && let Some(&start) = region_start.get(&born)
+        {
+            span.first = span.first.min(start);
+        }
+        if born != read && repeats.contains(&read) {
             if let Some(&last) = region_end.get(&read) {
                 span.last = span.last.max(last);
             }
@@ -1849,6 +2027,12 @@ fn lives(
                 touch(placements, &mut spans, &mut live_in, *value, at, mask);
             }
         }
+    }
+
+    // What a launch lands ahead of its node holds its slot from the launch.
+    for (value, at) in crate::ahead::lands_ahead(trace) {
+        let mask = &classes.node_mask[at as usize];
+        touch(placements, &mut spans, &mut live_in, value, at, mask);
     }
 
     for output in &trace.outputs {
@@ -1996,9 +2180,11 @@ fn pitch_and_bytes(slot: &Placement) -> Option<(RowExpr, u64, Dtype, u64)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place(
     placements: &mut [Placement],
     cover_scratch: &mut [CoverScratchSlot],
+    by_clip: &[bool],
     spans: &[Option<Span>],
     live_in: &[ClassSet],
     stacks: &[Vec<usize>],
@@ -2053,7 +2239,7 @@ fn place(
             column
         })
         .collect();
-    columns.extend(gather(placements, live_in, &order, mode));
+    columns.extend(gather(placements, by_clip, live_in, &order, mode));
     // Add per-cover ephemeral scratch slots (sorted largest first so big
     // scratch allocations pack tightly and non-overlapping layers reuse offsets).
     let mut scratch_cols: Vec<Column> = cover_scratch
@@ -2208,8 +2394,11 @@ struct Column {
     scratch_slot: Option<usize>,
 }
 
+/// Joins the slots of classes apart in one column, each at its class's cut:
+/// none whose rows lie clip by clip (`by_clip`), which are cut by no class.
 fn gather(
     placements: &[Placement],
+    by_clip: &[bool],
     live_in: &[ClassSet],
     order: &[(u64, Span, usize)],
     mode: Columns,
@@ -2218,7 +2407,7 @@ fn gather(
     let mut by_key: std::collections::HashMap<(RowExpr, u64, Dtype, u64), Vec<usize>> =
         std::collections::HashMap::new();
     for (size, span, id) in order {
-        let pitch = pitch_of(&placements[*id]);
+        let pitch = pitch_of(&placements[*id], by_clip[*id]);
         let classes = &live_in[*id];
         let joined_idx = match (mode, pitch) {
             (Columns::Shared, Some(p)) if !classes.is_empty() => {
@@ -2259,11 +2448,13 @@ fn gather(
     columns
 }
 
-fn pitch_of(slot: &Placement) -> Option<(RowExpr, u64, Dtype)> {
+fn pitch_of(slot: &Placement, by_clip: bool) -> Option<(RowExpr, u64, Dtype)> {
     match slot {
         Placement::Arena {
             rows, width, dtype, ..
-        } if rows.cut_per_class() => Some((*rows, *width, *dtype)),
+        } if rows.cut_per_class() && !(by_clip && matches!(rows, RowExpr::Voxels(..))) => {
+            Some((*rows, *width, *dtype))
+        }
         _ => None,
     }
 }
@@ -2290,6 +2481,37 @@ mod tests {
         a_merge_of_two_sizes_is_refused_rather_than_carved();
         a_capture_row_is_written_in_place_only_through_itself();
         a_fire_read_out_whole_fits_the_readout_plane_at_its_bucket();
+        a_value_outlives_its_reader_only_in_a_region_that_repeats();
+    }
+
+    /// A region whose classes the order keeps side by side runs once, and what
+    /// it reads dies at its reader; one another class parts runs over each
+    /// stretch, so what it reads lasts to its end.
+    fn a_value_outlives_its_reader_only_in_a_region_that_repeats() {
+        let mut b = Build::new();
+        let x = b.input(8);
+        let both = b.op(x, 8, Guard::Always);
+        let one = b.op(both, 8, fact(0));
+        let one = b.op(one, 8, fact(0));
+        let other = b.op(x, 8, !fact(0));
+        let joined = b.merge(&[(one, fact(0)), (other, !fact(0))], 8);
+        let after = b.op(joined, 8, Guard::Always);
+        let after = b.op(after, 8, Guard::Always);
+        b.out(after);
+
+        let classes = resolve_classes(&b.trace).expect("resolves");
+        let regions = region::coalesce(&b.trace, &classes).expect("the fixture coalesces");
+        // (each value a column of its own: laid over one another, a column
+        // lasts as long as the last of its values)
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len()).over(Vec::new(), false);
+        let last = |conc: &Concurrency, v: ValueId| {
+            let map = carve(&b.trace, &budget(), &classes, conc).expect("it carves");
+            map.spans[map.root(v).0 as usize].expect("a slot").last
+        };
+        assert_eq!((last(&conc, both), last(&conc, joined)), (1, 4));
+        let end = regions.len() - 1;
+        let conc = conc.over((0..=end).map(|region| region == end).collect(), false);
+        assert_eq!((last(&conc, both), last(&conc, joined)), (1, 5));
     }
 
     /// A fire whose every row is read out (a drafter's verify) launches at
@@ -2311,6 +2533,11 @@ mod tests {
         let mut bare = crate::Budget::new(1, 64);
         bare.readouts_per_lane = 5;
         assert_eq!(readouts_ceiling(&bare), 5);
+        // A rung under the bucket the load's readouts launch at.
+        let mut sparse = crate::Budget::new(4, 64);
+        sparse.buckets = vec![64];
+        assert_eq!(readouts_ceiling(&sparse), 64);
+        assert_eq!(readouts_ceiling(&sparse.rung(32, 32)), 32);
     }
 
     /// A write in place through a capturing lane's row is that row (an

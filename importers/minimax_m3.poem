@@ -1,44 +1,13 @@
 # How a release of MiniMax-M3 or M3.1-Flash is read onto the program
 # `models/minimax_m3.poem` makes: the release's safetensors, the language
-# model under `language_model.`, the vision tower beside it unread: as
+# model under `language_model.`, the picture tower beside it: as
 # released (bf16), as MiniMax ships it in MXFP8 (e4m3 under an e8m0 exponent
 # a 1x32 block, `*_scale_inv`), or as M3.1-Flash ships it (MXFP8 projections
 # beside compressed-tensors NVFP4 experts). Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
-load("../models/minimax_m3.poem", "config")
-load("./lib/codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_experts", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
-
-def lifted(w):
-    """`w`'s shape, its cut axis (where ranks cut it) left for the stack
-    to fill."""
-    dims = list(w.shape)
-    if w.cut_axis != None:
-        dims[w.cut_axis] = -1
-    return dims
-
-def read_experts(b, w, stems):
-    """The routed bank `w` from each expert's leg `stems[e]`: compressed-tensors
-    NVFP4 (M3.1-Flash's) where `w` keeps NVFP4; the release's MXFP8 where it
-    keeps that; NVFP4 or MXFP8 legs widened where it keeps neither (an MXFP8
-    code times its block's exponent); else the stored planes stacked as
-    they are."""
-    if not b.reads_weights:
-        notes_leaf(b, w, [stem + ".weight" for stem in stems] + [stem + ".weight_packed" for stem in stems])
-        return
-    if w.dtype in [dtype.nvfp4, dtype.nvfp4a4]:
-        nvfp4_packed_bank(b, w, [[stem] for stem in stems])
-    elif kept(w):
-        bank(b, w, [[stem + ".weight"] for stem in stems])
-    elif has(stems[0] + ".weight_packed"):
-        land(b, w, concat(0, [nvfp4_packed_widened(b, stem).transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
-    elif has(stems[0] + ".weight_scale_inv"):
-        land(b, w, concat(0, [mx_widened(b, stem + ".weight").transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
-    else:
-        names = [stem + ".weight" for stem in stems]
-        read = logical(stored(names[0]))
-        b.read_expr(w, concat(0, [src(n) for n in names]).transmute(lifted(w), raw(read)))
 
 def read(b, s):
     at = lambda l, leaf: "language_model.model.layers.{}.{}".format(l, leaf)
@@ -83,18 +52,54 @@ def read(b, s):
         read_weight(b, f.router, moe_at("gate.weight"))
         read_weight(b, f.bias, moe_at("e_score_correction_bias"))
         for bk, x in [(f.gate, "w1"), (f.up, "w3"), (f.down, "w2")]:
-            read_experts(b, bk, [moe_at("experts.{}.{}".format(e, x)) for e in range(bk.shape[0])])
+            read_experts(b, bk, [moe_at("experts.{}.{}.weight".format(e, x)) for e in range(bk.shape[0])])
         read_mlp(f.shared, lambda leaf: moe_at("shared_experts." + leaf))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def read_all(b, s, c):
+    read(b, s)
+    if c.vision != None:
+        read_vision(b, s.tower)
+
+def read_vision(b, t):
+    """The picture tower `t` and the two projectors past it, as the part
+    `vision`."""
+    at = lambda f: f(t) if t != None else None
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+
+    def both(proj, stem):
+        tensor(at(lambda t: proj(t).w), stem + ".weight")
+        tensor(at(lambda t: proj(t).bias), stem + ".bias")
+
+    v = "vision_tower.vision_model."
+    patch = v + "embeddings.patch_embedding.weight"
+    read_expr(b, at(lambda t: t.patch_embed), patch, lambda: flattened(patch, t.patch_embed.shape), part = "vision")
+    both(lambda t: t.pre_norm, v + "pre_layrnorm")
+    both(lambda t: t.proj1, "multi_modal_projector.linear_1")
+    both(lambda t: t.proj2, "multi_modal_projector.linear_2")
+    both(lambda t: t.merge1, "patch_merge_mlp.linear_1")
+    both(lambda t: t.merge2, "patch_merge_mlp.linear_2")
+    for l, k in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: "{}encoder.layers.{}.{}".format(v, l, leaf)
+        for x, leaf in [
+            (k.norm1, "layer_norm1"),
+            (k.q_proj, "self_attn.q_proj"),
+            (k.k_proj, "self_attn.k_proj"),
+            (k.v_proj, "self_attn.v_proj"),
+            (k.o_proj, "self_attn.out_proj"),
+            (k.norm2, "layer_norm2"),
+            (k.fc1, "mlp.fc1"),
+            (k.fc2, "mlp.fc2"),
+        ]:
+            both(lambda _t: x, n(leaf))
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what the model sees with", ["vision_tower.", "multi_modal_projector.", "patch_merge_mlp."])
     states = computes(c.theta, c.norm_eps)
     return [checkpoint(
         "hf",
-        told = told,
         states = states,
         # Its first routed layer's router: every mlx conversion of a
         # multimodal release holds the table under this name.
@@ -103,5 +108,19 @@ def checkpoints(b, s, m):
             has("language_model.model.layers.{}.block_sparse_moe.gate.weight".format(c.dense_layers))
             and has("language_model.model.layers.0.self_attn.q_norm.weight")
         ),
-        extra = read,
+        extra = lambda b, s: read_all(b, s, c),
     )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = dtype.u8g64 if target == dtype.u4g64 else compute(target)
+    return {
+        "embed": ends,
+        "head": ends,
+        "layers.**": dtype.u8g64 if target == dtype.u4g64 else target,
+        "layers.*.indexer.**": compute(target) if target == dtype.u4g64 else target,
+        "layers.*.mlp.router": compute(target),
+    }
+
+# The file that answers for it.
+serves = "minimax.wasm"

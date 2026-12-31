@@ -1,15 +1,17 @@
 # The Qwen3-TTS family (12 Hz): `def model(size, ...)` is the program its
-# arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions
-# `c`, read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3
-# stack over text and summed codec codes), the code predictor reading out
-# the later codebooks through a bank of heads, and the speech tokenizer's
-# codec (quantizer, prenet, decoder), each its own reading. The talker's
-# weights are the group `talker`, the predictor's `predictor`; the codec
-# table and the talker's head (`dense`) stay at the compute dtype.
+# arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions `c`,
+# read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3 stack
+# over text and summed codec codes), the code predictor reading out the later
+# codebooks through a bank of heads, and the speech tokenizer's codec
+# (quantizer, prenet, decoder), each its own reading. A Base model holds no
+# speakers: it speaks in the voice of a clip, which its part `clip` hears, a
+# speaker encoder and the codec's own encoder. The VoiceDesign model holds none
+# either: a request's instructions describe the voice.
 
-load("./lib/attn.poem", "attend")
-load("./lib/elemwise.poem", "residual_add")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/ecapa.poem", "DILATIONS", "ECAPA_READINGS", "ecapa")
+load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_clip", "mimi_listener")
+load("./lib/nn.poem", "rmsnorm")
+load("./lib/qwen3.poem", "qwen3_stack")
 load("./lib/sizes.poem", "amended", "sized")
 load("./lib/snake_codec.poem", "snake_decoder", "snake_log", "stream_layer")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
@@ -35,72 +37,26 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
-# Submodules: dense Qwen3 stack for talker and predictor, plus the speech
-# tokenizer's codec split into independent quantizer, prenet, and decoder
+# Submodules: the speech tokenizer's codec split into independent quantizer, prenet, and decoder
 # modules.
 
-def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
-    s = struct(
-        attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, group = banks),
-        k = linear(hidden, kv_heads * head_dim, group = banks),
-        v = linear(hidden, kv_heads * head_dim, group = banks),
-        o = linear(q_heads * head_dim, hidden, group = banks),
-        q_norm = rmsnorm_head(head_dim, eps = eps),
-        k_norm = rmsnorm_head(head_dim, eps = eps),
-        mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, group = banks),
-        kv = state([tokens, 2, kv_heads, head_dim], dtype.bf16),
-    )
-
-    def forward(s, y, arm, positions):
-        x = s.attn_norm(y)
-        q = s.q_norm(s.q(x))
-        k = s.k_norm(s.k(x))
-        v = s.v(x)
-        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, q_heads, kv_heads, head_dim, sm_scale)
-        y = residual_add(s.o(o), y)
-        return residual_add(s.mlp(s.mlp_norm(y)), y)
-
-    return module(s, forward)
-
-def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
-    """A dense Qwen3 stack: pre-norm attention with q and k normed per head,
-    a SwiGLU MLP, and the stack's final norm."""
-    s = struct(
-        layers = [stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks) for _ in range(n_layers)],
-        norm = rmsnorm(hidden, eps = eps),
-    )
-
-    def forward(s, arm, y):
-        positions = arm.positions()
-        for layer in s.layers:
-            y = layer(y, arm, positions)
-        return s.norm(y)
-
-    return module(s, forward)
-
-def codec_quantizer(c, dense):
+def codec_quantizer(c):
     """Each code's row of its book, projected both ways: the first book's
     projection, then the other books'. A frame's latent is its first code's
     first half plus the sum of the other codes' second halves."""
     s = struct(
-        codes = embed(c.codec_books * c.codec_book, c.codec_dim, dense),
-        project = linear(c.codec_dim, 2 * c.codec_latent, dense),
+        codes = embed(c.codec_books * c.codec_book, c.codec_dim),
+        project = linear(c.codec_dim, 2 * c.codec_latent),
     )
 
     def forward(s, arm):
-        y = s.project(s.codes(arm.tokens()))
-        y = ops.gather.rows(y, arm.readout_rows())
+        y = s.project(s.codes(arm.tokens())).read()
         output("hidden", y)
         return y
 
     return module(s, forward)
 
-def codec_prenet(c, dense):
+def codec_prenet(c):
     """A frame a row, each beside the two before it (the causal conv's
     taps), through the input projection and the sliding window transformer."""
     stream = struct(
@@ -113,21 +69,20 @@ def codec_prenet(c, dense):
         eps = c.codec_eps,
     )
     s = struct(
-        pre = linear(3 * c.codec_latent, c.codec_pre, dense, bias = dense),
-        input = linear(c.codec_pre, c.codec_hidden, dense, bias = dense),
-        layers = [stream_layer(stream, dense) for _ in range(c.codec_layers)],
-        norm = rmsnorm(c.codec_hidden, dense, eps = c.codec_eps),
-        output = linear(c.codec_hidden, c.codec_pre, dense, bias = dense),
+        pre = linear(3 * c.codec_latent, c.codec_pre, bias = True),
+        input = linear(c.codec_pre, c.codec_hidden, bias = True),
+        layers = [stream_layer(stream) for _ in range(c.codec_layers)],
+        norm = rmsnorm(c.codec_hidden, eps = c.codec_eps),
+        output = linear(c.codec_hidden, c.codec_pre, bias = True),
     )
 
     def forward(s, arm):
         positions = arm.positions()
-        y = s.pre(arm.input("taps", dtype.bf16, "row", 3 * c.codec_latent))
+        y = s.pre(arm.input("taps", "row", 3 * c.codec_latent))
         y = s.input(y)
         for layer in s.layers:
-            y = layer(y, arm, positions)
-        y = s.output(s.norm(y))
-        y = ops.gather.rows(y, arm.readout_rows())
+            y = layer(y, positions)
+        y = s.output(s.norm(y)).read()
         output("hidden", y)
         return y
 
@@ -139,24 +94,23 @@ def codec_prenet(c, dense):
 MAX_FRAMES = 8192
 
 # How the codec decodes a clip, in frames: a first piece, then a piece every
-# so many, each behind frames already decoded.
-PACING = {"context": 10, "first": 18, "every": 20}
+# so many.
+PACING = {"first": 18, "every": 20}
 
 def codec(c):
     """The speech tokenizer's codec: independent quantizer, prenet, and
     upsampling waveform decoder passes."""
-    dense = dtype.bf16
     s = struct(
-        quantizer = codec_quantizer(c, dense),
-        prenet = codec_prenet(c, dense),
+        quantizer = codec_quantizer(c),
+        prenet = codec_prenet(c),
         decoder = snake_decoder(
             c.codec_pre,
             c.codec_width,
             c.codec_up,
             c.codec_rates,
-            dense,
             snake_log,
-            clip = PACING["context"] + max(PACING["first"], PACING["every"]),
+            # (a piece, and the 10 frames before it that reach it)
+            clip = 10 + max(PACING["first"], PACING["every"]),
         ),
     )
 
@@ -167,9 +121,28 @@ def codec(c):
 
     return module(s, forward)
 
+# The frames of a clip its codec's encoder is sized for (10 s): it reads a
+# longer one in pieces, as the release bounds none.
+CLIP_FRAMES = 125
+
+# What tells a clip's speaker in the Base models (`Qwen3TTSSpeakerEncoder`), a
+# pass of it ten seconds.
+SPEAKER = struct(
+    mels = 128,
+    channels = 512,
+    parts = 8,
+    squeezed = 128,
+    scored = 128,
+    rows = 10 * 94,
+)
+
+def listener_dims(c):
+    """The dimensions of the codec's encoder: Mimi's, of as many books as a
+    frame speaks."""
+    return amended(MIMI_24KHZ, acoustic_books = c.codec_books - 1)
+
 def qwen3_tts(c):
     """The Qwen3-TTS model of dimensions `c`."""
-    banks, per_book = "talker", "predictor"
     n_codes = c.talker_codes + c.pred_books * c.book_size + 1
 
     # Each code's row of the head that reads out the book after its own, a
@@ -185,23 +158,34 @@ def qwen3_tts(c):
 
     s = struct(
         tokenizer = TOKENIZER,
-        text_embed = embed(c.vocab, c.text_width, group = banks),
-        text_fc1 = linear(c.text_width, c.text_width, bias = True, group = banks),
-        text_fc2 = linear(c.text_width, c.hidden, bias = True, group = banks),
+        text_embed = embed(c.vocab, c.text_width),
+        text_fc1 = linear(c.text_width, c.text_width, bias = True),
+        text_fc2 = linear(c.text_width, c.hidden, bias = True),
         # Dense: the talker sums a frame's codes off it by their weights.
-        codec_embed = embed(n_codes, c.hidden, group = "dense"),
-        pred_proj = linear(c.hidden, c.pred_hidden, bias = True, group = per_book) if c.hidden != c.pred_hidden else None,
-        talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, banks),
-        predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps, per_book),
-        talker_head = linear(c.hidden, c.talker_codes, group = "dense"),
-        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden, group = per_book),
-        route = embed(n_codes, c.pred_heads, dtype.bf16, values = route_values),
+        codec_embed = embed(n_codes, c.hidden),
+        pred_proj = linear(c.hidden, c.pred_hidden, bias = True) if c.hidden != c.pred_hidden else None,
+        talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps),
+        predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps),
+        talker_head = linear(c.hidden, c.talker_codes),
+        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden),
+        route = embed(n_codes, c.pred_heads, values = route_values),
         codec = codec(c),
+        **({
+            "speaker": ecapa(amended(SPEAKER, embed = c.hidden)),
+            "listener": mimi_listener(listener_dims(c), made_for(mimi_clip(MIMI_24KHZ, CLIP_FRAMES))),
+        } if c.kind == "base" else {})
     )
+    hears = c.kind == "base" and s.listener != None
 
     def forward(s, inputs):
-        switch("reading", ["talker", "predictor", "codec.quantize", "codec.prenet", "codec.decode"])
+        listens = ["codec.encode", "codec.enc_tf", "codec.downsample", "codec.quantize_enc"]
+        speaks = ["talker", "predictor", "codec.quantize", "codec.prenet", "codec.decode"]
+        switch("reading", speaks + (ECAPA_READINGS + listens if hears else []))
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        if hears:
+            switch("stream", ["codes", "speaker"])
+            s.speaker(reading)
+            s.listener(*[reading(name) for name in listens])
 
         s.codec.decoder(reading("codec.decode"))
 
@@ -210,14 +194,13 @@ def qwen3_tts(c):
         # book's head.
         pred_arm = reading("predictor")
         py = s.codec_embed(pred_arm.tokens())
-        py = ops.elemwise.add(py, pred_arm.input("seed", dtype.bf16, "row", c.hidden))
+        py = ops.elemwise.add(py, pred_arm.input("seed", "row", c.hidden))
         if s.pred_proj != None:
             py = s.pred_proj(py)
         r = s.route(pred_arm.tokens())
         py = s.predictor(pred_arm, py)
         head, _ = ops.linear.moe_route(r, c.pred_heads, 1, routing.softmax())
-        logits = ops.linear.indexed_matmul(py, s.books_head, head, 1)
-        logits = ops.gather.rows(logits, pred_arm.readout_rows())
+        logits = ops.linear.indexed_matmul(py, s.books_head, head, 1).read()
         output("logits", logits)
 
         s.codec.quantizer(reading("codec.quantize"))
@@ -229,22 +212,19 @@ def qwen3_tts(c):
         talk_arm = reading("talker")
         text = s.text_embed(talk_arm.tokens())
         text = s.text_fc2(ops.elemwise.silu(s.text_fc1(text)))
-        codes = talk_arm.input("codes", dtype.i32, "row", c.codec_books)
-        weights = talk_arm.input("code_weights", dtype.f32, "row", c.codec_books)
-        ty = ops.elemwise.add(text, ops.gather.embed_weighted(codes, weights, s.codec_embed, n_codes))
-        ty = s.talker(talk_arm, ty)
-        ty = ops.gather.rows(ty, talk_arm.readout_rows())
+        # (a clip's speaker is a row of its own, on its stream)
+        is_speaker = fact.switch("stream", "speaker")
+        code_arm = talk_arm.on(~is_speaker) if hears else talk_arm
+        codes = code_arm.input("codes", "row", c.codec_books, dtype.i32)
+        weights = code_arm.input("code_weights", "row", c.codec_books, dtype.f32)
+        beside = ops.gather.embed_weighted(codes, weights, s.codec_embed, n_codes)
+        if hears:
+            beside = merge([beside, talk_arm.on(is_speaker).input("speaker", "row", c.hidden)])
+        ty = ops.elemwise.add(text, beside)
+        ty = s.talker(talk_arm, ty).read()
         said = ops.gather.concat_cols([s.talker_head(ty), ty])
         output("hidden", said)
         return said
-
-    # Imported to `target`: the predictor at it, the codec table and the
-    # talker's head at the compute dtype, and under 4-bit codes the talker at
-    # 8 (it runs once a frame, the predictor fifteen times).
-    def precisions(target):
-        if target == dtype.u4g64:
-            return {"dense": compute(target), "talker": dtype.u8g64}
-        return {"dense": compute(target)}
 
     # What the guest that speaks through it reads: the codec's control codes
     # (the release's `talker_config.codec_*_id`), the audio's rate and a
@@ -260,6 +240,7 @@ def qwen3_tts(c):
     # later books (`subtalker_temperature` 0.9, `subtalker_top_k` 50,
     # `subtalker_top_p` 1.0, no penalty).
     meta = {
+        "context": c.context,
         "codec": {
             "pad": 2148,
             "bos": 2149,
@@ -282,8 +263,8 @@ def qwen3_tts(c):
             "sohee": {"id": 2864},
             "eric": {"id": 2875, "dialect": {"language": "zh", "id": 2062}},
             "dylan": {"id": 2878, "dialect": {"language": "zh", "id": 2074}},
-        },
-        "default_speaker": "ryan",
+        } if c.kind == "custom_voice" else {},
+        "default_speaker": "ryan" if c.kind == "custom_voice" else "",
         "languages": {
             "zh": {"name": "chinese", "id": 2055},
             "en": {"name": "english", "id": 2050},
@@ -296,23 +277,51 @@ def qwen3_tts(c):
             "fr": {"name": "french", "id": 2061},
             "ru": {"name": "russian", "id": 2069},
         },
+        # The 1.7B follows a style told in words, in a user's turn ahead of
+        # the text (`qwen3_tts_model.py`, `generate_custom_voice`, which
+        # drops it for the 0.6B).
         "prompt": {
             "open": "<|im_start|>assistant\n",
             "close": "<|im_end|>\n<|im_start|>assistant\n",
             "pad": "<tts_pad>",
             "text_bos": "<tts_text_bos>",
             "text_eos": "<tts_text_eod>",
-        },
+        } | ({"instruct": ["<|im_start|>user\n", "<|im_end|>\n"]} if c.instructed else {}),
         "max_frames": MAX_FRAMES,
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
         "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    if hears:
+        # How a clip's speaker is read: its log-mel, each band's magnitudes
+        # (`mel_spectrogram`: Slaney's bank, `ln` floored), and the stages'
+        # readings (`lib/ecapa.poem`).
+        meta["clip"] = {
+            "stem": "clip.stem",
+            "blocks": "clip.blocks",
+            "gates": "clip.gates",
+            "count": len(DILATIONS),
+            "mix": "clip.mix",
+            "score": "clip.score",
+            "voice": "clip.voice",
+            "mel": {
+                "rate": 24000,
+                "bins": SPEAKER.mels,
+                "n_fft": 1024,
+                "hop": 256,
+                "pad": 384,
+                "high": 12000.0,
+                "power": 1,
+                "floor": 1e-5,
+            },
+        }
+    return program(s, forward, parts = {"clip": ["speaker", "listener"]} if c.kind == "base" else {}, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Qwen3-TTS 0.6B (12 Hz): the talker, its code predictor and the codec decoder.
     "0p6b": struct(
+        instructed = False,
+        kind = "custom_voice",
         layers = 28,
         vocab = 151936,
         text_width = 2048,
@@ -354,6 +363,8 @@ SIZES = {
     ),
     # Qwen3-TTS 1.7B (12 Hz).
     "1p7b": struct(
+        instructed = True,
+        kind = "custom_voice",
         layers = 28,
         vocab = 151936,
         text_width = 2048,
@@ -395,11 +406,18 @@ SIZES = {
     ),
 }
 
+# The other kinds its makers publish, as their `tts_model_type` tells them: the
+# Base releases of each (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `-1.7B-Base`), and the
+# 1.7B that speaks in a voice made of a description
+# (`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`).
+SIZES |= {name + "_base": amended(of, kind = "base", instructed = False) for name, of in SIZES.items()}
+SIZES |= {"1p7b_design": amended(SIZES["1p7b"], kind = "voice_design")}
+
 def config(size = "0p6b", layers = None, pred_layers = None, codec_layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Qwen3-TTS", SIZES, size, layers = layers, overrides = overrides)
+    c = sized("Qwen3-TTS", SIZES, size, layers = layers, overrides = overrides, context = 32768)
     if pred_layers != None:
         c = amended(c, pred_layers = pred_layers)
     if codec_layers != None:

@@ -7,6 +7,7 @@
 // the OCP codes are read and written by their bits.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -38,18 +39,17 @@ __device__ __forceinline__ float e4m3fn_round(float v) {
 // x's rows quantized as E4M3 in GRAN-wide blocks, landed as their bf16
 // values. Eight elements a thread, GRAN / 8 threads a block.
 template <int GRAN>
-__global__ __launch_bounds__(256) void act_quant_e4m3_values(const bf16* __restrict__ x, bf16* __restrict__ y,
-                                                             i32 rows, i32 k, i32 fan, const u32* __restrict__ win) {
+__device__ __forceinline__ void act_quant_e4m3_values_rows(
+    Live live, const bf16* __restrict__ x, bf16* __restrict__ y, i32 rows, i32 k, i32 fan) {
     constexpr int LANES = GRAN / 8;  // a thread eight elements
     static_assert(GRAN % 8 == 0 && LANES <= kWave && (LANES & (LANES - 1)) == 0, "a block a lane run");
-    const Window window{win};
     // The launch's threads fit 32 bits (the launcher's check).
     const u32 per = static_cast<u32>(k) / 8;
     const u32 t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= static_cast<u32>(rows) * per) return;
     const u32 r = t / per;
-    if (!window.live(r, fan)) return;
-    const long long at = window.plane(r, fan) * k + (t - r * per) * 8;
+    if (live.past<long long>(r, fan)) return;
+    const long long at = static_cast<long long>(r) * k + (t - r * per) * 8;
     const Pack8<bf16> in = *reinterpret_cast<const Pack8<bf16>*>(x + at);
     float v[8];
     float amax = 0.f;
@@ -70,6 +70,13 @@ __global__ __launch_bounds__(256) void act_quant_e4m3_values(const bf16* __restr
 #pragma unroll
     for (int i = 0; i < 8; ++i) out.v[i] = from_f32<bf16>(e4m3fn_round(fminf(fmaxf(v[i] * inv, -448.f), 448.f)) * s);
     *reinterpret_cast<Pack8<bf16>*>(y + at) = out;
+}
+
+template <int GRAN>
+__global__ __launch_bounds__(256) void act_quant_e4m3_values(
+        const bf16* __restrict__ x, bf16* __restrict__ y, i32 rows, i32 k, i32 fan, FireWindow win) {
+    windowed<&act_quant_e4m3_values_rows<GRAN>>(
+        win, by_rows(x, 1ull * fan * k), by_rows(y, 1ull * fan * k), rows, k, fan);
 }
 
 // The scale of fp8b128 block (n / 128, kk / 128): 2^(e − 127), 2^-127 (an
@@ -97,19 +104,17 @@ __global__ __launch_bounds__(256) void fp8b128_decode(const u8* __restrict__ cod
 // the codes decoded in registers: a wavefront an output column, sixteen
 // codes a lane a step (one 128-block scale each), the rows' sums kept per
 // lane and reduced at the end. ROWS rows of x a pass.
-template <int ROWS, int B = 128>
-__global__ __launch_bounds__(256) void fp8b128_gemv(const bf16* __restrict__ x, const u8* __restrict__ codes,
-                                                    const u8* __restrict__ scales, bf16* __restrict__ y, i32 m,
-                                                    i32 n, i32 k, const u32* __restrict__ win) {
-    const Window window{win};
-    if (win != nullptr) m = min(m, static_cast<int>(win[0]));
+template <int ROWS, int B>
+__device__ __forceinline__ void fp8b128_gemv_rows(
+    Live live, const bf16* __restrict__ x, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, bf16* __restrict__ y, i32 m, i32 n, i32 k) {
+    m = static_cast<int>(live.rows(m));
     const int col = static_cast<int>((static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x) / kWave);
     if (col >= n) return;
     const int l = lane();
     const int kb = (k + B - 1) / B;
     const u8* wrow = codes + static_cast<long long>(col) * k;
     const u8* srow = scales + static_cast<long long>(col / B) * kb;
-    const long long first = window.plane(0);
     for (int r0 = 0; r0 < m; r0 += ROWS) {
         float acc[ROWS];
 #pragma unroll
@@ -124,7 +129,7 @@ __global__ __launch_bounds__(256) void fp8b128_gemv(const bf16* __restrict__ x, 
 #pragma unroll
             for (int r = 0; r < ROWS; ++r) {
                 if (r0 + r >= m) break;
-                const bf16* xr = x + (first + r0 + r) * k + c;
+                const bf16* xr = x + static_cast<long long>(r0 + r) * k + c;
                 const Pack8<bf16> a0 = *reinterpret_cast<const Pack8<bf16>*>(xr);
                 const Pack8<bf16> a1 = *reinterpret_cast<const Pack8<bf16>*>(xr + 8);
 #pragma unroll
@@ -136,9 +141,17 @@ __global__ __launch_bounds__(256) void fp8b128_gemv(const bf16* __restrict__ x, 
             float v = acc[r];
 #pragma unroll
             for (int off = kWave / 2; off > 0; off >>= 1) v += __shfl_xor(v, off, kWave);
-            if (l == 0 && r0 + r < m) y[(first + r0 + r) * n + col] = from_f32<bf16>(v);
+            if (l == 0 && r0 + r < m) y[static_cast<long long>(r0 + r) * n + col] = from_f32<bf16>(v);
         }
     }
+}
+
+template <int ROWS, int B = 128>
+__global__ __launch_bounds__(256) void fp8b128_gemv(
+        const bf16* __restrict__ x, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        bf16* __restrict__ y, i32 m, i32 n, i32 k, FireWindow win) {
+    windowed<&fp8b128_gemv_rows<ROWS, B>>(
+        win, by_rows(x, k), codes, scales, by_rows(y, n), m, n, k);
 }
 
 }  // namespace pie::linear

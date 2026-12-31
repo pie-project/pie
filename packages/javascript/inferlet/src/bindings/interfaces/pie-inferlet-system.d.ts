@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/system@0.3.0 **/
+/** @module Interface pie:inferlet/system@0.7.0 **/
 /**
  * Returns a unique identifier for the running instance
  */
@@ -21,3 +21,12 @@ export function instanceId(): string;
  * becomes the queue head, and the head is never chosen as a victim.
  */
 export function declareRestartable(): void;
+/**
+ * `shared` for a guest that cannot lower an `async func` (see
+ * `channel.take-blocking`): the guest's task blocks until it is read.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+ */
+export function sharedBlocking(name: string): Blob | undefined;
+export type Error = import('./pie-inferlet-types.js').Error;
+export type Blob = import('./pie-inferlet-blob.js').Blob;

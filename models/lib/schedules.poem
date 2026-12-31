@@ -22,8 +22,8 @@ TRAIN_STEPS = 1000
 def _inputs(arm, width):
     """The lane's `steps` and `latent_cells` rows and each column's index
     `i` of a `width` row."""
-    n = arm.input("steps", dtype.f32, "row", 1)
-    cells = arm.input("latent_cells", dtype.f32, "row", 1)
+    n = arm.input("steps", "row", 1, dtype.f32)
+    cells = arm.input("latent_cells", "row", 1, dtype.f32)
     return n, cells, iota_like(n, width)
 
 def _columns(arm, width):
@@ -59,6 +59,20 @@ def trained_range_flow_sigmas(arm, width, shift, train_steps):
     t = (i / (n - 1.0).max(1.0)) * (least - 1.0) + 1.0
     sigma = (t * shift) / (t * (shift - 1.0) + 1.0)
     return _schedule(n, i, sigma, train_steps)
+
+def snapped_flow_sigmas(arm, width, shift, train_steps):
+    """`trained_range_flow_sigmas`' sigmas, each at the nearest of the sigmas
+    trained at, `k / train_steps`, the lower of two as near: MOSS-Image's
+    schedule. (Its release then drops a sigma that comes twice in a row,
+    which a schedule of under 200 steps at a shift of 5 holds none of.)"""
+    n, i = _columns(arm, width)
+    steps = float(max(train_steps, 1))
+    least = shift / (steps + shift - 1.0)
+    t = (i / (n - 1.0).max(1.0)) * (least - 1.0) + 1.0
+    sigma = (t * shift) / (t * (shift - 1.0) + 1.0)
+    # (a half rounds down)
+    k = (sigma * steps * -1.0 + 0.5).floor() * -1.0
+    return _schedule(n, i, k / steps, train_steps)
 
 def pinned_or_linear_flow_sigmas(arm, width, pinned, train_steps):
     """A distilled release's own `pinned` sigmas where `n` is their count,
@@ -251,7 +265,7 @@ def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
     columns `epsilon_sigma` widens each timestep to are a lane's, never the
     fire's token rows'."""
     rows, _ = _columns(arm, width)
-    n = ops.gather.segment_pool(ops.gather.pack_rows(rows, arm.row_permutation()), arm.lane_indptr(), "first")
+    n = rows.pool("first")
     i = iota_like(n, width)
     steps = float(betas.train_steps)
     if spacing == "leading":
@@ -264,9 +278,8 @@ def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
     zero = 0.0 * i
     t = i.lt(n).select(t.max(0.0).min(steps - 1.0), zero)
     sigma = epsilon_sigma(t, width, betas)
-    lane = arm.request_of_token()
-    output("sigmas", ops.gather.rows(i.lt(n).select(sigma / (sigma + 1.0), zero), lane))
-    output("timesteps", ops.gather.rows(t, lane))
+    output("sigmas", i.lt(n).select(sigma / (sigma + 1.0), zero).expand_as(rows))
+    output("timesteps", t.expand_as(rows))
 
 def epsilon_velocity(z, t, betas, denoise):
     """The flow velocity of an epsilon denoiser over the flow's `z` (f32

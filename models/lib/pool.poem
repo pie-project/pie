@@ -4,23 +4,31 @@
 # `1_Pooling/config.json` does: `"cls"` (the first token's row), `"last"`
 # (the last token's) or `"mean"` (the mean over the lane's tokens, taken
 # before the normalization, as sentence-transformers' `Normalize` follows its
-# `Pooling`).
+# `Pooling`). And a clip's channels meaned over its voxels ([`clip_mean`]).
 
 load("//lib/norm.poem", "l2_normalize")
 
 POOLINGS = {"cls": "first", "last": "last", "mean": "mean"}
 
-def pooled(y, inputs, pooling):
+def pooled(y, pooling):
     """`y`'s token rows pooled to one row a lane, `[lanes, width]` in `y`'s dtype."""
     if pooling not in POOLINGS:
         fail("pooling is one of {}, not {}".format(sorted(POOLINGS.keys()), repr(pooling)))
-    rows = ops.gather.pack_rows(y, inputs.row_permutation())
-    return ops.gather.segment_pool(rows, inputs.lane_indptr(), POOLINGS[pooling]).cast(y.dtype)
+    return y.pool(POOLINGS[pooling]).cast(y.dtype)
 
-def pooled_embedding(y, inputs, pooling):
+def pooled_embedding(y, pooling):
     """`y`'s token rows pooled to one L2-normalized row a lane, `[lanes, width]` in `y`'s dtype."""
     if pooling not in POOLINGS:
         fail("pooling is one of {}, not {}".format(sorted(POOLINGS.keys()), repr(pooling)))
-    rows = ops.gather.pack_rows(y, inputs.row_permutation())
-    x = ops.gather.segment_pool(rows, inputs.lane_indptr(), POOLINGS[pooling])
-    return l2_normalize(x).cast(y.dtype)
+    return l2_normalize(y.pool(POOLINGS[pooling])).cast(y.dtype)
+
+def clip_mean(x, grid, part, compute):
+    """Each channel's mean over its clip, on each of the clip's voxels: a
+    head of uniform attention (no query nor key) a `part` of the channels."""
+    parts = []
+    rem = x.cast(compute)
+    for i in range(x.width // part):
+        v, rem = ops.gather.split_cols(rem, part) if i + 1 < x.width // part else (rem, None)
+        zero = v * 0.0
+        parts.append(ops.attn.voxel(zero, zero, v, grid, 1.0))
+    return ops.gather.concat_cols(parts) if len(parts) > 1 else parts[0]

@@ -22,7 +22,7 @@ pub fn registry() -> &'static Registry {
 }
 
 /// The committed measured profiles of adapters native wgpu serves
-/// (`profiles/<device>.measured.toml`, `pie tune export --engine wgpu`),
+/// (`profiles/<device>.measured.toml`, `pie-tune export --engine wgpu`),
 /// each listed here as `"<device>.measured.toml"`: a browser's masked
 /// adapter matches none. No decision profile is checked in.
 macro_rules! seeded {
@@ -39,7 +39,7 @@ seeded!(
 );
 
 /// The host covers committed for the adapters native wgpu serves
-/// (`profiles/<device>.covers.json`, `pie tune export --engine wgpu`), each
+/// (`profiles/<device>.covers.json`, `pie-tune export --engine wgpu`), each
 /// listed here: the runtime takes a cover whose key matches where the
 /// home's own cache holds none (`engine::Engine::committed_covers`).
 pub const COVERS: &[&str] = &[];
@@ -190,9 +190,9 @@ mod tests {
         use crate::tuning::Qmm;
         for (rows, k, want) in [
             (1, 4096, Qmm::Qmv),
-            (11, 4096, Qmm::Qmv),
-            (12, 4096, Qmm::Tiled { crossover_tg: 160 }),
-            (512, 4096, Qmm::Tiled { crossover_tg: 160 }),
+            (23, 4096, Qmm::Qmv),
+            (24, 4096, Qmm::Tiled { crossover_tg: 32 }),
+            (512, 4096, Qmm::Tiled { crossover_tg: 32 }),
             (512, 4100, Qmm::Qmv),
         ] {
             assert_eq!(

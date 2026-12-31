@@ -3,7 +3,10 @@
 //! flow decoder (Euler over the model's schedule, classifier-free guided)
 //! from the stack's conditioning rows and the patch before it. The patch, encoded, is the stack's next row; the stack's first
 //! reading says when speech stops. The model's decoder then turns the
-//! latent frames into audio, a piece at a time as they come.
+//! latent frames into audio, a piece at a time as they come. A clip whose
+//! voice it speaks in ([`Clip`]) is latents too, rows of the stack ahead of
+//! the text; told what the clip says, the stack reads that and the clip again
+//! as speech already begun, and goes on from it.
 //!
 //! What a model states for it is its meta's `latent` ([`Meta`]): its
 //! readings by role and the flow's facts. The rows each reading takes and
@@ -14,8 +17,9 @@ use crate::sample::Rng;
 use crate::sampler::Sampling;
 use crate::speech::Pacing;
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, prefill_cuts};
+use inferlet::lane::{Clip as Cells, Held, Lane, most_read, prefill_cuts};
 use inferlet::model;
+use inferlet::passes::{Input, Pass};
 use inferlet::pieces::{Mark, encode_marked};
 use serde::Deserialize;
 use serde_json::Value;
@@ -54,15 +58,48 @@ pub struct Latent {
     pub open: String,
 }
 
+/// How a clip is heard: the reading of its latent frames, its rate and a
+/// frame's samples at it, the markers its rows stand between, and the patches
+/// of a clip continued that the decoder reads ahead of the speech.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Clip {
+    pub encode: String,
+    pub rate: u32,
+    pub frame_samples: usize,
+    pub between: [String; 2],
+    pub lead_patches: usize,
+}
+
+/// What the driver asks of the model's voxel inputs before it is loaded: a pass
+/// of the decoder seats a later piece's frames ([`Pacing::every`]) at least.
+/// With fewer than its reach it makes none, and a card that has no room for
+/// them is refused the load, not every request.
+pub fn passes(_: &str, meta: &str, inputs: &[Input]) -> Result<Vec<(u32, Pass)>> {
+    let meta: Value = serde_json::from_str(meta).map_err(|why| why.to_string())?;
+    if !Meta::states(&meta) {
+        return Ok(Vec::new());
+    }
+    let meta = Meta::of(&meta)?;
+    let decodes = |lane: &Vec<(String, String)>| {
+        (lane.iter()).any(|(switch, value)| switch == "reading" && *value == meta.latent.decode)
+    };
+    Ok((inputs.iter())
+        .filter(|input| input.whole.is_some() && input.readings.iter().any(decodes))
+        .map(|input| (input.id, Pass::Tile(meta.pacing.every as u32)))
+        .collect())
+}
+
 /// The meta of a latent speech model: its `latent`, the decoder's pacing
 /// (in latent frames: its causal reach, and a stream's first and later
-/// pieces), the audio's rate and a latent frame's samples.
+/// pieces), the audio's rate and a latent frame's samples, and how it hears a
+/// clip, where it does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub latent: Latent,
     pub pacing: Pacing,
     pub rate: u32,
     pub frame_samples: u32,
+    pub clip: Option<Clip>,
 }
 
 impl Meta {
@@ -96,6 +133,8 @@ impl Meta {
                 .map_err(|why| format!("this model's meta `rate`: {why}"))?,
             frame_samples: serde_json::from_value(read("frame_samples")?)
                 .map_err(|why| format!("this model's meta `frame_samples`: {why}"))?,
+            clip: Option::deserialize(meta.get("clip").unwrap_or(&Value::Null))
+                .map_err(|why| format!("this model's meta `clip`: {why}"))?,
         })
     }
 }
@@ -119,6 +158,27 @@ impl Rows {
         let w = *w as usize;
         v.get(row * w..(row + 1) * w)
             .ok_or_else(|| format!("`{name}` has no row {row}"))
+    }
+
+    /// `next`'s rows after these.
+    fn extend(&mut self, next: Rows) {
+        for (name, (width, rows)) in next.by {
+            (self.by.entry(name).or_insert((width, Vec::new())).1).extend(rows);
+        }
+    }
+
+    /// Its rows `at`.
+    fn cut(&self, at: &std::ops::Range<usize>) -> Rows {
+        let of = |(name, (width, rows)): (&String, &(u32, Vec<f32>))| {
+            let w = *width as usize;
+            (
+                name.clone(),
+                (*width, rows[at.start * w..at.end * w].to_vec()),
+            )
+        };
+        Rows {
+            by: self.by.iter().map(of).collect(),
+        }
     }
 
     fn last(&self, name: &str) -> Result<&[f32]> {
@@ -321,12 +381,33 @@ async fn fire_groups(
     Ok(rows)
 }
 
-/// The text a model reads, as its ids: the text, then the marker that opens
-/// the speech.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A run of the prompt's rows: ids, or a clip's latents, a patch a row.
+#[derive(Clone, Debug, PartialEq)]
+enum Run {
+    Text(Vec<u32>),
+    Audio(Vec<f32>),
+}
+
+/// What a model reads before it speaks: a clip's rows where it hears one, the
+/// text's ids, the marker that opens the speech, and the clip continued where
+/// it is told what that says.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
-    pub tokens: Vec<u32>,
-    pub text: usize,
+    runs: Vec<Run>,
+    /// The ids of the text to speak.
+    text: usize,
+    /// Its rows.
+    pub rows: usize,
+}
+
+impl Prompt {
+    /// The latents the speech goes on from, none where it begins.
+    fn before(&self) -> &[f32] {
+        match self.runs.last() {
+            Some(Run::Audio(latents)) => latents,
+            _ => &[],
+        }
+    }
 }
 
 /// A latent speech model, as the bound model states it.
@@ -393,25 +474,112 @@ impl Voice {
         self.meta.rate
     }
 
-    /// `text` as the model reads it, every character of it text.
+    /// The latents of the clip `samples`, at its meta's rate, whole patches:
+    /// silence after it, and, where its words are told, silence before it too
+    /// (the clip continued ends where the speech begins).
+    ///
+    /// # Errors
+    ///
+    /// A fire the runtime refuses.
+    pub async fn hear(&self, clip: &Clip, samples: &[f32], told: bool) -> Result<[Vec<f32>; 2]> {
+        let lane = Lane::of(&clip.encode)?;
+        let pipe = Pipeline::new();
+        let quiet = samples
+            .len()
+            .next_multiple_of(clip.frame_samples * self.meta.latent.patch)
+            - samples.len();
+        let mut made = [Vec::new(), Vec::new()];
+        for (latents, ahead) in made.iter_mut().zip([false, true]) {
+            if ahead && !told {
+                break;
+            }
+            let mut audio = samples.to_vec();
+            audio.splice(
+                if ahead {
+                    0..0
+                } else {
+                    samples.len()..samples.len()
+                },
+                std::iter::repeat_n(0.0, quiet),
+            );
+            let cells = Cells {
+                rows: Held::Host(&audio),
+                extent: [audio.len() as u32, 1, 1],
+                made: 0,
+            };
+            lane.read("audio", cells, "latents", &pipe, |part| {
+                latents.extend(part.values);
+                Ok(())
+            })
+            .await?;
+        }
+        pipe.close();
+        Ok(made)
+    }
+
+    /// Why a clip of `samples` is none this deployment hears.
+    ///
+    /// # Errors
+    ///
+    /// A reading the model has not.
+    pub fn refusal(&self, clip: &Clip, samples: usize) -> Result<Option<String>> {
+        let whole = clip.frame_samples * self.meta.latent.patch;
+        crate::clip::too_long(samples, clip.rate, |samples| {
+            crate::clip::holds(&clip.encode, "latents", samples.next_multiple_of(whole))
+        })
+    }
+
+    /// `text` as the model reads it, every character of it text; in the voice
+    /// of the clip `heard` ([`Voice::hear`]), `said` what it says.
     ///
     /// # Errors
     ///
     /// A model of no one tokenizer, or nothing to say.
-    pub fn prompt(&self, text: &str) -> Result<Prompt> {
+    pub fn prompt(
+        &self,
+        text: &str,
+        heard: Option<(&Clip, [Vec<f32>; 2])>,
+        said: &str,
+    ) -> Result<Prompt> {
         // The opener is one token of the vocabulary, not always one the
         // tokenizer adds (a template can then not spell it): found by its
         // text.
-        let open = &self.meta.latent.open;
-        let open = inferlet::tokenizer::token_id(open)
-            .ok_or_else(|| format!("the tokenizer spells no one token `{open}`"))?;
+        let marker = |marker: &str| {
+            inferlet::tokenizer::token_id(marker)
+                .ok_or_else(|| format!("the tokenizer spells no one token `{marker}`"))
+        };
         let mut tokens = encode_marked(&[(Mark::Data, text)])?;
         if tokens.is_empty() {
             return Err("nothing to say".into());
         }
-        let text = tokens.len();
-        tokens.push(open);
-        Ok(Prompt { text, tokens })
+        let count = tokens.len();
+        let mut runs = Vec::new();
+        let mut begun = Vec::new();
+        if let Some((clip, [latents, continued])) = heard {
+            let [before, after] = &clip.between;
+            runs.push(Run::Text(vec![marker(before)?]));
+            runs.push(Run::Audio(latents));
+            if !said.is_empty() {
+                tokens = encode_marked(&[(Mark::Data, &format!("{said}{text}"))])?;
+            }
+            tokens.insert(0, marker(after)?);
+            begun = continued;
+        }
+        tokens.push(marker(&self.meta.latent.open)?);
+        runs.push(Run::Text(tokens));
+        if !begun.is_empty() {
+            runs.push(Run::Audio(begun));
+        }
+        let patch = self.meta.latent.patch * self.width as usize;
+        let rows = runs.iter().map(|run| match run {
+            Run::Text(ids) => ids.len(),
+            Run::Audio(latents) => latents.len() / patch,
+        });
+        Ok(Prompt {
+            text: count,
+            rows: rows.sum(),
+            runs,
+        })
     }
 
     /// The most patches `prompt` speaks: the model's bound for its text,
@@ -546,23 +714,37 @@ impl Voice {
         let mut kvs: Vec<Kv> = (0..=self.rest.len()).map(|_| Kv::new()).collect();
         // The prompt prefilled a fire at a time: the last's last row is
         // the first patch's.
-        let n = prompt.tokens.len() as u32;
         let (mut mus, mut stop) = (Vec::new(), Vec::new());
-        for cut in prefill_cuts(n, model::max_pass_rows()) {
-            let count = cut.len() as u32;
-            (mus, stop) = self
-                .stack(
-                    &mut kvs,
-                    &self.first[0],
-                    &prompt.tokens[cut.start as usize..cut.end as usize],
-                    count,
-                    Rows::default(),
-                    &pipe,
-                )
-                .await?;
+        // Every row of the stack is read out, each reading's the next one's.
+        let lanes = self.first.iter().chain(&self.rest);
+        let read = lanes.map(|lane| most_read(&lane.decl));
+        let held = read.filter(|&most| most > 0).min().unwrap_or(0);
+        for run in &prompt.runs {
+            let (lane, tokens, fed) = match run {
+                Run::Text(ids) => (&self.first[0], ids.clone(), Rows::default()),
+                Run::Audio(latents) => {
+                    let mut fed = Rows::default();
+                    for patch in latents.chunks_exact(p * w) {
+                        fed.extend(self.encode(patch, &pipe).await?);
+                    }
+                    (&self.first[1], vec![0; latents.len() / (p * w)], fed)
+                }
+            };
+            for cut in prefill_cuts(tokens.len() as u32, held) {
+                let at = cut.start as usize..cut.end as usize;
+                let (count, fed) = (cut.len() as u32, fed.cut(&at));
+                (mus, stop) = self
+                    .stack(&mut kvs, lane, &tokens[at], count, fed, &pipe)
+                    .await?;
+            }
         }
-        let mut frames = Frames::new(self, &self.meta);
-        let mut cond = vec![0f32; p * w];
+        let before = prompt.before();
+        let lead = (self.meta.clip.as_ref()).map_or(0, |clip| clip.lead_patches * p * w);
+        let mut frames = Frames::new(self, &before[before.len().saturating_sub(lead)..]);
+        let mut cond = match before.len() {
+            0 => vec![0f32; p * w],
+            to => before[to - p * w..].to_vec(),
+        };
         let mut spoken = 0;
         for i in 0..most {
             let patch = self
@@ -602,23 +784,24 @@ impl Voice {
 }
 
 /// The decoder turning latent frames into audio as they come: the frames
-/// not yet heard behind `context` already decoded.
+/// not yet heard, after the `lead` frames of a clip the speech goes on from.
 struct Frames<'v> {
     voice: &'v Voice,
     pacing: Pacing,
-    frame_samples: u32,
     latents: Vec<f32>,
+    lead: usize,
     heard: usize,
 }
 
 impl<'v> Frames<'v> {
-    fn new(voice: &'v Voice, meta: &Meta) -> Frames<'v> {
+    fn new(voice: &'v Voice, before: &[f32]) -> Frames<'v> {
+        let lead = before.len() / voice.width as usize;
         Frames {
             voice,
-            pacing: meta.pacing,
-            frame_samples: meta.frame_samples,
-            latents: Vec::new(),
-            heard: 0,
+            pacing: voice.meta.pacing,
+            latents: before.to_vec(),
+            lead,
+            heard: lead,
         }
     }
 
@@ -628,8 +811,9 @@ impl<'v> Frames<'v> {
 
     /// The next piece, once its frames are in ([`Pacing::cut`]).
     async fn due(&mut self, pipe: &Pipeline) -> Result<Option<Vec<f32>>> {
-        match self.pacing.cut(self.frames(), self.heard) {
-            Some(end) => Ok(Some(self.hear(end, pipe).await?)),
+        let (said, heard) = (self.frames() - self.lead, self.heard - self.lead);
+        match self.pacing.cut(said, heard) {
+            Some(end) => Ok(Some(self.hear(self.lead + end, pipe).await?)),
             None => Ok(None),
         }
     }
@@ -639,36 +823,12 @@ impl<'v> Frames<'v> {
         if to == self.heard {
             return Ok(Vec::new());
         }
-        let from = self.heard.saturating_sub(self.pacing.context);
-        let w = self.voice.width;
-        let t = (to - from) as u32;
-        let samples = t * self.frame_samples;
-        let decode = &self.voice.decode;
-        let pass = ForwardPass::new();
-        decode.switch(&pass, 0)?;
-        let frames = Channel::from_shaped(
-            [t, 1, 1, w],
-            &self.latents[from * w as usize..to * w as usize],
-        );
-        pass.input(0, "latents", &frames)?;
-        // The audio is the decoder's first channel.
-        let channels = decode.width("audio")?;
-        let out = Channel::new([samples, 1], dtype::f32);
-        pass.epilogue(move || {
-            let all = reshape(
-                intrinsics::output_rows(0, "audio", samples),
-                [samples * channels],
-            );
-            out.put(reshape(
-                gather(&all, iota(samples) * channels),
-                [samples, 1],
-            ));
-        });
-        pass.submit(pipe).context("the latent decode")?;
-        let wave: Vec<f32> = out.take_host::<Vec<f32>>().await?;
-        let skip = (self.heard - from) * self.frame_samples as usize;
+        let upto = &self.latents[..to * self.voice.width as usize];
+        let wave = (self.voice.decode)
+            .sound("latents", upto, self.heard as u32, "audio", pipe)
+            .await?;
         self.heard = to;
-        Ok(wave[skip..].iter().map(|x| x.clamp(-1.0, 1.0)).collect())
+        Ok(wave.iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
 }
 
@@ -685,7 +845,7 @@ mod tests {
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
             "max_patches": 2000,
             "open": "<|audio_start|>"},
-        "pacing": {"context": 24, "first": 16, "every": 32},
+        "pacing": {"first": 16, "every": 32},
         "rate": 48000,
         "frame_samples": 1920
     }"#;
@@ -696,7 +856,7 @@ mod tests {
         assert!(Meta::states(&meta));
         let m = Meta::of(&meta).unwrap();
         assert_eq!(m.latent.stack, ["base_lm", "residual_lm"]);
-        assert_eq!((m.rate, m.latent.patch, m.pacing.context), (48_000, 4, 24));
+        assert_eq!((m.rate, m.latent.patch, m.pacing.first), (48_000, 4, 16));
         let mut lacking = meta.clone();
         lacking.as_object_mut().unwrap().remove("pacing");
         assert!(Meta::of(&lacking).unwrap_err().contains("`pacing`"));
@@ -704,5 +864,20 @@ mod tests {
         empty["latent"]["stack"] = serde_json::json!([]);
         assert!(Meta::of(&empty).unwrap_err().contains("no stack"));
         assert!(!Meta::states(&serde_json::json!({"codec": {}})));
+    }
+
+    #[test]
+    fn a_pass_of_the_decoder_seats_a_piece() {
+        let input = |id, reading: &str| Input {
+            id,
+            name: String::new(),
+            width: 1,
+            whole: Some(8000),
+            readings: vec![vec![("reading".into(), reading.into())]],
+        };
+        let inputs = [input(3, "vae.decode"), input(5, "vae.encode")];
+        let asked = passes("{}", VOXCPM2, &inputs).unwrap();
+        assert!(matches!(asked[..], [(3, Pass::Tile(32))]));
+        assert!(passes("{}", "{}", &inputs).unwrap().is_empty());
     }
 }

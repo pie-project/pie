@@ -545,6 +545,7 @@ impl Session {
     /// now (after an evacuation moved them).
     pub fn rebind(&mut self, pools: &Pools) -> Result<()> {
         self.rings.rebind(pools)?;
+        let scores = self.scores_at();
         if let Some(capture) = self.capture.as_mut() {
             capture.rebind(pools)?;
         }
@@ -552,7 +553,27 @@ impl Session {
             .iter_mut()
             .flatten()
             .flatten()
-            .try_for_each(|prepared| prepared.rebind(pools))
+            .try_for_each(|prepared| prepared.rebind(pools))?;
+        self.move_scores(scores)
+    }
+
+    /// Where its score rows lie: the first byte's GPU address.
+    fn scores_at(&self) -> Option<u64> {
+        self.capture.as_ref().and_then(|held| held.address_at(0))
+    }
+
+    /// The score rows moved from `from`: every seat a fire bound inside
+    /// them moves with them, read as it is by every later fire until one
+    /// that captures binds it again.
+    fn move_scores(&mut self, from: Option<u64>) -> Result<()> {
+        let (Some(from), Some(held)) = (from, self.capture.as_ref()) else {
+            return Ok(());
+        };
+        self.sets
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .try_for_each(|prepared| prepared.move_seats(from, held))
     }
 
     /// Moves the pooled tables to `instance` (the refs, in order, that
@@ -591,11 +612,13 @@ impl Session {
         for prepared in self.sets.iter_mut().flatten().flatten() {
             prepared.retarget(pools, &to)?;
         }
+        let scores = self.scores_at();
         if let Some(capture) = self.capture.as_mut()
             && let Some(slot) = capture.slot()
         {
             capture.retarget(pools, to(slot)?)?;
         }
+        self.move_scores(scores)?;
         // A beam group's lists lie in the tables too:
         // the runtime copied them with the tables, so the group's state
         // follows its slot, as the score rows do; left behind, the next

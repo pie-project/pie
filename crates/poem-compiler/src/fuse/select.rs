@@ -235,7 +235,8 @@ pub(super) fn check_tensor_reqs(
             let ok = match decl.def {
                 Def::Cache(row) => matches!(
                     trace.caches.get(row as usize),
-                    Some(CacheRow::Kv { dtype, .. }) if *dtype == want_cache_dt
+                    Some(CacheRow::Kv { dtype, .. } | CacheRow::State { dtype, .. })
+                        if *dtype == want_cache_dt
                 ),
                 _ => false,
             };

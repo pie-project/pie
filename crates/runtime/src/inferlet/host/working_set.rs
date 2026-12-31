@@ -80,6 +80,15 @@ impl std::fmt::Debug for HostRead {
 }
 
 impl HostRead {
+    /// Whether it is `cell`'s value `index`, or one before it.
+    pub(crate) fn of(
+        &self,
+        cell: &Arc<Mutex<crate::pipeline::channel::ChannelCell>>,
+        index: u64,
+    ) -> bool {
+        self.index <= index && std::ptr::eq(self.cell.as_ptr(), Arc::as_ptr(cell))
+    }
+
     /// The host has taken the cell, or its ring is gone (nothing will).
     fn taken(&self) -> bool {
         self.cell
@@ -296,7 +305,7 @@ fn new_kv(ctx: &mut ProcessCtx) -> Result<u32> {
     let stores = store_registry::get(0, engine);
     let id =
         store_registry::with_kv_lock(&stores.kv, "host-working-set", |kv| kv.create_working_set());
-    let ws = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
+    let ws = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(ctx.adapter);
     ctx.register_kv_working_set(&ws);
     Ok(ctx.ctx().table.push(ws)?.rep())
 }
@@ -500,6 +509,16 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
     ) -> Result<Result<(), String>> {
         use crate::policy::share::{ShareAs, ShareScope};
         use pie::inferlet::working_set::ShareScope as Wit;
+        let kv_rep = self.ctx().table.get(&this)?.kv;
+        let kv = kv_of(self, kv_rep)?;
+        let adapter = (kv.adapter).and_then(|id| {
+            Some(
+                artifact::adapters::served()
+                    .get(id as usize)?
+                    .fitted
+                    .identity,
+            )
+        });
         let ask = match self.keying() {
             Some(crate::inferlet::process::Keying::Asker(asker)) => ShareAs::Scope(
                 match scope {
@@ -507,7 +526,10 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
                     Wit::Tenant => ShareScope::Tenant,
                     Wit::Group(name) => ShareScope::Group(name),
                 },
-                asker.clone(),
+                crate::policy::share::Asker {
+                    adapter,
+                    ..asker.clone()
+                },
             ),
             Some(crate::inferlet::process::Keying::OnBehalf(domain)) => ShareAs::OnBehalf(*domain),
             None => {
@@ -516,8 +538,6 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
                 ));
             }
         };
-        let kv_rep = self.ctx().table.get(&this)?.kv;
-        let kv = kv_of(self, kv_rep)?;
         let stores = store_registry::get(kv.model, kv.engine);
         Ok(store_registry::with_kv_lock(
             &stores.kv,
@@ -584,7 +604,7 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
     }
 
     async fn drop(&mut self, this: Resource<WorkingSet>) -> Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         let ws = self.ctx().table.delete(this)?;
         let kv = self
             .ctx()

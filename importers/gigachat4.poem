@@ -2,8 +2,7 @@
 # `models/gigachat4.poem` makes. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
-load("../models/gigachat4.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "passes_draft", "read_weight", "notes_leaf", "told", "fp8_factors")
+load("./lib/codec.poem", "cuts_layers", "dequantized", "flattened", "fp8_factors", "kept", "kind", "land", "layer_after", "passes_draft", "read_bank", "read_expr", "read_from", "read_weight")
 load("./lib/rope.poem", "computes")
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`):
@@ -47,10 +46,10 @@ def mlx_kv_b(b, c, w, stem):
         rows += [i * h + head for i in range(nope)] + [nope * h + head * v + i for i in range(v)]
     land(b, w, out(stem + "kv_b.rows").gather(0, rows))
 
-def read_gn(b, gn, stem):
-    read_weight(b, gn.norm.w, stem + ".weight")
-    read_weight(b, gn.gate_up, stem + ".gate_up_projection.weight")
-    read_weight(b, gn.gate_down, stem + ".gate_down_projection.weight")
+def read_gn(b, gn, stem, part = None):
+    read_weight(b, gn.norm.w, stem + ".weight", part = part)
+    read_weight(b, gn.gate_up, stem + ".gate_up_projection.weight", part = part)
+    read_weight(b, gn.gate_down, stem + ".gate_down_projection.weight", part = part)
 
 def read_gdn(b, g, n, c):
     # Stored a key head at a time, [q | k | v | z] within each (and [b | a]
@@ -62,27 +61,30 @@ def read_gdn(b, g, n, c):
     per = c.v_heads // c.k_heads
     ba_pick = lambda at: [h * 2 * per + at + i for h in range(c.k_heads) for i in range(per)]
     qkvz = n("self_attn.in_proj_qkvz.weight")
-    if not b.reads_weights:
-        notes_leaf(b, g.in_qkv, qkvz)
-        notes_leaf(b, g.in_z, qkvz)
-    elif has(n("self_attn.in_proj_qkvz.scales")):
-        # mlx_lm's affine codes: their rows gathered as stored.
-        b.read_gathered(g.in_qkv, qkvz, pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g))
-        b.read_gathered(g.in_z, qkvz, pick(2 * c.k_dim + v_g, v_g))
-    elif kept(g.in_qkv) or kind(qkvz) == None:
-        read_weight(b, g.in_qkv, qkvz, rows = pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g), quantized = "widen")
-        read_weight(b, g.in_z, qkvz, rows = pick(2 * c.k_dim + v_g, v_g), quantized = "widen")
-    else:
-        # A row gather lowers only over a source, not over a widening's
-        # computed rows. Each head's q, k, v and z rows start on a block
-        # row, so each run is widened by its block factors in a tensor of
-        # its own, and the runs are joined.
-        runs = lambda at, width: [widened_rows(b, qkvz, h * stride + at, width) for h in range(c.k_heads)]
-        qkv = [r for at, width in [(0, c.k_dim), (c.k_dim, c.k_dim), (2 * c.k_dim, v_g)] for r in runs(at, width)]
-        land(b, g.in_qkv, concat(0, qkv))
-        land(b, g.in_z, concat(0, runs(2 * c.k_dim + v_g, v_g)))
+    qkv_rows = pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g)
+    z_rows = pick(2 * c.k_dim + v_g, v_g)
+    def lay():
+        if has(n("self_attn.in_proj_qkvz.scales")):
+            # mlx_lm's affine codes: their rows gathered as stored.
+            b.read_gathered(g.in_qkv, qkvz, qkv_rows)
+            b.read_gathered(g.in_z, qkvz, z_rows)
+        elif kept(g.in_qkv) or kind(qkvz) == None:
+            read_weight(b, g.in_qkv, qkvz, rows = qkv_rows, quantized = "widen")
+            read_weight(b, g.in_z, qkvz, rows = z_rows, quantized = "widen")
+        else:
+            # A row gather lowers only over a source, not over a widening's
+            # computed rows. Each head's q, k, v and z rows start on a block
+            # row, so each run is widened by its block factors in a tensor of
+            # its own, and the runs are joined.
+            runs = lambda at, width: [widened_rows(b, qkvz, h * stride + at, width) for h in range(c.k_heads)]
+            qkv = [r for at, width in [(0, c.k_dim), (c.k_dim, c.k_dim), (2 * c.k_dim, v_g)] for r in runs(at, width)]
+            land(b, g.in_qkv, concat(0, qkv))
+            land(b, g.in_z, concat(0, runs(2 * c.k_dim + v_g, v_g)))
+
+    gathered = lambda rows: lambda: src(qkvz).gather(0, rows)
+    read_from(b, [(g.in_qkv, qkvz, gathered(qkv_rows)), (g.in_z, qkvz, gathered(z_rows))], lay)
     ba = n("self_attn.in_proj_ba.weight")
-    if b.reads_weights and has(n("self_attn.in_proj_ba.scales")):
+    if has(n("self_attn.in_proj_ba.scales")):
         b.read_gathered(g.in_b, ba, ba_pick(0))
         b.read_gathered(g.in_a, ba, ba_pick(per))
     else:
@@ -95,27 +97,77 @@ def read_gdn(b, g, n, c):
     read_weight(b, g.norm, n("self_attn.norm.weight"))
     read_weight(b, g.out_proj, n("self_attn.out_proj.weight"), quantized = "widen")
 
-def read_mla(b, a, n, c):
-    read_weight(b, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen")
-    read_gn(b, a.q_a_norm, n("self_attn.q_a_layernorm"))
-    read_weight(b, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen")
-    read_weight(b, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen")
-    read_gn(b, a.kv_a_norm, n("self_attn.kv_a_layernorm"))
+def read_mla(b, a, n, c, part = None):
+    read_weight(b, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen", part = part)
+    read_gn(b, a.q_a_norm, n("self_attn.q_a_layernorm"), part = part)
+    read_weight(b, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen", part = part)
+    read_weight(b, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen", part = part)
+    read_gn(b, a.kv_a_norm, n("self_attn.kv_a_layernorm"), part = part)
     if has(n("self_attn.embed_q.weight")):
         # mlx_lm splits the latent up-projection in two.
-        if not b.reads_weights:
-            notes_leaf(b, a.kv_b_proj, [n("self_attn.embed_q.weight"), n("self_attn.unembed_out.weight")])
-        else:
-            mlx_kv_b(b, c, a.kv_b_proj, n("self_attn."))
+        halves = [n("self_attn.embed_q.weight"), n("self_attn.unembed_out.weight")]
+        read_from(b, [(a.kv_b_proj, halves)], lambda: mlx_kv_b(b, c, a.kv_b_proj, n("self_attn.")), part = part)
     else:
-        read_weight(b, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
-    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
-    read_weight(b, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen")
+        read_weight(b, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen", part = part)
+    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen", part = part)
+    read_weight(b, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen", part = part)
     ix = a.indexer
-    read_weight(b, ix.q_proj, n("self_attn.indexer.wq_b.weight"), quantized = "widen")
-    read_weight(b, ix.k_proj, n("self_attn.indexer.wk.weight"), quantized = "widen")
-    read_weight(b, ix.weights_proj, n("self_attn.indexer.weights_proj.weight"), quantized = "widen")
-    read_weight(b, ix.k_norm.w, n("self_attn.indexer.k_norm.weight"))
+    if ix == None:
+        return
+    read_weight(b, ix.q_proj, n("self_attn.indexer.wq_b.weight"), quantized = "widen", part = part)
+    read_weight(b, ix.k_proj, n("self_attn.indexer.wk.weight"), quantized = "widen", part = part)
+    read_weight(b, ix.weights_proj, n("self_attn.indexer.weights_proj.weight"), quantized = "widen", part = part)
+    read_weight(b, ix.k_norm.w, n("self_attn.indexer.k_norm.weight"), part = part)
+
+def read_dense(b, f, n, part = None):
+    for w, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+        read_weight(b, w, n("mlp.{}.weight".format(leaf)), quantized = "widen", part = part)
+
+def read_mtp(b, m, n, c):
+    """The draft head, the layer after the last: its fused `eh_proj` cut in
+    two, its own copies of the table and the head passed over for the
+    trunk's."""
+    part = "mtp"
+    b.passes_over(n("embed_tokens."))
+    b.passes_over(n("shared_head.head."))
+    read_gn(b, m.pre_fc.embedding, n("enorm"), part)
+    read_gn(b, m.pre_fc.hidden, n("hnorm"), part)
+    eh = n("eh_proj.weight")
+    read_expr(b, m.fc_embed, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, m.fc_hidden, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    read_gn(b, m.mixer_norm, n("input_layernorm"), part)
+    read_mla(b, m.attn, n, c, part)
+    read_gn(b, m.post_attn_norm, n("post_self_attn_layernorm"), part)
+    read_gn(b, m.mlp_norm, n("post_attention_layernorm"), part)
+    read_dense(b, m.mlp, n, part)
+    read_gn(b, m.post_ffw_norm, n("post_feedforward_layernorm"), part)
+    read_gn(b, m.norm, n("shared_head.norm"), part)
+
+def read_dflash(b, d, c):
+    """The block drafter of the release's `dflash_draft/`, merged in under
+    `aux.` (`--aux`), its fused `fc` one slice a tap."""
+    part = "dflash2"
+    w = lambda x, name: read_weight(b, x, "aux." + name, part = part)
+    fc = "aux.fc.weight"
+    for i, x in enumerate(d.fc):
+        read_expr(b, x, fc, lambda: src(fc).slice(1, c.hidden * i, c.hidden), part = part)
+    read_gn(b, d.hidden_norm, "aux.hidden_norm", part)
+    for l, block in enumerate(d.blocks):
+        n = lambda leaf: "aux.layers.{}.{}".format(l, leaf)
+        read_gn(b, block.mixer_norm, n("input_layernorm"), part)
+        read_mla(b, block.attn, n, c, part)
+        read_gn(b, block.post_attn_norm, n("post_self_attn_layernorm"), part)
+        read_gn(b, block.mlp_norm, n("post_attention_layernorm"), part)
+        read_dense(b, block.mlp, n, part)
+        read_gn(b, block.post_mlp_norm, n("post_feedforward_layernorm"), part)
+        for conv, stem in [(block.attn_conv, "attention_conv"), (block.mlp_conv, "mlp_conv")]:
+            base = n(stem + ".base_kernel")
+            read_expr(b, conv.base, base, lambda: flattened(base, conv.base.shape), part = part)
+            read_weight(b, conv.proj, n(stem + ".kernel_projection.weight"), part = part)
+    read_gn(b, d.norm, "aux.norm", part)
+    w(d.selector.hidden_projection, "candidate_selector.hidden_projection.weight")
+    w(d.selector.pred, "candidate_selector.predecessor_codebook")
+    w(d.selector.succ, "candidate_selector.successor_codebook")
 
 def read_routed(b, f, n, c):
     read_weight(b, f.router, n("mlp.gate.weight"))
@@ -125,12 +177,10 @@ def read_routed(b, f, n, c):
         if has(n("mlp.switch_mlp.{}.weight".format(leaf))):
             # mlx_lm's stacked bank.
             read_weight(b, w, n("mlp.switch_mlp.{}.weight".format(leaf)))
-        elif not b.reads_weights:
-            notes_leaf(b, w, names)
         elif kept(w):
-            bank(b, w, [[k] for k in names])
+            read_bank(b, w, [[k] for k in names])
         else:
-            land(b, w, concat(0, [dequantized(b, k).transmute([1] + w.shape[1:], raw(dtype.bf16)) for k in names]))
+            read_from(b, [(w, names)], lambda: land(b, w, concat(0, [dequantized(b, k).transmute([1] + w.shape[1:], raw(dtype.bf16)) for k in names])))
     read_weight(b, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"), quantized = "widen")
     read_weight(b, f.shared.up, n("mlp.shared_experts.up_proj.weight"), quantized = "widen")
     read_weight(b, f.shared.down, n("mlp.shared_experts.down_proj.weight"), quantized = "widen")
@@ -139,7 +189,15 @@ def read_hf(b, s, c):
     read_weight(b, s.embed, "model.embed_tokens.weight")
     read_gn(b, s.final_norm, "model.norm")
     read_weight(b, s.head, "lm_head.weight")
-    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
+    if hasattr(s, "dflash"):
+        if s.dflash == None:
+            fail("`drafter=dflash2` reads the release's `dflash_draft/`: name that folder by `--aux`")
+        read_dflash(b, s.dflash, c)
+    if hasattr(s, "mtp"):
+        draft = layer_after("model.layers.{}.{}".format, "eh_proj.weight", len(s.layers), cuts_layers(c))
+        read_mtp(b, s.mtp, lambda leaf: "model.layers.{}.{}".format(draft, leaf), c)
+    else:
+        passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, w in enumerate(s.layers):
         n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
         read_gn(b, w.attn_norm, n("input_layernorm"))
@@ -152,25 +210,49 @@ def read_hf(b, s, c):
             read_gdn(b, w.mixer, n, c)
         f = w.mlp
         if not hasattr(f, "router"):
-            read_weight(b, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")
-            read_weight(b, f.up, n("mlp.up_proj.weight"), quantized = "widen")
-            read_weight(b, f.down, n("mlp.down_proj.weight"), quantized = "widen")
+            read_dense(b, f, n)
         else:
             read_routed(b, f, n, c)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    if getattr(s, "dflash", None) != None:
+        # (read by `--aux`)
+        b.passes_over("dflash_draft/")
+    else:
+        b.leaves_out("a second model that drafts its next tokens", ["dflash_draft/"])
     states = computes(c.theta, c.eps, c.rope_factor)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.input_layernorm.gate_up_projection.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "layers.**": compute(target),
+        "layers.*.mixer.in_qkv": target,
+        "layers.*.mixer.in_z": target,
+        "layers.*.mixer.indexer.q_proj": target,
+        "layers.*.mixer.kv_a_proj": target,
+        "layers.*.mixer.kv_b_proj": dtype.bf16,
+        "layers.*.mixer.o*_proj": target,
+        "layers.*.mixer.q_*_proj": target,
+        "dflash.**": compute(target),
+        "mtp.**": compute(target),
+        "mtp.attn.indexer.q_proj": target,
+        "mtp.attn.kv_a_proj": target,
+        "mtp.attn.kv_b_proj": dtype.bf16,
+        "mtp.attn.o_proj": target,
+        "mtp.attn.q_*_proj": target,
+    }
+
+# The file that answers for it.
+serves = "invoke.wasm"

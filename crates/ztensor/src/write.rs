@@ -12,7 +12,7 @@ use crate::format::cbor;
 use crate::format::{
     align_up, check_attributes, check_name, check_shape, check_shard_name, Blob, Blocks, Digest,
     DigestAlgorithm, Hasher, Leaf, Manifest, Object, Shard, Term, ALIGN_CANONICAL, ALIGN_FLOOR,
-    FOOTER_LEN, MAGIC, MAX_MANIFEST_LEN, MIN_FILE_LEN, PLANE_ALIGN, VERSION,
+    DIGEST_PAGE, FOOTER_LEN, MAGIC, MAX_MANIFEST_LEN, MIN_FILE_LEN, PLANE_ALIGN, VERSION,
 };
 use crate::read::Source;
 use crate::vocab::Vocabulary;
@@ -204,6 +204,10 @@ fn partial_path(final_path: &Path) -> PathBuf {
     final_path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
 }
 
+/// The blobs written: by what each holds, its length and its blocks' size,
+/// where it lies and its blocks' digests.
+type Written = HashMap<(Digest, u64, Option<u64>), (u64, Option<Blocks>)>;
+
 pub struct Writer {
     out: Option<BufWriter<File>>,
     path: PathBuf,
@@ -213,7 +217,7 @@ pub struct Writer {
     canonical: bool,
     blocks: Option<u64>,
     manifest: Manifest,
-    dedup: HashMap<(Digest, u64), u64>,
+    dedup: Written,
     last_name: Option<String>,
     open_sink: Option<u64>,
     appending: bool,
@@ -449,9 +453,9 @@ impl Writer {
             hasher.update(data);
             length += (gap + data.len()) as u64;
         }
-        let (digest, blocks) = hasher.finish();
-        let key = (digest.clone(), length);
-        if let Some(&offset) = self.dedup.get(&key) {
+        let (digest, digests) = hasher.finish();
+        let key = (digest.clone(), length, blocks);
+        if let Some((offset, blocks)) = self.dedup.get(&key).cloned() {
             if self.segments_equal(offset, segments)? {
                 return Ok((offset, digest, blocks));
             }
@@ -461,8 +465,27 @@ impl Writer {
             self.write_bytes(&ZEROS[..gap])?;
             self.write_bytes(data)?;
         }
-        self.dedup.entry(key).or_insert(target);
+        let blocks = self.write_digests(digests)?;
+        self.dedup.entry(key).or_insert((target, blocks.clone()));
         Ok((target, digest, blocks))
+    }
+
+    /// Writes the blocks' digests behind the blob they are of.
+    fn write_digests(&mut self, digests: Option<Digests>) -> Result<Option<Blocks>> {
+        let Some(Digests { size, digests }) = digests else {
+            return Ok(None);
+        };
+        let algorithm = DigestAlgorithm::Xxh3;
+        let blocks = Blocks {
+            size,
+            at: self.offset,
+            pages: (digests.chunks(DIGEST_PAGE as usize))
+                .flat_map(|page| algorithm.digest(page).value)
+                .collect(),
+            width: algorithm.width(),
+        };
+        self.write_bytes(&digests)?;
+        Ok(Some(blocks))
     }
 
     fn segments_equal(&mut self, offset: u64, segments: &[(usize, &[u8])]) -> Result<bool> {
@@ -600,7 +623,7 @@ const ZEROS: [u8; 4096] = [0u8; 4096];
 enum Payload<'d> {
     Bytes(&'d [u8]),
     Planes(Vec<&'d [u8]>),
-    Encoded(Vec<u8>),
+    Encoded(Vec<u8>, Option<Digests>),
     Length(u64),
     External { shard: String, at: Range<u64> },
     Linked(Box<Object>),
@@ -610,7 +633,7 @@ enum Payload<'d> {
 impl Payload<'_> {
     fn setter(&self) -> &'static str {
         match self {
-            Payload::Bytes(_) | Payload::Encoded(_) => "bytes",
+            Payload::Bytes(_) | Payload::Encoded(..) => "bytes",
             Payload::Planes(_) => "planes",
             Payload::Length(_) => "length",
             Payload::External { .. } => "external",
@@ -628,6 +651,7 @@ pub struct ObjectBuilder<'d> {
     attributes: Option<cbor::Value>,
     encoding: Option<String>,
     digest: Option<Digest>,
+    blocks: Option<u64>,
     payload: Payload<'d>,
     conflict: Option<String>,
 }
@@ -642,6 +666,7 @@ impl<'d> ObjectBuilder<'d> {
             attributes: None,
             encoding: None,
             digest: None,
+            blocks: None,
             payload: Payload::Missing,
             conflict: None,
         }
@@ -680,6 +705,12 @@ impl<'d> ObjectBuilder<'d> {
 
     pub fn digest(mut self, digest: Digest) -> Self {
         self.digest = Some(digest);
+        self
+    }
+
+    /// The size of its blocks, where it is not the writer's.
+    pub fn blocks(mut self, size: u64) -> Self {
+        self.blocks = Some(size);
         self
     }
 
@@ -724,7 +755,7 @@ fn build<'d>(
     writer: &Writer,
     name: &str,
     builder: ObjectBuilder<'d>,
-) -> Result<(Object, Payload<'d>)> {
+) -> Result<(Object, Payload<'d>, Option<u64>)> {
     let ObjectBuilder {
         shape,
         term,
@@ -733,6 +764,7 @@ fn build<'d>(
         attributes,
         encoding,
         digest,
+        blocks,
         payload,
         conflict,
     } = builder;
@@ -744,9 +776,18 @@ fn build<'d>(
         writer.check_new_object(name, &object.shape)?;
         validate_external(&writer.manifest, &object.blob)?;
         validate_object(writer, name, &object)?;
-        return Ok((*object, Payload::Missing));
+        return Ok((*object, Payload::Missing, None));
     }
     writer.check_new_object(name, &shape)?;
+    if blocks.is_some() && writer.canonical {
+        return Err(bad(
+            "canonical form carries no block digests; add .canonical(false)".into(),
+        ));
+    }
+    if blocks == Some(0) {
+        return Err(bad("block size must be at least 1".into()));
+    }
+    let blocks = blocks.or(writer.blocks);
     let attributes = match attributes {
         Some(_) if !pairs.is_empty() => {
             return Err(bad("attributes given both one by one and wholesale".into()))
@@ -769,7 +810,7 @@ fn build<'d>(
 
     let (blob, payload) = match payload {
         Payload::Missing => return Err(bad("no bytes, planes, length, or external blob".into())),
-        Payload::Linked(_) | Payload::Encoded(_) => unreachable!("never set by a builder"),
+        Payload::Linked(_) | Payload::Encoded(..) => unreachable!("never set by a builder"),
         Payload::External { shard, at } => {
             if encoding.is_some() {
                 return Err(bad(
@@ -844,9 +885,9 @@ fn build<'d>(
                     Error::Unsupported(format!("encoding profile {id:?} is not registered"))
                 })?;
                 let stored = profile.encode(data)?;
-                let mut hasher = BlobHasher::new(writer.blocks);
+                let mut hasher = BlobHasher::new(blocks);
                 hasher.update(data);
-                let (digest, blocks) = hasher.finish();
+                let (digest, digests) = hasher.finish();
                 let blob = Blob {
                     shard: None,
                     offset: 0,
@@ -854,9 +895,9 @@ fn build<'d>(
                     encoding: Some(id),
                     decoded_length: Some(data.len() as u64),
                     digest: Some(digest),
-                    blocks,
+                    blocks: None,
                 };
-                (blob, Payload::Encoded(stored))
+                (blob, Payload::Encoded(stored, digests))
             }
         },
     };
@@ -869,7 +910,7 @@ fn build<'d>(
         blob,
     };
     validate_object(writer, name, &object)?;
-    Ok((object, payload))
+    Ok((object, payload, blocks))
 }
 
 fn validate_object(writer: &Writer, name: &str, object: &Object) -> Result<()> {
@@ -936,12 +977,13 @@ impl Writer {
         describe: impl FnOnce(ObjectBuilder<'d>) -> ObjectBuilder<'d>,
     ) -> Result<()> {
         let name = name.into();
-        let (mut object, payload) = build(self, &name, describe(ObjectBuilder::new()))?;
+        let (mut object, payload, blocks) = build(self, &name, describe(ObjectBuilder::new()))?;
         let written = match payload {
-            Payload::Bytes(data) => Some(self.write_or_share_blob(data, self.blocks)?),
-            Payload::Planes(planes) => Some(self.write_planes(&planes, self.blocks)?),
-            Payload::Encoded(stored) => {
+            Payload::Bytes(data) => Some(self.write_or_share_blob(data, blocks)?),
+            Payload::Planes(planes) => Some(self.write_planes(&planes, blocks)?),
+            Payload::Encoded(stored, digests) => {
                 object.blob.offset = self.write_blob(&stored)?;
+                object.blob.blocks = self.write_digests(digests)?;
                 None
             }
             Payload::Length(_) => {
@@ -966,7 +1008,7 @@ impl Writer {
         describe: impl FnOnce(ObjectBuilder<'d>) -> ObjectBuilder<'d>,
     ) -> Result<Sink> {
         let name = name.into();
-        let (object, payload) = build(self, &name, describe(ObjectBuilder::new()))?;
+        let (object, payload, blocks) = build(self, &name, describe(ObjectBuilder::new()))?;
         let Payload::Length(length) = payload else {
             return Err(Error::InvalidInput(format!(
                 "object {name:?}: streaming declares the blob with .length(); \
@@ -981,10 +1023,17 @@ impl Writer {
             object,
             declared: length,
             written: 0,
-            hasher: BlobHasher::new(self.blocks),
+            hasher: BlobHasher::new(blocks),
+            blocks,
             started: false,
         })
     }
+}
+
+/// The digests of a blob's blocks of `size` bytes, one after another.
+struct Digests {
+    size: u64,
+    digests: Vec<u8>,
 }
 
 struct BlobHasher {
@@ -1019,18 +1068,14 @@ impl BlobHasher {
         }
     }
 
-    fn finish(self) -> (Digest, Option<Blocks>) {
-        let blocks = self.block.map(|(size, hasher, filled, mut digests)| {
+    fn finish(self) -> (Digest, Option<Digests>) {
+        let digests = self.block.map(|(size, hasher, filled, mut digests)| {
             if filled > 0 {
                 digests.extend(hasher.finish().value);
             }
-            Blocks {
-                size,
-                digests,
-                width: DigestAlgorithm::Xxh3.width(),
-            }
+            Digests { size, digests }
         });
-        (self.whole.finish(), blocks)
+        (self.whole.finish(), digests)
     }
 }
 
@@ -1041,6 +1086,7 @@ pub struct Sink {
     declared: u64,
     written: u64,
     hasher: BlobHasher,
+    blocks: Option<u64>,
     started: bool,
 }
 
@@ -1104,26 +1150,31 @@ impl Sink {
             mut object,
             declared,
             hasher,
+            blocks,
             started,
             ..
         } = self;
         if !started {
             object.blob.offset = writer.reserve_blob()?;
         }
-        let (digest, blocks) = hasher.finish();
-        let key = (digest.clone(), declared);
-        match writer.dedup.get(&key).copied() {
-            Some(prev) if writer.ranges_equal(prev, object.blob.offset, declared)? => {
-                writer.truncate(object.blob.offset)?;
+        let (digest, digests) = hasher.finish();
+        let key = (digest.clone(), declared, blocks);
+        let at = object.blob.offset;
+        match writer.dedup.get(&key).cloned() {
+            Some((prev, blocks)) if writer.ranges_equal(prev, at, declared)? => {
+                writer.truncate(at)?;
                 object.blob.offset = prev;
+                object.blob.blocks = blocks;
             }
-            Some(_) => {}
-            None => {
-                writer.dedup.insert(key, object.blob.offset);
+            held => {
+                object.blob.blocks = writer.write_digests(digests)?;
+                if held.is_none() {
+                    let written = (at, object.blob.blocks.clone());
+                    writer.dedup.insert(key, written);
+                }
             }
         }
         object.blob.digest = Some(digest);
-        object.blob.blocks = blocks;
         writer.commit(name, object);
         writer.open_sink = None;
         Ok(())

@@ -398,21 +398,18 @@ impl Library {
         core.take_error("create_pipeline_layout")?;
         let started = crate::device::host::Instant::now();
         let calls = backend_gpu::guest::step_calls();
-        tracing::info!(calls, "building every guest step's pipeline");
-        let pipelines: Vec<_> = (0..calls)
-            .map(|call| {
-                let at = crate::device::host::Instant::now();
-                let built = build_call(&core, &layout, call, one);
-                tracing::info!(
-                    call,
-                    of = calls,
-                    built = built.is_ok(),
-                    ms = at.elapsed().as_millis() as u64,
-                    "a guest step's pipeline"
-                );
-                built
-            })
-            .collect();
+        let pipelines = backend_gpu::guest::pipelines(calls, |call| {
+            let at = crate::device::host::Instant::now();
+            let built = build_call(&core, &layout, call, one);
+            tracing::info!(
+                call,
+                of = calls,
+                built = built.is_ok(),
+                ms = at.elapsed().as_millis() as u64,
+                "a guest step's pipeline"
+            );
+            built
+        });
         tracing::info!("binding the guest steps' segment groups");
         let mut groups = std::collections::HashMap::with_capacity(segments.len().pow(2));
         let mut mirrors = mirrors;
@@ -486,11 +483,10 @@ impl Library {
         pipelines.iter().filter(|built| built.is_ok()).count()
     }
 
-    /// The bytes one frame's passes read back at most: each readback
-    /// buffer's.
+    /// The readback buffers a frame's passes read back through.
     #[must_use]
-    pub fn outbox_bytes(&self) -> u64 {
-        self.outboxes.bytes()
+    pub fn outboxes(&self) -> &Pool {
+        &self.outboxes
     }
 
     /// Why call `call` has no pipeline built, or `None` where it has one.
@@ -775,7 +771,7 @@ impl Session {
             .map(|plan| {
                 stage_tables(plan, extents).map_err(|why| Fault::Program {
                     at: "guest::session",
-                    why,
+                    why: why.to_string(),
                 })
             })
             .collect::<Result<Vec<StageTables>>>()?;
@@ -1350,7 +1346,8 @@ impl Session {
             })?;
             need += len.next_multiple_of(4);
         }
-        Ok(frame.guest_outbox(&self.library.outboxes)?.left() >= need)
+        let outbox = frame.guest_outbox(&self.library.outboxes, need)?;
+        Ok(outbox.left() >= need)
     }
 
     /// Copies the stage's status and `values` into the frame's readback
@@ -1371,7 +1368,7 @@ impl Session {
         }
         let (heap, base, _) = self.heap_at(stage)?;
         let heap = heap.clone();
-        let outbox = frame.guest_outbox(&self.library.outboxes)?;
+        let outbox = frame.guest_outbox(&self.library.outboxes, cursor)?;
         let into = outbox.reserve(cursor)?;
         let (status, status_at) = match (&self.library.mirrors, &self.mirror) {
             (Some(mirrors), Some(mirror)) => (&mirrors.status, mirror.status),

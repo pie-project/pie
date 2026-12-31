@@ -187,6 +187,20 @@ impl Latch {
         faults.fault_lanes(lane..lane + 1, Some(instance), why);
     }
 
+    /// Faults lane `lane` (attached to `instance`) where one of its `ids` is
+    /// past its token table of `vocab` rows.
+    pub(crate) fn check_tokens(&self, lane: u32, instance: InstanceId, ids: &[u32], vocab: u32) {
+        if let Some(id) = ids.iter().find(|&&id| id >= vocab) {
+            self.fault_lane(
+                lane,
+                instance,
+                &format!(
+                    "instance {instance}: token {id} is out of range for a vocabulary of {vocab}"
+                ),
+            );
+        }
+    }
+
     /// Beam group `instance`'s common slot as the step's head step left it:
     /// told with its landing.
     pub(crate) fn beam_common(&self, instance: InstanceId, slot: u32) {
@@ -238,7 +252,7 @@ impl Latch {
                         drop(held);
                         outcome
                     }
-                    Some(why) => engine::StepOutcome::lost(self.lanes, why),
+                    Some(why) => engine::StepOutcome::lost(self.lanes, engine::LostBy::Device, why),
                 },
             );
         }
@@ -254,6 +268,46 @@ struct Flight {
     out_words: usize,
     puts: Vec<crate::guest::run::DeferredPut>,
     poison: Vec<Arc<AtomicBool>>,
+    /// The lanes later fires feed these cells to, off the device.
+    fed: Vec<FedLane>,
+}
+
+/// The cell a lane's tokens come from: its ring, its place there, and which
+/// of its ids are the lane's.
+pub struct FedCell {
+    ring: Arc<ChannelState>,
+    seq: u64,
+    span: std::ops::Range<usize>,
+}
+
+/// A lane whose tokens a cell holds, checked against its table of `vocab`
+/// rows where the cell is on the host: the device reads row 0 for an id
+/// past it.
+pub(crate) struct FedLane {
+    pub(crate) cell: FedCell,
+    pub(crate) vocab: u32,
+    pub(crate) lane: u32,
+    pub(crate) instance: InstanceId,
+    pub(crate) latch: Arc<Latch>,
+}
+
+impl FedLane {
+    /// Faults the lane where `cell` holds an id past its table for it.
+    fn check(&self, cell: &Value) {
+        let ids = ids_of(cell).unwrap_or_default();
+        let mine = ids.get(self.cell.span.clone()).unwrap_or_default();
+        self.latch
+            .check_tokens(self.lane, self.instance, mine, self.vocab);
+    }
+}
+
+/// A cell's token ids; `None` where it holds no index.
+fn ids_of(cell: &Value) -> Option<Vec<u32>> {
+    match cell {
+        Value::U32(ids) => Some(ids.clone()),
+        Value::I32(ids) => Some(ids.iter().map(|&id| id as u32).collect()),
+        _ => None,
+    }
 }
 
 /// A landed flight's outcome on its step: a fault lands on the lanes of
@@ -330,6 +384,7 @@ impl Flights {
                     out_words,
                     puts,
                     poison,
+                    fed: Vec::new(),
                 },
             );
             (id, std::mem::take(&mut book.dead))
@@ -401,6 +456,9 @@ impl Flights {
             for put in &flight.puts {
                 let value = crate::guest::run::cell_of(&all, flight.out_words, put.row, &put.slot)?;
                 put.ring.encode_sequence(put.seq, &value);
+                (flight.fed.iter())
+                    .filter(|fed| Arc::ptr_eq(&fed.cell.ring, &put.ring) && fed.cell.seq == put.seq)
+                    .for_each(|fed| fed.check(&value));
             }
             Ok(())
         });
@@ -420,10 +478,18 @@ impl Flights {
             }
         }
         book.dead.push(Arc::clone(&flight.out));
-        let Flight { puts, poison, .. } = flight;
+        let Flight {
+            puts, poison, fed, ..
+        } = flight;
         drop((puts, poison));
         drop(book);
         self.landed.notify_all();
+        for fed in fed {
+            if let Err(why) = &outcome {
+                fed.latch.fault_lane(fed.lane, fed.instance, why);
+            }
+            fed.latch.release(Ok(()));
+        }
         outcome.map_err(|why| format!("a guest pass faulted on the device: {why}"))
     }
 
@@ -452,6 +518,27 @@ impl Flights {
     /// Whether any flight is open.
     pub(crate) fn airborne(&self) -> bool {
         !self.lock().open.is_empty()
+    }
+
+    /// Checks `fed`'s ids as their cell lands, its step held until then: the
+    /// cell is on its way since before the step's fire, which reads the same
+    /// pass's output. One that landed is checked at once.
+    pub(crate) fn check_fed(&self, fed: FedLane) {
+        let mut book = self.lock();
+        let flight = book.open.values_mut().find(|flight| {
+            (flight.puts.iter())
+                .any(|put| Arc::ptr_eq(&put.ring, &fed.cell.ring) && put.seq == fed.cell.seq)
+        });
+        match flight {
+            Some(flight) => {
+                fed.latch.hold();
+                flight.fed.push(fed);
+            }
+            // (one that failed to land left no cell, and its instance's
+            // poison faults the lane)
+            None if fed.cell.ring.is_empty() => {}
+            None => fed.check(&fed.cell.ring.front()),
+        }
     }
 
     /// The in-flight cell `ring` will hold at `seq`, if one is coming.
@@ -492,6 +579,8 @@ pub enum Tokens {
     /// those reaches 8 GiB).
     Device {
         at: Vec<(u32, u32)>,
+        /// The same ids on their way to the host.
+        cell: FedCell,
     },
 }
 
@@ -500,7 +589,7 @@ impl Tokens {
     pub fn len(&self) -> usize {
         match self {
             Tokens::Host(ids) => ids.len(),
-            Tokens::Device { at } => at.len(),
+            Tokens::Device { at, .. } => at.len(),
         }
     }
 
@@ -917,6 +1006,43 @@ impl Plane {
         Ok(())
     }
 
+    /// Before a step reads its attached instances' rings outside a guest
+    /// pass (the cells its lanes' inputs and ports name): each cell another
+    /// program keeps on the device is put back in its ring, as before a pass
+    /// that reads it ([`Self::flush_sharers`]). An instance's own are there:
+    /// a channel its program binds to a port or an input is none it carries
+    /// (`guest::carried_channels`).
+    pub fn bring_home(
+        &mut self,
+        attached: &[InstanceId],
+        pool: Option<&crate::pjrt::Buffer>,
+    ) -> Result<(), Refusal> {
+        let mut read = std::collections::HashSet::new();
+        for seat in attached.iter().filter_map(|id| self.instances.get(id)) {
+            let package = &seat.plan.package;
+            let ports = (package.ports.iter()).filter(|port| !port.is_const);
+            for channel in (ports.map(|port| port.channel)).chain(package.inputs.iter().copied()) {
+                read.extend((seat.inst.channels.get(channel as usize)).map(Arc::as_ptr));
+            }
+        }
+        let holds = |held: &Instance| {
+            held.on_device
+                && (held.cells.iter())
+                    .any(|&(c, _)| read.contains(&Arc::as_ptr(&held.inst.channels[c as usize])))
+        };
+        if read.is_empty() || !self.instances.values().any(holds) {
+            return Ok(());
+        }
+        self.flights.wait_all();
+        for (id, held) in self.instances.iter_mut().filter(|(_, held)| holds(held)) {
+            cells_to_host(held, pool).map_err(|why| {
+                held.inst.poisoned = true;
+                Refusal::Program(format!("instance {id}'s cells back to its rings: {why}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Before instance `id` closes: its cells on the device of a registered
     /// channel (one that outlives it) back in the channel's ring.
     pub fn flush_for_close(
@@ -1191,6 +1317,11 @@ impl Plane {
             let at = u32::try_from(ring.head() % u64::from(capacity.max(1))).unwrap_or(0);
             let row = first + at * cell_rows;
             return Ok(Some(Tokens::Device {
+                cell: FedCell {
+                    ring: Arc::clone(ring),
+                    seq: ring.head(),
+                    span: span.clone(),
+                },
                 at: span
                     .map(|i| (row + i as u32 / 128, i as u32 % 128))
                     .collect(),
@@ -1202,16 +1333,13 @@ impl Plane {
                 "instance {instance}: the `embed_tokens` ring is empty at the fire"
             )));
         }
-        let ids: Vec<u32> = match ring.front() {
-            Value::U32(ids) => ids,
-            Value::I32(ids) => ids.into_iter().map(|id| id as u32).collect(),
-            other => {
-                return Err(Refusal::Program(format!(
-                    "instance {instance}: `embed_tokens` holds {:?}, not an index",
-                    other.dtype()
-                )));
-            }
-        };
+        let cell = ring.front();
+        let ids = ids_of(&cell).ok_or_else(|| {
+            Refusal::Program(format!(
+                "instance {instance}: `embed_tokens` holds {:?}, not an index",
+                cell.dtype()
+            ))
+        })?;
         let span = self.lane_span(seat, instance, "embed_tokens", ids.len(), rows, lane_at)?;
         Ok(Some(Tokens::Host(ids[span].to_vec())))
     }
@@ -1707,6 +1835,11 @@ impl Plane {
         self.flights.wait_all();
     }
 
+    /// Checks a lane's device-fed ids ([`Flights::check_fed`]).
+    pub(crate) fn check_fed(&self, fed: FedLane) {
+        self.flights.check_fed(fed);
+    }
+
     /// Whether a guest pass is still in flight.
     #[must_use]
     pub fn airborne(&self) -> bool {
@@ -2024,5 +2157,149 @@ impl Pending {
             return Ok(Vec::new());
         }
         crate::guest::run::compile_wanted(device, &self.plan.package, &self.wanted, self.pool_rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::channel::ChannelSeed;
+    use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+    use eta_ir::op::Op;
+    use eta_ir::types::{Dtype, Shape};
+
+    use super::*;
+
+    const CELL: ChannelId = ChannelId(900);
+    const OTHER: ChannelId = ChannelId(901);
+
+    /// One channel of a cell of two words, its program `inputs` naming it an
+    /// input, else a stage taking it and putting it back.
+    fn registered(plane: &mut Plane, input: bool) -> ProgramId {
+        let turned = StageProgram {
+            stage: Stage::Epilogue,
+            ops: vec![Op::ChanTake(0), Op::ChanPut { chan: 0, value: 0 }],
+        };
+        let container = TraceContainer {
+            names: Vec::new(),
+            channels: vec![ChannelDecl {
+                shape: Shape::vector(2),
+                dtype: ChanDType::Concrete(Dtype::U32),
+                capacity: 1,
+                host_role: HostRole::None,
+                seeded: true,
+            }],
+            ports: Vec::new(),
+            stages: if input { Vec::new() } else { vec![turned] },
+            externs: Vec::new(),
+            inputs: if input { vec![0] } else { Vec::new() },
+        };
+        let bound = eta_ir::validate::bind(container, vec![Vec::new()], Default::default())
+            .expect("the program binds");
+        let plan = eta_compiler::plan::compile_bound(&bound);
+        let registration = ProgramRegistration {
+            launch: eta_compiler::codegen::launch::build(&bound, &plan),
+            ..Default::default()
+        };
+        plane.register(&registration, None).expect("it registers")
+    }
+
+    /// An instance of `program` over `channel`, whose slots start at row 8.
+    fn bound(plane: &mut Plane, program: ProgramId, channel: ChannelId) -> InstanceId {
+        let binding = InstanceBinding {
+            program,
+            channels: vec![channel],
+            seeds: vec![ChannelSeed {
+                channel: 0,
+                bytes: [7u32, 100].map(u32::to_le_bytes).concat(),
+            }],
+            ..Default::default()
+        };
+        plane
+            .bind(&binding, &|_| Some(8), None)
+            .expect("it binds")
+            .id
+    }
+
+    /// A cell feeds two lanes, the second an id past the table: the device
+    /// embeds row 0 for it, so that lane faults, and the first commits.
+    #[test]
+    fn a_fed_id_past_the_table_faults_its_lane_alone() {
+        let mut plane = Plane::default();
+        let program = registered(&mut plane, true);
+        let instance = bound(&mut plane, program, CELL);
+        let ring = Arc::clone(&plane.instances[&instance].inst.channels[0]);
+        let told = Arc::new(std::sync::Mutex::new(None));
+        let heard = Arc::clone(&told);
+        let at = engine::StepDone {
+            frame: engine::FrameId(1),
+            step: 0,
+        };
+        let sink: engine::CompletionSink =
+            Arc::new(move |_, outcome| *heard.lock().expect("told") = Some(outcome));
+        let latch = Latch::new(at, 2, Some(sink));
+        // (the binding's seed: 7, then 100)
+        for lane in 0..2 {
+            plane.check_fed(FedLane {
+                cell: FedCell {
+                    ring: Arc::clone(&ring),
+                    seq: ring.head(),
+                    span: lane as usize..lane as usize + 1,
+                },
+                vocab: 100,
+                lane,
+                instance,
+                latch: Arc::clone(&latch),
+            });
+        }
+        latch.release(Ok(()));
+        let outcome = told.lock().expect("told").take().expect("the step landed");
+        let faulted: Vec<_> = (outcome.faulted.iter())
+            .map(|fault| (fault.lane, fault.reason.as_str()))
+            .collect();
+        let why = format!("instance {instance}: token 100 is out of range for a vocabulary of 100");
+        assert_eq!(faulted, [(1, why.as_str())]);
+    }
+
+    /// A sampler's latent fed to a lane's input: the program that carries the
+    /// cell keeps it on the device, and the input read the ring's, a step
+    /// old. Brought back first, it needs the pool (none here, as no device):
+    /// what is shown is whose cells are asked for, and when none are.
+    #[test]
+    fn an_input_s_cell_another_program_holds_on_the_device_is_brought_home() {
+        let mut plane = Plane::default();
+        for id in [CELL, OTHER] {
+            let registration = ChannelRegistration {
+                id,
+                shape: vec![2],
+                dtype: ChanDType::Concrete(Dtype::U32),
+                capacity: 1,
+                slots: vec![0],
+                ..Default::default()
+            };
+            plane.register_channel(&registration).expect("a channel");
+        }
+        let (carries, reads) = (registered(&mut plane, false), registered(&mut plane, true));
+        let [holder, apart] = [CELL, OTHER].map(|channel| bound(&mut plane, carries, channel));
+        let reader = bound(&mut plane, reads, CELL);
+        assert!(
+            !plane.instances[&holder].cells.is_empty(),
+            "it carries its cell"
+        );
+
+        // Held by its ring, the cell is read there.
+        plane.bring_home(&[reader], None).expect("the ring's own");
+        let cell = plane.feed_cell(reader, CELL).expect("a cell");
+        assert!(
+            matches!(&cell, Value::U32(v) if v[..] == [7, 100]),
+            "{cell:?}"
+        );
+        // One of another channel is none it reads.
+        plane.instances.get_mut(&apart).unwrap().on_device = true;
+        plane.bring_home(&[reader], None).expect("no cell it reads");
+        // Its channel's, held by another program, is asked back.
+        plane.instances.get_mut(&holder).unwrap().on_device = true;
+        let why = plane.bring_home(&[reader], None).unwrap_err().to_string();
+        assert!(why.contains(&format!("instance {holder}'s cells")), "{why}");
+        plane.bring_home(&[], None).expect("a step of no instance");
     }
 }

@@ -334,7 +334,7 @@ __device__ __forceinline__ void bar_wait(unsigned long long* bar, unsigned parit
 // A 2D box at (x = inner, y = outer) into shared memory, completing `bar`.
 __device__ __forceinline__ void tma_2d(void* dst, unsigned long long* bar, const TmaMap* map, int x, int y) {
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes"
+        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
         " [%0], [%1, {%3, %4}], [%2];\n" ::"r"(saddr(dst)),
         "l"(reinterpret_cast<unsigned long long>(map)), "r"(saddr(bar)), "r"(x), "r"(y)
         : "memory");

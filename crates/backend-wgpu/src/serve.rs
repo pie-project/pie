@@ -329,6 +329,31 @@ impl Serve for Api {
         pipelines.bound()
     }
 
+    fn shelf_room(device: &Context) -> backend_gpu::serve::ShelfRoom {
+        #[cfg(feature = "wgpu")]
+        {
+            let frame = device.core().pooled_scratch();
+            let threads = u32::try_from(crate::landing::guest_threads()).unwrap_or(u32::MAX);
+            let mirrors = if crate::device::pipelines::exact_guest(device.core().one_segment()) {
+                use crate::guest::session::Mirrors;
+                Mirrors::STATUS_BYTES + Mirrors::RECORD_BYTES
+            } else {
+                0
+            };
+            backend_gpu::serve::ShelfRoom {
+                fixed: frame * (1 + crate::device::ctx::GUEST_FRAMES as u64) + mirrors,
+                seat: frame,
+                row: crate::guest::widen::Widen::table_bytes(device, threads, 1),
+                rings: 0,
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = device;
+            backend_gpu::serve::ShelfRoom::default()
+        }
+    }
+
     fn shelf(
         device: &Context,
         pipelines: &Pipelines,
@@ -338,12 +363,14 @@ impl Serve for Api {
         guest: backend_gpu::serve::GuestRoom,
     ) -> Result<Shelf> {
         // A frame takes a scratch chunk from the ring: stocked for each frame
-        // in flight (an arm a readout seat) and the one a settle or a walk
-        // holds beside them, here at the load, before the pool is sized past
+        // in flight (an arm a readout seat), the one a settle or a walk holds
+        // beside them and the guests' own, here at the load, before the pool is sized past
         // them. A shell fires frames with or without a guest program. Its
         // uniforms are the device's, made with it.
         #[cfg(feature = "wgpu")]
-        device.core().stock_rings(readout.len() + 1);
+        device
+            .core()
+            .stock_rings(readout.len() + 1 + crate::device::ctx::GUEST_FRAMES);
         #[cfg(not(feature = "wgpu"))]
         let _ = (device, guest);
         let _ = pipelines;
@@ -470,7 +497,11 @@ impl Serve for Api {
         let hosted: Vec<(u64, u64, u64)> = layout
             .iter()
             .filter(|span| span.hosted && span.rows > 0)
-            .map(|span| (span.at, span.at, span.bytes()))
+            .map(|span| {
+                let from = span.at / 4 * 4;
+                let end = (span.at + span.bytes()).next_multiple_of(4);
+                (from, from, end - from)
+            })
             .collect();
         backend_gpu::backend::Frame::copy_regions(
             &mut frame,
@@ -509,15 +540,16 @@ impl Serve for Api {
                 layout: layout.to_vec(),
                 seat: shell.readout[arm].clone(),
                 mirror: shell.shelf.mirror[arm].clone(),
-                pixels: match (pixels.values > 0, shell.pixel_dtype(pixels.plane)) {
-                    (true, Some(dtype)) => Some((
-                        shell.pixel_out[arm].clone(),
-                        shell.pixel_output(pixels.plane).to_string(),
-                        dtype,
-                        pixels.spans.clone(),
-                    )),
-                    _ => None,
-                },
+                pixels: (pixels.iter())
+                    .filter_map(|written| {
+                        Some((
+                            shell.pixel_out[arm].clone(),
+                            shell.pixel_output(written.plane).to_string(),
+                            shell.pixel_dtype(written.plane)?,
+                            written.spans.clone(),
+                        ))
+                    })
+                    .collect(),
                 guests: prepared.guests.take(),
                 beam_tail,
                 fed,

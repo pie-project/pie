@@ -27,12 +27,20 @@ pub fn noise(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The boot of a test that reads no device rates (it fires kernels itself, or
+/// its load states its own profiles): the backend's default, which times
+/// nothing.
+pub fn bare_boot() -> DeviceBoot {
+    open(false);
+    DeviceBoot::default()
+}
+
 /// The boot every suite load takes: the backend's default with a profiles
 /// directory of this test process's own ([`profiles`]), so a load reads the
 /// device's measured `[rates]` (and keeps what it measures) instead of the
 /// checked-in profiles alone, which leave an unprofiled device (a phone's
-/// GPU) with no roofline rates, and reads nothing an earlier run, or `pie`'s
-/// own loads (`$PIE_HOME`), left there.
+/// GPU) with no roofline rates, and reads nothing an earlier run, or pie's
+/// own loads (`<cache_dir>`), left there.
 ///
 /// Every device a test opens is booted by this, so the calling test is
 /// counted among the tests holding a device until it ends ([`sole`]); it
@@ -40,10 +48,10 @@ pub fn noise(seed: u64, n: usize) -> Vec<f32> {
 pub fn device_boot() -> DeviceBoot {
     let profiles = profiles().to_path_buf();
     open(false);
-    DeviceBoot {
+    crate::backend::asked_of(DeviceBoot {
         profiles: Some(profiles),
         ..DeviceBoot::default()
-    }
+    })
 }
 
 /// `boot` for a load whose test fires the lanes and rows its budgets state
@@ -66,16 +74,35 @@ const MEASURED_UNDER: std::time::Duration = std::time::Duration::from_secs(2);
 /// The profiles directory of this test process, fresh: what a load reads
 /// from it is what this process measured, never what an earlier run left
 /// (its kernel curves and picks, its rates), so a run answers as a clean
-/// one does. The device's rates are measured into it once, as the first
-/// test opens a device and before any other test opens one (every one waits
-/// here), so the rates step times the device alone: a load's rates step
-/// timed beside other tests' fires drops points past its bound and misses
-/// keys. Each model's kernel curves are measured at its first load, and
-/// kept for the process's later loads. Under the target's temp directory, a
-/// directory a process; those of processes no longer running are removed
-/// (where `/proc` says which run).
+/// one does. The device's rates are measured into it once, as the first test
+/// asks for them, with the process's devices held alone: a rates step timed
+/// beside other tests' fires drops points past its bound and misses keys.
+/// Each model's kernel curves are measured at its first load, and kept for
+/// the process's later loads. Under the target's temp directory, a directory
+/// a process; those of processes no longer running are removed (where `/proc`
+/// says which run).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lock guards no state, so a holder that panicked left none half-written"
+)]
 pub fn profiles() -> &'static std::path::Path {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get() {
+        return dir;
+    }
+    // Held before the step's turn is taken: a test alone on the device
+    // ([`sole`]) takes that turn while another waits here.
+    let _alone = OPENED.with(|opened| match opened.borrow().as_ref() {
+        Some(Opened::Sole(_)) => None,
+        Some(Opened::Shared(_)) => {
+            panic!("a test takes a load's boot before it opens a device or takes its share")
+        }
+        None => Some(
+            DEVICES
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+    });
     DIR.get_or_init(|| {
         // A suite built on another machine (a phone's) has no such path:
         // `PIE_SUITE_TMPDIR` states one.
@@ -256,7 +283,7 @@ fn take(alone: bool, free: impl Fn(&Holders) -> bool) {
 fn share_bytes() -> Option<u64> {
     static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let read = Context::bind(&device_boot(), engine::Allowance::WHOLE)
+        let read = Context::bind(&bare_boot(), engine::Allowance::WHOLE)
             .ok()
             .map(|device| backend_gpu::backend::Context::capacity(&device) / SHARES);
         match (read, ALLOWANCE.budget) {
@@ -313,12 +340,26 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn open() -> Option<Gpu> {
-        let device = bound(&device_boot())?;
+        Gpu::booted(&bare_boot())
+    }
+
+    /// The device `boot` binds, as [`bound`] answers it.
+    pub fn booted(boot: &DeviceBoot) -> Option<Gpu> {
+        let device = bound(boot)?;
         Some(Gpu {
             device,
             handles: Handles::new(),
             pipelines: Pipelines::new(),
             held: Vec::new(),
+        })
+    }
+
+    /// A device that gives a workgroup `bytes` of memory; `None` where the
+    /// test skips.
+    pub fn giving(bytes: u32) -> Option<Gpu> {
+        Gpu::booted(&DeviceBoot {
+            max_workgroup_bytes: Some(bytes),
+            ..bare_boot()
         })
     }
 
@@ -330,6 +371,11 @@ impl Gpu {
     /// Whether the device has cooperative matrices.
     pub fn coopmat(&self) -> bool {
         crate::backend::coopmat(&self.device)
+    }
+
+    /// Whether it multiplies cooperative matrices of bf16.
+    pub fn coopmat_bf16(&self) -> bool {
+        crate::backend::coopmat_bf16(&self.device)
     }
 
     /// `values` as bf16 rows; returns the buffer's handle and the values the
@@ -451,6 +497,23 @@ impl Gpu {
         self.fires(f).expect("the kernel fires");
     }
 
+    /// [`Gpu::run`] of kernels over windows of values, bound first as a load's
+    /// bind walk binds them where the backend has one: what a window past a
+    /// value's first byte binds through is built there, never in a fire.
+    pub fn run_windowed(
+        &self,
+        f: impl Fn(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>,
+    ) {
+        use backend_gpu::serve::Serve;
+        if <crate::backend::Api as Serve>::BINDS_AT_LOAD {
+            let frame =
+                <crate::backend::Api as Serve>::bind_frame(&self.device).expect("a bind frame");
+            let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
+            f(&sink).expect("the kernel binds");
+        }
+        self.run(f);
+    }
+
     /// [`Gpu::run`], a kernel's refusal answered in place of a panic.
     pub fn fires(
         &self,
@@ -486,6 +549,15 @@ impl Gpu {
         let at = binding.offset();
         drop(binding);
         buffer.write(at, &bytes).expect("written");
+    }
+
+    /// A handle that names `weight`, as a weight the host streams has one.
+    pub fn named(&mut self, weight: &str) -> u32 {
+        let buf =
+            Buffer::zeroed(&self.device, 256, backend_gpu::books::owners::TEST).expect("a buffer");
+        let handle = (self.handles.name(&buf, 0, 256, weight)).expect("named");
+        self.held.push(buf);
+        handle
     }
 
     /// `n` raw 32-bit words.
@@ -618,12 +690,6 @@ pub fn tiers() -> &'static [backend_gpu::kernels_slang::Tier] {
     }
 }
 
-/// Whether an output of `columns` lands: on WGSL every output pair is one
-/// bf16 word, so an odd count does not.
-pub fn lands(columns: usize) -> bool {
-    crate::backend::SPIRV || columns.is_multiple_of(2)
-}
-
 pub fn close(got: &[f32], want: &[f64], what: &str) {
     let mut worst = 0.0f64;
     for (g, w) in got.iter().zip(want) {
@@ -641,6 +707,113 @@ pub fn close(got: &[f32], want: &[f64], what: &str) {
         worst = worst.max(err / tol);
     }
     eprintln!("{what}: worst {worst:.3} of tolerance");
+}
+
+/// The bf16 value nearest `v`, ties to even: an exact answer rounded once.
+pub fn nearest(v: f64) -> f64 {
+    let wide = |h: u16| f64::from(widen(h));
+    let near = bf16(v as f32);
+    // (by way of an f32 it may have rounded twice, one step off)
+    [near.wrapping_sub(1), near.wrapping_add(1)]
+        .into_iter()
+        .filter(|&h| (wide(h) - v).abs() < (wide(near) - v).abs())
+        .map(wide)
+        .next()
+        .unwrap_or(wide(near))
+}
+
+/// An answer's error over its row's rms: its rms and largest, its mean, its
+/// mean by the answer's sign (below zero where answers fall short, as a
+/// truncation's do), and the share of values one rounding of the exact answer
+/// gives too.
+#[derive(Clone, Copy, Debug)]
+pub struct Apart {
+    pub rms: f64,
+    pub worst: f64,
+    pub mean: f64,
+    pub outward: f64,
+    pub alike: f64,
+}
+
+impl std::fmt::Display for Apart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rms {:.3e} worst {:.3e} mean {:+.2e} outward {:+.2e} alike {:.2}%",
+            self.rms,
+            self.worst,
+            self.mean,
+            self.outward,
+            100.0 * self.alike
+        )
+    }
+}
+
+/// `got` against the exact `want`, rows of `width` values.
+pub fn apart(got: impl IntoIterator<Item = f64>, want: &[f64], width: usize) -> Apart {
+    let mut got = got.into_iter();
+    let mut all = Apart {
+        rms: 0.0,
+        worst: 0.0,
+        mean: 0.0,
+        outward: 0.0,
+        alike: 0.0,
+    };
+    for row in want.chunks(width) {
+        let size = (row.iter().map(|v| v * v).sum::<f64>() / row.len() as f64).sqrt();
+        for &v in row {
+            let g = got.next().expect("a value an answer");
+            assert!(g.is_finite(), "{g} for {v}");
+            if size == 0.0 {
+                assert_eq!(g, 0.0, "an empty row");
+            }
+            let off = (g - v) / size.max(f64::MIN_POSITIVE);
+            all.rms += off * off;
+            all.worst = all.worst.max(off.abs());
+            all.mean += off;
+            all.outward += off * v.signum();
+            all.alike += f64::from(u8::from(g == nearest(v)));
+        }
+    }
+    let count = want.len() as f64;
+    Apart {
+        rms: (all.rms / count).sqrt(),
+        worst: all.worst,
+        mean: all.mean / count,
+        outward: all.outward / count,
+        alike: all.alike / count,
+    }
+}
+
+/// Holds `got` to one rounding of the exact `want`: its rms error to `most`
+/// times that rounding's, and its two means to `lean` of that rms past the
+/// rounding's own. Says the figures of both.
+pub fn held_to_one_rounding(
+    what: &str,
+    got: &[f32],
+    want: &[f64],
+    width: usize,
+    [most, lean]: [f64; 2],
+) {
+    let once = apart(want.iter().map(|&v| nearest(v)), want, width);
+    let own = apart(got.iter().map(|&v| f64::from(v)), want, width);
+    eprintln!("{what}: {own}; one rounding: {once}");
+    assert!(
+        own.rms <= most * once.rms,
+        "{what}: an rms error of {:.3} times one rounding's; the bound is {most}",
+        own.rms / once.rms
+    );
+    for (mean, own, once_own) in [
+        ("signed", own.mean, once.mean),
+        ("outward", own.outward, once.outward),
+    ] {
+        let off = (own - once_own) / once.rms;
+        assert!(
+            off.abs() <= lean,
+            "{what}: the {mean} mean is {off:+.3} of one rounding's rms off its own; the bound \
+             is {lean}"
+        );
+    }
 }
 
 /// A landed output: its buffer, its element count, and whether it is f32.

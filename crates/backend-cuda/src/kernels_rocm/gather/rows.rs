@@ -30,8 +30,13 @@ fn route_rows(rows: u32, width: u32) -> Launch {
     )
 }
 
-fn vectorisable(hidden: u32, table: u64, y: u64) -> bool {
-    hidden.is_multiple_of(VEC_WIDTH) && aligned16(table) && aligned16(y)
+/// The elements of `dtype` a gather moves at once: 16 bytes.
+fn vec_width(dtype: Dtype) -> u32 {
+    128 / dtype.bits() as u32
+}
+
+fn vectorisable(hidden: u32, dtype: Dtype, table: u64, y: u64) -> bool {
+    hidden.is_multiple_of(vec_width(dtype)) && aligned16(table) && aligned16(y)
 }
 
 /// [`embed`] over a table whose row blocks lie where `rows_at` says (the
@@ -47,7 +52,7 @@ pub fn embed_tabled(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     let fan = ids.width.max(1);
@@ -66,19 +71,19 @@ pub fn embed_tabled(
 
     // A located block starts on a slot or a host page, both 16-byte aligned,
     // so only the contiguous table's own start is checked.
-    let vec = vectorisable(y.width, table.ptr, y.ptr);
-    let per_row = if vec { y.width / VEC_WIDTH } else { y.width };
+    let vec = vectorisable(y.width, table.dtype, table.ptr, y.ptr);
+    let per_row = if vec {
+        y.width / vec_width(table.dtype)
+    } else {
+        y.width
+    };
     let total = u64::from(y.rows) * u64::from(per_row);
     let blocks = u32::try_from(total.div_ceil(u64::from(BLOCK)))
         .map_err(|_| refuse(OP, format!("{total} gather lanes do not fit a 32-bit grid")))?;
-    let instantiation = if vec {
-        "::pie::layout::embed<::pie::true_type::value>"
-    } else {
-        "::pie::layout::embed<::pie::false_type::value>"
-    };
+    let instantiation = format!("::pie::layout::embed<::pie::{vec}_type::value, {t}>");
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, instantiation)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(FILE, &instantiation)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             ids.arg(),
             table.arg(),
@@ -120,7 +125,7 @@ pub fn embed_vocab_shard(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed_vocab_shard";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     debug_assert_eq!(ids.rows, y.rows, "the ids handed over are the rows landed");
     let local = nonzero(OP, "this rank's band of the embedding table", table.rows)?;
@@ -129,8 +134,11 @@ pub fn embed_vocab_shard(
     let rank = comm_rank(ctx, OP)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::layout::embed_vocab_shard"))
-            .apply(Launch::grid([rows, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::layout::embed_vocab_shard<{t}>"),
+        ))
+        .apply(Launch::grid([rows, 1, 1], [BLOCK, 1, 1])),
         &[
             ids.arg(),
             table.arg(),
@@ -527,7 +535,7 @@ fn move_rows(
     wide: Tensor,
     tight: Tensor,
     index: Tensor,
-    args: [Tensor; 3],
+    live: Option<u32>,
 ) -> Result<(), Error> {
     if index.dtype != Dtype::I32 {
         return Err(refuse(
@@ -558,35 +566,39 @@ fn move_rows(
     let bytes = row_bytes(op, tight)?;
     let (unit, width) = unit(bytes, wide.ptr, tight.ptr);
     let per_row = u32::try_from(bytes / width).unwrap_or(u32::MAX);
+    // (a gather's, over the live rows alone, or a scatter's)
+    let (from, to) = match live {
+        Some(_) => (wide, tight),
+        None => (tight, wide),
+    };
+    let mut args = vec![
+        from.arg(),
+        to.arg(),
+        index.arg(),
+        stated(op, per_row)?.arg(),
+    ];
+    if let Some(fan) = live {
+        args.extend([stated(op, fan)?.arg(), ctx.stage()]);
+    }
     ctx.fire(
         op,
         Fire::at(kernel(FILE, &format!("::pie::layout::{entry}<{unit}>")))
             .apply(route_rows(rows, per_row)),
-        &[
-            args[0].arg(),
-            args[1].arg(),
-            args[2].arg(),
-            stated(op, per_row)?.arg(),
-        ],
+        &args,
     )
 }
 
+/// `tight[n] = wide[index[n]]` over the live rows of the window `ctx` stages,
+/// `fan` rows of `tight` a row of it: past them nothing wrote `index`.
 pub fn gather_rows(
     ctx: &Ctx,
     wide: Tensor,
     index: Tensor,
+    fan: u32,
     tight: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.rows";
-    move_rows(
-        ctx,
-        OP,
-        "gather_rows",
-        wide,
-        *tight,
-        index,
-        [wide, *tight, index],
-    )
+    move_rows(ctx, OP, "gather_rows", wide, *tight, index, Some(fan))
 }
 
 pub fn scatter_rows(
@@ -596,15 +608,7 @@ pub fn scatter_rows(
     wide: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.scatter_rows";
-    move_rows(
-        ctx,
-        OP,
-        "scatter_rows",
-        *wide,
-        tight,
-        index,
-        [tight, *wide, index],
-    )
+    move_rows(ctx, OP, "scatter_rows", *wide, tight, index, None)
 }
 
 fn permute_rows(

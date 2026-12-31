@@ -22,8 +22,7 @@ use poem::{Dtype, ForwardHybrid, Input, Platform, RaggedMask, StateRows, Weight,
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::{InputAxis, Turn};
 
-/// Three lanes, 15 rows: one fire of the narrowest rung (16), which a load
-/// that weighs no rates fires at.
+/// Three lanes, 15 rows: one fire.
 const ROWS: [usize; 3] = [3, 5, 7];
 const HEAD: u32 = 64;
 const SM_SCALE: f32 = 0.125;

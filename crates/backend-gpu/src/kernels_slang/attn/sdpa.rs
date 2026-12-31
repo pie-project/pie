@@ -8,17 +8,34 @@
 #![allow(clippy::too_many_arguments)]
 
 use dtype::Dtype;
+use poem_ir::Blocks;
 
 use crate::kernels_slang::encode::{
     Arg, ArgValue, Ctx, Fire, Grid, Target, Tier, instantiated, nonzero, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::{KvPool, Tensor};
 
 const SDPA: &str = "attn/sdpa.slang";
 
-/// The head widths the kernels are instantiated at.
+/// The widest head a kernel that is told its width takes (`_d_any`), at any
+/// even width.
+const ANY_WIDTH: u32 = 256;
+
+/// The head widths the kernels are instantiated at; any other runs the
+/// kernels told theirs.
 const WIDTHS: [u32; 4] = [64, 128, 256, 512];
+
+/// The head widths a tile whose rows state their keys is instantiated at; at
+/// 32 with 16 lanes a row alone (a lane holds a pair of dims).
+const SPAN_WIDTHS: [u32; 5] = [32, 64, 128, 256, 512];
+
+/// The head widths a tile that takes its heads' sinks is instantiated at.
+const SINK_WIDTHS: [u32; 1] = [512];
+
+/// The head widths a biased walk is instantiated at.
+const BIASED_WIDTHS: [u32; 2] = [64, 128];
 
 /// The workgroup width the split fold is built at.
 const FOLD_GROUP: u32 = 256;
@@ -28,8 +45,8 @@ const FOLD_GROUP: u32 = 256;
 pub struct Tactic {
     /// The device's tier. At `Tier::Subgroup` decode reduces with subgroup
     /// operations on SPIR-V (WGSL's decode is the baseline's), and the
-    /// 16-lane prefill tile folds its rows by shuffles (subgroups of at
-    /// least 16 lanes); the 32-lane tiles run at the baseline.
+    /// 16-lane prefill tile folds its rows by shuffles where `tile_lanes` is
+    /// 16 too; the 32-lane tiles run at the baseline.
     pub tier: Tier,
     /// The device's subgroups run narrower than 32 lanes.
     pub narrow: bool,
@@ -38,7 +55,8 @@ pub struct Tactic {
     /// Query rows a prefill workgroup holds: 32, 16 or 8 at 32 lanes a row.
     pub tile_rows: u32,
     /// Lanes a prefill row walks with: 32, or 16 (16 rows a workgroup,
-    /// whatever `tile_rows` says).
+    /// whatever `tile_rows` says). 16 at `Tier::Subgroup` says a subgroup
+    /// holds at least 16 lanes.
     pub tile_lanes: u32,
     /// Decode workgroups the device wants in flight: a decode with fewer
     /// (heads x rows) splits its rows' keys to reach them.
@@ -62,23 +80,24 @@ pub struct Split {
 /// The per-token tables a fire's attention reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tables {
-    pub positions: Tensor,
-    pub request_of_token: Tensor,
-    /// The fire's mask plane, a byte a column, whole: each masked row's
-    /// columns lie where its entry says, so no row of a window cuts it.
-    pub mask: Tensor,
-    /// Two u32 a row: the key its columns start at (its lane's committed
+    /// [`ROW_WORDS`] u32 a row, one binding: its position, its request, then
+    /// its mask's entry: the key its columns start at (its lane's committed
     /// boundary; [`MASK_NONE`], past every key, where the row states no
-    /// mask), then the byte its columns start at in the plane. Every key
+    /// mask) and the byte its columns start at in the plane. Every key
     /// below the boundary is read under the model's own bounds and no mask
     /// byte; a row stating none reads no plane. The masks are data: a fire
     /// of masked and unmasked rows runs the kernels a fire of either runs.
-    pub mask_words: Tensor,
+    /// ([`window_sink`]'s: each row's last key alone, an i32.)
+    pub row_table: Tensor,
+    /// The fire's mask plane, a byte a column, whole: each masked row's
+    /// columns lie where its entry says, so no row of a window cuts it.
+    /// ([`window_sink`]'s, which reads no mask: each row's request, an i32.)
+    pub mask: Tensor,
     /// The row of the tables, the queries and the output the window's first
     /// row is: they are bound whole, the same views whatever window a fire
     /// cuts, and the kernels add it to each row they index.
     pub row0: u32,
-    /// The row of the tables (positions, owners, mask words) the window's
+    /// The row of the rows' table the window's
     /// first row is: `row0`, but for a query of the fire's readouts, whose
     /// rows are not the window's tokens and whose tables are still the
     /// fire's whole.
@@ -86,6 +105,84 @@ pub struct Tables {
     /// The window's rows, which the kernels launch over.
     pub rows: u32,
 }
+
+/// The keys a prefill's rows read, inside their window and mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Each row's own and those before it.
+    Causal,
+    /// Keys `[first, end)` of row `r` of the tables, two i32 a row, and at
+    /// most `ahead` past the row's own where stated.
+    Span { rows: Tensor, ahead: Option<u32> },
+    /// Keys from the first row `r` of the tables states (from the window's
+    /// first where none), to its last (below 0, or none stated: the row's
+    /// own), an i32 a row each.
+    Bounds {
+        first: Option<Tensor>,
+        last: Option<Tensor>,
+    },
+}
+
+/// The width suffix of the kernels `head_dim`-wide heads run, of those
+/// instantiated at `widths`.
+fn width_kind(widths: &[u32], head_dim: u32) -> String {
+    if widths.contains(&head_dim) {
+        head_dim.to_string()
+    } else {
+        "any".to_string()
+    }
+}
+
+/// A learned bias on each row's scores by its keys' distance behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bias {
+    /// `extent` f32 a head a row, in the queries' rows.
+    pub rows: Tensor,
+    /// The distances the bias covers; a key past them takes none.
+    pub extent: u32,
+    /// Past this many keys a row's biased scores grow by `log_alpha` times
+    /// the log of how far past; 0 for never.
+    pub log_floor: u32,
+    pub log_alpha: f32,
+}
+
+impl Bias {
+    fn plane(&self, op: &'static str, shape: &Shape) -> Result<ArgValue, Error> {
+        if shape.told.is_some() {
+            return Err(refuse(
+                op,
+                format!("a biased walk runs at head widths {BIASED_WIDTHS:?} alone"),
+            ));
+        }
+        let end = u64::from(shape.row0) + u64::from(shape.rows);
+        let width = u64::from(shape.q_heads) * u64::from(self.extent);
+        if self.rows.dtype != Dtype::F32
+            || u64::from(self.rows.width) != width
+            || end > u64::from(self.rows.rows)
+        {
+            return Err(refuse(
+                op,
+                format!(
+                    "the relative bias is {} x {} {:?}, and it holds {} f32 a head a row \
+                     ({end} x {width})",
+                    self.rows.rows, self.rows.width, self.rows.dtype, self.extent
+                ),
+            ));
+        }
+        Ok(self.rows.arg())
+    }
+
+    fn params(&self, op: &'static str) -> Result<[ArgValue; 3], Error> {
+        Ok([
+            stated(op, nonzero(op, "the relative bias's extent", self.extent)?)?.arg(),
+            (self.log_floor as f32).arg(),
+            self.log_alpha.arg(),
+        ])
+    }
+}
+
+/// The words a row of [`Tables::row_table`] takes.
+pub const ROW_WORDS: u32 = 4;
 
 /// A row's boundary stating no mask: past every key (`sdpa.slang`'s
 /// `MASK_NONE`).
@@ -96,10 +193,8 @@ impl Tables {
     /// where a kernel would read them as something else.
     pub fn plan(op: &'static str, tables: Tables) -> Result<Tables, Error> {
         let stated = [
-            ("position table", tables.positions, Dtype::I32),
-            ("owning-request table", tables.request_of_token, Dtype::I32),
+            ("rows' table", tables.row_table, Dtype::U32),
             ("mask planes", tables.mask, Dtype::U8),
-            ("mask words", tables.mask_words, Dtype::U32),
         ];
         for (what, t, want) in stated {
             if t.dtype != want {
@@ -112,33 +207,23 @@ impl Tables {
                 ));
             }
         }
-        if tables.mask_words.width != 2 {
+        if tables.row_table.width != ROW_WORDS {
             return Err(refuse(
                 op,
                 format!(
-                    "the fire's mask words are {} a row, and a row's entry is two: its \
-                     boundary and its offset",
-                    tables.mask_words.width
+                    "the fire's rows' table is {} words a row, and a row's are {ROW_WORDS}: its \
+                     position, its request, its mask's boundary and offset",
+                    tables.row_table.width
                 ),
             ));
         }
         let end = u64::from(tables.table0) + u64::from(tables.rows);
-        if end > u64::from(tables.positions.rows) || end > u64::from(tables.mask_words.rows) {
+        if end > u64::from(tables.row_table.rows) {
             return Err(refuse(
                 op,
                 format!(
-                    "the window's rows {}..{end} pass the fire tables' {} positions and {}                      mask entries",
-                    tables.table0, tables.positions.rows, tables.mask_words.rows
-                ),
-            ));
-        }
-        if tables.positions.rows != tables.request_of_token.rows {
-            return Err(refuse(
-                op,
-                format!(
-                    "the fire tables disagree: {} positions beside {} owning requests, and \
-                     both are one entry per token",
-                    tables.positions.rows, tables.request_of_token.rows
+                    "the window's rows {}..{end} pass the fire's table of {} rows",
+                    tables.table0, tables.row_table.rows
                 ),
             ));
         }
@@ -153,6 +238,8 @@ struct Shape {
     row0: u32,
     table0: u32,
     window: i32,
+    /// The width its kernel is told, where it is instantiated at none.
+    told: Option<i32>,
 }
 
 fn shape(
@@ -161,15 +248,20 @@ fn shape(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    widths: &[u32],
     head_dim: u32,
 ) -> Result<Shape, Error> {
     if q.dtype != Dtype::Bf16 {
         return Err(Error::DtypeUnsupported { op, dtype: q.dtype });
     }
-    if !WIDTHS.contains(&head_dim) {
+    let told = !widths.contains(&head_dim);
+    if told && (head_dim == 0 || head_dim > ANY_WIDTH || !head_dim.is_multiple_of(2)) {
         return Err(refuse(
             op,
-            format!("no sdpa kernel is instantiated at head width {head_dim}"),
+            format!(
+                "no sdpa kernel runs at head width {head_dim}: one takes {widths:?}, or any \
+                 even width up to {ANY_WIDTH}"
+            ),
         ));
     }
     if pool.page_size <= 0 {
@@ -221,8 +313,13 @@ fn shape(
         row0: tables.row0,
         table0: tables.table0,
         window,
+        told: told.then(|| stated(op, head_dim)).transpose()?,
     })
 }
+
+/// The buffers every form binds first ([`args`]): the queries, the output
+/// and the fire's tables.
+const TABLES: usize = 6;
 
 /// The buffers, then `extra` (bound after the tables), then the scalars
 /// every form reads.
@@ -260,12 +357,10 @@ fn args(
     let mut args = vec![
         q.arg(),
         o.arg_mut(),
-        tables.positions.arg(),
-        tables.request_of_token.arg(),
+        tables.row_table.arg(),
         pool.page_indices.arg(),
         pool.page_indptr.arg(),
         tables.mask.arg(),
-        tables.mask_words.arg(),
     ];
     args.extend_from_slice(extra);
     if let Some(ring) = &pool.ring {
@@ -286,6 +381,7 @@ fn args(
         shape.row0.arg(),
         shape.table0.arg(),
     ]);
+    args.extend(shape.told.map(|width| width.arg()));
     Ok(args)
 }
 
@@ -335,6 +431,11 @@ fn lse_plane(op: &'static str, lse: Tensor, shape: &Shape) -> Result<ArgValue, E
         ));
     }
     Ok(lse.arg_mut())
+}
+
+/// `_rel` where a bias joins the scores.
+fn bias_kind(bias: Option<Bias>) -> &'static str {
+    if bias.is_some() { "_rel" } else { "" }
 }
 
 /// The kind a decode's walk of a row's keys is instantiated under: whole or
@@ -393,13 +494,14 @@ fn decode_entry(
     };
     let subgroup = tactic.tier == Tier::Subgroup && target == Target::Spirv;
     let name = format!(
-        "attn_sdpa_{kind}{}{}_bf16_d_{head_dim}",
+        "attn_sdpa_{kind}{}{}_bf16_d_{}",
         if threads < 256 { "_t128" } else { "" },
         if subgroup && tactic.narrow {
             "_lanes_8"
         } else {
             ""
         },
+        width_kind(&WIDTHS, head_dim),
     );
     let tier = if subgroup {
         Tier::Subgroup
@@ -414,7 +516,8 @@ fn decode_entry(
 /// Each query row (one a token) attends its request's cached keys, causal,
 /// one workgroup a (head, row); with `lse`, the row's base-2 LSE lands too.
 /// With `split`, rows too few to fill the device split their keys into
-/// ranges, each landing a partial the fold then weighs by its LSE.
+/// ranges, each landing a partial the fold then weighs by its LSE. A biased
+/// row walks its keys whole.
 pub fn decode(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -422,6 +525,7 @@ pub fn decode(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    bias: Option<Bias>,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -429,8 +533,14 @@ pub fn decode(
     split: Option<Split>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.decode";
-    let shape = shape(OP, q, tables, pool, window, head_dim)?;
-    if let Some(names) = ctx.naming() {
+    let widths: &[u32] = if bias.is_some() {
+        &BIASED_WIDTHS
+    } else {
+        &WIDTHS
+    };
+    let shape = shape(OP, q, tables, pool, window, widths, head_dim)?;
+    let split = split.filter(|_| bias.is_none());
+    if let Some(names) = ctx.naming().filter(|_| bias.is_none()) {
         // The rows and the keys a fire holds say whether it splits: where
         // the planes are there to split into, either walk, then the fold.
         let [whole, ranges] = decode_kernels(
@@ -440,11 +550,13 @@ pub fn decode(
             lse.is_some(),
             pool.ring.is_some(),
         )?;
-        if split.is_none() {
-            return names.either(&[whole]);
-        }
-        names.either(&[whole, ranges])?;
-        return names.either(&[fold_kernel(lse.is_some())]);
+        let planes = &args(OP, q, pool, tables, &shape, sm_scale, o, &[])?[..TABLES];
+        let Some(split) = split else {
+            return names.either(&[whole], planes);
+        };
+        names.either(&[whole, ranges], planes)?;
+        let partials = [split.part_out.arg(), split.part_lse.arg(), o.arg_mut()];
+        return names.either(&[fold_kernel(lse.is_some())], &partials);
     }
     if let Some(planes) = split {
         let ceiling = split_ceiling(&planes, &shape, head_dim);
@@ -463,14 +575,25 @@ pub fn decode(
     if let Some(lse) = lse {
         extra.push(lse_plane(OP, lse, &shape)?);
     }
+    if let Some(bias) = bias {
+        extra.push(bias.plane(OP, &shape)?);
+    }
     let fire = decode_entry(
         ctx.target(),
         OP,
         tactic,
-        &format!("{}{}", walk_kind(false, lse.is_some()), ring_kind(pool)),
+        &format!(
+            "decode{}{}{}",
+            bias_kind(bias),
+            if lse.is_some() { "_lse" } else { "" },
+            ring_kind(pool)
+        ),
         head_dim,
     )?;
     let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &extra)?;
+    if let Some(bias) = bias {
+        args.extend(bias.params(OP)?);
+    }
     args.extend(ring_params(OP, pool)?);
     ctx.fire(fire.groups([shape.q_heads, shape.rows, 1]), &args)
 }
@@ -574,7 +697,8 @@ fn fold_kernel(lse: bool) -> Fire {
 
 /// Each query row attends the key blocks `selection` names (block ids
 /// `ratio` keys wide, `selection.width` a row, a negative id or one past the
-/// row's whole blocks skipped) and then its open block, causal.
+/// row's whole blocks skipped) and then its open block, causal; `per_head`,
+/// each kv head its own run of them, the open block among them.
 pub fn selected(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -583,7 +707,7 @@ pub fn selected(
     pool: &KvPool,
     head_dim: u32,
     sm_scale: f32,
-    ratio: u32,
+    blocks: Blocks,
     selection: Tensor,
     o: Tensor,
 ) -> Result<(), Error> {
@@ -594,7 +718,7 @@ pub fn selected(
             "a selection reads keys by score, and a ring is a window's".to_string(),
         ));
     }
-    let shape = shape(OP, q, tables, pool, None, head_dim)?;
+    let shape = shape(OP, q, tables, pool, None, &WIDTHS, head_dim)?;
     if selection.dtype != Dtype::I32 {
         return Err(refuse(
             OP,
@@ -604,8 +728,18 @@ pub fn selected(
             ),
         ));
     }
-    let ratio = nonzero(OP, "the block width this reader expands", ratio)?;
-    let top_k = nonzero(OP, "the selection budget", selection.width)?;
+    let ratio = nonzero(OP, "the block width this reader expands", blocks.ratio)?;
+    let runs = if blocks.per_head { shape.kv_heads } else { 1 };
+    if !selection.width.is_multiple_of(runs) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {}-wide selection is no whole run for each of {runs} kv heads",
+                selection.width
+            ),
+        ));
+    }
+    let top_k = nonzero(OP, "the selection budget", selection.width / runs)?;
     if u64::from(selection.rows) < u64::from(shape.row0) + u64::from(shape.rows) {
         return Err(refuse(
             OP,
@@ -619,12 +753,17 @@ pub fn selected(
     }
     let fire = decode_entry(ctx.target(), OP, tactic, "selected", head_dim)?;
     let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &[selection.arg()])?;
-    args.extend([stated(OP, top_k)?.arg(), stated(OP, ratio)?.arg()]);
+    args.extend([
+        stated(OP, top_k)?.arg(),
+        stated(OP, ratio)?.arg(),
+        i32::from(blocks.per_head).arg(),
+    ]);
     ctx.fire(fire.groups([shape.q_heads, shape.rows, 1]), &args)
 }
 
 /// Query rows tiled `tactic.tile_rows` a workgroup of one head, each attending
-/// its request's cached keys, causal; with `lse`, each row's base-2 LSE.
+/// its request's cached keys as far as `reach` says; with `lse` (of causal
+/// rows), each row's base-2 LSE.
 pub fn prefill(
     ctx: &Ctx<'_>,
     tactic: Tactic,
@@ -632,14 +771,182 @@ pub fn prefill(
     tables: &Tables,
     pool: &KvPool,
     window: Option<u32>,
+    reach: Reach,
+    bias: Option<Bias>,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
 ) -> Result<(), Error> {
-    const OP: &str = "attn.prefill";
-    let shape = shape(OP, q, tables, pool, window, head_dim)?;
+    tiled(
+        ctx,
+        "attn.prefill",
+        tactic,
+        q,
+        tables,
+        pool,
+        window,
+        reach,
+        bias,
+        None,
+        head_dim,
+        sm_scale,
+        o,
+        lse,
+    )
+}
+
+/// Query rows each attending the `window` keys of its request that end at
+/// its entry of `ends` (its own key's, or a drafted block's last), a learned
+/// sink a head in the softmax's denominator, under no mask. `span` is the
+/// window's rows of the planes and tables, bound whole.
+pub fn window_sink(
+    ctx: &Ctx<'_>,
+    tactic: Tactic,
+    q: Tensor,
+    ends: Tensor,
+    request_of_token: Tensor,
+    pool: &KvPool,
+    sinks: Tensor,
+    window: u32,
+    head_dim: u32,
+    sm_scale: f32,
+    o: Tensor,
+    span: RowSpan,
+) -> Result<(), Error> {
+    const OP: &str = "attn.window_sink";
+    let rows = span.rows(OP, &[q, ends, request_of_token, o])?;
+    if ends.dtype != Dtype::I32 || request_of_token.dtype != Dtype::I32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a row's last key and its request are i32, not {:?} and {:?}",
+                ends.dtype, request_of_token.dtype
+            ),
+        ));
+    }
+    let heads = super::row_heads(OP, q.width, head_dim)?;
+    if !matches!(sinks.dtype, Dtype::Bf16 | Dtype::F32)
+        || u64::from(sinks.rows) * u64::from(sinks.width) != u64::from(heads)
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "the sinks are {} x {} {:?}, and {heads} heads take one bf16 or f32 each",
+                sinks.rows, sinks.width, sinks.dtype
+            ),
+        ));
+    }
+    let tables = Tables {
+        row_table: ends,
+        mask: request_of_token,
+        row0: span.row0,
+        table0: span.row0,
+        rows,
+    };
+    tiled(
+        ctx,
+        OP,
+        tactic,
+        q,
+        &tables,
+        pool,
+        Some(window),
+        Reach::Causal,
+        None,
+        Some(sinks),
+        head_dim,
+        sm_scale,
+        o,
+        None,
+    )
+}
+
+/// [`prefill`], or with `sinks` [`window_sink`].
+fn tiled(
+    ctx: &Ctx<'_>,
+    op: &'static str,
+    tactic: Tactic,
+    q: Tensor,
+    tables: &Tables,
+    pool: &KvPool,
+    window: Option<u32>,
+    reach: Reach,
+    bias: Option<Bias>,
+    sinks: Option<Tensor>,
+    head_dim: u32,
+    sm_scale: f32,
+    o: Tensor,
+    lse: Option<Tensor>,
+) -> Result<(), Error> {
+    let widths: &[u32] = match (reach, bias) {
+        _ if sinks.is_some() => &SINK_WIDTHS,
+        (Reach::Causal, None) => &WIDTHS,
+        (Reach::Causal, Some(_)) => &BIASED_WIDTHS,
+        (Reach::Span { .. } | Reach::Bounds { .. }, None) => &SPAN_WIDTHS,
+        (Reach::Span { .. } | Reach::Bounds { .. }, Some(_)) => {
+            return Err(refuse(
+                op,
+                "a relative bias counts back from a row, and this one reads past its own key"
+                    .to_string(),
+            ));
+        }
+    };
+    let shape = shape(op, q, tables, pool, window, widths, head_dim)?;
+    let mut extra = match lse {
+        Some(lse) => vec![lse_plane(op, lse, &shape)?],
+        None => sinks.iter().map(|sinks| sinks.arg()).collect(),
+    };
+    if let Some(bias) = bias {
+        extra.push(bias.plane(op, &shape)?);
+    }
+    let end = u64::from(shape.table0) + u64::from(shape.rows);
+    let table = |rows: Tensor, ints: u32| -> Result<Tensor, Error> {
+        if lse.is_some()
+            || rows.dtype != Dtype::I32
+            || rows.width != ints
+            || end > u64::from(rows.rows)
+        {
+            return Err(refuse(
+                op,
+                format!(
+                    "a row's stated keys are {ints} i32 a row, up to row {end}, and land no \
+                     log-sum-exp: {} x {} {:?}",
+                    rows.rows, rows.width, rows.dtype
+                ),
+            ));
+        }
+        Ok(rows)
+    };
+    // (the spans or lasts table, the firsts table, and the words `ahead`,
+    // `lasts` and `firsts`; an unread table binds the other)
+    let ahead = match reach {
+        Reach::Causal => None,
+        Reach::Span { rows, ahead } => {
+            let rows = table(rows, 2)?;
+            extra.extend([rows.arg(), rows.arg()]);
+            Some([ahead.map_or(Ok(-1), |keys| stated(op, keys))?, 0, 0])
+        }
+        Reach::Bounds { first, last } => {
+            let first = first.map(|rows| table(rows, 1)).transpose()?;
+            let last = last.map(|rows| table(rows, 1)).transpose()?;
+            let (lasts, firsts) = (last.or(first), first.or(last));
+            let (Some(lasts_t), Some(firsts_t)) = (lasts, firsts) else {
+                return Err(refuse(
+                    op,
+                    "a row bounded by neither a first nor a last key",
+                ));
+            };
+            extra.extend([lasts_t.arg(), firsts_t.arg()]);
+            Some([
+                -1,
+                if last.is_some() { 1 } else { 2 },
+                i32::from(first.is_some()),
+            ])
+        }
+    };
     let (lanes, tile) = match (tactic.tile_lanes, tactic.tile_rows) {
+        _ if head_dim < 64 || bias.is_some() || sinks.is_some() => (16, 16),
         (..=16, _) => (16, 16),
         (_, 32..) => (32, 32),
         (_, 16..=31) => (32, 16),
@@ -655,8 +962,14 @@ pub fn prefill(
             .iter()
             .all(|&buf| buf == crate::kernels_slang::ABSENT);
     let name = format!(
-        "attn_sdpa_{}{}{}{}{}_bf16_d_{head_dim}",
-        if lse.is_some() { "tiled_lse" } else { "tiled" },
+        "attn_sdpa_tiled{}{}{}{}{}{}{}{}_bf16_d_{}",
+        match reach {
+            Reach::Span { .. } | Reach::Bounds { .. } => "_span",
+            Reach::Causal => "",
+        },
+        bias_kind(bias),
+        if sinks.is_some() { "_sink" } else { "" },
+        if lse.is_some() { "_lse" } else { "" },
         ring_kind(pool),
         if lanes == 32 { "" } else { "_l16" },
         if tile == 32 {
@@ -665,23 +978,31 @@ pub fn prefill(
             format!("_r{tile}")
         },
         if one_segment { "_seg1" } else { "" },
+        width_kind(widths, head_dim),
     );
-    let entry = instantiated(OP, name)?;
-    let tier = if lanes == 16 && tactic.tier == Tier::Subgroup {
+    let entry = instantiated(op, name)?;
+    // (a tile only instantiated at 16 lanes a row folds through workgroup
+    // memory where the device's subgroups hold fewer: its own tiles are 32)
+    let tier = if lanes == 16 && tactic.tile_lanes == 16 && tactic.tier == Tier::Subgroup {
         Tier::Subgroup
     } else {
         Tier::Baseline
     };
-    let extra = match lse {
-        Some(lse) => vec![lse_plane(OP, lse, &shape)?],
-        None => Vec::new(),
-    };
-    let mut args = args(OP, q, pool, tables, &shape, sm_scale, o, &extra)?;
-    args.push(stated(OP, shape.rows)?.arg());
-    let ring = ring_params(OP, pool)?;
+    let mut args = args(op, q, pool, tables, &shape, sm_scale, o, &extra)?;
+    args.push(stated(op, shape.rows)?.arg());
+    let ring = ring_params(op, pool)?;
     let keys = u64::from(pool.page_indices.rows) * pool.page_size.max(1) as u64;
     let keys = window
-        .map_or(keys, |window| keys.min(u64::from(window)))
+        .map_or(keys, |window| {
+            // (a row reading on past its own reads its window and those)
+            let past = match reach {
+                Reach::Causal => 0,
+                Reach::Span { ahead, .. } => ahead.map_or(keys, u64::from),
+                // (a row past its own in this fire)
+                Reach::Bounds { .. } => u64::from(shape.rows),
+            };
+            keys.min(u64::from(window) + past)
+        })
         .max(1);
     // A naming sink is told the longest way: at the most rows and keys a
     // fire of the load may bring.
@@ -693,7 +1014,12 @@ pub fn prefill(
     let step = prefill_step(tactic.prefill_work, rows, tile, keys);
     for first in (0..tiles).step_by(step as usize) {
         let mut args = args.clone();
-        args.push(stated(OP, first)?.arg());
+        args.push(stated(op, first)?.arg());
+        args.extend(sinks.map(|sinks| i32::from(sinks.dtype == Dtype::F32).arg()));
+        args.extend(ahead.iter().flatten().map(|word| word.arg()));
+        if let Some(bias) = bias {
+            args.extend(bias.params(op)?);
+        }
         args.extend_from_slice(&ring);
         ctx.fire(
             Fire::at(SDPA, entry)
@@ -782,7 +1108,7 @@ mod tests {
         }
 
         fn absent(&self) -> Result<ArgValue, Error> {
-            Ok(ArgValue::Buffer(crate::kernels_slang::ABSENT))
+            Ok(ArgValue::Buffer(crate::kernels_slang::ABSENT, None))
         }
 
         fn target(&self) -> Target {
@@ -795,7 +1121,7 @@ mod tests {
     }
 
     impl crate::kernels_slang::Naming for Counted {
-        fn either(&self, _alternatives: &[Fire]) -> Result<(), Error> {
+        fn either(&self, _alternatives: &[Fire], _planes: &[ArgValue]) -> Result<(), Error> {
             self.fired.set(self.fired.get() + 1);
             Ok(())
         }
@@ -832,10 +1158,8 @@ mod tests {
         let q = tensor(1, staged, heads * head_dim, Dtype::Bf16);
         let o = tensor(2, staged, heads * head_dim, Dtype::Bf16);
         let tables = Tables {
-            positions: tensor(3, staged, 1, Dtype::I32),
-            request_of_token: tensor(4, staged, 1, Dtype::I32),
+            row_table: tensor(3, staged, ROW_WORDS, Dtype::U32),
             mask: tensor(5, 1, 1, Dtype::U8),
-            mask_words: tensor(6, staged, 2, Dtype::U32),
             row0: 0,
             table0: 0,
             rows: staged,
@@ -861,6 +1185,8 @@ mod tests {
                 q,
                 &tables,
                 &pool,
+                None,
+                Reach::Causal,
                 None,
                 head_dim,
                 1.0,

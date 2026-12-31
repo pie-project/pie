@@ -2,8 +2,11 @@
 //! the grid must be the size its guest sends: at every size of every
 //! program stating one, the size its meta gives the guest (an `image`'s
 //! crop or resize, cut to its whole `patch`es where it states them, a
-//! `detection`'s `size`, a `frame`, a `gaussians`' `picture`), or, where its meta names none, the
-//! size its example resizes to (sam2's `SIDE`). A grid derived otherwise
+//! `detection`'s `size`, a `frame`, a `gaussians`' `picture`, a chat
+//! `picture`'s `fixed` frame), or, where its meta names none, the size its
+//! example resizes to (`SIDE`, SAM 2's). An input that takes a map of
+//! the picture's patches, not the picture (a depth head's), states that
+//! many of them. A grid derived otherwise
 //! refuses every picture: siglip2 so400m's guest resizes to 384 and cuts
 //! the 6 pixels its stem never reads, sending 378.
 
@@ -34,13 +37,13 @@ fn stating_a_grid() -> Vec<String> {
     entries
 }
 
-/// The side sam2's promptable-segmentation example resizes every picture to.
-fn example_side(example: &Path) -> u32 {
-    let text = std::fs::read_to_string(example).unwrap();
+/// The side a guest that states it in its own code resizes every picture to.
+fn guest_side(guest: &Path) -> u32 {
+    let text = std::fs::read_to_string(guest).unwrap();
     let line = text
         .lines()
         .find(|line| line.starts_with("const SIDE: u32 = "))
-        .expect("the example states its `SIDE`");
+        .expect("the guest states its `SIDE`");
     line["const SIDE: u32 = ".len()..]
         .trim_end_matches(';')
         .parse()
@@ -68,13 +71,27 @@ fn sent(entry: &str, meta: &Json) -> [u32; 2] {
         let side = n(&gaussians["picture"]["side"]);
         return [side, side];
     }
+    if let Some(fixed) = meta.pointer("/picture/frame/fixed") {
+        return hw(fixed);
+    }
     match entry {
         "sam2.poem" => {
-            let side = example_side(&root().join("examples/promptable-segmentation/src/lib.rs"));
+            let side = guest_side(&root().join("examples/promptable-segmentation/src/lib.rs"));
             [side, side]
         }
         _ => panic!("`{entry}` states a grid, and names no size its guest sends a picture at"),
     }
+}
+
+/// The side of a patch where input `name` takes a map of the picture's, a
+/// cell a patch: an input of the `depth` heads' (its guest, the depth
+/// example, sends `[h / patch, w / patch]`).
+fn patch_of(meta: &Json, name: &str) -> Option<u32> {
+    let depth = meta.get("depth")?;
+    let mut heads = depth["heads"].as_object()?.values();
+    heads
+        .any(|head| head["input"] == name)
+        .then(|| u32::try_from(depth["patch"].as_u64().expect("a patch")).unwrap())
 }
 
 #[test]
@@ -98,7 +115,7 @@ fn a_picture_s_grid_is_the_size_its_guest_sends() {
                 .or_else(|_| sized(&[]))
                 .unwrap_or_else(|e| panic!("`{entry}` at `{size}`: {e:#}"));
             let meta: Json = serde_json::from_str(&program.meta()).unwrap();
-            let want = sent(entry, &meta);
+            let picture = sent(entry, &meta);
             let trace = program
                 .trace("m", Platform::Cuda, &Knobs::default())
                 .unwrap_or_else(|e| panic!("`{entry}` at `{size}`: {e:#}"));
@@ -109,6 +126,7 @@ fn a_picture_s_grid_is_the_size_its_guest_sends() {
                 .collect();
             assert!(!grids.is_empty(), "`{entry}` at `{size}` states no grid");
             for (name, grid) in grids {
+                let want = picture.map(|side| side / patch_of(&meta, name).unwrap_or(1));
                 assert_eq!(
                     grid, want,
                     "`{entry}` at `{size}`: input `{name}` reads {grid:?}; its guest sends {want:?}"

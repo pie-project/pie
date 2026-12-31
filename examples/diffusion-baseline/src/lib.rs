@@ -19,7 +19,7 @@
 //! every canvas reads zeros (no signal), as the reference does.
 //! Multi-canvas speculation is not attempted.
 
-use compat::formats::named::Format;
+use compat::formats::{gemma::without_thoughts, named::Format};
 use inferlet::eta::diffusion::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +28,8 @@ const CANVAS: u32 = 256;
 
 #[derive(Deserialize)]
 struct Input {
-    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
-    /// names it (`chatml/qwen3`).
+    /// The chat format, `<driver>/<format>` as `drivers/README.md` names it
+    /// (`chatml/qwen3`); the one the model states where none is given.
     format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
@@ -73,6 +73,7 @@ fn default_seed() -> u32 {
 
 #[derive(Serialize)]
 struct Output {
+    /// The answer, less the thought the model opens it with.
     text: String,
     tokens: Vec<u32>,
     /// Denoising steps each canvas took before its stopping rule fired (or
@@ -111,7 +112,9 @@ fn check_schedule(input: &Input) -> Result<()> {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
-    let template = Format::asked(input.format.as_deref())?;
+    let stated = model::meta_value()?;
+    let stated = stated.get("format").and_then(|format| format.as_str());
+    let template = Format::asked(input.format.as_deref().or(stated))?;
     check_schedule(&input)?;
     if !model::switch("mode").is_some_and(|mode| mode.values.iter().any(|v| v == "denoise")) {
         return Err(
@@ -345,7 +348,7 @@ async fn main(input: Input) -> Result<Output> {
     pipe.close();
 
     Ok(Output {
-        text: model::decode(&generated)?,
+        text: without_thoughts(&model::decode(&generated)?),
         tokens: generated,
         steps: steps_taken,
         final_entropy,

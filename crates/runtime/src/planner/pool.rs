@@ -1070,6 +1070,12 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = chunks;
         0
     }
+    /// The bytes of the whole chunks `pages` device kv pages lie in; 0 where
+    /// the pool keeps no chunks.
+    fn pages_bytes(&self, pages: u32) -> u64 {
+        let _ = pages;
+        0
+    }
     /// Which of `pids` hold device kv pages in which physical chunk of a
     /// shared pool, and the chunks free now ([`ChunkMap`]): what a bind
     /// short of whole chunks finds emptiable by evicting them. Empty where
@@ -1149,6 +1155,18 @@ pub trait PoolPort: Send + Sync + 'static {
     /// pages are a pool of their own.
     fn state_chunks_most(&self) -> u32 {
         u32::MAX
+    }
+    /// The chunks `demand` lacks beside `pid`'s own state were nothing else
+    /// on the device: what its sets hold and what it asks, packed whole, past
+    /// every chunk state may ever take. 0 where the pool keeps no chunks.
+    fn chunks_past_device(&self, pid: ProcessId, demand: super::Demand) -> u32 {
+        let _ = (pid, demand);
+        0
+    }
+    /// The whole chunks that come free as the kv pages are counted where a
+    /// shard that packs them lays them ([`crate::store::kv::KvStore::pack_room`]).
+    fn pack_kv(&self) -> u32 {
+        0
     }
     /// The longest run of adjacent chunks any arrangement of the pool lays
     /// for state ([`crate::store::slots::SlotPool::longest_run_most`]);
@@ -1346,13 +1364,15 @@ impl RegistryPool {
     /// The fewest chunks `pid`'s own state takes on the device, wherever
     /// it lies: per shape, the slots of its kv pages that leave with it,
     /// its state's (records, lists, windows) and its guest state's, packed
-    /// whole. No arrangement of the pool lays them in fewer, so a need
-    /// counted beside them is one no move under it ever meets.
+    /// whole, with the slots `beside` them. No arrangement of the pool lays
+    /// them in fewer, so a need counted beside them is one no move under it
+    /// ever meets.
     fn own_chunks(
         &self,
         stores: &crate::store::registry::Stores,
         shared: &crate::store::shared::Shared,
         pid: ProcessId,
+        beside: &[(crate::store::slots::ShapeId, u64)],
     ) -> u32 {
         let sets = crate::inferlet::process::residency::kv_working_sets_for(
             &[pid],
@@ -1395,6 +1415,9 @@ impl RegistryPool {
                 if let Some(shape) = pool.pool().chunk_shape(logical) {
                     *slots.entry(shape).or_default() += u64::from(count);
                 }
+            }
+            for &(shape, asked) in beside {
+                *slots.entry(shape).or_default() += asked;
             }
             let chunks: u64 = slots
                 .into_iter()
@@ -1454,6 +1477,24 @@ impl RegistryPool {
         operation(&mut store)
     }
 
+    /// What `of` counts of the kv store: nothing where no engine is served,
+    /// so a program still starts there.
+    fn count_kv<R: Default>(
+        &self,
+        tag: &'static str,
+        of: impl FnOnce(&mut crate::store::kv::KvStore) -> R,
+    ) -> R {
+        crate::store::registry::try_get(self.model, self.engine).map_or_else(R::default, |stores| {
+            crate::store::registry::with_kv_lock(&stores.kv, tag, of)
+        })
+    }
+
+    /// [`Self::count_kv`] of the state store.
+    fn count_rs<R: Default>(&self, of: impl FnOnce(&mut RsStore) -> R) -> R {
+        crate::store::registry::try_get(self.model, self.engine)
+            .map_or_else(R::default, |stores| of(&mut stores.rs.lock().unwrap()))
+    }
+
     fn with_rs_take<R>(&self, operation: impl FnOnce(&mut RsStore) -> R) -> R {
         crate::store::vm::take_pages(self.engine, || self.with_rs(operation))
     }
@@ -1478,7 +1519,7 @@ impl PoolPort for RegistryPool {
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
             pages: self.device_stats(),
-            rs: self.with_rs(|rs| (rs.free(), rs.capacity())),
+            rs: self.rs_stats(),
         }
     }
 
@@ -1487,7 +1528,7 @@ impl PoolPort for RegistryPool {
     /// set aside: the list shape's own capacity counts every state chunk,
     /// those the weights hold for good included.
     fn device_stats(&self) -> (u32, u32) {
-        let (free, capacity) = self.with_kv_tagged("planner-device-stats", |kv| {
+        let (free, capacity) = self.count_kv("planner-device-stats", |kv| {
             (kv.available_pages() as u32, kv.capacity_pages())
         });
         let total = self
@@ -1503,17 +1544,17 @@ impl PoolPort for RegistryPool {
     }
 
     fn device_out(&self) -> u32 {
-        self.with_kv_tagged("planner-device-out", |kv| kv.pages_out())
+        self.count_kv("planner-device-out", |kv| kv.pages_out())
     }
 
     fn host_stats(&self) -> (u32, u32) {
         if self.vm_swap_pages > 0 {
-            let used = self.with_kv_tagged("planner-host-stats", |kv| {
+            let used = self.count_kv("planner-host-stats", |kv| {
                 u32::try_from(kv.vm_suspended_total()).unwrap_or(u32::MAX)
             });
             return (self.vm_swap_pages.saturating_sub(used), self.vm_swap_pages);
         }
-        self.with_kv_tagged("planner-host-stats", |kv| {
+        self.count_kv("planner-host-stats", |kv| {
             (kv.host_swap_available() as u32, kv.host_swap_capacity())
         })
     }
@@ -1522,17 +1563,17 @@ impl PoolPort for RegistryPool {
         if self.vm_swap_pages > 0 {
             return (0, 0);
         }
-        self.with_kv_tagged("planner-disk-stats", |kv| {
+        self.count_kv("planner-disk-stats", |kv| {
             (kv.disk_swap_available() as u32, kv.disk_swap_capacity())
         })
     }
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
-        self.with_rs(|rs| (rs.free(), rs.capacity()))
+        self.count_rs(|rs| (rs.free(), rs.capacity()))
     }
 
     fn rs_held(&self) -> RsUnits {
-        self.with_rs(|rs| rs.held_by_all())
+        self.count_rs(|rs| rs.held_by_all())
     }
 
     fn rs_short_chunks(&self, need: RsUnits) -> u32 {
@@ -1545,10 +1586,10 @@ impl PoolPort for RegistryPool {
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         if self.vm_swap_pages > 0 {
-            return self.with_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
+            return self.count_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
         }
         let (free, total, disk) =
-            self.with_rs(|rs| (rs.host_available(), rs.host_capacity(), rs.disk_slots()));
+            self.count_rs(|rs| (rs.host_available(), rs.host_capacity(), rs.disk_slots()));
         // Where state parks on disk too (no host row free, no host tier on
         // unified memory), the disk's room is room below: read outside the
         // rs store's lock (the slot file is the kv store's).
@@ -1698,7 +1739,7 @@ impl PoolPort for RegistryPool {
         let Some(shared) = stores.shared.clone() else {
             return RiseRoom::Fits;
         };
-        let own = self.own_chunks(&stores, &shared, pid);
+        let own = self.own_chunks(&stores, &shared, pid, &[]);
         shared.lock().unwrap().rise_room(rung, own)
     }
 
@@ -1876,11 +1917,15 @@ impl PoolPort for RegistryPool {
         let Some(shared) = stores.shared.clone() else {
             return u32::MAX;
         };
-        // Its own as they pack at best, and the guest state a shard states,
-        // whose ever: neither figure says too little is others'.
-        let own = self.own_chunks(&stores, &shared, pid);
+        // Its own as they pack at best, and the guest state a shard states
+        // less the chunks opened for its own: neither figure says too little
+        // is others'.
+        let own = self.own_chunks(&stores, &shared, pid, &[]);
         let used = shared.lock().unwrap().used_state_chunks();
-        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.stated().1);
+        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| {
+            let own = tracker.guest_chunks_of(pid).unwrap_or(0);
+            tracker.stated().1.saturating_sub(own)
+        });
         used.saturating_sub(own).saturating_add(guest)
     }
 
@@ -1890,6 +1935,27 @@ impl PoolPort for RegistryPool {
             .map_or(u32::MAX, |shared| {
                 shared.lock().unwrap().state_chunks_most()
             })
+    }
+
+    fn chunks_past_device(&self, pid: ProcessId, demand: super::Demand) -> u32 {
+        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
+            return 0;
+        };
+        let Some(shared) = stores.shared.clone() else {
+            return 0;
+        };
+        let asks = {
+            let pool = shared.lock().unwrap();
+            let mut asks = pool.state_takes(demand.rs);
+            asks.extend(pool.list().map(|list| (list.pool, demand.kv_pages.into())));
+            asks
+        };
+        self.own_chunks(&stores, &shared, pid, &asks)
+            .saturating_sub(self.state_chunks_most())
+    }
+
+    fn pack_kv(&self) -> u32 {
+        self.with_kv_take("planner-pack", |kv| kv.pack_room())
     }
 
     fn longest_run_most(&self) -> u32 {
@@ -2379,6 +2445,16 @@ impl PoolPort for RegistryPool {
             .map_or(0, |shared| {
                 let slots = shared.lock().unwrap().list_slots_for_chunks(chunks);
                 u32::try_from(slots).unwrap_or(u32::MAX)
+            })
+    }
+
+    fn pages_bytes(&self, pages: u32) -> u64 {
+        crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .map_or(0, |shared| {
+                let shared = shared.lock().unwrap();
+                let chunk = shared.list_slots_for_chunks(1).max(1);
+                u64::from(pages).div_ceil(chunk) * shared.pool().chunk_bytes()
             })
     }
 

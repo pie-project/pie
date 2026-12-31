@@ -86,14 +86,15 @@ pub(super) fn synthetic_verify_readout(
     (want > 1).then(|| (0..want).collect())
 }
 
-/// A synthetic lane's voxel input, where its class reads one: a clip of one
-/// token patch and a zero payload at the input's width, so a composition
-/// over a voxel-reading class fires (and records) before ready like any
-/// other. What the clips fill is never read back.
+/// A synthetic lane's clips, where its class reads any, and a zero payload at
+/// the width of each voxel input it reads, so a composition over such a class
+/// fires (and records) before ready like any other. What the clips fill is
+/// never read back.
 #[derive(Clone)]
 struct SyntheticVoxels {
     clips: Vec<[u32; 3]>,
-    /// Each voxel input the lane's class reads, and its rows.
+    /// Each voxel input the lane's class reads, and its rows; an empty one of
+    /// input 0 where it reads none, to state the clips.
     payloads: Vec<(u32, Vec<u8>)>,
 }
 
@@ -123,6 +124,8 @@ struct Treatment {
 type Rank = (
     usize,
     u32,
+    bool,
+    bool,
     core::cmp::Reverse<Option<u64>>,
     core::cmp::Reverse<usize>,
     u8,
@@ -146,7 +149,6 @@ pub(super) struct Arming {
     /// Every target the walk began with, for what it recorded of each
     /// stated step (`Shell::walked`).
     planned: Vec<(u32, BodySynth, Treatment)>,
-    top: Option<u32>,
     unfireable: Vec<String>,
     verify: bool,
     group: bool,
@@ -167,6 +169,9 @@ pub(super) struct Arming {
     never_from: u32,
     belted: bool,
     starved: Option<u64>,
+    /// What the first capture refused for room was priced at, and the room it
+    /// had past all that is kept.
+    priced: Option<(u64, u64)>,
     /// Each composition captured and still held, by the user's rule's rank
     /// (`Shell::rule_rank`): the worst is given back first when the bodies
     /// pass their allowance.
@@ -174,13 +179,11 @@ pub(super) struct Arming {
     /// The compositions given back for the allowance: stated eager after
     /// arming, by name.
     given_back: Vec<(u32, BodySynth, Treatment)>,
-    /// The most a body captured so far weighs.
-    largest: u64,
     peer_stopped: bool,
     unit_margin: u64,
     /// The bodies' allowance is a record's measurement
     /// ([`super::measured`]): the lattice arms as recorded, unpriced, and
-    /// no headroom estimate stops it.
+    /// no headroom estimate stops it ([`unpriced`]).
     from_record: bool,
     /// The allowance caps arming. Not at load on a record's figure: the
     /// pool is not backed yet, so the figure is the fit's reservation, and
@@ -200,14 +203,33 @@ pub(super) struct Arming {
     /// away.
     profiled: usize,
     ballot: Ballot,
+    /// The widest bucket fired of each set of classes, by its treatment
+    /// ([`Self::walked_wider`]).
+    fired: std::collections::HashMap<(Vec<usize>, record::RsBody), u32>,
     /// When arming began.
     began: std::time::Instant,
 }
 
 impl Arming {
-    fn narrower(&self, bucket: u32, target: &BodySynth) -> bool {
-        Some(bucket) != self.top && target.kind() != Kind::Decode
+    /// Whether this arming has fired a composition of `target`'s classes, at
+    /// `treatment`, at `bucket` or wider: what a capture would find unmade,
+    /// that fire made. The lattice's own top is no such promise: a prompt
+    /// class fires no wider than its seats' contexts ([`Shell::spread`]), and
+    /// a load short of room leaves the top out
+    /// ([`Shell::select_within_headroom`]).
+    fn walked_wider(&self, bucket: u32, target: &BodySynth, treatment: Treatment) -> bool {
+        (self.fired.get(&(classes_of(target), treatment.rs)))
+            .is_some_and(|&widest| widest >= bucket)
     }
+}
+
+/// The classes `target` fires, each once, in order.
+fn classes_of(target: &BodySynth) -> Vec<usize> {
+    let (lanes, _) = target.lanes();
+    let mut classes: Vec<usize> = lanes.iter().map(|&(class, _)| class).collect();
+    classes.sort_unstable();
+    classes.dedup();
+    classes
 }
 
 /// A synthetic lane's image and patch counts.
@@ -491,7 +513,7 @@ impl Shell {
             }
         }
         if walked.is_ok() {
-            walked = self.size_voxels();
+            walked = self.size_voxels().and_then(|()| self.size_copies());
         }
         let footprint = crate::sizing::end();
         walked.map(|()| Some(footprint))
@@ -500,6 +522,7 @@ impl Shell {
     /// Each of `targets` fired once, size-only, and the stated arms
     /// resolved: [`Shell::size_arming_walk`]'s pass over the compositions.
     fn walk_targets(&mut self, targets: &[(u32, BodySynth, Treatment)]) -> Result<()> {
+        let began = std::time::Instant::now();
         let mut walked = Ok(());
         // Where the load seats adapters, each composition is walked once
         // more with every lane it can adapt adapted: the lattice names the
@@ -519,8 +542,10 @@ impl Shell {
             } else {
                 vec![lanes]
             };
-            let launched = crate::kernels_cuda::sizing::launches();
+            // (a body holds the composition plain or adapted, never both)
+            let mut launches = 0;
             for lanes in walks {
+                let launched = crate::kernels_cuda::sizing::launches();
                 let owned = self.synthetic_lanes_with(&lanes, &media);
                 if matches!(target, BodySynth::Idle) {
                     self.at_bucket(*bucket);
@@ -536,8 +561,8 @@ impl Shell {
                     });
                     break 'targets;
                 }
+                launches = launches.max(crate::kernels_cuda::sizing::launches() - launched);
             }
-            let launches = crate::kernels_cuda::sizing::launches() - launched;
             let entry = self
                 .walked_launches
                 .entry((*bucket, target.to_string()))
@@ -546,9 +571,17 @@ impl Shell {
         }
         // The voxel walk is a plain fire: no recurrent treatment.
         self.arm_rs = record::RsBody::Folds;
+        let lattice = began.elapsed();
         if walked.is_ok() {
             walked = self.resolve_stated_arms();
         }
+        tracing::info!(
+            "size-only walk: {} composition(s) of the lattice in {:.1} s, the stated arms \
+             resolved in {:.1} s",
+            targets.len(),
+            lattice.as_secs_f64(),
+            began.elapsed().saturating_sub(lattice).as_secs_f64(),
+        );
         walked
     }
 
@@ -785,6 +818,37 @@ impl Shell {
                     }
                 }
             }
+            // 1c. Each of them alone at the widest bucket, and at the widest
+            //     the side streams run. The lattice keeps one composition a
+            //     bucket for every switched class, all of them at once, so
+            //     none is walked there at more than its share of the rows;
+            //     alone it takes the whole bucket, on its region's own stream.
+            if full {
+                let until = shell.compiled.streams.forked_until;
+                let sided = |bucket: &u32| until == 0 || *bucket <= until;
+                let buckets = shell.budget.buckets.iter().copied();
+                let widest = [
+                    buckets.clone().filter(sided).max(),
+                    buckets.max(),
+                    Some(max_rows),
+                ];
+                let widest: std::collections::BTreeSet<u32> = widest
+                    .into_iter()
+                    .flatten()
+                    .filter(|&b| b <= max_rows)
+                    .collect();
+                for &class in &others {
+                    for &rows in &widest {
+                        let spec = match shell.decoding.contains(class) {
+                            true => vec![(class, 1u32); rows.min(max_lanes) as usize],
+                            false => vec![(class, rows)],
+                        };
+                        if let Err(why) = dry_walk(shell, &spec, false, false) {
+                            tracing::debug!("class {class} alone at {rows} row(s): {why}");
+                        }
+                    }
+                }
+            }
             // 2. Pure prefill: small exact-m rows + bucket rungs.
             if full {
                 for &class in &prefillers {
@@ -943,16 +1007,16 @@ impl Shell {
             // Each class feeds every voxel input it reads, each at its own
             // width and element.
             let inputs = self.voxel_inputs_of(class);
-            if inputs.is_empty() {
-                continue;
-            }
             let Some((patches, clips)) = self.seat_patches(class) else {
                 continue;
             };
             let Some((boxes, rows)) = self.clips_of(class, patches, clips) else {
                 // The most the seat lays too small for a conv reflecting its
                 // pads to mirror: no fire of the class is one it serves.
-                if let Some(why) = self.unmirrored(class, patches, clips) {
+                if let Some(why) = self
+                    .unmirrored(class, patches, clips)
+                    .filter(|_| !inputs.is_empty())
+                {
                     return Err(Fault::Unbound {
                         what: format!(
                             "class {class}: the largest clips its seat lays, {patches} \
@@ -967,7 +1031,7 @@ impl Shell {
                 .collect();
             let owned = self.synthetic_lanes_with(&[(class, 1)], &[]);
             let seated = Self::seated(&owned);
-            let shot: Vec<crate::voxels::Clips<'_>> = (inputs.iter())
+            let mut shot: Vec<crate::voxels::Clips<'_>> = (inputs.iter())
                 .zip(&payloads)
                 .map(|(input, payload)| crate::voxels::Clips {
                     lane: 0,
@@ -976,20 +1040,52 @@ impl Shell {
                     input: input.id,
                 })
                 .collect();
+            // One that makes its voxel rows of its tokens feeds none, and
+            // states the clips they lie in all the same. (Its walk refused
+            // leaves its fires to say why: the load went unwalked for it.)
+            if shot.is_empty() {
+                shot.push(crate::voxels::Clips {
+                    lane: 0,
+                    clips: &boxes,
+                    payload: &[],
+                    input: 0,
+                });
+            }
             self.arming = true;
             let fired = self
                 .fire_voxels(&seated, &shot)
                 .and_then(|_| self.device.synchronize());
             self.arming = false;
-            fired.map_err(|why| Fault::Unbound {
+            let refused = |why| Fault::Unbound {
                 what: format!(
                     "the size-only walk of a voxel fire, class {class} over {} clip(s) of \
                      {rows} row(s): {why}",
                     boxes.len()
                 ),
-            })?;
+            };
+            match fired.map_err(refused) {
+                Err(why) if inputs.is_empty() => tracing::warn!("{why}"),
+                walked => walked?,
+            }
         }
         Ok(())
+    }
+
+    /// The room of each region a fire may copy its runs together for
+    /// ([`crate::dispatch::copy::slabs`]).
+    fn size_copies(&self) -> Result<()> {
+        let tokens = poem_compiler::arena::FireRows::ceilings(&self.budgets).tokens;
+        let ctx = self.device.ctx();
+        let laid = crate::dispatch::copy::slabs(&self.trace, &self.compiled, tokens)
+            .into_iter()
+            .try_for_each(|(region, bytes)| {
+                ctx.arm_region(region);
+                let slab = crate::dispatch::copy::SLAB;
+                ctx.scratch(slab, slab, usize::try_from(bytes).unwrap_or(usize::MAX))
+                    .map(|_| ())
+            });
+        ctx.disarm_region();
+        laid.map_err(Fault::from)
     }
 
     /// What arming the lattice starts from, in arming's order; `None`
@@ -1001,7 +1097,7 @@ impl Shell {
         // their collectives, so what those walks first use (a module, a
         // tune, a pinned slot) must already have been made here, fenced.
         let group = self.ep.is_some();
-        let records = self.records_bodies() && Self::keyable_units(&self.compiled);
+        let records = self.records_bodies();
         if !records && !group {
             return None;
         }
@@ -1019,9 +1115,9 @@ impl Shell {
         }
         let LatticeTargets {
             mut targets,
-            top,
             unfireable,
-        } = self.lattice_targets()?;
+            ..
+        } = self.arming_targets()?;
         match self.arm_only {
             Some(ArmFilter::Bucket(bucket)) => {
                 targets.retain(|(at, ..)| *at == bucket);
@@ -1051,7 +1147,6 @@ impl Shell {
         Some(Arming {
             planned: targets.clone(),
             targets: targets.into(),
-            top,
             unfireable,
             verify,
             group,
@@ -1068,15 +1163,16 @@ impl Shell {
             never_from: 0,
             belted: false,
             starved: None,
+            priced: None,
             held: Vec::new(),
             given_back: Vec::new(),
-            largest: 0,
             peer_stopped: false,
             unit_margin: self.pools.arming_margin_bytes(),
-            from_record: self.bodies_from_record || self.rearming,
+            from_record: unpriced(self.bodies_from_record, self.arming_at_load, self.rearming),
             capped: !(self.bodies_from_record && self.arming_at_load),
             belt: self.bodies_belt(),
             took: Some(0),
+            fired: std::collections::HashMap::new(),
             began: std::time::Instant::now(),
             profiled: self.budget.buckets.len(),
             ballot,
@@ -1228,14 +1324,14 @@ impl Shell {
     /// the least kept first: by the stated step it records, in the set's
     /// order (by rung across every kind, the smallest first, so what goes
     /// eager is always the tail of the set); within one, by rows; within one
-    /// row count the one that launches more kernels first (more launches,
-    /// more an eager fire of it costs), as the size-only walk counted them
-    /// (`walked_launches`), else by its classes; then by kind.
+    /// row count a composition of plain lanes before one of adapted lanes; of
+    /// either, one that gathers switched classes last (it launches what each
+    /// of them alone does, and they mostly fire alone); of the rest, the one
+    /// that launches more kernels first (more launches, more an eager fire of
+    /// it costs), as the size-only walk counted them (`walked_launches`), else
+    /// by its classes; then by kind.
     fn rule_rank(&self, bucket: u32, target: &BodySynth, treatment: Treatment) -> Rank {
-        let (lanes, _) = target.lanes();
-        let mut classes: Vec<usize> = lanes.iter().map(|(class, _)| *class).collect();
-        classes.sort_unstable();
-        classes.dedup();
+        let classes = classes_of(target);
         let kind = match target.kind() {
             Kind::Decode => 0u8,
             Kind::Mixed => 1,
@@ -1244,9 +1340,18 @@ impl Shell {
             Kind::Tower => 4,
             Kind::Idle => 5,
         };
+        let adapted = (classes.iter())
+            .filter_map(|&class| self.landing.get(class)?.first())
+            .any(poem_ir::Request::has_adapter);
+        let gathers = target.kind() == Kind::Wide
+            && classes
+                .iter()
+                .any(|&class| !self.tiers.plain.contains(class));
         (
             treatment.shape,
             bucket,
+            adapted,
+            gathers,
             core::cmp::Reverse(
                 self.walked_launches
                     .get(&(bucket, target.to_string()))
@@ -1257,20 +1362,101 @@ impl Shell {
         )
     }
 
-    /// Whether the card has room to capture another body: at the price of the
-    /// most one took so far, and no less than twice what they take on
-    /// average. A body lies outside the pool, in what the device shows free,
-    /// past the driver's floor (what it allocates after arming, a guest
-    /// program's modules, comes out of it) and what the widest fire's rows
-    /// still take beside weights held whole. An allowance from a record is a
-    /// measurement, and is not priced.
-    fn seats_capture(&self, st: &Arming) -> Result<bool> {
-        let spent = self.cache.body_stats().census;
-        let average = (spent.bytes / spent.bodies.max(1)) as u64;
+    /// What the device shows free, and what of it no body may take: the
+    /// driver's floor and what the widest fire's rows still take beside
+    /// weights held whole.
+    fn shown_and_kept(&self) -> Result<(u64, u64)> {
         let kept = crate::device::elastic::safety_floor_bytes()
             .saturating_add(self.pools.fire_unbacked_bytes()?);
-        let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
-        Ok(st.from_record || seats_body(shown, kept, st.largest.max(2 * average)))
+        Ok((crate::device::free_bytes().unwrap_or(u64::MAX), kept))
+    }
+
+    /// What the capture of `target` at `bucket` is priced at ([`next_body`]):
+    /// by its own launches as the size-only walk counted them, or by the most
+    /// of any where it counted none.
+    fn next_price(&self, st: &Arming, bucket: u32, target: &BodySynth) -> u64 {
+        let launches = (self.walked_launches)
+            .get(&(bucket, target.to_string()))
+            .or_else(|| self.walked_launches.values().max())
+            .copied()
+            .unwrap_or(0);
+        let stated = record::weighed_at(launches);
+        next_body(st.held.iter().map(|held| held.weight), stated)
+    }
+
+    /// Whether the card has room to capture `target` at `bucket`, at
+    /// [`next_body`]'s price. A body lies outside the pool, in what the device shows free,
+    /// past the driver's floor (what it allocates after arming, a guest
+    /// program's modules, comes out of it) and what the widest fire's rows
+    /// still take beside weights held whole; and within the load's ceiling,
+    /// past what the pool was fitted to and a map unit more: what a walk loads
+    /// before its capture is priced by nothing. An allowance from a record is a
+    /// measurement, and is not priced.
+    fn seats_capture(&self, st: &mut Arming, bucket: u32, target: &BodySynth) -> Result<bool> {
+        let (shown, kept) = self.shown_and_kept()?;
+        let price = self.next_price(st, bucket, target);
+        let spare = self.pools.spare_past_pool()?;
+        let unit = self.pools.map_unit_bytes();
+        let seats = st.from_record
+            || seats_body(shown, kept, price) && seats_body(spare, unit, price.max(1));
+        if !seats && st.priced.is_none() {
+            let left = (shown.saturating_sub(kept)).min(spare.saturating_sub(unit));
+            st.priced = Some((price, left));
+        }
+        Ok(seats)
+    }
+
+    /// The least room arming is left ([`crate::store::Pools::floor_bodies`]):
+    /// the smallest body of each kind the lattice names, of plain lanes and
+    /// of adapted ones apart, and of each class it fires alone, priced by the
+    /// launches the size-only walk counted of it.
+    pub(super) fn bodies_floor(&self) -> u64 {
+        let Some(LatticeTargets { targets, .. }) = self.arming_targets() else {
+            return 0;
+        };
+        let mut least =
+            std::collections::HashMap::<(usize, bool, Option<usize>), (u32, u64)>::new();
+        for (bucket, target, treatment) in &targets {
+            let launches = (self
+                .walked_launches
+                .get(&(*bucket, target.to_string()))
+                .copied())
+            .unwrap_or(self.trace.nodes.len() as u64);
+            let rank = self.rule_rank(*bucket, target, *treatment);
+            let alone = match classes_of(target)[..] {
+                [class] => Some(class),
+                _ => None,
+            };
+            let at = least
+                .entry((target.kind() as usize, rank.2, alone))
+                .or_insert((*bucket, launches));
+            *at = (*at).min((*bucket, launches));
+        }
+        record::weighed_at(least.values().map(|&(_, launches)| launches).sum())
+    }
+
+    /// The most room arming's bodies take ([`crate::store::Pools::price_bodies`]):
+    /// every composition the lattice names, the heaviest where they are more
+    /// than arming holds, by the launches the size-only walk counted, and what
+    /// [`Shell::seats_capture`] leaves beside the last.
+    pub(super) fn bodies_most(&self) -> u64 {
+        let targets = (self.arming_targets()).map_or_else(Vec::new, |lattice| lattice.targets);
+        let widest = self.walked_launches.values().copied().max();
+        let mut launches: Vec<u64> = (targets.iter())
+            .map(|(bucket, target, _)| {
+                (self
+                    .walked_launches
+                    .get(&(*bucket, target.to_string()))
+                    .copied())
+                .or(widest)
+                .unwrap_or(self.trace.nodes.len() as u64)
+            })
+            .collect();
+        launches.sort_unstable_by(|a, b| b.cmp(a));
+        launches.truncate(self.bodies_belt());
+        record::weighed_at(launches.iter().sum())
+            .max(self.bodies_floor())
+            .saturating_add(2 * self.pools.map_unit_bytes())
     }
 
     /// The most bodies arming holds ([`Arming::belt`]).
@@ -1293,10 +1479,23 @@ impl Shell {
         if st.dropped.contains(&bucket) {
             return Ok(());
         }
+        // Classes one attention group joins walk eagerly by statement, and an
+        // arming fire no body carries launches nothing: prepared at each
+        // bucket, one of a picture's widest took seconds to make nothing. The
+        // size-only walk has laid its slabs and made its kernels.
+        let present = classes_of(&target).into_iter().map(|class| class as u32);
+        if st.alone && super::prepare::is_stated_eager_group(present, &self.grouped) {
+            return Ok(());
+        }
         self.arm_rs = treatment.rs;
-        // Past its kind's widest bucket a target captures cold: the top
-        // bucket's fires made what its warm fire would.
-        self.arm_cold = st.narrower(bucket, &target) && !st.verify;
+        // Behind a wider fire of its classes a target captures cold: that
+        // fire made what its own warm fire would. One with none behind it
+        // walks first: a capture cannot be abandoned, only ended with what it
+        // holds, and one with no wider fire of its classes before it died
+        // there in the driver (Wan2 1.3B under 20 GiB: why is not known).
+        self.arm_cold = target.kind() != Kind::Decode
+            && !st.verify
+            && st.walked_wider(bucket, &target, treatment);
         // A single rank whose allowance is spent gives back the held capture
         // the user's rule ranks worst while that ranks below this one; where
         // none does, this composition is the one left eager (stated after
@@ -1317,7 +1516,7 @@ impl Shell {
                 // eager and none is given back for it: the driver reuses
                 // little of what a body frees, so the next capture would
                 // come out of the floor all the same.
-                if !self.seats_capture(st)? {
+                if !self.seats_capture(st, bucket, &target)? {
                     st.given_back.push((bucket, target, treatment));
                     return Ok(());
                 }
@@ -1351,7 +1550,7 @@ impl Shell {
         let spent = self.cache.body_stats();
         let room = (self.bodies_mem as u64).saturating_sub(spent.census.bytes as u64);
         let spare = self.pools.spare_bytes_for_bodies(room).unwrap_or(u64::MAX);
-        let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
+        let price = self.next_price(st, bucket, &target);
         // A map unit's margin never past a quarter of the allowance: an
         // allowance the fit held under the margin would otherwise stop
         // arming before its first body.
@@ -1426,7 +1625,12 @@ impl Shell {
             }
             // The walk before it loaded what the composition uses, out of
             // the room this one was found: the capture asks again.
-            if fire > 0 && !stop && !st.verify && st.alone && !self.seats_capture(st)? {
+            if fire > 0
+                && !stop
+                && !st.verify
+                && st.alone
+                && !self.seats_capture(st, bucket, &target)?
+            {
                 st.wanted -= 1;
                 st.tally[at].1 -= 1;
                 st.given_back.push((bucket, target, treatment));
@@ -1445,6 +1649,10 @@ impl Shell {
                 st.refused = Some(format!("bucket {bucket}, {target}: {why}"));
                 break;
             }
+            let widest = (st.fired)
+                .entry((classes_of(&target), treatment.rs))
+                .or_insert(bucket);
+            *widest = (*widest).max(bucket);
             // Armed on its first fire (a cold capture): a second would
             // only replay it.
             if self
@@ -1491,7 +1699,6 @@ impl Shell {
             // stated eager (pushed back for the stop to state), so the
             // bodies end within what the fit measured for them.
             let weight = now.bytes.saturating_sub(weighed_before.bytes) as u64;
-            st.largest = st.largest.max(weight);
             st.armed += 1;
             st.tally[at].0 += 1;
             if let Some(key) = key.as_ref() {
@@ -1534,6 +1741,34 @@ impl Shell {
                 if !st.held.iter().any(|held| Some(&held.key) == key.as_ref()) {
                     return Ok(());
                 }
+            }
+            // A body heavier than it was priced at, past what the card has
+            // beside the driver's floor, is given back too. The driver may
+            // keep what it freed: the captures after it find no room and are
+            // stated eager.
+            let (shown, kept) = self.shown_and_kept()?;
+            if st.alone
+                && !st.verify
+                && !st.from_record
+                && !seats_body(shown, kept, 0)
+                && let Some(given) = st.held.pop_if(|held| Some(&held.key) == key.as_ref())
+            {
+                self.cache.forget_body(&given.key);
+                st.took = st.took.map(|took| took.saturating_sub(given.weight));
+                st.armed -= 1;
+                st.tally[given.at].0 -= 1;
+                tracing::warn!(
+                    "{} at bucket {} took {} MiB and left the card {} MiB free, under the {} MiB \
+                     kept for the driver and the widest fire: it is given back, and runs eagerly",
+                    given.target,
+                    given.bucket,
+                    given.weight >> 20,
+                    shown >> 20,
+                    kept >> 20,
+                );
+                st.given_back
+                    .push((given.bucket, given.target, given.treatment));
+                return Ok(());
             }
             if now.bodies > weighed_before.bodies {
                 st.weighed[at].0 += now.bytes.saturating_sub(weighed_before.bytes);
@@ -1680,10 +1915,8 @@ impl Shell {
             for (bucket, target, treatment) in &st.planned {
                 let shape = &self.steps.shapes[treatment.shape];
                 let recorded = held.contains(&(*bucket, target.to_string(), treatment.rs));
-                *self
-                    .walked
-                    .entry((shape.treatment, *bucket))
-                    .or_insert(true) &= recorded;
+                let at = self.walked.entry((shape.treatment, *bucket)).or_default();
+                *at = (at.0 + usize::from(recorded), at.1 + 1);
             }
         }
         let stats = self.cache.body_stats();
@@ -1700,7 +1933,8 @@ impl Shell {
             Seal::Partial { never: st.never }
         };
         let pool_line = format!(
-            "pool declared {} MiB, high water {} MiB, committed {} MiB, spare under the ceiling {} MiB",
+            "while they armed: pool declared {} MiB, high water {} MiB, committed {} MiB, spare under \
+             the ceiling {} MiB",
             self.pools.declared_bytes() >> 20,
             self.pools.high_water_bytes() >> 20,
             self.pools.committed_bytes() >> 20,
@@ -1723,6 +1957,7 @@ impl Shell {
             never_from: st.never_from,
             belted: st.belted,
             starved: st.starved,
+            priced: st.priced,
             peer_stopped: st.peer_stopped,
             declines: stats.tally.declines,
             refusals: stats.tally.refusals,
@@ -1822,8 +2057,7 @@ impl Shell {
         {
             return Err(Fault::Residency(format!(
                 "this deployment's graph bodies would not record: {} of {attempted} \
-                 compositions armed{}, with room left. Lower `[engine] max_context`, raise \
-                 `[engine.memory] budget_device`, or free what else holds the device; on a \
+                 compositions armed{}, with room left. {} On a \
                  device another process shares, state `[engine.memory] budget_device` as this \
                  engine's part of it, so the fit leaves the other process its room. \
                  ({report})",
@@ -1835,6 +2069,7 @@ impl Shell {
                     ),
                     None => String::new(),
                 },
+                crate::store::shorter(self.voxels.is_some()),
             )));
         }
         if super::diag::on().arm_trace {
@@ -1891,6 +2126,7 @@ pub struct Armed {
     pub never_from: u32,
     pub belted: bool,
     pub starved: Option<u64>,
+    pub priced: Option<(u64, u64)>,
     pub peer_stopped: bool,
     pub declines: u64,
     pub refusals: u64,
@@ -1972,7 +2208,14 @@ impl core::fmt::Display for Armed {
                         spare >> 20
                     ),
                     None if self.belted => "record::MAX_BODIES".to_string(),
-                    None => "the bodies' hold".to_string(),
+                    None => match self.priced {
+                        Some((price, left)) => format!(
+                            "the bodies' hold (the next priced at {} MiB, {} MiB left it)",
+                            price >> 20,
+                            left >> 20
+                        ),
+                        None => "the bodies' hold".to_string(),
+                    },
                 },
                 self.never_from,
             )?,
@@ -1995,10 +2238,47 @@ impl core::fmt::Display for Armed {
     }
 }
 
+/// Whether arming captures without asking the card for room: on a figure
+/// `recorded` when this deployment last armed, `at_load`, or `rearming` what it
+/// held. One that arms late, its pool already stated, asks: a record counts the
+/// captures alone, and what the warm fires load beside them came out of the one
+/// sequence the pool was stated to hold, which no fit after it may shorten.
+const fn unpriced(recorded: bool, at_load: bool, rearming: bool) -> bool {
+    recorded && at_load || rearming
+}
+
 /// Whether a card showing `shown` bytes free captures another body of
 /// `price` and still keeps `kept`.
 const fn seats_body(shown: u64, kept: u64, price: u64) -> bool {
     shown >= kept.saturating_add(price)
+}
+
+/// What the next capture is priced at beside bodies held of these `weights`:
+/// twice their average, or the heaviest of them where that is more, the one
+/// that reads heaviest counted in neither. A weight is what the card lost
+/// across a capture, and one read while another process moves the card's
+/// memory can be a hundred times its body's: it is no price of the next one.
+/// Beside one alone, whose reading may be such, it is `stated`: what its own
+/// launches weigh by an A40's ([`record::weighed_at`]). Not the most launches
+/// of any: a speech model's widest took more than was spare, and its second
+/// body, a few MiB, was left eager for it. The first is priced at nothing.
+fn next_body(weights: impl Iterator<Item = u64>, stated: u64) -> u64 {
+    let (mut first, mut second, mut rest, mut bodies) = (0, 0, 0u64, 0u64);
+    for weight in weights {
+        bodies += 1;
+        if weight > first {
+            rest += first;
+            (first, second) = (weight, first);
+        } else {
+            rest += weight;
+            second = second.max(weight);
+        }
+    }
+    match bodies {
+        0 => 0,
+        1 => stated,
+        _ => second.max(2 * rest / (bodies - 1)),
+    }
 }
 
 /// Whether bodies weighing `bytes` have spent an allowance of `allowance`:
@@ -2464,6 +2744,48 @@ mod resolve_coverage_tests {
 #[cfg(test)]
 mod seats_body_tests {
     use super::seats_body;
+
+    /// That mixture's bodies of 12 MiB, and one that takes 90: seated at
+    /// their price, it leaves the card under the driver's floor and is given
+    /// back; one of their own weight is not.
+    #[test]
+    fn a_body_heavier_than_its_price_leaves_the_driver_its_floor() {
+        const MIB: u64 = 1 << 20;
+        let (floor, shown) = (engine::SAFETY_FLOOR_BYTES, 128 * MIB);
+        let price = super::next_body([12 * MIB; 40].into_iter(), 0);
+        assert!(seats_body(shown, floor, price));
+        assert!(!seats_body(shown - 90 * MIB, floor, 0));
+        assert!(seats_body(shown - 12 * MIB, floor, 0));
+    }
+
+    /// A speech model at 7900 MiB and at 8190: its bodies took the 112 MiB
+    /// recorded, their warm fires 155 more, and either load was refused for the
+    /// same 154 MiB once armed.
+    #[test]
+    fn a_late_arming_asks_for_room_whatever_is_recorded() {
+        assert!(!super::unpriced(true, false, false));
+        assert!(super::unpriced(true, true, false));
+        assert!(super::unpriced(true, false, true), "what it held");
+    }
+
+    /// VoxCPM2 at 8 GiB on a shared A40: bodies of 2 to 14 MiB, and one read
+    /// at 168 while its neighbours moved. The next one was priced at that,
+    /// and an earlier load refused 28 of its 87 with 542 MiB spare.
+    #[test]
+    fn a_weight_read_while_the_card_moved_prices_no_other_body() {
+        const MIB: u64 = 1 << 20;
+        let next = |held: &[u64]| {
+            super::next_body(held.iter().map(|mib| mib * MIB), 9 * MIB) as f64 / MIB as f64
+        };
+        // (the others average 8)
+        assert_eq!(next(&[2, 4, 14, 12, 168, 8]), 16.0);
+        // read so among the first, it is no average's either
+        assert_eq!(next(&[168, 2, 4]), 6.0);
+        // bodies as heavy as that are priced at it
+        assert_eq!(next(&[168, 168]), 336.0);
+        // the first of all, read so, is no price of the second
+        assert_eq!((next(&[]), next(&[168])), (0.0, 9.0));
+    }
 
     /// A 37B mixture held whole on a 48 GB card: 111 bodies of 1424 MiB
     /// armed with what was given back counted as room, down to 8 MiB of the

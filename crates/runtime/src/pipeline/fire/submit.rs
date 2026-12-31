@@ -73,6 +73,23 @@ pub(super) fn pass_lanes<C: FireContext>(
 pub(super) type CursorCell =
     std::sync::Arc<std::sync::Mutex<crate::inferlet::host::working_set::Cursor>>;
 
+/// Why this engine does not serve a model's pictures, where they read their
+/// own rows ahead (`attn.paged`'s `ceiling`) and its attention does not: said
+/// at the load, and to each request that carries one.
+pub(crate) const PICTURES_READ_AHEAD: &str = "this model's pictures read their own rows ahead \
+     (`attn.paged`'s `ceiling`), which this engine's attention does not; it serves the model's \
+     text alone";
+
+/// The refusal of a pass carrying a picture this engine cannot read: the
+/// request's own to change (its text alone is served), so its client reads
+/// it ([`::engine::REQUEST_REFUSED`]).
+pub(crate) fn pictures_refused() -> String {
+    format!(
+        "[{}] pipeline: {PICTURES_READ_AHEAD}",
+        ::engine::REQUEST_REFUSED
+    )
+}
+
 /// The token a working set's lanes name it by to the engine
 /// ([`::engine::KvDelta::set`]): never 0, which names no set.
 pub(super) fn set_token(ws: crate::store::kv::page_table::WorkingSetId) -> u64 {
@@ -256,6 +273,33 @@ pub(super) fn pass_fold(
         cursor.lock().unwrap().accept_all();
     }
     fold
+}
+
+/// Why a pass cannot run on state that folds every row a fire writes
+/// (`RsStore::folds_as_run`): it holds rows back, or several of its lanes
+/// write one set. A draft's rejected rows, a sibling beam's would stay in
+/// the state, and every row after them be answered over it. `rows` is each
+/// lane's.
+pub(super) fn holds_back<'a>(
+    fold: &geometry::Fold,
+    mut groups: impl Iterator<Item = &'a [usize]>,
+    rows: &[usize],
+) -> Option<String> {
+    let kept = |lane: usize| {
+        fold.of(lane)
+            .is_none_or(|count| (count as usize) < rows[lane])
+    };
+    let (what, lane) = groups.find_map(|group| match *group {
+        [lane] => kept(lane).then_some(("holds rows back from its state", lane)),
+        [lane, ..] => Some(("shares its working set with other lanes", lane)),
+        [] => None,
+    })?;
+    Some(format!(
+        "lane {lane} {what}, and this model's recurrent state folds every row as it runs, no \
+         buffer keeping them: a draft's verify, a beam or a pass that may be taken back would be \
+         answered wrongly on it. Load the model with `[runtime] retraction = true` for one (the \
+         CPU engine has none), or fold every row a pass writes, a lane a set"
+    ))
 }
 
 /// The outputs a fire just reserved its moves for publishes to the host:
@@ -501,6 +545,8 @@ pub(super) fn written_span_of(
     lanes: &[usize],
     page: Option<u32>,
 ) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
+    // (a set written by readings that read no row of the kv list alone)
+    let page = page.filter(|_| !pageless(req, lanes));
     let rows = lanes
         .iter()
         .filter_map(|&lane| req.lanes.get(lane))
@@ -522,6 +568,26 @@ pub(super) fn written_span_of(
         None => 0..0,
     };
     (start..end, pages)
+}
+
+/// Whether none of `lanes` reads a row of the kv list: the rows they write
+/// are the set's ledger's, and take no pages.
+pub(super) fn pageless(req: &crate::engine::FireRequest, lanes: &[usize]) -> bool {
+    let mut read = (lanes.iter()).filter_map(|&lane| req.lanes.get(lane));
+    read.clone().next().is_some() && read.all(|lane| lane.pageless)
+}
+
+/// What `lanes`, one set's, write of it at `span` ([`written_span_of`]).
+pub(super) fn host_written(
+    req: &crate::engine::FireRequest,
+    lanes: &[usize],
+    (slots, pages): &(std::ops::Range<u64>, std::ops::Range<u64>),
+) -> Written {
+    // (no context bounds rows that take no pages)
+    match pageless(req, lanes) {
+        true => Written::Span(0..0, 0),
+        false => Written::Span(pages.clone(), slots.end),
+    }
 }
 
 pub(super) async fn open_pipeline<C: FireContext>(
@@ -556,10 +622,24 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     req: &mut crate::engine::FireRequest,
 ) -> Anyhow<Result<(), String>> {
     let pass = ctx.resources().get(fwd)?;
-    Ok(
-        crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req)
-            .map_err(|refusal| format!("pipeline: {refusal}")),
-    )
+    if let Err(refusal) = crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req) {
+        return Ok(Err(format!("pipeline: {refusal}")));
+    }
+    let sets = pass.kv_lanes.clone();
+    let placed = pass.devgeo.is_some() || pass.instance.program.binds_pages;
+    for (lane, rep) in req.lanes.iter_mut().zip(sets) {
+        let set: Resource<KvWorkingSet> = Resource::new_borrow(rep);
+        let set = ctx.resources().get(&set)?;
+        lane.adapter = set.adapter;
+        // Rows no reading takes from the kv list take pages of it all the
+        // same where the device names their slots through the set's table,
+        // and in a set that shares: its pages' keys name its checkpoints.
+        lane.pageless = lane.pageless && !placed && {
+            let stores = crate::store::registry::get(set.model, set.engine);
+            !crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| kv.shares(set.id))
+        };
+    }
+    Ok(Ok(()))
 }
 
 /// Each lane's bound spans as runs over its tokens.
@@ -620,7 +700,8 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 
 /// Refuses at admission any pass whose media spans or voxel clips can never
 /// fit a fire on `limits`:
-/// - more images than `limits.max_images`,
+/// - more images than `limits.max_images` in one run, or in all of them where
+///   the pass is not cut between its runs,
 /// - any single indivisible image span whose token rows exceed
 ///   `limits.max_forward_tokens` or whose patch rows exceed `limits.max_patch_rows`,
 /// - more voxel clips than `limits.max_clips` (its voxel rows are its
@@ -662,11 +743,14 @@ fn pass_media_fits(
         }
     }
     let total_images = if !matched.is_empty() {
-        matched
-            .iter()
-            .filter(whole)
-            .map(|run| run.run.stills.len())
-            .sum()
+        let counts = (matched.iter().filter(whole)).map(|run| run.run.stills.len());
+        // A pass cut between its runs has them in fires of their own (a
+        // page's tiles): each must fit one.
+        if separable_rows(req) && req.lanes[0].mask.is_none() {
+            counts.max().unwrap_or(0)
+        } else {
+            counts.sum()
+        }
     } else if split_rows {
         0
     } else {
@@ -711,6 +795,18 @@ fn pass_media_fits(
     Ok(())
 }
 
+/// The token rows a fire of `req`'s lanes holds at most, every lane's
+/// together: the least their classes state
+/// (`poem_ir::LaneClass::fire_rows`), `None` where none does.
+pub(crate) fn row_ceiling(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Option<u32> {
+    (req.lanes.iter())
+        .filter_map(|lane| classes.of(lane.word)?.fire_rows)
+        .min()
+}
+
 /// The voxel rows a fire of `req`'s voxel lanes carries at most: the least
 /// of their classes' (`poem_ir::LaneClass::voxel_rows`), the fire's arena
 /// carving each voxel value at the widest growth it holds; `None` where it
@@ -751,29 +847,112 @@ pub(crate) fn voxel_ceiling(
         })
 }
 
-/// Refuses at admission a pass with a lane past the learned position table
+/// Refuses at admission a lane reading out some of its rows alone, where its
+/// class reads each row beside the one read out of it
+/// (`poem_ir::LaneClass::reads_out_whole`): a draft head would take one row's
+/// position and slot for another's.
+pub(crate) fn admit_pass_readouts(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Result<(), String> {
+    for (at, lane) in req.lanes.iter().enumerate() {
+        if !(classes.of(lane.word)).is_some_and(|class| class.reads_out_whole) {
+            continue;
+        }
+        let rows = lane.tokens.len();
+        let read = match &lane.readout {
+            ::engine::Readout::None => 0,
+            ::engine::Readout::Last => rows.min(1),
+            ::engine::Readout::Rows(rows) => rows.len(),
+        };
+        if read != rows {
+            return Err(format!(
+                "pipeline: lane {at} drafts after each of its {rows} rows and reads out {read}; \
+                 read out every row of a pass that drafts"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses at admission a lane that keeps one group of a clip's frames
+/// (`poem_ir::LaneClass::frames`) on a working set that holds another's: a
+/// record holds them in one place. The first group a set runs stays with it.
+pub(crate) fn admit_pass_frames(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+    sets: &[crate::store::rs::RsWorkingSetId],
+    store: &std::sync::Mutex<crate::store::rs::RsStore>,
+) -> Result<(), String> {
+    for (at, (lane, &set)) in req.lanes.iter().zip(sets).enumerate() {
+        let Some(group) = classes.of(lane.word).and_then(|class| class.frames) else {
+            continue;
+        };
+        let kept = store.lock().unwrap().keep_frames(set, group);
+        if !kept.map_err(|error| format!("pipeline: {error}"))? {
+            return Err(format!(
+                "pipeline: lane {at}'s working set holds the frames another reading of the \
+                 model keeps of a clip, and this one's would lie over them: give each reading \
+                 a working set of its own"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses at admission a pass with a lane past the most rows its program
+/// states (`poem_ir::LaneClass::most`), or past the learned position table
 /// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
 /// device reads as the table's first. A lane stating no positions runs on
-/// from the rows it is known to hold (`held`).
+/// from the rows it is known to hold (`held`). A class reading its table at
+/// its positions less a row input of the guest's
+/// (`poem_ir::LaneClass::positions_less`) holds that many past the lane's
+/// value of it (`staged`, its first row's as the host stages it).
 pub(crate) fn admit_pass_positions(
     req: &crate::engine::FireRequest,
     classes: &poem_ir::LaneClasses,
     held: impl Fn(usize) -> u32,
+    staged: impl Fn(usize, u32) -> Option<u32>,
 ) -> Result<(), String> {
     for (at, lane) in req.lanes.iter().enumerate() {
-        let Some(rows) = classes.of(lane.word).and_then(|class| class.positions) else {
+        let Some(class) = classes.of(lane.word) else {
             continue;
         };
-        let end = match lane.positions.iter().max() {
+        if class.positions.is_none() && class.most.is_none() {
+            continue;
+        }
+        let mut end = match lane.positions.iter().max() {
             Some(&last) => u64::from(last) + 1,
             None => u64::from(held(at)) + lane.tokens.len() as u64,
         };
-        if end > u64::from(rows) {
+        if let Some(input) = class.positions_less {
+            let Some(less) = staged(at, input) else {
+                return Err(crate::planner::lead_code(
+                    crate::planner::CONTEXT_EXCEEDED,
+                    format!(
+                        "pipeline: lane {at} reads its position table at its positions less its \
+                         input #{input}, whose rows the host does not hold here; feed that \
+                         input's rows from the host"
+                    ),
+                ));
+            };
+            end = end.saturating_sub(u64::from(less));
+        }
+        if let Some(rows) = class.positions.filter(|&rows| end > u64::from(rows)) {
             return Err(crate::planner::lead_code(
                 crate::planner::CONTEXT_EXCEEDED,
                 format!(
                     "pipeline: lane {at} would hold {end} tokens, past the {rows} its model has \
                      positions for; send fewer tokens"
+                ),
+            ));
+        }
+        if let Some(most) = class.most.filter(|&most| end > u64::from(most)) {
+            return Err(crate::planner::lead_code(
+                crate::planner::CONTEXT_EXCEEDED,
+                format!(
+                    "pipeline: lane {at} would hold {end} tokens, past the {most} its model \
+                     reads; send fewer tokens"
                 ),
             ));
         }
@@ -1060,6 +1239,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // from where its record stands: the fire goes ahead of the settle.
         // It could not wait for it: a frame's fires are dispatched once all
         // of them have arrived, this one among them.
+        if let Err(refusal) =
+            states_stand(ctx, &fwd, (&pipe_fires, &pipeline_failure, &pipeline_scope)).await?
+        {
+            return Ok(Err(refusal));
+        }
         let pass_lanes = pass_lanes(ctx, &fwd)?;
         let ws = pass_lanes.kv[0].clone();
         let stores = crate::store::registry::get(ws.model, ws.engine);
@@ -1144,20 +1328,22 @@ pub async fn submit_pass_stamped<C: FireContext>(
             && crate::model::model().picture_ceilings()
             && !spec.as_ref().is_some_and(|spec| spec.picture_ceilings)
         {
-            return Ok(Err(
-                "pipeline: this model's pictures read their own rows ahead (`attn.paged`'s \
-                 `ceiling`), which this engine's attention does not; it serves the model's \
-                 text alone"
-                    .to_owned(),
-            ));
+            return Ok(Err(pictures_refused()));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let served = crate::model::model();
         let classes = served.classes();
-        if let Err(refusal) = admit_pass_positions(&req, classes, |at| req.lanes[at].kv.held) {
+        if let Err(refusal) = admit_pass_positions(
+            &req,
+            classes,
+            |at| req.lanes[at].kv.held,
+            |at, input| staged_row_value(&cells, &req.lanes[at].inputs, input),
+        ) {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = admit_pass_voxels(&req, classes) {
+        if let Err(refusal) =
+            admit_pass_voxels(&req, classes).and_then(|()| admit_pass_readouts(&req, classes))
+        {
             return Ok(Err(refusal));
         }
         let wide = reads_each_other(&req);
@@ -1187,15 +1373,15 @@ pub async fn submit_pass_stamped<C: FireContext>(
             Ok(reserve) => reserve,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = crate::inferlet::process::said(
+        let seated = crate::inferlet::process::said(
             "seat the lanes",
             ctx.process_id(),
             seat_lane_slots(&mut req, &stores, &groups),
-        )
-        .await
-        {
-            return Ok(Err(refusal));
-        }
+        );
+        let seats = match seated.await {
+            Ok(seats) => seats,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         for (group, (_, lanes)) in groups.iter().enumerate() {
             let end = lanes
                 .iter()
@@ -1217,11 +1403,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 return Ok(Err(format!("pipeline: KV working set {refusal}")));
             }
         }
-        let rs_ws_ids =
-            match bound_rs_working_sets(ctx, &ws, &rs_reps, &req.qo_indptr(), &pipeline_scope)? {
-                Ok(ids) => ids,
-                Err(error) => return Ok(Err(error)),
-            };
+        let rs_ws_ids = match bound_rs_working_sets(
+            ctx,
+            &fwd,
+            &pass_lanes.kv,
+            &rs_reps,
+            &req.qo_indptr(),
+            &pipeline_scope,
+        )? {
+            Ok(ids) => ids,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(refusal) = admit_pass_frames(&req, classes, &rs_ws_ids, &stores.rs) {
+            return Ok(Err(refusal));
+        }
         // On a set with a recurrent state a run-ahead fire folds
         // no further than the rows the program has accepted, so a stop can
         // take back the rest; a fire whose tokens the host places is
@@ -1242,6 +1437,16 @@ pub async fn submit_pass_stamped<C: FireContext>(
             &groups,
             &landings,
         );
+        if !rs_ws_ids.is_empty() && stores.rs.lock().unwrap().folds_as_run() {
+            let rows: Vec<usize> = req.lanes.iter().map(|lane| lane.tokens.len()).collect();
+            if let Some(why) = holds_back(
+                &fold,
+                groups.iter().map(|(_, group)| group.as_slice()),
+                &rows,
+            ) {
+                return Ok(Err(format!("pipeline: {why}")));
+            }
+        }
         let window_state = crate::model::model().rs_caps().window_state;
         let window_only = window_only(&stores, window_state);
         // A long host pass runs as several fires; all but the last run the
@@ -1261,7 +1466,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let plain = switched.plain();
         let keyable = decode_envelope.is_none()
             && !wide
-            && plain
+            && switched.keyed()
             && groups.len() == 1
             && !adapted
             && !fire_wide_mask;
@@ -1331,7 +1536,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // their way and nothing names its own yet.
         let mut asked_to_share = false;
         let mut key_domain = None;
-        let mut pass_slots = (keyed > 0)
+        let mut pass_slots = (keyed > 0 && !pageless(&full, &[0]))
             .then(|| {
                 let lane = &full.lanes[0];
                 let start = u64::from(lane.kv.held);
@@ -1399,17 +1604,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 ),
             )
             .await;
-            crate::offload::prefill::before_pass(
-                pid,
-                &stores,
-                engine,
-                domain,
-                ws.id,
-                u64::from(lane.kv.held),
-                &lane.tokens,
-                slots,
-            )
-            .await;
+            // (a peer is asked for a prompt's rows, not for an adapter's)
+            if lane.adapter.is_none() {
+                crate::offload::prefill::before_pass(
+                    pid,
+                    &stores,
+                    engine,
+                    domain,
+                    ws.id,
+                    u64::from(lane.kv.held),
+                    &lane.tokens,
+                    slots,
+                )
+                .await;
+            }
             // A pass that computes a run a peer streams taps its fires.
             crate::offload::stream::bind(pid, &stores, ws.id, u64::from(lane.kv.held), slots);
         }
@@ -1427,6 +1635,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     &stores,
                     &ws,
                     &full,
+                    &named,
                     slots,
                     attach,
                     folds,
@@ -1443,6 +1652,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 &stores,
                 &ws,
                 &full,
+                &named,
                 slots,
                 quorum_pipeline_id,
             )
@@ -1470,13 +1680,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     let engine = ws.engine;
                     let pin = |pins| crate::scheduler::pin_vm(engine, pins);
                     let held = super::promote::hold_cached(
-                        &stores, ws.id, &full, slots, attach, folds, page_size, pin,
+                        &stores, ws.id, &full, &named, slots, attach, folds, page_size, pin,
                     );
                     Some(held.await)
                 } else {
                     None
                 };
-                let cached = held.as_ref().map(super::promote::HeldRun::run);
+                let cached = held.as_ref().map(super::promote::HeldRun::found);
                 super::promote::supply_async(
                     ws.engine, &stores, ws.id, &full, &named, slots, attach, folds, page_size,
                     cached,
@@ -1560,6 +1770,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let held = u64::from(full.lanes[0].kv.held);
         // The rows it computes from here, sealed for its claims' waiters
         // once its fires land.
+        let run_ends: Vec<u64> = (named.run_ends())
+            .map(|end| u64::from(held_before) + end)
+            .collect();
         let mut sealing = coalesced.take().map(|claims| SealOnLanding {
             claims,
             stores: stores.clone(),
@@ -1567,6 +1780,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             start: held,
             slots: pass_slots.clone().unwrap_or_default(),
             page_size,
+            ends: run_ends.clone(),
             failure: pipeline_failure.clone(),
         });
         let reach = held + full.lanes[0].tokens.len() as u64;
@@ -1580,6 +1794,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     as usize
             }
         };
+        // A state, a window's ring too, is kept at the very row a picture ends
+        // at, named by the hash of its last.
+        let ends_at = |row: u64| {
+            pass_slots.is_some() && row > u64::from(page_size.max(1)) && run_ends.contains(&row)
+        };
         let checkpoints: Vec<u64> = match state {
             Some(_) if asked_to_share => checkpoint_rows(
                 &ctx.resources().get(&fwd)?.bindings.checkpoints,
@@ -1591,6 +1810,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     let rows = row.saturating_sub(base);
                     base + named.whole(base, rows, u64::from(page_size.max(1)))
                 },
+                ends_at,
             ),
             _ => Vec::new(),
         };
@@ -1671,7 +1891,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
         );
         let capacity = spec
             .as_ref()
-            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens);
+            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens)
+            .min(class_rows(&full) as usize);
         let widest_rows = match checked_piece_width(&cuts, &pass_matched, capacity) {
             Ok(rows) => rows,
             Err(refusal) => return Ok(Err(refusal)),
@@ -1989,7 +2210,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .collect();
             let (slots, _) = spans[0].clone();
             let at_row = |rs, row: u64, snapshot| {
-                let pages = row / u64::from(page_size.max(1));
+                let page = u64::from(page_size.max(1));
+                let pages = row.div_ceil(page);
+                // (inside a page, `pass_slots` names it: `ends_at`)
+                let key = if row.is_multiple_of(page) {
+                    keys.get(pages as usize - 1)
+                } else {
+                    (pass_slots.as_ref()).and_then(|slots| slots.get((row - held) as usize - 1))
+                };
                 TakeCheckpoint {
                     kv: ws.id,
                     rs,
@@ -1997,7 +2225,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     declined: false,
                     pages,
                     page_size,
-                    key: keys.get(pages as usize - 1).copied(),
+                    key: key.copied(),
                 }
             };
             let mut checkpoints_here: Vec<TakeCheckpoint> = match state {
@@ -2019,7 +2247,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .map(|&group| {
                     let written = match &paged_reserve {
                         Some(reserves) => Written::Pages(reserves[group].clone()),
-                        None => Written::Span(spans[group].1.clone(), spans[group].0.end),
+                        None => host_written(&req, &piece_groups[group].1, &spans[group]),
                     };
                     (&group_sets[group], written)
                 })
@@ -2089,7 +2317,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             .await;
             let Reserved {
                 leases,
-                copies: (copy_src, copy_dst),
+                copies,
                 kvtxns,
                 rs: rs_prepared,
                 epoch,
@@ -2218,14 +2446,22 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 None,
                 "a lane whose fold the device counts asks for its report"
             );
-            rs::apply_shared(&mut req, stores.shared.as_ref(), Some(&rs_prepared));
+            rs::apply_shared(
+                &mut req,
+                stores.shared.as_ref(),
+                Some(&rs_prepared),
+                &copies,
+            );
             checkpoints_here.extend(
                 rs_prepared
                     .snapshots
                     .iter()
                     .map(|snap| at_row(snap.snapshot, slots.start + u64::from(snap.row), true)),
             );
-            let rs_copy = rs_prepared.state_copy();
+            if rs_prepared.copies_unstated(stores.shared.is_some(), &copies) {
+                record_submit_failure(ctx, &fwd, &pipeline_failure, rs::UNSTATED);
+                return Ok(Err(rs::UNSTATED.to_string()));
+            }
             let rstxns = RsTxnsGuard::new(model, engine, rs_prepared.txn);
             let give_back =
                 super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
@@ -2240,29 +2476,29 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if let Some(reservation) = &ticket_reservation {
                 reservation.apply_to(&mut req);
             }
+            let reads = match last {
+                true => host_reads(&cells, &accesses),
+                false => Vec::new(),
+            };
             // A run-ahead fire's rows on a set with a recurrent state or
             // windows wait for the program to take what it publishes.
-            let run_ahead_reads = (last && decode_envelope.is_some() && lags && !final_rows)
-                .then(|| host_reads(&cells, &accesses));
+            let run_ahead_reads =
+                (last && decode_envelope.is_some() && lags && !final_rows).then(|| reads.clone());
 
             let scheduler_clock = crate::scheduler::probe::ProbeClock::start();
-            let submit_error =
-                crate::scheduler::submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
-                    &scheduler,
-                    req,
-                    instance_id,
-                    pid,
-                    quorum_pipeline_id,
-                    completion.clone(),
-                    copy_src,
-                    copy_dst,
-                    rs_copy,
-                    frames[at],
-                    adapted,
-                    Some(give_back.clone()),
-                )
-                .err()
-                .map(|error| format!("{error:#}"));
+            let submit_error = crate::scheduler::submit_prebuilt_tracked_async_on(
+                &scheduler,
+                req,
+                instance_id,
+                pid,
+                quorum_pipeline_id,
+                completion.clone(),
+                frames[at],
+                adapted,
+                Some(give_back.clone()),
+            )
+            .err()
+            .map(|error| format!("{error:#}"));
             crate::probe_fire_record!(submit_probe.scheduler_submit_us, scheduler_clock.elapsed());
             if let Some(error) = submit_error {
                 let reason = format!("pipeline: submit failed: {error}");
@@ -2281,6 +2517,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
             super::note_device_folds(&give_back, &parts);
             unsettle(&stores, &completion, &mut parts);
             submitted.push(completion.clone());
+            let ridden = Arc::clone(&seats);
+            completion.on_settled(move || drop(ridden));
             if let Some(reservation) = ticket_reservation {
                 reservation.commit();
             }
@@ -2336,6 +2574,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     engine,
                     fwd_rep,
                     cells: cells.clone(),
+                    reads,
                     failure: pipeline_failure.clone(),
                     retired: None,
                     lane: Some(quorum_pipeline_id),
@@ -2737,4 +2976,56 @@ pub(super) async fn pipeline_close_inner<C: FireContext>(
 
 pub async fn pipeline_close<C: FireContext>(ctx: &mut C, this: Resource<Pipeline>) -> Anyhow<()> {
     pipeline_close_inner(ctx, &this).await
+}
+
+/// The first row of guest input `input` among a lane's `feeds`, as the host
+/// holds it in one of `cells` (put, set, or seeded where nothing writes it
+/// after); `None` where the host holds none of it.
+pub(crate) fn staged_row_value(
+    cells: &crate::pipeline::channel::BoundCells,
+    feeds: &[::engine::fire::InputFeed],
+    input: u32,
+) -> Option<u32> {
+    let feed = feeds.iter().find(|feed| feed.id == input)?;
+    let cell = cells
+        .iter()
+        .find(|cell| cell.lock().unwrap().global_id == feed.channel)?;
+    // (put by the host, set over it, or seeded where it was made)
+    let bytes = crate::pipeline::channel::staged_put_bytes(cell).or_else(|| {
+        let cell = cell.lock().unwrap();
+        cell.front_override().or_else(|| cell.standing_seed())
+    })?;
+    let first: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    u32::try_from(i32::from_le_bytes(first)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    /// On state that folds as it runs a pass folds every row it writes, a
+    /// lane a set; one that would keep a row back is refused.
+    #[test]
+    fn a_pass_that_holds_rows_back_from_state_that_cannot_is_refused() {
+        use super::super::geometry::Fold;
+        let refused = |fold: Fold, lanes: &[&[usize]], rows: &[usize]| {
+            super::holds_back(&fold, lanes.iter().copied(), rows).is_some()
+        };
+        let all = || Fold::Host(vec![u32::MAX]);
+        assert!(!refused(all(), &[&[0], &[1]], &[8, 1]));
+        assert!(!refused(Fold::Host(vec![8]), &[&[0]], &[8]));
+        assert!(refused(Fold::Host(vec![4]), &[&[0]], &[8]));
+        assert!(refused(Fold::Device, &[&[0]], &[1]));
+        assert!(refused(all(), &[&[0, 1]], &[1, 1]));
+    }
+
+    /// A pass carrying a picture this engine's attention cannot read ahead is
+    /// refused as the request's own to change, led by its code
+    /// ([`::engine::REQUEST_REFUSED`]): a client is told the sentence with a
+    /// 400, not that the server failed.
+    #[test]
+    fn a_picture_this_engine_cannot_read_ahead_is_the_request_s_own_refusal() {
+        let refused = super::pictures_refused();
+        let code = format!("[{}] ", ::engine::REQUEST_REFUSED);
+        assert!(refused.starts_with(&code), "{refused}");
+        assert!(refused.ends_with(super::PICTURES_READ_AHEAD), "{refused}");
+    }
 }

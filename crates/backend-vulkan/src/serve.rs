@@ -40,6 +40,9 @@ pub struct Shelf {
     /// Fills derived without a walk.
     derived_fills: u64,
 
+    /// The shapes the arm walk left out whose first fire tried a lay.
+    left_out: std::collections::HashSet<crate::record::Key>,
+
     /// What a verifying load's walks held its fills to.
     verified: Verified,
     /// The first arm's fills' image bytes, and how many.
@@ -75,9 +78,9 @@ impl Shelf {
     }
 }
 
-/// A walk's picks on its arm and rung: what names its family to a
-/// lay-only pass.
-fn picked(arm: usize, rung: usize, picks: u64) -> u64 {
+/// A walk's picks on its arm, its rung and the tokens its carried rows are
+/// stated by: what names its family to a lay-only pass.
+fn picked(arm: usize, rung: (usize, u32), picks: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (arm, rung, picks).hash(&mut h);
@@ -375,9 +378,15 @@ impl Serve for Api {
         }
     }
 
-    fn tier(_device: &Context) -> backend_gpu::kernels_slang::Tier {
-        // Vulkan's tactics read their own tuning, not the tier.
-        backend_gpu::kernels_slang::Tier::Subgroup
+    /// The subgroup tier where every subgroup holds the 32-lane strip its
+    /// kernels fold. The tactics read their own tuning; the catalog's plans
+    /// read this.
+    fn tier(device: &Context) -> backend_gpu::kernels_slang::Tier {
+        if device.lanes() >= 32 {
+            backend_gpu::kernels_slang::Tier::Subgroup
+        } else {
+            backend_gpu::kernels_slang::Tier::Baseline
+        }
     }
 
     fn compiled(pipelines: &Pipelines) -> u64 {
@@ -478,14 +487,20 @@ impl Serve for Api {
         probed.replay_spanned()
     }
 
-    fn shelf(
+    fn shelf_room(device: &Context) -> backend_gpu::serve::ShelfRoom {
+        // (host memory: the device's where the two are one)
+        let unified = backend_gpu::backend::Context::memory(device).unified();
+        backend_gpu::serve::ShelfRoom {
+            rings: u64::from(unified),
+            ..Default::default()
+        }
+    }
+
+    fn fire_block(
         device: &Context,
         pipelines: &Pipelines,
-        readout: &[Buffer],
-        weights_stream: bool,
         fires: backend_gpu::serve::FireBound,
-        guest: backend_gpu::serve::GuestRoom,
-    ) -> Result<Shelf> {
+    ) -> u64 {
         // An arm's fire block holds what its widest fire lays: each dispatch's
         // group counts and its scalars at the uniform alignment, each with
         // its alignment's slack, and the readout copier's region tables.
@@ -507,9 +522,20 @@ impl Serve for Api {
         let copier = 16 + uniform + storage + 64;
         // Twice the naming walk's widest fire: a fire that buffers its rows
         // copies them a lane at a time, past what the naming walk counted.
-        let bytes = 2 * u64::from(fires.dispatches.max(1)) * (per_dispatch + copier)
+        2 * u64::from(fires.dispatches.max(1)) * (per_dispatch + copier)
             + fires.readout_rows * 16
-            + tables;
+            + tables
+    }
+
+    fn shelf(
+        device: &Context,
+        pipelines: &Pipelines,
+        readout: &[Buffer],
+        weights_stream: bool,
+        fires: backend_gpu::serve::FireBound,
+        guest: backend_gpu::serve::GuestRoom,
+    ) -> Result<Shelf> {
+        let bytes = Self::fire_block(device, pipelines, fires);
         let arms = (0..readout.len())
             .map(|_| crate::device::ArmBlock::new(device, bytes))
             .collect::<Result<Vec<_>>>()?;
@@ -546,6 +572,7 @@ impl Serve for Api {
             derived: None,
             arm_families: std::collections::HashMap::new(),
             derived_fills: 0,
+            left_out: std::collections::HashSet::new(),
             verified: Verified::default(),
             image_bytes: (0, 0),
             by_picks: std::collections::HashMap::new(),
@@ -567,8 +594,20 @@ impl Serve for Api {
         shelf.recorder = crate::record::Recorder::refusing(why);
     }
 
-    fn records_none(shelf: &Shelf) -> Option<&'static str> {
-        shelf.recorder.refused()
+    fn records_none(shell: &Shell<Api>) -> Option<&'static str> {
+        (shell.shelf.recorder.refused())
+            .or_else(|| {
+                shell.always_binds_clips().then_some(
+                    "every fire binds a clip's handles (token rows read their cells off the token \
+                     grid), and a fire that does is split, which no recording holds",
+                )
+            })
+            .or_else(|| {
+                (!shell.row_caches.whole() && !shell.row_caches.by_tokens()).then_some(
+                    "a table streams its rows by something else than the fire's token ids, so a \
+                     fire stages its misses itself, which no recording holds",
+                )
+            })
     }
 
     fn grown(_shell: &mut Shell<Api>, _arm: usize, _bytes: u64) -> Result<()> {
@@ -576,8 +615,10 @@ impl Serve for Api {
     }
 
     /// The descriptor pools of the frames serving holds at once, laid now
-    /// and none made after: each arm's forward, the feed and the guest
-    /// passes behind it, and the one a settle or a walk holds beside them.
+    /// and none made after: each arm's forward and the one a settle or a walk
+    /// holds beside them, each the sets the load's widest fire takes (its
+    /// dispatches, a set each and one of its fire block where the frame lays
+    /// its own); and each arm's feed and the guest passes, a pool each.
     fn serving(shell: &mut Shell<Api>) -> Result<()> {
         if shell.shelf.derived_fills > 0 || shell.laid_walk > 0 {
             tracing::info!(
@@ -589,9 +630,19 @@ impl Serve for Api {
             );
         }
         shell.shelf.derived = None;
+        let (arms, asked) = (shell.readout.len(), shell.named());
+        let (sets, layouts) = (shell.fire_dispatches() as usize, asked.kernels.len());
+        let fire = shell.device().pools_of(sets, layouts);
+        tracing::info!(
+            sets,
+            layouts,
+            fire,
+            arms,
+            "the descriptor pools of a fire's sets, stocked for each arm's and one beside them"
+        );
         shell
             .device()
-            .seal_descriptor_pools(shell.readout.len() + 3)?;
+            .seal_descriptor_pools((arms + 1) * fire + arms + 2)?;
         shell.device().name_descriptor_sets();
         Ok(())
     }
@@ -633,9 +684,12 @@ impl Serve for Api {
         // platform's bound on one submission walks a layer at a time by the
         // shell's own admission, `backend_gpu::submit`; whole, a 512x512 VAE
         // decode outlasts one Adreno submission and loses the device).
+        // A fire that binds a clip's handles is split: a load every fire of
+        // which does records none (`records_none`).
         let split = prepared.bindings.voxels.is_some();
         let key = (shell.shelf.recorder.records()
             && prepared.bindings.group_masks.is_empty()
+            && !prepared.long_mask
             && prepared.bindings.rs_snaps.is_none()
             && (prepared.bindings.row_ring.is_some() || shell.row_caches.whole())
             && !split)
@@ -783,6 +837,16 @@ impl Serve for Api {
                     split: false,
                 }
             }
+            // Left out of the arm walk: its fill is laid at its first fire,
+            // where a recorded family holds its kernels.
+            Some(shape)
+                if shell.serving
+                    && shell.eager_by_rows(rows)
+                    && shell.shelf.left_out.insert(shape) =>
+            {
+                shell.device.indirect_next(None);
+                Plan::Fill
+            }
             Some(_) if shell.eager_by_rows(rows) => {
                 shell.eager_next = true;
                 Plan::Walk { keep: None, split }
@@ -877,7 +941,11 @@ impl Serve for Api {
         if fill.cuts > 0 {
             return Ok(false);
         }
-        let picks = picked(prepared.arm, prepared.rung, fill.picks);
+        let picks = picked(
+            prepared.arm,
+            (prepared.rung, prepared.carried_rung),
+            fill.picks,
+        );
         let Some(Some(family)) = shell.shelf.by_picks.get(&picks).copied() else {
             // A fire whose windows lie where no family's were recorded:
             // no body answers their rows ([`Shell::windows_unlaid`]).
@@ -963,7 +1031,11 @@ impl Serve for Api {
         if fill.cuts == 0 {
             note_picks(
                 shell,
-                picked(prepared.arm, prepared.rung, fill.picks),
+                picked(
+                    prepared.arm,
+                    (prepared.rung, prepared.carried_rung),
+                    fill.picks,
+                ),
                 family,
             );
         }
@@ -1095,7 +1167,11 @@ impl Serve for Api {
                 // step to replay after it; a flush of anything else would
                 // not repeat, so such a fire is not kept.
                 let image = std::sync::Arc::new(kept.image().sealed());
-                let picks = picked(prepared.arm, prepared.rung, kept.picks());
+                let picks = picked(
+                    prepared.arm,
+                    (prepared.rung, prepared.carried_rung),
+                    kept.picks(),
+                );
                 if kept.cuts() != cuts.len() {
                     kept.stage(&image)?;
                     return kept.replay(Some(on_done));
@@ -1330,6 +1406,7 @@ fn keyed(shell: &Shell<Api>, p: &Prepared<'_, Api>, reads: bool) -> crate::recor
     // The rung names where its carve and rooms lie in the span: a fire of
     // another rung binds other bytes under the same handles.
     key.shown(&p.rung);
+    key.shown(&p.carried_rung);
     // Not how many pages the fire's tables name: a view binds its buffer
     // to the end, and no dispatch is sized by the pages: a decode's splits
     // are the shape's, each row's walker splitting its own keys, and a

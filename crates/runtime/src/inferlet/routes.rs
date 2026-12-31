@@ -59,12 +59,14 @@ pub struct Routed {
     pub component: &'static [u8],
     /// As [`crate::bootstrap::BuiltinProgram::source`].
     pub source: &'static str,
+    /// The files it ships beside its module.
+    pub shared: super::shared::Files,
     /// Its route's options.
     pub args: Value,
 }
 
 /// `builtins` with each of `routed`'s drivers among them, and the routes
-/// that mount them. A driver is installed once, under its file's stem, by
+/// that mount them, each one's files stated ([`super::shared`]). A driver is installed once, under its file's stem, by
 /// however many routes mount it; two files of one stem are each a name of
 /// their own.
 #[must_use]
@@ -74,7 +76,10 @@ pub fn install(
 ) -> (Vec<crate::bootstrap::BuiltinProgram>, Vec<Mount>) {
     let mut named: Vec<(&'static [u8], &'static str)> = Vec::new();
     let mut mounts = Vec::new();
+    // (two modules of the same bytes are one program: it has the first's)
+    let mut shipped = std::collections::HashMap::new();
     for route in routed {
+        (shipped.entry(route.source.to_string())).or_insert_with(|| route.shared.clone());
         let name = match named
             .iter()
             .find(|(bytes, _)| bytes.as_ptr() == route.component.as_ptr())
@@ -121,6 +126,7 @@ pub fn install(
             args: route.args.clone(),
         });
     }
+    super::shared::state(shipped);
     (builtins, mounts)
 }
 

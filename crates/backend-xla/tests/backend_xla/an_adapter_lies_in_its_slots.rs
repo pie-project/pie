@@ -14,7 +14,7 @@ use engine::transfer::MemoryDomain;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::Stage;
-use eta_ir::types::{Dtype as EtaDtype, Shape};
+use eta_ir::types::{Dtype as EtaDtype, Literal, Shape};
 
 use crate::common_llm::{Model, Refs, Seq, bits, tokens};
 
@@ -22,7 +22,8 @@ const PROMPT: usize = 24;
 
 /// A prologue whose `lora` sink reads its A and B planes out of two seeded
 /// channels: what `Pass::adapter` lowers to.
-fn lora_program(layers: u32, rank: u32, hidden: u32) -> TraceContainer {
+/// It corrects the attention's output projection, `[wide -> hidden]`.
+fn lora_program(layers: u32, rank: u32, [wide, hidden]: [u32; 2]) -> TraceContainer {
     let chan = |shape| ChannelDecl {
         shape,
         dtype: ChanDType::Concrete(EtaDtype::F32),
@@ -30,18 +31,18 @@ fn lora_program(layers: u32, rank: u32, hidden: u32) -> TraceContainer {
         host_role: HostRole::None,
         seeded: true,
     };
-    let a = Shape::new(&[layers, rank, hidden]).expect("A is [layers, rank, hidden]");
+    let a = Shape::new(&[layers, rank, wide]).expect("A is [layers, rank, wide]");
     let b = Shape::new(&[layers, hidden, rank]).expect("B is [layers, hidden, rank]");
     TraceContainer {
         names: vec!["lora".to_string()],
-        channels: vec![chan(a), chan(b), chan(Shape::vector(1))],
+        channels: vec![chan(a), chan(b)],
         ports: vec![],
         stages: vec![StageProgram {
             stage: Stage::Prologue,
             ops: vec![
                 Op::ChanRead(0),
                 Op::ChanRead(1),
-                Op::ChanRead(2),
+                Op::Const(Literal::U32(backend_xla::adapter::Site::O.bit())),
                 Op::SinkCall {
                     name: 0,
                     args: vec![0, 1, 2],
@@ -53,9 +54,9 @@ fn lora_program(layers: u32, rank: u32, hidden: u32) -> TraceContainer {
     }
 }
 
-fn register(model: &mut Model, layers: u32, rank: u32, hidden: u32) -> ProgramId {
+fn register(model: &mut Model, layers: u32, rank: u32, wide: [u32; 2]) -> ProgramId {
     let bound = eta_ir::validate::bind(
-        lora_program(layers, rank, hidden),
+        lora_program(layers, rank, wide),
         vec![vec![eta_ir::registry::OutputDecl {
             name: "logits".to_string(),
             axis: eta_ir::registry::Axis::Row,
@@ -101,7 +102,8 @@ struct Rig {
     b: usize,
     layers: u32,
     rank: u32,
-    hidden: u32,
+    /// The columns of A, and the rows of B.
+    wide: [u32; 2],
     next_channel: u32,
     /// `Adapter` slots one adapter takes.
     planes: usize,
@@ -123,15 +125,10 @@ impl Rig {
                 channel: 1,
                 bytes: b,
             },
-            engine::channel::ChannelSeed {
-                channel: 2,
-                bytes: vec![0u8; 4],
-            },
         ];
         let shapes = [
-            vec![self.layers, self.rank, self.hidden],
-            vec![self.layers, self.hidden, self.rank],
-            vec![1],
+            vec![self.layers, self.rank, self.wide[0]],
+            vec![self.layers, self.wide[1], self.rank],
         ];
         let channels: Vec<ChannelId> = shapes
             .into_iter()
@@ -198,13 +195,16 @@ impl Rig {
         let mut ticket = self
             .model
             .engine
-            .submit(&FrameSubmission::of(Step {
-                lanes: fired,
-                attachments,
-                media: Vec::new(),
-                voxels: Vec::new(),
-                shape: None,
-            }))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                Step {
+                    lanes: fired,
+                    attachments,
+                    media: Vec::new(),
+                    voxels: Vec::new(),
+                    shape: None,
+                },
+            ))
             .expect("the frame fires");
         self.model
             .engine
@@ -229,6 +229,7 @@ fn an_adapter_lies_in_its_slots() {
     };
     crate::common_llm::set_knob("SLOTS", 8);
     crate::common_llm::set_knob("TOKENS", 256);
+    crate::common_llm::set_knob("CORRECTED", 16);
     let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     let seats = model.engine.shell().expect("loaded").bank_seats();
     let lora_a: Vec<_> = seats
@@ -236,9 +237,11 @@ fn an_adapter_lies_in_its_slots() {
         .filter(|s| s.name.ends_with("lora_a"))
         .collect();
     let layers = lora_a.len() as u32;
-    let (rank, hidden) = (lora_a[0].rows as u32, lora_a[0].cols as u32);
-    assert!(layers > 0, "the model text corrects through LoRA banks");
-    let program = register(&mut model, layers, rank, hidden);
+    let (rank, inputs) = (lora_a[0].rows as u32, lora_a[0].cols as u32);
+    assert!(layers > 0, "the load keeps a place a layer");
+    let lora_b = seats.iter().find(|s| s.name.ends_with("lora_b"));
+    let wide = [inputs, lora_b.expect("a B beside each A").rows as u32];
+    let program = register(&mut model, layers, rank, wide);
     let facts =
         engine::Programs::facts(&model.engine, program).expect("the program states its facts");
     assert_eq!(
@@ -255,20 +258,20 @@ fn an_adapter_lies_in_its_slots() {
         .clone();
     assert_eq!(
         shape.slot_bytes,
-        u64::from(rank) * u64::from(hidden) * 2,
-        "a slot is one plane"
+        u64::from(rank) * u64::from(wide[0].max(wide[1])) * 2,
+        "a slot is the larger plane"
     );
     let refs = Refs::of(&model);
-    let elements = (layers * rank * hidden) as usize;
+    let elements = wide.map(|n| (layers * rank * n) as usize);
     let mut rig = Rig {
         model,
         refs,
         program,
-        a: elements,
-        b: elements,
+        a: elements[0],
+        b: elements[1],
         layers,
         rank,
-        hidden,
+        wide,
         next_channel: 0,
         planes: facts.adapter.slots as usize,
         next_slot: 0,
@@ -295,7 +298,8 @@ fn an_adapter_lies_in_its_slots() {
     let seats = rig.model.engine.shell().expect("loaded").bank_seats();
     let mut want = backend_xla::adapter::planes_of(
         backend_xla::adapter::Role::A,
-        None,
+        rank,
+        Some(backend_xla::adapter::Site::O),
         &wire(rig.a, 7),
         &seats,
     )
@@ -303,7 +307,8 @@ fn an_adapter_lies_in_its_slots() {
     want.extend(
         backend_xla::adapter::planes_of(
             backend_xla::adapter::Role::B,
-            None,
+            rank,
+            Some(backend_xla::adapter::Site::O),
             &wire(rig.b, 8),
             &seats,
         )

@@ -13,8 +13,8 @@ use poem_ir::{
 use super::{ChunkError, RowId};
 use crate::arena::elem_bytes;
 
-/// The rs buffer's element: the engine buffers a recurrence's planes in
-/// bf16 (token ids in their own i32).
+/// The element the rs buffer's rows are counted in: a bf16 one, a wider
+/// value several (token ids in their own i32).
 const RS_ELEMENT: u64 = 2;
 
 /// The most ranks a deployment is cut across ([`crate::catalog::RANKS`]): a
@@ -87,6 +87,9 @@ pub struct FixedRow {
     pub bytes: u64,
     pub atom: Atom,
     pub shard: Split,
+    /// The group whose rows lie where the other groups' do
+    /// ([`crate::frames::groups`]).
+    pub group: Option<u32>,
 }
 
 /// What one rs row buffers, as an engine lays it in an rs-list slot of
@@ -135,19 +138,17 @@ pub struct Census {
 }
 
 /// Reads every row `trace` remembers; with `state_f32`, a state row as the
-/// backend widens it ([`crate::budget::f32_states`]). With
-/// `rs_mamba2`, a Mamba-2 layer buffers its rows as a gated-delta one does
-/// ([`super::ChunkProfile::rs_mamba2`]). With `rs_corrected`, a gated-delta
-/// layer's rows keep its corrected values and keys besides
+/// backend widens it ([`crate::budget::f32_states`]). With `rs_corrected`,
+/// a gated-delta layer's rows keep its corrected values and keys besides
 /// ([`super::ChunkProfile::rs_corrected`]).
 pub fn census(
     trace: &Trace,
     state_f32: bool,
-    rs_mamba2: bool,
     rs_corrected: bool,
     rs_scalars: bool,
 ) -> Result<Census, ChunkError> {
     let readers = readers(trace);
+    let groups = crate::frames::groups(trace);
     let widened = state_f32.then(|| crate::budget::f32_states(trace));
     let mut out = Census::default();
     for (at, row) in trace.caches.iter().enumerate() {
@@ -186,23 +187,34 @@ pub fn census(
                 let element = element(name, widened.as_ref().map_or(*dtype, |held| held[at]))?;
                 let bytes = slab.iter().product::<u64>() * element;
                 let atom = atom(slab, bytes, read, shard);
+                if let (Contract::Channels, Some(taps)) = (atom.contract, read.taps) {
+                    let rows = bytes / element / atom.extent;
+                    if rows < taps {
+                        return Err(ChunkError::ConvRows {
+                            row: name.clone(),
+                            rows,
+                            taps,
+                        });
+                    }
+                }
                 out.fixed.push(FixedRow {
                     id,
                     layer: read.layer,
                     bytes,
                     atom,
                     shard: shard.clone(),
+                    group: groups[at],
                 });
             }
         }
     }
-    for (row, rs) in rs_rows(trace, &readers, rs_mamba2, rs_corrected, rs_scalars)? {
+    for (row, rs) in rs_rows(trace, &readers, rs_corrected, rs_scalars)? {
         out.rs.insert(row.id, rs);
         out.rs_rows.push(row);
     }
     // A compressor keeps a token's projection and score beside the kv row
     // its gather keys by its pages, in the same pages.
-    for (row, width) in pooled(trace) {
+    for (row, width, held) in pooled(trace) {
         let Some(keyed) = out
             .tokens
             .iter()
@@ -213,7 +225,7 @@ pub fn census(
         };
         out.tokens.push(TokenRow {
             id: RowId::Pool(row),
-            planes: vec![width * POOL_ELEMENT; 2],
+            planes: vec![width * element("a compressor's state", held)?; 2],
             ratio: 1,
             ..keyed
         });
@@ -259,15 +271,13 @@ fn element(name: &str, dtype: Dtype) -> Result<u64, ChunkError> {
     })
 }
 
-/// The compressor state's element: bf16.
-const POOL_ELEMENT: u64 = 2;
-
-/// Each cache row a pool gather keys its compressor state by, and the
-/// state's width a token: the gather's head width, twice it where a ratio-4
-/// compressor overlaps two groups.
+/// Each cache row a pool gather keys its compressor state by, the state's
+/// width a token (the gather's head width, twice it where a ratio-4
+/// compressor overlaps two groups), and its element: that of the entry the
+/// gather lands.
 #[must_use]
-pub fn pooled(trace: &Trace) -> Vec<(u32, u64)> {
-    let mut rows: Vec<(u32, u64)> = Vec::new();
+pub fn pooled(trace: &Trace) -> Vec<(u32, u64, Dtype)> {
+    let mut rows: Vec<(u32, u64, Dtype)> = Vec::new();
     for node in &trace.nodes {
         let Operation::Attn(gather) = &node.op else {
             continue;
@@ -276,6 +286,7 @@ pub fn pooled(trace: &Trace) -> Vec<(u32, u64)> {
             pages,
             head_dim,
             ratio,
+            entries,
             ..
         } = gather
         else {
@@ -288,9 +299,13 @@ pub fn pooled(trace: &Trace) -> Vec<(u32, u64)> {
         if width == 0 {
             continue;
         }
-        match rows.iter_mut().find(|(held, _)| *held == *row) {
-            Some((_, held)) => *held = (*held).max(width),
-            None => rows.push((*row, width)),
+        let element = match trace.values.get(entries.0 as usize).map(|v| &v.ty) {
+            Some(Ty::Tensor { dtype, .. }) => *dtype,
+            _ => Dtype::Bf16,
+        };
+        match rows.iter_mut().find(|(held, ..)| *held == *row) {
+            Some((_, held, _)) => *held = (*held).max(width),
+            None => rows.push((*row, width, element)),
         }
     }
     rows
@@ -303,6 +318,8 @@ struct Read {
     contracts: Vec<Contract>,
     /// The channels a conv reading the row convolves.
     channels: Option<u64>,
+    /// The rows that conv rolls: those its taps reach back over, and its own.
+    taps: Option<u64>,
     ratio: u32,
 }
 
@@ -335,10 +352,16 @@ fn readers(trace: &Trace) -> Vec<Read> {
             if !read.contracts.contains(&contract) {
                 read.contracts.push(contract);
             }
-            if contract == Contract::Channels
-                && let Some(x) = conv_input(&node.op)
+            if let Operation::Ssm(Ssm::CausalConv1d {
+                x,
+                conv_width,
+                dilation,
+                ..
+            }) = &node.op
             {
-                read.channels = width_of(trace, x);
+                read.channels = width_of(trace, *x);
+                read.taps =
+                    Some(u64::from(conv_width.saturating_sub(1)) * u64::from(*dilation) + 1);
             }
         }
     }
@@ -370,13 +393,6 @@ fn contract_of(op: &Operation) -> Option<Contract> {
         Operation::Attn(_) => Contract::Tokens,
         _ => Contract::Whole,
     })
-}
-
-fn conv_input(op: &Operation) -> Option<ValueId> {
-    match op {
-        Operation::Ssm(Ssm::CausalConv1d { x, .. }) => Some(*x),
-        _ => None,
-    }
 }
 
 /// The positions a compressed pool's reader folds into one entry.
@@ -435,12 +451,13 @@ fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Split) -> Atom {
 /// conv), its input alone; then a row an n-gram id window, its unfolded
 /// token ids (as Metal's rs layout buffers them, in their own dtype).
 /// `RowId::Rs(n)`: the recurrences and lone convs in node order, then the
-/// windows in the order their first reader stands. Which convs are buffered
+/// windows in the order their first reader stands. A state several
+/// recurrences step (a trunk run by several readings) has the first's row,
+/// which every reading of it lands in and replays. Which convs are buffered
 /// is [`crate::rs::buffered_convs`], the rule every backend reads.
 fn rs_rows(
     trace: &Trace,
     readers: &[Read],
-    rs_mamba2: bool,
     rs_corrected: bool,
     rs_scalars: bool,
 ) -> Result<Vec<(TokenRow, RsRow)>, ChunkError> {
@@ -457,15 +474,27 @@ fn rs_rows(
     // the rule every backend's rs layout reads), by their output: a
     // recurrence's planes start with its conv's input, and a conv no
     // recurrence reads is a row of its own.
-    let buffered: Vec<crate::rs::BufferedConv> = crate::rs::buffered_convs(trace, rs_mamba2)
+    let buffered: Vec<crate::rs::BufferedConv> = crate::rs::buffered_convs(trace)
         .filter(|conv| conv.chunked)
         .collect();
     let by_y: HashMap<u32, crate::rs::BufferedConv> =
         buffered.iter().map(|conv| (conv.y.0, *conv)).collect();
-    let conv_x = |id: ValueId| by_y.get(&id.0).map(|conv| conv.x);
+    // (a recurrence both of whose readings one conv each feeds reads a merge)
+    let conv_x = |id: ValueId| {
+        let landed = |id: ValueId| by_y.get(&id.0).map(|conv| conv.x);
+        landed(id).or_else(|| match &trace.values.get(id.0 as usize)?.def {
+            Def::Merge(arms) => arms.iter().find_map(|(arm, _)| landed(*arm)),
+            _ => None,
+        })
+    };
     let cache = |id: ValueId| match trace.values.get(id.0 as usize).map(|d| &d.def) {
         Some(Def::Cache(row)) => Some(*row),
         _ => None,
+    };
+    // The bytes an element of a buffered row takes, as the trace holds it.
+    let held = |id: ValueId| match trace.values.get(id.0 as usize).map(|d| &d.ty) {
+        Some(Ty::Tensor { dtype, .. }) => elem_bytes(*dtype).unwrap_or(RS_ELEMENT),
+        _ => RS_ELEMENT,
     };
     let mut recurrences = Vec::new();
     let mut windows: Vec<(u32, ValueId)> = Vec::new();
@@ -503,7 +532,7 @@ fn rs_rows(
                 if let Some((x, ba)) = conv_x(*qkv).zip(ba) {
                     let mut planes = vec![(x, None), (ba, None)];
                     if rs_corrected {
-                        planes.push((*qkv, Some(u64::from(k_heads * k_dim) * RS_ELEMENT)));
+                        planes.push((*qkv, Some(u64::from(k_heads * k_dim) * held(*qkv))));
                         planes.push((*y, Some(u64::from(v_heads * v_dim) * 4)));
                         if rs_scalars {
                             planes.push((*gates, Some(crate::rs::gdn_scalars_bytes(*v_heads))));
@@ -535,7 +564,7 @@ fn rs_rows(
                     let mut planes =
                         vec![(x, None), (*gates, Some(u64::from(*v_heads) * (1 + n) * 4))];
                     if rs_corrected {
-                        planes.push((*qkv, Some(u64::from(k_heads * k_dim) * n * RS_ELEMENT)));
+                        planes.push((*qkv, Some(u64::from(k_heads * k_dim) * n * held(*qkv))));
                         planes.push((*y, Some(u64::from(v_heads * v_dim) * n * 4)));
                     }
                     recurrences.push((planes, *state, fallback_group));
@@ -558,7 +587,7 @@ fn rs_rows(
                     let mut planes = vec![(x, None), (*f, None), (*b, None)];
                     if rs_corrected {
                         let width = u64::from(heads * head_dim);
-                        planes.push((*mixed, Some(width * RS_ELEMENT)));
+                        planes.push((*mixed, Some(width * held(*mixed))));
                         planes.push((*y, Some(width * 4)));
                     }
                     recurrences.push((planes, *state, fallback_group));
@@ -581,7 +610,7 @@ fn rs_rows(
                     if rs_corrected {
                         let xbc_width = width_of(trace, *xbc).ok_or(ChunkError::UnsizedRs)?;
                         let xb = xbc_width.saturating_sub(u64::from(groups * state_dim));
-                        planes.push((*xbc, Some(xb * RS_ELEMENT)));
+                        planes.push((*xbc, Some(xb * held(*xbc))));
                     }
                     recurrences.push((planes, *state, fallback_group));
                 }
@@ -594,6 +623,24 @@ fn rs_rows(
                 }
             }
             _ => {}
+        }
+    }
+    // A fold replays every state a fire advances or none: one that commits as
+    // it runs would stand past the rows a partial fold leaves out.
+    if !(recurrences.is_empty() && windows.is_empty()) {
+        let replayed = crate::rs::replayed(trace);
+        for (at, node) in trace.nodes.iter().enumerate() {
+            let scans = matches!(
+                &node.op,
+                Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. })
+            );
+            let own_taps = matches!(
+                &node.op,
+                Operation::Ssm(Ssm::CausalConv1d { coeff: Some(_), .. })
+            );
+            if own_taps || scans && !replayed.contains(&at) {
+                return Err(ChunkError::Unreplayed { node: at });
+            }
         }
     }
     let mut rows = Vec::new();
@@ -612,18 +659,22 @@ fn rs_rows(
         ));
     };
     let mut max_recurrence_layer: Option<u32> = None;
+    let mut stepped: HashMap<u32, u64> = HashMap::new();
     for (values, state, fallback_layer) in recurrences {
         let mut planes = Vec::with_capacity(values.len());
         let mut width = 0u64;
         for (value, bytes) in values {
             let bytes = match bytes {
                 Some(bytes) => bytes,
-                None => width_of(trace, value).ok_or(ChunkError::UnsizedRs)? * RS_ELEMENT,
+                None => width_of(trace, value).ok_or(ChunkError::UnsizedRs)? * held(value),
             };
             width += bytes / RS_ELEMENT;
             planes.push(RsPlane { value, bytes });
         }
         let row = cache(state);
+        if row.is_some_and(|row| stepped.insert(row, width) == Some(width)) {
+            continue;
+        }
         let layer = row
             .and_then(|row| readers.get(row as usize))
             .and_then(|r| r.layer)

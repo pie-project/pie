@@ -10,7 +10,6 @@ gemm.workspace_mb = 64  # 1.4% faster end to end
 sdpa.prefill.ctas_per_sm = 3  # 1.2% faster end to end
 # as on the H100 SXM: DSA index scores on tensor cores, the radix top-k, FP8 dense shadows
 sdpa.index_mma = true
-sdpa.index_radix = true
 gemm.fp8_shadow = true
 
 [engine]
@@ -66,7 +65,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

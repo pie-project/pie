@@ -1,4 +1,5 @@
 #include "ssm/state.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
@@ -19,14 +20,11 @@ __global__ void narrow(
 }
 
 template <class T>
-__global__ void repeat_heads_f32(
-    const T* __restrict__ in, T* __restrict__ out,
-    int K_h, int V_h, int D, int repeat,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void repeat_heads_f32_rows(
+    Live live, const T* __restrict__ in, T* __restrict__ out, int K_h, int V_h, int D, int repeat) {
     const int n   = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
     const int h_v = blockIdx.y;
     const int d   = threadIdx.x;
     if (h_v >= V_h || d >= D) return;
@@ -41,27 +39,34 @@ __global__ void repeat_heads_f32(
     }
 }
 
+template <class T>
+__global__ void repeat_heads_f32(
+    const T* __restrict__ in, T* __restrict__ out,
+    int K_h, int V_h, int D, int repeat,
+    FireWindow win) {
+    windowed<&repeat_heads_f32_rows<T>>(win, in, out, K_h, V_h, D, repeat);
+}
+
 template <class T, int BLOCK>
 __device__ __forceinline__ void gdn_prep_qk_norm_impl(
+    Live live,
     const T* __restrict__ qkv_post,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     int K_h, int K_d, int conv_dim,
-    float q_scale,
-    const u32* __restrict__ win)
+    float q_scale)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int h = blockIdx.y;
     const int tid = threadIdx.x;
     const int K_dim = K_h * K_d;
     const T* q_base =
-        qkv_post + (long long)n_row * conv_dim + (long long)h * K_d;
+        qkv_post + (long long)n * conv_dim + (long long)h * K_d;
     const T* k_base =
-        qkv_post + (long long)n_row * conv_dim + K_dim + (long long)h * K_d;
+        qkv_post + (long long)n * conv_dim + K_dim + (long long)h * K_d;
 
     __shared__ float q_buf[BLOCK];
     __shared__ float k_buf[BLOCK];
@@ -131,9 +136,33 @@ __global__ void gdn_prep_qk_norm(
     float* __restrict__ k_out,
     int K_h, int K_d, int conv_dim,
     float q_scale,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_prep_qk_norm_impl<T, BLOCK>(qkv_post, q_out, k_out, K_h, K_d, conv_dim, q_scale, win);
+    windowed<&gdn_prep_qk_norm_impl<T, BLOCK>>(
+        win, by_rows(qkv_post, conv_dim), q_out, k_out, K_h, K_d, conv_dim, q_scale);
+}
+
+template <class T>
+__device__ __forceinline__ void gdn_prep_ba_gates_rows(
+    Live live, const T* __restrict__ ba, const float* __restrict__ A_log,
+    const T* __restrict__ dt_bias, float* __restrict__ gates, int N, int V_h) {
+    const int t = blockIdx.x;
+
+    if (live.past(t)) return;
+
+    const int h = blockIdx.y * blockDim.x + threadIdx.x;
+    if (t >= N || h >= V_h) return;
+
+    const T* row = ba + (long long)t * 2 * V_h;
+    const float bv = Elem<T>::to_f32(row[h]);
+    const float av = Elem<T>::to_f32(row[V_h + h]);
+
+    const float z = av + Elem<T>::to_f32(dt_bias[h]);
+    const float sp = (z > 20.f) ? z : log1pf(__expf(z));
+
+    float* out = gates + (long long)t * 2 * V_h;
+    out[h] = -__expf(A_log[h]) * sp;
+    out[V_h + h] = 1.f / (1.f + __expf(-bv));
 }
 
 template <class T>
@@ -143,48 +172,30 @@ __global__ void gdn_prep_ba_gates(
     const T* __restrict__ dt_bias,
     float* __restrict__ gates,
     int N, int V_h,
-    const u32* __restrict__ win)
-{
-    const int t = blockIdx.x;
-
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    const int h = blockIdx.y * blockDim.x + threadIdx.x;
-    if (t >= N || h >= V_h) return;
-
-    const T* row = ba + (long long)t_row * 2 * V_h;
-    const float bv = Elem<T>::to_f32(row[h]);
-    const float av = Elem<T>::to_f32(row[V_h + h]);
-
-    const float z = av + Elem<T>::to_f32(dt_bias[h]);
-    const float sp = (z > 20.f) ? z : log1pf(__expf(z));
-
-    float* out = gates + (long long)t_row * 2 * V_h;
-    out[h] = -__expf(A_log[h]) * sp;
-    out[V_h + h] = 1.f / (1.f + __expf(-bv));
+    FireWindow win) {
+    windowed<&gdn_prep_ba_gates_rows<T>>(
+        win, by_rows(ba, 2 * V_h), A_log, dt_bias, by_rows(gates, 2 * V_h), N, V_h);
 }
 
 template <class T, int BLOCK>
 __device__ __forceinline__ void gdn_prep_v_gates_impl(
+    Live live,
     const T* __restrict__ qkv_post,
     const float* __restrict__ gates,
     float* __restrict__ v_out,
     float* __restrict__ g_log_out,
     float* __restrict__ beta_out,
-    int K_h, int V_h, int K_d, int V_d, int conv_dim,
-    const u32* __restrict__ win)
+    int K_h, int V_h, int K_d, int V_d, int conv_dim)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past(n)) return;
 
-    const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int h = blockIdx.y;
     const int tid = threadIdx.x;
     const int K_dim = K_h * K_d;
     const T* v_base =
-        qkv_post + (long long)n_row * conv_dim + 2 * K_dim + (long long)h * V_d;
+        qkv_post + (long long)n * conv_dim + 2 * K_dim + (long long)h * V_d;
     float* v_dst = v_out + ((long long)n * V_h + h) * V_d;
     for (int i = tid; i < V_d; i += BLOCK) {
         v_dst[i] = Elem<T>::to_f32(v_base[i]);
@@ -192,7 +203,7 @@ __device__ __forceinline__ void gdn_prep_v_gates_impl(
 
     if (tid == 0) {
         const long long gh = (long long)n * V_h + h;
-        const float* row = gates + (long long)n_row * 2 * V_h;
+        const float* row = gates + (long long)n * 2 * V_h;
         g_log_out[gh] = row[h];
         beta_out[gh] = row[V_h + h];
     }
@@ -206,10 +217,11 @@ __global__ void gdn_prep_v_gates(
     float* __restrict__ g_log_out,
     float* __restrict__ beta_out,
     int K_h, int V_h, int K_d, int V_d, int conv_dim,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_prep_v_gates_impl<T, BLOCK>(
-        qkv_post, gates, v_out, g_log_out, beta_out, K_h, V_h, K_d, V_d, conv_dim, win);
+    windowed<&gdn_prep_v_gates_impl<T, BLOCK>>(
+        win, by_rows(qkv_post, conv_dim), by_rows(gates, 2 * V_h), v_out, g_log_out, beta_out, K_h,
+        V_h, K_d, V_d, conv_dim);
 }
 
 }
@@ -223,12 +235,12 @@ extern "C" __global__ void pie_gdn_prep_qk_norm(
     int K_d,
     int conv_dim,
     float q_scale,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
     float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
-    ::pie::ssm::gdn_prep_qk_norm_impl<::pie::bf16, 128>(
-        qkv_post, q_out, k_out, K_h, K_d, conv_dim, q_scale, win);
+    ::pie::windowed<&::pie::ssm::gdn_prep_qk_norm_impl<::pie::bf16, 128>>(
+        win, ::pie::by_rows(qkv_post, conv_dim), q_out, k_out, K_h, K_d, conv_dim, q_scale);
 }
 
 extern "C" __global__ void pie_gdn_prep_v_gates(
@@ -243,11 +255,12 @@ extern "C" __global__ void pie_gdn_prep_v_gates(
     int K_d,
     int V_d,
     int conv_dim,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
     float* g_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_g));
     float* b_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_b));
-    ::pie::ssm::gdn_prep_v_gates_impl<::pie::bf16, 128>(
-        qkv_post, gates, v_out, g_out, b_out, K_h, V_h, K_d, V_d, conv_dim, win);
+    ::pie::windowed<&::pie::ssm::gdn_prep_v_gates_impl<::pie::bf16, 128>>(
+        win, ::pie::by_rows(qkv_post, conv_dim), ::pie::by_rows(gates, 2 * V_h), v_out, g_out,
+        b_out, K_h, V_h, K_d, V_d, conv_dim);
 }
