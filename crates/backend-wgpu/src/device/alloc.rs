@@ -29,7 +29,7 @@ pub(crate) struct Raw {
     pub(crate) id: u64,
     /// Whose it is in the device's books; `None` for a buffer the host maps,
     /// which lies in host memory.
-    owner: Option<Owner>,
+    pub(crate) owner: Option<Owner>,
 }
 
 pub(crate) type Slab = Arc<Raw>;
@@ -200,6 +200,11 @@ impl Raw {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Refused, it fails this read alone: mapped, it would read as the
+        // device's loss.
+        if let Err(fault) = core.take_error("create_buffer") {
+            return on_read(Err(fault));
+        }
         let mut encoder = core
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

@@ -2161,6 +2161,39 @@ mod tests {
         lost_by_name(buffer.read(0, &mut got).expect_err("refused"));
     }
 
+    /// A read whose staging buffer the device refuses (here one past its
+    /// largest buffer, in place of one past its memory) fails alone: the
+    /// device stands, and the next read is answered.
+    #[test]
+    fn a_read_refused_its_buffer_fails_alone() {
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        let owner = backend_gpu::books::owners::TEST;
+        let buffer = Buffer::zeroed(&device, 64, owner).unwrap();
+        let past = device.core.limits.max_buffer_size + 4;
+        let slab = super::super::alloc::Raw {
+            core: Arc::clone(&device.core),
+            buffer: buffer.slab().buffer.clone(),
+            size: past,
+            kind: super::super::Memory::Device,
+            mappable: false,
+            id: u64::MAX,
+            owner: None,
+        };
+        let (told, read) = std::sync::mpsc::channel();
+        slab.read_async(0, past, move |raw| told.send(raw.map(|_| ())).unwrap());
+        let refused = read.recv().unwrap().expect_err("refused");
+        assert!(matches!(refused, Fault::Wgpu { .. }), "{refused}");
+        let mut got = [1u8; 4];
+        buffer.read(0, &mut got).expect("the device stands");
+        assert_eq!(got, [0; 4]);
+    }
+
     /// A device lost under a pass still running: its caller and the next
     /// one are told the loss, within a second.
     #[test]
