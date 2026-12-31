@@ -45,18 +45,39 @@ impl WorkerHandle {
     pub async fn drain(&self, within: std::time::Duration) {
         control::set_draining();
         let deadline = std::time::Instant::now() + within;
-        tracing::info!("draining: no new turns; waiting for running ones");
+        let running = runtime::inferlet::process::list().len();
+        tracing::info!(
+            running,
+            "draining: no new turns; waiting up to {within:?} (`[server] drain`) for what runs"
+        );
         while !runtime::inferlet::process::list().is_empty() {
             if std::time::Instant::now() >= deadline {
+                let cut = runtime::inferlet::process::list().len();
                 tracing::warn!(
-                    left = runtime::inferlet::process::list().len(),
-                    "drained as far as the deadline allows"
+                    cut,
+                    "the drain's {within:?} are over: what still runs is cut off; \
+                     a longer `[server] drain` allows it longer"
                 );
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         tracing::info!("drained");
+    }
+
+    /// Finishes what the process is writing to disk, so that no teardown
+    /// left at its bound leaves a write with it: whether all are written
+    /// within [`WRITES`].
+    pub async fn finish_writes(&self) -> bool {
+        written_within(WRITES).await
+    }
+
+    /// The status of a process that leaves an orderly stop's teardown at its
+    /// bound, the shards it leads told first: 0 where all is `written` and
+    /// no device is beyond help.
+    pub fn leaving(written: bool) -> u8 {
+        crate::say_goodbye(std::time::Duration::from_millis(200));
+        u8::from(!written || engine::device_ended())
     }
 
     /// Disconnects the worker from its control plane and gateway links
@@ -91,6 +112,37 @@ impl WorkerHandle {
             tracing::error!(?err, "runtime shutdown failed");
         }
     }
+}
+
+/// How long a stop waits for what is being written: past any disk that still
+/// writes, and an end where one does not (a folder on a network that is gone).
+const WRITES: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether what is being written is written `within` so long. It is waited
+/// for on a thread of its own, which a write that never returns keeps.
+async fn written_within(within: std::time::Duration) -> bool {
+    let (told, written) = tokio::sync::oneshot::channel();
+    let waits = move || {
+        let _ = told.send(engine::writes::finish(|what| {
+            tracing::info!("the stop waits for {what} to be written");
+        }));
+    };
+    let waiting = std::thread::Builder::new().name("pie-stop-writes".to_string());
+    if let Err(error) = waiting.spawn(waits) {
+        tracing::error!(%error, "no thread to finish the writes on");
+        return false;
+    }
+    let written = match tokio::time::timeout(within, written).await {
+        Ok(written) => written.unwrap_or(false),
+        Err(_) => {
+            tracing::error!("what was being written did not end in {within:?}");
+            return false;
+        }
+    };
+    if !written {
+        tracing::error!("a write the stop had to finish was not made");
+    }
+    written
 }
 
 /// Boots the worker `cfg` describes.
@@ -218,5 +270,22 @@ async fn start_peers(user_cfg: &config::Config) -> Result<Option<kv::KvAgent>> {
 fn log_serving(cfg: &config::Config, url: &str) {
     if cfg.server.verbose {
         eprintln!("{}", StartupBanner::from_config(cfg).render(url));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    /// A stop waits for a write under way, and not for one that never ends.
+    #[tokio::test]
+    async fn a_write_that_never_ends_does_not_hold_a_stop() {
+        let writing = engine::writes::writing("a snapshot");
+        assert!(!super::written_within(Duration::from_millis(50)).await);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writing);
+        });
+        assert!(super::written_within(Duration::from_secs(20)).await);
     }
 }

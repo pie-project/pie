@@ -103,6 +103,9 @@ float pair_dot(uint xw, uint ww) {
          + bf16_to_f32(xw >> 16) * bf16_to_f32(ww >> 16);
 }
 
+#if defined(PIE_SUBGROUP)
+[Lanes(32)]
+#endif
 [numthreads(32, 8, 1)]
 void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint klane = local.x;

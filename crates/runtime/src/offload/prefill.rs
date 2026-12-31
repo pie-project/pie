@@ -92,73 +92,11 @@ pub struct RemotePages {
     /// The pages held on the executor's device for the asker to read in
     /// place, when it asked to and they were there to hold.
     pub held: Option<Held>,
-    /// Optional hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
-    /// at the final sealed prefill page (`start + count * page_tokens`, Rev 7 §4.1).
-    pub hybrid: Option<state::HybridBoundarySnapshot>,
-    /// When set, the prefill shard(s) pushed KV (+ hybrid) pages directly to this
+    /// When set, the prefill shard(s) pushed KV pages directly to this
     /// TCP `pie-pool` endpoint (zero KV bytes proxied through Runtime).
     pub pool: Option<String>,
     /// Per-shard layouts pushed to `pool` for asymmetric `state::reshard::plan` import.
     pub shard_layouts: Vec<state::ShardLayout>,
-}
-
-/// Bounded process-local registry mapping a sealed boundary page key (`Hash256`)
-/// to its hybrid recurrent/windowed boundary snapshot for P/D offload attachment.
-const MAX_HYBRID_BOUNDARIES: usize = 256;
-
-#[derive(Default)]
-struct HybridBoundaryCache {
-    order: std::collections::VecDeque<Hash256>,
-    entries: std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>,
-}
-
-fn hybrid_boundaries() -> &'static std::sync::Mutex<HybridBoundaryCache> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<HybridBoundaryCache>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(HybridBoundaryCache::default()))
-}
-
-/// Records a hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
-/// keyed by the sealed boundary page key so a prefill executor attaches it to
-/// [`RemotePages::hybrid`] and a decode asker lands it for continuation.
-pub fn record_hybrid_boundary(boundary_key: Hash256, snapshot: state::HybridBoundarySnapshot) {
-    if snapshot.is_empty() {
-        return;
-    }
-    let mut cache = hybrid_boundaries().lock().unwrap();
-    if cache.entries.insert(boundary_key, snapshot).is_none() {
-        cache.order.push_back(boundary_key);
-        while cache.entries.len() > MAX_HYBRID_BOUNDARIES {
-            if let Some(oldest) = cache.order.pop_front() {
-                cache.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-/// Clones the recorded hybrid boundary snapshot for `boundary_key`, if any.
-#[must_use]
-pub fn lookup_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
-    hybrid_boundaries()
-        .lock()
-        .unwrap()
-        .entries
-        .get(boundary_key)
-        .cloned()
-}
-
-/// Removes and returns the attached hybrid boundary snapshot for `boundary_key`
-/// once a resuming decode working set restores its recurrent/windowed state.
-#[must_use]
-pub fn take_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
-    let mut cache = hybrid_boundaries().lock().unwrap();
-    let removed = cache.entries.remove(boundary_key);
-    if removed.is_some() {
-        cache.order.retain(|k| k != boundary_key);
-    }
-    removed
 }
 
 /// An executor's pages held for one read: their device page ids, in run
@@ -481,8 +419,6 @@ async fn take(
         bail!("the peer prefilled {} pages of {want}", pages.count);
     }
     let have = pass.at(pass.have);
-    let boundary_key = pass.keys.last().copied();
-    let hybrid = pages.hybrid;
     if let Some(pool_addr) = pages.pool
         && !pages.shard_layouts.is_empty()
     {
@@ -496,9 +432,6 @@ async fn take(
             &pages.shard_layouts,
         )
         .await?;
-        if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
-            record_hybrid_boundary(key, snap);
-        }
         tracing::info!(
             target: "pie::offload",
             role = "decode",
@@ -528,9 +461,6 @@ async fn take(
             tracing::warn!(target: "pie::offload", %error, lease, "a peer's lease was not released");
         }
         read?;
-        if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
-            record_hybrid_boundary(key, snap);
-        }
         tracing::debug!(
             target: "pie::offload",
             rpc_ms = t_rpc.as_millis() as u64,
@@ -556,9 +486,6 @@ async fn take(
         bytes,
     )
     .await?;
-    if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
-        record_hybrid_boundary(key, snap);
-    }
     tracing::debug!(
         target: "pie::offload",
         rpc_ms = t_rpc.as_millis() as u64,
@@ -568,7 +495,7 @@ async fn take(
     Ok(n)
 }
 
-/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
+/// Imports and reshards KV pages directly from a TCP `pie-pool` into
 /// this worker's shard(s) via `ShardMutation::ImportKvFromPool` (zero KV bytes
 /// routed through the Runtime process), and files them in `KvStore` as resident.
 #[allow(clippy::too_many_arguments)]
@@ -934,7 +861,6 @@ pub async fn serve(
             count: 0,
             addr: String::new(),
             held: None,
-            hybrid: None,
             pool: None,
             shard_layouts: Vec::new(),
         });
@@ -986,7 +912,6 @@ pub async fn serve(
         count: (pages - from) as usize,
         addr: String::new(),
         held: None,
-        hybrid: None,
         pool: None,
         shard_layouts: Vec::new(),
     };
@@ -997,7 +922,7 @@ pub async fn serve(
     if delivery == Delivery::Streamed && pool_target.is_none() {
         match super::stream::expect(&keys, from as usize).await {
             Ok(run) => {
-                tokio::spawn(async move {
+                crate::rt::spawn(async move {
                     let ran = run_prefill(domain, &whole).await.map(drop);
                     super::stream::done(run, ran);
                 });
@@ -1098,7 +1023,6 @@ pub async fn serve(
         return Ok(RemotePages {
             pool: Some(pool_addr),
             shard_layouts,
-            hybrid: keys.last().and_then(lookup_hybrid_boundary),
             ..answer
         });
     }
@@ -1106,7 +1030,6 @@ pub async fn serve(
         held: (delivery == Delivery::InPlace)
             .then(|| hold(&stores, &keys, from as usize))
             .flatten(),
-        hybrid: keys.last().and_then(lookup_hybrid_boundary),
         ..answer
     })
 }
@@ -1175,7 +1098,7 @@ async fn export(
     );
     let page_bytes = bytes.len() / n;
     let (tx, chunks) = tokio::sync::mpsc::channel(2);
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         for chunk in bytes.chunks(CHUNK_PAGES * page_bytes) {
             if tx.send(Ok(chunk.to_vec())).await.is_err() {
                 return;

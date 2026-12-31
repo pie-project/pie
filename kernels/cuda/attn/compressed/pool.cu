@@ -1,4 +1,5 @@
 #include "attn/compressed/pool.cuh"
+#include "window.cuh"
 
 namespace pie::attn::compressed {
 
@@ -127,12 +128,12 @@ __global__ void pool_boundary_prefill(
     out_rope[t] = is_boundary ? (p / ratio) * ratio : 0;
 }
 
-template <class T>
+template <class T, class S = T>
 __global__ void pool_state_write(
     const T* __restrict__ kv,
     const T* __restrict__ score,
-    T* __restrict__ state_kv,
-    T* __restrict__ state_score,
+    S* __restrict__ state_kv,
+    S* __restrict__ state_score,
     const u32* __restrict__ w_page,
     const u32* __restrict__ w_off,
     int width,
@@ -147,30 +148,22 @@ __global__ void pool_state_write(
     const long long dst = state_at(page, off, page_size, state_pitch, state_stride);
     const long long src = static_cast<long long>(i) * width;
     for (int d = threadIdx.x; d < width; d += blockDim.x) {
-        state_kv[dst + d] = kv[src + d];
-        state_score[dst + d] = score[src + d];
+        state_kv[dst + d] = Elem<S>::from_f32(Elem<T>::to_f32(kv[src + d]));
+        state_score[dst + d] = Elem<S>::from_f32(Elem<T>::to_f32(score[src + d]));
     }
 }
 
-template <class T>
-__global__ void index_block_mean_paged(
-    const T* __restrict__ key_pages,
-    T* __restrict__ out,
-    const i32* __restrict__ boundary_pos,
-    const i32* __restrict__ boundary_req,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    int head_dim,
-    int ratio,
-    int page_size,
-    long long page_stride,
-    const u32* __restrict__ win) {
+template <class T, class KV>
+__device__ __forceinline__ void index_block_mean_paged_rows(
+    Live live, const KV* __restrict__ key_pages, T* __restrict__ out,
+    const i32* __restrict__ boundary_pos, const i32* __restrict__ boundary_req,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr, int head_dim,
+    int ratio, int page_size, long long page_stride) {
     const int cb = blockIdx.x;
-    if (win != nullptr && cb >= static_cast<int>(win[0])) return;
-    const int c = win != nullptr ? cb + static_cast<int>(win[1]) : cb;
-    const int bpos = boundary_pos[c];
-    const int req = boundary_req[c];
-    T* orow = out + static_cast<long long>(c) * head_dim;
+    if (live.past(cb)) return;
+    const int bpos = boundary_pos[cb];
+    const int req = boundary_req[cb];
+    T* orow = out + static_cast<long long>(cb) * head_dim;
 
     if (bpos < 0 || bpos >= owned_positions(kv_page_indptr, req, page_size)) {
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
@@ -186,43 +179,43 @@ __global__ void index_block_mean_paged(
             if (pos < 0) continue;
             const long long at =
                 paged_row(kv_page_indices, kv_page_indptr, req, pos, page_size, page_stride, head_dim);
-            acc += Elem<T>::to_f32(key_pages[at + d]);
+            acc += Elem<KV>::to_f32(key_pages[at + d]);
         }
         orow[d] = Elem<T>::from_f32(acc / static_cast<float>(ratio));
     }
 }
 
+template <class T, class KV = T>
+__global__ void index_block_mean_paged(
+        const KV* __restrict__ key_pages, T* __restrict__ out, const i32* __restrict__ boundary_pos,
+        const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, int head_dim, int ratio, int page_size,
+        long long page_stride, FireWindow win) {
+    windowed<&index_block_mean_paged_rows<T, KV>>(
+        win, key_pages, by_rows(out, head_dim), by_rows(boundary_pos, 1), by_rows(boundary_req, 1),
+        kv_page_indices, kv_page_indptr, head_dim, ratio, page_size, page_stride);
+}
+
 template <class T>
-__global__ void pool_gather_paged(
-    const T* __restrict__ state_kv,
-    const T* __restrict__ state_score,
-    const float* __restrict__ ape,
-    const i32* __restrict__ boundary_pos,
-    const i32* __restrict__ boundary_req,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    T* __restrict__ out,
-    int head_dim,
-    int ratio,
-    int coff,
-    int page_size,
-    int state_pitch,
-    long long state_stride,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void pool_gather_paged_rows(
+    Live live, const T* __restrict__ state_kv, const T* __restrict__ state_score,
+    const float* __restrict__ ape, const i32* __restrict__ boundary_pos,
+    const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, T* __restrict__ out, int head_dim, int ratio, int coff,
+    int page_size, int state_pitch, long long state_stride) {
     // A staged fire seats more rows than it fills, and the boundary rows
     // past the live ones were never written this fire: only the window's
     // rows are read.
     const int cb = blockIdx.x;
-    if (win != nullptr && cb >= static_cast<int>(win[0])) return;
-    const int c = win != nullptr ? cb + static_cast<int>(win[1]) : cb;
+    if (live.past(cb)) return;
     const int window = coff * ratio;
     const int width = coff * head_dim;
     const long long pitch = static_cast<long long>(state_pitch);
-    const int bpos = boundary_pos[c];
-    const int req = boundary_req[c];
+    const int bpos = boundary_pos[cb];
+    const int req = boundary_req[cb];
 
     if (bpos < 0 || bpos >= owned_positions(kv_page_indptr, req, page_size)) {
-        T* z = out + static_cast<long long>(c) * head_dim;
+        T* z = out + static_cast<long long>(cb) * head_dim;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             z[d] = Elem<T>::from_f32(0.f);
         }
@@ -244,7 +237,7 @@ __global__ void pool_gather_paged(
             max_s = fmaxf(max_s, sc);
         }
         if (!isfinite(max_s)) {
-            out[static_cast<long long>(c) * head_dim + d] = Elem<T>::from_f32(0.0f);
+            out[static_cast<long long>(cb) * head_dim + d] = Elem<T>::from_f32(0.0f);
             continue;
         }
         float sum_e = 0.0f;
@@ -263,9 +256,22 @@ __global__ void pool_gather_paged(
             sum_e += e;
             acc += e * Elem<T>::to_f32(state_kv[slot + col]);
         }
-        out[static_cast<long long>(c) * head_dim + d] =
+        out[static_cast<long long>(cb) * head_dim + d] =
             Elem<T>::from_f32(sum_e > 0.0f ? acc / sum_e : 0.0f);
     }
+}
+
+template <class T>
+__global__ void pool_gather_paged(
+        const T* __restrict__ state_kv, const T* __restrict__ state_score,
+        const float* __restrict__ ape, const i32* __restrict__ boundary_pos,
+        const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, T* __restrict__ out, int head_dim, int ratio,
+        int coff, int page_size, int state_pitch, long long state_stride, FireWindow win) {
+    windowed<&pool_gather_paged_rows<T>>(
+        win, state_kv, state_score, ape, by_rows(boundary_pos, 1), by_rows(boundary_req, 1),
+        kv_page_indices, kv_page_indptr, by_rows(out, head_dim), head_dim, ratio, coff, page_size,
+        state_pitch, state_stride);
 }
 
 // `pool_gather_paged` in one pass over 16-byte runs: a run of `head_dim / 8`
@@ -275,35 +281,24 @@ __global__ void pool_gather_paged(
 // slots are looked up once a block. 256 threads; `head_dim % 8 == 0`,
 // `head_dim / 8` divides 256.
 template <class T>
-__global__ void __launch_bounds__(256) pool_gather_vec(
-    const T* __restrict__ state_kv,
-    const T* __restrict__ state_score,
-    const float* __restrict__ ape,
-    const i32* __restrict__ boundary_pos,
-    const i32* __restrict__ boundary_req,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    T* __restrict__ out,
-    int head_dim,
-    int ratio,
-    int coff,
-    int page_size,
-    int state_pitch,
-    long long state_stride,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void pool_gather_vec_rows(
+    Live live, const T* __restrict__ state_kv, const T* __restrict__ state_score,
+    const float* __restrict__ ape, const i32* __restrict__ boundary_pos,
+    const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, T* __restrict__ out, int head_dim, int ratio, int coff,
+    int page_size, int state_pitch, long long state_stride) {
     const int cb = blockIdx.x;
-    if (win != nullptr && cb >= static_cast<int>(win[0])) return;
-    const int c = win != nullptr ? cb + static_cast<int>(win[1]) : cb;
+    if (live.past(cb)) return;
     const int window = coff * ratio;
     const int width = coff * head_dim;
     const long long pitch = static_cast<long long>(state_pitch);
-    const int bpos = boundary_pos[c];
-    const int req = boundary_req[c];
+    const int bpos = boundary_pos[cb];
+    const int req = boundary_req[cb];
     const int run = head_dim / 8;
     const int lane = static_cast<int>(threadIdx.x) % run;
     const int group = static_cast<int>(threadIdx.x) / run;
     const int groups = static_cast<int>(blockDim.x) / run;
-    T* orow = out + static_cast<long long>(c) * head_dim;
+    T* orow = out + static_cast<long long>(cb) * head_dim;
 
     if (bpos < 0 || bpos >= owned_positions(kv_page_indptr, req, page_size)) {
         if (group == 0) *reinterpret_cast<uint4*>(orow + lane * 8) = make_uint4(0u, 0u, 0u, 0u);
@@ -388,6 +383,19 @@ __global__ void __launch_bounds__(256) pool_gather_vec(
     }
 }
 
+template <class T>
+__global__ void __launch_bounds__(256) pool_gather_vec(
+        const T* __restrict__ state_kv, const T* __restrict__ state_score,
+        const float* __restrict__ ape, const i32* __restrict__ boundary_pos,
+        const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, T* __restrict__ out, int head_dim, int ratio,
+        int coff, int page_size, int state_pitch, long long state_stride, FireWindow win) {
+    windowed<&pool_gather_vec_rows<T>>(
+        win, state_kv, state_score, ape, by_rows(boundary_pos, 1), by_rows(boundary_req, 1),
+        kv_page_indices, kv_page_indptr, by_rows(out, head_dim), head_dim, ratio, coff, page_size,
+        state_pitch, state_stride);
+}
+
 // DeepSeek-V4's compressor at a boundary, in one pass: `pool_gather_vec`'s
 // entry (rounded to bf16 as its plane would hold it), its RMS norm times
 // `weight` (rounded again), the rotation of its last `rotary_dim` dims
@@ -397,52 +405,29 @@ __global__ void __launch_bounds__(256) pool_gather_vec(
 // fp8 row `rows_store_entries<kV4>` writes it). A row closing no entry writes
 // nothing. 256 threads; `head_dim / 8` divides 256; FP8 wants 512.
 template <bool FP8>
-__global__ void __launch_bounds__(256) pool_compress(
-    bf16* __restrict__ state_kv,
-    bf16* __restrict__ state_score,
-    const float* __restrict__ ape,
-    const i32* __restrict__ boundary_pos,
-    const i32* __restrict__ boundary_req,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const bf16* __restrict__ weight,
-    float eps,
-    const i32* __restrict__ rope_pos,
-    int rotary_dim,
-    float theta,
-    float yarn_factor,
-    float yarn_low_dim,
-    float yarn_high_dim,
-    void* __restrict__ out_pages,
-    const u32* __restrict__ out_indices,
-    const u32* __restrict__ out_indptr,
-    int out_page_size,
-    int out_div,
-    long long out_stride,
-    int head_dim,
-    int ratio,
-    int coff,
-    int page_size,
-    int state_pitch,
-    long long state_stride,
-    const bf16* __restrict__ s_kv,
-    const bf16* __restrict__ s_score,
-    const u32* __restrict__ s_page,
-    const u32* __restrict__ s_off,
-    int s_width,
-    const u32* __restrict__ win) {
+__device__ __forceinline__ void pool_compress_rows(
+    Live live, bf16* __restrict__ state_kv, bf16* __restrict__ state_score,
+    const float* __restrict__ ape, const i32* __restrict__ boundary_pos,
+    const i32* __restrict__ boundary_req, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, const bf16* __restrict__ weight, float eps,
+    const i32* __restrict__ rope_pos, int rotary_dim, float theta, float yarn_factor,
+    float yarn_low_dim, float yarn_high_dim, void* __restrict__ out_pages,
+    const u32* __restrict__ out_indices, const u32* __restrict__ out_indptr, int out_page_size,
+    int out_div, long long out_stride, int head_dim, int ratio, int coff, int page_size,
+    int state_pitch, long long state_stride, const bf16* __restrict__ s_kv,
+    const bf16* __restrict__ s_score, const u32* __restrict__ s_page, const u32* __restrict__ s_off,
+    int s_width) {
     const int cb = blockIdx.x;
-    if (win != nullptr && cb >= static_cast<int>(win[0])) return;
-    const int c = win != nullptr ? cb + static_cast<int>(win[1]) : cb;
+    if (live.past(cb)) return;
     // This row's compressor state first, as `pool_state_write` lands it,
     // where the fire holds one row a request (the block gathers only its
     // own row of this fire).
     if (s_width > 0) {
-        const int page = static_cast<int>(s_page[c]);
-        const int off = static_cast<int>(s_off[c]);
+        const int page = static_cast<int>(s_page[cb]);
+        const int off = static_cast<int>(s_off[cb]);
         if (page >= 0 && off >= 0 && off < page_size) {
             const long long dst = state_at(page, off, page_size, state_pitch, state_stride);
-            const long long src = static_cast<long long>(c) * s_width;
+            const long long src = static_cast<long long>(cb) * s_width;
             for (int d = threadIdx.x; d < s_width; d += blockDim.x) {
                 state_kv[dst + d] = s_kv[src + d];
                 state_score[dst + d] = s_score[src + d];
@@ -450,8 +435,8 @@ __global__ void __launch_bounds__(256) pool_compress(
         }
         __syncthreads();
     }
-    const int bpos = boundary_pos[c];
-    const int req = boundary_req[c];
+    const int bpos = boundary_pos[cb];
+    const int req = boundary_req[cb];
     if (bpos < 0 || bpos >= owned_positions(out_indptr, req, out_page_size)) return;
     // A position the state's pages do not hold gathers nothing: a zero entry.
     const bool held = bpos < owned_positions(kv_page_indptr, req, page_size);
@@ -559,7 +544,7 @@ __global__ void __launch_bounds__(256) pool_compress(
     // The tail's interleaved pairs, a thread a pair.
     const int offset = head_dim - rotary_dim;
     const int rope_half = rotary_dim / 2;
-    const int rp = rope_pos[c];
+    const int rp = rope_pos[cb];
     for (int d = threadIdx.x; d < rope_half; d += blockDim.x) {
         float freq = powf(theta, -2.f * static_cast<float>(d) / static_cast<float>(rotary_dim));
         if (yarn_factor > 1.f) freq = yarn_original_freq(freq, yarn_factor, yarn_low_dim, yarn_high_dim, d);
@@ -593,96 +578,108 @@ __global__ void __launch_bounds__(256) pool_compress(
     }
 }
 
-template <class T>
-__global__ void pool_store_entries(
-    const T* __restrict__ entries,
-    T* __restrict__ comp_kv_pages,
-    const i32* __restrict__ boundary_pos,
-    const i32* __restrict__ boundary_req,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    int head_dim,
-    int page_size,
-    int div,
-    long long page_stride,
-    const u32* __restrict__ win) {
+template <bool FP8>
+__global__ void __launch_bounds__(256) pool_compress(
+        bf16* __restrict__ state_kv, bf16* __restrict__ state_score, const float* __restrict__ ape,
+        const i32* __restrict__ boundary_pos, const i32* __restrict__ boundary_req,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        const bf16* __restrict__ weight, float eps, const i32* __restrict__ rope_pos,
+        int rotary_dim, float theta, float yarn_factor, float yarn_low_dim, float yarn_high_dim,
+        void* __restrict__ out_pages, const u32* __restrict__ out_indices,
+        const u32* __restrict__ out_indptr, int out_page_size, int out_div, long long out_stride,
+        int head_dim, int ratio, int coff, int page_size, int state_pitch, long long state_stride,
+        const bf16* __restrict__ s_kv, const bf16* __restrict__ s_score,
+        const u32* __restrict__ s_page, const u32* __restrict__ s_off, int s_width, FireWindow win) {
+    windowed<&pool_compress_rows<FP8>>(
+        win, state_kv, state_score, ape, by_rows(boundary_pos, 1), by_rows(boundary_req, 1),
+        kv_page_indices, kv_page_indptr, weight, eps, by_rows(rope_pos, 1), rotary_dim, theta,
+        yarn_factor, yarn_low_dim, yarn_high_dim, out_pages, out_indices, out_indptr, out_page_size,
+        out_div, out_stride, head_dim, ratio, coff, page_size, state_pitch, state_stride,
+        by_rows(s_kv, s_width), by_rows(s_score, s_width), by_rows(s_page, 1), by_rows(s_off, 1),
+        s_width);
+}
+
+template <class T, class KV>
+__device__ __forceinline__ void pool_store_entries_rows(
+    Live live, const T* __restrict__ entries, KV* __restrict__ comp_kv_pages,
+    const i32* __restrict__ boundary_pos, const i32* __restrict__ boundary_req,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr, int head_dim,
+    int page_size, int div, long long page_stride) {
     const int cb = blockIdx.x;
-    if (win != nullptr && cb >= static_cast<int>(win[0])) return;
-    const int c = win != nullptr ? cb + static_cast<int>(win[1]) : cb;
-    if (boundary_pos[c] < 0 ||
-        boundary_pos[c] >= owned_positions(kv_page_indptr, boundary_req[c], page_size))
+    if (live.past(cb)) return;
+    if (boundary_pos[cb] < 0 ||
+        boundary_pos[cb] >= owned_positions(kv_page_indptr, boundary_req[cb], page_size))
         return;
     // A compact pool (`div` its ratio): the entry at its index, `page_size /
     // div` a page; else at the boundary's position.
-    const long long at = paged_row(kv_page_indices, kv_page_indptr, boundary_req[c], boundary_pos[c] / div,
+    const long long at = paged_row(kv_page_indices, kv_page_indptr, boundary_req[cb], boundary_pos[cb] / div,
                                    page_size / div, page_stride, head_dim);
-    const T* src = entries + static_cast<long long>(c) * head_dim;
-    T* dst = comp_kv_pages + at;
-    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) dst[d] = src[d];
+    const T* src = entries + static_cast<long long>(cb) * head_dim;
+    KV* dst = comp_kv_pages + at;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) dst[d] = Elem<KV>::from_f32(Elem<T>::to_f32(src[d]));
+}
+
+template <class T, class KV = T>
+__global__ void pool_store_entries(
+        const T* __restrict__ entries, KV* __restrict__ comp_kv_pages,
+        const i32* __restrict__ boundary_pos, const i32* __restrict__ boundary_req,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        int head_dim, int page_size, int div, long long page_stride, FireWindow win) {
+    windowed<&pool_store_entries_rows<T, KV>>(
+        win, by_rows(entries, head_dim), comp_kv_pages, by_rows(boundary_pos, 1),
+        by_rows(boundary_req, 1), kv_page_indices, kv_page_indptr, head_dim, page_size, div,
+        page_stride);
 }
 
 // Every compressed row visible at the query's position (`kSel` false), or
 // the ones `attention.index_topk` selected for it: a row's `top_k` ids,
 // ended early by a negative one, an id not yet closed read as nothing.
-template <bool kSel>
-__global__ void pool_lse_paged(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ comp_kv_pages,
-    const i32* __restrict__ selection,
-    bf16* __restrict__ o,
-    float* __restrict__ lse_out,
-    const i32* __restrict__ positions,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const i32* __restrict__ req_of_token,
-    int num_q_heads,
-    int head_dim,
-    int ratio,
-    int top_k,
-    int page_size,
-    float scale,
-    int compact,
-    long long page_stride,
-    const u32* __restrict__ win) {
+template <bool kSel, class T, class KV>
+__device__ __forceinline__ void pool_lse_paged_rows(
+    Live live, const T* __restrict__ q, const KV* __restrict__ comp_kv_pages,
+    const i32* __restrict__ selection, T* __restrict__ o, float* __restrict__ lse_out,
+    const i32* __restrict__ positions, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, const i32* __restrict__ req_of_token, int num_q_heads,
+    int head_dim, int ratio, int top_k, int page_size, float scale, int compact,
+    long long page_stride) {
     const int qi = blockIdx.x;
 
-    if (win != nullptr && qi >= static_cast<int>(win[0])) return;
+    if (live.past(qi)) return;
 
-    const int qi_row = win != nullptr ? qi + static_cast<int>(win[1]) : qi;
     const int q_head = blockIdx.y;
     const int tid = threadIdx.x;
 
-    const int req = req_of_token[qi_row];
-    const int qpos = positions[qi_row];
+    const int req = req_of_token[qi];
+    const int qpos = positions[qi];
     const int num_visible =
         min((qpos + 1) / ratio, owned_positions(kv_page_indptr, req, page_size) / ratio);
-    const i32* srow = kSel ? selection + static_cast<long long>(qi_row) * top_k : nullptr;
+    const i32* srow = kSel ? selection + static_cast<long long>(qi) * top_k : nullptr;
     const int count = kSel ? (num_visible > 0 ? top_k : 0) : max(num_visible, 0);
 
     extern __shared__ float smem[];
     float* q_smem = smem;
     float* reduce = smem + head_dim;
 
-    const bf16* q_row =
-        q + (static_cast<long long>(qi_row) * num_q_heads + q_head) * head_dim;
+    const T* q_row =
+        q + (static_cast<long long>(qi) * num_q_heads + q_head) * head_dim;
     for (int d = tid; d < head_dim; d += ATTN_BLOCK) {
-        q_smem[d] = bf16_to_f32(q_row[d]);
+        q_smem[d] = Elem<T>::to_f32(q_row[d]);
     }
     __syncthreads();
 
-    bf16* o_row =
-        o + (static_cast<long long>(qi_row) * num_q_heads + q_head) * head_dim;
+    T* o_row =
+        o + (static_cast<long long>(qi) * num_q_heads + q_head) * head_dim;
 
     float local_max = neg_inf();
     for (int n = tid; n < count; n += ATTN_BLOCK) {
         const int c = kSel ? srow[n] : n;
         if (c < 0) break;
         if (c >= num_visible) continue;
-        const bf16* k_row = comp_kv_pages + entry_row(kv_page_indices, kv_page_indptr, req, c, ratio,
+        const KV* k_row = comp_kv_pages + entry_row(kv_page_indices, kv_page_indptr, req, c, ratio,
                                                       page_size, compact, page_stride, head_dim);
         float dot = 0.f;
         for (int d = 0; d < head_dim; ++d) {
-            dot += q_smem[d] * bf16_to_f32(k_row[d]);
+            dot += q_smem[d] * Elem<KV>::to_f32(k_row[d]);
         }
         local_max = fmaxf(local_max, dot * scale);
     }
@@ -697,10 +694,10 @@ __global__ void pool_lse_paged(
 
     if (!isfinite(row_max)) {
         for (int d = tid; d < head_dim; d += ATTN_BLOCK) {
-            o_row[d] = f32_to_bf16(0.f);
+            o_row[d] = Elem<T>::from_f32(0.f);
         }
         if (lse_out != nullptr && tid == 0) {
-            lse_out[qi_row * num_q_heads + q_head] = neg_inf();
+            lse_out[qi * num_q_heads + q_head] = neg_inf();
         }
         return;
     }
@@ -713,11 +710,11 @@ __global__ void pool_lse_paged(
         const int c = kSel ? srow[n] : n;
         if (c < 0) break;
         if (c >= num_visible) continue;
-        const bf16* k_row = comp_kv_pages + entry_row(kv_page_indices, kv_page_indptr, req, c, ratio,
+        const KV* k_row = comp_kv_pages + entry_row(kv_page_indices, kv_page_indptr, req, c, ratio,
                                                       page_size, compact, page_stride, head_dim);
         float dot = 0.f;
         for (int d = tid; d < head_dim; d += ATTN_BLOCK) {
-            dot += q_smem[d] * bf16_to_f32(k_row[d]);
+            dot += q_smem[d] * Elem<KV>::to_f32(k_row[d]);
         }
         reduce[tid] = dot;
         __syncthreads();
@@ -731,20 +728,35 @@ __global__ void pool_lse_paged(
 
         for (int i = 0; i < dims_per_thread; ++i) {
             const int d = tid + i * ATTN_BLOCK;
-            if (d < head_dim) acc[i] += w * bf16_to_f32(k_row[d]);
+            if (d < head_dim) acc[i] += w * Elem<KV>::to_f32(k_row[d]);
         }
     }
 
     const float inv_z = local_z > 0.f ? 1.0f / local_z : 0.f;
     if (lse_out != nullptr && tid == 0) {
         constexpr float kLog2e = 1.44269504088896340736f;
-        lse_out[qi_row * num_q_heads + q_head] =
+        lse_out[qi * num_q_heads + q_head] =
             local_z > 0.f ? ((logf(local_z) + row_max) * kLog2e) : neg_inf();
     }
     for (int i = 0; i < dims_per_thread; ++i) {
         const int d = tid + i * ATTN_BLOCK;
-        if (d < head_dim) o_row[d] = f32_to_bf16(acc[i] * inv_z);
+        if (d < head_dim) o_row[d] = Elem<T>::from_f32(acc[i] * inv_z);
     }
+}
+
+template <bool kSel, class T = bf16, class KV = T>
+__global__ void pool_lse_paged(
+        const T* __restrict__ q, const KV* __restrict__ comp_kv_pages,
+        const i32* __restrict__ selection, T* __restrict__ o, float* __restrict__ lse_out,
+        const i32* __restrict__ positions, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const i32* __restrict__ req_of_token,
+        int num_q_heads, int head_dim, int ratio, int top_k, int page_size, float scale,
+        int compact, long long page_stride, FireWindow win) {
+    windowed<&pool_lse_paged_rows<kSel, T, KV>>(
+        win, by_rows(q, 1ull * num_q_heads * head_dim), comp_kv_pages, by_rows(selection, top_k),
+        by_rows(o, 1ull * num_q_heads * head_dim), by_rows(lse_out, num_q_heads),
+        by_rows(positions, 1), kv_page_indices, kv_page_indptr, by_rows(req_of_token, 1),
+        num_q_heads, head_dim, ratio, top_k, page_size, scale, compact, page_stride);
 }
 
 }

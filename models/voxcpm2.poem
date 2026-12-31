@@ -2,12 +2,12 @@
 # (`SIZES`). A MiniCPM causal base LM with an FSQ bottleneck and stop head, a
 # residual acoustic LM, a local feature encoder and a local DiT flow-matching
 # estimator, each its own reading, and the audio VAE's causal decoder from
-# latent frames to the waveform. Their projections state no dtype: the
-# deployment's precisions hold them.
+# latent frames to the waveform; and, the part `clip`, its encoder, which
+# hears the clip whose voice a request speaks in.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "falling_sway_times")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
 load("./lib/sizes.poem", "sized")
@@ -137,13 +137,13 @@ def causal_gqa_layer(hidden, q_heads, kv_heads, hd, inter, theta, eps, dt, kv_dt
         kv = state([tokens, 2, kv_heads, hd], kv_dt),
     )
 
-    def forward(s, y, arm, positions):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         if use_rope:
             q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, q_heads, kv_heads, hd, sm_scale)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -161,21 +161,12 @@ def bidir_gqa_layer(dim, q_heads, kv_heads, hd, ffn, theta, eps, dt, scaling):
         mlp = swiglu(dim, ffn, dt),
     )
 
-    def forward(s, y, positions, g):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k, scaling = scaling)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
+        o = ops.attention(q, k, v, hd, sm_scale)
+        y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
@@ -192,12 +183,12 @@ def time_embedding(t, dim):
 
 def time_mlp(dim):
     s = struct(
-        linear_1 = linear(dim, dim, dtype.bf16, bias = True),
-        linear_2 = linear(dim, dim, dtype.bf16, bias = True),
+        linear_1 = linear(dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, t):
-        emb = time_embedding(t, dim).cast(dtype.bf16)
+        emb = time_embedding(t, dim).cast()
         return s.linear_2(ops.elemwise.silu(s.linear_1(emb)))
 
     return module(s, forward)
@@ -216,30 +207,29 @@ def base_lm(c, dt, kv_dt):
     flow's conditioning (`mu`) and whether speech stops (`stop_logits`)."""
     scaling = rope_of(c)
     s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        enc_to_lm = linear(c.dit_dim, c.hidden, dtype.bf16, bias = True),
+        embed = embed(c.vocab, c.hidden),
+        enc_to_lm = linear(c.dit_dim, c.hidden, bias = True),
         layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, scaling, True) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        fsq_in = linear(c.hidden, c.fsq_dim, dtype.bf16, bias = True),
-        fsq_out = linear(c.fsq_dim, c.hidden, dtype.bf16, bias = True),
-        stop_proj = linear(c.hidden, c.hidden, dtype.bf16, bias = True),
-        stop_head = linear(c.hidden, 2, dtype.bf16),
-        lm_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+        fsq_in = linear(c.hidden, c.fsq_dim, bias = True),
+        fsq_out = linear(c.fsq_dim, c.hidden, bias = True),
+        stop_proj = linear(c.hidden, c.hidden, bias = True),
+        stop_head = linear(c.hidden, 2),
+        lm_to_dit = linear(c.hidden, c.dit_dim, bias = True),
     )
 
     def forward(s, arm):
         is_aud = fact.switch("stream", "audio")
         aud_arm, txt_arm = arm.on(is_aud), arm.on(~is_aud)
         txt_y = s.embed(txt_arm.tokens())
-        aud_y = s.enc_to_lm(aud_arm.input("audio_feat", dtype.bf16, "row", c.dit_dim))
+        aud_y = s.enc_to_lm(aud_arm.input("audio_feat", "row", c.dit_dim))
         y = merge([txt_y, aud_y])
         positions = arm.positions()
         for layer in s.layers:
-            y = layer(y, arm, positions)
-        rows = arm.readout_rows()
-        h = ops.gather.rows(s.norm(y), rows)
+            y = layer(y, positions)
+        h = s.norm(y).read()
         lm_h = merge([h.on(~is_aud), s.fsq_out(fsq(s.fsq_in, h.on(is_aud), c.fsq_scale))])
-        aud_h = ops.gather.rows(merge([(txt_y * 0.0).cast(dtype.bf16), aud_y]), rows)
+        aud_h = merge([(txt_y * 0.0).cast(), aud_y]).read()
         output("lm_hidden", lm_h)
         output("audio_hidden", aud_h)
         output("mu", s.lm_to_dit(lm_h))
@@ -252,20 +242,20 @@ def residual_lm(c, dt, kv_dt):
     `audio_hidden`): each read-out row its half of the flow's conditioning
     (`mu`)."""
     s = struct(
-        fusion = linear(2 * c.hidden, c.hidden, dtype.bf16, bias = True),
+        fusion = linear(2 * c.hidden, c.hidden, bias = True),
         layers = [causal_gqa_layer(c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, None, False) for _ in range(c.res_layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        res_to_dit = linear(c.hidden, c.dit_dim, dtype.bf16, bias = True),
+        res_to_dit = linear(c.hidden, c.dit_dim, bias = True),
     )
 
     def forward(s, arm):
-        lm_h = arm.input("lm_hidden", dtype.bf16, "row", c.hidden)
-        aud_h = arm.input("audio_hidden", dtype.bf16, "row", c.hidden)
+        lm_h = arm.input("lm_hidden", "row", c.hidden)
+        aud_h = arm.input("audio_hidden", "row", c.hidden)
         y = s.fusion(ops.gather.concat_cols([lm_h, aud_h]))
         positions = arm.positions()
         for layer in s.layers:
-            y = layer(y, arm, positions)
-        r = ops.gather.rows(s.norm(y), arm.readout_rows())
+            y = layer(y, positions)
+        r = s.norm(y).read()
         output("mu", s.res_to_dit(r))
 
     return module(s, forward)
@@ -276,8 +266,8 @@ def feat_encoder(c, dt):
     out (`audio_feat`)."""
     scaling = rope_of(c)
     s = struct(
-        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
-        special_token = weight([c.dit_dim], dtype.bf16),
+        in_proj = linear(c.feat_dim, c.dit_dim, bias = True),
+        special_token = weight([c.dit_dim]),
         layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt, scaling) for _ in range(c.enc_layers)],
         norm = rmsnorm(c.dit_dim, eps = c.eps),
     )
@@ -285,14 +275,13 @@ def feat_encoder(c, dt):
     def forward(s, arm):
         # a lane's class row and its patch's frames attend each other both
         # ways: one lane a pass, never cut
-        is_cls = arm.input("is_cls", dtype.f32, "row", 1)
-        feat = s.in_proj(arm.input("patch_feat", dtype.bf16, "row", c.feat_dim, rows = c.patch + 1, lanes = 1))
-        y = (feat.cast(dtype.f32) * (is_cls * -1.0 + 1.0) + is_cls * s.special_token).cast(dtype.bf16)
+        is_cls = arm.input("is_cls", "row", 1, dtype.f32)
+        feat = s.in_proj(arm.input("patch_feat", "row", c.feat_dim, rows = c.patch + 1))
+        y = (feat.cast(dtype.f32) * (is_cls * -1.0 + 1.0) + is_cls * s.special_token).cast()
         positions = arm.positions()
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for layer in s.layers:
-            y = layer(y, positions, g)
-        x = ops.gather.rows(s.norm(y), arm.readout_rows())
+            y = layer(y, positions)
+        x = s.norm(y).read()
         output("audio_feat", x)
 
     return module(s, forward)
@@ -309,36 +298,35 @@ def feat_decoder(c, dt):
     rows' velocity (`velocity`)."""
     scaling = rope_of(c)
     s = struct(
-        in_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
-        cond_proj = linear(c.feat_dim, c.dit_dim, dtype.bf16, bias = True),
+        in_proj = linear(c.feat_dim, c.dit_dim, bias = True),
+        cond_proj = linear(c.feat_dim, c.dit_dim, bias = True),
         time_mlp = time_mlp(c.dit_dim),
         delta_time_mlp = time_mlp(c.dit_dim),
         layers = [bidir_gqa_layer(c.dit_dim, c.dit_heads, c.dit_kv_heads, c.dit_head_dim, c.dit_ffn, c.theta, c.eps, dt, scaling) for _ in range(c.dit_layers)],
         norm = rmsnorm(c.dit_dim, eps = c.eps),
-        out_proj = linear(c.dit_dim, c.feat_dim, dtype.bf16, bias = True),
+        out_proj = linear(c.dit_dim, c.feat_dim, bias = True),
     )
 
     def forward(s, arm):
-        part = lambda name: arm.input(name, dtype.f32, "row", 1)
+        part = lambda name: arm.input(name, "row", 1, dtype.f32)
         # a lane's rows (a conditioning row each of the stack's readings,
         # the time row, the patch before and the noisy patch) attend each
         # other both ways: one lane a pass, never cut
-        x = s.in_proj(arm.input("noisy_feat", dtype.bf16, "row", c.feat_dim, rows = len(STACK) + 1 + 2 * c.patch, lanes = 1))
-        cond = s.cond_proj(arm.input("cond_feat", dtype.bf16, "row", c.feat_dim))
-        mu = arm.input("mu", dtype.bf16, "row", c.dit_dim)
+        x = s.in_proj(arm.input("noisy_feat", "row", c.feat_dim, rows = len(STACK) + 1 + 2 * c.patch))
+        cond = s.cond_proj(arm.input("cond_feat", "row", c.feat_dim))
+        mu = arm.input("mu", "row", c.dit_dim)
         t_emb = residual_add(
-            s.time_mlp(arm.input("t", dtype.f32, "lane", 1)),
-            s.delta_time_mlp(arm.input("dt", dtype.f32, "lane", 1)),
+            s.time_mlp(arm.input("t", "lane", 1, dtype.f32)),
+            s.delta_time_mlp(arm.input("dt", "lane", 1, dtype.f32)),
         )
-        t_rows = ops.gather.rows(t_emb, arm.request_of_token())
+        t_rows = t_emb.expand_as(arm)
         y = mu.cast(dtype.f32) + t_rows.cast(dtype.f32) * part("is_time")
         y = y + cond.cast(dtype.f32) * part("is_cond") + x.cast(dtype.f32) * part("is_noisy")
-        y = y.cast(dtype.bf16)
+        y = y.cast()
         positions = arm.positions()
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for layer in s.layers:
-            y = layer(y, positions, g)
-        r = ops.gather.rows(s.norm(y), arm.readout_rows())
+            y = layer(y, positions)
+        r = s.norm(y).read()
         output("velocity", s.out_proj(r))
 
     return module(s, forward)
@@ -393,8 +381,7 @@ def latent_frames(c):
 
 def vae_decoder(c):
     """A clip of latent frames (`latents`, time along its frames) to the
-    waveform at the output rate (`audio`, the samples then a zero channel:
-    a bf16 row lands in whole words on Vulkan)."""
+    waveform at the output rate (`audio`)."""
     blocks = []
     ch = c.vae_width
     for r in c.vae_rates:
@@ -405,12 +392,12 @@ def vae_decoder(c):
         pw = causal_conv1d(c.vae_width, c.feat_dim, 1),
         blocks = blocks,
         snake = snake1d(ch),
-        last = causal_conv1d(2, ch, 7),
+        last = causal_conv1d(1, ch, 7),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("latents", dtype.bf16, "voxel", c.feat_dim, rows = most(latent_frames(c)))
+        x = arm.input("latents", "voxel", c.feat_dim, rows = most(latent_frames(c)))
         x = s.pw(s.dw(x, grid), grid)
         for b in s.blocks:
             x, grid = b(x, grid)
@@ -419,11 +406,55 @@ def vae_decoder(c):
 
     return module(s, forward)
 
+def vae_down(c_in, c_out, rate):
+    """An encoder block: three dilated units, then a frame of every `rate`."""
+    s = struct(
+        units = [vae_unit(c_in, d) for d in [1, 3, 9]],
+        snake = snake1d(c_in),
+        down = conv3d(c_in, c_out, 2 * rate, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        for u in s.units:
+            x = u(x, grid)
+        return s.down(s.snake(x), grid, conv([2 * rate, 1, 1], [rate, 1, 1], [rate, 0, 0], time_pad = "causal zero"))
+
+    return module(s, forward)
+
+# The seconds of a clip the encoder's fire is sized for. The release bounds no
+# clip, and a longer one is read in passes, each beside the 9,900 samples or so
+# its first frame reaches back: what a fire has to hold. A deployment short of
+# room seats all its clips by one share of what they state, whatever the
+# decoder's 320 s leave it: at four minutes, a share that holds a pass of the
+# decoder's holds one of the encoder's.
+CLIP_SECONDS = 240
+
+def vae_encoder(c):
+    """A clip's waveform (`audio`) to the mean of its latent frames
+    (`latents`), as `AudioVAE.encode` answers it."""
+    blocks = []
+    ch = c.hear_width
+    for r in c.hear_rates:
+        blocks.append(vae_down(ch, 2 * ch, r))
+        ch = 2 * ch
+    s = struct(
+        first = causal_conv1d(c.hear_width, 1, 7),
+        blocks = blocks,
+        mean = causal_conv1d(c.feat_dim, ch, 3),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = s.first(arm.input("audio", "voxel", 1, rows = made_for([CLIP_SECONDS * c.hear_rate, 1, 1])), grid)
+        for b in s.blocks:
+            x, grid = b(x, grid)
+        output("latents", s.mean(x, grid).cast(dtype.f32), grid = grid)
+
+    return module(s, forward)
+
 def voxcpm2(c, kv_dt = None):
     """The model of dimensions `c`, its kv rows kept at `kv_dt`, the
     deployment's kv dtype where None."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     s = struct(
         tokenizer = TOKENIZER,
@@ -432,20 +463,24 @@ def voxcpm2(c, kv_dt = None):
         enc = feat_encoder(c, dt),
         dec = feat_decoder(c, dt),
         vae = vae_decoder(c),
+        hear = vae_encoder(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule", "vae.decode"])
+        hears = ["vae.encode"] if s.hear != None else []
+        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule", "vae.decode"] + hears)
         switch("stream", ["text", "audio"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide, in
         # bf16 as `unified_cfm.py` lays them out at `mu.dtype`.
-        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH, dtype.bf16)
+        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
         s.dec(reading("feat_decode"))
         s.vae(reading("vae.decode"))
+        if s.hear != None:
+            s.hear(reading("vae.encode"))
 
     # What latent speech synthesis reads: the AR stack its readings
     # in order (each reading out its row of the flow's conditioning, `mu`,
@@ -460,8 +495,14 @@ def voxcpm2(c, kv_dt = None):
     # speaks (`max_patches`: the release's `generate` `max_len=2000`), the
     # marker that opens the speech after the text; the latent frames a
     # decode reads back (the decoder's causal reach) and a stream's first
-    # and later pieces; the audio's rate and a latent frame's samples.
+    # and later pieces; the audio's rate and a latent frame's samples; and how
+    # a clip is heard (`clip`): the reading, its rate and a latent frame's
+    # samples at it, the markers a clip's rows stand between ahead of the text
+    # (`<|ref_audio_start|>`), and the patches of one continued, told what it
+    # says, that the decoder reads ahead of the speech (the release's
+    # `streaming_prefix_len` less one).
     meta = {
+        "context": c.context,
         "latent": {
             "stack": STACK,
             "encode": "feat_encode",
@@ -484,12 +525,27 @@ def voxcpm2(c, kv_dt = None):
             "max_patches": MAX_PATCHES,
             "open": "<|audio_start|>",
         },
-        "pacing": {"context": 24, "first": 16, "every": 32},
+        # Its release reads each run of white space as one (OpenBMB/VoxCPM
+        # src/voxcpm/core.py:270-271); its normalizer of numbers and the like is
+        # an option of it, off by default.
+        "text": {"clean": ["spaces"]},
+        "pacing": {"first": 16, "every": 32},
         "rate": c.vae_rate,
         "frame_samples": c.vae_hop,
     }
+    if s.hear != None:
+        hop = 1
+        for r in c.hear_rates:
+            hop *= r
+        meta["clip"] = {
+            "encode": "vae.encode",
+            "rate": c.hear_rate,
+            "frame_samples": hop,
+            "between": ["<|ref_audio_start|>", "<|ref_audio_end|>"],
+            "lead_patches": 3,
+        }
 
-    return program(s, forward, meta = meta)
+    return program(s, forward, parts = {"clip": "hear"}, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -525,14 +581,18 @@ SIZES = {
         # The sample-rate bucket 48 kHz falls in (`sr_bin_boundaries`
         # 20000, 30000, 40000).
         vae_sr_bucket = 3,
+        # Its encoder hears at 16 kHz.
+        hear_width = 128,
+        hear_rates = [2, 5, 8, 8],
+        hear_rate = 16000,
     ),
 }
 
 def config(size = "2b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("VoxCPM2", SIZES, size, overrides = overrides)
+    return sized("VoxCPM2", SIZES, size, overrides = overrides, context = 8192)
 
 def model(size = "2b", kv_dtype = None, **overrides):
     """VoxCPM2 of the size `size` names (`SIZES`), its kv rows at the dtype

@@ -8,12 +8,16 @@
 //! the fewest equal pieces a slot holds (the last padded), laid in a window
 //! of as many slots of a band whose slots that many divide (its own band
 //! where none has room), one piece a slot, at an offset common to the window.
+//!
+//! The rows of a group ([`FixedRow::group`]) are laid past those of none, and
+//! each group from there on, over the others': a working set holds one's.
 
 use super::census::FixedRow;
 use super::{FixedRun, MIN_PIECE, align_up};
 
 /// A band of `n` slots from record slot `first`, holding cut rows of `n`
 /// pieces each, or of a divisor of `n` in windows of its slots.
+#[derive(Clone)]
 struct Band {
     first: u32,
     n: u32,
@@ -33,17 +37,67 @@ pub struct Packing {
 /// may not be cut is larger than a slot, or where a cut piece would hold
 /// fewer than `least` bytes.
 pub fn pack(rows: &[FixedRow], how: Packing, build: bool) -> Option<(u32, Vec<FixedRun>)> {
-    let Packing { slot, align, least } = how;
     if rows.is_empty() {
         return None;
     }
-    let mut used: Vec<u64> = Vec::new();
-    let mut bands: Vec<Band> = Vec::new();
     let mut runs: Vec<Option<FixedRun>> = Vec::new();
     if build {
         runs.resize(rows.len(), None);
     }
-    for (i, row) in rows.iter().enumerate() {
+    let mut own = (Vec::new(), Vec::new());
+    lay(rows, None, how, &mut own, build.then_some(&mut runs))?;
+    let mut slots = own.0.len();
+    for group in groups(rows) {
+        let mut over = own.clone();
+        lay(
+            rows,
+            Some(group),
+            how,
+            &mut over,
+            build.then_some(&mut runs),
+        )?;
+        slots = slots.max(over.0.len());
+    }
+    Some((
+        u32::try_from(slots).ok()?,
+        runs.into_iter().flatten().collect(),
+    ))
+}
+
+/// The groups `rows` are of.
+fn groups(rows: &[FixedRow]) -> std::collections::BTreeSet<u32> {
+    rows.iter().filter_map(|row| row.group).collect()
+}
+
+/// Where each of `rows` ends in a record of one piece, each aligned: past the
+/// one before it, a group's first past the last of none.
+pub fn ends(rows: &[FixedRow], align: u64) -> Vec<u64> {
+    let mut ends = Vec::new();
+    let mut run = |group: Option<u32>, from: u64| {
+        let mut at = from;
+        for row in rows.iter().filter(|row| row.group == group) {
+            at = align_up(at, align) + row.bytes;
+            ends.push(at);
+        }
+        at
+    };
+    let own = run(None, 0);
+    for group in groups(rows) {
+        run(Some(group), own);
+    }
+    ends
+}
+
+/// Lays the rows of `group` as [`pack`] does, into the slots `at` holds: the
+/// bytes used of each, and their bands.
+fn lay(
+    rows: &[FixedRow],
+    group: Option<u32>,
+    Packing { slot, align, least }: Packing,
+    (used, bands): &mut (Vec<u64>, Vec<Band>),
+    mut runs: Option<&mut Vec<Option<FixedRun>>>,
+) -> Option<()> {
+    for (i, row) in (rows.iter().enumerate()).filter(|(_, row)| row.group == group) {
         if row.bytes <= slot || !cuttable(row) {
             if row.bytes > slot {
                 return None;
@@ -57,7 +111,7 @@ pub fn pack(rows: &[FixedRow], how: Packing, build: bool) -> Option<(u32, Vec<Fi
             });
             let offset = align_up(used[at], align);
             used[at] = offset + row.bytes;
-            if build {
+            if let Some(runs) = &mut runs {
                 runs[i] = Some(FixedRun {
                     row: row.id,
                     pieces: 1,
@@ -85,7 +139,7 @@ pub fn pack(rows: &[FixedRow], how: Packing, build: bool) -> Option<(u32, Vec<Fi
             .iter()
             .filter(|b| b.n % n == 0)
             .flat_map(|b| (0..b.n / n).map(move |k| (b.first + k * n) as usize))
-            .find(|&first| top(first, &used) + bytes <= slot);
+            .find(|&first| top(first, used) + bytes <= slot);
         let first = match window {
             Some(first) => first,
             None => {
@@ -98,11 +152,11 @@ pub fn pack(rows: &[FixedRow], how: Packing, build: bool) -> Option<(u32, Vec<Fi
                 first
             }
         };
-        let offset = top(first, &used);
+        let offset = top(first, used);
         for u in &mut used[first..first + n as usize] {
             *u = offset + bytes;
         }
-        if build {
+        if let Some(runs) = &mut runs {
             let first = u32::try_from(first).ok()?;
             runs[i] = Some(FixedRun {
                 row: row.id,
@@ -113,10 +167,7 @@ pub fn pack(rows: &[FixedRow], how: Packing, build: bool) -> Option<(u32, Vec<Fi
             });
         }
     }
-    Some((
-        u32::try_from(used.len()).ok()?,
-        runs.into_iter().flatten().collect(),
-    ))
+    Some(())
 }
 
 /// The fewest equal pieces of whole grains `row` cuts into for each to fit

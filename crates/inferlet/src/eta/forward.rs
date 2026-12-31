@@ -142,7 +142,8 @@ impl ForwardPass {
     /// Per row, what it attends past the frozen part: column `c` is slot
     /// `folded() + c` of its lane's working set, the buffer and then the
     /// pass's rows. Frozen slots are always read. Kv-less lanes: its group's
-    /// rows.
+    /// rows; a lane whose rows no masked attention reads as queries is not
+    /// narrowed by it, and a model with no such attention refuses the lane.
     pub fn mask(&self, rows: &Channel) -> Result<(), String> {
         self.ensure_ports_available(&[Port::AttnMask])?;
         let wit = rows.wit()?;

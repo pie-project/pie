@@ -228,7 +228,7 @@ fn a_forward_reads_the_input_the_pass_of_the_frame_before_put() {
     {
         last = Some(
             (loaded.engine)
-                .submit(&FrameSubmission::of(step(instance)))
+                .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step(instance)))
                 .unwrap_or_else(|why| panic!("frame {k} fires: {why}")),
         );
     }

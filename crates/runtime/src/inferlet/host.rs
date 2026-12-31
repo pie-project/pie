@@ -5,6 +5,7 @@ pub mod grammar;
 pub mod media;
 pub mod model;
 pub mod pipeline;
+pub(crate) mod reading;
 pub mod serve;
 pub mod session;
 pub mod system;
@@ -60,6 +61,7 @@ wasmtime::component::bindgen!({
         "pie:inferlet/media.image": media::Image,
         "pie:inferlet/media.audio": media::Audio,
         "pie:inferlet/frames.frames": frames::Frames,
+        "pie:inferlet/frames.clip": frames::Clip,
         "pie:inferlet/frames.pcm": frames::Pcm,
         "pie:inferlet/blob.blob": blob::Blob,
         "pie:inferlet/serve.body": serve::Body,

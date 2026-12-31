@@ -33,9 +33,9 @@ impl Pools {
     ) -> Result<()> {
         self.expert_caches.clear();
         for shape in &self.chunks.layout().experts {
-            let experts = shape.experts as usize;
             let mut planes: Vec<ExpertBank> = Vec::new();
             for (layer, bank) in shape.banks.iter().enumerate() {
+                let experts = shape.experts[layer] as usize;
                 let first = planes.len();
                 // A companion plane is read through its bank's table alone.
                 let companion = |param: u32| {
@@ -112,6 +112,8 @@ impl Pools {
                 shape: shape.clone(),
                 planes,
                 slots: vec![None; shape.count() as usize],
+                #[cfg(not(feature = "rocm"))]
+                staging: None,
             });
         }
         self.stage_expert_tables(core::ptr::null_mut())
@@ -127,17 +129,17 @@ impl Pools {
                 if !held.head {
                     continue;
                 }
-                let first = (held.layer * cache.shape.experts) as usize;
+                let first = cache.shape.first(held.layer) as usize;
+                let experts = cache.shape.experts[held.layer as usize] as usize;
                 // Arming's stand-in: the shape's first slot the pool holds.
                 let stand_in = self
                     .stand_in
                     .then(|| cache.slots.iter().flatten().next().copied())
                     .flatten();
-                let mut entries =
-                    Vec::with_capacity(cache.shape.experts as usize * held.members.len() * 8);
+                let mut entries = Vec::with_capacity(experts * held.members.len() * 8);
                 let base = self.chunks.base();
                 let mut whole_rows = true;
-                for expert in 0..cache.shape.experts as usize {
+                for expert in 0..experts {
                     let slot = match cache.slots[first + expert].or(stand_in) {
                         Some(slot) => Some(self.chunks.weight_slot(
                             cache.shape.per_chunk,
@@ -184,9 +186,14 @@ impl Pools {
     /// map indexes an entry by that row, `windows_mapped`); any other may
     /// name the host copy by the next fire, or lies where no map row indexes
     /// it, and is the plain-load selects' (a recorded body keeps the select
-    /// it chose).
+    /// it chose), those on `stream` staging its misses first.
     #[must_use]
-    pub fn expert_tables(&self) -> Vec<(u32, crate::kernels_cuda::linear::moe::ExpertTable)> {
+    pub fn expert_tables(
+        &self,
+        stream: *mut core::ffi::c_void,
+    ) -> Vec<(u32, crate::kernels_cuda::linear::moe::ExpertTable)> {
+        #[cfg(feature = "rocm")]
+        let _ = stream;
         let window = (self.chunks.base(), self.chunks.bytes());
         // A size-only walk before the weights are seated reads them as
         // a fire will: located, where the fit claimed them whole (held by
@@ -202,11 +209,12 @@ impl Pools {
                     .iter()
                     .filter(|bank| bank.head)
                     .map(move |bank| {
-                        let first = (bank.layer * cache.shape.experts) as usize;
+                        let first = cache.shape.first(bank.layer) as usize;
+                        let experts = cache.shape.experts[bank.layer as usize] as usize;
                         let located = walked_held
                             || ((self.weights_held || self.preseated)
                                 && (bank.whole_rows || !windows_mapped())
-                                && cache.slots[first..first + cache.shape.experts as usize]
+                                && cache.slots[first..first + experts]
                                     .iter()
                                     .all(Option::is_some));
                         (
@@ -216,11 +224,96 @@ impl Pools {
                                 hits: bank.hits.as_ref().map_or(0, crate::device::Buffer::ptr),
                                 located,
                                 window: if located { window } else { (0, 0) },
+                                #[cfg(not(feature = "rocm"))]
+                                stage: self.stage_of(cache, bank, stream),
                             },
                         )
                     })
             })
             .collect()
+    }
+
+    /// Where a fire on `stream` stages the misses of `bank`: a size-only walk
+    /// of a load that will stream them is answered before the slots are named,
+    /// so it counts the launch.
+    #[cfg(not(feature = "rocm"))]
+    fn stage_of(
+        &self,
+        cache: &ExpertCache,
+        bank: &ExpertBank,
+        stream: *mut core::ffi::c_void,
+    ) -> crate::kernels_cuda::linear::moe::Stage {
+        use crate::kernels_cuda::linear::moe::Stage;
+        let experts = u64::from(cache.shape.staged());
+        let slots = match &cache.staging {
+            Some(staging) => staging.ptr(),
+            None if crate::sizing::active() && !self.walk_finds_held() => {
+                crate::kernels_cuda::sizing::STAND_IN as u64
+            }
+            None => return Stage::NONE,
+        };
+        let mut planes = [(0u32, 0u32); 4];
+        for (at, member) in bank.members.iter().enumerate() {
+            let Some(plane) = member.map(|place| cache.planes[place].plane) else {
+                continue;
+            };
+            let laid = (u32::try_from(plane.offset).ok())
+                .zip(u32::try_from(plane.bytes).ok())
+                .filter(|&(_, bytes)| bytes > 0 && bytes.is_multiple_of(16));
+            // (the kernel copies whole 16s)
+            match (planes.get_mut(at), laid) {
+                (Some(place), Some(laid)) => *place = laid,
+                _ => return Stage::NONE,
+            }
+        }
+        Stage {
+            slots,
+            table: slots + (1 + experts) * 8,
+            stream: stream.addr(),
+            pool: (self.chunks.base(), self.chunks.bytes()),
+            planes,
+            entries: u32::try_from(bank.members.len()).unwrap_or(0),
+        }
+    }
+
+    /// Names the slots each expert shape's misses are staged through, on
+    /// `stream` behind the fires that stage through the ones before.
+    #[cfg(not(feature = "rocm"))]
+    fn name_staging(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        residency: &engine::chunk::WeightResidency,
+    ) -> Result<()> {
+        for cache in &mut self.expert_caches {
+            let shape = &cache.shape;
+            let named = (residency.staging.iter())
+                .filter(|(id, _)| *id == shape.id && !residency.held)
+                .flat_map(|(_, slots)| slots)
+                .take(shape.staged() as usize)
+                .map(|&slot| {
+                    self.chunks
+                        .weight_slot(shape.per_chunk, shape.slot_bytes, slot)
+                })
+                .collect::<Result<Vec<u64>>>()?;
+            if named.is_empty() && cache.staging.is_none() {
+                continue;
+            }
+            let room = 1 + shape.staged() as usize * 5;
+            let staging = match &mut cache.staging {
+                Some(staging) => staging,
+                none => none.insert(crate::device::Buffer::zeroed(room * 8)?),
+            };
+            let words: Vec<u8> = core::iter::once(named.len() as u64)
+                .chain(named)
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            if stream.is_null() {
+                staging.write(0, &words)?;
+            } else {
+                staging.stage(stream, 0, &words)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a size-only walk may read the expert tables as located: the
@@ -372,12 +465,12 @@ impl Pools {
         }
         let located = |pools: &Pools| -> Vec<bool> {
             pools
-                .expert_tables()
+                .expert_tables(core::ptr::null_mut())
                 .iter()
                 .map(|(_, table)| table.located)
                 .collect()
         };
-        if self.weights_filed {
+        if self.weights_filed || !self.hosts_reached() {
             let named = |shape: engine::chunk::ShapeId| {
                 residency
                     .resident
@@ -399,7 +492,12 @@ impl Pools {
                 // The load was told its weights would be held, and the
                 // runtime streams them after all (its pool does not seat
                 // every atom): the copy a miss is read from is made now.
-                self.pin_weight_hosts()?;
+                if !self.pin_weight_hosts()? {
+                    tracing::info!(
+                        "the runtime streams weights this load was told it would hold: a miss \
+                         is read in the serving file, where they lie"
+                    );
+                }
             }
         }
         let before = located(self);
@@ -498,15 +596,18 @@ impl Pools {
             // their order).
             let mut laid = Vec::new();
             let mut fp8 = Vec::new();
+            // The banks CUDA lays: each expert's factors, as the file holds
+            // them, go through a staging span to be laid beside its codes.
+            let mut tiles = Vec::new();
+            let mut factors = Vec::new();
+            let mut staged = 0u64;
             for (atom, slot) in named.iter().enumerate() {
                 let Some(slot) = *slot else { continue };
                 if self.expert_caches[at].slots[atom] == Some(slot) {
                     continue;
                 }
-                let (layer, expert) = (
-                    atom as u32 / shape.experts,
-                    u64::from(atom as u32 % shape.experts),
-                );
+                let (layer, expert) = shape.expert(atom as u32);
+                let expert = u64::from(expert);
                 let to = self
                     .chunks
                     .weight_slot(shape.per_chunk, shape.slot_bytes, slot)?;
@@ -517,6 +618,32 @@ impl Pools {
                         .filter(move |bank| bank.layer == layer)
                 };
                 for bank in banks() {
+                    let tile = self
+                        .tiles
+                        .iter()
+                        .find(|t| t.laid.scales == bank.plane.param as usize);
+                    if let Some(tile) = tile.filter(|_| self.weights_filed) {
+                        let codes = banks()
+                            .find(|codes| codes.plane.param as usize == tile.laid.codes)
+                            .ok_or_else(|| {
+                                Fault::program(
+                                    "store::weights",
+                                    format!(
+                                        "param {} scales a bank its shape does not hold",
+                                        bank.plane.param
+                                    ),
+                                )
+                            })?;
+                        tiles.push((
+                            tile.laid,
+                            to + codes.plane.offset,
+                            staged,
+                            to + bank.plane.offset,
+                        ));
+                        factors.push((staged, bank.host + expert * tile.factors, tile.factors));
+                        staged += tile.factors.next_multiple_of(16);
+                        continue;
+                    }
                     fills.push((
                         to + bank.plane.offset,
                         bank.host + expert * bank.plane.bytes,
@@ -541,14 +668,60 @@ impl Pools {
                     }
                 }
             }
+            let staging = match staged {
+                0 => None,
+                bytes => Some(crate::device::Buffer::zeroed(
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                )?),
+            };
+            let base = staging.as_ref().map_or(0, crate::device::Buffer::ptr);
+            fills.extend(factors.into_iter().map(|(at, file, bytes)| {
+                (
+                    base + at,
+                    file,
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                )
+            }));
+            for (_, _, factors, _) in &mut tiles {
+                *factors += base;
+            }
             self.fill_weights(stream, &fills)?;
             self.lay_lanes(stream, &laid)?;
             self.lay_fp8(stream, &fp8)?;
+            // (which waits for the stream: the staging span is freed after)
+            self.lay_tiles(stream, &tiles)?;
             self.expert_caches[at].slots = named;
         }
+        self.refuse_unreached()?;
         self.stage_row_tables(stream)?;
+        #[cfg(not(feature = "rocm"))]
+        self.name_staging(stream, residency)?;
         self.stage_expert_tables(stream)?;
         Ok(before != located(self))
+    }
+
+    /// Whether this device reads the host copies where they lie: it faults
+    /// pageable memory in, or each is mapped to it.
+    fn hosts_reached(&self) -> bool {
+        let rows = (self.row_caches.iter()).flat_map(|cache| &cache.planes);
+        let experts = (self.expert_caches.iter()).flat_map(|cache| &cache.planes);
+        crate::experts::pageable_access()
+            || (rows.map(|bank| bank.host))
+                .chain(experts.map(|bank| bank.host))
+                .all(crate::device::alloc::is_mapped)
+    }
+
+    /// Refuses a set that leaves an atom in no slot where the device cannot
+    /// read its host copy: the tables would name an address it faults on.
+    pub(crate) fn refuse_unreached(&self) -> Result<()> {
+        if self.weights_seated_whole() || self.hosts_reached() {
+            return Ok(());
+        }
+        Err(Fault::program(
+            "store::weights",
+            "a streamed weight lies in no pool slot, and its host copy in memory this device \
+             cannot read",
+        ))
     }
 
     /// The chunks `residency` names weight slots in.
@@ -573,6 +746,11 @@ impl Pools {
             .resident
             .iter()
             .filter_map(|resident| Some(resident.slot / per_chunk(resident.atom.shape)?))
+            .chain(residency.staging.iter().flat_map(|(shape, slots)| {
+                per_chunk(*shape)
+                    .into_iter()
+                    .flat_map(|per_chunk| slots.iter().map(move |slot| slot / per_chunk))
+            }))
             .collect()
     }
 
@@ -653,6 +831,30 @@ impl Pools {
     /// (`store::layout::fp8_ordered`): their codes' params, rows and K.
     pub fn fp8_banks(&mut self, banks: Vec<Fp8Bank>) {
         self.fp8 = banks;
+    }
+
+    /// The FP8 banks the load leaves in the serving file and CUDA lays for
+    /// its kernels (`weights::laid_planes`).
+    pub fn tile_banks(&mut self, banks: Vec<TileBank>) {
+        self.tiles = banks;
+    }
+
+    /// Each expert's codes requantized and its factors laid in atoms on the
+    /// device (`weights::lay_experts`).
+    fn lay_tiles(
+        &self,
+        stream: *mut core::ffi::c_void,
+        experts: &[(crate::weights::Laid, u64, u64, u64)],
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            crate::weights::lay_experts(stream, experts)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (stream, experts);
+            Ok(())
+        }
     }
 
     /// Each `(codes, rows, k)` span of e4m3 codes put in the FP8 matrix
@@ -774,16 +976,47 @@ impl Pools {
             .unwrap_or(u32::MAX)
     }
 
-    /// The chunks the rows of the widest fire this load states take beside
-    /// the pool's first ([`engine::chunk::ChunkFacts::fire_chunks`]).
+    /// The chunks weights that stream pass through: each shape's floor, in
+    /// chunks of its own, as the runtime boots them.
+    pub(super) fn staging_chunks(&self) -> u32 {
+        let layout = self.chunks.layout();
+        let rows = (layout.rows.iter()).map(|of| (of.floor.min(of.blocks), of.per_chunk));
+        let experts = (layout.experts.iter()).map(|of| (of.floor.min(of.count()), of.per_chunk));
+        rows.chain(experts)
+            .map(|(slots, per_chunk)| slots.div_ceil(per_chunk.max(1)))
+            .fold(0, u32::saturating_add)
+    }
+
+    /// The chunks kept beside the pool's first for a fire's rows
+    /// ([`kept_for_a_fire`], [`engine::chunk::ChunkFacts::fire_chunks`]).
+    /// Over weights that would be held beside those alone, what
+    /// [`Self::kept_beside_held`] asks, so that the runtime judges them as
+    /// the load does; weights that stream anyway lose no room to it.
     pub(super) fn fire_chunks(&self) -> u32 {
-        chunks_at(
+        let widest = self.kept(self.fire_pages);
+        let chunks = self.fitted_chunks().saturating_sub(1);
+        match engine::chunk::holds_whole(chunks, self.weight_chunks_all(), widest) {
+            true => self.kept_beside_held(),
+            false => widest,
+        }
+    }
+
+    /// The chunks weights must leave to be held: the widest fire's rows', or
+    /// one sequence at a context the operator states, which comes before
+    /// them. A context the model alone declares is cut to what they leave.
+    pub(super) fn kept_beside_held(&self) -> u32 {
+        self.kept(rows_before_held(self.declared, self.fire_pages))
+    }
+
+    fn kept(&self, pages: u64) -> u32 {
+        kept_for_a_fire(
             self.chunks.layout(),
             &self.paging,
-            self.fire_pages.min(self.ceiling),
+            pages,
+            self.ceiling,
             u32::from(self.has_record()),
+            self.decode.filter(|_| self.claims_decode),
         )
-        .saturating_sub(1)
     }
 
     /// What backing the widest fire's rows beside weights the load seated
@@ -807,18 +1040,18 @@ impl Pools {
         let held = if self.preseated {
             weights <= chunks
         } else {
-            engine::chunk::holds_whole(chunks.saturating_sub(1), weights, self.fire_chunks())
+            engine::chunk::holds_whole(chunks.saturating_sub(1), weights, self.kept_beside_held())
         };
         if held { weights } else { 0 }
     }
 
     /// The chunks [`Self::preseat_plan`] weighs: those the fit leaves the
-    /// weights (past the pool's first, which seats none), and those the
-    /// weights take, each shape's atoms from a chunk of their own. A plan
-    /// is laid where the first holds the second beside a fire's rows
-    /// ([`engine::chunk::holds_whole`]).
+    /// weights (past the pool's first, which seats none), those the
+    /// weights take, each shape's atoms from a chunk of their own, and
+    /// those the widest fire's rows take. A plan is laid where the first
+    /// holds the other two ([`engine::chunk::holds_whole`]).
     #[must_use]
-    pub fn preseat_chunks(&self) -> (u32, u32) {
+    pub fn preseat_chunks(&self) -> (u32, u32, u32) {
         let need = self
             .row_caches
             .iter()
@@ -834,15 +1067,20 @@ impl Pools {
                     .div_ceil(per_chunk.max(1))
             })
             .fold(0u32, u32::saturating_add);
-        (self.fitted_chunks().saturating_sub(1), need)
+        (
+            self.fitted_chunks().saturating_sub(1),
+            need,
+            self.kept_beside_held().max(1),
+        )
     }
 
     /// The residency a load seats its weights by before the runtime names
     /// any slot: every atom of every shape, each shape's in chunks of its
     /// own from the pool's first on. `None` where the pool cannot hold them
-    /// all beside the rows of the widest fire the load states: the load then keeps a copy its fires read
-    /// in place ([`Pools::pin_weight_hosts`]), and the runtime decides what
-    /// a pool that small may serve.
+    /// all beside what comes before them ([`Pools::kept_beside_held`]):
+    /// the load then keeps a copy its fires read in place
+    /// ([`Pools::pin_weight_hosts`]), and the runtime decides what a pool
+    /// that small may serve.
     #[must_use]
     pub fn preseat_plan(&self) -> Option<engine::chunk::WeightResidency> {
         let shapes = self
@@ -871,7 +1109,7 @@ impl Pools {
         let holds = if self.preseated {
             first < most
         } else {
-            engine::chunk::holds_whole(most.saturating_sub(1), first - 1, self.fire_chunks())
+            engine::chunk::holds_whole(most.saturating_sub(1), first - 1, self.kept_beside_held())
         };
         holds.then_some(engine::chunk::WeightResidency {
             staging: Vec::new(),
@@ -929,16 +1167,34 @@ impl Pools {
         Ok(())
     }
 
+    /// Tells the pool its weights are never streamed (`stay`): it is refused
+    /// where it would give them a host copy to stream from
+    /// ([`Self::pin_weight_hosts`]).
+    pub const fn hold_weights(&mut self, stay: bool) {
+        self.stay = stay;
+    }
+
     /// Gives the caches a copy a fire can read a miss from: the serving
     /// file's mapping they were left in where the device faults mapped pages
-    /// in; else a pinned copy of every streamed table and bank, refused where
+    /// in and the load lays none of them; else a pinned copy of every
+    /// streamed table and bank, laid as a slot is, refused where
     /// the machine has not the memory for it. A plane on the pageable copy a
     /// load told its weights are held made is that copy, page-locked where
-    /// it lies.
-    pub fn pin_weight_hosts(&mut self) -> Result<()> {
+    /// it lies. Answers whether there is such a copy.
+    pub fn pin_weight_hosts(&mut self) -> Result<bool> {
+        let (have, need, fire) = self.preseat_chunks();
+        let chunk = self.chunks.layout().chunk_bytes;
+        super::stays(
+            self.stay,
+            u64::from(need.saturating_add(fire)) * chunk,
+            u64::from(have) * chunk,
+        )?;
         self.weights_filed = false;
-        if crate::experts::pageable_access() {
-            return Ok(());
+        // A bank a load lays for its kernels is in the file unlaid: read
+        // there it answers wrong, or past the file's end.
+        let laid = !(self.tiles.is_empty() && self.lanes.is_empty() && self.fp8.is_empty());
+        if crate::experts::pageable_access() && !laid {
+            return Ok(false);
         }
         let align = |bytes: u64| bytes.next_multiple_of(crate::weights::ALIGN);
         // Each plane to copy (left in the file, or on a pageable copy this
@@ -946,26 +1202,39 @@ impl Pools {
         // and its bytes. One on the load's own pageable copy is page-locked
         // where it lies.
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
+        // And each plane of factors CUDA lays in atoms: the atoms' place,
+        // the factors in the file and their bytes.
+        let mut factors: Vec<(u64, u64, u64)> = Vec::new();
         let mut total = 0u64;
         let mut in_place = 0u64;
-        let mut lay = |host: &mut u64, bytes: u64| {
+        let mut lay = |total: &mut u64, host: &mut u64, bytes: u64| {
             if let Some(device) = crate::device::alloc::lock_pageable_copy(*host) {
                 *host = device;
                 in_place += bytes;
             } else {
-                spans.push((total, *host, bytes));
-                total += align(bytes);
+                spans.push((*total, *host, bytes));
+                *total += align(bytes);
             }
         };
         for cache in &mut self.row_caches {
             for bank in &mut cache.planes {
-                lay(&mut bank.host, cache.shape.rows * bank.plane.row_bytes);
+                lay(
+                    &mut total,
+                    &mut bank.host,
+                    cache.shape.rows * bank.plane.row_bytes,
+                );
             }
         }
         for cache in &mut self.expert_caches {
             for bank in &mut cache.planes {
-                let bytes = u64::from(cache.shape.experts) * bank.plane.bytes;
-                lay(&mut bank.host, bytes);
+                let experts = u64::from(cache.shape.experts[bank.layer as usize]);
+                let scales = bank.plane.param as usize;
+                if let Some(tile) = self.tiles.iter().find(|tile| tile.laid.scales == scales) {
+                    factors.push((total, bank.host, experts * tile.factors));
+                    total += align(experts * bank.plane.bytes);
+                    continue;
+                }
+                lay(&mut total, &mut bank.host, experts * bank.plane.bytes);
             }
         }
         let have = crate::weights::available_memory();
@@ -981,7 +1250,13 @@ impl Pools {
         }
         let pinned =
             crate::device::Pinned::mapped_uninit(usize::try_from(total).unwrap_or(usize::MAX))?;
-        let copy = || {
+        let mut held: Vec<Vec<u8>> = Vec::with_capacity(factors.len());
+        let mut copy = || {
+            for &(_, file, bytes) in &factors {
+                let len = usize::try_from(bytes).unwrap_or(usize::MAX);
+                // SAFETY: as below, a plane of the serving file's mapping.
+                held.push(unsafe { core::slice::from_raw_parts(file as *const u8, len) }.to_vec());
+            }
             for &(at, file, bytes) in &spans {
                 let len = usize::try_from(bytes).unwrap_or(usize::MAX);
                 // SAFETY: `file` and `bytes` are a plane of the serving file's
@@ -1000,18 +1275,19 @@ impl Pools {
         match self.first_reads.as_mut() {
             Some(reads) => {
                 reads.beside(
-                    spans.iter().map(|&(_, at, bytes)| Piece::rows(at, bytes)),
+                    (spans.iter().chain(&factors)).map(|&(_, at, bytes)| Piece::rows(at, bytes)),
                     copy,
                     Fault::Residency,
                 )?;
             }
             None => copy()?,
         }
-        let copied = spans.iter().map(|&(_, file, bytes)| (file, bytes as usize));
+        let copied = (spans.iter().chain(&factors)).map(|&(_, file, bytes)| (file, bytes as usize));
         self.file_spans.extend(copied);
         let base = pinned.device();
         let copies: std::collections::BTreeMap<u64, u64> = spans
             .iter()
+            .chain(&factors)
             .map(|&(at, file, _)| (file, base + at))
             .collect();
         let hosts = self
@@ -1026,13 +1302,36 @@ impl Pools {
         for host in hosts {
             *host = copies.get(host).copied().unwrap_or(*host);
         }
+        // A bank CUDA lays is laid in the copy, its factors read beside it.
+        #[cfg(feature = "cuda")]
+        for (&(at, _, bytes), factors) in factors.iter().zip(&held) {
+            let place = |param: usize| {
+                (self.expert_caches.iter())
+                    .flat_map(|cache| &cache.planes)
+                    .find(|bank| bank.plane.param as usize == param)
+                    .map(|bank| bank.host)
+            };
+            let atoms = base + at;
+            let tile = (self.tiles.iter()).find(|tile| place(tile.laid.scales) == Some(atoms));
+            if let Some((tile, codes)) = tile.and_then(|t| Some((t, place(t.laid.codes)?))) {
+                let from = factors.as_ptr() as u64;
+                crate::weights::lay_copy(
+                    core::ptr::null_mut(),
+                    &tile.laid,
+                    codes,
+                    from,
+                    bytes,
+                    atoms,
+                )?;
+            }
+        }
         // The file holds an fp8 bank's codes as it lies: its pinned copy's
         // are put in the FP8 matrix core's order, an expert at a time.
         let mut fp8 = Vec::new();
         for cache in &self.expert_caches {
             for bank in &self.fp8 {
                 for codes in cache.planes.iter().filter(|b| b.plane.param == bank.codes) {
-                    for expert in 0..u64::from(cache.shape.experts) {
+                    for expert in 0..u64::from(cache.shape.experts[codes.layer as usize]) {
                         fp8.push((codes.host + expert * codes.plane.bytes, bank.rows, bank.k));
                     }
                 }
@@ -1056,7 +1355,7 @@ impl Pools {
                     else {
                         continue;
                     };
-                    for expert in 0..u64::from(cache.shape.experts) {
+                    for expert in 0..u64::from(cache.shape.experts[codes.layer as usize]) {
                         laid.push((
                             codes.host + expert * codes.plane.bytes,
                             exps.host + expert * exps.plane.bytes,
@@ -1081,7 +1380,7 @@ impl Pools {
         // the copy); a residency restages them behind its stream after.
         self.stage_row_tables(core::ptr::null_mut())?;
         self.stage_expert_tables(core::ptr::null_mut())?;
-        Ok(())
+        Ok(true)
     }
 
     /// The params whose host copies no fire reads and no fill needs again:
@@ -1141,7 +1440,9 @@ impl Pools {
     /// slot of a set that is held.
     #[must_use]
     pub fn weights_located(&self) -> bool {
-        self.expert_tables().iter().all(|(_, table)| table.located)
+        self.expert_tables(core::ptr::null_mut())
+            .iter()
+            .all(|(_, table)| table.located)
     }
 
     /// The row-streamed tables' blocks named a slot, and all of them.
@@ -1179,8 +1480,8 @@ impl Pools {
             .iter()
             .map(|cache| (cache.hits.ptr(), cache.slots.len() * 4))
             .chain(self.expert_caches.iter().flat_map(|cache| {
-                let experts = cache.shape.experts as usize;
-                cache.planes.iter().filter_map(move |bank| {
+                cache.planes.iter().filter_map(|bank| {
+                    let experts = cache.shape.experts[bank.layer as usize] as usize;
                     bank.hits.as_ref().map(|hits| (hits.ptr(), experts * 4))
                 })
             }))
@@ -1244,14 +1545,14 @@ impl Pools {
             }
         }
         for cache in &self.expert_caches {
-            let experts = cache.shape.experts as usize;
             for bank in cache.planes.iter().filter(|bank| bank.hits.is_some()) {
+                let experts = cache.shape.experts[bank.layer as usize] as usize;
                 for (expert, reads) in reads.by_ref().take(experts).enumerate() {
                     if reads > 0 {
                         uses.push((
                             engine::chunk::WeightAtom {
                                 shape: cache.shape.id,
-                                atom: bank.layer * cache.shape.experts + expert as u32,
+                                atom: cache.shape.first(bank.layer) + expert as u32,
                             },
                             reads,
                         ));
@@ -1361,6 +1662,14 @@ pub struct Fp8Bank {
     pub k: u64,
 }
 
+/// An FP8 bank left in the serving file that CUDA lays for its kernels, and
+/// the bytes an expert's factors take in the file.
+#[derive(Debug, Clone, Copy)]
+pub struct TileBank {
+    pub(crate) laid: crate::weights::Laid,
+    pub(crate) factors: u64,
+}
+
 /// An expert shape's cache: where each expert of each layer lies (a pool
 /// slot the runtime named, or the mapped host copy).
 #[derive(Debug)]
@@ -1369,6 +1678,11 @@ pub(super) struct ExpertCache {
     pub(super) planes: Vec<ExpertBank>,
     /// The slot ref each atom is cached in.
     pub(super) slots: Vec<Option<u32>>,
+    /// Where a layer's misses are staged ([`Pools::name_staging`]): the
+    /// staging slots' count and addresses, an expert's room each, then the
+    /// table a staging fire writes. `None` until a residency names some.
+    #[cfg(not(feature = "rocm"))]
+    pub(super) staging: Option<crate::device::Buffer>,
 }
 
 /// One plane a page holds bytes in: `offset` into the page's slot of the
@@ -1379,8 +1693,6 @@ pub(super) struct PlaneAt {
     pub(super) offset: u64,
 }
 
-pub(super) const POOL_STATE: Dtype = Dtype::Bf16;
-
 /// A compressor's state for the kv row `row` its gather keys it by: two
 /// planes (the projection, then its score) of `width` a token, `offset`
 /// into the row's pages' slots.
@@ -1388,6 +1700,7 @@ pub(super) const POOL_STATE: Dtype = Dtype::Bf16;
 pub(super) struct PoolRow {
     pub(super) row: u32,
     pub(super) width: u64,
+    pub(super) dtype: Dtype,
     /// Keyed by a windowed row's pages.
     pub(super) windowed: bool,
     /// The list those pages are slots of ([`Shape::Kv`]'s).
@@ -1398,6 +1711,6 @@ pub(super) struct PoolRow {
 impl PoolRow {
     /// The bytes one of its planes holds a page.
     pub(super) fn plane_bytes(&self, page_size: u32) -> u64 {
-        u64::from(page_size) * self.width * u64::from(elem_size(POOL_STATE))
+        u64::from(page_size) * self.width * u64::from(elem_size(self.dtype))
     }
 }

@@ -98,7 +98,12 @@ pub mod translate;
 pub mod weights;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use shard::group::{DRAIN_GRACE, FatalFaultGuard, on_fatal_shard_fault};
+pub use engine::device_ended;
+pub use shard::group::DRAIN_GRACE;
+#[cfg(not(target_arch = "wasm32"))]
+pub use shard::group::{FatalFaultGuard, on_fatal_shard_fault};
+#[cfg(not(target_arch = "wasm32"))]
+pub use shard::remote::say_goodbye;
 
 #[cfg(feature = "net")]
 pub mod http;

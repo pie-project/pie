@@ -9,7 +9,8 @@
 // the layer output back into the streams; collapse sums the streams under
 // sigmoid gates; mix, inject and the PLE gate are the trunk's per-stream
 // gates. Streams land two values a word, so `h` is even; `m` is at most
-// `HC_MAX_MULT`. `PIE_<KERNEL>` picks the kernel.
+// `HC_MAX_MULT`. A plane is bound whole, the launch's rows from its element
+// `<plane>_from`. `PIE_<KERNEL>` picks the kernel.
 
 #define HC_MAX_MULT 8u
 
@@ -31,6 +32,8 @@ struct Params {
     int n_rows;
     int m;
     int h;
+    uint x_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -44,9 +47,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint m = uint(max(params.m, 0));
-    uint v = x[n * words + w];
+    uint v = x[(PIE_FIRE(x_from) >> 1) + n * words + w];
     for (uint s = 0u; s < m; s++) {
-        y[(n * m + s) * words + w] = v;
+        y[(PIE_FIRE(y_from) >> 1) + (n * m + s) * words + w] = v;
     }
 }
 
@@ -58,6 +61,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     int dim;
     float eps;
+    uint x_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -65,7 +70,8 @@ PIE_PARAMS_FIRED(2, Params, params);
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint dim = uint(max(params.dim, 0));
-    uint base = group.x * dim;
+    uint base = PIE_FIRE(x_from) + group.x * dim;
+    uint to = PIE_FIRE(y_from) + group.x * dim;
     uint lid = local.x;
     float acc = 0.0;
     for (uint d = lid; d < dim; d += uint(PIE_GROUP_X)) {
@@ -74,7 +80,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     float inv = pie_inv_rms(acc, lid, dim, params.eps);
     for (uint d = lid; d < dim; d += uint(PIE_GROUP_X)) {
-        y[base + d] = bf16_at(x, base + d) * inv;
+        y[to + d] = bf16_at(x, base + d) * inv;
     }
 }
 
@@ -97,6 +103,11 @@ struct Params {
     // 1: a row's mixes end in the combine's `m * m` logits. 0: they are the
     // pre and post logits alone, and the combine is the identity.
     int combined;
+    uint mixes_from;
+    uint residual_from;
+    uint post_from;
+    uint comb_from;
+    uint layer_from;
 };
 PIE_PARAMS_FIRED(7, Params, params);
 
@@ -127,12 +138,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint m = uint(max(params.m, 0));
     uint h = uint(max(params.h, 0));
     bool combined = params.combined != 0;
-    uint row = n * (2u * m + (combined ? m * m : 0u));
+    uint row = PIE_FIRE(mixes_from) + n * (2u * m + (combined ? m * m : 0u));
 
     if (tid < m) {
         pre[tid] = sigmoid(mixes[row + tid] * scale[0] + base[tid]) + params.hc_eps;
         float post = sigmoid(mixes[row + m + tid] * scale[1] + base[m + tid]) * params.alpha;
-        post_mix[n * m + tid] = combined ? post : post + params.hc_eps;
+        post_mix[PIE_FIRE(post_from) + n * m + tid] = combined ? post : post + params.hc_eps;
     }
     if (combined && tid < m * m) {
         comb[tid] = mixes[row + 2u * m + tid] * scale[2] + base[2u * m + tid];
@@ -164,16 +175,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
 
     if (tid < m * m) {
-        comb_mix[n * m * m + tid] = combined ? comb[tid] : (tid / m == tid % m ? 1.0 : 0.0);
+        comb_mix[PIE_FIRE(comb_from) + n * m * m + tid] = combined ? comb[tid] : (tid / m == tid % m ? 1.0 : 0.0);
     }
 
-    uint res = n * m * h;
+    uint res = PIE_FIRE(residual_from) + n * m * h;
     for (uint k = 2u * tid; k < h; k += 2u * uint(PIE_GROUP_X)) {
         float2 acc = float2(0.0, 0.0);
         for (uint i = 0u; i < m; i++) {
             acc += pre[i] * word_at(residual, res + i * h + k);
         }
-        layer_input[(n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
+        layer_input[(PIE_FIRE(layer_from) + n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
     }
 }
 
@@ -189,6 +200,11 @@ struct Params {
     int n_rows;
     int m;
     int h;
+    uint x_from;
+    uint residual_from;
+    uint post_from;
+    uint comb_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 
@@ -202,18 +218,18 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (m > HC_MAX_MULT || k >= h || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
-    float2 xv = word_at(x, n * h + k);
+    float2 xv = word_at(x, PIE_FIRE(x_from) + n * h + k);
     uint res = n * m * h + k;
     float2 r[HC_MAX_MULT];
     for (uint i = 0u; i < m; i++) {
-        r[i] = word_at(residual, res + i * h);
+        r[i] = word_at(residual, PIE_FIRE(residual_from) + res + i * h);
     }
     for (uint j = 0u; j < m; j++) {
-        float2 acc = post_mix[n * m + j] * xv;
+        float2 acc = post_mix[PIE_FIRE(post_from) + n * m + j] * xv;
         for (uint i = 0u; i < m; i++) {
-            acc += comb_mix[n * m * m + i * m + j] * r[i];
+            acc += comb_mix[PIE_FIRE(comb_from) + n * m * m + i * m + j] * r[i];
         }
-        y[(res + j * h) >> 1] = pack_bf16(acc.x, acc.y);
+        y[(PIE_FIRE(y_from) + res + j * h) >> 1] = pack_bf16(acc.x, acc.y);
     }
 }
 
@@ -229,6 +245,9 @@ struct Params {
     int m;
     int h;
     float hc_eps;
+    uint mixes_from;
+    uint residual_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 
@@ -242,16 +261,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint m = uint(max(params.m, 0));
     uint h = uint(max(params.h, 0));
     if (tid < m) {
-        gates[tid] = sigmoid(mixes[n * m + tid] * scale[0] + base[tid]) + params.hc_eps;
+        gates[tid] = sigmoid(mixes[PIE_FIRE(mixes_from) + n * m + tid] * scale[0] + base[tid]) + params.hc_eps;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint res = n * m * h;
+    uint res = PIE_FIRE(residual_from) + n * m * h;
     for (uint k = 2u * tid; k < h; k += 2u * uint(PIE_GROUP_X)) {
         float2 acc = float2(0.0, 0.0);
         for (uint i = 0u; i < m; i++) {
             acc += gates[i] * word_at(residual, res + i * h + k);
         }
-        y[(n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
+        y[(PIE_FIRE(y_from) + n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
     }
 }
 
@@ -265,6 +284,9 @@ struct Params {
     int n_rows;
     int m;
     int h;
+    uint gates_from;
+    uint normed_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -281,11 +303,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint at = n * m * h + k;
     float2 acc = float2(0.0, 0.0);
     for (uint s = 0u; s < m; s++) {
-        float2 g = word_at(gates, at + s * h);
-        acc += word_at(normed, at + s * h) * float2(sigmoid(g.x), sigmoid(g.y));
+        float2 g = word_at(gates, PIE_FIRE(gates_from) + at + s * h);
+        acc += word_at(normed, PIE_FIRE(normed_from) + at + s * h) * float2(sigmoid(g.x), sigmoid(g.y));
     }
     acc /= float(max(m, 1u));
-    y[(n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
+    y[(PIE_FIRE(y_from) + n * h + k) >> 1] = pack_bf16(acc.x, acc.y);
 }
 
 #elif defined(PIE_INJECT)
@@ -298,6 +320,9 @@ struct Params {
     int n_rows;
     int m;
     int h;
+    uint o_from;
+    uint gates_from;
+    uint hyper_from;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -311,10 +336,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (m > HC_MAX_MULT || k >= h || n >= uint(max(PIE_FIRE(n_rows), 0))) {
         return;
     }
-    float2 ov = word_at(o, n * h + k);
+    float2 ov = word_at(o, PIE_FIRE(o_from) + n * h + k);
     for (uint s = 0u; s < m; s++) {
-        float g = 2.0 * sigmoid(bf16_at(gates, n * m + s) / float(m));
-        uint at = ((n * m + s) * h + k) >> 1;
+        float g = 2.0 * sigmoid(bf16_at(gates, PIE_FIRE(gates_from) + n * m + s) / float(m));
+        uint at = (PIE_FIRE(hyper_from) + (n * m + s) * h + k) >> 1;
         uint word = hyper[at];
         hyper[at] = pack_bf16(bf16_to_f32(word & 0xffffu) + g * ov.x, bf16_to_f32(word >> 16) + g * ov.y);
     }
@@ -330,29 +355,33 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     int m;
     int h;
+    uint key_from;
+    uint query_from;
+    uint value_from;
+    uint y_from;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 
-// One workgroup a (row, stream): the stream scales the row's value by
+// One workgroup a (row, stream), a row a grid row (`y`): the stream scales the row's value by
 // `sigmoid(sign(d) * sqrt(|d|))`, `d` its key-query dot over `sqrt(h)`.
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint m = uint(max(params.m, 1));
     uint h = uint(max(params.h, 0));
-    uint n = group.x / m;
-    uint stream = group.x * h;
+    uint n = group.y;
+    uint stream = (n * m + group.x) * h;
     uint lid = local.x;
     float acc = 0.0;
     for (uint i = lid; i < h; i += uint(PIE_GROUP_X)) {
-        acc += bf16_at(key, stream + i) * bf16_at(query, stream + i);
+        acc += bf16_at(key, PIE_FIRE(key_from) + stream + i) * bf16_at(query, PIE_FIRE(query_from) + stream + i);
     }
     float d = pie_workgroup_sum(acc, lid) * rsqrt(float(max(h, 1u)));
     float magnitude = sqrt(max(abs(d), 1e-6));
     float gate = sigmoid(d > 0.0 ? magnitude : (d < 0.0 ? -magnitude : 0.0));
     for (uint i = 2u * lid; i < h; i += 2u * uint(PIE_GROUP_X)) {
-        float2 v = gate * word_at(value, n * h + i);
-        y[(stream + i) >> 1] = pack_bf16(v.x, v.y);
+        float2 v = gate * word_at(value, PIE_FIRE(value_from) + n * h + i);
+        y[(PIE_FIRE(y_from) + stream + i) >> 1] = pack_bf16(v.x, v.y);
     }
 }
 

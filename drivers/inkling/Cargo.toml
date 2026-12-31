@@ -1,6 +1,6 @@
 [package]
 name = "inkling"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The Inkling driver: Inkling, Inkling-Small and Inkling 2 chat, every part of a turn a message of its own, over OpenAI, Anthropic and Gemini."
 

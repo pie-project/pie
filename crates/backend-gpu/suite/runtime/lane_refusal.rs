@@ -65,10 +65,10 @@ fn a_refused_lane_is_refused_alone() {
 
     // At the first step: the frame is refused, naming lane 1 alone.
     let refused = engine
-        .submit(&FrameSubmission::of(step_of(
-            &trace,
-            &[(3, false), (7, true), (11, false)],
-        )))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            step_of(&trace, &[(3, false), (7, true), (11, false)]),
+        ))
         .expect_err("a lane routed to an adapter this load lacks is refused");
     let engine::Error::Lanes(lanes) = &refused else {
         panic!("the refusal names its lane, not the frame: {refused}");
@@ -92,6 +92,7 @@ fn a_refused_lane_is_refused_alone() {
             step_of(&trace, &[(3, false), (11, false)]),
             step_of(&trace, &[(5, false), (7, true)]),
         ],
+        cleared: engine::fire::TOP_RUNG,
     };
     let mut ticket = engine
         .submit(&frame)
@@ -121,7 +122,10 @@ fn a_refused_lane_is_refused_alone() {
 
     // The plain lanes fire on, the refused one gone.
     let mut ticket = engine
-        .submit(&FrameSubmission::of(step_of(&trace, &[(5, false)])))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            step_of(&trace, &[(5, false)]),
+        ))
         .expect("the rest fires again");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     reads(table, 5, &ticket.steps[0].readouts[0].values);

@@ -1,8 +1,6 @@
 use crate::kernels_cuda::attn::compressed::pool;
 #[cfg(feature = "rocm")]
 use crate::kernels_cuda::attn::dense;
-#[cfg(feature = "rocm")]
-use crate::kernels_cuda::attn::dense::voxel;
 #[cfg(not(feature = "rocm"))]
 use crate::kernels_cuda::attn::fa2;
 #[cfg(feature = "rocm")]
@@ -83,8 +81,103 @@ impl Run<'_> {
             })
     }
 
+    /// Whether an attention's rows or its cache are f32, which the matrix
+    /// cores' kernels do not read.
+    fn attends_f32(&self, q: poem_ir::ValueId, cache: poem_ir::ValueId) -> bool {
+        self.tensor(q).dtype == dtype::Dtype::F32 || attn::kv::native_f32(&self.pool(cache))
+    }
+
+    /// An `attn.paged` of any form over f32 rows or an f32 cache
+    /// (`attn/paged_plain`).
+    #[cfg_attr(not(feature = "device"), allow(unused_variables))]
+    fn paged_plain(&mut self, op: &Attn) -> Result<(), crate::kernels_cuda::Error> {
+        const OP: &str = "attn.paged";
+        let Attn::Paged {
+            q,
+            plan,
+            cache,
+            mask,
+            selection,
+            bias,
+            floor,
+            ceiling,
+            window,
+            head_dim,
+            kv_heads,
+            causal,
+            ahead,
+            sm_scale,
+            selected,
+            rel,
+            o,
+            lse,
+        } = op
+        else {
+            return Err(crate::kernels_cuda::Error::Unsupported { op: OP });
+        };
+        #[cfg(feature = "device")]
+        {
+            let rows = self.tensor(*q);
+            let span = self.window().span();
+            let live_rows = if !self.attends_a_row_a_lane(*q) && span.rows > 0 {
+                span.rows
+            } else {
+                rows.rows
+            };
+            let mask_bits_ptr = self
+                .applied_masks(*mask)
+                .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
+                .map_or(0, |t| t.ptr);
+            let mask_ready = mask_bits_ptr == 0
+                || (self.mask_indptr().is_some()
+                    && (!self.is_decode_plan(*plan) || self.mask_origin().is_some()));
+            let picks = match (selection, selected) {
+                (Some(selection), Some(blocks)) => {
+                    let runs = if blocks.per_head { *kv_heads } else { 1 };
+                    self.tensor(*selection).width / runs.max(1)
+                }
+                _ => 0,
+            };
+            let int = |n: u32| poem_ir::BoundAttr::I32(i32::try_from(n).unwrap_or(i32::MAX));
+            if mask_ready
+                && self.try_attn_primitive(
+                    "attn.paged_plain",
+                    vec![Some(*q), Some(*cache), *ceiling, *floor, *selection, *bias],
+                    vec![Some(*o), *lse],
+                    vec![
+                        poem_ir::BoundAttr::U32(*head_dim),
+                        poem_ir::BoundAttr::U32(*kv_heads),
+                        poem_ir::BoundAttr::F32(*sm_scale),
+                        int(window.unwrap_or(0)),
+                        int(u32::from(*causal)),
+                        ahead.map_or(poem_ir::BoundAttr::I32(-1), int),
+                        int(picks),
+                        int(selected.map_or(1, |blocks| blocks.ratio)),
+                        int(selected.map_or(0, |blocks| u32::from(blocks.per_head))),
+                        int(rel.map_or(0, |rel| rel.extent)),
+                        int(rel.map_or(0, |rel| rel.log_floor)),
+                        poem_ir::BoundAttr::F32(rel.map_or(0.0, |rel| rel.log_alpha)),
+                    ],
+                    crate::plugins::PrimitiveMeta {
+                        kv_cache: Some(*cache),
+                        live_rows,
+                        mask_bits_ptr,
+                        ..Default::default()
+                    },
+                )?
+            {
+                return Ok(());
+            }
+        }
+        Err(crate::kernels_cuda::Error::DtypeUnsupported {
+            op: OP,
+            dtype: self.tensor(*q).dtype,
+        })
+    }
+
     pub(super) fn attention(&mut self, op: &Attn) -> Result<(), crate::kernels_cuda::Error> {
         match op {
+            Attn::Paged { q, cache, .. } if self.attends_f32(*q, *cache) => self.paged_plain(op),
             Attn::ScoreCapture {
                 q,
                 plan,
@@ -99,10 +192,13 @@ impl Run<'_> {
             } => {
                 let mut q_rows = self.ragged(*q);
                 q_rows.data = self.windowed(q_rows.data);
+                // (a head width no host plan is cut for has none to match)
+                if let StructSlot::Prefill(plan) = self.slot(*plan) {
+                    plan.accepts("attn.score_capture", *head_dim, Some(*kv_heads), None)?;
+                }
                 crate::kernels_cuda::attn::score::capture(
                     self.ctx(),
                     q_rows,
-                    self.prefill_plan(*plan),
                     &self.pool(*cache),
                     *head_dim,
                     *kv_heads,
@@ -159,7 +255,7 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::Bool(aligned16),
                             ],
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -169,25 +265,40 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                #[cfg(feature = "rocm")]
+                let _ = (q, k, v, grid, how, sm_scale, o);
+                Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
+            }
+            Attn::VoxelWindow { q, grid, .. } => {
+                const OP: &str = "attn.voxel_window";
+                #[cfg(feature = "device")]
                 {
-                    voxel::attention(
-                        self.ctx(),
-                        self.tensor(*q),
-                        self.tensor(*k),
-                        self.tensor(*v),
-                        self.tensor(*grid),
-                        *how,
-                        *sm_scale,
-                        &mut self.tensor(*o),
-                        self.grid_base(*grid, *q),
-                    )
+                    let (rows, clips) = (self.tensor(*q).rows, self.tensor(*grid).rows);
+                    if rows == 0 || clips == 0 {
+                        return Ok(());
+                    }
+                    let mut call = super::pack_call::attn_call(op, &|v| self.tensor(v).rows)
+                        .expect("an attention over a box of voxels binds a pack call");
+                    let boxes = self.grid_boxes(*grid);
+                    if boxes.len() == clips as usize
+                        && let Some(tiles) = call.attrs.last_mut()
+                    {
+                        *tiles = poem_ir::BoundAttr::U32(super::pack_call::voxel_tiles(&boxes));
+                    }
+                    if self.try_attn_call(
+                        OP,
+                        &call,
+                        crate::plugins::PrimitiveMeta {
+                            grid_bases: [self.grid_base(*grid, *q)?, 0],
+                            unwindowed: true,
+                            live_rows: rows,
+                            ..Default::default()
+                        },
+                    )? {
+                        return Ok(());
+                    }
                 }
-                #[cfg(not(feature = "rocm"))]
-                {
-                    let _ = (q, k, v, grid, how, sm_scale, o);
-                    Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
-                }
+                let _ = (q, grid);
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
             }
             Attn::Channel {
                 q,
@@ -211,7 +322,7 @@ impl Run<'_> {
                         OP,
                         &call,
                         crate::plugins::PrimitiveMeta {
-                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            grid_bases: [self.grid_base(*grid, *q)?, 0],
                             unwindowed: true,
                             live_rows: q_t.rows,
                             ..Default::default()
@@ -220,7 +331,6 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                // (only the CUDA pack's `cuda/attn/channel.cu` runs it: ROCm ships none)
                 let _ = (q, k, v, grid, head_dim, o);
                 Err(crate::kernels_cuda::Error::Unsupported { op: OP })
             }
@@ -251,7 +361,7 @@ impl Run<'_> {
                             OP,
                             &call,
                             crate::plugins::PrimitiveMeta {
-                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                grid_bases: [self.grid_base(*grid, *q)?, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -280,7 +390,6 @@ impl Run<'_> {
             } => {
                 let seat = self.planning(*kv_indptr, *plan)?;
                 let use_decode = self.plan_as_decode(*plan, seat.shape, seat.window);
-                #[cfg(not(feature = "rocm"))]
                 if !plan::head_dim_instantiated(seat.shape.head_dim)
                     && seat.shape.head_dim > 0
                     && seat.shape.head_dim <= 512
@@ -289,10 +398,10 @@ impl Run<'_> {
                         .loaded_packs()
                         .is_some_and(crate::plugins::LoadedPacks::has_attn_paged)
                 {
-                    // Non-FA2 head widths (e.g. 32, 48, 80, 96) dispatch to
-                    // `paged.cu` (`pie_paged_step_prepare` + `pie_paged_attn_bf16`),
-                    // which builds its own step plan on the device without an FA2
-                    // host plan.
+                    // Head widths no unit is stamped at (e.g. 32, 48, 80, 96)
+                    // dispatch to the scalar kernel (`pie_paged_step_prepare` +
+                    // `pie_paged_attn_bf16`), which builds its own step plan on
+                    // the device without a host plan.
                     self.put(*plan, StructSlot::DevicePlanned(use_decode));
                     return Ok(());
                 }
@@ -621,8 +730,9 @@ impl Run<'_> {
                 //   prefill (SM100a tcgen05 / FA2 Tensor Core) across ALL prompt lengths
                 //   (`span_rows`), BF16 & E4M3 KV pools, padded live widths, sliding window,
                 //   causal & non-causal, and fire-staged custom/tree/wide masks.
-                // - ROCm: a decode, up to 16 rows, and any fire that reads past its rows'
-                //   own keys (`ahead`, `ceiling`), over BF16 pools.
+                // - ROCm: a decode, up to 16 rows, a head width no host plan is cut
+                //   for, and any fire that reads past its rows' own keys (`ahead`,
+                //   `ceiling`), over BF16 pools.
                 let mask_supported = match *mask {
                     None => true,
                     Some(m) => self.is_port_value(m),
@@ -631,6 +741,7 @@ impl Run<'_> {
                 let use_poem_paged = {
                     let span_rows = self.window().span().rows;
                     self.is_decode_plan(*plan)
+                        || self.is_device_planned(*plan)
                         || (span_rows > 0 && span_rows <= 16)
                         || ahead.is_some()
                         || ceiling.is_some()
@@ -1519,12 +1630,13 @@ impl Run<'_> {
                 // Each row's request against the whole fire's tables, as
                 // the window that reads these ends does.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool =
-                    self.pool_whole(*cache)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.kv_ends",
-                            detail: "a cache over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*cache)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.kv_ends",
+                        detail: "a cache over gathered seats".to_string(),
+                    })?
+                    .get();
                 let req_t = self.tensor(*request_of_token);
                 let ends_t = self.tensor(*ends);
                 let rows = ends_t.rows.min(req_t.rows);
@@ -1577,12 +1689,13 @@ impl Run<'_> {
                 const OP: &str = "attn.window_sink";
                 // Each row reads its request's pages against the whole
                 // fire's tables, as DeepSeek's fused decode does.
-                let pool =
-                    self.pool_whole(*cache)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: OP,
-                            detail: "a window over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*cache)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: OP,
+                        detail: "a window over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -1779,12 +1892,13 @@ impl Run<'_> {
             } => {
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let keys_pool =
-                    self.pool_whole(*keys)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.index_block_mean",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let keys_pool = self
+                    .pool_whole(*keys)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.index_block_mean",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let bp_t = self.tensor(*boundary_pos);
@@ -1906,18 +2020,20 @@ impl Run<'_> {
                 let slabs = self.slabs(*pages);
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let pages_pool =
-                    self.pool_whole(*pages)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.pool_gather",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let pages_pool = self
+                    .pool_whole(*pages)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_gather",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let bp_t = self.tensor(*boundary_pos);
                     let ape_t = ape.map_or(slabs.ape, |id| self.tensor(id));
                     let ape_width = if ape_t.is_absent() { 0 } else { ape_t.width };
                     if bp_t.rows > 0
+                        && slabs.state_kv.dtype == dtype::Dtype::Bf16
                         && self.try_attn_primitive(
                             "attn.pool_gather",
                             vec![Some(*boundary_pos), Some(*boundary_req), Some(*pages), *ape],
@@ -1975,6 +2091,7 @@ impl Run<'_> {
                     let kv_t = self.tensor(*kv);
                     if kv_t.rows > 0
                         && slabs.state_score.width == slabs.state_kv.width
+                        && slabs.state_kv.dtype == dtype::Dtype::Bf16
                         && self.try_attn_primitive(
                             "attn.pool_state_write",
                             vec![
@@ -2029,15 +2146,17 @@ impl Run<'_> {
                 pool: into,
                 write_page,
                 write_offset,
+                ratio: _,
             } => {
                 // `boundary_req` names a row's lane in the fire: its entries
                 // are looked up in the whole fire's tables.
-                let pool =
-                    self.pool_whole(*into)
-                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                            op: "attn.pool_kv_append",
-                            detail: "a pool over gathered seats".to_string(),
-                        })?;
+                let pool = self
+                    .pool_whole(*into)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_kv_append",
+                        detail: "a pool over gathered seats".to_string(),
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let ent_t = self.tensor(*entries);
@@ -2110,12 +2229,13 @@ impl Run<'_> {
                 // fire's tables: `request_of_token` names a row's fire lane,
                 // wherever the window starts.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool = self.pool_whole(*entries).ok_or_else(|| {
-                    crate::kernels_cuda::Error::Backend {
+                let pool = self
+                    .pool_whole(*entries)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "attn.pool_lse",
                         detail: "a pool over gathered seats".to_string(),
-                    }
-                })?;
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -2202,12 +2322,13 @@ impl Run<'_> {
                 // fire's tables: `request_of_token` names a row's fire lane,
                 // wherever the window starts.
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
-                let pool = self.pool_whole(*entries).ok_or_else(|| {
-                    crate::kernels_cuda::Error::Backend {
+                let pool = self
+                    .pool_whole(*entries)
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "attn.pool_lse",
                         detail: "a pool over gathered seats".to_string(),
-                    }
-                })?;
+                    })?
+                    .get();
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -2399,6 +2520,16 @@ impl Run<'_> {
         n: u32,
         k: u32,
     ) -> Result<crate::kernels_cuda::Tensor, crate::kernels_cuda::Error> {
+        #[cfg(feature = "rocm")]
+        if let Some(planes) = self.maybe_tiled_planes(w) {
+            return crate::kernels_cuda::linear::affine::tiled::decoded_plane(
+                self.ctx(),
+                op,
+                planes,
+                n,
+                k,
+            );
+        }
         match self.maybe_planes(w) {
             #[cfg(not(feature = "rocm"))]
             Some((codes, ..)) if codes.dtype == poem_ir::Dtype::E4m3tensor => {
@@ -2419,6 +2550,17 @@ impl Run<'_> {
                     n,
                     k,
                     crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                )
+            }
+            #[cfg(not(feature = "rocm"))]
+            Some((codes, scales, None)) if codes.dtype == poem_ir::Dtype::U8 => {
+                crate::kernels_cuda::linear::dequant::mxfp4_plane(
+                    self.ctx(),
+                    op,
+                    codes,
+                    scales,
+                    n,
+                    k,
                 )
             }
             #[cfg(not(feature = "rocm"))]
@@ -2460,5 +2602,5 @@ impl Run<'_> {
 /// Why a lane's mask over an attention its model does not state one on
 /// (`RaggedMask::Stated`) is refused.
 const STATED_ONLY: &str = "a lane states an attention mask over an attention its model states \
-                           none on: only an attention the model text spells \
-                           `stated_group_mask()` reads a lane's mask";
+                           none on: only an attention its text gives \
+                           `mask = True` reads a lane's mask";

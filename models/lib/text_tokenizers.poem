@@ -162,8 +162,8 @@ MUSE_SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p
 def muse_tokenizer(vocab, roles, media = {}):
     """Muse's, of `vocab` ids: byte-level BPE over 200000 pieces, a word the
     vocabulary holds whole its token, then the added tokens, of which a
-    release ships its own count; `media`, the markers a still is spelled
-    with."""
+    release ships its own count; `media`, the markers a still or a clip is
+    spelled with."""
     specials = {
         "<|begin_of_text|>": 200000,
         "<|end_of_text|>": 200001,
@@ -188,7 +188,15 @@ def muse_tokenizer(vocab, roles, media = {}):
 MUSE_GLIMMER_TOKENIZER = muse_tokenizer(
     202048,
     {"bos": "<|begin_of_text|>", "pad": "<|finetune_right_pad|>"},
-    media = {"<|image_start|>": 200080, "<|image_end|>": 200081, "<|patch|>": 200092},
+    media = {
+        "<|image_start|>": 200080,
+        "<|image_end|>": 200081,
+        "<|vid_start|>": 200082,
+        "<|vid_end|>": 200083,
+        "<|vid_frame_separator|>": 200087,
+        "<|video|>": 200091,
+        "<|patch|>": 200092,
+    },
 )
 MUSE_SPARK_TOKENIZER = muse_tokenizer(201818, {"pad": "<|finetune_right_pad|>"})
 
@@ -269,8 +277,8 @@ QWEN3_SPECIALS = dict(QWEN25_SPECIALS, **{
     "</think>": 151668,
 })
 
-# Qwen 3's (its dense and MoE models', Qwen3-Embedding's rerankers', Qwen
-# 3.5 3B's and Qwen3-Next's): byte-level BPE, its 151643 merges' vocabulary
+# Qwen 3's (its dense and MoE models', Qwen3-Embedding's rerankers' and
+# Qwen3-Next's): byte-level BPE, its 151643 merges' vocabulary
 # then 26 added tokens.
 QWEN3_TOKENIZER = tokenizer.byte_bpe(
     vocab = 151669,
@@ -475,6 +483,16 @@ QWEN35_SPECIALS = {
 QWEN35_TOKENIZER = tokenizer.byte_bpe(
     vocab = 248070,
     split = QWEN4_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN35_SPECIALS,
+    shown = QWEN_SHOWN,
+)
+
+# Qwen 3.5's as MOSS-Image ships it: resaved by transformers' `Qwen2Tokenizer`,
+# which splits as Qwen 2's, a combining mark apart from its letter.
+MOSS_IMAGE_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248070,
+    split = QWEN2_SPLIT_REGEX,
     nfc = True,
     specials = QWEN35_SPECIALS,
     shown = QWEN_SHOWN,

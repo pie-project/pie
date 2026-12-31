@@ -112,6 +112,11 @@ pub trait DeviceDriver: Send {
     /// Where a fault of the device itself goes ([`crate::DeviceFaultSink`]).
     fn on_device_fault(&mut self, _sink: crate::DeviceFaultSink) {}
 
+    /// [`crate::Completion::ask_device`].
+    fn ask_device(&mut self, _told: crate::DeviceAnswer) -> Result<()> {
+        Err(crate::Error::unsupported(self.kind(), "ask_device"))
+    }
+
     fn expect_fire(&mut self, _step: &Step) {}
 
     /// Submits a frame stamped with the shard's `frame_id`. Any completion
@@ -334,6 +339,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn on_device_fault(&mut self, sink: crate::DeviceFaultSink) {
         (**self).on_device_fault(sink)
+    }
+    fn ask_device(&mut self, told: crate::DeviceAnswer) -> Result<()> {
+        (**self).ask_device(told)
     }
     fn expect_fire(&mut self, step: &Step) {
         (**self).expect_fire(step)
@@ -584,6 +592,13 @@ macro_rules! impl_device_driver_for_engine {
             fn on_device_fault(&mut self, sink: $crate::DeviceFaultSink) {
                 if let Some(c) = $crate::Engine::completion(self) {
                     c.on_device_fault(sink);
+                }
+            }
+            fn ask_device(&mut self, told: $crate::DeviceAnswer) -> $crate::Result<()> {
+                let kind = $crate::Engine::kind(self);
+                match $crate::Engine::completion(self) {
+                    Some(c) => c.ask_device(told),
+                    None => Err($crate::Error::unsupported(kind, "ask_device")),
                 }
             }
             fn expect_fire(&mut self, step: &$crate::fire::Step) {

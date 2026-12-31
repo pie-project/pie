@@ -46,10 +46,9 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             },
@@ -78,9 +77,9 @@ fn trunk_and_decoder() -> Trace {
     b.trace.inputs.push(GuestInput {
         name: "latent".to_string(),
         rows: None,
-        lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     let latent = b.value(
         Def::Input(RuntimeInput::Guest {

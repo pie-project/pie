@@ -17,22 +17,13 @@
 # view in one run: the tiles' 10 x 10 tokens side by side, each row of the
 # mosaic closed by a newline, then the base view's.
 #
-# A single-request LoRA adapts each layer where `c.adapter` says: over the
-# residual stream (`"residual"`, as Unlimited-OCR's package serves it) or on
-# the attention's output projection (`"o_proj"`, as Unlimited-SVG's does).
-#
-# Its weights state no dtype: the deployment's precisions hold them;
-# imported to a target, the attention and dense projections and the routed
-# experts take it, and the table, the head, the router, the shared experts
-# and the tower stay at the compute dtype. Its kv rows are kept at the
-# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/unlimited_ocr.poem`.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/unlimited_ocr.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "quick_gelu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
-load("./lib/peft.poem", "lora", "residual_lora")
 load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
@@ -64,7 +55,6 @@ def image(v):
         patch = v.patch,
         block = v.block,
         mrope = False,
-        split_rows = True,
         mean = [0.5, 0.5, 0.5],
         std = [0.5, 0.5, 0.5],
         row_end = 1,
@@ -72,6 +62,18 @@ def image(v):
         most = side * side,
         most_rows = side,
     )
+
+def picture(ground):
+    """How a page is read: one over 640 pixels a side cut into 2 to 32 tiles
+    of 640 (its `dynamic_preprocess`), a mosaic ahead of its base view, the
+    page fit within 1024 on gray. Every token of the run is `<image>`."""
+    return {
+        "frame": {"fixed": {"height": 1024, "width": 1024, "around": [127, 127, 127]}},
+        "filter": "bicubic",
+        "span": ["", "<image>", ""],
+        "tiles": {"side": 640, "least": 2, "most": 32, "per_side": 32, "from": 640, "spelling": "mosaic"},
+        "ground": ground,
+    }
 
 def _heads(like, heads, width):
     """Each column of a `heads * width` row as `(head, column within it)`."""
@@ -119,8 +121,8 @@ def attn_geometry(ph, pw, v, window, side, tile):
         lh, lw = ph - bh * float(n), pw - bw * float(n)
         ch, cw = bh - mid, bw - mid
         big = 64.0
-        q_extra = ops.gather.concat_cols([ch * (2.0 * big), fill_like(ph, -big), cw * (2.0 * big), fill_like(ph, -big)]).cast(dtype.bf16)
-        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), ch, ch * ch, _onehot(ph, n, lw), cw, cw * cw]).cast(dtype.bf16)
+        q_extra = ops.gather.concat_cols([ch * (2.0 * big), fill_like(ph, -big), cw * (2.0 * big), fill_like(ph, -big)]).cast()
+        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), ch, ch * ch, _onehot(ph, n, lw), cw, cw * cw]).cast()
         width = hd + 2 * (n + 2)
         extra = dim + 2 * heads * rel
         h, d = _heads(ph, heads, width)
@@ -134,7 +136,7 @@ def attn_geometry(ph, pw, v, window, side, tile):
     else:
         lh, lw = ph, pw
         q_extra = None
-        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), _onehot(ph, n, lw)]).cast(dtype.bf16)
+        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), _onehot(ph, n, lw)]).cast()
         width = hd + 2 * n
         h, d = _heads(ph, heads, width)
         q_at = _pick(d, [hd, hd + n], [
@@ -183,7 +185,7 @@ def attn_geometry(ph, pw, v, window, side, tile):
         q_at = q_at,
         q_extra = q_extra,
         k_extra = k_extra,
-        v_pad = v_pad.cast(dtype.bf16),
+        v_pad = v_pad.cast(),
         kv_at = kv_at,
         o_at = oh * float(width) + od,
         pad = pad,
@@ -199,10 +201,10 @@ def _gather_geometry(ph, pw, th, tw, heads):
     ta, tc = (th / base).floor(), (tw / base).floor()
     tb, td = th - ta * base, tw - tc * base
     neg = fill_like(ph, -big)
-    q_src = ops.gather.concat_cols([ta * (2.0 * big), neg, tb * (2.0 * big), neg, tc * (2.0 * big), neg, td * (2.0 * big), neg, fill_like(ph, 0.0)]).cast(dtype.bf16)
+    q_src = ops.gather.concat_cols([ta * (2.0 * big), neg, tb * (2.0 * big), neg, tc * (2.0 * big), neg, td * (2.0 * big), neg, fill_like(ph, 0.0)]).cast()
     ka, kc = (ph / base).floor(), (pw / base).floor()
     kb, kd = ph - ka * base, pw - kc * base
-    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast(dtype.bf16)
+    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast()
     _, d = _heads(ph, heads, 64)
     at = d.lt(8.0).select(d, fill_like(ph, 8.0))
     return struct(q = q_src.gather_cols(at), k = k_src.gather_cols(at))
@@ -228,10 +230,10 @@ def conv_geometry(ph, pw, side, stride, channels):
     th, tw = th.max(0.0).min(last), tw.max(0.0).min(last)
     ta, tc = (th / base).floor(), (tw / base).floor()
     tb, td = th - ta * base, tw - tc * base
-    q_src = ops.gather.concat_cols([ta * (2.0 * big), tb * (2.0 * big), tc * (2.0 * big), td * (2.0 * big), fill_like(ph, -big), fill_like(ph, 0.0)]).cast(dtype.bf16)
+    q_src = ops.gather.concat_cols([ta * (2.0 * big), tb * (2.0 * big), tc * (2.0 * big), td * (2.0 * big), fill_like(ph, -big), fill_like(ph, 0.0)]).cast()
     ka, kc = (ph / base).floor(), (pw / base).floor()
     kb, kd = ph - ka * base, pw - kc * base
-    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast(dtype.bf16)
+    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast()
 
     # Query head `g * 9 + t` reads kv head `g`: columns 2i, 2i + 1 of its
     # first eight are digit i of tap t's target and -L.
@@ -258,11 +260,11 @@ def conv_geometry(ph, pw, side, stride, channels):
         perm = perm,
     )
 
-def conv_taps(x, g, segments):
+def conv_taps(x, g):
     """Each row's nine taps of `x`, `[rows, 9 * channels]` as a flattened
     `[out, in, 3, 3]` conv weight reads them."""
-    o = ops.attn.dense(g.q, g.k, x, segments, 64, 1.0)
-    return (o * g.mask).cast(x.dtype).gather_cols(g.perm)
+    o = ops.attention(g.q, g.k, x, 64, 1.0)
+    return (o * g.mask.spread(64)).cast(x.dtype).gather_cols(g.perm)
 
 def sam_block(v, window):
     dim, heads = v.sam_hidden, v.sam_heads
@@ -270,18 +272,18 @@ def sam_block(v, window):
     rel = 2 * (v.sam_window if window else v.grid) - 1
     s = struct(
         norm1 = layernorm(dim, eps = v.sam_eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        rel_h = linear(dim, heads * rel, group = "tower"),
-        rel_w = linear(dim, heads * rel, group = "tower"),
-        out = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        rel_h = linear(dim, heads * rel),
+        rel_w = linear(dim, heads * rel),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = v.sam_eps),
-        fc1 = linear(dim, v.sam_inter, bias = True, group = "tower"),
-        fc2 = linear(v.sam_inter, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, v.sam_inter, bias = True),
+        fc2 = linear(v.sam_inter, dim, bias = True),
         k_bias = weight([dim]) if window else None,
         v_bias = weight([dim]) if window else None,
     )
 
-    def forward(s, y, g, segments):
+    def forward(s, y, g):
         q, k, val = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
         qs = ops.elemwise.scale(f32(1.0 / f32(sqrt(hd))), q)
         rel_h, rel_w = s.rel_h(q), s.rel_w(q)
@@ -293,10 +295,10 @@ def sam_block(v, window):
         qx = ops.gather.concat_cols(parts).gather_cols(g.q_at)
         kx = ops.gather.concat_cols([k, g.k_extra]).gather_cols(g.kv_at)
         vx = ops.gather.concat_cols([val, g.v_pad]).gather_cols(g.kv_at)
-        full = ops.attn.dense(qx, kx, vx, segments, g.width, 1.0)
+        full = ops.attention(qx, kx, vx, g.width, 1.0)
         o = full.gather_cols(g.o_at)
         if g.pad != None:
-            o = padded(s, g.pad, qs, k, qx, full, o, segments)
+            o = padded(s, g.pad, qs, k, qx, full, o)
         y = residual_add(s.out(o), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
@@ -318,7 +320,7 @@ def _resized(products, r):
     p = products.cast(dtype.f32)
     return (p.gather_cols(r.lo) * (fill_like(r.t, 1.0) - r.t) + p.gather_cols(r.hi) * r.t).cast(products.dtype)
 
-def tile_rows(pos, grids, segments, ph, pw, whole, tile):
+def tile_rows(pos, ph, pw, whole, tile):
     """1.0 on the rows of a still `tile` patches a side, 0.0 on one `whole`
     patches a side: its image's grid as `grid_taps` reads it, sampling a
     row's centre on a `n`-side table both sides divide, `k = n / side`,
@@ -327,49 +329,49 @@ def tile_rows(pos, grids, segments, ph, pw, whole, tile):
     for k in range(tile, 0, -1):
         if (whole * k) % tile == 0:
             n = whole * k
-    ids, _ = ops.gather.grid_taps(pos, grids, segments, "centered", n)
+    ids, _ = ops.gather.grid_taps(pos, "centres_zeros", n)
     first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
     k = n // tile
     o = float((k - 1) // 2)
     return first.eq((ph * float(k) + o) * float(n) + pw * float(k) + o)
 
-def padded(s, p, qs, k, qx, full, o, segments):
+def padded(s, p, qs, k, qx, full, o):
     """A windowed attention's output `o` with its window's pad keys (see
     `attn_geometry`) counted in."""
     n, hd = p.n, 64
     qf = qs.cast(dtype.f32)
-    anchor_k = ops.attn.dense(p.anchor.q, p.anchor.k, k, segments, hd, 1.0)
+    anchor_k = ops.attention(p.anchor.q, p.anchor.k, k, hd, 1.0)
     ah, aw = qx.gather_cols(p.ah_at).cast(dtype.f32), qx.gather_cols(p.aw_at).cast(dtype.f32)
     first = iota_like(qf, p.heads) * float(n)
     s_a = ops.elemwise.reduce_sum_head(qf * anchor_k.cast(dtype.f32), hd) + ah.gather_cols(first) + aw.gather_cols(first)
     mh, mw = ops.elemwise.reduce_max_head(ah, n), ops.elemwise.reduce_max_head(aw, n)
-    eh, ew = (ah - mh).exp(), (aw - mw).exp()
+    eh, ew = (ah - mh.spread(n)).exp(), (aw - mw.spread(n)).exp()
     h_all, h_pad = ops.elemwise.reduce_sum_head(eh, n), ops.elemwise.reduce_sum_head(eh * p.pad_h, n)
     w_all, w_pad = ops.elemwise.reduce_sum_head(ew, n), ops.elemwise.reduce_sum_head(ew * p.pad_w, n)
     cells = h_pad * w_all + (h_all - h_pad) * w_pad
     log_z = ops.elemwise.reduce_sum_head(qf * s.k_bias, hd) + mh + mw + cells.log()
     log_r = s_a - full.gather_cols(p.a_at).cast(dtype.f32).log()
     keep = (log_r - log_z).sigmoid()
-    return ((o.cast(dtype.f32) - s.v_bias) * keep + s.v_bias).cast(o.dtype)
+    return ((o.cast(dtype.f32) - s.v_bias) * keep.spread(hd) + s.v_bias).cast(o.dtype)
 
 def clip_block(v):
     dim, heads = v.clip_hidden, v.clip_heads
     hd = dim // heads
     s = struct(
         norm1 = layernorm(dim, eps = v.clip_eps),
-        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
-        out = linear(dim, dim, bias = True, group = "tower"),
+        qkv = linear(dim, 3 * dim, bias = True),
+        out = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = v.clip_eps),
-        fc1 = linear(dim, v.clip_inter, bias = True, group = "tower"),
-        fc2 = linear(v.clip_inter, dim, bias = True, group = "tower"),
+        fc1 = linear(dim, v.clip_inter, bias = True),
+        fc2 = linear(v.clip_inter, dim, bias = True),
     )
 
-    def forward(s, y, g, segments):
+    def forward(s, y, g):
         q, k, val = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
         qx = ops.gather.concat_cols([q, g.one, g.zero]).gather_cols(g.at)
         kx = ops.gather.concat_cols([k, g.keep, g.zero]).gather_cols(g.at)
         vx = ops.gather.concat_cols([val, g.zero, g.zero]).gather_cols(g.at)
-        o = ops.attn.dense(qx, kx, vx, segments, hd + 2, f32(1.0 / f32(sqrt(hd)))).gather_cols(g.o_at)
+        o = ops.attention(qx, kx, vx, hd + 2, f32(1.0 / f32(sqrt(hd)))).gather_cols(g.o_at)
         y = residual_add(s.out(o), y)
         return residual_add(s.fc2(quick_gelu(s.fc1(s.norm2(y)))), y)
 
@@ -384,20 +386,20 @@ def vision_tower(v, out_dim):
     # Each table a whole view's `cells` rows, then a tile's.
     tables = cells + tile * tile
     s = struct(
-        patch_embed = linear(patch_w, dim, bias = True, group = "tower"),
+        patch_embed = linear(patch_w, dim, bias = True),
         sam_pos = weight([tables, dim]),
         sam_blocks = [sam_block(v, i not in v.sam_global) for i in range(v.sam_depth)],
-        neck0 = linear(dim, neck, group = "tower"),
+        neck0 = linear(dim, neck),
         neck1 = layernorm(neck, eps = v.sam_eps),
-        neck2 = linear(9 * neck, neck, group = "tower"),
+        neck2 = linear(9 * neck, neck),
         neck3 = layernorm(neck, eps = v.sam_eps),
-        net2 = linear(9 * neck, v.sam_down[0], group = "tower"),
-        net3 = linear(9 * v.sam_down[0], v.sam_down[1], group = "tower"),
+        net2 = linear(9 * neck, v.sam_down[0]),
+        net3 = linear(9 * v.sam_down[0], v.sam_down[1]),
         cls = weight([width]),
         clip_pos = weight([tables, width]),
         pre_norm = layernorm(width, eps = v.clip_eps),
         clip_blocks = [clip_block(v) for _ in range(v.clip_depth)],
-        projector = linear(v.sam_down[1] + width, out_dim, bias = True, group = "tower"),
+        projector = linear(v.sam_down[1] + width, out_dim, bias = True),
         # The rows the tower reads no patch for: the one closing each row of
         # blocks, the one closing the still.
         newline = weight([out_dim]),
@@ -406,7 +408,6 @@ def vision_tower(v, out_dim):
 
     def forward(s, inputs):
         dt = s.projector.bias.dtype
-        segments = inputs.patch_segments()
         pos = inputs.patch_positions()
         # A fire's pictures: a row of four 640-pixel tiles, an A-series
         # page's upright or lying (a wider row is read a token line at a
@@ -417,7 +418,7 @@ def vision_tower(v, out_dim):
 
         # Each row's still: the whole view or a tile, its position tables'
         # row (a tile's after the whole's).
-        is_tile = tile_rows(pos, inputs.image_grids(), segments, ph, pw, v.grid, tile)
+        is_tile = tile_rows(pos, ph, pw, v.grid, tile)
         side = fill_like(ph, float(v.grid)) + is_tile * float(tile - v.grid)
         at = (ph * side + pw + is_tile * float(cells)).cast(dtype.i32)
         one = fill_like(ph, 1.0)
@@ -427,16 +428,16 @@ def vision_tower(v, out_dim):
         local = attn_geometry(ph, pw, v, True, side, is_tile)
         globe = attn_geometry(ph, pw, v, False, side, is_tile)
         for i, b in enumerate(s.sam_blocks):
-            y = b(y, globe if i in v.sam_global else local, segments)
+            y = b(y, globe if i in v.sam_global else local)
 
         # The neck (1x1 conv, LayerNorm2d, 3x3 conv, LayerNorm2d), then the
         # two 3x3 stride-2 convs: each output at the row of its first input
         # (a stride-2 conv's at every second row, its taps two rows apart).
         near = conv_geometry(ph, pw, side, 1, neck)
         y = s.neck1(s.neck0(y))
-        y = s.neck3(s.neck2(conv_taps(y, near, segments)))
-        y = s.net2(conv_taps(y, near, segments))
-        sam = s.net3(conv_taps(y, conv_geometry(ph, pw, side, 2, v.sam_down[0]), segments))
+        y = s.neck3(s.neck2(conv_taps(y, near)))
+        y = s.net2(conv_taps(y, near))
+        sam = s.net3(conv_taps(y, conv_geometry(ph, pw, side, 2, v.sam_down[0])))
 
         # CLIP-L over the SAM features, its class row the one at (0, 1);
         # a row whose position is no multiple of 4 is no key.
@@ -450,14 +451,14 @@ def vision_tower(v, out_dim):
         h, d = _heads(ph, heads, hd + 2)
         oh, od = _heads(ph, heads, hd)
         g = struct(
-            one = fill_like(ph, 1.0).cast(dtype.bf16),
-            zero = fill_like(ph, 0.0).cast(dtype.bf16),
-            keep = ((real + is_cls - 1.0) * 512.0).cast(dtype.bf16),
+            one = fill_like(ph, 1.0).cast(),
+            zero = fill_like(ph, 0.0).cast(),
+            keep = ((real + is_cls - 1.0) * 512.0).cast(),
             at = d.lt(float(hd)).select(h * float(hd) + d, d + float(width - hd)),
             o_at = oh * float(hd + 2) + od,
         )
         for b in s.clip_blocks:
-            y = b(y, g, segments)
+            y = b(y, g)
 
         # Each block's first row, landed at the block's token.
         out = real.select(s.projector(ops.gather.concat_cols([y, sam])), fill_like(ph, 0.0)).cast(dt)
@@ -468,20 +469,18 @@ def vision_tower(v, out_dim):
 def attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    o_proj = linear(c.q_heads * hd, c.hidden)
     s = struct(
         q_proj = linear(c.hidden, c.q_heads * hd),
         k_proj = linear(c.hidden, c.kv_heads * hd),
         v_proj = linear(c.hidden, c.kv_heads * hd),
-        o_proj = lora(o_proj) if c.adapter == "o_proj" else o_proj,
+        o_proj = linear(c.q_heads * hd, c.hidden),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
-        pages = inputs.kv(s.kv)
         q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, rotary.full(), k = s.k_proj(x))
-        ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, s.v_proj(x))
+        o = attend(q, k, v, hd, sm_scale, mask = True)
         return s.o_proj(o)
 
     return module(s, forward)
@@ -492,16 +491,16 @@ def routed_moe(c, experts, top_k):
     weighted by those probabilities as they stand (not renormalized over
     the picked), plus the shared experts."""
     s = struct(
-        router = linear(c.hidden, experts, group = "router"),
-        gate = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
-        up = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
-        down = expert_bank(experts, c.hidden, c.moe_inter, None, group = "experts"),
-        shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+        router = linear(c.hidden, experts),
+        gate = expert_bank(experts, c.moe_inter, c.hidden),
+        up = expert_bank(experts, c.moe_inter, c.hidden),
+        down = expert_bank(experts, c.hidden, c.moe_inter),
+        shared = swiglu(c.hidden, c.shared_inter),
     )
 
     def forward(s, x):
         logits = ops.linear.matmul_f32(x, s.router)
-        routes, _ = ops.linear.moe_route(logits.cast(dtype.bf16), experts, top_k, routing.softmax())
+        routes, _ = ops.linear.moe_route(logits.cast(), experts, top_k, routing.softmax())
         top = ops.elemwise.reduce_max_row(logits)
         total = ops.elemwise.reduce_sum_row((logits - top).exp())
         weights = (logits.gather_cols(routes.cast(dtype.f32)) - top).exp() / total
@@ -523,14 +522,11 @@ def decoder_layer(l, c, n_experts, top_k):
             if l < c.dense_layers
             else routed_moe(c, n_experts, top_k)
         ),
-        lora = residual_lora(c.hidden) if c.adapter == "residual" else None,
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.attn(x, inputs, positions)
-        if s.lora != None:
-            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -541,8 +537,8 @@ def unlimited_ocr(c):
     n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
@@ -554,7 +550,7 @@ def unlimited_ocr(c):
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            y = imaged.place(towered).everywhere()
             # The rows no block lands at: each row of blocks' newline, the
             # still's separator.
             marks = inputs.image_marks().cast(dtype.f32)
@@ -563,23 +559,15 @@ def unlimited_ocr(c):
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        x = s.final_norm(y).read()
         output("logits", ops.linear.lm_head(x, s.head))
-
-    # Imported to `target`: the attention and dense projections and the routed
-    # experts at the target; the table, the head, the router, the shared
-    # experts and the tower at the compute dtype.
-    def precisions(target):
-        dense = compute(target)
-        return {"table": dense, "head": dense, "router": dense, "shared": dense, "tower": dense}
 
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
-        precisions = precisions,
-        meta = published(c),
+        meta = published(c, {"picture": picture(getattr(c, "ground", None))}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -600,7 +588,8 @@ SIZES = {
         shared_inter = 1792,
         theta = 10000.0,
         eps = 1e-6,
-        adapter = "residual",
+        # (its `config.json`'s, which tells the two releases apart)
+        model_type = "unlimited_ocr",
         vision = struct(
             patch = 16,
             grid = 64,
@@ -624,14 +613,15 @@ SIZES = {
 }
 
 # Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
-SIZES["svg_3b"] = amended(SIZES["3b"], adapter = "o_proj")
+# (a picture that shows through is set over white, as its card has it)
+SIZES["svg_3b"] = amended(SIZES["3b"], model_type = "deepseek_vl_v2", ground = {"plain": [255, 255, 255]})
 
 def config(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "unlimited_ocr", **stated)
+    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "unlimited_svg" if size == "svg_3b" else "unlimited_ocr", context = 32768, **stated)
 
 def model(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
     """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where

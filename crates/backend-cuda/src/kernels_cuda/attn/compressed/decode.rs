@@ -293,13 +293,7 @@ impl TurnArgs {
         let dim = i32::try_from(t.dim).unwrap_or(0);
         let (factor, low, high) = match t.yarn {
             Some(y) => {
-                let (low, high) = crate::kernels_cuda::elemwise::rope::ramp_bounds(
-                    dim,
-                    t.theta,
-                    y.beta_fast,
-                    y.beta_slow,
-                    i32::try_from(y.original_max_position).unwrap_or(i32::MAX),
-                );
+                let (low, high) = y.ramp(t.dim, t.theta);
                 (y.factor, low, high)
             }
             None => (1.0, 0.0, 0.0),

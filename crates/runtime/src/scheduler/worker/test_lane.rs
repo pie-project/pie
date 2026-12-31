@@ -15,6 +15,8 @@ pub(crate) struct TestLane {
     /// be answered with how many went ([`crate::scheduler::give_back_held`]):
     /// unanswered by the next take, none did.
     pub(crate) give_backs: Vec<(ProcessId, tokio::sync::oneshot::Sender<usize>)>,
+    /// What the next pins are refused with, one each; none: they land.
+    pub(crate) pins_refused: std::collections::VecDeque<::engine::Error>,
 }
 
 /// One copy handed to the lane, unlanded.
@@ -82,6 +84,7 @@ impl TestLane {
             slot_turns: Default::default(),
             ended: Vec::new(),
             give_backs: Vec::new(),
+            pins_refused: Default::default(),
         }
     }
 
@@ -99,14 +102,12 @@ impl TestLane {
                 SchedulerItem::CopyTracked { plan, completion } => {
                     let disk = ::engine::MemoryDomain::LocalDisk;
                     let (to_disk, from_disk) = match &plan {
-                        PreLaunchCopy::Slots(copy) => (copy.dst == disk, copy.src == disk),
-                        PreLaunchCopy::Kv(copy) => (copy.dst == disk, copy.src == disk),
-                        PreLaunchCopy::State(_) | PreLaunchCopy::ClonePages { .. } => {
-                            (false, false)
-                        }
+                        PoolCopy::Slots(copy) => (copy.dst == disk, copy.src == disk),
+                        PoolCopy::Kv(copy) => (copy.dst == disk, copy.src == disk),
+                        PoolCopy::ClonePages { .. } => (false, false),
                     };
                     let slots = match &plan {
-                        PreLaunchCopy::Slots(copy) => Some(copy.clone()),
+                        PoolCopy::Slots(copy) => Some(copy.clone()),
                         _ => None,
                     };
                     copies.push(LaneCopy {
@@ -137,7 +138,8 @@ impl TestLane {
                         ::engine::wire::ShardMutation::BackMore { chunks } => Some(*chunks),
                         _ => None,
                     }));
-                    let _ = response.send(Ok(()));
+                    let refused = self.pins_refused.pop_front();
+                    let _ = response.send(refused.map_or(Ok(()), |why| Err(why.into())));
                 }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));

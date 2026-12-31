@@ -7,7 +7,7 @@
 // Source of truth is the world file jco writes (`src/bindings/inferlet.d.ts`),
 // whose every line carries the exact specifier in a trailing comment:
 //
-//   export type * as PieInferletModel030 from './interfaces/pie-inferlet-model.js'; // import pie:inferlet/model@0.3.0
+//   export type * as PieInferletModel070 from './interfaces/pie-inferlet-model.js'; // import pie:inferlet/model@0.7.0
 //
 // Both the versioned and the unversioned specifier are mapped: WIT packages
 // that carry a version can be imported either way, and which one a module

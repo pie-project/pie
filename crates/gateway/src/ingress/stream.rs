@@ -18,6 +18,7 @@ use fabric::gateway::Tokens;
 use futures::{SinkExt, StreamExt};
 use tokio::time::Instant;
 
+use crate::Beat;
 use crate::session::{Feeder, SessionHandle, TokenRx};
 
 /// How long a request whose body comes as a stream (a WebSocket, or a body of
@@ -30,8 +31,6 @@ const MESSAGE_MAX: usize = 16 << 20;
 const PART_MAX: usize = 1 << 20;
 /// How long a client may take to read what it is sent.
 const READ_WITHIN: Duration = Duration::from_secs(30);
-/// How often a quiet socket is asked whether its client is there.
-const PING_EVERY: Duration = Duration::from_secs(20);
 
 /// Whether the request asks for a WebSocket.
 pub fn wants_websocket(headers: &HeaderMap) -> bool {
@@ -105,12 +104,21 @@ fn idled() -> String {
     format!("idle: nothing passed for {} s", IDLE.as_secs())
 }
 
+/// Why a socket is ended whose client is not there.
+pub fn unanswered(beat: Beat) -> String {
+    format!(
+        "the client answered no ping for {} s",
+        beat.within.as_secs_f32()
+    )
+}
+
 /// The socket a driver opened with a head of `headers`.
 pub fn socket(
     upgrade: WebSocketUpgrade,
     headers: &[(String, String)],
     held: SessionHandle,
     rx: TokenRx,
+    beat: Beat,
 ) -> Response {
     let protocols: Vec<String> = headers
         .iter()
@@ -121,18 +129,23 @@ pub fn socket(
         .protocols(protocols)
         .max_message_size(MESSAGE_MAX)
         .max_frame_size(MESSAGE_MAX)
-        .on_upgrade(move |socket| talk(socket, held, rx))
+        .on_upgrade(move |socket| talk(socket, held, rx, beat))
 }
 
 /// Carries both ways until either side ends: the driver's end closes the
-/// socket, and a client that goes ends the driver.
-async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx) {
+/// socket, and a client that goes, or answers no ping, ends the driver.
+async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx, beat: Beat) {
     let Some(to) = held.feeder() else { return };
     let (mut tx, mut from) = socket.split();
     let (passed, quiet) = tokio::sync::watch::channel(Instant::now());
     let hearing = async {
         loop {
-            let part = match from.next().await {
+            // (only while it is listened to: a driver behind its client holds
+            // the client's pongs back too)
+            let Ok(next) = tokio::time::timeout(beat.within, from.next()).await else {
+                return Some((close_code::POLICY, unanswered(beat)));
+            };
+            let part = match next {
                 Some(Ok(Message::Text(text))) => BodyPart::Text(text.as_str().to_string()),
                 Some(Ok(Message::Binary(bytes))) => BodyPart::Binary(bytes.to_vec().into()),
                 Some(Ok(Message::Close(_))) | None => return None,
@@ -146,7 +159,7 @@ async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx) {
         }
     };
     let saying = async {
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut ping = tokio::time::interval(beat.every);
         let mut whole = Vec::new();
         loop {
             let message = tokio::select! {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
 use crate::gpu::{bf16, widen};
+use engine::fire::{Mask, Masking};
 use poem::{
     Dtype, ForwardHybrid, Input, RaggedMask, Request, StateRows, Trace, Weight, fact, ops,
     trace_hybrid,
@@ -24,6 +25,15 @@ const BOX: [u32; 3] = [1, 4, 6];
 
 struct Micro {
     made: bool,
+    /// Whether the latents lane states which context rows each of its rows
+    /// attends ([`admits`]).
+    masked: bool,
+}
+
+/// Whether latents row `cell` attends context row `key` under its lane's
+/// mask.
+fn admits(cell: u32, key: u32) -> bool {
+    key == 0 || !(cell * 7 + key * 3).is_multiple_of(4)
 }
 
 fn w(name: &str, out: u32, inner: u32) -> Weight {
@@ -55,7 +65,14 @@ impl ForwardHybrid for Micro {
         let k = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("k", HEAD_DIM, WIDTH)), &perm);
         let v = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("v", HEAD_DIM, WIDTH)), &perm);
         let kv_bounds = context.group_indptr();
-        let bounds = latents.group_indptr();
+        let grid = latents.grid();
+        // Voxel rows lie by their clips; the rows a mask is stated over are
+        // token rows, packed.
+        let bounds = if self.masked {
+            latents.group_indptr()
+        } else {
+            latents.group_indptr_at(&grid)
+        };
         let bounds = if self.made {
             let mut f = ops::elemwise::cast(&bounds, Dtype::F32);
             for at in 0..12 {
@@ -70,14 +87,20 @@ impl ForwardHybrid for Micro {
             bounds
         };
 
-        let grid = latents.grid();
         let cells = latents.token_grid([1, 1, 1]);
         let rows = ops::gather::embed(&latents.tokens(), &table, VOCAB);
         let x = ops::elemwise::add(
             &latents.input("voxels", Dtype::Bf16, InputAxis::Voxel, WIDTH, None),
             &ops::conv::unpatchify(&rows, &cells, [1, 1, 1], &grid),
         );
-        let q = ops::linear::matmul(&x, &w("q", HEAD_DIM, WIDTH));
+        let order = latents.row_permutation();
+        let q = w("q", HEAD_DIM, WIDTH);
+        let q = if self.masked {
+            let x = ops::conv::patchify(&x, &grid, [1, 1, 1], &cells);
+            ops::gather::pack_rows(&ops::linear::matmul(&x, &q), &order)
+        } else {
+            ops::linear::matmul(&x, &q)
+        };
         let o = ops::attn::ragged(
             &q,
             &k,
@@ -86,9 +109,19 @@ impl ForwardHybrid for Micro {
             &kv_bounds,
             HEAD_DIM,
             SM_SCALE,
-            RaggedMask::None,
+            if self.masked {
+                RaggedMask::Stated
+            } else {
+                RaggedMask::None
+            },
         )
         .unwrap();
+        let o = if self.masked {
+            let o = ops::gather::unpack_rows(&o, &order);
+            ops::conv::unpatchify(&o, &cells, [1, 1, 1], &grid)
+        } else {
+            o
+        };
         poem::output("y", &o, Some(&grid));
     }
 }
@@ -124,7 +157,7 @@ fn write_checkpoint(path: &Path) {
     writer.finish().expect("the container closes");
 }
 
-fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
+fn answer(trace: &Trace, container: &Path, masked: bool) -> Vec<f32> {
     let device = crate::gpu::device_boot();
     let source = ztensor::Source::open(container).expect("the container opens");
     let contract = {
@@ -148,6 +181,7 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 2,
         runahead: engine::runahead::Runahead::F1,
         device: &device,
@@ -176,8 +210,25 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
     let payload: Vec<u8> = (0..voxels * WIDTH)
         .flat_map(|at| bf16(((at * 37 % 101) as f32 / 101.0) - 0.5).to_le_bytes())
         .collect();
+    // The group's rows as each latents row sees them: the context's, then
+    // its lane's own, which no key here reads.
+    let mask = masked.then(|| {
+        let row = |cell| {
+            let mut runs = vec![0];
+            for key in 0..CONTEXT {
+                if admits(cell, key) == runs.len().is_multiple_of(2) {
+                    *runs.last_mut().expect("a run") += 1;
+                } else {
+                    runs.push(1);
+                }
+            }
+            Mask::new(runs, u64::from(CONTEXT + voxels))
+        };
+        Masking::Rows((0..voxels).map(row).collect())
+    });
     let lanes = [
         Seated {
+            kv_less: true,
             group: Some(0),
             ..Seated::of(Lane {
                 slot: 0,
@@ -186,7 +237,9 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
             })
         },
         Seated {
+            kv_less: true,
             group: Some(0),
+            mask: mask.as_ref(),
             ..Seated::of(Lane {
                 slot: 1,
                 word: word(voxels, "latents"),
@@ -206,7 +259,7 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
 
 /// The answer a host reads: each latents row's attention over the
 /// context's rows, from the same bf16 planes, in f64.
-fn reference() -> Vec<f32> {
+fn reference(masked: bool) -> Vec<f32> {
     let plane = |seed: usize, n: u32| -> Vec<f64> {
         crate::gpu::noise(1109 + seed as u64, n as usize)
             .into_iter()
@@ -242,8 +295,12 @@ fn reference() -> Vec<f32> {
                 })
                 .collect();
             let q = project(&x, &q);
-            let logits: Vec<f64> = (context.iter())
-                .map(|(k, _)| {
+            let logits: Vec<f64> = (0..CONTEXT)
+                .zip(&context)
+                .map(|(key, (k, _))| {
+                    if masked && !admits(cell, key) {
+                        return f64::NEG_INFINITY;
+                    }
                     f64::from(SM_SCALE) * q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>()
                 })
                 .collect();
@@ -264,7 +321,8 @@ fn reference() -> Vec<f32> {
 
 // A latents lane after a context lane, in one group: its bounds, as they
 // stand and as made of them, are read from the group's first, not from the
-// lane's place in the fire.
+// lane's place in the fire. So is the mask the lane states over its group,
+// whose table of offsets is as long as those bounds: two lanes, one group.
 #[test]
 fn a_selections_group_bounds_and_what_is_made_of_them_are_not_sliced_by_its_lanes() {
     let device = crate::gpu::device_boot();
@@ -276,24 +334,24 @@ fn a_selections_group_bounds_and_what_is_made_of_them_are_not_sliced_by_its_lane
     let dir = scratch();
     let container = dir.join("bounds.zt");
     write_checkpoint(&container);
-    let want = reference();
-    for made in [false, true] {
-        let trace = trace_hybrid("bounds-micro", &Micro { made }, backend::PLATFORM);
-        let got = answer(&trace, &container);
+    for (made, masked) in [(false, false), (true, false), (false, true)] {
+        let want = reference(masked);
+        let trace = trace_hybrid("bounds-micro", &Micro { made, masked }, backend::PLATFORM);
+        let got = answer(&trace, &container, masked);
         assert!(
             got.len() >= want.len(),
-            "made {made}: {} rows of y, {} wanted",
+            "made {made}, masked {masked}: {} rows of y, {} wanted",
             got.len(),
             want.len()
         );
         let worst = testing::worst(&got, &want);
         eprintln!(
-            "made {made}: max |err| {worst:.4} over {} values",
+            "made {made}, masked {masked}: max |err| {worst:.4} over {} values",
             want.len()
         );
         assert!(
             worst < 5e-2,
-            "made {made}: the latents' rows drift {worst} from their attention over the \
+            "made {made}, masked {masked}: the latents' rows drift {worst} from their attention over the \
              context's"
         );
     }

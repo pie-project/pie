@@ -7,12 +7,8 @@
 # QKV, per-head QK RMSNorm, pre and post RMSNorms, a SiLU MLP, point and
 # quantile heads), read from Google's TimesFM safetensors.
 #
-# Its weights state no dtype but the 2.0 MLP norm's and the query scales':
-# the deployment's precisions hold them. The layers' projections are the
-# group `proj`; the residual blocks (`dense`) and the frequency table
-# (`table`) are held at the compute dtype whatever the import's target. Its
-# kv rows are kept at the deployment's kv dtype. It is given
-# patches of the series; it states no media.
+# Its kv rows are kept at the deployment's kv dtype. It is given patches of
+# the series; it states no media.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "relu", "residual_add")
@@ -25,19 +21,17 @@ def held(x, dt):
 
 def per_dim_scale(q, scaling, head_dim):
     """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
-    # Of the weight itself: beside a fill it is a row's, and one of `head_dim`
-    # columns spreads each over neighbours, not over the heads.
     s = scaling.cast(dtype.f32)
     sp = s.max(0.0) + ((-s.abs()).exp() + 1.0).log()
     factor = sp * (1.4426950408889634 / sqrt(head_dim))
-    return (q.cast(dtype.f32) * factor).cast(q.dtype)
+    return (q.cast(dtype.f32) * factor.tiled(q.width // head_dim)).cast(q.dtype)
 
 def residual_block(in_dim, hidden_dim, out_dim, bias = True):
     """TimesFM SiLU residual block `output(silu(hidden(x))) + residual(x)`."""
     s = struct(
-        hidden_layer = linear(in_dim, hidden_dim, bias = bias, group = "dense"),
-        output_layer = linear(hidden_dim, out_dim, bias = bias, group = "dense"),
-        residual_layer = linear(in_dim, out_dim, bias = bias, group = "dense"),
+        hidden_layer = linear(in_dim, hidden_dim, bias = bias),
+        output_layer = linear(hidden_dim, out_dim, bias = bias),
+        residual_layer = linear(in_dim, out_dim, bias = bias),
     )
 
     def forward(s, x):
@@ -49,16 +43,16 @@ def residual_block(in_dim, hidden_dim, out_dim, bias = True):
 def timesfm_attention(c, kv):
     hd = c.head_dim
     fields = dict(
-        o = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj"),
+        o = linear(c.hidden, c.hidden, bias = c.attn_bias),
         scaling = weight([hd], dtype.f32),
         kv = kv,
     )
     if c.qkv_packed:
-        fields["qkv"] = linear(c.hidden, 3 * c.hidden, bias = c.attn_bias, group = "proj")
+        fields["qkv"] = linear(c.hidden, 3 * c.hidden, bias = c.attn_bias)
     else:
-        fields["q"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
-        fields["k"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
-        fields["v"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
+        fields["q"] = linear(c.hidden, c.hidden, bias = c.attn_bias)
+        fields["k"] = linear(c.hidden, c.hidden, bias = c.attn_bias)
+        fields["v"] = linear(c.hidden, c.hidden, bias = c.attn_bias)
     if c.qk_norm:
         fields["q_norm"] = rmsnorm_head(hd, eps = c.eps)
         fields["k_norm"] = rmsnorm_head(hd, eps = c.eps)
@@ -76,8 +70,8 @@ def timesfm_attention(c, kv):
         if c.qk_norm:
             q, k = s.q_norm(q), s.k_norm(k)
         q = per_dim_scale(q, s.scaling, hd)
-        ops.attn.kv_append(k, v, s.kv)
-        a = attend(q, inputs, s.kv, c.heads, c.heads, hd, 1.0, mask = True)
+        k, v = s.kv.append(k, v)
+        a = attend(q, k, v, hd, 1.0, mask = True)
         return s.o(a)
 
     return module(s, forward)
@@ -88,21 +82,21 @@ def timesfm_layer(c, kv):
         attn = timesfm_attention(c, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.eps) if c.post_norms else None,
         pre_ff_norm = (
-            layernorm(c.hidden, dtype.bf16, eps = c.eps)
+            layernorm(c.hidden, eps = c.eps)
             if c.mlp_layernorm
             else rmsnorm(c.hidden, eps = c.eps)
         ),
-        fc1 = linear(c.hidden, c.inter, bias = c.mlp_bias, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = c.mlp_bias, group = "proj"),
+        fc1 = linear(c.hidden, c.inter, bias = c.mlp_bias),
+        fc2 = linear(c.inter, c.hidden, bias = c.mlp_bias),
         post_ff_norm = rmsnorm(c.hidden, eps = c.eps) if c.post_norms else None,
     )
 
     def forward(s, y, inputs, positions):
-        a = s.attn(held(s.pre_attn_norm(y), dtype.bf16), inputs, positions)
+        a = s.attn(held(s.pre_attn_norm(y), s.pre_attn_norm.w.dtype), inputs, positions)
         if s.post_attn_norm != None:
             a = s.post_attn_norm(a)
         y = residual_add(held(a, y.dtype), y)
-        h = s.fc1(held(s.pre_ff_norm(y), dtype.bf16))
+        h = s.fc1(held(s.pre_ff_norm(y), s.pre_ff_norm.w.dtype))
         h = s.fc2(ops.elemwise.silu(h) if c.silu_mlp else relu(h))
         if s.post_ff_norm != None:
             h = s.post_ff_norm(h)
@@ -118,7 +112,7 @@ def timesfm2(c, layers = None):
     kv = lambda: state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None))
     s = struct(
         input_ff = residual_block(patch_in, c.hidden, c.hidden, bias = True),
-        freq_embed = embed(c.freq_size, c.hidden, group = "table") if c.freq_size > 0 else None,
+        freq_embed = embed(c.freq_size, c.hidden) if c.freq_size > 0 else None,
         layers = [timesfm_layer(c, kv()) for _ in range(layers or c.layers)],
         point_head = residual_block(c.hidden, c.hidden, point_out, bias = c.out_bias),
         quantile_head = (
@@ -130,25 +124,19 @@ def timesfm2(c, layers = None):
 
     def forward(s, inputs):
         positions = inputs.positions()
-        patches = inputs.input("patches", dtype.bf16, "row", patch_in)
+        patches = inputs.input("patches", "row", patch_in)
         y = s.input_ff(patches)
         if s.freq_embed != None:
-            freq = inputs.input("freq", dtype.i32, "row", 1)
+            freq = inputs.input("freq", "row", 1, dtype.i32)
             # 2.0's residual is held in f32: in bf16 its 50 layers' sums cost
             # a forecast up to six times the error.
             y = residual_add(s.freq_embed(freq), y).cast(dtype.f32)
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = held(ops.gather.rows(y, inputs.readout_rows()), dtype.bf16)
+        x = held(y.read(), s.layers[0].pre_ff_norm.w.dtype)
         output("point_forecast", s.point_head(x))
         if s.quantile_head != None:
             output("quantile_forecast", s.quantile_head(x))
-
-    def precisions(target):
-        held = {"dense": compute(target)}
-        if c.freq_size > 0:
-            held["table"] = compute(target)
-        return held
 
     # How a series is read and its forecast written, as TimesFM 2.5's
     # `forecast` does under the config its card gives: a `patch` of values a
@@ -157,7 +145,7 @@ def timesfm2(c, layers = None):
     # each step's mean, then its levels. The quantile head spreads the levels
     # about the point head's medians, which the series goes on by past a
     # pass's `horizon`. The series and its longest forecast share the
-    # release's 16384 values. TimesFM 2.0's `freq` is a class of series: 0 up
+    # release's `c.context` values. TimesFM 2.0's `freq` is a class of series: 0 up
     # to daily, 1 weekly and monthly, 2 past that; its one pass reads out the
     # 128 steps the release's does, scaled by the first patch of three values
     # or more.
@@ -172,7 +160,7 @@ def timesfm2(c, layers = None):
     }
     if c.quantile_horizon_len > 0:
         forecast.update(
-            context = 16384 - c.quantile_horizon_len,
+            context = c.context - c.quantile_horizon_len,
             most = c.quantile_horizon_len,
             scale = "running",
             spread = "quantile_forecast",
@@ -182,7 +170,7 @@ def timesfm2(c, layers = None):
         )
     else:
         forecast.update(
-            context = 2048,
+            context = c.context,
             most = c.horizon_len,
             scale = {"first": 3},
             classes = {"input": "freq", "count": c.freq_size},
@@ -191,8 +179,8 @@ def timesfm2(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = {"forecast": forecast},
+        # A row is a patch of values.
+        meta = {"context": c.context // c.patch_len, "forecast": forecast},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -204,6 +192,7 @@ SIZES = {
         heads = 16,
         head_dim = 80,
         inter = 1280,
+        context = 2048,
         patch_len = 32,
         horizon_len = 128,
         num_quantiles = 10,
@@ -228,6 +217,7 @@ SIZES = {
         heads = 16,
         head_dim = 80,
         inter = 1280,
+        context = 16384,
         patch_len = 32,
         horizon_len = 128,
         num_quantiles = 10,
@@ -249,7 +239,7 @@ SIZES = {
 
 def config(size = "2p5_200m", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("TimesFM 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
 

@@ -76,7 +76,7 @@ fn the_glus_answer_the_reference() {
                 &|g| vec![(g.zeros(n), n, false)],
                 &[want],
                 &|g, o| {
-                    let (pt, y) = (pt, b(o[0].0, rows, inter));
+                    let (pt, y) = (pt.into(), b(o[0].0, rows, inter).into());
                     g.run(|cx| match k {
                         0 => backend_gpu::kernels_slang::linear::glu::swiglu(cx, pt, iu, y),
                         1 => backend_gpu::kernels_slang::linear::glu::geglu_tanh_packed(
@@ -130,7 +130,7 @@ fn the_glus_answer_the_reference() {
             &|g| vec![(g.up(&vec![7.0; n + 1]).0, n + 1, false)],
             &[want],
             &|g, o| {
-                let (gt, ut, y) = (gt, ut, b(o[0].0, r, w));
+                let (gt, ut, y) = (gt.into(), ut.into(), b(o[0].0, r, w).into());
                 g.run(|cx| match k {
                     0 => backend_gpu::kernels_slang::linear::glu::geglu_tanh(cx, gt, ut, y),
                     1 => backend_gpu::kernels_slang::linear::glu::swiglu_clamp_split(

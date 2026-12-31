@@ -576,16 +576,20 @@ struct Mxfp8 {
   }
 };
 
-// Block FP8: e4m3 codes a byte each under one f32 factor a tile of 128 rows
-// by 128 codes, an expert's rows tiled from its first.
-template <typename T>
-struct TileFp8 {
-  typedef float scale_t;
+inline float fp8_scale(float factor) { return factor; }
+inline float fp8_scale(uint8_t exponent) { return fp_e8m0(exponent); }
+
+// Block FP8: e4m3 codes a byte each under one factor (an f32, or an e8m0
+// exponent) a block of ROWS rows by COLUMNS codes, an expert's rows blocked
+// from its first.
+template <typename T, typename S, int ROWS, int COLUMNS>
+struct Fp8Block {
+  typedef S scale_t;
   PIE_CONST int bits = 8;
-  PIE_CONST int group_size = 128;
+  PIE_CONST int group_size = COLUMNS;
   PIE_CONST bool zero_point = false;
   PIE_CONST bool row_gain = false;
-  static METAL_FUNC float scale_of(scale_t s) { return s; }
+  static METAL_FUNC float scale_of(scale_t s) { return fp8_scale(s); }
   template <typename U, int VPT>
   static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
     return Mxfp8<T>::template prepare<U, VPT>(x, x_thread);
@@ -596,10 +600,15 @@ struct TileFp8 {
     return Mxfp8<T>::template dot<U, VPT, C>(w, x_thread, scale, a, b);
   }
 };
+template <typename T> using TileFp8 = Fp8Block<T, float, 128, 128>;
+template <typename T> using RowFp8 = Fp8Block<T, float, 1, 128>;
+template <typename T> using Fp8b128 = Fp8Block<T, uint8_t, 128, 128>;
+template <typename T> using Fp8b32 = Fp8Block<T, uint8_t, 32, 32>;
 
 // The rows of a weight one row of its scales covers.
 template <typename Codec> struct ScaleRows { PIE_CONST int value = 1; };
-template <typename T> struct ScaleRows<TileFp8<T>> { PIE_CONST int value = 128; };
+template <typename T, typename S, int ROWS, int COLUMNS>
+struct ScaleRows<Fp8Block<T, S, ROWS, COLUMNS>> { PIE_CONST int value = ROWS; };
 
 // Whether a routed select keeps the weight cache's use record (counts each
 // route against its expert, `hits`): stated true only for a select that
@@ -670,7 +679,8 @@ METAL_FUNC void qmv_codec_impl(
   thread U result[results_per_simdgroup] = {0};
 
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = in_vec_size / group_size;
+  // (a block FP8 row's last tile covers what is left of it)
+  const int in_vec_size_g = (in_vec_size + group_size - 1) / group_size;
   // A simdgroup's rows lie in one tile of scales.
   constexpr int scale_rows = ScaleRows<Codec>::value;
   const int scale_step = scale_rows > 1 ? 0 : in_vec_size_g;
@@ -744,6 +754,7 @@ METAL_FUNC void qmv_codec_impl(
       U sum = Codec::template prepare<U, values_per_thread>(x_row + base, x_thread);
       const int g = base / group_size;
       for (int row = 0; row < results_per_simdgroup; row++) {
+        if (!ROUTED && out_row + row >= out_vec_size) break;
         WP wr = wl + row * in_vec_size_w;
         U s = Codec::scale_of(sc_row[row * scale_step + g]);
         U b = Codec::zero_point ? U(bi_row[row * in_vec_size_g + g]) : U(0);
@@ -855,6 +866,15 @@ instantiate_qmv_codec(mxfp4_qmv_routed, qmv_routed, Mxfp4, bfloat16, bfloat, 32,
 instantiate_qmv_codec(nvfp4_qmv_routed, qmv_routed, Nvfp4, bfloat16, bfloat, 16, 4)
 instantiate_qmv_codec(mxfp8_qmv_routed, qmv_routed_p2, Mxfp8, bfloat16, bfloat, 32, 8)
 instantiate_qmv_codec(tile_fp8_qmv_routed, qmv_routed_p2, TileFp8, bfloat16, bfloat, 128, 8)
+
+// A projection's rows as they lie, a few of them (`linear.matmul`).
+instantiate_qmv_codec(mxfp4_qmv, qmv_tail, Mxfp4, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(nvfp4_qmv, qmv_tail, Nvfp4, bfloat16, bfloat, 16, 4)
+instantiate_qmv_codec(mxfp8_qmv, qmv_tail, Mxfp8, bfloat16, bfloat, 32, 8)
+instantiate_qmv_codec(tile_fp8_qmv, qmv_tail, TileFp8, bfloat16, bfloat, 128, 8)
+instantiate_qmv_codec(row_fp8_qmv, qmv_tail, RowFp8, bfloat16, bfloat, 128, 8)
+instantiate_qmv_codec(fp8b128_qmv, qmv_tail, Fp8b128, bfloat16, bfloat, 128, 8)
+instantiate_qmv_codec(fp8b32_qmv, qmv_tail, Fp8b32, bfloat16, bfloat, 32, 8)
 
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU8, bfloat16, bfloat, 64, 8)
 

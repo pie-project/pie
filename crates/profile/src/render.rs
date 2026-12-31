@@ -47,7 +47,7 @@ fn doc_lines(out: &mut String, doc: &str, indent: &str) {
 }
 
 /// Every decision, its kind, variables, alternatives and constants, and its
-/// default: `pie profile schema`.
+/// default: `pie-tune profile schema`.
 #[must_use]
 pub fn schema(registry: &Registry) -> String {
     let mut out = String::new();
@@ -203,7 +203,7 @@ pub(crate) fn dump_with(profile: &Profile, provenance: &[(&str, String)]) -> Str
 }
 
 /// The profile as a complete file, each entry annotated with what it may
-/// hold: `pie profile dump`, the starting point for hand editing.
+/// hold: `pie-tune profile dump`, the starting point for hand editing.
 #[must_use]
 pub fn dump(profile: &Profile) -> String {
     let mut out = String::new();

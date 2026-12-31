@@ -1,7 +1,7 @@
 #include "prim/ieee.slang"
 #include "prim/params.slang"
 #include "prim/slot16.slang"
-#if !defined(PIE_GEMV_V)
+#if !defined(PIE_GEMV_V) && !defined(PIE_BF16_MATRIX)
 PIE_SLOTS_RO(0, x);
 PIE_SLOTS_RO(1, w);
 #endif
@@ -31,7 +31,7 @@ uint bound_row(uint row) {
     return PIE_FIRE(row0) + row;
 }
 
-#if !defined(PIE_GEMV_V)
+#if !defined(PIE_GEMV_V) && !defined(PIE_BF16_MATRIX)
 float load_x(uint row, uint kk) {
     return slot_at(x, bound_row(row) * uint(params.k) + kk);
 }
@@ -178,6 +178,106 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
 }
 
+#elif defined(PIE_BF16_MATRIX)
+
+// A 64x64 tile of the output multiplied as bf16 and summed in f32: four
+// subgroups, each 16 rows by the tile's 64 columns. Both sides are copied
+// through workgroup memory in 32 columns of K at a time, 128 bits a load and
+// as they lie, so K is a multiple of 8; what lies past the rows, the columns
+// or K is zero. The sums land by `write_out`, whose rounding is every
+// kernel's. The grid walks the shorter side first, the rows where they are
+// fewer than the columns (`PIE_ROWS_FIRST`): the longer side, which may pass
+// the device's cache, is then read once. (On an L40S the other order took up
+// to five times as long, loads from the buffers straight into matrices three
+// times, and more than four sums a subgroup as much.)
+using namespace linalg;
+typealias MatA = CoopMat<BFloat16, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixA>;
+typealias MatB = CoopMat<BFloat16, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB>;
+typealias MatAcc = CoopMat<float, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixAccumulator>;
+
+[[vk::binding(0)]] StructuredBuffer<uint4> x8;
+[[vk::binding(1)]] StructuredBuffer<uint4> w8;
+
+#define BM_TILE 64u
+#define BM_SUMS 4u
+#define BM_THREADS 128u
+// The 128-bit words of a row's 32 columns of K.
+#define BM_WORDS 4u
+// The columns of K a matrix sums over, in blocks of 32, before its sums are
+// added to an invocation's own: the matrix unit cuts an f32 sum off as it adds
+// (a tenth of a bf16 step short over 20,480 terms of one sign on an L40S, and
+// a sum that cancels keeps what its parts lost), where a shader's rounds.
+#define BM_PIECE 32u
+
+// (A matrix is loaded from and stored to 16 byte boundaries, which an array
+// keeps by its elements alone.)
+groupshared uint4 xs[BM_TILE * BM_WORDS];
+groupshared uint4 ws[BM_TILE * BM_WORDS];
+groupshared float4 sums[BM_TILE * BM_TILE / 4u];
+
+[Lanes(32)]
+[numthreads(32, 4, 1)]
+void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
+    uint flat = local.x + 32u * local.y;
+    uint strip = local.y * 16u;
+#if defined(PIE_ROWS_FIRST)
+    uint row0 = group.x * BM_TILE;
+    uint col0 = group.y * BM_TILE;
+#else
+    uint row0 = group.y * BM_TILE;
+    uint col0 = group.x * BM_TILE;
+#endif
+    uint m = gemm_m();
+    uint n = uint(params.n);
+    uint k8 = uint(params.k) / 8u;
+    uint x0 = bound_row(row0) * k8;
+    if (row0 >= m) {
+        return;
+    }
+
+    MatAcc acc[BM_SUMS];
+    [ForceUnroll] for (uint c = 0u; c < BM_SUMS; c++) acc[c] = MatAcc(0.0);
+
+    float total[BM_TILE * BM_TILE / BM_THREADS];
+    [ForceUnroll] for (uint i = 0u; i < BM_TILE * BM_TILE / BM_THREADS; i++) total[i] = 0.0;
+
+    for (uint first = 0u; first < k8; first += BM_WORDS) {
+        GroupMemoryBarrierWithGroupSync();
+        [ForceUnroll] for (uint i = 0u; i < BM_TILE * BM_WORDS / BM_THREADS; i++) {
+            uint e = flat + i * BM_THREADS;
+            uint line = e / BM_WORDS;
+            uint word = first + e % BM_WORDS;
+            bool held = word < k8;
+            xs[e] = held && row0 + line < m ? x8[x0 + line * k8 + word] : uint4(0u);
+            ws[e] = held && col0 + line < n ? w8[(col0 + line) * k8 + word] : uint4(0u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [ForceUnroll] for (uint at = 0u; at < BM_WORDS; at += 2u) {
+            MatA a = MatA.Load<CoopMatMatrixLayout.RowMajor>(xs, strip * BM_WORDS + at, BM_WORDS);
+            [ForceUnroll] for (uint c = 0u; c < BM_SUMS; c++) {
+                MatB b = MatB.Load<CoopMatMatrixLayout.ColumnMajor>(ws, c * 16u * BM_WORDS + at, BM_WORDS);
+                acc[c] = coopMatMulAdd<float, false>(a, b, acc[c]);
+            }
+        }
+        if ((first / BM_WORDS + 1u) % BM_PIECE == 0u || first + BM_WORDS >= k8) {
+            GroupMemoryBarrierWithGroupSync();
+            [ForceUnroll] for (uint c = 0u; c < BM_SUMS; c++) {
+                acc[c].Store<CoopMatMatrixLayout.RowMajor>(sums, (strip * BM_TILE + c * 16u) / 4u, BM_TILE / 4u);
+                acc[c] = MatAcc(0.0);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            [ForceUnroll] for (uint i = 0u; i < BM_TILE * BM_TILE / BM_THREADS; i++) {
+                total[i] += sums[(flat + i * BM_THREADS) / 4u][flat % 4u];
+            }
+        }
+    }
+
+    [ForceUnroll] for (uint i = 0u; i < BM_TILE * BM_TILE / BM_THREADS; i++) {
+        uint e = flat + i * BM_THREADS;
+        write_out(row0 + e / BM_TILE, col0 + e % BM_TILE, total[i]);
+    }
+}
+
 #elif defined(PIE_COOPMAT)
 
 using namespace linalg;
@@ -191,9 +291,11 @@ typealias MatAcc = CoopMat<float, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse
 #define CM_THREADS 128u
 #define CM_SUBGROUPS 4u
 
-groupshared half sa[CM_BM * CM_BK];
-groupshared half sb[CM_BN * CM_BK];
-groupshared float sc[CM_SUBGROUPS * 256u];
+// Eight f16 an element, and four sums. (A matrix is loaded from and stored to
+// 16 byte boundaries, which an array keeps by its elements alone.)
+groupshared uint4 sa[CM_BM * CM_BK / 8u];
+groupshared uint4 sb[CM_BN * CM_BK / 8u];
+groupshared float4 sc[CM_SUBGROUPS * 64u];
 groupshared float row_scale[CM_BM];
 groupshared float row_max[CM_BM * 2u];
 
@@ -236,27 +338,29 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     for (uint kb = 0u; kb < k; kb += CM_BK) {
         GroupMemoryBarrierWithGroupSync();
-        [ForceUnroll] for (uint i = 0u; i < (CM_BM * CM_BK) / CM_THREADS; i++) {
-            uint e = flat + i * CM_THREADS;
+        // Two f16 a word.
+        [ForceUnroll] for (uint i = 0u; i < CM_BM * CM_BK / 2u / CM_THREADS; i++) {
+            uint e = 2u * (flat + i * CM_THREADS);
             uint r = e / CM_BK;
-            uint kk = e - r * CM_BK;
+            uint kk = kb + e % CM_BK;
             uint row = tile_row + r;
-            bool live = row < m && (kb + kk) < k;
-            sa[e] = half(live ? load_x(row, kb + kk) * row_scale[r] : 0.0);
+            float lo = row < m && kk < k ? load_x(row, kk) * row_scale[r] : 0.0;
+            float hi = row < m && kk + 1u < k ? load_x(row, kk + 1u) * row_scale[r] : 0.0;
+            sa[e / 8u][e / 2u % 4u] = pack_half(lo, hi);
         }
-        [ForceUnroll] for (uint i = 0u; i < (CM_BN * CM_BK) / CM_THREADS; i++) {
-            uint e = flat + i * CM_THREADS;
-            uint c = e / CM_BK;
-            uint kk = e - c * CM_BK;
-            uint col = tile_col + c;
-            bool live = col < n && (kb + kk) < k;
-            sb[e] = half(live ? load_w(col, kb + kk) : 0.0);
+        [ForceUnroll] for (uint i = 0u; i < CM_BN * CM_BK / 2u / CM_THREADS; i++) {
+            uint e = 2u * (flat + i * CM_THREADS);
+            uint kk = kb + e % CM_BK;
+            uint col = tile_col + e / CM_BK;
+            float lo = col < n && kk < k ? load_w(col, kk) : 0.0;
+            float hi = col < n && kk + 1u < k ? load_w(col, kk + 1u) : 0.0;
+            sb[e / 8u][e / 2u % 4u] = pack_half(lo, hi);
         }
         GroupMemoryBarrierWithGroupSync();
         [ForceUnroll] for (uint kk = 0u; kk < CM_BK; kk += 16u) {
-            MatA a = MatA.Load<CoopMatMatrixLayout.RowMajor>(sa, sg * 16u * CM_BK + kk, CM_BK);
+            MatA a = MatA.Load<CoopMatMatrixLayout.RowMajor>(sa, (sg * 16u * CM_BK + kk) / 8u, CM_BK / 8u);
             [ForceUnroll] for (uint ni = 0u; ni < 4u; ni++) {
-                MatB b = MatB.Load<CoopMatMatrixLayout.ColumnMajor>(sb, ni * 16u * CM_BK + kk, CM_BK);
+                MatB b = MatB.Load<CoopMatMatrixLayout.ColumnMajor>(sb, (ni * 16u * CM_BK + kk) / 8u, CM_BK / 8u);
                 acc[ni] = coopMatMulAdd<float, false>(a, b, acc[ni]);
             }
         }
@@ -264,7 +368,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     [ForceUnroll] for (uint ni = 0u; ni < 4u; ni++) {
         GroupMemoryBarrierWithGroupSync();
-        acc[ni].Store<CoopMatMatrixLayout.RowMajor>(sc, sg * 256u, 16u);
+        acc[ni].Store<CoopMatMatrixLayout.RowMajor>(sc, sg * 64u, 4u);
         GroupMemoryBarrierWithGroupSync();
         [ForceUnroll] for (uint i = 0u; i < 8u; i++) {
             uint e = lane + i * 32u;
@@ -272,7 +376,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             uint c = e & 15u;
             uint row = tile_row + sg * 16u + r;
             uint col = tile_col + ni * 16u + c;
-            write_out(row, col, sc[sg * 256u + e] / row_scale[sg * 16u + r]);
+            write_out(row, col, sc[sg * 64u + e / 4u][e % 4u] / row_scale[sg * 16u + r]);
         }
     }
 }
@@ -347,3 +451,5 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate linear_gemm_gemv_v16_bf16 PIE_GEMV_V=1 PIE_VROWS=16u PIE_TARGET=spirv
 // pie:instantiate linear_gemm_tiled_bf16 PIE_TARGET=spirv
 // pie:instantiate linear_gemm_tiled_bm_64_bf16 PIE_TIER=coopmat PIE_TARGET=spirv
+// pie:instantiate linear_gemm_tiled_bm_64_bf16 PIE_TIER=bf16matrix PIE_TARGET=spirv
+// pie:instantiate linear_gemm_tiled_bm_64_rows_bf16 PIE_ROWS_FIRST=1 PIE_TIER=bf16matrix PIE_TARGET=spirv

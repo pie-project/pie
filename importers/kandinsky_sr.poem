@@ -2,8 +2,6 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/kandinsky_sr.poem", "config")
-load("./lib/codec.poem", "told")
 load("./lib/staged.poem", "reads")
 
 def read_b(r, proj, stem):
@@ -12,7 +10,7 @@ def read_b(r, proj, stem):
 
 def read_conv(r, cv, stem):
     name = stem + ".weight"
-    r.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+    r.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
     r.read(cv.bias, stem + ".bias")
 
 def read_gn(r, n, stem):
@@ -66,7 +64,7 @@ def read_dit(r, d, p, c):
     cells = c.patch * c.patch
     order = [cell * c.latent_ch + ch for ch in range(c.latent_ch) for cell in range(cells)]
     stem = p + "visual_embeddings.in_layer"
-    r.read_expr(d.vis_in.w, src(stem + ".weight").gather(1, order))
+    r.read_expr(d.vis_in.w, src(stem + ".weight").gather(1, order), names = stem + ".weight")
     r.read(d.vis_in.bias, stem + ".bias")
     for i, blk in enumerate(d.blocks):
         bp = p + "visual_transformer_blocks.{}.".format(i)
@@ -90,13 +88,23 @@ def read_sr(b, s, c):
     if has_prefix("vae."):
         read_vae(r, s.vae)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda chk: has("dit.time_embed_table") or has("time_embed_table"),
-            extra = lambda b, s: read_sr(b, s, config(**m.args)),
+            extra = lambda b, s: read_sr(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.out_proj.w": target,
+        "dit.vis_in.w": target,
+    }
+
+# The file that answers for it.
+serves = "latent.wasm"

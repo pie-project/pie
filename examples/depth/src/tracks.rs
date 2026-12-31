@@ -17,7 +17,6 @@ pub struct Tracks {
     /// The pixels of the frame a cell of the map spans.
     pub down: u32,
     reading: String,
-    input: String,
     output: String,
     steps: u32,
     /// The maps' halvings a point is looked for at, and the cells about it.
@@ -153,7 +152,7 @@ impl Tracks {
     /// model's own tracks: `None` where the model states no bound.
     pub fn most(&self, frames: usize) -> Result<Option<usize>> {
         let lane = Lane::of(&self.reading)?;
-        let rows = lane.input(&self.input)?.rows.and_then(RowCount::most);
+        let rows = lane.input("flow")?.rows.and_then(RowCount::most);
         let Some(rows) = rows else {
             return Ok(None);
         };
@@ -210,15 +209,14 @@ impl Tracks {
         let (side, width) = (first.side, first.width);
         let (frames, held) = (maps.len(), points.len());
         let tracks = held + self.beside as usize;
-        let given = lane.input(&self.input)?.width as usize;
+        let wide = |name: &str| lane.input(name).map(|input| input.width as usize);
+        let (flow_w, place_w) = (wide("flow")?, wide("place")?);
         let corr_w = (self.levels * (2 * self.radius + 1).pow(2)) as usize;
-        // A row: the flow, the correlation, the features, where the point
-        // starts, whether its frame is a later one, its track beside.
-        let place_w = (given + width).checked_sub(corr_w + 2).map(|w| w / 2);
-        let (Some(place_w), true) = (place_w, given > corr_w + 2 * width) else {
-            return Err(format!("the tracker reads {given} columns a row, too few"));
-        };
-        let flow_w = place_w - 2 * width;
+        if flow_w < 4 {
+            return Err(format!(
+                "the tracker reads {flow_w} columns of flow, too few"
+            ));
+        }
 
         let own: Vec<Vec<f32>> = points.iter().map(|&at| first.sample(at)).collect();
         let starts: Vec<Vec<f32>> = (points.iter())
@@ -230,43 +228,65 @@ impl Tracks {
         let mut seen = vec![[0f32; 2]; frames * held];
         let reach = self.radius as i32;
         for _ in 0..self.steps {
-            let mut rows = Vec::with_capacity(frames * tracks * given);
+            let all = frames * tracks;
+            let (mut flow, mut like) = (
+                Vec::with_capacity(all * flow_w),
+                Vec::with_capacity(all * corr_w),
+            );
+            let (mut had, mut place) = (
+                Vec::with_capacity(all * width),
+                Vec::with_capacity(all * place_w),
+            );
+            let (mut later, mut beside) = (Vec::with_capacity(all), Vec::with_capacity(all));
             for (f, levels) in maps.iter().enumerate() {
-                let later = f32::from(u8::from(f > 0));
                 for p in 0..held {
                     let row = f * held + p;
                     let moved = [0, 1].map(|c| at[row][c] - at[p][c]);
                     let part = moved.map(|v| v / frame as f32);
-                    rows.extend(waves(moved, (flow_w - 4) / 2).chain(part).chain(part));
+                    flow.extend(waves(moved, (flow_w - 4) / 2).chain(part).chain(part));
                     for (level, map) in levels.iter().enumerate() {
                         let scale = (1u32 << level) as f32;
                         let [x, y] = at[row].map(|v| v / scale);
                         for dx in -reach..=reach {
                             for dy in -reach..=reach {
                                 let near = map.about([x + dx as f32, y + dy as f32]);
-                                let like: f32 = near
+                                let near: f32 = near
                                     .map(|(cell, share)| {
                                         let dot = cell.iter().zip(&features[row]);
                                         share * dot.map(|(a, b)| a * b).sum::<f32>()
                                     })
                                     .sum();
-                                rows.push(like / (width as f32).sqrt());
+                                like.push(near / (width as f32).sqrt());
                             }
                         }
                     }
-                    rows.extend_from_slice(&features[row]);
-                    rows.extend_from_slice(&starts[p]);
-                    rows.extend([later, 0.0]);
+                    had.extend_from_slice(&features[row]);
+                    place.extend_from_slice(&starts[p]);
+                    beside.push(0.0);
                 }
-                for track in 1..=self.beside {
-                    rows.resize(rows.len() + given - 2, 0.0);
-                    rows.extend([later, track as f32]);
-                }
+                // (the model's own tracks are given nothing else)
+                beside.extend((1..=self.beside).map(|track| track as f32));
+                let rows = beside.len();
+                flow.resize(rows * flow_w, 0.0);
+                like.resize(rows * corr_w, 0.0);
+                had.resize(rows * width, 0.0);
+                place.resize(rows * place_w, 0.0);
+                later.resize(rows, f32::from(u8::from(f > 0)));
             }
-            let rows = Channel::from_shaped([1, frames as u32, tracks as u32, given as u32], rows);
+            let clip = |width: usize, rows: Vec<f32>| {
+                Channel::from_shaped([1, frames as u32, tracks as u32, width as u32], rows)
+            };
+            let given = [
+                ("flow", clip(flow_w, flow)),
+                ("correlation", clip(corr_w, like)),
+                ("features", clip(width, had)),
+                ("place", clip(place_w, place)),
+                ("later", clip(1, later)),
+                ("virtual", clip(1, beside)),
+            ];
             let out = lane
                 .fire(
-                    &[(&self.input, &rows)],
+                    &given.each_ref().map(|(name, rows)| (*name, rows)),
                     &[(&self.output, (frames * tracks) as u32)],
                     pipe,
                 )

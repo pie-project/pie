@@ -557,3 +557,100 @@ fn a_column_is_spread_in_each_loop_that_reads_it() {
         assert!(takes(3, &|i| own(i) + i as f32), "{rows} rows, moved");
     }
 }
+
+/// A sort of any length, and a pick of more than the streamed form takes,
+/// stand as the host's: the greater first, the lower index among equals, a
+/// NaN last.
+#[test]
+fn a_sort_and_a_long_pick_order_as_the_host_does() {
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    // A pick of none sorts.
+    for (rows, last, pick) in [
+        (1, 7, 0),
+        (1, 256, 0),
+        (1, 5003, 0),
+        (1, 262_144, 0),
+        (3, 5003, 1500),
+    ] {
+        let kept = if pick == 0 { last } else { pick };
+        let input = Channel::seeded([rows * last], dtype::f32);
+        input.note_host_put();
+        let values = Channel::new([rows * kept], dtype::f32);
+        let indices = Channel::new([rows * kept], dtype::i32);
+        let mut builder = Builder::new(last, 256);
+        builder.stage(Stage::Epilogue, || {
+            let (top, at) = if pick == 0 {
+                sort_desc(input.take())
+            } else {
+                top_k(reshape(input.take(), [rows, last]), pick)
+            };
+            values.put(reshape(top, [rows * kept]));
+            indices.put(reshape(cast(at, dtype::i32), [rows * kept]));
+        });
+        let trace = builder.build().unwrap();
+        let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+        let mut plane = Plane::new();
+        let id = register(&mut plane, &context, &bound);
+        let pools = Pools::guests_over(&context, CHUNK, GUEST_CHUNKS, GUEST_CHUNKS).unwrap();
+        let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
+
+        // Ties by the hundred, both zeros and a few NaNs.
+        let mut x = 0x9e37_79b9_u32 ^ last;
+        let given: Vec<f32> = (0..rows * last)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                match x % 61 {
+                    0 => f32::NAN,
+                    1 => -0.0,
+                    n => (n as f32 - 30.0) * if x & 64 == 0 { 0.5 } else { 1e-3 },
+                }
+            })
+            .collect();
+        let (mut tops, mut ats) = (Vec::new(), Vec::new());
+        for row in given.chunks(last as usize) {
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            // (stable: the lower index stays first)
+            order.sort_by(|&a, &b| {
+                (row[a].is_nan().cmp(&row[b].is_nan())).then(
+                    row[b]
+                        .partial_cmp(&row[a])
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+            });
+            for &at in &order[..kept as usize] {
+                tops.extend(row[at].to_le_bytes());
+                ats.extend((at as i32).to_le_bytes());
+            }
+        }
+
+        let seeds = [(0, given.into_iter().flat_map(f32::to_le_bytes).collect())];
+        let instance = plane
+            .bind_placed(
+                &context,
+                id,
+                &seeds,
+                Extents::default(),
+                GeometryClass::Host,
+                PortMask::NONE,
+                &[],
+                session::Pooled {
+                    pools: &pools,
+                    chunks: None,
+                    instance: &instance,
+                    rings: &rings,
+                },
+            )
+            .unwrap();
+        let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
+        assert_eq!(fired, Fired::Committed);
+        let instance = plane.instance_mut(instance).unwrap();
+        let (top, at) = (instance.take(1).unwrap(), instance.take(2).unwrap());
+        assert!(at == Some(ats), "indices of {kept} of {rows} x {last}");
+        assert!(top == Some(tops), "values of {kept} of {rows} x {last}");
+    }
+}

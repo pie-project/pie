@@ -296,7 +296,6 @@ impl Peer for PeerServer {
                 lease: held.lease,
                 pages: held.pages,
             }),
-            hybrid: pages.hybrid,
             pool: pages.pool,
             shard_layouts: pages.shard_layouts,
         })
@@ -452,7 +451,6 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
                     lease: held.lease,
                     pages: held.pages,
                 }),
-                hybrid: pages.hybrid,
                 pool: pages.pool,
                 shard_layouts: pages.shard_layouts,
             })

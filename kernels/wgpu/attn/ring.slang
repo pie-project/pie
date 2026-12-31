@@ -12,11 +12,11 @@
 // count and four ints a job, which every layer moves alike: the source slot
 // (units of the layer's `page_stride` words from its origins) and its row
 // there; the destination, a slot unit (`>= 0`) or the ring of lane `-1 -
-// dst` (its record's piece at its unit `lanes[(6 + pieces) lane + 6 +
+// dst` (its record's piece at its unit `lanes[(7 + pieces) lane + 7 +
 // piece]`, units of `slot_stride` words into the pool), and its row there: a
 // slot's row, or the ring's row `r` itself, which lands at place `r %
 // ring_rows` unless it lies `ring_rows` or more below the lane's folded
-// index after the fire (`lanes[(6 + pieces) lane + 3]`), so a layer of a
+// index after the fire (`lanes[(7 + pieces) lane + 3]`), so a layer of a
 // narrower ring than the jobs were laid for drops the rows past it. A job
 // moves one row's keys and values, a u32 word a lane. No two jobs of a fire
 // land on one destination row, and none reads a row another writes.
@@ -69,13 +69,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint to;
     if (dst < 0) {
         uint lane = uint(-1 - dst);
-        uint at_lane = (6u + params.pieces) * lane;
+        uint at_lane = (7u + params.pieces) * lane;
         if (dst_row + ring_rows < uint(lanes[at_lane + 3u])) {
             return;
         }
         dst_row = dst_row % ring_rows;
         uint piece = uint(jobs[l + (values ? 5u : 4u)]);
-        uint rec = uint(lanes[at_lane + 6u + piece]) * params.slot_stride;
+        uint rec = uint(lanes[at_lane + 7u + piece]) * params.slot_stride;
         to = rec + uint(jobs[l + (values ? 7u : 6u)]) + dst_row * row_words + i;
     } else {
         to = origin + uint(dst) * page_stride + dst_row * row_words + i;

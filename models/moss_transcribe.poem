@@ -1,0 +1,102 @@
+# The MOSS-Transcribe family (`OpenMOSS-Team/MOSS-Transcribe-preview-2B`):
+# `def model(size, ...)` is the program its arguments name
+# (`-a size=preview_2b`), `moss_transcribe(c)` the model of dimensions `c`,
+# read onto by `importers/moss_transcribe.poem`. Qwen3-Omni's audio encoder
+# (three strided convolutions over each second of the log-mel, pre-norm
+# layers attending within windows) in front of a dense Qwen3 that reads its
+# rows, through a gated MLP, in place of its audio tokens' embeddings. Three
+# readings: `audio.conv`, `audio.encode` and `text`. It writes English.
+
+load("./lib/nn.poem", "swiglu")
+load("./lib/sizes.poem", "sized")
+load("./lib/speech.poem", "HEARING", "audio_tower", "spoken", "thinker")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
+
+def inlet(c):
+    s = struct(adapter = swiglu(c.audio_out, c.adapter, out = c.hidden))
+
+    def forward(s, x):
+        return [s.adapter(x)]
+
+    return module(s, forward)
+
+def moss_transcribe(c):
+    """The MOSS-Transcribe model of dimensions `c`."""
+    s = struct(
+        audio = audio_tower(c),
+        text = thinker(c, inlet(c)),
+        tokenizer = QWEN3_TOKENIZER,
+    )
+    meta = {
+        "context": c.context,
+        "audio": dict(
+            HEARING,
+            mels = c.audio_mels,
+            chunk = c.audio_chunk,
+            chunks_a_pass = c.audio_conv_chunks,
+            largest = c.largest,
+            window = c.audio_window,
+            tail = "padded",
+        ),
+        "transcribe": {
+            # A clip stands between the ids 151669 and 151670, which the
+            # release's processor writes and its tokenizer names nothing by.
+            "head": ["<|im_start|>user\n", 151669],
+            "pad": "<|endoftext|>",
+            "tail": [151670, "<|im_end|>\n<|im_start|>assistant\n"],
+            "answer": "",
+            "stops": ["<|im_end|>", "<|endoftext|>"],
+            # Its card's `max_new_tokens=512`, and more for long audio: 8 a
+            # second is past what speech is written in.
+            "cap": {"grows": {"least": 512, "a_second": 8}},
+            "languages": {"en": "English"},
+        },
+    }
+    return program(s, spoken, meta = meta)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # MOSS-Transcribe preview 2B (`OpenMOSS-Team/MOSS-Transcribe-preview-2B`).
+    "preview_2b": struct(
+        vocab = 151936,
+        layers = 28,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        tied = True,
+        theta = 1000000.0,
+        eps = 1e-6,
+        adapter = 8192,
+        audio_mels = 128,
+        audio_chunk = 100,
+        # The chunks one convolution pass takes, each convolved alone.
+        audio_conv_chunks = 30,
+        # The longest clip one pass hears, in seconds: its release names none,
+        # and of a longer one it writes a part and leaves out the rest.
+        largest = 30,
+        audio_channels = 480,
+        audio_bands = 16,
+        audio_width = 1280,
+        audio_heads = 20,
+        audio_inter = 5120,
+        audio_layers = 32,
+        audio_out = 2048,
+        audio_window = 104,
+        audio_eps = 1e-5,
+    ),
+}
+
+def config(size = "preview_2b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MOSS-Transcribe", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 40960)
+
+def model(size = "preview_2b", layers = None, kv_dtype = None, **overrides):
+    """MOSS-Transcribe of the size `size` names (`SIZES`); `layers` layers of
+    its Qwen3 deep where given (a miniature reading its checkpoint's first
+    layers); its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return moss_transcribe(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

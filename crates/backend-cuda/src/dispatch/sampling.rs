@@ -149,27 +149,9 @@ impl Run<'_> {
                         }
                     }
                 }
-                #[cfg(feature = "rocm")]
-                {
-                    crate::kernels_cuda::sampling::markov_walk(
-                        self.ctx(),
-                        self.tensor(*logits),
-                        self.tensor(*tokens),
-                        self.tensor(*positions),
-                        self.tensor(*ends),
-                        self.tensor(*embed),
-                        self.tensor(*head),
-                        *block,
-                        &mut self.tensor(*biased),
-                        &mut self.tensor(*picks),
-                    )
-                }
-                #[cfg(not(feature = "rocm"))]
-                {
-                    Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "sampling.markov_walk",
-                    })
-                }
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "sampling.markov_walk",
+                })
             }
             Sampling::SelectorWalk {
                 cand,

@@ -18,7 +18,6 @@ sdpa.decode.grouped_prefill_lse = true
 sdpa.decode.grouped_prefill_window = true
 sdpa.fa2_live = true
 sdpa.index_mma = true
-sdpa.index_radix = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
 elemwise.norm_emit = true
@@ -80,7 +79,6 @@ measured = [
   "kernel.gemv.splitk_max_n",
   "kernel.mla.path",
   "kernel.moe.affine_grouped",
-  "kernel.moe.affine_grouped_from",
   "kernel.moe.affine_wmma",
   "kernel.moe.mxfp4_grouped",
   "kernel.moe.mxfp4_grouped_reuse",
@@ -95,7 +93,6 @@ measured = [
   "kernel.sdpa.decode.grouped_prefill_from",
   "kernel.sdpa.pool_mma",
   "kernel.sdpa.index_mma",
-  "kernel.sdpa.index_radix",
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.selected_mma",
   "engine.copies",

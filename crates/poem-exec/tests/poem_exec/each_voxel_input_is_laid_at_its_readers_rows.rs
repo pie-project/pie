@@ -2,8 +2,11 @@
 //! class whose values grow far past its input carries few of its rows,
 //! whatever rows another class's input takes of the same ceiling.
 
+use crate::every_voxel_class_reads_what_its_program_states::{DECODE, asked, tile};
 use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
-use poem_exec::feeds::{ExactPast, Feeds, exact_past, reader_rows, serves_text, voxel_rows};
+use poem_exec::feeds::{
+    ExactPast, Feeds, exact_past, reader_rows, serves_text, tiles_past, voxel_rows,
+};
 
 /// VGGT's picture is 518 x 518 pixels of 3, its heads' features 37 x 37
 /// patches of 8,192: at the picture's rows the heads' input lies at the rows
@@ -49,13 +52,39 @@ fn a_ceiling_under_an_exact_count_is_named_with_both() {
     };
     assert_eq!(
         past(126_537),
-        Some(ExactPast {
+        [ExactPast {
+            class: 0,
             input: "pixels".to_string(),
             needs: 518 * 518,
             holds: 126_537,
-        })
+        }]
     );
-    assert_eq!(past(518 * 518), None);
+    assert_eq!(past(518 * 518), []);
+}
+
+/// Z-Image asked to decode a large picture in tiles of 1,024 pixels a side: a
+/// ceiling under one names it with both counts, one over it names none.
+#[test]
+fn a_ceiling_under_a_tile_is_named_with_both() {
+    let past = |ceiling: u32| {
+        let (weights, kv) = (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16);
+        let trace =
+            poem_compiler::catalog::trace_of("z_image", weights, kv, poem_ir::Platform::Vulkan);
+        let trace = asked(trace, DECODE, tile(128 * 128));
+        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(ceiling, 1));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .unwrap_or_else(|why| panic!("`z_image` compiles: {why}"));
+        assert_eq!(exact_past(&trace, &compiled), []);
+        tiles_past(&trace, &compiled)
+    };
+    let pixels = 1024 * 1024;
+    let short = past(pixels / 2);
+    let decode = |past: &ExactPast| {
+        (past.input == "latents")
+            && (past.needs, past.holds) == (u64::from(pixels) / 64, u64::from(pixels) / 128)
+    };
+    assert!(short.iter().any(decode), "{short:?}");
+    assert_eq!(past(pixels), []);
 }
 
 /// A text side is served from its tokens alone: CLIP's and OWLv2's are, and

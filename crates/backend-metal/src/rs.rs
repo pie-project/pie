@@ -50,10 +50,6 @@ pub enum Role {
     Mamba2Xb,
 }
 
-/// Whether a Mamba-2 layer's rows are buffered and replayed, as the chunk
-/// plan lays them.
-const RS_MAMBA2: bool = poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_mamba2;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Plane {
     pub cache: u32,
@@ -125,10 +121,9 @@ pub fn scratch_rows(own: u32, carried: u32) -> u32 {
 #[must_use]
 pub fn compact(trace: &Trace) -> bool {
     use poem_ir::Operands;
-    let buffered: std::collections::HashSet<u32> =
-        poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
-            .map(|conv| conv.y.0)
-            .collect();
+    let buffered: std::collections::HashSet<u32> = poem_compiler::rs::buffered_convs(trace)
+        .map(|conv| conv.y.0)
+        .collect();
     let mut reads = Vec::new();
     let mut any = false;
     let paged = trace.nodes.iter().all(|node| {
@@ -215,20 +210,6 @@ pub fn snapshots(trace: &Trace) -> u32 {
     } else {
         0
     }
-}
-
-/// Whether every state of `trace` is a convolution's over a clip's frames,
-/// the last ones before the next: a clip is read from its first frame to its
-/// last by one lane, and no other goes on from where it is.
-#[must_use]
-pub fn clip_states(trace: &Trace) -> bool {
-    use poem_ir::Operands;
-    let mut reads = Vec::new();
-    trace.nodes.iter().all(|node| {
-        reads.clear();
-        node.op.inputs(&mut reads);
-        matches!(node.op, Operation::Conv(_)) || !reads.iter().any(|id| reads_state(trace, id))
-    })
 }
 
 /// Whether `id` is a state row.
@@ -363,11 +344,11 @@ impl Layout {
 
         // The convs the rs buffer covers, by their output: the chunk plan's
         // rule (`poem_compiler::rs::buffered_convs`), not a mirror of it.
-        let deferred: std::collections::HashSet<u32> =
-            poem_compiler::rs::buffered_convs(trace, RS_MAMBA2)
-                .map(|conv| conv.y.0)
-                .collect();
-        for node in &trace.nodes {
+        let deferred: std::collections::HashSet<u32> = poem_compiler::rs::buffered_convs(trace)
+            .map(|conv| conv.y.0)
+            .collect();
+        let replayed = poem_compiler::rs::replayed(trace);
+        for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
                 Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. })
                     if deferred.contains(&y.0) =>
@@ -387,7 +368,7 @@ impl Layout {
                     householder,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     gates_cache.insert(gates.0, cache);
                     // A gated delta product (several updates a row) reads
@@ -396,7 +377,7 @@ impl Layout {
                     // as the chunk plan lays them
                     // (`poem_compiler::chunk::census::rs_rows`). Both arms
                     // of a layer read the planes by their own values.
-                    if *householder > 1 && deferred.contains(&qkv.0) {
+                    if *householder > 1 {
                         let n = *householder;
                         let gate_width = v_heads * (1 + n);
                         plane(
@@ -443,7 +424,7 @@ impl Layout {
                     state_dim,
                     state,
                     ..
-                }) if deferred.contains(&xbc.0) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     let xb = row_of(trace, *xbc)?.0 - groups * state_dim;
                     plane(&mut layout, cache, Role::Mamba2Dt, *dt, None)?;
@@ -464,7 +445,7 @@ impl Layout {
                     head_dim,
                     y,
                     ..
-                }) => {
+                }) if replayed.contains(&at) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, None)?;
@@ -513,12 +494,10 @@ impl Layout {
             let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
                 continue;
             };
-            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
-                what: format!(
-                    "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    m.gates.0
-                ),
-            })?;
+            // (gates no replayed scan reads are formed and never buffered)
+            let Some(&cache) = gates_cache.get(&m.gates.0) else {
+                continue;
+            };
             plane(&mut layout, cache, Role::Ba, m.ba, None)?;
             region(&mut layout, cache, "gates", m.gates)?;
         }

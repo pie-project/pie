@@ -26,12 +26,47 @@ impl Tensor {
 
     #[must_use]
     pub const fn arg(self) -> ArgValue {
-        ArgValue::Buffer(self.buf)
+        ArgValue::Buffer(self.bound(), Some(self.dtype))
     }
 
     #[must_use]
     pub const fn arg_mut(self) -> ArgValue {
-        ArgValue::BufferMut(self.buf)
+        ArgValue::BufferMut(self.bound(), Some(self.dtype))
+    }
+
+    /// The buffer a launch binds: none for a value of no width (a head
+    /// split's rotated half, where nothing is rotated), which has no byte.
+    const fn bound(self) -> u32 {
+        if self.width == 0 { ABSENT } else { self.buf }
+    }
+}
+
+/// A window's rows of a plane bound whole, as a kernel that steps to them
+/// takes them: the plane, its row count the window's, and the element of
+/// it they start at, which need start no word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub of: Tensor,
+    pub at: u32,
+}
+
+impl From<Tensor> for Placed {
+    fn from(of: Tensor) -> Placed {
+        Placed { of, at: 0 }
+    }
+}
+
+impl From<(Tensor, u32)> for Placed {
+    fn from((of, at): (Tensor, u32)) -> Placed {
+        Placed { of, at }
+    }
+}
+
+impl core::ops::Deref for Placed {
+    type Target = Tensor;
+
+    fn deref(&self) -> &Tensor {
+        &self.of
     }
 }
 
@@ -88,9 +123,9 @@ impl Segments {
     pub fn args(self, mutable: bool) -> [ArgValue; SEGMENTS] {
         self.bufs.map(|buf| {
             if mutable {
-                ArgValue::BufferMut(buf)
+                ArgValue::BufferMut(buf, None)
             } else {
-                ArgValue::Buffer(buf)
+                ArgValue::Buffer(buf, None)
             }
         })
     }
@@ -148,14 +183,15 @@ pub struct KvPool {
 /// `slot_stride` words into the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ring {
-    /// `6 + pieces` i32 a lane: its folded index (keys below it lie in the
+    /// `7 + pieces` i32 a lane: its folded index (keys below it lie in the
     /// ring), its buffer base (a page's first row: entry `i` of its table
     /// holds rows `[base + i * page, base + (i + 1) * page)`), its first row
     /// in the fire (keys from it on lie in the fire's own slots, the page
     /// table's after the lane's buffer slots of the rows below it), its
     /// folded index after the fire (the fold's), the buffered rows it does
-    /// not read and the first slot of its one run of those it reads (a
-    /// row's window counts along its lineage), then its record's units.
+    /// not read, the first slot of its one run of those it reads (a row's
+    /// window counts along its lineage) and its first row's place in its page
+    /// table, counted in rows, then its record's units.
     pub lanes: Tensor,
     pub rows: u32,
     /// The record's pieces the keys and the values lie in.

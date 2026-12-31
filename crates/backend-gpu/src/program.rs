@@ -372,6 +372,23 @@ pub trait Programs<B: Serve>: Default {
     /// The rows a lane of `instance` folds, where the instance states them.
     fn envelope_fold(&self, instance: InstanceId) -> Result<Option<u32>, Refusal>;
 
+    /// The values the device alone holds of the channels the host reads at a
+    /// fire of `instance` ([`read_at_fire`], and its tokens where `tokens`),
+    /// once every cell its program reads that a pass owes the host landed,
+    /// whichever instance's pass it is.
+    ///
+    /// # Errors
+    ///
+    /// A pass waited for faulted.
+    fn unread(
+        &self,
+        instance: InstanceId,
+        tokens: bool,
+    ) -> Result<Vec<crate::guest::defer::Unread<B>>, Refusal> {
+        let _ = (instance, tokens);
+        Ok(Vec::new())
+    }
+
     /// The class `instance` is bound in; `None` for one the plane holds no
     /// longer.
     fn geometry(&self, instance: InstanceId) -> Option<eta_ir::registry::GeometryClass>;
@@ -701,6 +718,7 @@ pub fn descriptor_ports(
                      value is the cell the guest's own pass takes, and no pass has put one"
                 )));
             }
+            crate::guest::defer::held_here(ring, instance, port)?;
             ring.front()
         };
         read = true;

@@ -8,6 +8,7 @@
 // convention): lse = m + log2(Σ 2^(s - m)), -inf for a row that saw no key.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::attn {
 
@@ -36,14 +37,13 @@ struct alignas(sizeof(T) * V) HeadRun {
 // output a row already has is scaled by Σ / (Σ + e^sink) = σ(ln Σ − sink).
 // A row that saw no key keeps its output.
 template <class T, class S, int V>
-__global__ void sink_rescale(T* __restrict__ o, const float* __restrict__ lse,
-                             const S* __restrict__ sinks, i32 N, i32 num_q_heads, i32 head_dim,
-                             const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void sink_rescale_rows(
+    Live live, T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks, i32 N,
+    i32 num_q_heads, i32 head_dim) {
     const int t = static_cast<int>(blockIdx.x);
     const int i = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
-    if (t >= N || i >= num_q_heads * head_dim / V || !window.live(t)) return;
-    const long long row = window.plane(t);
+    if (t >= N || i >= num_q_heads * head_dim / V || live.past<long long>(t)) return;
+    const long long row = t;
     const int h = V * i / head_dim;
 
     const float lse_val = lse[row * num_q_heads + h];
@@ -56,18 +56,26 @@ __global__ void sink_rescale(T* __restrict__ o, const float* __restrict__ lse,
     *out = x;
 }
 
+template <class T, class S, int V>
+__global__ void sink_rescale(
+        T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks, i32 N,
+        i32 num_q_heads, i32 head_dim, FireWindow win) {
+    windowed<&sink_rescale_rows<T, S, V>>(
+        win, by_rows(o, 1ull * num_q_heads * head_dim), by_rows(lse, num_q_heads), sinks, N,
+        num_q_heads, head_dim);
+}
+
 // `sink_rescale` read from `o` and landed in `y`, the Tier-1 `fused.sink`
 // (`attn.poem`): `y` is `o` where the arena lays the scaled rows in place,
 // a plane of its own where it does not. The same scale, rounded once.
 template <class T, class S, int V>
-__global__ void pie_sink_rescale(const T* __restrict__ o, const float* __restrict__ lse,
-                                 const S* __restrict__ sinks, T* __restrict__ y, i32 N,
-                                 i32 num_q_heads, i32 head_dim, const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void pie_sink_rescale_rows(
+    Live live, const T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks,
+    T* __restrict__ y, i32 N, i32 num_q_heads, i32 head_dim) {
     const int t = static_cast<int>(blockIdx.x);
     const int i = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
-    if (t >= N || i >= num_q_heads * head_dim / V || !window.live(t)) return;
-    const long long row = window.plane(t);
+    if (t >= N || i >= num_q_heads * head_dim / V || live.past<long long>(t)) return;
+    const long long row = t;
     const int h = V * i / head_dim;
 
     const float lse_val = lse[row * num_q_heads + h];
@@ -79,19 +87,27 @@ __global__ void pie_sink_rescale(const T* __restrict__ o, const float* __restric
     reinterpret_cast<HeadRun<T, V>*>(y + row * num_q_heads * head_dim)[i] = x;
 }
 
+template <class T, class S, int V>
+__global__ void pie_sink_rescale(
+        const T* __restrict__ o, const float* __restrict__ lse, const S* __restrict__ sinks,
+        T* __restrict__ y, i32 N, i32 num_q_heads, i32 head_dim, FireWindow win) {
+    windowed<&pie_sink_rescale_rows<T, S, V>>(
+        win, by_rows(o, 1ull * num_q_heads * head_dim), by_rows(lse, num_q_heads), sinks,
+        by_rows(y, 1ull * num_q_heads * head_dim), N, num_q_heads, head_dim);
+}
+
 // o = (o1·2^lse1 + o2·2^lse2) / (2^lse1 + 2^lse2), lse = log2 of the
 // denominator. A side whose lse is not finite saw no key and drops out; the
 // copy is skipped where the output already is that side.
 template <class T, int V>
-__global__ void merge_lse_combine(const T* __restrict__ o1, const float* __restrict__ lse1,
-                                  const T* __restrict__ o2, const float* __restrict__ lse2,
-                                  T* __restrict__ o_out, float* __restrict__ lse_out,
-                                  int num_heads, int head_dim, const u32* __restrict__ win) {
+__device__ __forceinline__ void merge_lse_combine_rows(
+    Live live, const T* __restrict__ o1, const float* __restrict__ lse1, const T* __restrict__ o2,
+    const float* __restrict__ lse2, T* __restrict__ o_out, float* __restrict__ lse_out,
+    int num_heads, int head_dim) {
     using R = HeadRun<T, V>;
-    const Window window{win};
     const int i = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
-    if (i >= num_heads * head_dim / V || !window.live(blockIdx.x)) return;
-    const long long n = window.plane(blockIdx.x);
+    if (i >= num_heads * head_dim / V || live.past<long long>(blockIdx.x)) return;
+    const long long n = blockIdx.x;
     const int h = V * i / head_dim;
     const long long cell = n * num_heads + h;
     const long long at = n * num_heads * head_dim / V + i;
@@ -122,6 +138,18 @@ __global__ void merge_lse_combine(const T* __restrict__ o1, const float* __restr
     for (int j = 0; j < V; ++j) y.v[j] = from_f32<T>((to_f32(x1.v[j]) * w1 + to_f32(x2.v[j]) * w2) * inv_total);
     reinterpret_cast<R*>(o_out)[at] = y;
     if (lse_out != nullptr && lead) lse_out[cell] = big + log2f(w1 + w2);
+}
+
+template <class T, int V>
+__global__ void merge_lse_combine(
+        const T* __restrict__ o1, const float* __restrict__ lse1, const T* __restrict__ o2,
+        const float* __restrict__ lse2, T* __restrict__ o_out, float* __restrict__ lse_out,
+        int num_heads, int head_dim, FireWindow win) {
+    windowed<&merge_lse_combine_rows<T, V>>(
+        win, by_rows(o1, 1ull * num_heads * head_dim), by_rows(lse1, num_heads),
+        by_rows(o2, 1ull * num_heads * head_dim), by_rows(lse2, num_heads),
+        by_rows(o_out, 1ull * num_heads * head_dim), by_rows(lse_out, num_heads), num_heads,
+        head_dim);
 }
 
 }  // namespace pie::attn

@@ -5,6 +5,7 @@
 use super::*;
 
 impl SchedulerHandle {
+    #[cfg(test)]
     pub(crate) fn device_domain(&self) -> ::engine::MemoryDomain {
         self.inner.device_domain
     }
@@ -194,15 +195,13 @@ impl SchedulerHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn submit_prebuilt_tracked_with_copy(
+    pub fn submit_prebuilt_tracked(
         &self,
         request: crate::engine::FireRequest,
         instance_id: ::engine::InstanceId,
         completion: WorkItemCompletion,
         process_id: ProcessId,
         pipeline_id: ProcessId,
-        prelaunch_copy: Option<::engine::KvCopy>,
-        prelaunch_state_copy: Option<StateCopy>,
         frame: Option<FrameStamp>,
         lora_program: bool,
         give_back: Option<std::sync::Arc<crate::scheduler::FireGiveBack>>,
@@ -213,8 +212,6 @@ impl SchedulerHandle {
             completion,
             Some(process_id),
             Some(pipeline_id),
-            prelaunch_copy,
-            prelaunch_state_copy,
             frame,
             lora_program,
         );
@@ -428,7 +425,7 @@ impl SchedulerHandle {
         Ok((registered, bound))
     }
 
-    pub(crate) fn copy_tracked(&self, plan: PreLaunchCopy) -> Result<ControlCompletion> {
+    pub(crate) fn copy_tracked(&self, plan: PoolCopy) -> Result<ControlCompletion> {
         let completion = ControlCompletion::new();
         self.send(SchedulerItem::CopyTracked {
             plan,

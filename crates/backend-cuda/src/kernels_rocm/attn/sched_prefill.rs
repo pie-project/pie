@@ -448,6 +448,13 @@ fn stage(
     Ok(staging.into_upload(laid.int_bytes))
 }
 
+/// The float workspace [`plan`] asks for `req`: what its schedule lays,
+/// its index tables counted and never written.
+pub fn float_bytes(op: &'static str, req: &Request<'_>, device: &Device) -> Result<usize, Error> {
+    let sched = schedule(op, req, device)?;
+    Ok(layout(op, req, &sched, usize::MAX, usize::MAX)?.float_bytes)
+}
+
 pub fn plan(
     op: &'static str,
     req: &Request<'_>,

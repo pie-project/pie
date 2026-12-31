@@ -1,0 +1,171 @@
+# The MOSS speech models that draw a frame's every book at once (the releases'
+# `MossTTSDelayModel`): `model(size)` is the model of the size `size` names
+# (`SIZES`). A Qwen3 body whose row is a token of text beside a frame's codes,
+# each book a row behind the one before it, a head for the text and one a
+# book, and the MOSS audio tokenizer, a reading a stage.
+
+load("./lib/moss_codec.poem", "CLIP_PART", "moss_codec")
+load(
+    "./lib/moss_tts.poem",
+    "AUDIO_END",
+    "AUDIO_START",
+    "FIELDS",
+    "HEARD",
+    "IM_END",
+    "LAST",
+    "SAID",
+    "SLOT_TOKENIZER",
+    "SPOKEN",
+    "codec_of",
+    "framed_rows",
+    "readings",
+    "run_codec",
+    "speech_meta",
+    "user_turn",
+)
+load("./lib/qwen3.poem", "qwen3_stack")
+load("./lib/sizes.poem", "sized")
+
+def moss_tts(c):
+    """The model of dimensions `c`."""
+    k = c.codec
+    stride = k.book_size + 1
+    s = struct(
+        tokenizer = SLOT_TOKENIZER,
+        embed = embed(c.vocab, c.hidden),
+        # A book's codes, then its row of no frame.
+        codes = embed(k.books * stride, c.hidden),
+        body = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps),
+        head = linear(c.hidden, c.vocab),
+        code_heads = linear(c.hidden, k.books * stride),
+        codec = moss_codec(k),
+    )
+
+    def forward(s, inputs):
+        switch("reading", readings(s, k, ["lm"]))
+        on = lambda name: inputs.on(fact.switch("reading", name))
+        arm = on("lm")
+        y = s.body(arm, framed_rows(arm, s.embed, s.codes, k.books)).read()
+        output("logits", ops.linear.lm_head(y, s.head))
+        output("code_logits", ops.linear.lm_head(y, s.code_heads))
+        run_codec(s, k, on)
+
+    told = {"cleans": c.cleans}
+    if c.frames != None:
+        told["frames"] = c.frames
+    if c.hears:
+        told["clip"] = {
+            "prompt": [["[S{}]:\n"], AUDIO_START, ["{codes}"], AUDIO_END],
+            "token": HEARD,
+            "level": {"dbfs": -20.0, "gain_db": 3.0},
+        }
+        if c.several != None:
+            told["clip"]["several"] = c.several
+    meta = speech_meta(
+        c,
+        reading = "lm",
+        stride = stride,
+        token = SAID,
+        prompt = c.prompt,
+        unheard = "None",
+        goes_on = c.hears,
+        way = {"delayed": {
+            "start": AUDIO_START,
+            "more": SAID,
+            "last": LAST,
+            "stop": IM_END,
+            "never": [151643, SAID, LAST, AUDIO_END],
+            "sampling": c.text_sampling,
+        }},
+        **told,
+    )
+    return program(s, forward, parts = CLIP_PART, meta = meta)
+
+def _body(layers, hidden, q_heads, inter, books, **fields):
+    return struct(
+        **(dict(
+            layers = layers,
+            vocab = 155648,
+            hidden = hidden,
+            q_heads = q_heads,
+            kv_heads = 8,
+            head_dim = 128,
+            inter = inter,
+            theta = 1000000.0,
+            eps = 1e-6,
+            codec = codec_of("v1", books),
+            hears = True,
+            # Whether its release cleans a text before it is spoken.
+            cleans = False,
+            # The voices it speaks in at once, where several.
+            several = None,
+            # The length told where a request wishes none.
+            frames = None,
+            max_frames = 4096,
+            text_sampling = {"temperature": 1.5, "top_k": 50, "top_p": 1.0},
+        ) | fields)
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions; its draws
+# are its `generate`'s own.
+SIZES = {
+    # MOSS-TTS and MOSS-TTS-v1.5, of one shape: the later one's text rules.
+    "8b": _body(
+        36,
+        4096,
+        32,
+        12288,
+        32,
+        prompt = user_turn(SPOKEN),
+        cleans = True,
+        sampling = {"temperature": 1.7, "top_k": 25, "top_p": 0.8, "repetition_penalty": 1.0},
+    ),
+    # MOSS-TTSD-v1.0: dialogue, a line led by its speaker's tag (`[S1]`).
+    "dialogue_8b": _body(
+        36,
+        4096,
+        32,
+        12288,
+        16,
+        prompt = user_turn(SPOKEN | {"Tokens": "None"}, fields = FIELDS + ["Scene"]),
+        several = {"most": 5, "tag": "[S{}] ", "missing": "[S{}]: None", "between": "\n"},
+        sampling = {"temperature": 1.1, "top_k": 50, "top_p": 0.9, "repetition_penalty": 1.1},
+        text_sampling = {"temperature": 1.1, "top_k": 50, "top_p": 0.9},
+    ),
+    # MOSS-SoundEffect: the text is what is heard, ten seconds of it where
+    # a request wishes no other length.
+    "sound_8b": _body(
+        36,
+        4096,
+        32,
+        12288,
+        16,
+        prompt = user_turn({"Ambient Sound": "{text}", "Tokens": "{frames}"}),
+        frames = 125,
+        hears = False,
+        sampling = {"temperature": 1.5, "top_k": 50, "top_p": 0.6, "repetition_penalty": 1.2},
+        text_sampling = {"temperature": 1.5, "top_k": 50, "top_p": 0.6},
+    ),
+    # MOSS-VoiceGenerator: a voice as the instructions describe it.
+    "voice_1p7b": _body(
+        28,
+        2048,
+        16,
+        6144,
+        16,
+        prompt = user_turn(SPOKEN),
+        hears = False,
+        sampling = {"temperature": 1.5, "top_k": 50, "top_p": 0.6, "repetition_penalty": 1.1},
+    ),
+}
+
+def config(size = "8b", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MOSS-TTS", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "8b", layers = None, **overrides):
+    """The model of the size `size` names (`SIZES`), its body `layers` deep
+    where given (a miniature reading its checkpoint's first layers)."""
+    return moss_tts(config(size = size, layers = layers, **overrides))

@@ -2,31 +2,24 @@
 #include "elemwise/hc.cuh"
 #include "elemwise/row.cuh"
 #include "linear/act_quant.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
 template <class T, int BLOCK = 256>
-__global__ void hc_gates(
-    const float* __restrict__ mixes,
-    const float* __restrict__ scale,
-    const float* __restrict__ base,
-    const T* __restrict__ residual,
-    float* __restrict__ post_mix,
-    float* __restrict__ comb_mix,
-    T* __restrict__ layer_input,
-    int M,
-    int H,
-    float hc_eps,
-    float hc_post_alpha,
-    int sinkhorn_iters,
-    bool combined,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_gates_rows(Live live, const float* __restrict__ mixes,
+                                              const float* __restrict__ scale,
+                                              const float* __restrict__ base,
+                                              const T* __restrict__ residual,
+                                              float* __restrict__ post_mix,
+                                              float* __restrict__ comb_mix,
+                                              T* __restrict__ layer_input, int M, int H,
+                                              float hc_eps, float hc_post_alpha, int sinkhorn_iters,
+                                              bool combined)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
 
@@ -34,32 +27,30 @@ __global__ void hc_gates(
     // logits alone, the post gate carries the eps the pre gate does, and the
     // combine is the identity.
     const int mix_hc = combined ? M * 2 + M * M : M * 2;
-    const float* row = mixes + static_cast<long long>(plane_row) * mix_hc;
+    const float* row = mixes + static_cast<long long>(n) * mix_hc;
 
     __shared__ float pre[MAX_HC_MULT];
     __shared__ float post[MAX_HC_MULT];
     __shared__ float comb[MAX_HC_MULT * MAX_HC_MULT];
 
     if (tid < M) {
-
         const float logit = row[tid] * scale[0] + base[tid];
         pre[tid] = 1.f / (1.f + expf(-logit)) + hc_eps;
     }
     if (tid < M) {
-
         const float logit = row[M + tid] * scale[1] + base[M + tid];
         post[tid] = 1.f / (1.f + expf(-logit)) * hc_post_alpha + (combined ? 0.f : hc_eps);
-        post_mix[static_cast<long long>(plane_row) * M + tid] = post[tid];
+        post_mix[static_cast<long long>(n) * M + tid] = post[tid];
     }
     __syncthreads();
 
     if (!combined) {
         if (tid < M * M) {
-            comb_mix[static_cast<long long>(plane_row) * M * M + tid] =
+            comb_mix[static_cast<long long>(n) * M * M + tid] =
                 (tid / M == tid % M) ? 1.f : 0.f;
         }
-        const T* res_n = residual + static_cast<long long>(plane_row) * M * H;
-        T* out = layer_input + static_cast<long long>(plane_row) * H;
+        const T* res_n = residual + static_cast<long long>(n) * M * H;
+        T* out = layer_input + static_cast<long long>(n) * H;
         for (int h = tid; h < H; h += blockDim.x) {
             float acc = 0.f;
             for (int i = 0; i < M; ++i) {
@@ -100,7 +91,6 @@ __global__ void hc_gates(
     __syncthreads();
 
     for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
-
         if (tid < M) {
             float row_sum = 0.f;
             for (int j = 0; j < M; ++j) row_sum += comb[tid * M + j];
@@ -121,12 +111,12 @@ __global__ void hc_gates(
     }
 
     if (tid < M * M) {
-        comb_mix[static_cast<long long>(plane_row) * M * M + tid] = comb[tid];
+        comb_mix[static_cast<long long>(n) * M * M + tid] = comb[tid];
     }
     __syncthreads();
 
-    const T* res_n = residual + static_cast<long long>(plane_row) * M * H;
-    T* out = layer_input + static_cast<long long>(plane_row) * H;
+    const T* res_n = residual + static_cast<long long>(n) * M * H;
+    T* out = layer_input + static_cast<long long>(n) * H;
 
     for (int h = tid; h < H; h += blockDim.x) {
         float acc = 0.f;
@@ -135,6 +125,21 @@ __global__ void hc_gates(
         }
         out[h] = Elem<T>::from_f32(acc);
     }
+}
+
+template <class T, int BLOCK = 256>
+__global__ void hc_gates(const float* __restrict__ mixes, const float* __restrict__ scale,
+                         const float* __restrict__ base, const T* __restrict__ residual,
+                         float* __restrict__ post_mix, float* __restrict__ comb_mix,
+                         T* __restrict__ layer_input, int M, int H, float hc_eps,
+                         float hc_post_alpha, int sinkhorn_iters, bool combined, FireWindow win)
+{
+    windowed<&hc_gates_rows<T, BLOCK>>(win, by_rows(mixes, combined ? M * (M + 2) : 2 * M), scale,
+                                       base,
+                                       by_rows(residual, M * H),
+                                       by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                       by_rows(layer_input, H), M, H, hc_eps, hc_post_alpha,
+                                       sinkhorn_iters, combined);
 }
 
 // The pre-mixed row eight columns a thread, 16 bytes at a time: runs
@@ -165,27 +170,21 @@ __device__ __forceinline__ void hc_premix8(const uint4* __restrict__ r4, uint4* 
 // row's `H` over `gridDim.y` blocks; block `y == 0` lands the post and
 // combine mixes.
 template <class T, int BLOCK = 256>
-__global__ void __launch_bounds__(BLOCK) hc_gates_warp(
-    const float* __restrict__ mixes,
-    const float* __restrict__ scale,
-    const float* __restrict__ base,
-    const T* __restrict__ residual,
-    float* __restrict__ post_mix,
-    float* __restrict__ comb_mix,
-    T* __restrict__ layer_input,
-    int M,
-    int H,
-    float hc_eps,
-    float hc_post_alpha,
-    int sinkhorn_iters,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_gates_warp_rows(Live live, const float* __restrict__ mixes,
+                                                   const float* __restrict__ scale,
+                                                   const float* __restrict__ base,
+                                                   const T* __restrict__ residual,
+                                                   float* __restrict__ post_mix,
+                                                   float* __restrict__ comb_mix,
+                                                   T* __restrict__ layer_input, int M, int H,
+                                                   float hc_eps, float hc_post_alpha,
+                                                   int sinkhorn_iters)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const int tid = threadIdx.x;
     const int mix_hc = M * 2 + M * M;
-    const float* row = mixes + static_cast<long long>(plane_row) * mix_hc;
+    const float* row = mixes + static_cast<long long>(n) * mix_hc;
     const bool lands = blockIdx.y == 0;
 
     __shared__ float pre[MAX_HC_MULT];
@@ -195,7 +194,7 @@ __global__ void __launch_bounds__(BLOCK) hc_gates_warp(
             pre[tid] = 1.f / (1.f + expf(-logit)) + hc_eps;
             const float pl = row[M + tid] * scale[1] + base[M + tid];
             if (lands)
-                post_mix[static_cast<long long>(plane_row) * M + tid] =
+                post_mix[static_cast<long long>(n) * M + tid] =
                     1.f / (1.f + expf(-pl)) * hc_post_alpha;
         }
         // The combine: lane `i * M + j` holds entry (i, j).
@@ -203,12 +202,12 @@ __global__ void __launch_bounds__(BLOCK) hc_gates_warp(
         float c = tid < MM ? row[2 * M + tid] * scale[2] + base[2 * M + tid] : 0.f;
         c = hc_sinkhorn(c, tid, M, hc_eps, sinkhorn_iters);
         if (lands && tid < MM)
-            comb_mix[static_cast<long long>(plane_row) * MM + tid] = c;
+            comb_mix[static_cast<long long>(n) * MM + tid] = c;
     }
     __syncthreads();
 
-    const T* res_n = residual + static_cast<long long>(plane_row) * M * H;
-    T* out = layer_input + static_cast<long long>(plane_row) * H;
+    const T* res_n = residual + static_cast<long long>(n) * M * H;
+    T* out = layer_input + static_cast<long long>(n) * H;
     const int per = (H + gridDim.y - 1) / gridDim.y;
     const int h0 = blockIdx.y * per;
     const int h1 = min(h0 + per, H);
@@ -219,43 +218,51 @@ __global__ void __launch_bounds__(BLOCK) hc_gates_warp(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void __launch_bounds__(BLOCK) hc_gates_warp(const float* __restrict__ mixes, const float* __restrict__ scale,
+                              const float* __restrict__ base, const T* __restrict__ residual,
+                              float* __restrict__ post_mix, float* __restrict__ comb_mix,
+                              T* __restrict__ layer_input, int M, int H, float hc_eps,
+                              float hc_post_alpha, int sinkhorn_iters, FireWindow win)
+{
+    windowed<&hc_gates_warp_rows<T, BLOCK>>(win, by_rows(mixes, M * (M + 2)), scale, base,
+                                            by_rows(residual, M * H),
+                                            by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                            by_rows(layer_input, H), M, H, hc_eps, hc_post_alpha,
+                                            sinkhorn_iters);
+}
+
 // `hc_gates_warp` with its halves on blocks of their own: blocks
 // `y < gridDim.y - 1` land the pre-mix eight columns a thread, the last
 // walks the Sinkhorn. Every value is `hc_gates_warp`'s.
 template <class T, int BLOCK = 256>
-__global__ void __launch_bounds__(BLOCK) hc_gates_split(
-    const float* __restrict__ mixes,
-    const float* __restrict__ scale,
-    const float* __restrict__ base,
-    const T* __restrict__ residual,
-    float* __restrict__ post_mix,
-    float* __restrict__ comb_mix,
-    T* __restrict__ layer_input,
-    int M,
-    int H,
-    float hc_eps,
-    float hc_post_alpha,
-    int sinkhorn_iters,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_gates_split_rows(Live live, const float* __restrict__ mixes,
+                                                    const float* __restrict__ scale,
+                                                    const float* __restrict__ base,
+                                                    const T* __restrict__ residual,
+                                                    float* __restrict__ post_mix,
+                                                    float* __restrict__ comb_mix,
+                                                    T* __restrict__ layer_input, int M, int H,
+                                                    float hc_eps, float hc_post_alpha,
+                                                    int sinkhorn_iters)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const int tid = threadIdx.x;
     const int mix_hc = M * 2 + M * M;
-    const float* row = mixes + static_cast<long long>(plane_row) * mix_hc;
+    const float* row = mixes + static_cast<long long>(n) * mix_hc;
 
     if (blockIdx.y == gridDim.y - 1) {
         if (tid >= 32) return;
         if (tid < M) {
             const float pl = row[M + tid] * scale[1] + base[M + tid];
-            post_mix[static_cast<long long>(plane_row) * M + tid] =
+            post_mix[static_cast<long long>(n) * M + tid] =
                 1.f / (1.f + expf(-pl)) * hc_post_alpha;
         }
         const int MM = M * M;
         float c = tid < MM ? row[2 * M + tid] * scale[2] + base[2 * M + tid] : 0.f;
         c = hc_sinkhorn(c, tid, M, hc_eps, sinkhorn_iters);
-        if (tid < MM) comb_mix[static_cast<long long>(plane_row) * MM + tid] = c;
+        if (tid < MM) comb_mix[static_cast<long long>(n) * MM + tid] = c;
         return;
     }
 
@@ -265,8 +272,8 @@ __global__ void __launch_bounds__(BLOCK) hc_gates_split(
         pre[tid] = 1.f / (1.f + expf(-logit)) + hc_eps;
     }
     __syncthreads();
-    const T* res_n = residual + static_cast<long long>(plane_row) * M * H;
-    T* out = layer_input + static_cast<long long>(plane_row) * H;
+    const T* res_n = residual + static_cast<long long>(n) * M * H;
+    T* out = layer_input + static_cast<long long>(n) * H;
     const int runs = H / 8;
     const int spread = gridDim.y - 1;
     const int per = (runs + spread - 1) / spread;
@@ -275,6 +282,20 @@ __global__ void __launch_bounds__(BLOCK) hc_gates_split(
     const uint4* r4 = reinterpret_cast<const uint4*>(res_n);
     uint4* o4 = reinterpret_cast<uint4*>(out);
     hc_premix8<T, BLOCK>(r4, o4, pre, M, runs, v0 + tid, v1);
+}
+
+template <class T, int BLOCK = 256>
+__global__ void __launch_bounds__(BLOCK) hc_gates_split(const float* __restrict__ mixes, const float* __restrict__ scale,
+                               const float* __restrict__ base, const T* __restrict__ residual,
+                               float* __restrict__ post_mix, float* __restrict__ comb_mix,
+                               T* __restrict__ layer_input, int M, int H, float hc_eps,
+                               float hc_post_alpha, int sinkhorn_iters, FireWindow win)
+{
+    windowed<&hc_gates_split_rows<T, BLOCK>>(win, by_rows(mixes, M * (M + 2)), scale, base,
+                                             by_rows(residual, M * H),
+                                             by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                             by_rows(layer_input, H), M, H, hc_eps, hc_post_alpha,
+                                             sinkhorn_iters);
 }
 
 // The combined gates and the RMS norm over the pre-mixed row in one launch:
@@ -471,16 +492,10 @@ __global__ void __launch_bounds__(THREADS) hc_gates_norm(
 }
 
 template <class T>
-__global__ void hc_fold(
-    const T* __restrict__ x,
-    const T* residual,
-    const float* __restrict__ post_mix,
-    const float* __restrict__ comb_mix,
-    T* out,
-    int N,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_fold_rows(Live live, const T* __restrict__ x, const T* residual,
+                                             const float* __restrict__ post_mix,
+                                             const float* __restrict__ comb_mix, T* out, int N,
+                                             int M, int H)
 {
     if (M > MAX_HC_MULT) return;
     const long long idx =
@@ -490,21 +505,19 @@ __global__ void hc_fold(
     const int h = static_cast<int>(idx % H);
     const int n = static_cast<int>(idx / H);
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past<int>(n)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const float* comb_n = comb_mix + static_cast<long long>(row) * M * M;
-    const float* post_n = post_mix + static_cast<long long>(row) * M;
-    const float x_h = Elem<T>::to_f32(x[static_cast<long long>(row) * H + h]);
-    const T* res_n = residual + static_cast<long long>(row) * M * H;
+    const float* comb_n = comb_mix + static_cast<long long>(n) * M * M;
+    const float* post_n = post_mix + static_cast<long long>(n) * M;
+    const float x_h = Elem<T>::to_f32(x[static_cast<long long>(n) * H + h]);
+    const T* res_n = residual + static_cast<long long>(n) * M * H;
 
     float r[MAX_HC_MULT];
     for (int i = 0; i < M; ++i) {
         r[i] = Elem<T>::to_f32(res_n[static_cast<long long>(i) * H + h]);
     }
 
-    T* out_n = out + static_cast<long long>(row) * M * H;
+    T* out_n = out + static_cast<long long>(n) * M * H;
 
     for (int j = 0; j < M; ++j) {
         float acc = post_n[j] * x_h;
@@ -513,6 +526,17 @@ __global__ void hc_fold(
         }
         out_n[static_cast<long long>(j) * H + h] = Elem<T>::from_f32(acc);
     }
+}
+
+template <class T>
+__global__ void hc_fold(const T* __restrict__ x, const T* residual,
+                        const float* __restrict__ post_mix, const float* __restrict__ comb_mix,
+                        T* out, int N, int M, int H, FireWindow win)
+{
+    windowed<&hc_fold_rows<T>>(win, by_rows(x, H),
+                               by_rows(residual, M * H),
+                               by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                               by_rows(out, M * H), N, M, H);
 }
 
 // One 16-byte run of `hc_fold_vec8`: every load (the streams, the post and
@@ -567,16 +591,11 @@ __device__ __forceinline__ void hc_fold_run(
 // `hc_fold` eight columns a thread, 16 bytes at a time: the same sums in
 // the same order, the row's gate matrices read once a thread.
 template <class T>
-__global__ void __launch_bounds__(256) hc_fold_vec8(
-    const T* __restrict__ x,
-    const T* residual,
-    const float* __restrict__ post_mix,
-    const float* __restrict__ comb_mix,
-    T* out,
-    int N,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_fold_vec8_rows(Live live, const T* __restrict__ x,
+                                                  const T* residual,
+                                                  const float* __restrict__ post_mix,
+                                                  const float* __restrict__ comb_mix, T* out, int N,
+                                                  int M, int H)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
@@ -590,15 +609,14 @@ __global__ void __launch_bounds__(256) hc_fold_vec8(
     if (idx >= static_cast<unsigned>(N) * runs) return;
     const int v = static_cast<int>(idx % runs);
     const int n = static_cast<int>(idx / runs);
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
-    const float* comb_n = comb_mix + static_cast<long long>(row) * M * M;
-    const float* post_n = post_mix + static_cast<long long>(row) * M;
-    const uint4 xw = reinterpret_cast<const uint4*>(x + static_cast<long long>(row) * H)[v];
+    const float* comb_n = comb_mix + static_cast<long long>(n) * M * M;
+    const float* post_n = post_mix + static_cast<long long>(n) * M;
+    const uint4 xw = reinterpret_cast<const uint4*>(x + static_cast<long long>(n) * H)[v];
     const T* x8 = reinterpret_cast<const T*>(&xw);
-    const uint4* res_n = reinterpret_cast<const uint4*>(residual + static_cast<long long>(row) * M * H);
-    uint4* out_n = reinterpret_cast<uint4*>(out + static_cast<long long>(row) * M * H);
+    const uint4* res_n = reinterpret_cast<const uint4*>(residual + static_cast<long long>(n) * M * H);
+    uint4* out_n = reinterpret_cast<uint4*>(out + static_cast<long long>(n) * M * H);
 
     if (M == 4) {
         hc_fold_run<T, 4>(x8, res_n, post_n, comb_n, out_n, runs, v);
@@ -607,34 +625,40 @@ __global__ void __launch_bounds__(256) hc_fold_vec8(
     }
 }
 
+template <class T>
+__global__ void __launch_bounds__(256) hc_fold_vec8(const T* __restrict__ x, const T* residual,
+                             const float* __restrict__ post_mix, const float* __restrict__ comb_mix,
+                             T* out, int N, int M, int H, FireWindow win)
+{
+    windowed<&hc_fold_vec8_rows<T>>(win, by_rows(x, H),
+                                    by_rows(residual, M * H),
+                                    by_rows(post_mix, M), by_rows(comb_mix, M * M),
+                                    by_rows(out, M * H), N, M, H);
+}
+
 template <class T, int BLOCK = 256>
-__global__ void hc_head_postprocess(
-    const float* __restrict__ mixes,
-    const float* __restrict__ scale,
-    const float* __restrict__ base,
-    const T* __restrict__ residual,
-    T* __restrict__ out,
-    int M,
-    int H,
-    float hc_eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_head_postprocess_rows(Live live, const float* __restrict__ mixes,
+                                                         const float* __restrict__ scale,
+                                                         const float* __restrict__ base,
+                                                         const T* __restrict__ residual,
+                                                         T* __restrict__ out, int M, int H,
+                                                         float hc_eps)
 {
     const int block_row = blockIdx.x;
 
-    if (win != nullptr && block_row >= static_cast<int>(win[0])) return;
-    const int n = win != nullptr ? block_row + static_cast<int>(win[1]) : block_row;
+    if (live.past<int>(block_row)) return;
     const int tid = threadIdx.x;
 
     __shared__ float gates[MAX_HC_MULT];
 
     if (tid < M) {
-        const float logit = mixes[static_cast<long long>(n) * M + tid] * scale[0] + base[tid];
+        const float logit = mixes[static_cast<long long>(block_row) * M + tid] * scale[0] + base[tid];
         gates[tid] = 1.f / (1.f + expf(-logit)) + hc_eps;
     }
     __syncthreads();
 
-    const T* res_n = residual + static_cast<long long>(n) * M * H;
-    T* out_n = out + static_cast<long long>(n) * H;
+    const T* res_n = residual + static_cast<long long>(block_row) * M * H;
+    T* out_n = out + static_cast<long long>(block_row) * H;
 
     for (int h = tid; h < H; h += blockDim.x) {
         float acc = 0.f;
@@ -645,14 +669,20 @@ __global__ void hc_head_postprocess(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void hc_head_postprocess(const float* __restrict__ mixes,
+                                    const float* __restrict__ scale, const float* __restrict__ base,
+                                    const T* __restrict__ residual, T* __restrict__ out, int M,
+                                    int H, float hc_eps, FireWindow win)
+{
+    windowed<&hc_head_postprocess_rows<T, BLOCK>>(win, by_rows(mixes, M), scale, base,
+                                                  by_rows(residual, M * H),
+                                                  by_rows(out, H), M, H, hc_eps);
+}
+
 template <class T>
-__global__ void hc_expand(
-    const T* __restrict__ input,
-    T* __restrict__ output,
-    int N,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_expand_rows(Live live, const T* __restrict__ input,
+                                               T* __restrict__ output, int N, int M, int H)
 {
     const long long idx =
         static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -660,33 +690,33 @@ __global__ void hc_expand(
     const int n = static_cast<int>(idx / H);
     const int h = static_cast<int>(idx % H);
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past<int>(n)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const T val = input[static_cast<long long>(row) * H + h];
+    const T val = input[static_cast<long long>(n) * H + h];
     for (int m = 0; m < M; ++m) {
-        output[static_cast<long long>(row) * M * H + m * H + h] = val;
+        output[static_cast<long long>(n) * M * H + m * H + h] = val;
     }
 }
 
+template <class T>
+__global__ void hc_expand(const T* __restrict__ input, T* __restrict__ output, int N, int M, int H,
+                          FireWindow win)
+{
+    windowed<&hc_expand_rows<T>>(win, by_rows(input, H),
+                                 by_rows(output, M * H), N, M, H);
+}
+
 template <class T, int BLOCK = 256>
-__global__ void hc_rmsnorm_f32(
-    const T* __restrict__ input,
-    float* __restrict__ output,
-    int dim,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_rmsnorm_f32_rows(Live live, const T* __restrict__ input,
+                                                    float* __restrict__ output, int dim, float eps)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
-    const T* row = input + static_cast<long long>(plane_row) * dim;
-    float* out = output + static_cast<long long>(plane_row) * dim;
+    const T* row = input + static_cast<long long>(n) * dim;
+    float* out = output + static_cast<long long>(n) * dim;
 
     float local_sum = 0.f;
     for (int d = tid; d < dim; d += blockDim.x) {
@@ -715,24 +745,28 @@ __global__ void hc_rmsnorm_f32(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void hc_rmsnorm_f32(const T* __restrict__ input, float* __restrict__ output, int dim,
+                               float eps, FireWindow win)
+{
+    windowed<&hc_rmsnorm_f32_rows<T, BLOCK>>(win, by_rows(input, dim), by_rows(output, dim), dim,
+                                             eps);
+}
+
 // `hc_rmsnorm_f32` eight elements a thread (one 16-byte load, two 16-byte
 // stores), a 1024-thread block a row: a 16384-wide stream row is two loads a
 // thread rather than 64 serial ones. `dim` a whole number of eight.
 template <class T, int BLOCK>
-__global__ void __launch_bounds__(BLOCK) hc_rmsnorm_f32_vec8(
-    const T* __restrict__ input,
-    float* __restrict__ output,
-    int dim,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_rmsnorm_f32_vec8_rows(Live live, const T* __restrict__ input,
+                                                         float* __restrict__ output, int dim,
+                                                         float eps)
 {
     static_assert(sizeof(T) == 2, "eight elements are one 16-byte load");
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const int tid = threadIdx.x;
-    const uint4* row = reinterpret_cast<const uint4*>(input + static_cast<long long>(plane_row) * dim);
-    float4* out = reinterpret_cast<float4*>(output + static_cast<long long>(plane_row) * dim);
+    const uint4* row = reinterpret_cast<const uint4*>(input + static_cast<long long>(n) * dim);
+    float4* out = reinterpret_cast<float4*>(output + static_cast<long long>(n) * dim);
     const int vecs = dim / 8;
 
     float local_sum = 0.f;
@@ -769,26 +803,28 @@ __global__ void __launch_bounds__(BLOCK) hc_rmsnorm_f32_vec8(
     }
 }
 
+template <class T, int BLOCK>
+__global__ void __launch_bounds__(BLOCK) hc_rmsnorm_f32_vec8(const T* __restrict__ input, float* __restrict__ output,
+                                    int dim, float eps, FireWindow win)
+{
+    windowed<&hc_rmsnorm_f32_vec8_rows<T, BLOCK>>(win, by_rows(input, dim), by_rows(output, dim),
+                                                  dim, eps);
+}
+
 template <class T, int BLOCK = 256>
-__global__ void hc_mix(
-    const T* __restrict__ gates,
-    const T* __restrict__ normed,
-    T* __restrict__ y,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_mix_rows(Live live, const T* __restrict__ gates,
+                                            const T* __restrict__ normed, T* __restrict__ y, int M,
+                                            int H)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
 
-    const T* gr = gates + static_cast<long long>(row) * M * H;
-    const T* nr = normed + static_cast<long long>(row) * M * H;
-    T* yr = y + static_cast<long long>(row) * H;
+    const T* gr = gates + static_cast<long long>(n) * M * H;
+    const T* nr = normed + static_cast<long long>(n) * M * H;
+    T* yr = y + static_cast<long long>(n) * H;
 
     for (int h = tid; h < H; h += BLOCK) {
         float acc = 0.f;
@@ -801,29 +837,32 @@ __global__ void hc_mix(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void hc_mix(const T* __restrict__ gates, const T* __restrict__ normed, T* __restrict__ y,
+                       int M, int H, FireWindow win)
+{
+    windowed<&hc_mix_rows<T, BLOCK>>(win, by_rows(gates, M * H),
+                                     by_rows(normed, M * H),
+                                     by_rows(y, H), M, H);
+}
+
 // `hc_mix` eight columns a thread, read and written 16 bytes at a time: the
 // same sums, element for element. A row's columns spread over `gridDim.y`
 // blocks, so a narrow fire still fills the SMs.
 template <class T, int BLOCK = 256>
-__global__ void hc_mix_vec8(
-    const T* __restrict__ gates,
-    const T* __restrict__ normed,
-    T* __restrict__ y,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_mix_vec8_rows(Live live, const T* __restrict__ gates,
+                                                 const T* __restrict__ normed, T* __restrict__ y,
+                                                 int M, int H)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
 
-    const T* gr = gates + static_cast<long long>(row) * M * H;
-    const T* nr = normed + static_cast<long long>(row) * M * H;
-    T* yr = y + static_cast<long long>(row) * H;
+    const T* gr = gates + static_cast<long long>(n) * M * H;
+    const T* nr = normed + static_cast<long long>(n) * M * H;
+    T* yr = y + static_cast<long long>(n) * H;
 
     for (int h0 = (blockIdx.y * BLOCK + tid) * 8; h0 < H; h0 += gridDim.y * BLOCK * 8) {
         float acc[8];
@@ -850,25 +889,29 @@ __global__ void hc_mix_vec8(
 }
 
 template <class T, int BLOCK = 256>
-__global__ void hc_inject(
-    const T* __restrict__ o,
-    const T* __restrict__ gates,
-    T* __restrict__ hyper,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__global__ void hc_mix_vec8(const T* __restrict__ gates, const T* __restrict__ normed,
+                            T* __restrict__ y, int M, int H, FireWindow win)
+{
+    windowed<&hc_mix_vec8_rows<T, BLOCK>>(win,
+                                          by_rows(gates, M * H),
+                                          by_rows(normed, M * H),
+                                          by_rows(y, H), M, H);
+}
+
+template <class T, int BLOCK = 256>
+__device__ __forceinline__ void hc_inject_rows(Live live, const T* __restrict__ o,
+                                               const T* __restrict__ gates, T* __restrict__ hyper,
+                                               int M, int H)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
 
-    const T* orow = o + static_cast<long long>(row) * H;
-    const T* gr = gates + static_cast<long long>(row) * M;
-    T* hr = hyper + static_cast<long long>(row) * M * H;
+    const T* orow = o + static_cast<long long>(n) * H;
+    const T* gr = gates + static_cast<long long>(n) * M;
+    T* hr = hyper + static_cast<long long>(n) * M * H;
 
     __shared__ float g[MAX_HC_MULT];
     if (tid < M) {
@@ -886,28 +929,31 @@ __global__ void hc_inject(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void hc_inject(const T* __restrict__ o, const T* __restrict__ gates,
+                          T* __restrict__ hyper, int M, int H, FireWindow win)
+{
+    windowed<&hc_inject_rows<T, BLOCK>>(win, by_rows(o, H), by_rows(gates, M),
+                                        by_rows(hyper, M * H), M,
+                                        H);
+}
+
 // `hc_inject` eight columns a thread, 16 bytes at a time: the same sums. A
 // row's streams spread over `gridDim.y` blocks.
 template <class T, int BLOCK = 256>
-__global__ void hc_inject_vec8(
-    const T* __restrict__ o,
-    const T* __restrict__ gates,
-    T* __restrict__ hyper,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_inject_vec8_rows(Live live, const T* __restrict__ o,
+                                                    const T* __restrict__ gates,
+                                                    T* __restrict__ hyper, int M, int H)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
     const int tid = threadIdx.x;
 
-    const T* orow = o + static_cast<long long>(row) * H;
-    const T* gr = gates + static_cast<long long>(row) * M;
-    T* hr = hyper + static_cast<long long>(row) * M * H;
+    const T* orow = o + static_cast<long long>(n) * H;
+    const T* gr = gates + static_cast<long long>(n) * M;
+    T* hr = hyper + static_cast<long long>(n) * M * H;
 
     __shared__ float g[MAX_HC_MULT];
     if (tid < M) {
@@ -933,28 +979,31 @@ __global__ void hc_inject_vec8(
 }
 
 template <class T, int BLOCK = 256>
-__global__ void ple_gate(
-    const T* __restrict__ key,
-    const T* __restrict__ query,
-    const T* __restrict__ value,
-    T* __restrict__ y,
-    int M,
-    int H,
-    const u32* __restrict__ win)
+__global__ void hc_inject_vec8(const T* __restrict__ o, const T* __restrict__ gates,
+                               T* __restrict__ hyper, int M, int H, FireWindow win)
+{
+    windowed<&hc_inject_vec8_rows<T, BLOCK>>(win, by_rows(o, H), by_rows(gates, M),
+                                             by_rows(hyper, M * H),
+                                             M, H);
+}
+
+template <class T, int BLOCK = 256>
+__device__ __forceinline__ void ple_gate_rows(Live live, const T* __restrict__ key,
+                                              const T* __restrict__ query,
+                                              const T* __restrict__ value, T* __restrict__ y, int M,
+                                              int H)
 {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int n = b / M;
     const int s = b - n * M;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past<int>(n)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const T* kr = key + (static_cast<long long>(row) * M + s) * H;
-    const T* qr = query + (static_cast<long long>(row) * M + s) * H;
-    const T* vr = value + static_cast<long long>(row) * H;
-    T* yr = y + (static_cast<long long>(row) * M + s) * H;
+    const T* kr = key + (static_cast<long long>(n) * M + s) * H;
+    const T* qr = query + (static_cast<long long>(n) * M + s) * H;
+    const T* vr = value + static_cast<long long>(n) * H;
+    T* yr = y + (static_cast<long long>(n) * M + s) * H;
 
     float local = 0.f;
     for (int i = tid; i < H; i += BLOCK) {
@@ -972,40 +1021,46 @@ __global__ void ple_gate(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void ple_gate(const T* __restrict__ key, const T* __restrict__ query,
+                         const T* __restrict__ value, T* __restrict__ y, int M, int H,
+                         FireWindow win)
+{
+    windowed<&ple_gate_rows<T, BLOCK>>(win, by_rows(key, M * H),
+                                       by_rows(query, M * H),
+                                       by_rows(value, H),
+                                       by_rows(y, M * H), M, H);
+}
+
 // `hc_fold_vec8` a block a row for a prefill (four streams): the same sums
 // in the same order, the next run's loads in flight while one stores.
 template <class T>
-__global__ void __launch_bounds__(128) hc_fold_rows4(
-    const T* __restrict__ x,
-    const T* residual,
-    const float* __restrict__ post_mix,
-    const float* __restrict__ comb_mix,
-    T* out,
-    int N,
-    int H,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void hc_fold_rows4_rows(Live live, const T* __restrict__ x,
+                                                   const T* residual,
+                                                   const float* __restrict__ post_mix,
+                                                   const float* __restrict__ comb_mix, T* out,
+                                                   int N, int H)
 {
     static_assert(sizeof(T) == 2, "eight elements are one 16-byte run");
     constexpr int M = 4;
     const int n = static_cast<int>(blockIdx.x);
     if (n >= N) return;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
     const unsigned runs = static_cast<unsigned>(H) / 8u;
-    const float4 pw = *reinterpret_cast<const float4*>(post_mix + static_cast<long long>(row) * M);
+    const float4 pw = *reinterpret_cast<const float4*>(post_mix + static_cast<long long>(n) * M);
     const float p[M] = {pw.x, pw.y, pw.z, pw.w};
     float c[M][M];
 #pragma unroll
     for (int i = 0; i < M; ++i) {
-        const float4 cw = *reinterpret_cast<const float4*>(comb_mix + static_cast<long long>(row) * M * M + i * M);
+        const float4 cw = *reinterpret_cast<const float4*>(comb_mix + static_cast<long long>(n) * M * M + i * M);
         c[i][0] = cw.x;
         c[i][1] = cw.y;
         c[i][2] = cw.z;
         c[i][3] = cw.w;
     }
-    const uint4* x_n = reinterpret_cast<const uint4*>(x + static_cast<long long>(row) * H);
-    const uint4* res_n = reinterpret_cast<const uint4*>(residual + static_cast<long long>(row) * M * H);
-    uint4* out_n = reinterpret_cast<uint4*>(out + static_cast<long long>(row) * M * H);
+    const uint4* x_n = reinterpret_cast<const uint4*>(x + static_cast<long long>(n) * H);
+    const uint4* res_n = reinterpret_cast<const uint4*>(residual + static_cast<long long>(n) * M * H);
+    uint4* out_n = reinterpret_cast<uint4*>(out + static_cast<long long>(n) * M * H);
     for (unsigned v = threadIdx.x; v < runs; v += 128) {
         const uint4 xw = x_n[v];
         uint4 rw[M];
@@ -1033,6 +1088,17 @@ __global__ void __launch_bounds__(128) hc_fold_rows4(
             out_n[static_cast<long long>(j) * runs + v] = ow;
         }
     }
+}
+
+template <class T>
+__global__ void __launch_bounds__(128) hc_fold_rows4(const T* __restrict__ x, const T* residual,
+                              const float* __restrict__ post_mix,
+                              const float* __restrict__ comb_mix, T* out, int N, int H,
+                              FireWindow win)
+{
+    windowed<&hc_fold_rows4_rows<T>>(win, by_rows(x, H), by_rows(residual, 4 * H),
+                                     by_rows(post_mix, 4), by_rows(comb_mix, 16),
+                                     by_rows(out, 4 * H), N, H);
 }
 
 }

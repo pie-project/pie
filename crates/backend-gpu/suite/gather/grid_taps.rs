@@ -4,7 +4,8 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::gather::pixels;
-use poem_ir::Dtype;
+use backend_gpu::kernels_slang::tensor::Placed;
+use poem_ir::{Dtype, TapKind};
 
 use crate::gpu::Gpu;
 
@@ -18,13 +19,24 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
         eprintln!("not asked: no device");
         return;
     };
+    for kind in [TapKind::Corners, TapKind::CentresEdge] {
+        taps(&mut gpu, kind);
+    }
+}
+
+fn taps(gpu: &mut Gpu, kind: TapKind) {
     let (mut positions, mut grids, mut segments, mut want) = (vec![], vec![], vec![700], vec![]);
     for (rows, cols) in STILLS {
         grids.extend([1, rows, cols]);
         for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
             positions.extend([0, row, col]);
-            // Stretched corner to corner: each axis's place on the table.
-            let place = |at: i32, size: i32| at as f32 * (SIDE - 1) as f32 / (size - 1) as f32;
+            // Each axis's place on the table: stretched corner to corner, or
+            // the patch's centre held to the table's edge.
+            let place = |at: i32, size: i32| match kind {
+                TapKind::Corners => at as f32 * (SIDE - 1) as f32 / (size - 1) as f32,
+                _ => ((at as f32 + 0.5) * SIDE as f32 / size as f32 - 0.5)
+                    .clamp(0.0, (SIDE - 1) as f32),
+            };
             want.push([place(row, rows), place(col, cols)]);
         }
         segments.push(segments.last().unwrap() + rows * cols);
@@ -37,18 +49,26 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
         gpu.up_i32(&segments),
     );
     let (ids, weights) = (gpu.up_i32(&vec![0; 4 * n]), gpu.up_f32(&vec![0.0; 4 * n]));
-    gpu.run(|c| {
-        pixels::grid_taps(
-            c,
-            t(p, n, 3, Dtype::I32),
-            t(g, STILLS.len(), 3, Dtype::I32),
-            t(s, segments.len(), 1, Dtype::I32),
-            0,
-            SIDE as u32,
-            t(ids, n, 4, Dtype::I32),
-            t(weights, n, 4, Dtype::F32),
-        )
-    });
+    // The first still alone, then the other two, over the planes bound whole.
+    let own = (STILLS[0].0 * STILLS[0].1) as usize;
+    for (still, stills, first, held) in [(0, 1, 0, own), (1, 2, own, n - own)] {
+        let from = |b: u32, (at, rows): (usize, usize), w: usize, d: Dtype| -> Placed {
+            (t(b, rows, w, d), (at * w) as u32).into()
+        };
+        let patches = (first, held);
+        gpu.run(|c| {
+            pixels::grid_taps(
+                c,
+                from(p, patches, 3, Dtype::I32),
+                from(g, (still, stills), 3, Dtype::I32),
+                from(s, (still, stills + 1), 1, Dtype::I32),
+                kind.code(),
+                SIDE as u32,
+                from(ids, patches, 4, Dtype::I32),
+                from(weights, patches, 4, Dtype::F32),
+            )
+        });
+    }
     let (ids, weights) = (gpu.down_u32(ids, 4 * n), gpu.down_f32(weights, 4 * n));
     for (patch, want) in want.iter().enumerate() {
         // The taps' mean place, which a bilinear tap's is.
@@ -59,7 +79,7 @@ fn a_window_behind_other_patches_taps_by_its_own_stills() {
         }
         assert!(
             (got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4,
-            "patch {patch}: {got:?}, not {want:?}"
+            "{kind:?}, patch {patch}: {got:?}, not {want:?}"
         );
     }
 }

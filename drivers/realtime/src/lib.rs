@@ -1,9 +1,9 @@
 //! The realtime driver: a live spoken conversation over a WebSocket at
 //! `/v1/realtime`, in OpenAI's realtime events. The model's meta says how it
 //! converses: one net that listens while it speaks (`meta.duplex`,
-//! [`duplex`]), or one that hears whose turn it is (`meta.turns`,
+//! [`duplex`]), one that hears whose turn it is (`meta.turns`,
 //! [`cascade`]), a chat model and a voice reached by their own routes to
-//! answer.
+//! answer, or one that watches frames and writes (`meta.watch`, [`watch`]).
 //!
 //! Audio both ways is 16-bit mono at the model's rate, base64 in
 //! `input_audio_buffer.append` and `response.output_audio.delta`. The
@@ -19,7 +19,7 @@
 //!
 //! The route's args:
 //! - `references`: the voices it speaks in, `{name: {audio}}`, `audio` a
-//!   base64 WAV; `voices` maps OpenAI's names (or any) to them, and
+//!   base64 sound file; `voices` maps OpenAI's names (or any) to them, and
 //!   `default_voice` is the one an unnamed voice speaks in (else the only
 //!   one). With none, the model speaks as it will.
 //! - `instructions`: the card where a client sets none.
@@ -36,6 +36,10 @@
 //! - `speech`: the voice's, `rate` (24000) what it answers at.
 //! - `rate` (24000): the client's audio, both ways, where it is PCM; a
 //!   client may ask for a telephone's (`audio/pcmu`, `audio/pcma`).
+//!
+//! And of a model that watches, which takes `instructions`, `seed` and
+//! `model` of those:
+//! - `video`: how its frames are kept and its words drawn ([`watch::set::Video`]).
 
 pub mod cascade;
 pub mod draw;
@@ -43,10 +47,12 @@ pub mod duplex;
 pub mod meta;
 pub mod reply;
 pub mod session;
+pub mod watch;
 pub mod wire;
 
 use cascade::{legs::Leg, live, set};
 use compat::detect::Detector;
+use compat::vision::Vision;
 use compat::{ApiError, voices};
 use draw::Detokenizer;
 use duplex::{Conversation, Frame, Opening};
@@ -85,6 +91,7 @@ pub struct Args {
     pub chat: Option<Leg>,
     pub speech: Option<Leg>,
     pub rate: Option<u32>,
+    pub video: watch::set::Video,
 }
 
 impl Default for Args {
@@ -101,11 +108,12 @@ impl Default for Args {
             chat: None,
             speech: None,
             rate: None,
+            video: watch::set::Video::default(),
         }
     }
 }
 
-/// A voice the route states: a clip of it, base64 WAV.
+/// A voice the route states: a clip of it, a base64 sound file.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
@@ -157,6 +165,31 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         }
         return Ok(wire.finish());
     }
+    if meta.get("watch").is_some() {
+        let stated = watch::set::Watch::of(&meta).map_err(none)?;
+        let vision = Vision::of_model().map_err(none)?;
+        let vision = vision.ok_or_else(|| none("it reads no pictures".into()))?;
+        let set = watch::set::Set {
+            instructions: args.instructions.clone(),
+            video: args.video.clone().checked().map_err(failed)?,
+        };
+        let seed = args.seed.unwrap_or_else(inferlet::monotonic_now_ns);
+        let mut wire = opened(&req)?;
+        let (hearing, hears) = hearing(req, PART, EVENTS);
+        {
+            let watching = async {
+                let what = (&stated, &vision);
+                match watch::live::Live::open(&mut wire, what, name(), set, seed) {
+                    Ok(mut live) => live.run(hears).await,
+                    Err(why) => wire.error(true, "server_error", &why, None).await,
+                }
+            };
+            futures::pin_mut!(hearing, watching);
+            // Whoever watches with it has left: nothing that waits is read.
+            select(hearing, watching).await;
+        }
+        return Ok(wire.finish());
+    }
     let (d, rate) = Duplex::of(&meta).map_err(none)?;
     let voice = match &args.default_voice {
         Some(name) => Some(voices::reference(name, &args.voices, None, &args.references)?.0),
@@ -196,6 +229,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     }
     Ok(live.wire.finish())
 }
+
+/// The events of a watched stream waiting at most.
+const EVENTS: usize = 512;
 
 /// The bytes a client's audio is read in at most, where no frame says.
 const PART: usize = 3840;
@@ -367,6 +403,7 @@ impl Live<'_> {
                 let why = "this model holds a conversation by voice alone: it takes no items";
                 self.refuse(why, id).await;
             }
+            Ask::ClearVideo => self.refuse("this model watches nothing", id).await,
             Ask::Refused(why) => self.refuse(&why, id).await,
         }
         Ok(())

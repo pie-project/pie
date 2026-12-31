@@ -113,7 +113,7 @@ pub(crate) async fn expect(keys: &[Hash256], from: usize) -> Result<u64, String>
         Err(error) => return Err(format!("{error:#}")),
     };
     if let Some(told) = TOLD.rx.lock().unwrap().take() {
-        tokio::spawn(route(told));
+        crate::rt::spawn(route(told));
     }
     let page_bytes = groups.iter().flatten().map(|(_, len)| *len as usize).sum();
     let count = groups.len();

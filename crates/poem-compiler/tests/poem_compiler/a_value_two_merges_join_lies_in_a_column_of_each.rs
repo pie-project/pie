@@ -35,7 +35,7 @@ def forward(s, inputs):
         y = residual_add(ops.elemwise.scale(1.0, y), y)
     came = merge([ops.elemwise.scale(0.0, text), audio])
     both = ops.gather.concat_cols([y, came])
-    output("rows", ops.gather.rows(both, inputs.readout_rows()))
+    output("rows", both.read())
 
 def model():
     return program(struct(embed = embed(64, 128)), forward)

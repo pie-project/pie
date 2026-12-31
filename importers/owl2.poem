@@ -2,21 +2,20 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("../models/owl2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_wb", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_wb", "read_weight")
 
 # How an OWLv2 checkpoint is laid out: Transformers'
 # `Owlv2ForObjectDetection`.
 
 def read_enc_layer(b, blk, stem):
-    read_wb(b, blk.norm1, stem + ".layer_norm1", quantized = "refuse")
-    read_wb(b, blk.q, stem + ".self_attn.q_proj", quantized = "refuse")
-    read_wb(b, blk.k, stem + ".self_attn.k_proj", quantized = "refuse")
-    read_wb(b, blk.v, stem + ".self_attn.v_proj", quantized = "refuse")
-    read_wb(b, blk.out, stem + ".self_attn.out_proj", quantized = "refuse")
-    read_wb(b, blk.norm2, stem + ".layer_norm2", quantized = "refuse")
-    read_wb(b, blk.fc1, stem + ".mlp.fc1", quantized = "refuse")
-    read_wb(b, blk.fc2, stem + ".mlp.fc2", quantized = "refuse")
+    read_wb(b, blk.norm1, stem + ".layer_norm1")
+    read_wb(b, blk.q, stem + ".self_attn.q_proj")
+    read_wb(b, blk.k, stem + ".self_attn.k_proj")
+    read_wb(b, blk.v, stem + ".self_attn.v_proj")
+    read_wb(b, blk.out, stem + ".self_attn.out_proj")
+    read_wb(b, blk.norm2, stem + ".layer_norm2")
+    read_wb(b, blk.fc1, stem + ".mlp.fc1")
+    read_wb(b, blk.fc2, stem + ".mlp.fc2")
 
 def read_hf(b, s, c):
     t = s.text
@@ -24,7 +23,7 @@ def read_hf(b, s, c):
     read_weight(b, t.pos_embed, "owlv2.text_model.embeddings.position_embedding.weight")
     for l, blk in enumerate(t.layers):
         read_enc_layer(b, blk, "owlv2.text_model.encoder.layers.{}".format(l))
-    read_wb(b, t.final_ln, "owlv2.text_model.final_layer_norm", quantized = "refuse")
+    read_wb(b, t.final_ln, "owlv2.text_model.final_layer_norm")
     read_weight(b, t.text_proj, "owlv2.text_projection.weight")
     read_expr(b, t.logit_scale, "owlv2.logit_scale", lambda: flattened("owlv2.logit_scale", [1]))
 
@@ -36,31 +35,29 @@ def read_hf(b, s, c):
     read_expr(b, st.proj.w, pw, lambda: flattened(pw, st.proj.w.shape))
     read_weight(b, v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
     read_weight(b, v.pos_embed, "owlv2.vision_model.embeddings.position_embedding.weight")
-    read_wb(b, v.pre_ln, "owlv2.vision_model.pre_layernorm", quantized = "refuse")
+    read_wb(b, v.pre_ln, "owlv2.vision_model.pre_layernorm")
     for l, blk in enumerate(v.layers):
         read_enc_layer(b, blk, "owlv2.vision_model.encoder.layers.{}".format(l))
-    read_wb(b, v.post_ln, "owlv2.vision_model.post_layernorm", quantized = "refuse")
+    read_wb(b, v.post_ln, "owlv2.vision_model.post_layernorm")
     read_weight(b, v.visual_proj, "owlv2.visual_projection.weight")
 
-    read_wb(b, v.det_ln, "layer_norm", quantized = "refuse")
-    read_wb(b, v.class_dense, "class_head.dense0", quantized = "refuse")
-    read_wb(b, v.class_scale, "class_head.logit_scale", quantized = "refuse")
-    read_wb(b, v.class_shift, "class_head.logit_shift", quantized = "refuse")
-    read_wb(b, v.box_dense0, "box_head.dense0", quantized = "refuse")
-    read_wb(b, v.box_dense1, "box_head.dense1", quantized = "refuse")
-    read_wb(b, v.box_dense2, "box_head.dense2", quantized = "refuse")
-    read_wb(b, v.obj_dense0, "objectness_head.dense0", quantized = "refuse")
-    read_wb(b, v.obj_dense1, "objectness_head.dense1", quantized = "refuse")
-    read_wb(b, v.obj_dense2, "objectness_head.dense2", quantized = "refuse")
+    read_wb(b, v.det_ln, "layer_norm")
+    read_wb(b, v.class_dense, "class_head.dense0")
+    read_wb(b, v.class_scale, "class_head.logit_scale")
+    read_wb(b, v.class_shift, "class_head.logit_shift")
+    read_wb(b, v.box_dense0, "box_head.dense0")
+    read_wb(b, v.box_dense1, "box_head.dense1")
+    read_wb(b, v.box_dense2, "box_head.dense2")
+    read_wb(b, v.obj_dense0, "objectness_head.dense0")
+    read_wb(b, v.obj_dense1, "objectness_head.dense1")
+    read_wb(b, v.obj_dense2, "objectness_head.dense2")
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.json+merges.txt"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("owlv2.vision_model.embeddings.patch_embedding.weight") and has("objectness_head.dense2.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

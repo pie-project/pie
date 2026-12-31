@@ -1,4 +1,4 @@
-"""`pie`: what `pie serve` boots, inside a Python script — the Python twin
+"""`pie`: what `pie-server` boots, inside a Python script — the Python twin
 of `@pie-project/server`.
 
     import asyncio

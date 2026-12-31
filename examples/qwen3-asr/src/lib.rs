@@ -378,7 +378,7 @@ async fn hear(mel: &[f32], frames: usize, pipe: &Pipeline) -> Result<(Vec<f32>, 
     let window = after_convs(CHUNK) * WINDOW_CHUNKS;
     let whole = total / window;
     let rest = total % window;
-    let out_width = encode.width("hidden")? as usize;
+    let out_width = encode.width("audio")? as usize;
     let mut heard = Vec::with_capacity(total * out_width);
     if whole > 0 {
         let n = whole * window;
@@ -386,12 +386,12 @@ async fn hear(mel: &[f32], frames: usize, pipe: &Pipeline) -> Result<(Vec<f32>, 
             [whole as u32, window as u32, 1, row as u32],
             &rows[..n * row],
         );
-        heard.extend(voxels(&encode, "hidden", x, n as u32, pipe).await?);
+        heard.extend(voxels(&encode, "audio", x, n as u32, pipe).await?);
     }
     if rest > 0 {
         let from = whole * window * row;
         let x = Channel::from_shaped([rest as u32, 1, row as u32], &rows[from..]);
-        heard.extend(voxels(&encode, "hidden", x, rest as u32, pipe).await?);
+        heard.extend(voxels(&encode, "audio", x, rest as u32, pipe).await?);
     }
     Ok((heard, total))
 }

@@ -45,6 +45,9 @@ struct Params {
     int wh;
     int ww;
     int rows;
+    // The first element of the window's in each plane, bound whole.
+    uint grid0;
+    uint indptr0;
 };
 PIE_PARAMS_FIRED(2, Params, params);
 
@@ -57,13 +60,13 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     int row = 0;
     for (int l = 0; l < PIE_FIRE(clips); l++) {
-        Clip g = clip_at(grid, l);
+        Clip g = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
         Tiles s = tiles_of(g, params.wh, params.ww);
         int here = min(left, windows_in(g, s));
         row += here * s.wh * s.ww;
         left -= here;
     }
-    indptr[gid.x] = row;
+    indptr[PIE_FIRE(indptr0) + gid.x] = row;
 }
 
 #else
@@ -81,6 +84,10 @@ struct Params {
     uint row_span;
     // The raster rows' row 0 in `grid`'s fire-wide rows.
     int base;
+    // The first element of the window's in each plane, bound whole.
+    uint x0;
+    uint grid0;
+    uint y0;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -90,7 +97,7 @@ int source_of(int row) {
 #if defined(PIE_WINDOWS)
     int left = row;
     for (int l = 0; l < PIE_FIRE(clips); l++) {
-        Clip g = clip_at(grid, l);
+        Clip g = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
         Tiles s = tiles_of(g, params.wh, params.ww);
         int held = rows_in(g, s);
         if (left < held) {
@@ -107,13 +114,13 @@ int source_of(int row) {
     return -2;
 #else
     Clip g;
-    int clip = clip_of(grid, PIE_FIRE(clips), row + PIE_FIRE(base), g);
+    int clip = clip_from(grid, int(PIE_FIRE(grid0) / 4u), PIE_FIRE(clips), row + PIE_FIRE(base), g);
     if (clip < 0) {
         return -2;
     }
     int first = 0;
     for (int l = 0; l < clip; l++) {
-        Clip before = clip_at(grid, l);
+        Clip before = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
         first += rows_in(before, tiles_of(before, params.wh, params.ww));
     }
     Tiles s = tiles_of(g, params.wh, params.ww);
@@ -135,7 +142,8 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     if (from == -2) {
         return;
     }
-    y[row * words + gid.x] = from < 0 ? 0u : x[uint(from) * words + gid.x];
+    // (rows are even: a window starts on a word)
+    y[PIE_FIRE(y0) / 2u + row * words + gid.x] = from < 0 ? 0u : x[PIE_FIRE(x0) / 2u + uint(from) * words + gid.x];
 }
 
 #endif

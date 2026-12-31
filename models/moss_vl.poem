@@ -1,0 +1,334 @@
+# MOSS-VL (`OpenMOSS-Team/MOSS-VL-Instruct-0708`, `-0408`, `-Realtime`): a
+# Qwen3-like trunk whose every fourth layer (2, 6, .., 46) attends the
+# pictures instead of the text, its attention and its MLP each behind a tanh
+# gate. A picture's patches never stand among the text's rows: a frame is one
+# token of the text, and its merged patches, a learned separator after them,
+# are keys of those twelve layers alone. A token reads the frames up to its
+# own; one before the first gets nothing of those layers.
+#
+# A sequence holds the frames' rows first and the text's after them:
+#
+# - a lane with a picture is that frame's rows and no text: through the tower
+#   and into the twelve layers' keys and values, and no further. It states
+#   where its blocks' grid starts and, its last row's, where the separator is.
+# - `seeing`: the text of a sequence that holds frames. `memory_rows` is the
+#   frames' rows, a token's first key; `memory_last` the last row of the last
+#   frame it reads, 0 where it reads none; `shift`, what takes its slot to
+#   its position (a frame takes as many as its longer side, not its rows).
+# - `text`: that of one that holds none, past the twelve layers.
+#
+# The tower is Qwen3-VL's, its patches one frame deep, its three DeepStack
+# levels joined with its last in one merger. A release is read onto it by
+# `importers/moss_vl.poem`.
+
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/sizes.poem", "published", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN3_SPECIALS", "QWEN_SHOWN")
+load("./qwen3_vl.poem", "vision_block")
+
+PATCH = 16
+MERGE = 2
+HALF = [0.5, 0.5, 0.5]
+
+# A frame's rows are its blocks' and one more, the separator's.
+IMAGE = media.image(patch = PATCH, block = MERGE, mrope = True, mean = HALF, std = HALF, end = 1)
+
+# Qwen 3's, and four tokens past its own.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151673,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = dict(QWEN3_SPECIALS, **{
+        "<|time_start|>": 151669,
+        "<|time_end|>": 151670,
+        "<|silence|>": 151671,
+        "<|response|>": 151672,
+    }),
+    shown = QWEN_SHOWN,
+)
+
+PICTURE, SEEING = fact.media, fact.switch("stream", "seeing")
+
+def tower(v, out):
+    """The tower of dimensions `v`, its merged rows `out` wide."""
+    levels = 1 + len(v.deepstack)
+    merged = MERGE * MERGE * v.hidden * levels
+    s = struct(
+        patch_embed = linear(3 * PATCH * PATCH, v.hidden, bias = True),
+        pos_embed = weight([v.grid_side * v.grid_side, v.hidden]),
+        blocks = [vision_block(v.hidden, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        # The last block's norm, then each DeepStack level's.
+        norms = [layernorm(v.hidden, eps = v.eps) for _ in range(levels)],
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
+        separator = weight([out]),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), HALF, HALF, "chw", 1)
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, "corners", v.grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, v.grid_side * v.grid_side), y)
+        levels = []
+        for i, block in enumerate(s.blocks):
+            y = block(y, grid)
+            if i in v.deepstack:
+                levels.append(y)
+        # A patch's levels side by side, then a block's four patches.
+        rows = ops.gather.concat_cols([norm(x) for norm, x in zip(s.norms, [y] + levels)])
+        return s.fc2(ops.elemwise.gelu(s.fc1(ops.gather.merge_rows(rows, MERGE)), False))
+
+    return module(s, forward)
+
+def projections(c):
+    hd = c.head_dim
+    return dict(
+        q = linear(c.hidden, c.heads * hd, dtype = c.dtype),
+        k = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        v = linear(c.hidden, c.kv_heads * hd, dtype = c.dtype),
+        o = linear(c.heads * hd, c.hidden, dtype = c.dtype),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
+    )
+
+def scale(c):
+    return f32(1.0 / f32(sqrt(c.head_dim)))
+
+def read_at(c, q, k, turns):
+    """The text's `q` and `k` turned by its rows' positions: `turns`, those
+    of a sequence with no frames and those of one with them."""
+    at, seeing = turns
+    turn = lambda q, k, at: ops.elemwise.rope(q, at, c.head_dim, c.theta, rotary.full(), k = k)
+    if seeing == None:
+        return turn(q, k, at)
+    return branch(
+        q,
+        [(SEEING, lambda q: turn(q, k.on(SEEING), seeing))],
+        otherwise = lambda q: turn(q, k.on(~SEEING), at),
+    )
+
+def placed(c, like, place):
+    """What turns a frame's keys by each row's `(t, h, w)`: `turn(k)`, its
+    angles taken once for every layer. Pair `i` of a head, its columns `i`
+    and `i + head_dim / 2`, turns by the three axes in turn while `h` and `w`
+    have pairs left, then by `t`."""
+    half = c.head_dim // 2
+    _, of_h, of_w = c.mrope_sections
+    cols = iota_like(like, c.kv_heads * c.head_dim)
+    in_head = cols % float(c.head_dim)
+    upper = in_head.ge(float(half))
+    pair = upper.select(in_head - float(half), in_head)
+    by = pair % 3.0
+    axis = by.eq(1.0) * pair.lt(3.0 * of_h) + by.eq(2.0) * pair.lt(3.0 * of_w) * 2.0
+    angle = place.gather_cols(axis) * fill_like(like, c.theta).pow(pair * (-2.0 / c.head_dim))
+    mate = upper.select(cols - float(half), cols + float(half))
+    cos, sin = angle.cos(), upper.select(angle.sin(), angle.sin() * -1.0)
+
+    def turn(k):
+        x = k.cast(dtype.f32)
+        return (x * cos + x.gather_cols(mate) * sin).cast(k.dtype)
+
+    return turn
+
+def self_attention(c):
+    def forward(s, x, turns, first):
+        q, k = read_at(c, s.q_norm(s.q(x)), s.k_norm(s.k(x)), turns)
+        k, v = s.kv.append(k, s.v(x))
+        if first == None:
+            return s.o(ops.attention(q, k, v, c.head_dim, scale(c), mask = True))
+
+        # Past the frames' slots, where the sequence holds any.
+        return s.o(branch(
+            q,
+            [(SEEING, lambda q: attend_tokens(q, k, v, c.head_dim, scale(c), first))],
+            otherwise = lambda q: ops.attention(q, k, v, c.head_dim, scale(c), mask = True),
+        ))
+
+    return module(struct(**projections(c)), forward)
+
+def cross_attention(c):
+    s = struct(**projections(c))
+
+    def forward(s, x, at, first, last):
+        # (its every pair: a text row's three axes are one position)
+        q = ops.elemwise.rope(s.q_norm(s.q(x)), at, c.head_dim, c.theta, rotary.partial(c.head_dim))
+        k, v = s.kv.rows()
+        return s.o(attend_memory(q, k, v, c.head_dim, scale(c), first, last))
+
+    return module(s, forward)
+
+def self_layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = self_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, dtype = c.dtype),
+    )
+
+    def forward(s, y, turns, first):
+        y = residual_add(s.attn(s.attn_norm(y), turns, first), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def cross_layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = cross_attention(c),
+        attn_gate = weight([1]),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, dtype = c.dtype),
+        mlp_gate = weight([1]),
+    )
+
+    def forward(s, y, at, first, last):
+        sees = last.cast(dtype.f32).gt(0.0)
+
+        def gated(gate, o):
+            o = o.cast(dtype.f32) * gate.cast(dtype.f32).tanh()
+            return sees.select(o, 0.0).cast(y.dtype)
+
+        y = residual_add(gated(s.attn_gate, s.attn(s.attn_norm(y), at, first, last)), y)
+        return residual_add(gated(s.mlp_gate, s.mlp(s.mlp_norm(y))), y)
+
+    return module(s, forward)
+
+def keep(layer, rows, turn):
+    """A frame's `rows` into the keys and values of the cross `layer`, its
+    keys turned by `turn`."""
+    a = layer.attn
+    a.kv.append(turn(a.k_norm(a.k(rows))), a.v(rows))
+
+def moss_vl(c):
+    """The MOSS-VL model of dimensions `c`, its tower and the layers that
+    read it the part `vision`."""
+    crossed = [l for l in range(c.layers) if l % c.cross_every == c.cross_from]
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
+        layers = [self_layer(c) for l in range(c.layers) if l not in crossed],
+        crosses = [cross_layer(c) for _ in crossed],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tower = tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        text, first, last = inputs, None, None
+        turns = (inputs.positions(), None)
+        if s.tower != None:
+            switch("stream", ["text", "seeing"])
+            seen = inputs.on(PICTURE)
+            landed = s.tower(seen)
+            seat = lambda x, rows: x.place(rows).everywhere().on(PICTURE)
+            blocks = seat(fill_like(seen.tokens(), 0.0), ops.gather.slice(landed, 0, 1).cast(dtype.f32) * 0.0 + 1.0)
+            rows = blocks.select(seat(s.embed(seen.tokens()), landed), s.tower.separator)
+            # Its blocks at the grid's places, from the first position the
+            # lane states; the separator at its own.
+            own = ops.gather.reshape(seen.positions().cast(dtype.f32) + 0.0, [1])
+            turn = placed(c, rows, blocks.select(seen.mrope_positions().cast(dtype.f32), own))
+            for layer in s.crosses:
+                keep(layer, rows, turn)
+
+            text = inputs.on(~PICTURE)
+            seeing = text.on(SEEING)
+            first, last = memory_rows(seeing)
+            at = seeing.positions().cast(dtype.f32) + seeing.input("shift", "row", 1, dtype.i32).cast(dtype.f32)
+            turns = (text.on(~SEEING).positions(), at.cast(dtype.i32))
+
+        y = s.embed(text.tokens())
+        selfs, crosses = list(s.layers), list(s.crosses) if s.tower != None else []
+        for l in range(c.layers):
+            if l not in crossed:
+                y = selfs.pop(0)(y, turns, first)
+            elif crosses:
+                layer = crosses.pop(0)
+                y = branch(
+                    y,
+                    [(SEEING, lambda y: layer(y, turns[1], first, last))],
+                    otherwise = lambda y: y,
+                )
+        output("logits", ops.linear.lm_head(s.final_norm(y).read(), s.head))
+
+    return program(
+        s,
+        forward,
+        parts = {"vision": ["tower", "crosses"]},
+        media = {"vision": IMAGE},
+        meta = published(c, {"picture": c.picture, "video": c.video, "watch": WATCH}),
+    )
+
+# How its processor reads a picture: a lone `<|image_pad|>`, which stands
+# after the frame's rows. A message's pictures share `budget` pixels.
+def picture(budget):
+    return {
+        "frame": {"smart": {"factor": 32, "min_pixels": 4096, "max_pixels": 16777216}},
+        "filter": "bicubic",
+        "span": ["", "<|image_pad|>", "<|image_pad|>"],
+        "ahead": True,
+        "budget": budget,
+    }
+
+# And a clip: a frame a second at its time, first to last.
+def video(budget):
+    return {
+        "sampled": {"spread": {"fps": 1.0, "least": 1, "most": 256, "cut": True}},
+        "together": 1,
+        "frame": {"smart": {"factor": 32, "min_pixels": 4096, "max_pixels": budget, "each": [4096, 16777216]}},
+        "whole": True,
+        "budget": True,
+        "filter": "bicubic",
+        "open": "<|vision_start|>",
+        "close": "<|vision_end|>",
+        "stamp": {"text": "<|time_start|>{s} seconds<|time_end|>"},
+        "span": ["", "<|image_pad|>", "<|image_pad|>"],
+    }
+
+# How it watches a stream, as its release's session writes one: a turn that
+# opens where frames already wait opens in silence.
+WATCH = {
+    "system": "You are a helpful AI assistant specializing in real-time video analysis. The video streams to you frame by frame. At every frame, you decide independently whether to respond or stay silent — output `<|silence|>` when nothing relevant has happened, and respond when the visual content warrants it.",
+    "silence": "<|silence|>",
+    "open": "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n",
+    "ask": "<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n",
+    "frame": ["<|vision_start|><|time_start|>{seconds} seconds<|time_end|>", "<|image_pad|>", "<|vision_end|>"],
+    "window_seconds": 60.0,
+}
+
+_11B = dict(
+    vocab = 151936,
+    hidden = 4096,
+    layers = 48,
+    cross_every = 4,
+    cross_from = 2,
+    heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 12288,
+    theta = 5000000.0,
+    eps = 1e-6,
+    mrope_sections = [24, 20, 20],
+    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, grid_side = 48, deepstack = [8, 16, 24], eps = 1e-6),
+)
+
+# Each release by the name `-a size=...` gives it: one graph, the pixels a
+# message's pictures and clips share their one difference.
+SIZES = {
+    "instruct_0708": struct(picture = picture(201326592), video = video(201326592), **_11B),
+    "instruct_0408": struct(picture = picture(65536000), video = video(65536000), **_11B),
+    "realtime": struct(picture = picture(201326592), video = video(201326592), **_11B),
+}
+
+def config(size = "instruct_0708", layers = None, kv_dtype = None, dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments."""
+    return sized("MOSS-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, format = "qwen3_vl", context = 262144)
+
+def model(size = "instruct_0708", layers = None, kv_dtype = None, dtype = None, **overrides):
+    """MOSS-VL of the release `size` names (`SIZES`), `layers` deep where
+    given, its kv rows at the dtype `kv_dtype` names, the deployment's where
+    none."""
+    return moss_vl(config(size = size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, **overrides))

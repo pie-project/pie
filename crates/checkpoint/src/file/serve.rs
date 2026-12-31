@@ -1,43 +1,127 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use ztensor::format::cbor::Value;
 use ztensor::{DigestAlgorithm, Manifest, Object, Plane};
 
+use super::lanes::{Lanes, PAGE};
 use crate::error::Error;
 pub use crate::term::plane_name;
 use crate::term::{blob_planes, plane_of};
 
 pub const READERS: usize = 8;
 
-/// The artifact attribute naming the pie that wrote it.
-pub const VERSION_KEY: &str = "pie_version";
+/// What an artifact names beside its tensors, as its root attributes: the
+/// .poem that serves it and the driver that answers for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pointers {
+    pub poem: Option<PoemPointer>,
+    pub driver: Option<DriverPointer>,
+}
 
-/// The artifact attribute naming the release it was imported from.
-pub const SOURCE_KEY: &str = "pie_source";
+/// A driver's file (`chatml.wasm`) and the arguments it reads, as a route's:
+/// each any value, which the host carries and does not read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DriverPointer {
+    pub file: String,
+    pub args: Vec<(String, Value)>,
+}
 
-/// The artifact attribute naming how that release stored its weights.
-pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
+/// A .poem's file (`qwen35.poem`) and the arguments its `model` takes, each
+/// a scalar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoemPointer {
+    pub file: String,
+    pub args: Vec<(String, Value)>,
+}
 
-/// The artifact attribute holding the digest of the rules it was imported by
-/// (`poem::star::rules`).
-pub const RULES_KEY: &str = "pie_import_rules";
+impl Pointers {
+    /// Those the artifact at `path` states.
+    ///
+    /// # Errors
+    ///
+    /// A file that does not open.
+    pub fn of(path: &Path) -> Result<Pointers, Error> {
+        let source = ztensor::Source::open(path).map_err(Error::from)?;
+        Ok(Pointers::read(source.attributes()))
+    }
 
-/// The attribute of a stored weight an import joined from several of its
-/// program's: their names (`legs`), in the order their rows lie, and the
-/// `axis` those rows run along.
-pub const JOINED_KEY: &str = "joined";
+    fn read(attributes: Option<&Value>) -> Pointers {
+        let file = |at: &Value| at.get("file")?.as_text().map(str::to_string);
+        let named = |key: &str| attributes?.get(key);
+        let args = |at: &Value| -> Vec<(String, Value)> {
+            let entries = at.get("args").and_then(Value::as_map).unwrap_or_default();
+            (entries.iter())
+                .filter_map(|(key, value)| Some((key.as_text()?.to_string(), value.clone())))
+                .collect()
+        };
+        let poem = named("poem").and_then(|at| {
+            Some(PoemPointer {
+                file: file(at)?,
+                args: args(at),
+            })
+        });
+        let driver = named("driver").and_then(|at| {
+            Some(DriverPointer {
+                file: file(at)?,
+                args: args(at),
+            })
+        });
+        Pointers { poem, driver }
+    }
 
-/// The object an artifact carries its release's configuration under
-/// (`ztensor::vocab::CONFIG`).
-pub const CONFIG_OBJECT: &str = "model/config";
+    /// The root attributes stating them.
+    pub(crate) fn attributes(&self) -> Value {
+        let text = |text: &str| Value::Text(text.to_string());
+        let named = |name: &str, file: &str, args: &[(String, Value)]| {
+            let args = (args.iter()).map(|(key, value)| (text(key), value.clone()));
+            let mut fields = vec![(text("file"), text(file))];
+            if args.len() > 0 {
+                fields.insert(0, (text("args"), Value::Map(args.collect())));
+            }
+            (text(name), Value::Map(fields))
+        };
+        let poem = self
+            .poem
+            .as_ref()
+            .map(|at| named("poem", &at.file, &at.args));
+        let driver = (self.driver.as_ref()).map(|at| named("driver", &at.file, &at.args));
+        Value::Map(poem.into_iter().chain(driver).collect())
+    }
+}
 
 pub struct Artifact {
     path: PathBuf,
     source: ztensor::Source,
+    /// The pages of block digests checked, by object.
+    pages: HashMap<String, Checked>,
+    /// The bytes its checks have read: blocks and pages of their digests.
+    read: AtomicU64,
+}
+
+/// Which of a run of blocks, or of pages, were checked. One is marked after
+/// it passed alone, so two threads that need one may both check it.
+#[derive(Debug)]
+struct Checked(Box<[AtomicU64]>);
+
+impl Checked {
+    fn none_of(count: u64) -> Checked {
+        Checked((0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn holds(&self, nth: u64) -> bool {
+        (self.0.get((nth / 64) as usize))
+            .is_some_and(|word| word.load(Ordering::Acquire) >> (nth % 64) & 1 == 1)
+    }
+
+    fn mark(&self, nth: u64) {
+        self.0[(nth / 64) as usize].fetch_or(1 << (nth % 64), Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for Artifact {
@@ -61,16 +145,24 @@ impl Artifact {
             .vocabulary(&ztensor::Vocabulary::standard())
             .open(path)
             .map_err(Error::from)?;
-        if source.provenance().as_root().is_none() {
+        let Some(manifest) = source.provenance().as_root() else {
             return Err(Error::Checkpoint(format!(
                 "{} carries no manifest of its own, so nothing in it says where a \
                  plane lies",
                 path.display(),
             )));
-        }
+        };
+        let pages = (manifest.objects.iter())
+            .filter_map(|(name, object)| {
+                let pages = object.blob.blocks.as_ref()?.pages();
+                Some((name.clone(), Checked::none_of(pages)))
+            })
+            .collect();
         Ok(Artifact {
             path: path.to_path_buf(),
             source,
+            pages,
+            read: AtomicU64::new(0),
         })
     }
 
@@ -181,7 +273,14 @@ impl Artifact {
 
     pub fn blocks(&self, object: &str) -> Result<Blocks<'_>, Error> {
         let entry = self.manifest().object(object).map_err(Error::from)?;
-        Blocks::of(object, entry)
+        Blocks::of(self, object, entry)
+    }
+
+    /// How many bytes of the file its checks have read: the blocks, and the
+    /// pages of digests that say what they are.
+    #[must_use]
+    pub fn checked_bytes(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
     }
 
     pub fn verify(&self, objects: &[&str]) -> Result<(), Error> {
@@ -197,35 +296,33 @@ impl Artifact {
         }
         let mut work = Vec::new();
         for (object, bytes) in objects.iter().zip(&blobs) {
-            self.gather(object, bytes, &mut work)?;
+            let blocks = self.blocks(object)?;
+            if bytes.len() as u64 != blocks.size() {
+                return Err(Error::Checkpoint(format!(
+                    "the serving artifact {} maps {} bytes for {object:?} and its block table \
+                     covers {}",
+                    self.path.display(),
+                    bytes.len(),
+                    blocks.size()
+                )));
+            }
+            let every = 0..blocks.count();
+            blocks.runs(every, bytes, &mut work);
         }
         self.hash(&work)
     }
 
-    /// Verifies `blocks`, each an object and which of its blocks.
-    pub fn verify_blocks(&self, blocks: &[(&str, u64)]) -> Result<(), Error> {
+    /// Verifies `blocks`, each an object and a run of its blocks.
+    pub fn verify_blocks(&self, blocks: &[(&str, Range<u64>)]) -> Result<(), Error> {
         let mut work = Vec::with_capacity(blocks.len());
-        for &(object, which) in blocks {
-            let bytes = self.object(object)?;
-            let table = self.blocks(object)?;
-            let piece = table
-                .span(which)
-                .zip(table.digest(which))
-                .and_then(|(span, stated)| {
-                    let run = usize::try_from(span.start).ok()?..usize::try_from(span.end).ok()?;
-                    Some((bytes.get(run)?, span, stated))
-                });
-            let Some((bytes, span, stated)) = piece else {
-                return Err(Error::Internal(format!("{object:?} has no block {which}")));
-            };
-            work.push(Work {
-                object,
-                algorithm: table.algorithm(),
-                which,
-                span,
-                bytes,
-                stated,
-            });
+        for (object, which) in blocks {
+            let (bytes, table) = (self.object(object)?, self.blocks(object)?);
+            if which.end > table.count() || bytes.len() as u64 != table.size() {
+                return Err(Error::Internal(format!(
+                    "{object:?} has no blocks {which:?}"
+                )));
+            }
+            table.runs(which.clone(), bytes, &mut work);
         }
         self.hash(&work)
     }
@@ -236,31 +333,33 @@ impl Artifact {
     /// a walk passes it.
     pub fn verify_reads(&self, reads: &Reads) -> Result<usize, Error> {
         // Two objects of the same bytes lie in one span: one is checked.
-        let (mut whole, mut parts) = (BTreeMap::new(), BTreeSet::new());
+        let mut seen = BTreeSet::new();
+        let (mut whole, mut parts) = (Vec::new(), 0);
         for (name, object) in &self.manifest().objects {
             let blob = &object.blob;
             if blob.encoding.is_some() || blob.shard.is_some() {
                 continue;
             }
-            let Ok(table) = Blocks::of(name, object) else {
+            let Ok(table) = Blocks::of(self, name, object) else {
                 continue;
             };
-            for (which, (span, _)) in (0u64..).zip(table.iter()) {
-                let at = blob.offset + span.start..blob.offset + span.end;
-                match reads.whole(&at) {
-                    Some(true) => {
-                        whole.entry(at.start).or_insert((name.as_str(), which));
-                    }
-                    Some(false) => {
-                        parts.insert(at.start);
-                    }
-                    None => {}
-                }
+            if !seen.insert((blob.offset, blob.length, table.block_bytes())) {
+                continue;
             }
+            let (runs, cut) = table.read_whole(blob.offset, reads);
+            whole.extend(
+                runs.into_iter()
+                    .map(|run| (blob.offset, name.as_str(), run)),
+            );
+            parts += cut;
         }
-        let blocks: Vec<(&str, u64)> = whole.into_values().collect();
+        whole.sort_by_key(|(at, ..)| *at);
+        let blocks: Vec<(&str, Range<u64>)> = whole
+            .into_iter()
+            .map(|(_, name, run)| (name, run))
+            .collect();
         self.verify_blocks(&blocks)?;
-        Ok(parts.len())
+        Ok(parts)
     }
 
     pub fn verify_all(&self) -> Result<(), Error> {
@@ -273,115 +372,72 @@ impl Artifact {
         Ok(())
     }
 
-    fn gather<'a>(
-        &'a self,
-        object: &'a str,
-        bytes: &'a [u8],
-        into: &mut Vec<Work<'a>>,
-    ) -> Result<(), Error> {
-        let blocks = self.blocks(object)?;
-        if bytes.len() as u64 != blocks.size() {
-            return Err(Error::Checkpoint(format!(
-                "the serving artifact {} maps {} bytes for {object:?} and its block table \
-                 covers {}",
-                self.path.display(),
-                bytes.len(),
-                blocks.size()
-            )));
-        }
-        for (span, stated) in blocks.iter() {
-            let from = usize::try_from(span.start).unwrap_or(usize::MAX);
-            let upto = usize::try_from(span.end).unwrap_or(usize::MAX);
-            into.push(Work {
-                object,
-                algorithm: blocks.algorithm(),
-                which: span.start / blocks.block_bytes(),
-                span,
-                bytes: &bytes[from..upto],
-                stated,
-            });
-        }
-        Ok(())
-    }
-
-    fn hash(&self, work: &[Work<'_>]) -> Result<(), Error> {
-        let found =
-            if cfg!(target_arch = "wasm32") || self.source.store(ztensor::StoreId(0)).is_memory() {
-                work.iter()
-                    .map(|item| item.algorithm.digest(item.bytes).value)
-                    .collect()
-            } else {
-                self.hash_across_readers(work)?
-            };
-        if found.len() != work.len() {
-            return Err(Error::Internal(format!(
-                "{} blocks were hashed for {} of work",
-                found.len(),
-                work.len()
-            )));
-        }
-        for (item, found) in work.iter().zip(&found) {
-            if found.as_slice() != item.stated {
-                return Err(Error::Checkpoint(item.refusal(self.path.as_path(), found)));
-            }
-        }
-        Ok(())
-    }
-
+    /// Checks the blocks of `work`, by as many threads as there are runs of
+    /// [`crate::BLOCK_BYTES`] in it, up to [`READERS`].
     #[allow(
         clippy::disallowed_methods,
-        reason = "hash() hashes serially on wasm32 and never calls this; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
+        reason = "threads off wasm32 alone, whose are the host's (the host build poem-compiler's build script needs)"
     )]
-    fn hash_across_readers(&self, work: &[Work<'_>]) -> Result<Vec<Vec<u8>>, Error> {
-        let width = READERS.min(work.len().max(1));
-        let per = work.len().div_ceil(width);
-        let found: Vec<Vec<u8>> = std::thread::scope(|scope| {
-            let hashing: Vec<_> = work
-                .chunks(per.max(1))
-                .map(|mine| {
-                    scope.spawn(move || {
-                        mine.iter()
-                            .map(|item| item.algorithm.digest(item.bytes).value)
-                            .collect::<Vec<Vec<u8>>>()
-                    })
-                })
-                .collect();
-            let mut found = Vec::with_capacity(work.len());
-            for thread in hashing {
-                found.extend(thread.join().map_err(|_| {
-                    Error::Checkpoint(format!(
-                        "a hash lane panicked verifying the serving artifact {}",
-                        self.path.display()
-                    ))
-                })?);
+    fn hash(&self, work: &[Work<'_>]) -> Result<(), Error> {
+        let bytes: usize = work.iter().map(|run| run.bytes.len()).sum();
+        let alone =
+            cfg!(target_arch = "wasm32") || self.source.store(ztensor::StoreId(0)).is_memory();
+        let lanes = match alone {
+            true => 1,
+            false => READERS.min(bytes.div_ceil(crate::BLOCK_BYTES as usize)),
+        };
+        if lanes <= 1 {
+            return work.iter().try_for_each(Work::check);
+        }
+        let next = AtomicU64::new(0);
+        let lane = || -> Result<(), Error> {
+            while let Some(run) = work.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                run.check()?;
             }
-            Ok::<_, Error>(found)
-        })?;
-        Ok(found)
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let hashing: Vec<_> = (0..lanes).map(|_| scope.spawn(lane)).collect();
+            hashing.into_iter().try_for_each(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })
     }
 }
 
+/// A run of an object's blocks, from block `first` on, whose bytes `bytes`
+/// are.
 struct Work<'a> {
-    object: &'a str,
-    algorithm: DigestAlgorithm,
-    which: u64,
-    span: Range<u64>,
+    table: Blocks<'a>,
+    first: u64,
     bytes: &'a [u8],
-    stated: &'a [u8],
 }
 
 impl Work<'_> {
-    fn refusal(&self, path: &Path, found: &[u8]) -> String {
-        let (algorithm, which) = (self.algorithm, self.which);
-        refusal(
-            path,
-            self.object,
-            which,
-            &self.span,
-            algorithm,
-            self.stated,
-            found,
-        )
+    fn check(&self) -> Result<(), Error> {
+        let table = &self.table;
+        (table.artifact.read).fetch_add(self.bytes.len() as u64, Ordering::Relaxed);
+        for (which, bytes) in
+            (self.first..).zip(self.bytes.chunks(table.block_bytes().min(1 << 40) as usize))
+        {
+            let stated = table.digest(which)?;
+            let found = table.algorithm.digest(bytes).value;
+            if found == *stated {
+                continue;
+            }
+            return Err(Error::Checkpoint(refusal(
+                &table.artifact.path,
+                table.object.name(),
+                which,
+                &table.span(which).unwrap_or_default(),
+                table.algorithm,
+                &stated,
+                &found,
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -448,12 +504,30 @@ impl Piece {
 #[derive(Debug)]
 pub struct FirstReads {
     artifact: Arc<Artifact>,
+    /// Where the engine maps the file.
+    base: u64,
     /// Each object stating its blocks' digests, by where its bytes lie.
-    objects: Vec<(Range<u64>, String)>,
-    /// The blocks checked, each its object's place in `objects` and which.
-    checked: BTreeSet<(usize, u64)>,
+    objects: Vec<Stating>,
     /// Whether the load said that it cannot check some.
-    said: bool,
+    said: AtomicBool,
+    lanes: Lanes,
+}
+
+#[derive(Debug)]
+struct Stating {
+    /// Where its bytes lie in the file.
+    at: Range<u64>,
+    name: String,
+    block: u64,
+    checked: Checked,
+}
+
+impl Stating {
+    /// Whether the file states its blocks small, as it does those of a table
+    /// read a few rows here and there.
+    fn by_rows(&self) -> bool {
+        self.block < crate::BLOCK_BYTES
+    }
 }
 
 impl FirstReads {
@@ -461,27 +535,39 @@ impl FirstReads {
     /// named by their addresses there (by their places in the file, at 0).
     #[must_use]
     pub fn of(artifact: Arc<Artifact>, base: u64) -> FirstReads {
-        let manifest = artifact.manifest();
-        let mut objects: Vec<(Range<u64>, String)> = manifest
-            .objects
-            .iter()
-            .filter(|(name, object)| {
-                object.blob.encoding.is_none()
-                    && object.blob.shard.is_none()
-                    && Blocks::of(name, object).is_ok()
-            })
-            .map(|(name, object)| {
-                let at = base + object.blob.offset;
-                (at..at + object.blob.length, name.clone())
+        let store = artifact.source.store(ztensor::StoreId(0));
+        let mut objects: Vec<Stating> = (artifact.manifest().objects.iter())
+            .filter(|(_, object)| object.blob.encoding.is_none() && object.blob.shard.is_none())
+            .filter_map(|(name, object)| {
+                let table = Blocks::of(&artifact, name, object).ok()?;
+                let at = object.blob.offset;
+                Some(Stating {
+                    at: at..at + object.blob.length,
+                    name: name.clone(),
+                    block: table.block_bytes(),
+                    checked: Checked::none_of(table.count()),
+                })
             })
             .collect();
-        objects.sort_by_key(|(span, _)| span.start);
-        FirstReads {
-            artifact,
-            objects,
-            checked: BTreeSet::new(),
-            said: false,
+        objects.sort_by_key(|object| object.at.start);
+        for object in objects.iter().filter(|object| object.by_rows()) {
+            // Advice: a refusal costs reads alone.
+            let _ = store.scattered(object.at.start, object.at.end - object.at.start);
         }
+        FirstReads {
+            lanes: Lanes::of(Arc::clone(&artifact)),
+            artifact,
+            base,
+            objects,
+            said: AtomicBool::new(false),
+        }
+    }
+
+    /// How many threads wait on the disk for its rows: none before a pass that
+    /// waits.
+    #[must_use]
+    pub fn lanes(&self) -> usize {
+        self.lanes.started()
     }
 
     /// Lets go of the pages the checks read, where the engine reads a
@@ -500,28 +586,24 @@ impl FirstReads {
         reason = "a tab's artifact is a memory mount, checked on the caller's thread"
     )]
     pub fn beside<T, E>(
-        &mut self,
+        &self,
         pieces: impl Iterator<Item = Piece>,
         read: impl FnOnce() -> Result<T, E>,
         refused: impl FnOnce(String) -> E,
     ) -> Result<T, E> {
-        let new = match self.unchecked(pieces, u64::MAX) {
-            Ok(new) => new,
-            Err(why) => return Err(refused(why.to_string())),
-        };
+        let pieces = self.placed(pieces);
+        if let Err(why) = self.fetch(&pieces) {
+            return Err(refused(why));
+        }
+        let new = self.unchecked(&pieces, u64::MAX);
         if new.is_empty() {
             return read();
         }
-        let blocks: Vec<(&str, u64)> = new
-            .iter()
-            .map(|&(nth, which)| (self.objects[nth].1.as_str(), which))
-            .collect();
-        let artifact = &self.artifact;
         let (read, checked) = if cfg!(target_arch = "wasm32") {
-            (read(), artifact.verify_blocks(&blocks))
+            (read(), self.check(&new))
         } else {
             std::thread::scope(|scope| {
-                let checking = scope.spawn(|| artifact.verify_blocks(&blocks));
+                let checking = scope.spawn(|| self.check(&new));
                 let read = read();
                 let checked = checking.join();
                 (
@@ -530,11 +612,10 @@ impl FirstReads {
                 )
             })
         };
-        if let Err(why) = checked {
-            return Err(refused(unreadable(&why)));
+        match checked {
+            Ok(()) => read,
+            Err(why) => Err(refused(why)),
         }
-        self.checked.extend(new);
-        read
     }
 
     /// Checks, before a fire reads `pieces` for atoms no slot holds, the
@@ -543,21 +624,70 @@ impl FirstReads {
     /// # Errors
     ///
     /// A block that is not what the file states.
-    pub fn missed(&mut self, pieces: impl Iterator<Item = Piece>) -> Result<(), String> {
-        let new = self
-            .unchecked(pieces, WIDENED)
-            .map_err(|why| why.to_string())?;
-        if new.is_empty() {
+    pub fn missed(&self, pieces: impl Iterator<Item = Piece>) -> Result<(), String> {
+        let pieces = self.placed(pieces);
+        self.fetch(&pieces)?;
+        self.check(&self.unchecked(&pieces, WIDENED))
+    }
+
+    /// `pieces` by their places in the file, each with the object it lies in.
+    fn placed(&self, pieces: impl Iterator<Item = Piece>) -> Vec<(usize, Piece)> {
+        pieces
+            .filter(|piece| piece.bytes > 0)
+            .filter_map(|piece| {
+                let at = piece.at.checked_sub(self.base)?;
+                let nth = self.objects.partition_point(|object| object.at.end <= at);
+                let object = self.objects.get(nth)?;
+                (object.at.start <= at).then_some((nth, Piece { at, ..piece }))
+            })
+            .collect()
+    }
+
+    /// Brings the rows among `pieces` into memory together: each faulted in
+    /// where it is read would wait on the disk by itself.
+    fn fetch(&self, pieces: &[(usize, Piece)]) -> Result<(), String> {
+        // (from here on a run is one the system reads ahead well)
+        const LONG: u64 = 32 * PAGE;
+        let store = self.artifact.source.store(ztensor::StoreId(0));
+        if store.is_memory() {
             return Ok(());
         }
-        let blocks: Vec<(&str, u64)> = new
-            .iter()
-            .map(|&(nth, which)| (self.objects[nth].1.as_str(), which))
+        let rows = (pieces.iter()).filter(|(nth, _)| self.objects[*nth].by_rows());
+        let mut pages: Vec<u64> = Vec::new();
+        for run in Reads::of(rows.map(|(_, p)| p.at..p.at + p.bytes).collect()).0 {
+            if run.end - run.start >= LONG {
+                // Advice: a refusal costs time alone.
+                let _ = store.prefetch(run.start, run.end - run.start);
+            } else {
+                pages.extend(run.start / PAGE..run.end.div_ceil(PAGE));
+            }
+        }
+        self.lanes.read(pages).map_err(|(at, why)| {
+            let nth = (self.objects).partition_point(|object| object.at.end <= at);
+            let name = self.objects.get(nth).map_or("", |object| &object.name);
+            unreadable(&Error::Checkpoint(format!(
+                "{name:?} at {at} of {}: {why}",
+                self.artifact.path.display()
+            )))
+        })
+    }
+
+    /// Checks `new`, each an object's place in `objects` and which block.
+    fn check(&self, new: &BTreeSet<(usize, u64)>) -> Result<(), String> {
+        let mut runs: Vec<(usize, Range<u64>)> = Vec::new();
+        for &(nth, which) in new {
+            match runs.last_mut() {
+                Some((of, run)) if *of == nth && run.end == which => run.end += 1,
+                _ => runs.push((nth, which..which + 1)),
+            }
+        }
+        let blocks: Vec<(&str, Range<u64>)> = (runs.iter())
+            .map(|(nth, run)| (self.objects[*nth].name.as_str(), run.clone()))
             .collect();
-        self.artifact
-            .verify_blocks(&blocks)
-            .map_err(|why| unreadable(&why))?;
-        self.checked.extend(new);
+        (self.artifact.verify_blocks(&blocks)).map_err(|why| unreadable(&why))?;
+        for &(nth, which) in new {
+            self.objects[nth].checked.mark(which);
+        }
         Ok(())
     }
 
@@ -565,24 +695,19 @@ impl FirstReads {
     /// not checked: each its object's place in `objects` and which. One read
     /// in part is among them where it is small and the read is of whole rows;
     /// the load says once that others go unchecked.
-    fn unchecked(
-        &mut self,
-        pieces: impl Iterator<Item = Piece>,
-        most: u64,
-    ) -> Result<BTreeSet<(usize, u64)>, Error> {
-        let pieces: Vec<Piece> = pieces.filter(|piece| piece.bytes > 0).collect();
+    fn unchecked(&self, pieces: &[(usize, Piece)], most: u64) -> BTreeSet<(usize, u64)> {
         // Each block touched, its bytes, and whether whole rows touch it.
         let mut touched: BTreeMap<(usize, u64), (Range<u64>, bool)> = BTreeMap::new();
-        for piece in &pieces {
-            let (at, end) = (piece.at, piece.at + piece.bytes);
-            let nth = self.objects.partition_point(|(span, _)| span.end <= at);
-            let Some((span, name)) = self.objects.get(nth).filter(|(span, _)| span.start <= at)
-            else {
-                continue;
-            };
-            let block = self.artifact.blocks(name)?.block_bytes();
-            for which in (at - span.start) / block..=(end - span.start - 1) / block {
-                if self.checked.contains(&(nth, which)) {
+        for &(nth, piece) in pieces {
+            let Stating {
+                at: span,
+                block,
+                checked,
+                ..
+            } = &self.objects[nth];
+            let end = span.end.min(piece.at + piece.bytes);
+            for which in (piece.at - span.start) / block..=(end - span.start - 1) / block {
+                if checked.holds(which) {
                     continue;
                 }
                 let from = span.start + which * block;
@@ -591,9 +716,9 @@ impl FirstReads {
             }
         }
         if touched.is_empty() {
-            return Ok(BTreeSet::new());
+            return BTreeSet::new();
         }
-        let reads = Reads::of(pieces.iter().map(|p| p.at..p.at + p.bytes).collect());
+        let reads = Reads::of(pieces.iter().map(|(_, p)| p.at..p.at + p.bytes).collect());
         let all = touched.len();
         let new: BTreeSet<(usize, u64)> = touched
             .into_iter()
@@ -603,8 +728,7 @@ impl FirstReads {
             })
             .map(|(block, _)| block)
             .collect();
-        if new.len() < all && !self.said {
-            self.said = true;
+        if new.len() < all && !self.said.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 "blocks of {} that these weights lie in are not checked against their digests, \
                  where a read takes a part of one: by a cut, or one of more than {} MiB",
@@ -612,14 +736,14 @@ impl FirstReads {
                 WIDENED >> 20,
             );
         }
-        Ok(new)
+        new
     }
 }
 
 fn unreadable(why: &Error) -> String {
     format!(
         "a weight left in the checkpoint does not read back ({why}). {}",
-        rebuild(None),
+        REIMPORT,
     )
 }
 
@@ -647,11 +771,16 @@ pub(crate) fn refusal(
 }
 
 /// Whether the file at `path` is a `.zt` container, its tensors bound by
-/// name at load: a file, or one mounted in memory (a browser's).
+/// name at load: a file, or one mounted in memory (a browser's). One of a
+/// version this build does not read is too: opening it says so.
 #[must_use]
 pub fn is_artifact(path: &Path) -> bool {
+    let of_another_version = |why: &ztensor::Error| why.rule() == Some(ztensor::Rule::Version);
     (path.is_file() || ztensor::memfs::is_mounted(path))
-        && matches!(ztensor::read::manifest_of(path), Ok(Some(_)))
+        && match ztensor::read::manifest_of(path) {
+            Ok(manifest) => manifest.is_some(),
+            Err(why) => of_another_version(&why),
+        }
 }
 
 /// The manifest of the artifact at `path`, read without opening its
@@ -667,41 +796,46 @@ pub fn read_head(path: &Path) -> Result<Manifest, Error> {
         })
 }
 
-/// The command that writes the artifact at `source` again.
-#[must_use]
-pub fn rebuild(source: Option<&str>) -> String {
-    match source {
-        Some(source) => format!("ztensor import --force {source}"),
-        None => "ztensor import --force <this deployment's checkpoint>".to_string(),
-    }
-}
+/// What a reader of an artifact that is damaged, or that another pie wrote, is
+/// told to do.
+pub const REIMPORT: &str = "Import its maker's release again: `ztensor import --force -o <this \
+                            file> <the release's folder>`, and the options it was imported \
+                            with (as `--precision u4g64`)";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// An object's blocks, each digest read of the file where it is asked for.
 #[derive(Debug, Clone, Copy)]
 pub struct Blocks<'a> {
+    artifact: &'a Artifact,
+    object: ztensor::Tensor<'a>,
+    /// The pages of its digests checked.
+    pages: &'a Checked,
     algorithm: DigestAlgorithm,
     blocks: &'a ztensor::Blocks,
     size: u64,
 }
 
 impl<'a> Blocks<'a> {
-    pub fn of(name: &str, object: &'a Object) -> Result<Blocks<'a>, Error> {
+    fn of(artifact: &'a Artifact, name: &str, object: &'a Object) -> Result<Blocks<'a>, Error> {
         let Some(digest) = &object.blob.digest else {
             return Err(Error::Checkpoint(format!(
                 "{name:?} carries no digest, so its blocks cannot be checked"
             )));
         };
         let algorithm = digest.algorithm().map_err(Error::from)?;
-        let Some(blocks) = &object.blob.blocks else {
+        let (Some(blocks), Some(pages)) = (&object.blob.blocks, artifact.pages.get(name)) else {
             return Err(Error::Checkpoint(format!(
                 "{name:?} states no block digests, so no prefix of it can be verified \
                  without hashing the rest"
             )));
         };
         Ok(Blocks {
+            artifact,
+            object: artifact.source.tensor(name).map_err(Error::from)?,
+            pages,
             algorithm,
             blocks,
             size: object.blob.decoded_size(),
@@ -725,12 +859,49 @@ impl<'a> Blocks<'a> {
 
     #[must_use]
     pub fn count(&self) -> u64 {
-        self.blocks.len()
+        ztensor::Blocks::count(self.blocks.size, self.size)
     }
 
-    #[must_use]
-    pub fn digest(&self, which: u64) -> Option<&'a [u8]> {
-        self.blocks.digest(which)
+    /// Block `which`'s digest, of a page of them checked when one of it is
+    /// first read.
+    ///
+    /// # Errors
+    ///
+    /// No such block, or a page that is not what the manifest states.
+    pub fn digest(&self, which: u64) -> Result<Cow<'a, [u8]>, Error> {
+        if which >= self.count() {
+            return Err(Error::Internal(format!(
+                "{:?} has no block {which}",
+                self.object.name()
+            )));
+        }
+        let (nth, within) = self.blocks.place(which);
+        Ok(match self.page(nth)? {
+            Cow::Borrowed(page) => Cow::Borrowed(&page[within]),
+            Cow::Owned(page) => Cow::Owned(page[within].to_vec()),
+        })
+    }
+
+    /// The digests of all its blocks, one after another.
+    pub(crate) fn digests(&self) -> Result<Vec<u8>, Error> {
+        let mut all = Vec::new();
+        for nth in 0..self.blocks.pages() {
+            all.extend_from_slice(&self.page(nth)?);
+        }
+        Ok(all)
+    }
+
+    fn page(&self, nth: u64) -> Result<Cow<'a, [u8]>, Error> {
+        let new = !self.pages.holds(nth);
+        let page = self
+            .object
+            .digest_page(nth, new)
+            .map_err(|why| Error::Checkpoint(format!("{}: {why}", self.artifact.path.display())))?;
+        if new {
+            (self.artifact.read).fetch_add(page.len() as u64, Ordering::Relaxed);
+            self.pages.mark(nth);
+        }
+        Ok(page)
     }
 
     #[must_use]
@@ -738,8 +909,50 @@ impl<'a> Blocks<'a> {
         self.blocks.span(which, self.size)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Range<u64>, &'a [u8])> + '_ {
-        (0..self.count()).filter_map(|which| Some((self.span(which)?, self.digest(which)?)))
+    pub fn iter(&self) -> impl Iterator<Item = Result<(Range<u64>, Cow<'a, [u8]>), Error>> + '_ {
+        (0..self.count()).filter_map(|which| {
+            let span = self.span(which)?;
+            Some(self.digest(which).map(|digest| (span, digest)))
+        })
+    }
+
+    /// How many blocks lie in [`crate::BLOCK_BYTES`]: what is hashed, or
+    /// read, in one go.
+    pub(crate) fn a_run(&self) -> u64 {
+        (crate::BLOCK_BYTES / self.block_bytes()).max(1)
+    }
+
+    /// Of a blob at `at` in the file, the runs of blocks that `reads` take
+    /// whole, and how many blocks they take a part of.
+    pub(crate) fn read_whole(&self, at: u64, reads: &Reads) -> (Vec<Range<u64>>, usize) {
+        let (mut whole, mut parts) = (Vec::<Range<u64>>::new(), 0);
+        for which in 0..self.count() {
+            let span = self.span(which).unwrap_or_default();
+            match reads.whole(&(at + span.start..at + span.end)) {
+                Some(true) => match whole.last_mut() {
+                    Some(run) if run.end == which => run.end += 1,
+                    _ => whole.push(which..which + 1),
+                },
+                Some(false) => parts += 1,
+                None => {}
+            }
+        }
+        (whole, parts)
+    }
+
+    /// The blocks `which` of the object, whose bytes are `bytes`, as work.
+    fn runs(&self, which: Range<u64>, bytes: &'a [u8], into: &mut Vec<Work<'a>>) {
+        for first in which.clone().step_by(self.a_run() as usize) {
+            let last = (first + self.a_run()).min(which.end) - 1;
+            let (Some(from), Some(upto)) = (self.span(first), self.span(last)) else {
+                continue;
+            };
+            into.push(Work {
+                table: *self,
+                first,
+                bytes: &bytes[from.start as usize..upto.end as usize],
+            });
+        }
     }
 }
 
@@ -749,6 +962,9 @@ pub struct Span<'a> {
     pub shard: Option<&'a str>,
     pub offset: u64,
     pub length: u64,
+    /// Where its blocks' digests end, where they lie behind it; its own end
+    /// where none do.
+    pub digests: u64,
 }
 
 impl Span<'_> {
@@ -794,12 +1010,19 @@ pub fn spans(manifest: &Manifest) -> Vec<Span<'_>> {
                     shard,
                     offset: object.blob.offset,
                     length: object.blob.length,
+                    digests: digests_end(&object.blob),
                 },
             )
         })
         .collect();
     out.sort_unstable_by_key(|(index, offset, span)| (*index, *offset, span.object));
     out.into_iter().map(|(_, _, span)| span).collect()
+}
+
+fn digests_end(blob: &ztensor::Blob) -> u64 {
+    let end = blob.offset.saturating_add(blob.length);
+    let digests = (blob.blocks.as_ref()).map(|blocks| blocks.digests(blob.decoded_size()));
+    (digests.filter(|digests| digests.start == end)).map_or(end, |digests| digests.end)
 }
 
 #[must_use]
@@ -891,7 +1114,7 @@ pub fn tiling_fault(spans: &[Span<'_>], align: u64) -> Option<Fault> {
             }
         }
         seen.insert(key);
-        reached = Some((span, span.end()));
+        reached = Some((span, span.digests));
     }
     None
 }

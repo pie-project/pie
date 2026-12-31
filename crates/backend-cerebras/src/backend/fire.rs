@@ -528,8 +528,9 @@ impl CerebrasEngine {
             dense_masks,
             positions,
         } = resolved;
-        // Every lane's window-buffer copies land before any lane reads or writes.
+        // Every lane's slot copies land before any lane reads or writes.
         self.windows.copy_slots(lanes)?;
+        self.kv.copy_slots(lanes);
         // The forward, lane by lane, keeping the logits of the rows something reads.
         let attached: BTreeMap<usize, InstanceId> = step
             .attachments

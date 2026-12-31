@@ -1,0 +1,22 @@
+# DiffusionGemma's miniature, the tests' own: narrow, two layers deep, its
+# tower two blocks.
+SIZES["mini"] = amended(
+    SIZES["26b_a4b"],
+    layers = 2,
+    vocab = 96,
+    hidden = 64,
+    q_heads = 2,
+    kv_heads = 1,
+    global_kv_heads = 1,
+    inter = 64,
+    window = 8,
+    full_every = 2,
+    head_dim = 32,
+    global_head_dim = 32,
+    global_rotary_dim = 32,
+    experts = 4,
+    top_k = 2,
+    moe_inter = 32,
+    self_cond_taps = 8,
+    vision = amended(SIZES["26b_a4b"].vision, depth = 2, hidden = 32, heads = 2, inter = 32, patch = 4, positions = 16),
+)

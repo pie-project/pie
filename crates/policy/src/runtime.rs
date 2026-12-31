@@ -12,7 +12,7 @@ use crate::tables::{self, MAX_ROWS, Prefix, Refusal, Staged, Subject, Tables, Ti
 
 wasmtime::component::bindgen!({
     path: "wit",
-    world: "pie:policy/all@0.2.0",
+    world: "pie:policy/all@0.7.0",
 });
 
 pub use pie::policy::snapshot as snap;

@@ -262,6 +262,9 @@ enum Shape {
         keys_width: u64,
         values_width: u64,
         values_plane: usize,
+        /// The bytes a token holds of the key plane past its codes, its
+        /// block scales, which a page lays past every token's codes.
+        scales: u64,
         head_stride: u64,
         live: Option<[u32; 2]>,
         /// Where the key plane and the value plane start in the row's slot
@@ -384,6 +387,10 @@ pub struct Pools {
     /// ([`Pools::fp8_banks`]): a slot filled from the serving file, or a
     /// copy pinned from it, has its codes put in that order once filled.
     fp8: Vec<Fp8Bank>,
+    /// The FP8 banks CUDA lays for its kernels ([`Pools::tile_banks`]),
+    /// left in the serving file: a slot filled from it, or a copy pinned
+    /// from it, is laid once filled.
+    tiles: Vec<TileBank>,
     /// The pinned copy misses are read from, where the load left the
     /// weights in the file and the runtime streams them after all.
     miss_copy: Option<crate::device::Pinned>,
@@ -408,12 +415,25 @@ pub struct Pools {
     id_lanes: u32,
     snap_entries: u32,
     shapes: Vec<Shape>,
+    /// What the state rows of a record hold.
+    state_bytes: u64,
     pooled: Vec<PoolRow>,
     paging: Paging,
     /// The context is the model's declared one, which the operator did not
     /// state: the fit before arming shortens it to what it seats
     /// ([`Pools::declare_context`]).
     declared: bool,
+    /// What the program's default request decodes, and whether the fit
+    /// claims its room ([`Pools::claim_decode`]).
+    decode: Option<poem_ir::Decode>,
+    claims_decode: bool,
+    /// The chunks claimed for one guest's pass ([`Pools::claim_guest`]).
+    guest: u32,
+    /// The least room the bodies still to arm are left before a declared
+    /// context takes it ([`Pools::floor_bodies`]).
+    bodies_floor: u64,
+    /// The most they are held ([`Pools::price_bodies`]).
+    bodies_most: u64,
     asked: u64,
     /// The chunks the range was first reserved for, the asked count's: a
     /// fit may reserve a fresh range anew up to them, whatever an earlier
@@ -433,6 +453,15 @@ pub struct Pools {
     fire_pages: u64,
     /// The chunks the fit left the cache rows, of the range's.
     fitted: u32,
+    /// The load reads voxels: what a refusal advises ([`fit::shorter`]).
+    voxels: bool,
+    /// What the last fit lacked of the card, where it refused ([`Pools::short`]).
+    lacked: u64,
+    /// What it lacked to hold the weights whole ([`Pools::unheld`]).
+    unheld: u64,
+    /// Whether the load is refused where the pool would stream them
+    /// ([`Pools::hold_weights`]).
+    stay: bool,
     /// A graph body names addresses in the range: it is never reserved
     /// anew ([`Pools::pin`]).
     pinned: bool,
@@ -513,17 +542,8 @@ impl Pools {
         // The pages a fire's own rows take where its lane folds them past
         // what its ring holds (`OwnRows`): at the activation's top, above
         // every carve.
-        let own_pages = layout.ring.as_ref().map(|ring| &ring.ring).map(|ring| {
-            (
-                2 * own_rows_tokens.div_ceil(ring.page_rows) + 1,
-                ring.page_bytes,
-            )
-        });
-        let grain = layout
-            .windows
-            .first()
-            .map_or(1, |window| window.grain.max(1));
-        let own_bytes = own_pages.map_or(0, |(pages, bytes)| u64::from(pages) * bytes + grain);
+        let own_pages = own_rows(&layout, own_rows_tokens);
+        let own_bytes = own_pages.map_or(0, |own| own.bytes);
         let carved = activation;
         let activation = activation + own_bytes;
         let mut shapes = Vec::with_capacity(trace.caches.len());
@@ -629,6 +649,7 @@ impl Pools {
                         keys_width,
                         values_width,
                         values_plane,
+                        scales: quantized.map_or(0, |rows| scale_bytes(rows, keys_width)),
                         head_stride: restated.map_or(keys_width, |seat| u64::from(seat.head_dim)),
                         live: *live,
                     });
@@ -657,7 +678,7 @@ impl Pools {
             debug_assert_eq!(shapes.len(), index + 1, "one shape per cache row");
         }
         let mut pooled = Vec::new();
-        for (row, width) in poem_compiler::chunk::census::pooled(trace) {
+        for (row, width, dtype) in poem_compiler::chunk::census::pooled(trace) {
             // A state keyed by a windowed row's pages (`row` is the cache
             // row its gather reads) lies in the windowed pages' slots.
             let list = match shapes.get(row as usize) {
@@ -680,6 +701,7 @@ impl Pools {
             pooled.push(PoolRow {
                 row,
                 width,
+                dtype,
                 windowed,
                 list,
                 offset,
@@ -711,17 +733,18 @@ impl Pools {
             (None, _) => asked,
         };
         let chunks = chunks::Chunks::reserve(&pool, layout, total, activation)?;
-        let own = own_pages.map(|(pages, page_bytes)| OwnRows {
-            start: carved.next_multiple_of(grain),
-            pages,
-            page_bytes,
-            grain,
-            bytes: own_bytes,
+        let own = own_pages.map(|own| OwnRows {
+            start: carved.next_multiple_of(own.grain),
+            ..own
         });
         Ok(Pools {
             own,
             pool,
             chunks,
+            voxels: budgets.voxels.is_some(),
+            lacked: 0,
+            unheld: 0,
+            stay: false,
             row_caches: Vec::new(),
             expert_caches: Vec::new(),
             use_record: None,
@@ -733,6 +756,7 @@ impl Pools {
             first_reads: None,
             lanes: Vec::new(),
             fp8: Vec::new(),
+            tiles: Vec::new(),
             miss_copy: None,
             preseated: false,
             stand_in: false,
@@ -742,9 +766,15 @@ impl Pools {
             id_lanes: 1,
             snap_entries: 1,
             shapes,
+            state_bytes: fit::state_bytes(trace)?,
             pooled,
             paging,
             declared: false,
+            decode: None,
+            claims_decode: false,
+            guest: 0,
+            bodies_floor: 0,
+            bodies_most: u64::MAX,
             asked: paging.pages(),
             asked_chunks: asked,
             ceiling: paging.pages(),
@@ -799,7 +829,7 @@ impl Pools {
                             + at * row.plane_bytes(self.paging.page_size),
                         rows,
                         narrow(row.width) as u32,
-                        POOL_STATE,
+                        row.dtype,
                     )
                 };
                 (
@@ -808,7 +838,7 @@ impl Pools {
                         state_kv: plane(0),
                         state_score: plane(1),
                         ape: Tensor::ABSENT,
-                        stride: wide(grain / u64::from(elem_size(POOL_STATE))),
+                        stride: wide(grain / u64::from(elem_size(row.dtype))),
                     },
                 )
             })
@@ -998,7 +1028,7 @@ impl Pools {
                     .filter(|row| row.windowed)
                     .flat_map(|row| {
                         let plane = row.plane_bytes(self.paging.page_size);
-                        let per_row = row.width * u64::from(elem_size(POOL_STATE));
+                        let per_row = row.width * u64::from(elem_size(row.dtype));
                         [(row.offset, per_row), (row.offset + plane, per_row)]
                     }),
             )
@@ -1015,13 +1045,14 @@ impl Pools {
         ))
     }
 
-    /// The bytes a record takes: its recurrent rows' and its rings'.
+    /// The bytes a record holds: its recurrent rows' and its rings', not
+    /// what its pieces leave empty past a ring's last page
+    /// (`ChunkFacts::record_bytes`: the runtime takes bytes past the rings
+    /// for a recurrent state's).
     #[must_use]
     pub fn record_bytes(&self) -> u64 {
-        self.state_slot_bytes()
-            + self.ring().map_or(0, |(fixed, _)| {
-                fixed.slot.slot_bytes * u64::from(fixed.pieces)
-            })
+        let rings = self.windowed_layers();
+        self.state_slot_bytes() + rings.iter().map(|layer| layer.bytes).sum::<u64>()
     }
 
     /// Whether a working set holds a record: its recurrent rows, or its
@@ -1181,6 +1212,7 @@ impl Pools {
                     keys_width,
                     values_width,
                     values_plane,
+                    scales: _,
                     head_stride,
                     live,
                     offsets,
@@ -1271,7 +1303,6 @@ impl Pools {
                         write_state_mask: seats.write_state_mask,
                         commit_len: seats.commit_len,
                         begin_at: seats.begin_at,
-                        fused_decay: false,
                         snapshots,
                         slab,
                         slot_ids: Tensor::new(
@@ -1474,7 +1505,7 @@ impl Pools {
     /// state's chunks do not end where the activation starts
     /// ([`chunks::Chunks::state_fitted`]), since what is lent and the state's last
     /// chunks would not be one span.
-    fn lent_bytes(&self, under: u64) -> u64 {
+    pub(crate) fn lent_bytes(&self, under: u64) -> u64 {
         if !self.chunks.state_meets_activation() {
             return 0;
         }
@@ -1515,7 +1546,7 @@ impl Pools {
     /// `per_pair` a pair, each in one piece, states (`engine::GuestState`):
     /// the bytes, each a run of `Instance` slots where the runtime lays it
     /// so, else one run of the adjacent chunks that hold the larger, which
-    /// a segment must hold.
+    /// the segments a run lies across must hold.
     pub fn guest_state(
         &self,
         per_instance: u64,
@@ -1528,11 +1559,11 @@ impl Pools {
         // one piece, moved whole at a park.
         let place = resident + per_instance;
         let run = u32::try_from(place.max(per_pair).div_ceil(chunk)).unwrap_or(u32::MAX);
-        if run > layout.segment_chunks {
+        if run > self.chunks.run_chunks() {
             return Err(Fault::Ceiling {
-                what: "chunks of a segment a guest's state lies in, one run",
-                need: u64::from(run),
-                have: u64::from(layout.segment_chunks),
+                what: "bytes in one piece for a step of a guest's program",
+                need: place.max(per_pair),
+                have: u64::from(self.chunks.run_chunks()) * chunk,
             });
         }
         Ok(engine::GuestState {
@@ -1796,6 +1827,24 @@ impl Pools {
             .map(|rs| (rs.slot.tokens, rs.layers.clone()))
     }
 
+    /// The tables this pool's load stages, `buffers` its recurrences'.
+    pub fn tables(&self, buffers: Option<&rs::Buffers>) -> Result<PoolTables> {
+        let rs = buffers
+            .map(|buffers| -> Result<_> {
+                Ok((buffers.page_tokens(), buffers.page_planes()?.len()))
+            })
+            .transpose()?;
+        Ok(PoolTables {
+            own_rows: self.own_rows_bytes(),
+            chunk_bytes: self.chunks.layout().chunk_bytes,
+            page_tables: self.geometries(),
+            ids_a_lane: self.ids_a_lane(),
+            kv_planes: self.page_planes().len(),
+            rs,
+            seatable: self.seatable_pages(),
+        })
+    }
+
     /// The most full-context kv pages and rs buffer pages the range can
     /// seat, every chunk it reserves taken by that shape alone: what pages
     /// of each kind one fire can name, whatever its lanes' contexts.
@@ -1950,32 +1999,39 @@ impl Pools {
         self.chunks.span(Kind::paged(list), page, 0, 1)
     }
 
-    /// The planes a full-context kv page holds, as [`Self::copy_kv`] copies
-    /// them: where each lies in the page and the bytes a token holds in it.
+    /// The planes a full-context kv page holds as a beam's fork copies them,
+    /// where each lies in the page and the bytes a token holds in it: its kv
+    /// rows', a block-scaled row's codes and scales apart, and the compressor
+    /// slabs it keys.
     #[must_use]
     pub fn page_planes(&self) -> Vec<crate::kernels_cuda::runtime::channel::PagePlane> {
-        let mut planes = Vec::new();
+        use crate::kernels_cuda::runtime::channel::PagePlane;
+        let page = u64::from(self.paging.page_size);
+        let mut planes: Vec<PagePlane> = (self.paged_planes().into_iter())
+            .map(|(at, bytes)| PagePlane {
+                offset: at.offset,
+                cell: bytes / page,
+            })
+            .collect();
         for shape in &self.shapes {
             let Shape::Kv {
                 windowed: false,
-                dtype,
-                keys_width,
-                values_width,
-                values_plane,
-                offsets,
+                scales: scales @ 1..,
+                offsets: [codes, _],
                 ..
             } = *shape
             else {
                 continue;
             };
-            let element = u64::from(elem_size(dtype));
-            for (at, &offset) in offsets.iter().enumerate().take(values_plane + 1) {
-                let width = if at == 0 { keys_width } else { values_width };
-                planes.push(crate::kernels_cuda::runtime::channel::PagePlane {
-                    offset,
-                    cell: width * element,
-                });
-            }
+            let Some(plane) = planes.iter_mut().find(|plane| plane.offset == codes) else {
+                continue;
+            };
+            plane.cell -= scales;
+            let offset = codes + page * plane.cell;
+            planes.push(PagePlane {
+                offset,
+                cell: scales,
+            });
         }
         planes
     }
@@ -2145,6 +2201,11 @@ impl Pools {
     /// has seated them.
     pub fn page_ids(&self, list: u8, ids: &mut [i32]) -> Result<()> {
         self.chunks.page_ids(Kind::paged(list), ids)
+    }
+
+    /// See [`chunks::Chunks::stand_in`].
+    pub fn stand_in_page(&mut self) -> Result<Option<u32>> {
+        self.chunks.stand_in()
     }
 
     /// Whether the load keeps a recurrent record for state slot `slot`;
@@ -2603,11 +2664,9 @@ fn lay(
     experts: &[usize],
     rows: bool,
 ) -> Result<layout::Layout> {
-    let context = if paging.window.is_some() {
-        paging.context()
-    } else {
-        0
-    };
+    // (none of a load's windows is one that spans the context, a codec's
+    // among them)
+    let context = (paging.window).map_or(0, |window| paging.context().max(window.tokens + 1));
     let mut server = poem_compiler::chunk::ChunkProfile::SERVER_CUDA;
     if let Some(bytes) = chunk_bytes {
         server.target_chunk_bytes = bytes;
@@ -2662,26 +2721,152 @@ fn lay(
     layout::Layout::of(trace, &recipe, &streamed, &banks)
 }
 
+/// The scale bytes of a token's `width` in a plane of `rows`: its share, where
+/// the plane packs an entry in several tokens' bytes.
+fn scale_bytes(rows: poem_ir::KvRows, width: u64) -> u64 {
+    width * rows.scales() / rows.bytes()
+}
+
+/// The tables a load's inputs stage for its pool, as the pool states them
+/// once it is reserved ([`Pools::geometries`], [`Pools::ids_a_lane`],
+/// [`Pools::page_planes`], [`Pools::seatable_pages`], [`rs::Buffers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolTables {
+    /// The bytes of a fire's own rows at the activation's top ([`own_rows`]).
+    pub own_rows: u64,
+    /// The bytes of one of its chunks.
+    pub chunk_bytes: u64,
+    /// The page tables a fire stages.
+    pub page_tables: usize,
+    /// The ids a fire stages a lane for the recurrent rows.
+    pub ids_a_lane: u32,
+    /// The planes a full-context kv page holds.
+    pub kv_planes: usize,
+    /// A buffered recurrence's page tokens and planes.
+    pub rs: Option<(u32, usize)>,
+    pub seatable: SeatablePages,
+}
+
+/// The pages the own rows of a fire of `tokens` take where its lane folds
+/// them past what its ring holds, of a load that keeps rings: at the
+/// activation's top, above every carve (`start`, set where it is reserved).
+/// What [`Pools::reserve`] lays and what a fit counts of them.
+fn own_rows(layout: &layout::Layout, tokens: u32) -> Option<OwnRows> {
+    let ring = &layout.ring.as_ref()?.ring;
+    let pages = 2 * tokens.div_ceil(ring.page_rows) + 1;
+    let grain = (layout.windows.first()).map_or(1, |window| window.grain.max(1));
+    Some(OwnRows {
+        start: 0,
+        pages,
+        page_bytes: ring.page_bytes,
+        grain,
+        bytes: u64::from(pages) * ring.page_bytes + grain,
+    })
+}
+
+/// The slot shapes a pool is laid in at a paging's page and context, as a fit
+/// asks them of many tops: a fire's rows move none of them but the least a
+/// streamed table keeps ([`layout::RowsShape::floor`]), which it does not read.
+#[derive(Debug)]
+pub struct Shapes(layout::Layout);
+
+impl Shapes {
+    pub fn of(
+        trace: &Trace,
+        paging: Paging,
+        budgets: &poem_compiler::Budgets,
+        chunk_bytes: Option<u64>,
+        experts: &[usize],
+        rows: bool,
+    ) -> Result<Shapes> {
+        lay(trace, &paging, budgets, chunk_bytes, experts, rows).map(Shapes)
+    }
+
+    /// The bytes of the chunks the weights the caches stream take held whole,
+    /// as the pool seats them ([`layout::Layout::weight_chunks`]).
+    #[must_use]
+    pub fn weight_bytes(&self) -> u64 {
+        self.0.weight_chunks().saturating_mul(self.0.chunk_bytes)
+    }
+}
+
+/// The [`PoolTables`] of a pool of `room` bytes, before it is reserved: laid
+/// as [`Pools::reserve`] lays it for fires of `tokens`.
+pub fn pool_tables(
+    trace: &Trace,
+    shapes: &Shapes,
+    paging: Paging,
+    tokens: u32,
+    room: u64,
+) -> Result<PoolTables> {
+    let layout = shapes.0.clone();
+    let chunks = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
+    let beside = poem_compiler::chunk::BesideRings::of(
+        poem_compiler::chunk::windowed_throughout(trace),
+        u64::from(paging.slots) * u64::from(paging.pages_per_slot),
+        chunks,
+        0,
+    );
+    let layout = layout.paged_beside_rings(paging.page_size, beside);
+    // (what a beam's fork copies of a full-context page,
+    // [`Pools::page_planes`]: its kv rows' planes, a block-scaled one's
+    // scales apart, and the two of each compressor state they key)
+    let full = |row: &CacheRow| match row {
+        CacheRow::Kv {
+            planes,
+            window,
+            rows,
+            ..
+        } if window.is_none() || paging.window.is_none() => {
+            let scaled = rows.is_some_and(|rows| scale_bytes(rows, planes[0]) > 0);
+            Some(planes.len() + usize::from(scaled))
+        }
+        _ => None,
+    };
+    let kv_planes = (trace.caches.iter().filter_map(full).sum::<usize>())
+        + 2 * (poem_compiler::chunk::census::pooled(trace).iter())
+            .filter(|(row, ..)| {
+                trace
+                    .caches
+                    .get(*row as usize)
+                    .is_some_and(|row| full(row).is_some())
+            })
+            .count();
+    let page = (layout.rs.as_ref()).map_or(1, |shape| shape.slot.tokens.max(1));
+    let rs = rs::read(trace, page)?.map(|(planes, _)| (page, planes.all().len()));
+    let seats = |per_chunk: Option<u32>| u64::from(chunks) * u64::from(per_chunk.unwrap_or(0));
+    Ok(PoolTables {
+        own_rows: own_rows(&layout, tokens).map_or(0, |own| own.bytes),
+        chunk_bytes: layout.chunk_bytes,
+        page_tables: usize::from(layout.list.is_some()) + layout.windows.len(),
+        ids_a_lane: (layout.fixed.as_ref()).map_or(1, |fixed| fixed.ids_a_lane().max(1)),
+        kv_planes,
+        rs,
+        seatable: SeatablePages {
+            kv: seats(layout.list.as_ref().map(|list| list.per_chunk)),
+            rs: seats(layout.rs.as_ref().map(|shape| shape.slot.per_chunk)),
+        },
+    })
+}
+
 /// What one working set at `paging`'s context takes of the state pool as
 /// the pool counts it ([`Pools::working_set`]'s need): the chunks a pool of
 /// its pages binds beside the null chunk and the guests' shapes, with its
-/// record where it keeps one ([`chunks_at`]), backed in whole map units of
-/// `unit`. Laid as [`Pools::reserve`]
-/// lays the pool for `budgets`; `room`, the bytes the pool may take, sizes
+/// record where it keeps one ([`chunks_at`]), backed in whole map units,
+/// the most of any in `units` ([`most_backed`]). `shapes` are those
+/// [`Pools::reserve`] lays the pool in; `room`, the bytes the pool may take, sizes
 /// the kv list a load windowed throughout pages beside its rings (no other
-/// load reads it).
-#[allow(clippy::too_many_arguments)]
+/// load reads it); `decode`, what the program's default request decodes
+/// beside its record ([`claimed_at`]).
 pub fn least_sequence_backed(
     trace: &Trace,
+    shapes: &Shapes,
     paging: Paging,
-    budgets: &poem_compiler::Budgets,
-    chunk_bytes: Option<u64>,
-    experts: &[usize],
-    rows: bool,
-    unit: u64,
+    units: (u64, u64),
     room: u64,
+    decode: Option<poem_ir::Decode>,
 ) -> Result<OneSet> {
-    let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
+    let layout = shapes.0.clone();
     let ceiling = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
     let beside = poem_compiler::chunk::BesideRings::of(
         poem_compiler::chunk::windowed_throughout(trace),
@@ -2692,12 +2877,49 @@ pub fn least_sequence_backed(
     let layout = layout.paged_beside_rings(paging.page_size, beside);
     let state = (trace.caches.iter()).any(|row| matches!(row, CacheRow::State { .. }));
     let slots = u32::from(state || layout.ring.is_some());
-    let chunks = chunks_at(&layout, &paging, u64::from(paging.pages_per_slot), slots);
-    let unit = unit.max(1);
-    let bytes = (u64::from(chunks).saturating_mul(layout.chunk_bytes))
-        .div_ceil(unit)
-        .saturating_mul(unit);
+    let pages = u64::from(paging.pages_per_slot);
+    let chunks = claimed_at(&layout, &paging, pages, slots, decode);
+    let bytes = most_backed(u64::from(chunks).saturating_mul(layout.chunk_bytes), units);
     Ok(OneSet { chunks, bytes })
+}
+
+/// The most `bytes` from a unit's start take backed, over the units a range
+/// may be mapped in (`units`, the narrowest and the widest, a driver's page
+/// apart): its unit is a 256th of what it comes to be reserved for, which
+/// the fit does not know.
+fn most_backed(bytes: u64, units: (u64, u64)) -> u64 {
+    let page = elastic::LOGICAL_PAGE_BYTES;
+    (units.0.max(page)..=units.1.max(page))
+        .step_by(usize::try_from(page).unwrap_or(1))
+        .map(|unit| bytes.div_ceil(unit).saturating_mul(unit))
+        .max()
+        .unwrap_or(bytes)
+}
+
+/// The most a fire's activation of `bytes` takes of the card under a pool of
+/// `chunk`-byte chunks, backed in whole map units ([`most_backed`]): its
+/// whole chunks, and what lies under them of the unit they start in, which
+/// the pool's end parts wherever its chunks come to. With one working set's
+/// ([`OneSet::bytes`]) it is no less than the pool asks to start
+/// ([`Pools::grows`]), whatever its range.
+#[must_use]
+pub fn span_backed(bytes: u64, chunk: u64, units: (u64, u64)) -> u64 {
+    let chunk = chunk.max(1);
+    let page = elastic::LOGICAL_PAGE_BYTES;
+    let span = bytes.div_ceil(chunk).saturating_mul(chunk);
+    (units.0.max(page)..=units.1.max(page))
+        .step_by(usize::try_from(page).unwrap_or(1))
+        .map(|unit| {
+            let (mut step, mut rest) = (chunk, unit);
+            while rest > 0 {
+                (step, rest) = (rest, step % rest);
+            }
+            (span.saturating_add(unit - step))
+                .div_ceil(unit)
+                .saturating_mul(unit)
+        })
+        .max()
+        .unwrap_or(span)
 }
 
 /// One working set as the pool counts it ([`least_sequence_backed`]).
@@ -2717,7 +2939,7 @@ fn chunks_at(layout: &layout::Layout, paging: &Paging, pages: u64, slots: u32) -
     // The null chunk, and a chunk of each guest shape the load states: an
     // instance's tables, a ring and an adapter's planes, which the runtime
     // keeps out of the state's chunks whether or not one is bound.
-    let guests = 2 + u64::from(layout.adapter.is_some());
+    let guests = GUESTS + u64::from(layout.adapter.is_some());
     let buffered = u64::from(slots > 0 && layout.rs.is_some());
     let chunks = 1
         + guests
@@ -2745,6 +2967,88 @@ fn chunks_at(layout: &layout::Layout, paging: &Paging, pages: u64, slots: u32) -
                     .map_or(0, |ring| u64::from(ring.pieces)),
         );
     u32::try_from(chunks).unwrap_or(u32::MAX)
+}
+
+/// The chunks of each guest shape every working set is counted with: an
+/// instance's and a channel's.
+const GUESTS: u64 = 2;
+
+/// The chunks a load claims for one request: a working set's
+/// ([`chunks_at`]), or what the default request's `decode` takes, if that is
+/// more, where its decoder keeps a record or makes a clip in one pass. A
+/// decode reads no kv page; a still's fits what its texts' pages leave, and
+/// its load claims what it did.
+fn claimed_at(
+    layout: &layout::Layout,
+    paging: &Paging,
+    pages: u64,
+    slots: u32,
+    decode: Option<poem_ir::Decode>,
+) -> u32 {
+    let set = chunks_at(layout, paging, pages, slots);
+    match decode {
+        Some(decode) if slots > 0 || decode.in_one_pass() => {
+            set.max(decoded_at(layout, paging, decode))
+        }
+        _ => set,
+    }
+}
+
+/// The chunks kept beside the pool's first for a fire's rows, over weights
+/// held for the load's life: what `fire_pages` kv pages of rows take, the
+/// widest fire's, or one request's whole sequence, whichever is less. The
+/// sequence is what the fit makes room for beside the weights
+/// ([`claimed_at`], [`Pools::working_set`]), so a pool it left that room
+/// holds them; past it, a pool that small runs fewer lanes a fire, where
+/// streaming would carry every weight over for each.
+fn kept_for_a_fire(
+    layout: &layout::Layout,
+    paging: &Paging,
+    fire_pages: u64,
+    ceiling: u64,
+    slots: u32,
+    decode: Option<poem_ir::Decode>,
+) -> u32 {
+    let sequence = u64::from(paging.pages_per_slot).min(ceiling);
+    chunks_at(layout, paging, fire_pages.min(ceiling), slots)
+        .min(claimed_at(layout, paging, sequence, slots, decode))
+        .saturating_sub(1)
+}
+
+/// The pages of rows weights leave to be held for the load's life: the widest
+/// fire's, `fire_pages`, where the context is one the model `declared`; else
+/// every page of a sequence ([`kept_for_a_fire`] counts no more).
+const fn rows_before_held(declared: bool, fire_pages: u64) -> u64 {
+    if declared { fire_pages } else { u64::MAX }
+}
+
+/// The chunks a decode takes: its decoder's record, where one is carried
+/// from pass to pass, and in place of the guests' two what its programs hold
+/// ([`decode_chunks`]).
+fn decoded_at(layout: &layout::Layout, paging: &Paging, decode: poem_ir::Decode) -> u32 {
+    let guests = decode_chunks(layout.chunk_bytes, decode).saturating_sub(GUESTS);
+    chunks_at(layout, paging, 0, u32::from(!decode.in_one_pass()))
+        .saturating_add(u32::try_from(guests).unwrap_or(u32::MAX))
+}
+
+/// The bytes of the pixels its widest pass makes, three f32 each.
+fn decode_made(decode: poem_ir::Decode) -> u64 {
+    let frames = decode.frames[0].max(decode.frames[1]);
+    u64::from(decode.frame) * u64::from(frames) * 3 * 4
+}
+
+/// The chunks of `chunk` bytes the largest value of its widest pass takes, in
+/// one run: the pixels it leaves, or what it is fed beside the latent.
+fn ring_chunks(chunk: u64, decode: poem_ir::Decode) -> u64 {
+    let read = decode.latent.max(decode.beside);
+    engine::chunk::PassRoom::run(chunk, read, decode_made(decode))
+}
+
+/// The chunks of `chunk` bytes a decode holds as it binds the wider of its
+/// two programs, its first pass's gone ([`engine::chunk::PassRoom::takes`]).
+fn decode_chunks(chunk: u64, decode: poem_ir::Decode) -> u64 {
+    let read = decode.latent.saturating_add(decode.beside);
+    engine::chunk::PassRoom::takes(chunk, read, decode_made(decode))
 }
 
 /// The most kv pages, from `floor` up to `ceiling`, that `kv_chunks`
@@ -2855,7 +3159,7 @@ fn elem_size(dtype: Dtype) -> u32 {
 /// The widest window a windowed kv row is declared with. Every read of such
 /// a row must look through a window no wider, since the pages behind it
 /// read the null page.
-pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
+pub fn window_of(trace: &Trace) -> Result<Option<kv::Sliding>> {
     for node in &trace.nodes {
         let Some(read) = kv::reads(&node.op) else {
             continue;
@@ -2880,14 +3184,7 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
             });
         }
     }
-    Ok(trace
-        .caches
-        .iter()
-        .filter_map(|row| match row {
-            CacheRow::Kv { window, .. } => *window,
-            CacheRow::State { .. } => None,
-        })
-        .max())
+    Ok(kv::sliding(trace))
 }
 
 fn narrow(n: u64) -> i32 {
@@ -2936,15 +3233,14 @@ mod tests {
         let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
         let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
         let rows = least_sequence_bytes(&trace, paging).expect("its rows");
+        let shapes = super::Shapes::of(&trace, paging, &budgets, None, &[], false);
         let set = least_sequence_backed(
             &trace,
+            &shapes.expect("its shapes"),
             paging,
-            &budgets,
-            None,
-            &[],
-            false,
-            32 * MIB,
+            (32 * MIB, 32 * MIB),
             1 << 34,
+            None,
         )
         .expect("its chunks");
         assert!(set.chunks > 3);
@@ -2952,6 +3248,59 @@ mod tests {
         // (a room the byte sum passes, short of the chunks)
         let room = rows;
         assert!(rows <= room && room < set.bytes, "{rows} {set:?}");
+    }
+
+    /// A decoder's record is claimed beside what its clip's decode holds: a
+    /// pool of the record and a chunk for each guest shape started and then
+    /// refused every clip (Wan2 1.3B under 20 GiB). A 832x480 clip of 81
+    /// frames holds its latent's ring, 16 MiB, and its later passes' bind asks
+    /// a chunk of 24 MiB for the pixels and three beside it.
+    #[test]
+    fn a_clip_s_decode_is_claimed_beside_its_decoder_s_record() {
+        const MIB: u64 = 1 << 20;
+        let clip = poem_ir::Decode {
+            frame: 832 * 480,
+            latent: 21 * 60 * 104 * 16 * 4,
+            beside: 0,
+            frames: [1, 4],
+        };
+        assert_eq!(super::decode_chunks(24 * MIB, clip), 6);
+        let claims = |name: &str| {
+            let trace = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+            let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
+            let shapes = super::Shapes::of(&trace, paging, &budgets, None, &[], false);
+            let shapes = shapes.expect("its shapes");
+            [None, Some(clip)].map(|decode| {
+                let units = (32 * MIB, 32 * MIB);
+                least_sequence_backed(&trace, &shapes, paging, units, 1 << 34, decode)
+                    .expect("its chunks")
+                    .chunks
+            })
+        };
+        // (one made in a pass, 121 frames of 768x512: one run of a cell)
+        let whole = poem_ir::Decode {
+            frame: 768 * 512,
+            latent: 16 * 16 * 24 * 128 * 4,
+            beside: 0,
+            frames: [121, 0],
+        };
+        const CHUNK: u64 = (1 << 30) / 65;
+        assert_eq!(super::ring_chunks(CHUNK, whole), 35);
+        // (one drawn from noise of its size, two latent frames more: a ring of
+        // two such values)
+        let noised = poem_ir::Decode {
+            beside: 18 * 16 * 24 * 8 * 8 * 8 * 48 * 4,
+            ..whole
+        };
+        assert_eq!(super::ring_chunks(CHUNK, noised), 83);
+        let more = super::decode_chunks(CHUNK, noised) - super::decode_chunks(CHUNK, whole);
+        assert_eq!(more, 82);
+        let [set, clip] = claims("wan2(size=t2v_1p3b)-bf16-kv-bf16");
+        assert!(clip > set, "{clip} {set}");
+        // (one of no record claims its working set alone)
+        let [set, clip] = claims("qwen3(layers=2,size=0p6b)-bf16-kv-bf16");
+        assert_eq!(clip, set);
     }
 
     // Mistral 7B v0.1 and Mimi hold windowed kv rows alone: laid as rings
@@ -3002,6 +3351,62 @@ mod tests {
             let (held, beside) = laid(name);
             assert!(beside.is_none(), "{name}");
             assert!(held.list.as_ref().is_some_and(|list| list.slot_bytes > 0));
+        }
+    }
+
+    /// The kernels read a page by an i32 that counts its shape's grain from
+    /// the range's base: on any card, all of the range a load reserves is
+    /// within one.
+    #[test]
+    fn a_page_of_any_cards_range_has_an_id() {
+        use poem_compiler::testing::{deployment, paired};
+        let rig = (paired::CASES.iter())
+            .find(|case| case.name == "a windowed attention over its rings")
+            .expect("a case");
+        let (rig, _) = rig.trace(poem_ir::Platform::Cuda, paired::Laid::Apart);
+        let served = |name| deployment(name).trace(poem_ir::Platform::Cuda);
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+        for (trace, context) in [
+            (&rig, 128),
+            (
+                &served("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16"),
+                8192,
+            ),
+            (&served("gemma3(layers=6,size=1b)-bf16-kv-bf16"), 8192),
+        ] {
+            for card in [48u64 << 30, 80 << 30, 192 << 30] {
+                let pages = page_ceiling(trace, 16, context, card).expect("the pages");
+                let paging = Paging::of(16, context, 8, pages)
+                    .expect("a paging")
+                    .windowed(window_of(trace).expect("a window"), 256)
+                    .seated(4);
+                let layout = lay(trace, &paging, &budgets, None, &[], false).expect("a layout");
+                let backed = card / layout.chunk_bytes;
+                let beside = poem_compiler::chunk::BesideRings::of(
+                    poem_compiler::chunk::windowed_throughout(trace),
+                    u64::from(paging.slots) * u64::from(paging.pages_per_slot),
+                    u32::try_from(backed).expect("a card's chunks"),
+                    0,
+                );
+                let layout = layout.paged_beside_rings(paging.page_size, beside);
+                let asked = chunks_at(&layout, &paging, paging.pages(), paging.slots);
+                // (and as much again for the activation above it)
+                let range = 2 * u64::from(asked).max(backed) * layout.chunk_bytes;
+                let read = (layout.list.iter())
+                    .chain(&layout.windows)
+                    .chain(layout.ring.as_ref().map(|ring| &ring.slot))
+                    .chain(layout.fixed.as_ref().map(|fixed| &fixed.slot));
+                for shape in read {
+                    let last = range / shape.grain;
+                    assert!(
+                        i32::try_from(last).is_ok(),
+                        "{} GiB, shape {:?} of grain {}: {last} ids",
+                        card >> 30,
+                        shape.id,
+                        shape.grain
+                    );
+                }
+            }
         }
     }
 
@@ -3217,6 +3622,65 @@ mod tests {
         // Claimed as the chunks' bytes, the same pool came short.
         let (bodies, programs) = holds(kv.bytes(), live, MEASURING, programs).expect("held");
         growth > growth_room(free, unheld, bodies + programs, PAGE)
+    }
+
+    /// Qwen Image 2.1's edit on a card of 44 GiB: fires of 17867 rows and 512
+    /// lanes, a sequence of 12800 tokens at most, 116 chunks of weights. The
+    /// fit left a sequence's room beside them, and the seat test asked for the
+    /// widest fire's 1629 pages: every step streamed 1.2 GiB. The two count
+    /// the same sequence.
+    #[test]
+    fn weights_are_held_beside_the_sequence_the_fit_left_them() {
+        const WEIGHTS: u32 = 116;
+        let layout = a_list_of(1);
+        let paging = Paging::of(16, 12800, 1, 1).expect("a paging");
+        let rows = 17867u64.div_ceil(16) + 512;
+        let widest = chunks_at(&layout, &paging, rows, 0) - 1;
+        let fitted = claimed_at(&layout, &paging, 800, 0, None) + WEIGHTS;
+        let held = |fitted: u32, fire| engine::chunk::holds_whole(fitted - 1, WEIGHTS, fire);
+        assert!(!held(fitted, widest), "{widest} of {fitted}");
+        let kept = |fire_pages| kept_for_a_fire(&layout, &paging, fire_pages, 1 << 20, 0, None);
+        assert_eq!(kept(rows), GUESTS as u32 + 800);
+        assert!(held(fitted, kept(rows)));
+        assert!(!held(fitted - 1, kept(rows)));
+        // A fire of fewer rows than a sequence's keeps what its rows take.
+        assert_eq!(kept(64), chunks_at(&layout, &paging, 64, 0) - 1);
+        // Weights that leave such a fire's rows, but no sequence, are held
+        // where the model alone declares the context, and stream where the
+        // operator states it.
+        let holds = |fitted, declared| held(fitted, kept(rows_before_held(declared, 64)));
+        assert!(holds(fitted - 1, true));
+        assert!(!holds(fitted - 1, false));
+        assert!(holds(fitted, false));
+    }
+
+    /// A layout of a kv list alone, `per_chunk` pages a chunk.
+    fn a_list_of(per_chunk: u32) -> layout::Layout {
+        const CHUNK: u64 = 8 << 20;
+        let shape = |id, tokens, per_chunk: u32| layout::SlotShape {
+            id,
+            tokens,
+            slot_bytes: CHUNK / u64::from(per_chunk),
+            per_chunk,
+            grain: CHUNK / u64::from(per_chunk),
+            window: None,
+            rows: Vec::new(),
+            pools: Vec::new(),
+        };
+        layout::Layout {
+            chunk_bytes: CHUNK,
+            segment_chunks: 1,
+            list: Some(shape(layout::LIST, 16, per_chunk)),
+            windows: Vec::new(),
+            fixed: None,
+            ring: None,
+            rs: None,
+            instance: shape(layout::INSTANCE, 0, 512),
+            channel: shape(layout::CHANNEL, 0, 2048),
+            adapter: None,
+            rows: Vec::new(),
+            experts: Vec::new(),
+        }
     }
 
     // `kv_device_tokens` sized from outside the fit missed the list's

@@ -19,6 +19,7 @@ pub use compat::formats::invoke::typescript;
 
 use compat::turn::{Held, Named, Opened, past_thinking};
 
+use compat::vision::Vision;
 use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::grammar::{Grammar, Matcher};
@@ -32,7 +33,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
+    let (call, model) = compat::turn::open(&req, &args, true, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -49,6 +50,8 @@ struct Model {
     /// The tokens its calls' tags are, where they are tokens no grammar's
     /// mask allows.
     tags: Option<Tags>,
+    /// How it reads pictures; none where it reads none.
+    vision: Option<Vision>,
 }
 
 impl Model {
@@ -92,6 +95,7 @@ impl Model {
                 }),
                 _ => None,
             },
+            vision: Vision::stated(meta.get("picture"))?,
             format,
         })
     }
@@ -220,8 +224,12 @@ impl Model {
         // where it has one.
         let bos = self.format.bos().and_then(inferlet::tokenizer::token_id);
         let text = |raw: &str| compat::prompt::after_bos(raw, bos, inferlet::model::encode);
-        let prompt =
-            compat::prompt::build(req, text, |_| self.format.write(req)).map_err(invalid)?;
+        let prompt = compat::prompt::build_heard(req, text, |images, clips| {
+            let spans = compat::prompt::pictures(self.vision.as_ref(), req, images)?;
+            let sounds = compat::prompt::clips(req, clips)?;
+            self.format.write(req, &spans, &sounds)
+        })
+        .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let thinking = !raw && self.format.cue_opens(req);
         let guide = past_thinking(req, guide, thinking.then_some(self.think.1));

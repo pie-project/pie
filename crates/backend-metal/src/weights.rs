@@ -50,6 +50,8 @@ pub struct Weights {
     bank_region: Option<crate::inputs::Region>,
     /// The zero plane's GPU address: what an id no adapter holds reads.
     zero_plane: u64,
+    /// The adapters the load serves for its life.
+    served: Served,
     /// Weights the load derives from the stored ones, each with what it is
     /// (a ledger line of its own): fixed weights outside the pool.
     decoded: Vec<(&'static str, Buffer)>,
@@ -77,6 +79,16 @@ pub struct Weights {
     /// the plan states fewer than the device binds (`Plan::window_ceiling`).
     window_ceiling: Option<u64>,
     places: Vec<Place>,
+}
+
+/// The adapters a load serves for its life: their ids are the first.
+#[derive(Debug, Default)]
+struct Served {
+    ids: u32,
+    /// Their planes, in one buffer kept resident.
+    buffer: Option<Buffer>,
+    /// Where each lies in it: its bank, its adapter's id and its GPU address.
+    planes: Vec<(String, u32, u64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +270,7 @@ impl Weights {
             banks: banks(trace, &places),
             bank_region: None,
             zero_plane: 0,
+            served: Served::default(),
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
@@ -315,6 +328,65 @@ impl Weights {
         Ok(())
     }
 
+    /// Lands the planes of `adapters`, served for the load's life, in one
+    /// buffer kept resident: kernels reach it through the banks' tables alone
+    /// ([`Weights::lay_banks`]).
+    pub fn serve_adapters(
+        &mut self,
+        device: &Context,
+        adapters: &[engine::AdapterRegistration],
+    ) -> Result<()> {
+        let count = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
+        if count > ADAPTER_IDS {
+            return Err(Fault::Ceiling {
+                what: "adapter ids a bank's table holds",
+                need: u64::from(count),
+                have: u64::from(ADAPTER_IDS),
+            });
+        }
+        self.served.ids = count;
+        let bytes = served_bytes(adapters);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut buffer = Buffer::zeroed(device, bytes)?;
+        let mut at = 0;
+        for adapter in adapters {
+            for plane in &adapter.planes {
+                let refused = |why: String| Fault::Adapter {
+                    bank: plane.bank.clone(),
+                    why,
+                };
+                let bank = (self.banks.get(&plane.bank))
+                    .ok_or_else(|| refused("not a bank this plan declares".to_string()))?;
+                if plane.bytes.len() as u64 != bank.slot {
+                    return Err(refused(format!(
+                        "adapter {}'s plane is {} bytes, and the bank's {}",
+                        adapter.id,
+                        plane.bytes.len(),
+                        bank.slot
+                    )));
+                }
+                buffer.write(at, &plane.bytes)?;
+                let address = buffer.address_at(at).ok_or_else(|| Fault::Unbound {
+                    what: "a GPU address for the adapters the load serves".to_string(),
+                })?;
+                (self.served.planes).push((plane.bank.clone(), adapter.id, address));
+                at += (plane.bytes.len() as u64).next_multiple_of(ALIGN);
+            }
+        }
+        device.hold_resident([buffer.slab()], true)?;
+        self.served.buffer = Some(buffer);
+        Ok(())
+    }
+
+    /// The adapters the load serves for its life: ids `0..` are theirs, those
+    /// past them the adapters' programs bring.
+    #[must_use]
+    pub fn served_ids(&self) -> u32 {
+        self.served.ids
+    }
+
     /// Lays the zero plane and each bank's address table in one region
     /// `table` hands out of the pool's tables run, every id pointing at the
     /// zero plane, and points each bank's handle at its table.
@@ -348,6 +420,9 @@ impl Weights {
                 entries.push((table_at + id * 8, zero));
             }
             table_at += crate::arena::room(u64::from(ADAPTER_IDS) * 8);
+        }
+        for (name, id, address) in &self.served.planes {
+            entries.push((self.banks[name].table_at + u64::from(*id) * 8, *address));
         }
         for (at, address) in entries {
             region.write(at, &address.to_le_bytes())?;
@@ -863,20 +938,26 @@ impl Weights {
             let bits = bank.bits as usize;
             let group = bank.group as usize;
             let codes = handles.read(bank.codes.buf, (n * k * bits / 8) as u64)?;
-            let scales = handles.read(bank.scales.buf, (n * k / group * 2) as u64)?;
-            let biases = bank
-                .biases
-                .map(|b| handles.read(b.buf, (n * k / group * 2) as u64))
-                .transpose()?;
-            let plane = crate::decoded::decode_affine(
-                &codes,
-                &scales,
-                biases.as_deref(),
-                n,
-                k,
-                group,
-                bits,
-            )
+            let whole = |plane: Tensor| {
+                let bytes = u64::from(plane.rows) * u64::from(plane.width);
+                handles.read(plane.buf, bytes * plane.dtype.bits() / 8)
+            };
+            let scales = whole(bank.scales)?;
+            let beside = bank.biases.or(bank.gains).map(whole).transpose()?;
+            let plane = match bank.format() {
+                Some(format) if format.block().is_some() => {
+                    crate::decoded::decode_block(format, &codes, &scales, beside.as_deref(), n, k)
+                }
+                _ => crate::decoded::decode_affine(
+                    &codes,
+                    &scales,
+                    beside.as_deref(),
+                    n,
+                    k,
+                    group,
+                    bits,
+                ),
+            }
             .map_err(|why| Fault::Device {
                 call: "decode_absorbed",
                 why: format!("{}: {why}", param.name),
@@ -905,28 +986,36 @@ impl Weights {
 
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        self.store_and_derived_bytes()
-            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
-            + self.hosted_bytes()
-    }
-
-    pub(crate) fn private_bytes(&self) -> u64 {
-        self.store_and_derived_bytes()
-            + self
-                .hosted
-                .values()
-                .filter(|buffer| !buffer.is_mapped())
-                .map(Buffer::bytes)
-                .sum::<u64>()
-    }
-
-    fn store_and_derived_bytes(&self) -> u64 {
         self.store.bytes()
+            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
             + self
                 .decoded
                 .iter()
                 .map(|(_, buffer)| buffer.bytes())
                 .sum::<u64>()
+            + self.adapter_bytes()
+            + self.hosted_bytes()
+    }
+
+    /// [`Weights::bytes`] without the serving file's windows, among them
+    /// those `open_unclaimed` leaves in `hosted`.
+    pub(crate) fn private_bytes(&self) -> u64 {
+        let unclaimed = self
+            .hosted
+            .iter()
+            .filter(|(at, buffer)| buffer.is_mapped() && !self.filed.contains_key(at))
+            .map(|(_, buffer)| buffer);
+        self.bytes()
+            - self
+                .mapped
+                .iter()
+                .chain(unclaimed)
+                .map(Buffer::bytes)
+                .sum::<u64>()
+    }
+
+    fn adapter_bytes(&self) -> u64 {
+        self.served.buffer.as_ref().map_or(0, Buffer::bytes)
     }
 
     /// The weights by what they are, a ledger line each: the store, the
@@ -965,6 +1054,7 @@ impl Weights {
                 bytes,
             ));
         }
+        lines.push(("weights: the adapters served", self.adapter_bytes()));
         lines.push((
             "weights: row-streamed tables' own copies",
             self.hosted_bytes(),
@@ -1166,6 +1256,13 @@ fn decoded_at_load(trace: &Trace) -> std::collections::BTreeSet<usize> {
     wanted
 }
 
+/// The bytes the planes of `adapters` take ([`Weights::serve_adapters`]).
+pub(crate) fn served_bytes(adapters: &[engine::AdapterRegistration]) -> u64 {
+    (adapters.iter().flat_map(|adapter| &adapter.planes))
+        .map(|plane| (plane.bytes.len() as u64).next_multiple_of(ALIGN))
+        .sum()
+}
+
 /// The bytes a load of `trace` lays beside the weights it stores: those it
 /// decodes to bf16, and the convolutions it relabels.
 pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
@@ -1182,6 +1279,9 @@ pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
                 | Dtype::U2g32
                 | Dtype::U2g64
                 | Dtype::U2g128
+                | Dtype::Mxfp4
+                | Dtype::Nvfp4
+                | Dtype::E4m3
         )
     });
     (relabelled.chain(decoded))
@@ -1193,7 +1293,7 @@ pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
 }
 
 /// The rows and columns of `param`, a quantized weight the load decodes to
-/// bf16: a two-axis affine bank, the only form `decode_affine` reads.
+/// bf16: two axes, of a format its decoders read.
 fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Result<(usize, usize)> {
     let refused = |why: &'static str| Fault::Param {
         name: param.name.clone(),
@@ -1204,9 +1304,9 @@ fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Resul
             "is not a two-axis plane, the only shape decoded at load",
         ));
     };
-    if bank.biases.is_none() {
+    if bank.format().is_none() {
         return Err(refused(
-            "is read by a kernel that takes it in bf16, and only an affine bank is decoded at load",
+            "is read by a kernel that takes it in bf16, and is of no format decoded at load",
         ));
     }
     Ok((n as usize, k as usize))
@@ -1996,6 +2096,7 @@ fn warm(
         banks: banks(trace, places),
         bank_region: None,
         zero_plane: 0,
+        served: Served::default(),
         decoded: Vec::new(),
         hosted,
         unchecked: (!filed.is_empty()).then_some(artifact),

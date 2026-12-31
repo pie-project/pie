@@ -65,6 +65,8 @@ pub struct GdnDevice {
     pub smem_optin: Option<u32>,
     /// The most rows a fire scans in order.
     pub scan_until: u32,
+    /// Whether the fire's rows are f32, which the staged walks alone read.
+    pub wide: bool,
 }
 
 /// The walk a chunked gated-delta fire takes.
@@ -100,14 +102,14 @@ impl GdnDevice {
     /// The walk a chunked fire of `rows` rows takes at `shape` on this
     /// device: a fire scanning in order (`scanned`: a verify's tail, a
     /// serial walk), or of no more rows than the device scans in order,
-    /// or of widths no wide walk takes, staged; else the tcgen05 walk where
+    /// of f32 rows, or of widths no wide walk takes, staged; else the tcgen05 walk where
     /// the device runs it and the fire lands no snapshot (`snapshots`), the
     /// two-launch scan where its blocks hold it, the three launches where
     /// they do not.
     #[must_use]
     pub fn walk(self, rows: u32, shape: GdnShape, scanned: bool, snapshots: bool) -> GdnWalk {
-        let wide = shape.k_dim == 128 && shape.v_dim == 128;
-        if !wide || scanned || rows <= self.scan_until {
+        let full = shape.k_dim == 128 && shape.v_dim == 128;
+        if self.wide || !full || scanned || rows <= self.scan_until {
             return GdnWalk::Staged;
         }
         if self.tc5 && !snapshots {
@@ -152,6 +154,7 @@ mod tests {
             fused: true,
             smem_optin: Some(99 * 1024),
             scan_until: 32,
+            wide: false,
         };
         let h100 = GdnDevice {
             smem_optin: Some(227 * 1024),
@@ -171,5 +174,7 @@ mod tests {
         assert_eq!(l40s.walk(33, WIDE, true, false), GdnWalk::Staged);
         let narrow = GdnShape { k_dim: 64, ..WIDE };
         assert_eq!(h100.walk(77_936, narrow, false, false), GdnWalk::Staged);
+        let f32s = GdnDevice { wide: true, ..b200 };
+        assert_eq!(f32s.walk(77_936, WIDE, false, false), GdnWalk::Staged);
     }
 }

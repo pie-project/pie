@@ -1,8 +1,12 @@
 mod blocks;
 mod channel;
 mod dense;
+mod drafting_rows;
 mod kv_append;
 mod kv_ends;
+mod latent_append;
+mod long_run;
+mod many_rows;
 mod mla_loop;
 mod packing_bounds;
 mod pool;
@@ -11,3 +15,5 @@ mod rel_pos;
 mod ring;
 mod score;
 mod sdpa;
+mod window;
+mod window_sink;

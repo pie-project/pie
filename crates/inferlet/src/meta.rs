@@ -75,11 +75,16 @@ pub enum Guidance {
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
 /// `channels` interleaved channels at `sample_rate` Hz, one latent frame
-/// covering the latent's `temporal_compression` samples.
+/// covering the latent's `temporal_compression` samples; the `longest` sound
+/// its release makes, in samples a channel, where it bounds one; and the
+/// `window` its release denoises whatever sound is asked, in samples too, the
+/// sound cut from its start, where it denoises one length alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioSpace {
     pub sample_rate: u32,
     pub channels: u32,
+    pub longest: Option<u32>,
+    pub window: Option<u32>,
 }
 
 /// The prediction target a schedule's velocity is.
@@ -380,14 +385,16 @@ impl LatentSpace {
 }
 
 impl AudioSpace {
-    /// The waveform `meta` states (`audio`: `sample_rate`, `channels`),
-    /// where it states one.
+    /// The waveform `meta` states (`audio`: `sample_rate`, `channels`,
+    /// `longest` and `window`), where it states one.
     #[must_use]
     pub fn of(meta: &Value) -> Option<AudioSpace> {
         let audio = meta.get("audio")?;
         Some(AudioSpace {
             sample_rate: int(audio.get("sample_rate")).filter(|&r| r > 0)?,
             channels: int(audio.get("channels")).filter(|&c| c > 0)?,
+            longest: int(audio.get("longest")),
+            window: int(audio.get("window")).filter(|&w| w > 0),
         })
     }
 }
@@ -671,6 +678,25 @@ impl TextPad {
     }
 }
 
+/// The reading that encodes a prompt for the denoiser, as `meta.text.reading`
+/// names it: a model that states none is refused, no reading taken for it by
+/// its name.
+pub fn text_reading_of(meta: &Value) -> Result<String, String> {
+    match at(meta, &["text", "reading"]) {
+        Some(Value::String(name)) => Ok(name.clone()),
+        Some(said) => Err(format!("`text.reading` is a reading's name, not {said}")),
+        None => {
+            Err("the model states no `text.reading`, the reading a prompt is encoded by".into())
+        }
+    }
+}
+
+/// The reading that encodes a prompt for the bound model's denoiser
+/// ([`text_reading_of`]).
+pub fn text_reading() -> Result<String, String> {
+    text_reading_of(&meta_value()?)
+}
+
 /// The name of the tokenizer the `text` reading reads a prompt by, of the
 /// model's `names`: the one `meta.text.tokenizer` states, else the model's
 /// only one. A model of several states which (no first one, nor one by its
@@ -796,6 +822,16 @@ mod tests {
         let at_50 = sigma / (1.0 + sigma);
         assert!((Start::UnitVariance.scale(at_50) - 13.158_469 / (1.0 + sigma)).abs() < 1e-6);
         assert_eq!(Start::Sigma.scale(s), s);
+    }
+
+    #[test]
+    fn the_reading_a_prompt_is_encoded_by_is_the_one_named() {
+        let read = |meta: Value| super::text_reading_of(&meta);
+        assert_eq!(read(json!({"text": {"reading": "te"}})), Ok("te".into()));
+        let why = read(json!({"text": {"max_tokens": 512}})).unwrap_err();
+        assert!(why.contains("states no `text.reading`"), "{why}");
+        let why = read(json!({"text": {"reading": 2}})).unwrap_err();
+        assert!(why.contains("a reading's name"), "{why}");
     }
 
     #[test]

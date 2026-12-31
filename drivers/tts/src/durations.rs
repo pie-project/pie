@@ -8,9 +8,10 @@
 //!   row `style` (the decoder's `style` columns, then the predictor's);
 //! - `plbert`: the phonemes' tokens to `bert_hidden` and `text_embed` rows;
 //! - `text_conv`: the embedded rows (`embedded`, voxels) to `text_conv`;
-//! - `lstm.<name>`: a step of a BiLSTM a row (`fwd_x`, `bwd_x`, the states
-//!   `fwd_h`, `fwd_c`, `bwd_h`, `bwd_c`, f32, and `style` where it reads
-//!   one) to the next states: `lstm.text` over `text_conv`'s rows, then
+//! - `lstm.<name>`: `lstm_steps` steps of a BiLSTM, their rows side by side
+//!   (`fwd_x`, `bwd_x`, the states `fwd_h`, `fwd_c`, `bwd_h`, `bwd_c`, f32,
+//!   and `style` where it reads one), to each step's `h` (`fwd_y`, `bwd_y`)
+//!   and the last states: `lstm.text` over `text_conv`'s rows, then
 //!   `lstm.p0`, `lstm.p1`, .. each over the one before from `bert_hidden`,
 //!   `lstm.dur` over the last of them and `lstm.shared` over its rows
 //!   aligned to frames;
@@ -27,23 +28,29 @@
 //!   (`magnitude`, `phase`) of the audio's frames past the first, which
 //!   [`Stft::inverse`] turns to `frame_samples` samples a frame.
 //!
-//! The request's `input` is the phonemes the model reads (`input:
-//! "phonemes"`): its tokenizer maps each, between `bos` and `eos`. The
-//! phonemes come from the release's G2P, outside the engine.
+//! The model reads phonemes (`input: "phonemes"`): its tokenizer maps each,
+//! between `bos` and `eos`. A request's text is written in them as the
+//! release's G2P does ([`crate::said`], by the language of its voice), or the
+//! request gives them itself.
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
 use inferlet::vocoder::{SineSource, Stft};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// What the model states of its speech (`meta.durations`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Meta {
     /// The audio's sample rate.
     pub rate: u32,
-    /// What the request's `input` is read as: `phonemes`.
+    /// What it is told: `phonemes`.
     pub input: String,
+    /// The language a voice speaks, by its name's first letter, where a text of
+    /// it is read ([`crate::said`]).
+    #[serde(default)]
+    pub languages: BTreeMap<char, String>,
     pub bos: u32,
     pub eos: u32,
     /// The most tokens (phonemes, `bos` and `eos`) a request reads.
@@ -53,6 +60,8 @@ pub struct Meta {
     /// A voice's style rows, one by the phonemes' count.
     pub voice_rows: u32,
     pub default_voice: String,
+    /// The rows a fire steps an LSTM over.
+    pub lstm_steps: usize,
     /// A style's columns: the decoder's, then as many the predictor's.
     pub style: usize,
     /// The samples a frame decodes to.
@@ -89,6 +98,19 @@ impl Meta {
         )
     }
 
+    /// This as the load seats it: a clip reads no more tokens than its text's
+    /// rows bind.
+    ///
+    /// # Errors
+    ///
+    /// The model has no lane its text is read by.
+    pub fn seated(mut self) -> Result<Meta> {
+        let conv = Lane::of("text_conv")?;
+        let rows = conv.most().chain([model::max_pass_rows()]);
+        self.max_tokens = held(self.max_tokens, rows);
+        Ok(self)
+    }
+
     /// The voice `name` names (case aside).
     pub fn voice(&self, name: &str) -> Option<usize> {
         self.voices
@@ -117,14 +139,18 @@ impl Lane {
         self.decl.inputs.iter().any(|i| i.name == name)
     }
 
-    /// The rows each of its voxel inputs may bind a lane, where it states
-    /// a most.
+    /// The rows a lane may bind of its voxel inputs: what each states, and
+    /// what a pass of this reading seats.
     fn most(&self) -> impl Iterator<Item = u32> + '_ {
-        self.decl
-            .inputs
-            .iter()
-            .filter(|i| i.axis == model::InputAxis::Voxel)
+        let reading = [("reading".to_string(), self.reading.clone())];
+        // (none stated is 0)
+        let pass = model::max_pass_voxels(&reading)
+            .ok()
+            .filter(|&rows| rows > 0);
+        let voxels = (self.decl.inputs.iter()).filter(|i| i.axis == model::InputAxis::Voxel);
+        voxels
             .filter_map(|i| i.rows.and_then(model::RowCount::most))
+            .chain(pass)
     }
 
     fn width(&self, name: &str) -> Result<usize> {
@@ -258,53 +284,99 @@ impl Lane {
         Ok(got)
     }
 
-    /// The BiLSTM over `xs` (`width` a row), stepped a row a fire, `style`
+    /// The BiLSTM over `xs` (`width` a row), `steps` rows a fire, `style`
     /// beside each row where the lane reads one: each row's forward state,
-    /// then its backward.
+    /// then its backward. It is one pass sent as often as it takes, each fire
+    /// leaving the next its rows and its states on the device.
     async fn bilstm(
         &self,
         xs: &[f32],
         width: usize,
+        steps: usize,
         style: &[f32],
         pipe: &Pipeline,
     ) -> Result<Vec<f32>> {
         let t = xs.len() / width;
         let half = self.width("fwd_h")?;
-        let mut out = vec![0f32; t * 2 * half];
-        let (mut fh, mut fc, mut bh, mut bc) = (
-            vec![0f32; half],
-            vec![0f32; half],
-            vec![0f32; half],
-            vec![0f32; half],
-        );
-        let styled = self.reads("style");
-        for step in 0..t {
-            let back = t - 1 - step;
-            let fx = &xs[step * width..][..width];
-            let bx = &xs[back * width..][..width];
-            let mut inputs: Vec<(&str, &[f32])> = vec![
-                ("fwd_x", fx),
-                ("bwd_x", bx),
-                ("fwd_h", &fh),
-                ("fwd_c", &fc),
-                ("bwd_h", &bh),
-                ("bwd_c", &bc),
-            ];
-            if styled {
-                inputs.push(("style", style));
+        let fires = t.div_ceil(steps);
+        let (row, wide) = ((steps * width) as u32, (steps * half) as u32);
+        // (a run past the last, which the last fire leaves and none reads)
+        let table =
+            |back| Channel::from_shaped([fires as u32 + 1, row], runs(xs, width, steps, back));
+        let tables = [table(false), table(true)];
+        let first =
+            |back| Channel::from_shaped([1, row], &runs(xs, width, steps, back)[..row as usize]);
+        let rows = [first(false), first(true)];
+        let zeros = vec![0f32; half];
+        let states: [Channel; 4] =
+            std::array::from_fn(|_| Channel::from_shaped([1, half as u32], zeros.as_slice()));
+        let at = Channel::from([1u32]);
+        let said: [Channel; 2] =
+            std::array::from_fn(|_| Channel::new([1, wide], dtype::f32).capacity(AHEAD as u32));
+        let pass = self.pass()?;
+        pass.release_on_drop();
+        for (name, rows) in ["fwd_x", "bwd_x"].iter().zip(&rows) {
+            pass.input(0, name, rows)?;
+        }
+        for (name, state) in STATES.iter().zip(&states) {
+            pass.input(0, name, state)?;
+        }
+        if self.reads("style") {
+            let style = Channel::from_shaped([1, style.len() as u32], style);
+            pass.input(0, "style", &style)?;
+        }
+        pass.epilogue(move || {
+            let out = |name, width| reshape(intrinsics::output_rows(0, name, 1), [1, width]);
+            for (name, said) in ["fwd_y", "bwd_y"].iter().zip(&said) {
+                said.put(out(name, wide));
             }
-            let next = self
-                .rows(&[0], &inputs, &["fwd_h", "fwd_c", "bwd_h", "bwd_c"], pipe)
-                .await?;
-            let [nfh, nfc, nbh, nbc]: [Vec<f32>; 4] = next
-                .try_into()
-                .map_err(|_| "a step writes four states".to_string())?;
-            out[step * 2 * half..][..half].copy_from_slice(&nfh);
-            out[back * 2 * half + half..][..half].copy_from_slice(&nbh);
-            (fh, fc, bh, bc) = (nfh, nfc, nbh, nbc);
+            for (name, state) in STATES.iter().zip(&states) {
+                state.put(out(name, half as u32));
+            }
+            let next = at.take();
+            for (table, rows) in tables.iter().zip(&rows) {
+                rows.put(reshape(gather(table.read(), &next), [1, row]));
+            }
+            at.put(&next + 1u32);
+        });
+        // (no more on their way than the channels hold)
+        let mut out = vec![0f32; t * 2 * half];
+        let (frame, mut sent) = (frame_size().min(AHEAD), 0);
+        for (fire, from) in (0..t).step_by(steps).enumerate() {
+            while sent < fires && sent + frame <= fire + AHEAD {
+                let slots = vec![Some(&pass); frame.min(fires - sent)];
+                submit_frame(pipe, &slots)
+                    .with_context(|| format!("the `{}` fires", self.reading))?;
+                sent += slots.len();
+            }
+            let forward: Vec<f32> = said[0].take_host().await?;
+            let backward: Vec<f32> = said[1].take_host().await?;
+            let rows = forward.chunks(half).zip(backward.chunks(half));
+            for (at, (f, b)) in (from..t).zip(rows) {
+                out[at * 2 * half..][..half].copy_from_slice(f);
+                out[(t - 1 - at) * 2 * half + half..][..half].copy_from_slice(b);
+            }
         }
         Ok(out)
     }
+}
+
+/// The most of an LSTM's fires on their way, whose rows its channels hold.
+const AHEAD: usize = 32;
+/// A BiLSTM's state, as its lane names it.
+const STATES: [&str; 4] = ["fwd_h", "fwd_c", "bwd_h", "bwd_c"];
+
+/// The rows of `xs` in runs of `steps` side by side, and a run more, `back`
+/// from its last row on: zeros past its end, which either way come after every
+/// row, so no state that is read has seen them.
+fn runs(xs: &[f32], width: usize, steps: usize, back: bool) -> Vec<f32> {
+    let t = xs.len() / width;
+    let mut out = vec![0f32; (t.div_ceil(steps) + 1) * steps * width];
+    for (row, out) in (0..t).zip(out.chunks_mut(width)) {
+        let row = if back { t - 1 - row } else { row };
+        out.copy_from_slice(&xs[row * width..][..width]);
+    }
+    out
 }
 
 /// Each row of `rows` (`width` a row) repeated as many times as `dur` says.
@@ -316,6 +388,12 @@ fn aligned(rows: &[f32], width: usize, dur: &[usize]) -> Vec<f32> {
         }
     }
     out
+}
+
+/// The most tokens a clip of this load reads of the model's `most`: the fewest
+/// rows an input of one a token binds.
+fn held(most: usize, rows: impl IntoIterator<Item = u32>) -> usize {
+    (rows.into_iter()).fold(most, |most, rows| most.min(rows as usize))
 }
 
 /// The most frames one clip holds: the fewest each bound allows, a bound
@@ -364,7 +442,7 @@ fn frames_of(logits: &[f32], speed: f32) -> usize {
 ///
 /// # Errors
 ///
-/// No phoneme the model reads, or more than it holds.
+/// No phoneme the model reads, or more than a clip holds.
 pub fn tokens(meta: &Meta, phonemes: &str) -> Result<Vec<u32>> {
     let ids = model::encode(phonemes);
     if ids.is_empty() {
@@ -376,7 +454,7 @@ pub fn tokens(meta: &Meta, phonemes: &str) -> Result<Vec<u32>> {
     out.push(meta.eos);
     if out.len() > meta.max_tokens {
         return Err(format!(
-            "`input` reads as {} tokens, past the model's {}",
+            "`input` reads as {} tokens, past the {} one clip of this load reads",
             out.len(),
             meta.max_tokens
         ));
@@ -439,8 +517,9 @@ pub async fn speak(
         )
         .await?
         .remove(0);
+    let steps = meta.lstm_steps.max(1);
     let t_en = lane("lstm.text")?
-        .bilstm(&t_conv, width, &[], &pipe)
+        .bilstm(&t_conv, width, steps, &[], &pipe)
         .await?;
 
     let mut d = bert;
@@ -448,9 +527,11 @@ pub async fn speak(
         let Ok(step) = Lane::of(&format!("lstm.p{i}")) else {
             break;
         };
-        d = step.bilstm(&d, width, s_pros, &pipe).await?;
+        d = step.bilstm(&d, width, steps, s_pros, &pipe).await?;
     }
-    let dur_rows = lane("lstm.dur")?.bilstm(&d, width, s_pros, &pipe).await?;
+    let dur_rows = lane("lstm.dur")?
+        .bilstm(&d, width, steps, s_pros, &pipe)
+        .await?;
     let logits = lane("duration")?
         .rows(&vec![0; n], &[("x", &dur_rows)], &["durations"], &pipe)
         .await?
@@ -479,18 +560,13 @@ pub async fn speak(
 
     let shared_in = aligned(&d, width, &dur);
     let shared = lane("lstm.shared")?
-        .bilstm(&shared_in, width, s_pros, &pipe)
+        .bilstm(&shared_in, width, steps, s_pros, &pipe)
         .await?;
-    let mut features = Vec::with_capacity(frames * (width + meta.style));
-    for f in 0..frames {
-        features.extend_from_slice(&shared[f * width..][..width]);
-        features.extend_from_slice(s_pros);
-    }
     let fr = meta.f0_frames;
     let mut pros = prosody
         .clip(
             frames as u32,
-            &[("features", &features)],
+            &[("aligned", &shared), ("style", &s_pros.repeat(frames))],
             &[
                 ("f0", (frames * fr) as u32),
                 ("energy", (frames * fr) as u32),
@@ -530,17 +606,12 @@ pub async fn speak(
     }
 
     let asr = aligned(&t_en, width, &dur);
-    let packed = width + 2 * fr + meta.style + sf * 2 * bins;
-    let mut feats = Vec::with_capacity(frames * packed);
+    let mut source = Vec::with_capacity(frames * sf * 2 * bins);
     for q in 0..frames {
-        feats.extend_from_slice(&asr[q * width..][..width]);
-        feats.extend_from_slice(&f0[q * fr..][..fr]);
-        feats.extend_from_slice(&energy[q * fr..][..fr]);
-        feats.extend_from_slice(s_dec);
         for plane in [&spec.magnitude, &spec.phase] {
             for b in 0..bins {
                 for j in 0..sf {
-                    feats.push(plane[(1 + q * sf + j) * bins + b]);
+                    source.push(plane[(1 + q * sf + j) * bins + b]);
                 }
             }
         }
@@ -549,7 +620,13 @@ pub async fn speak(
     let mut bins_out = vocoder
         .clip(
             frames as u32,
-            &[("features", &feats)],
+            &[
+                ("aligned", &asr),
+                ("f0", &f0),
+                ("energy", &energy),
+                ("style", &s_dec.repeat(frames)),
+                ("source", &source),
+            ],
             &[("magnitude", out_frames), ("phase", out_frames)],
             &pipe,
         )
@@ -570,6 +647,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_run_past_the_rows_is_filled_up_after_them() {
+        let rows = [1.0, 2.0, 3.0];
+        assert_eq!(runs(&rows, 1, 2, false), [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]);
+        assert_eq!(runs(&rows, 1, 2, true), [3.0, 2.0, 1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn a_phoneme_is_held_for_its_frames() {
         // sigmoids of 50 logits: 2.4 frames rounds to 2, none to 1
         let mut logits = vec![-20.0f32; 50];
@@ -582,6 +666,13 @@ mod tests {
             aligned(&[1.0, 2.0, 3.0, 4.0], 2, &[2, 1]),
             [1.0, 2.0, 1.0, 2.0, 3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn a_clip_reads_no_more_tokens_than_the_load_seats() {
+        assert_eq!(held(512, [472, 4096]), 472);
+        assert_eq!(held(512, [4096]), 512);
+        assert_eq!(held(512, []), 512);
     }
 
     #[test]
@@ -618,7 +709,7 @@ mod tests {
         let meta = serde_json::json!({"durations": {
             "rate": 24000, "input": "phonemes", "bos": 0, "eos": 0, "max_tokens": 512,
             "voices": ["af_heart", "am_adam"], "voice_rows": 510, "default_voice": "af_heart",
-            "style": 128, "frame_samples": 600, "f0_frames": 2, "source_frames": 120,
+            "lstm_steps": 16, "style": 128, "frame_samples": 600, "f0_frames": 2, "source_frames": 120,
             "source": {"rate": 24000, "harmonics": 9, "integrate": 300, "sine_amp": 0.1,
                        "noise_std": 0.003, "voiced_threshold": 10.0},
             "istft": {"n_fft": 20, "hop": 5, "win_length": 20}}});

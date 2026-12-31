@@ -26,11 +26,16 @@ struct Params {
     uint piece_atoms;
     // The voxels a record holds.
     int held;
+    // The window's first clip in `slots`, bound whole.
+    uint kept_row;
     int channels;
     int frames;
     int clips;
     // `x`'s row 0 in the grid's fire-wide rows.
     int x_base;
+    // The first element of the window in `x` and `grid`, bound whole.
+    uint x0;
+    uint grid0;
 };
 PIE_PARAMS_FIRED(7, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -47,7 +52,7 @@ float value_of(uint l, Clip g, uint e, uint moved, uint total) {
         return kept_at(l, from / width, width, from % width);
     }
     int first = (g.off - PIE_FIRE(x_base) + (g.t - params.frames) * clip_plane(g)) * params.channels;
-    return bf16_at(x, uint(first + int(e)));
+    return bf16_at(x, PIE_FIRE(x0) + uint(first + int(e)));
 }
 
 [shader("compute")]
@@ -56,7 +61,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint lane = tid.x + tid.y * PIE_FLAT_SPAN;
     uint width = uint(params.channels);
     for (int l = 0; l < PIE_FIRE(clips); ++l) {
-        Clip g = clip_at(grid, l);
+        Clip g = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
         uint per = uint(clip_plane(g)) * width;
         bool odd = (per & 1u) != 0u;
         // A lane a word of a frame; an odd frame's clip, one.
@@ -65,7 +70,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             lane -= lanes;
             continue;
         }
-        if (g.t <= 0 || pie_state_none(uint(l))) {
+        if (g.t <= 0 || kept_none(uint(l))) {
             return;
         }
         uint total = per * uint(params.frames);

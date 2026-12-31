@@ -1,5 +1,20 @@
 #pragma once
 
+// A plane is bound where its element is the one the kernel reads: the host
+// holds each to its binding's type (`kernels_slang::reads`). A binding of
+// words says more where it is no bf16 pair or code: `[Words]`, that they are
+// moved, or read as a scalar beside them states, whatever their element;
+// `[Floats]`, that each is an f32's bits.
+[__AttributeUsage(_AttributeTargets.Var)]
+struct WordsAttribute {};
+[__AttributeUsage(_AttributeTargets.Var)]
+struct FloatsAttribute {};
+
+// The fewest lanes a subgroup may hold for an entry whose folds count on
+// them: no device of narrower ones builds it (`kernels_slang::holds_lanes`).
+[__AttributeUsage(_AttributeTargets.Function)]
+struct LanesAttribute { int least; };
+
 // A kernel's scalars: a push constant on SPIR-V (backend-vulkan pushes them,
 // and a recording keeps them), a uniform block at `binding_`, the slot after
 // the buffers, on WGSL (backend-wgpu binds them there). Either way the fields

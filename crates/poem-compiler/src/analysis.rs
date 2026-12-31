@@ -7,7 +7,7 @@
 
 use poem_ir::{ClassTable, Def, Operands, RowAxis, Trace, Ty, resolve_classes};
 
-use crate::{Error, MAX_CLASSES, MAX_FACTS};
+use crate::{Error, MAX_CLASSES};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
@@ -25,10 +25,7 @@ pub struct Analysis {
 /// facts, guards that leave a request uncovered, or a struct read across
 /// classes.
 pub fn analyze(trace: &Trace) -> Result<Analysis, Error> {
-    let facts = poem_ir::fact_width(trace);
-    if facts > MAX_FACTS {
-        return Err(Error::TooManyFacts { facts });
-    }
+    crate::swept(trace)?;
     let classes = resolve_classes(trace).map_err(Error::Classes)?;
     if classes.classes.len() > MAX_CLASSES {
         return Err(Error::TooManyClasses {

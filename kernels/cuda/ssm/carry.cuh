@@ -77,6 +77,14 @@ struct Carry {
     // carries `CARRY_ROWS`.
     const RsRows* lane_rows;
 
+    // The carried rows of the window's lanes on.
+    __device__ __forceinline__ Carry cut(const Cut& at) const {
+        Carry own = *this;
+        own.lanes = at(by_lanes(lanes));
+        own.commit_len = at(by_lanes(commit_len));
+        return own;
+    }
+
     // The page slot buffer token `tok` of lane `l` lies in, and its row in it.
     __device__ __forceinline__ void locate(const CarryLane& l, u32 tok, u64& slot, u32& row) const {
         if (l.page_off & CARRY_ROWS) {

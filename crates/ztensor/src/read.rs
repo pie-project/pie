@@ -382,6 +382,12 @@ impl Source {
         if prefix.is_empty() {
             return Ok(self);
         }
+        self.renamed(|name| format!("{prefix}{name}"))
+    }
+
+    /// This source with each tensor under the name `f` gives it; refused
+    /// where two would share one.
+    pub fn renamed(self, f: impl Fn(&str) -> String) -> Result<Source> {
         let Source {
             stores,
             catalog,
@@ -393,15 +399,23 @@ impl Source {
         } = self;
         Ok(Source {
             stores,
-            catalog: catalog.renamed(|name| format!("{prefix}{name}"))?,
+            catalog: catalog.renamed(&f)?,
             stated,
             manifest: None,
             data_shard,
             clashed: (clashed.into_iter())
-                .map(|(name, why)| (format!("{prefix}{name}"), why))
+                .map(|(name, why)| (f(&name), why))
                 .collect(),
             vocab,
         })
+    }
+
+    /// This source holding of its tensors those `keeps` answers for alone.
+    #[must_use]
+    pub fn keeping(mut self, keeps: impl Fn(&str) -> bool) -> Source {
+        self.catalog.retain(&keeps);
+        self.clashed.retain(|name, _| keeps(name));
+        self
     }
 
     /// `model` with the containers `beside` it (sidecars a user writes next
@@ -807,17 +821,49 @@ impl<'a> Tensor<'a> {
         }
     }
 
-    pub fn verify_block(&self, which: u64, bytes: &[u8]) -> Result<()> {
-        let (Some(blocks), Some(digest)) = (&self.entry.blocks, &self.entry.digest) else {
-            return Err(Error::Unsupported(format!(
+    fn stated(&self) -> Result<(&'a Blocks, DigestAlgorithm)> {
+        match (&self.entry.blocks, &self.entry.digest) {
+            (Some(blocks), Some(digest)) => Ok((blocks, digest.algorithm()?)),
+            _ => Err(Error::Unsupported(format!(
                 "{:?} carries no block digests",
                 self.name
-            )));
+            ))),
+        }
+    }
+
+    /// Page `nth` of its blocks' digests as the file holds it, checked
+    /// against the manifest where `check`: one checked before need not be
+    /// again.
+    pub fn digest_page(&self, nth: u64, check: bool) -> Result<Cow<'a, [u8]>> {
+        let (blocks, algorithm) = self.stated()?;
+        let (at, stated) = blocks
+            .page(nth, self.nbytes())
+            .ok_or_else(|| Error::NotFound(format!("{:?}: digest page {nth}", self.name)))?;
+        let (store, len) = (self.store(), at.end - at.start);
+        let page = match store.slice(at.start, len)? {
+            Some(page) => page,
+            None => Cow::Owned(store.read(at.start, len)?),
         };
-        let expected = blocks
-            .digest(which)
+        if check && algorithm.digest(&page).value != stated {
+            return Err(Error::reject(
+                Rule::Digest,
+                format!(
+                    "page {nth} of the block digests of {:?} (bytes {}..{} of the file) is not \
+                     what the manifest states",
+                    self.name, at.start, at.end
+                ),
+            ));
+        }
+        Ok(page)
+    }
+
+    pub fn verify_block(&self, which: u64, bytes: &[u8]) -> Result<()> {
+        let (blocks, algorithm) = self.stated()?;
+        let span = blocks
+            .span(which, self.nbytes())
             .ok_or_else(|| Error::NotFound(format!("{:?}: block {which}", self.name)))?;
-        let span = blocks.span(which, self.nbytes()).unwrap_or(0..0);
+        let (page, within) = blocks.place(which);
+        let page = self.digest_page(page, true)?;
         if bytes.len() as u64 != span.end - span.start {
             return Err(Error::InvalidInput(format!(
                 "{:?}: block {which} is {} bytes, {} given",
@@ -826,7 +872,7 @@ impl<'a> Tensor<'a> {
                 bytes.len()
             )));
         }
-        if digest.algorithm()?.digest(bytes).value != expected {
+        if algorithm.digest(bytes).value != page[within] {
             return Err(Error::reject(
                 Rule::Digest,
                 format!("digest mismatch for {:?} block {which}", self.name),

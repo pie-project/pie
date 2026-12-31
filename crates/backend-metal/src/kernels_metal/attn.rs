@@ -9,6 +9,7 @@ pub mod rel_pos;
 pub mod score;
 pub mod split;
 pub mod voxel;
+pub mod voxel_window;
 
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
@@ -3810,7 +3811,7 @@ pub fn kv_ends(
     ctx: &Ctx<'_>,
     request_of_token: Tensor,
     pool: &KvPool,
-    last_page_lens: Tensor,
+    last_page_lens: poem_exec::fire::reach::ByFireLane<Tensor>,
     ends: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.kv_ends";
@@ -3824,7 +3825,7 @@ pub fn kv_ends(
         &[
             request_of_token.arg(),
             pool.page_indptr.arg(),
-            last_page_lens.arg(),
+            last_page_lens.get().arg(),
             pool.page_size.arg(),
             ends.arg_mut(),
             stated(OP, rows)?.arg(),

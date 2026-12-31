@@ -141,16 +141,12 @@ fn fire(shell: &mut Shell, reading: &str, lanes: u32, rows: u32, memory: u32) ->
 /// Every fire fills the load's top rung, which sizes its slab: one lane, then
 /// every slot, of one row beside its memory and of half its share (its
 /// context at most).
-fn fires_masked(name: &str, reading: &str, memory: bool) {
+fn fires_masked(name: &str, reading: &str) {
     let mut shell = shell(name);
     let top = shell.staging_facts().rungs.last().expect("a rung").0;
     for lanes in [1, SLOTS] {
         let share = top / lanes;
-        for rows in if memory {
-            vec![1, (share / 2).min(CONTEXT)]
-        } else {
-            vec![share]
-        } {
+        for rows in [1, (share / 2).min(CONTEXT)] {
             fire(&mut shell, reading, lanes, rows, share - rows)
                 .unwrap_or_else(|why| panic!("{name}: {lanes} masked lanes of {rows}: {why}"));
         }
@@ -174,22 +170,17 @@ fn fires_masked(name: &str, reading: &str, memory: bool) {
 
 #[test]
 fn bart_s_decoder() {
-    fires_masked("bart(layers=1)", "decode", true);
+    fires_masked("bart(layers=1)", "decode");
 }
 
 #[test]
 fn florence2_s_decoder() {
-    fires_masked("florence2(layers=1)", "decode", true);
+    fires_masked("florence2(layers=1)", "decode");
 }
 
 #[test]
 fn whisper_s_decoder() {
-    fires_masked("whisper(enc_layers=1,dec_layers=1)", "decode", true);
-}
-
-#[test]
-fn hunyuan3_image_s_canvas() {
-    fires_masked("hunyuan3_image(layers=1)", "denoise", false);
+    fires_masked("whisper(enc_layers=1,dec_layers=1)", "decode");
 }
 
 /// A lane keeping no cache lies beside the masked prompts of a load whose

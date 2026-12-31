@@ -411,7 +411,6 @@ impl Run<'_> {
             ),
             Ssm::GatedDelta {
                 qkv,
-                z,
                 gates,
                 state,
                 k_heads,
@@ -441,7 +440,7 @@ impl Run<'_> {
                     }
                     let pool = one_token(self.recurrent_absolute(*state));
                     if Self::plain_state(&pool)
-                        && pool.slab.dtype == dtype::Dtype::Bf16
+                        && pool.slab.dtype == dtype::Dtype::F32
                         && *k_dim > 0
                         && *v_heads > 0
                     {
@@ -474,7 +473,6 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::Bool(false),
                                 poem_ir::BoundAttr::U32(0),
                                 poem_ir::BoundAttr::Bool(pool.write_state),
-                                poem_ir::BoundAttr::Bool(pool.fused_decay),
                                 poem_ir::BoundAttr::Bool(fused_ok),
                                 poem_ir::BoundAttr::Bool(false),
                             ],
@@ -489,7 +487,6 @@ impl Run<'_> {
                     return crate::kernels_cuda::ssm::gated_delta(
                         self.ctx(),
                         self.tensor(*qkv),
-                        self.tensor(*z),
                         self.tensor(*gates),
                         &pool,
                         *k_heads,
@@ -503,7 +500,6 @@ impl Run<'_> {
                     return self.gated_delta_extended(
                         "ssm.gated_delta",
                         *qkv,
-                        *z,
                         *gates,
                         *state,
                         *k_heads,
@@ -526,7 +522,7 @@ impl Run<'_> {
                         && lanes > 0
                     {
                         let pool = self.recurrent_absolute(*state);
-                        if Self::plain_state(&pool) && pool.slab.dtype == dtype::Dtype::Bf16 {
+                        if Self::plain_state(&pool) && pool.slab.dtype == dtype::Dtype::F32 {
                             let qkv_t = self.tensor(*qkv);
                             let yt = self.tensor(*y);
                             let fla_aligned = pool.slot_stride_elems > 0
@@ -557,7 +553,6 @@ impl Run<'_> {
                                     poem_ir::BoundAttr::Bool(true),
                                     poem_ir::BoundAttr::U32(lanes),
                                     poem_ir::BoundAttr::Bool(pool.write_state),
-                                    poem_ir::BoundAttr::Bool(pool.fused_decay),
                                     poem_ir::BoundAttr::Bool(false),
                                     poem_ir::BoundAttr::Bool(fla_aligned),
                                 ],
@@ -576,7 +571,6 @@ impl Run<'_> {
                 self.gated_delta_chunked_with_tail(
                     self.ctx(),
                     self.ragged_lanes(*qkv),
-                    self.tensor(*z),
                     self.tensor(*gates),
                     *state,
                     *k_heads,
@@ -1099,6 +1093,7 @@ impl Run<'_> {
                     self.ngram_group_fold(*state, mults.len())?;
                 }
                 Operation::Ssm(Ssm::GatedDelta {
+                    qkv,
                     gates,
                     state,
                     k_heads,
@@ -1110,6 +1105,7 @@ impl Run<'_> {
                     ..
                 }) if *householder > 1 && first(*state) => {
                     self.gated_delta_product_group_fold(
+                        *qkv,
                         *gates,
                         *state,
                         (*k_heads, *v_heads, *k_dim, *v_dim, *householder),
@@ -1168,6 +1164,7 @@ impl Run<'_> {
                             *gate_floor,
                             self.tensor(*dt_bias),
                             self.tensor(*a_log),
+                            self.tensor(*mixed).dtype,
                             &carry,
                             folds,
                             groups,
@@ -1203,6 +1200,7 @@ impl Run<'_> {
                             self.ctx(),
                             &one_token(self.recurrent_whole(*state)),
                             m,
+                            self.tensor(*xbc).dtype,
                             &carry,
                             folds,
                             count,
@@ -1342,6 +1340,7 @@ impl Run<'_> {
     /// layer's step.
     fn gated_delta_product_group_fold(
         &self,
+        qkv: ValueId,
         gates: ValueId,
         state: ValueId,
         dims: (u32, u32, u32, u32, u32),
@@ -1357,6 +1356,7 @@ impl Run<'_> {
             self.ctx(),
             &one_token(self.recurrent_whole(state)),
             dims,
+            self.tensor(qkv).dtype,
             &carry,
             folds,
             groups,
@@ -1735,7 +1735,6 @@ impl Run<'_> {
         &self,
         op: &'static str,
         qkv: ValueId,
-        z: ValueId,
         gates: ValueId,
         state: ValueId,
         k_heads: u32,
@@ -1770,8 +1769,6 @@ impl Run<'_> {
                 out
             }
         };
-        // `gated_delta_chunked` ignores `z`; avoid launching a dead `rs_ext_gather` per layer.
-        let z_t = self.tensor(z);
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
         self.gated_delta_chunked_with_tail(
@@ -1780,7 +1777,6 @@ impl Run<'_> {
                 data: qkv_ext,
                 indptr: csr,
             },
-            z_t,
             gates_ext,
             state,
             k_heads,
@@ -1804,16 +1800,12 @@ impl Run<'_> {
     }
 
     /// Runs `gated_delta_chunked` for both non-extended verify/replay and
-    /// extended replay paths. Forces `fused_decay = true` (matching
-    /// `gdn_step_carried`'s single-round FP32 state update and reduction order)
-    /// for buffered/verify/replay passes (`rs_planes`, `commit_len`, `begin_at`,
-    /// or short verify rows `<= 8`), leaving long plain prefills untouched.
+    /// extended replay paths.
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_chunked_with_tail(
         &self,
         ctx: &crate::kernels_cuda::jit::Ctx,
         qkv: RaggedTensor,
-        z: crate::kernels_cuda::Tensor,
         gates: crate::kernels_cuda::Tensor,
         state: ValueId,
         k_heads: u32,
@@ -1822,37 +1814,11 @@ impl Run<'_> {
         v_dim: u32,
         y: &mut crate::kernels_cuda::Tensor,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        let mut pool = self.recurrent_absolute(state);
-        let tail_opt = self.recurrent_tail_absolute(state);
-        let match_carried = self.rs_planes().is_some()
-            || !pool.commit_len.is_absent()
-            || !pool.begin_at.is_absent()
-            || tail_opt.is_some()
-            || y.rows <= 8;
-        if match_carried {
-            pool.fused_decay = true;
-        }
-        let tail = tail_opt.map(|mut t| {
-            if match_carried {
-                t.fused_decay = true;
-            }
-            t
-        });
-        // ROCm has no chunked gated-delta kernel.
-        #[cfg(feature = "rocm")]
-        {
-            let _ = (
-                ctx, qkv, z, gates, pool, tail, k_heads, v_heads, k_dim, v_dim, y,
-            );
-            Err(crate::kernels_cuda::Error::Unsupported {
-                op: "ssm.gated_delta_chunked",
-            })
-        }
-        #[cfg(not(feature = "rocm"))]
+        let pool = self.recurrent_absolute(state);
+        let tail = self.recurrent_tail_absolute(state);
         crate::kernels_cuda::ssm::gated_delta_chunked_with_tail(
             ctx,
             qkv,
-            z,
             gates,
             &pool,
             tail.as_ref(),
@@ -1992,43 +1958,31 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
             folds.push(fold);
         }
     };
-    if poem_compiler::rs::buffered_convs(trace, true)
-        .next()
-        .is_some()
-    {
-        add(FoldKernel::Conv1d);
+    let element = |value: ValueId| match trace.values.get(value.0 as usize).map(|v| &v.ty) {
+        Some(poem_ir::Ty::Tensor { dtype, .. }) => *dtype,
+        _ => dtype::Dtype::Bf16,
+    };
+    for conv in poem_compiler::rs::buffered_convs(trace) {
+        add(FoldKernel::Conv1d(element(conv.x)));
     }
     for node in &trace.nodes {
         match &node.op {
             Operation::Gather(poem_ir::Gather::NgramIds { .. }) => add(FoldKernel::NgramIds),
             Operation::Ssm(Ssm::GatedDelta {
-                state, householder, ..
+                qkv, householder, ..
             }) if *householder > 1 => {
-                // A state row is a byte slab in the trace; its elements are
-                // the row's dtype, the one the fold reads.
-                let dtype = match trace.values.get(state.0 as usize) {
-                    Some(poem_ir::ValueDecl {
-                        def: poem_ir::Def::Cache(row),
-                        ..
-                    }) => match trace.caches.get(*row as usize) {
-                        Some(poem_ir::CacheRow::State { dtype, .. }) => Some(*dtype),
-                        _ => None,
-                    },
-                    Some(poem_ir::ValueDecl {
-                        ty: poem_ir::Ty::Tensor { dtype, .. },
-                        ..
-                    }) => Some(*dtype),
-                    _ => None,
-                };
-                if let Some(state) = dtype {
-                    add(FoldKernel::GatedDeltaProduct { state });
-                }
+                add(FoldKernel::GatedDeltaProduct(element(*qkv)));
             }
-            Operation::Ssm(Ssm::GatedDelta { .. }) => add(FoldKernel::GatedDelta),
-            Operation::Ssm(Ssm::Kda { head_dim, .. }) => add(FoldKernel::Kda {
+            Operation::Ssm(Ssm::GatedDelta { qkv, .. }) => {
+                add(FoldKernel::GatedDelta(element(*qkv)))
+            }
+            Operation::Ssm(Ssm::Kda {
+                mixed, head_dim, ..
+            }) => add(FoldKernel::Kda {
                 head_dim: *head_dim,
+                rows: element(*mixed),
             }),
-            Operation::Ssm(Ssm::Mamba2 { z, heads, .. }) => {
+            Operation::Ssm(Ssm::Mamba2 { xbc, z, heads, .. }) => {
                 let head_dim = trace
                     .values
                     .get(z.0 as usize)
@@ -2036,7 +1990,10 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
                     .and_then(|w| u32::try_from(w).ok())
                     .filter(|_| *heads > 0)
                     .map_or(64, |w| w / *heads);
-                add(FoldKernel::Mamba2 { head_dim });
+                add(FoldKernel::Mamba2 {
+                    head_dim,
+                    rows: element(*xbc),
+                });
             }
             _ => {}
         }

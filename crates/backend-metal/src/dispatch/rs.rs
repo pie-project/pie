@@ -185,13 +185,20 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Lands the copies one recurrent op queued, four to a launch. They are
+    /// Lands the copies one recurrent op queued of rows of `row_bytes`, four
+    /// to a launch. They are
     /// disjoint — each lane's rows, its buffer pages, and the extended plane
     /// it lands them in are its own — so a launch runs them side by side
     /// where one launch a copy paid the device's launch cost per row run.
-    fn rs_flush(&self, copies: &[(Tensor, Tensor, u64)]) -> Result<(), Error> {
+    fn rs_flush(
+        &self,
+        op: &'static str,
+        copies: &[(Tensor, Tensor, u64)],
+        row_bytes: u64,
+    ) -> Result<(), Error> {
+        let unit = blit::Unit::of(op, row_bytes)?;
         for chunk in copies.chunks(4) {
-            blit::copy_words_batch(self.ctx(), chunk)?;
+            blit::copy_rows_batch(self.ctx(), unit, chunk)?;
         }
         Ok(())
     }
@@ -318,7 +325,7 @@ impl Run<'_> {
                 )?;
             }
         }
-        self.rs_flush(&copies)?;
+        self.rs_flush(op, &copies, row_bytes)?;
         Ok(ext)
     }
 
@@ -350,6 +357,7 @@ impl Run<'_> {
                 rows,
             );
         }
+        let row_bytes = seat.layout.planes[plane].row_bytes;
         let mut copies = Vec::new();
         #[allow(
             clippy::needless_range_loop,
@@ -372,7 +380,7 @@ impl Run<'_> {
                 )?;
             }
         }
-        self.rs_flush(&copies)
+        self.rs_flush(op, &copies, row_bytes)
     }
 
     pub(crate) fn rs_out(
@@ -457,7 +465,7 @@ impl Run<'_> {
                 u64::from(rows) * row_bytes,
             )?;
         }
-        self.rs_flush(&copies)
+        self.rs_flush(op, &copies, row_bytes)
     }
 
     /// Whether `gates` is read by one node alone, a gated-delta scan.

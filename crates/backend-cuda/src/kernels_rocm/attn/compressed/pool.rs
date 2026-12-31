@@ -6,7 +6,7 @@ use crate::kernels_cuda::attn::index::pool_pitch;
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::mla::{latent, naive};
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, count, kernel, nonzero, refuse, stated,
 };
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
@@ -166,7 +166,11 @@ pub fn state_write(
     state_stride: i64,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_state_write";
-    dtype_dispatch!(OP, kv.dtype, { Bf16 => () });
+    let entry = format!(
+        "::pie::attn::pool_state_write<{}, {}>",
+        kv::element(OP, kv.dtype)?,
+        kv::element(OP, state_kv.dtype)?
+    );
     let state_stride = state_stride_of(OP, state_stride)?;
     let ratio = pooling_ratio(OP, ratio)?;
     let head_dim = count(OP, "the head width this compressor states", head_dim)?;
@@ -190,8 +194,7 @@ pub fn state_write(
     }
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::pool_state_write"))
-            .apply(route_rows(kv.rows, width.unsigned_abs())),
+        Fire::at(kernel(FILE, &entry)).apply(route_rows(kv.rows, width.unsigned_abs())),
         &[
             kv.arg(),
             score.arg(),
@@ -222,7 +225,16 @@ pub fn gather(
     entries: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_gather";
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
+    let entry = format!(
+        "::pie::attn::pool_gather_paged<{}>",
+        kv::element(OP, entries.dtype)?
+    );
+    if state_kv.dtype != entries.dtype {
+        return Err(refuse(
+            OP,
+            "a compressor's state is held in the element of the entry it lands",
+        ));
+    }
     let state_stride = state_stride_of(OP, state_stride)?;
     boundary_tables(OP, &boundary_pos, &boundary_req);
     if entries.width != head_dim {
@@ -252,7 +264,7 @@ pub fn gather(
     };
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::pool_gather_paged"))
+        Fire::at(kernel(FILE, &entry))
             .apply(route_rows(boundary_pos.rows, head_dim.unsigned_abs())),
         &[
             state_kv.arg(),
@@ -322,14 +334,17 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.pool_kv_append";
     let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
+    let entry = format!(
+        "::pie::attn::pool_store_entries<{}, {}>",
+        kv::element(OP, entries.dtype)?,
+        kv::element(OP, pool.keys.dtype)?
+    );
     boundary_tables(OP, &boundary_pos, &boundary_req);
     let head_dim = count(OP, "the pooled entry's width", entries.width)?;
     let div = packing(OP, pool, i64::from(head_dim))?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::pool_store_entries"))
-            .apply(route_rows(entries.rows, entries.width)),
+        Fire::at(kernel(FILE, &entry)).apply(route_rows(entries.rows, entries.width)),
         &[
             entries.arg(),
             pool.keys.arg(),
@@ -369,7 +384,6 @@ fn attend_pool(
     o: &mut Tensor,
     lse: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, read.q.dtype, { Bf16 => () });
     debug_assert_eq!(
         lse.dtype,
         Dtype::F32,
@@ -403,7 +417,9 @@ fn attend_pool(
         None => (0, 0),
     };
 
-    if head_dim == latent::RANK {
+    // (the latent walk reads bf16 rows and a bf16 pool)
+    let narrow = read.q.dtype == Dtype::Bf16 && entries.keys.dtype == Dtype::Bf16;
+    if narrow && head_dim == latent::RANK {
         let max_list = if selection != 0 {
             i64::from(top_k)
         } else {
@@ -449,6 +465,11 @@ fn attend_pool(
             ),
         ));
     }
+    let entry = format!(
+        "::pie::attn::pool_lse_paged<{}, {}>",
+        kv::element(op, read.q.dtype)?,
+        kv::element(op, entries.keys.dtype)?
+    );
     let g = naive::wave_group(num_q_heads, stated(op, rows)?, ctx.multiprocessors(op)?);
     #[allow(clippy::cast_sign_loss)]
     let launch = Launch::grid(
@@ -458,7 +479,7 @@ fn attend_pool(
     .smem(naive::naive_smem_bytes(head_dim));
     ctx.fire(
         op,
-        Fire::at(kernel(FILE, "::pie::attn::pool_lse_paged")).apply(launch),
+        Fire::at(kernel(FILE, &entry)).apply(launch),
         &[
             read.q.arg(),
             entries.keys.arg(),
@@ -585,7 +606,11 @@ pub fn block_mean(
     entries: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_block_mean";
-    dtype_dispatch!(OP, entries.dtype, { Bf16 => () });
+    let entry = format!(
+        "::pie::attn::index_block_mean_paged<{}, {}>",
+        kv::element(OP, entries.dtype)?,
+        kv::element(OP, keys.keys.dtype)?
+    );
     debug_assert!(
         boundary_pos.dtype == Dtype::I32 && boundary_req.dtype == Dtype::I32,
         "`{OP}` reads the i32 block tables `attn.pool_boundary_*` published"
@@ -602,11 +627,8 @@ pub fn block_mean(
     let rows = count(OP, "rows", boundary_pos.rows)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(
-            "attn/pool.hip",
-            "::pie::attn::index_block_mean_paged",
-        ))
-        .apply(Launch::per_row(boundary_pos.rows, POOL_BLOCK)),
+        Fire::at(kernel("attn/pool.hip", &entry))
+            .apply(Launch::per_row(boundary_pos.rows, POOL_BLOCK)),
         &[
             keys.keys.arg(),
             entries.arg(),

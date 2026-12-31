@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
 import * as session from '../session.js';
+import * as system from '../system.js';
 import * as chat from '../chat.js';
 import * as media from '../media.js';
 import * as inferlet from '../index.js';
@@ -26,6 +27,7 @@ describe('package surface', () => {
       'media',
       'model',
       'session',
+      'system',
       'tokenizer',
     ]);
   });
@@ -157,6 +159,14 @@ describe('tokenizer', () => {
     const run = [tokenizer.control('<eos>'), tokenizer.data('<eos>')];
     const ids = tokenizer.get('tokenizer')!.encodeMarked(run);
     expect(Array.from(ids)).toEqual([256, 60, 101, 111, 115, 62]);
+  });
+});
+
+describe('system', () => {
+  it('tells a shared file from none and from a fault', () => {
+    expect(system.shared('words')).toEqual(new Uint8Array([1, 2]));
+    expect(system.shared('others')).toBeUndefined();
+    expect(() => system.shared('../words')).toThrow('not a path');
   });
 });
 

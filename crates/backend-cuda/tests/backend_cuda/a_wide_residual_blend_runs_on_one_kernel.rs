@@ -38,7 +38,7 @@ def forward(s, inputs):
     y = s.prefix(t)
     for query in s.queries:
         y = res_blend(y, blocks, s.gain, 1e-5, query)
-    output("logits", ops.linear.lm_head(ops.gather.rows(y, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(y.read(), s.head))
 
 def model():
     return program(struct(

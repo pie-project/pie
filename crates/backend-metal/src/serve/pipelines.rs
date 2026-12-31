@@ -4,6 +4,16 @@
 use super::stage::Form;
 use super::*;
 
+/// A form the walk's lanes fire: what a request asks beside its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WalkForm {
+    drafts: bool,
+    scores: bool,
+    adapted: bool,
+    /// Its switches, by their set's index.
+    switches: usize,
+}
+
 impl Shell {
     /// What the runtime's host cover depends on here
     /// (`engine::Engine::cover_fingerprint`): the device and its OS release
@@ -235,6 +245,13 @@ impl Shell {
         })
     }
 
+    /// The adapter the walk's lane of `word` names: one where its class is
+    /// corrected, any, for a dry fire reads no plane of it.
+    fn walked_adapter(&self, word: u64) -> Option<u32> {
+        let class = self.compiled.classes.class_of(word)?;
+        self.corrected.contains(class).then_some(0)
+    }
+
     /// Fires refused for an unbuilt pipeline since the last call.
     pub fn take_unbuilt_pipelines(&self) -> u64 {
         self.pipelines.take_unbuilt()
@@ -302,7 +319,8 @@ impl Shell {
         // The forms the walk fires, from the plan: every word a request
         // reaches that serving arms (a plain one, a drafter's verify: plain
         // but for reading its pass's drafts, and one capturing its
-        // attention scores, alone or with drafts), at each rung's prompt
+        // attention scores, alone or with drafts; on a load an adapter
+        // corrects, each of them corrected too), at each rung's prompt
         // and at one row; and on a model serving rs verbs, each under every
         // verb a lane takes (a fold, a buffer folding nothing, a buffer
         // replaying what it held and folding it), so its verify and drain
@@ -312,7 +330,8 @@ impl Shell {
         // A form's switches (a drafted block's lanes, say) are one of the
         // sets the plan's requests state, named by their index.
         let mut switch_sets: Vec<Vec<(String, String)>> = Vec::new();
-        let mut forms: Vec<(bool, bool, usize)> = facts
+        let adapts = !self.corrected.is_empty();
+        let mut forms: Vec<WalkForm> = facts
             .requests()
             .iter()
             .filter(|request| {
@@ -320,6 +339,7 @@ impl Shell {
                     == usize::from(request.query_len() != 1)
                         + usize::from(request.drafts())
                         + usize::from(request.captures_scores())
+                        + usize::from(adapts && request.has_adapter())
                         + request.switches().len()
             })
             .map(|request| {
@@ -332,20 +352,26 @@ impl Shell {
                         switch_sets.push(set);
                         switch_sets.len() - 1
                     });
-                (request.drafts(), request.captures_scores(), at)
+                WalkForm {
+                    drafts: request.drafts(),
+                    scores: request.captures_scores(),
+                    adapted: request.has_adapter(),
+                    switches: at,
+                }
             })
             // A scored form needs the load's capture seat (its `attn.scores`
             // outputs): a pipeline stage ahead of the last holds score ops of
             // its layers but no outputs, so it arms none.
-            .filter(|&(_, scores, _)| !scores || self.capture.is_some())
+            .filter(|form| !form.scores || self.capture.is_some())
             .collect();
         forms.sort_unstable();
         forms.dedup();
-        let word = |rows: u32, (drafts, scores, switches): (bool, bool, usize)| {
-            let request = switch_sets[switches].iter().fold(
+        let word = |rows: u32, form: WalkForm| {
+            let request = switch_sets[form.switches].iter().fold(
                 poem::Request::new(rows, false)
-                    .drafting(drafts)
-                    .capturing_scores(scores),
+                    .drafting(form.drafts)
+                    .capturing_scores(form.scores)
+                    .adapted(form.adapted),
                 |request, (name, value)| request.switched(name, value),
             );
             facts.word(&request)
@@ -456,16 +482,10 @@ impl Shell {
         // out, the fewest lanes, form, verb), a prompt of one row the decode
         // forms.
         #[allow(clippy::type_complexity)]
-        let mut fired: std::collections::HashSet<(
-            u32,
-            u32,
-            u32,
-            u32,
-            (bool, bool, usize),
-            usize,
-        )> = std::collections::HashSet::new();
+        let mut fired: std::collections::HashSet<(u32, u32, u32, u32, WalkForm, usize)> =
+            std::collections::HashSet::new();
         #[allow(clippy::type_complexity)]
-        let mut plan: Vec<(u32, u32, u32, u32, (bool, bool, usize), usize)> = Vec::new();
+        let mut plan: Vec<(u32, u32, u32, u32, WalkForm, usize)> = Vec::new();
         for shape in &steps.shapes {
             // The arena's rung the shape runs at: its own, or the
             // narrowest past it (a lattice's last rung is one fire's tokens).
@@ -513,7 +533,7 @@ impl Shell {
                 let reads = reads.min(rows);
                 for &form in forms
                     .iter()
-                    .filter(|(_, scores, _)| !scores || octaves.contains(&rung))
+                    .filter(|form| !form.scores || octaves.contains(&rung))
                 {
                     if self.fed(word(rows, form)) {
                         continue;
@@ -545,7 +565,7 @@ impl Shell {
                 continue;
             };
             for &form in &forms {
-                if form.1 && !octaves.contains(&rung) || self.fed(word(2, form)) {
+                if form.scores && !octaves.contains(&rung) || self.fed(word(2, form)) {
                     continue;
                 }
                 for &verb in &treatments {
@@ -585,6 +605,27 @@ impl Shell {
                 }
             }
         }
+        // Each beside every set of the plan's switches a picture's lane may
+        // state; a reading a guest input feeds is not walked.
+        let pictures: Vec<((u32, u32), u64)> = pictures
+            .into_iter()
+            .flat_map(|(rung, patches)| {
+                let words: std::collections::BTreeSet<u64> = switch_sets
+                    .iter()
+                    .flat_map(|set| [(set, false), (set, adapts)])
+                    .map(|(set, adapted)| {
+                        let request = poem::Request::new(patches / fold, false)
+                            .with_media(true)
+                            .adapted(adapted);
+                        facts.word(&set.iter().fold(request, |request, (name, value)| {
+                            request.switched(name, value)
+                        }))
+                    })
+                    .filter(|&word| !self.fed(word))
+                    .collect();
+                words.into_iter().map(move |word| ((rung, patches), word))
+            })
+            .collect();
         // The rows one fire reads logits for at most: a tier past it is no
         // step's.
         let readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
@@ -599,7 +640,6 @@ impl Shell {
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, lanes, form, verb) in plan {
-                let (drafts, _, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
                 let most = context.saturating_sub(held).max(1);
                 let rows = rows
@@ -612,7 +652,7 @@ impl Shell {
                 let part = |total: u32, at: u32| total / lanes + u32::from(at < total % lanes);
                 // A draft head takes a token and its trunk logits at each
                 // position. The speculative pass reads every row.
-                if drafts && reads != rows {
+                if form.drafts && reads != rows {
                     continue;
                 }
                 if self.rung != rung {
@@ -629,7 +669,9 @@ impl Shell {
                     .zip(&tails)
                     .map(|(at, tail)| {
                         let rows = part(rows, at);
+                        let word = word(rows, form);
                         Seated {
+                            adapter: self.walked_adapter(word),
                             replay_stated: None,
                             held: Some(held),
                             rs: verb,
@@ -640,7 +682,7 @@ impl Shell {
                             readout: (tail.len() > 1).then_some(&tail[..]),
                             ..Seated::of(Lane {
                                 slot: at,
-                                word: word(rows, form),
+                                word,
                                 tokens: &tokens[..rows as usize],
                             })
                         }
@@ -679,13 +721,12 @@ impl Shell {
             }
             // The text fires' matmul shapes.
             shapes = crate::kernels_metal::linear::gemm::record_shapes(true);
-            for (rung, patches) in &pictures {
-                let (rung, patches) = (*rung, *patches);
+            for ((rung, patches), form) in &pictures {
+                let (rung, patches, form) = (*rung, *patches, *form);
                 if self.rung != rung {
                     self.set_rung(self.rung, rung)?;
                 }
                 let rows = patches / fold;
-                let form = facts.word(&poem::Request::new(rows, false).with_media(true));
                 let tokens = vec![0u32; rows as usize];
                 let payload = vec![0u8; patches as usize * row_bytes];
                 let routes: Vec<i32> = (0..patches)
@@ -718,6 +759,7 @@ impl Shell {
                     places: &[],
                 }];
                 let lane = [Seated {
+                    adapter: self.walked_adapter(form),
                     replay_stated: None,
                     held: Some(0),
                     rs: &verbs[0].0,

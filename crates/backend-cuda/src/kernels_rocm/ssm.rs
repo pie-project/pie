@@ -9,18 +9,19 @@ pub use dyn_conv::dyn_conv;
 /// ([`FoldKernel::load`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldKernel {
-    Conv1d,
-    GatedDelta,
-    /// The gated delta product's fold: no ROCm kernel steps one, so a load
-    /// of one makes none ([`gated_delta_product_fold`] refuses by name).
-    GatedDeltaProduct {
-        state: Dtype,
-    },
+    /// A conv window's, over rows of this element.
+    Conv1d(Dtype),
+    /// The gated delta rule's, over rows of this element.
+    GatedDelta(Dtype),
+    /// The gated delta product's, over rows of this element.
+    GatedDeltaProduct(Dtype),
     Mamba2 {
         head_dim: u32,
+        rows: Dtype,
     },
     Kda {
         head_dim: u32,
+        rows: Dtype,
     },
     /// An n-gram window's.
     NgramIds,
@@ -31,17 +32,20 @@ impl FoldKernel {
     /// on the current device, so that no serving fire does.
     pub fn load(self) -> Result<(), Error> {
         let (file, name) = match self {
-            FoldKernel::GatedDeltaProduct { .. } => return Ok(()),
             FoldKernel::NgramIds => return super::gather::ngram_fold_kernel().load(),
-            FoldKernel::Conv1d => (
-                CONV_FILE,
-                "::pie::attn::ssm_conv1d_fold<::pie::bf16>".to_string(),
+            FoldKernel::Conv1d(rows) => (CONV_FILE, conv_fold("ssm.causal_conv1d", rows)?),
+            FoldKernel::GatedDelta(rows) => (GDN_FILE, gdn_fold("ssm.gated_delta", rows)?),
+            FoldKernel::GatedDeltaProduct(rows) => (GDP_FILE, gdp_fold("ssm.gated_delta", rows)?),
+            FoldKernel::Mamba2 { head_dim, rows } => (
+                MAMBA2_FILE,
+                mamba2_entry("ssm.mamba2", "fold", head_dim, rows)?,
             ),
-            FoldKernel::GatedDelta => (GDN_FILE, "::pie::attn::ssm_gdn_fold<16>".to_string()),
-            FoldKernel::Mamba2 { .. } => (MAMBA2_FILE, "::pie::attn::ssm_mamba2_fold".to_string()),
-            FoldKernel::Kda { head_dim } => (
+            FoldKernel::Kda { head_dim, rows } => (
                 KDA_FILE,
-                format!("::pie::attn::ssm_kda_fold<{head_dim}, {KDA_TILE_ROWS}>"),
+                format!(
+                    "::pie::attn::ssm_kda_fold<{head_dim}, {KDA_TILE_ROWS}, {}>",
+                    element("ssm.kda", rows)?
+                ),
             ),
         };
         kernel(file, &name).load()
@@ -59,6 +63,7 @@ use crate::kernels_cuda::tensor::{RaggedTensor, RecurrentPool, StateRows, Tensor
 /// The mixers' units, a family each (`kernels/ssm/`).
 const CONV_FILE: &str = "ssm/conv.hip";
 const GDN_FILE: &str = "ssm/gdn.hip";
+const GDP_FILE: &str = "ssm/gdp.hip";
 const KDA_FILE: &str = "ssm/kda.hip";
 const MAMBA2_FILE: &str = "ssm/mamba2.hip";
 
@@ -134,6 +139,36 @@ const _: () = assert!(size_of::<GroupFold>() == 12);
 /// A thread a channel for the group folds of the conv window.
 const FOLD_CONV_BLOCK: u32 = 256;
 
+/// The element a recurrence's rows, weights and window are read at.
+fn element(op: &'static str, dtype: Dtype) -> Result<&'static str, Error> {
+    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F32 => "float" }))
+}
+
+fn conv_fold(op: &'static str, rows: Dtype) -> Result<String, Error> {
+    Ok(format!(
+        "::pie::attn::ssm_conv1d_fold<{}>",
+        element(op, rows)?
+    ))
+}
+
+fn mamba2_entry(op: &'static str, what: &str, head_dim: u32, rows: Dtype) -> Result<String, Error> {
+    Ok(format!(
+        "::pie::attn::ssm_mamba2_{what}<{head_dim}, {}>",
+        element(op, rows)?
+    ))
+}
+
+fn gdp_fold(op: &'static str, rows: Dtype) -> Result<String, Error> {
+    Ok(format!("::pie::attn::ssm_gdp_fold<{}>", element(op, rows)?))
+}
+
+fn gdn_fold(op: &'static str, rows: Dtype) -> Result<String, Error> {
+    Ok(format!(
+        "::pie::attn::ssm_gdn_fold<{CARRIED_BV}, {}>",
+        element(op, rows)?
+    ))
+}
+
 /// Folds each group's common rows into its conv window ([`FoldKernel`]):
 /// the window stored as it stands after them, from the committed cells and
 /// the rows' inputs (`carry`'s plane 0) (`ssm_conv1d_fold`).
@@ -155,11 +190,7 @@ pub fn conv1d_fold(
     let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(
-            CONV_FILE,
-            "::pie::attn::ssm_conv1d_fold<::pie::bf16>",
-        ))
-        .apply(Launch::grid(
+        Fire::at(kernel(CONV_FILE, &conv_fold(OP, state.conv_slab.dtype)?)).apply(Launch::grid(
             [channels.div_ceil(FOLD_CONV_BLOCK), 1, 1],
             [FOLD_CONV_BLOCK, 1, 1],
         )),
@@ -177,8 +208,8 @@ pub fn conv1d_fold(
 }
 
 /// Folds each group's common rows into its gated-delta state ([`FoldKernel`]),
-/// from the kept planes (`carry`: `[b | a]`, keys, corrected values),
-/// rounded as a token's step stores them (`ssm_gdn_fold`).
+/// from the kept planes (`carry`: `[b | a]`, keys, corrected values)
+/// (`ssm_gdn_fold`).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_fold(
     ctx: &Ctx,
@@ -205,10 +236,11 @@ pub fn gated_delta_fold(
             ),
         ));
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(GDN_FILE, "::pie::attn::ssm_gdn_fold<16>")).apply(Launch::grid(
+        Fire::at(kernel(GDN_FILE, &gdn_fold(OP, dt_bias.dtype)?)).apply(Launch::grid(
             [v_dim / CARRIED_BV, v_heads, 1],
             [BLOCK, 1, 1],
         )),
@@ -393,11 +425,12 @@ impl ConvOut {
 }
 
 impl ConvOut {
-    const fn args(self) -> &'static str {
+    /// The kernels' template arguments over rows of `elem`.
+    fn args(self, elem: &str) -> String {
         match self {
-            ConvOut::Silu => "<::pie::bf16>",
-            ConvOut::Residual => "<::pie::bf16, false, true>",
-            ConvOut::Plain => "<::pie::bf16, false, false>",
+            ConvOut::Silu => format!("<{elem}>"),
+            ConvOut::Residual => format!("<{elem}, false, true>"),
+            ConvOut::Plain => format!("<{elem}, false, false>"),
         }
     }
 
@@ -474,7 +507,7 @@ fn conv1d_update(
     y: &mut Tensor,
     out: ConvOut,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, x.dtype, { Bf16 => () });
+    let elem = element(op, x.dtype)?;
     let (channels, c, k) = conv_extents(op, x, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let n = nonzero(op, "rows", x.rows)?;
@@ -489,7 +522,7 @@ fn conv1d_update(
     // The window cuts along its channels.
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
     // A thread owns one channel of a row.
-    let entrypoint = format!("::pie::attn::ssm_conv1d_update{}", out.args());
+    let entrypoint = format!("::pie::attn::ssm_conv1d_update{}", out.args(elem));
     let launch = Launch::grid(
         [channels.div_ceil(CONV_UPDATE_BLOCK), n, 1],
         [CONV_UPDATE_BLOCK, 1, 1],
@@ -571,7 +604,7 @@ fn conv1d_carried(
     carry: &Carry,
     keys: Option<(u32, u32)>,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, x.dtype, { Bf16 => () });
+    let elem = element(op, x.dtype)?;
     let (channels, c, k) = conv_extents(op, x, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let n = nonzero(op, "rows", x.rows)?;
@@ -585,7 +618,7 @@ fn conv1d_carried(
     }
     seated(op, state, "ssm_conv1d_carried", true, false, false)?;
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
-    let entrypoint = format!("::pie::attn::ssm_conv1d_carried{}", out.args());
+    let entrypoint = format!("::pie::attn::ssm_conv1d_carried{}", out.args(elem));
     let launch = Launch::grid(
         [channels.div_ceil(CONV_UPDATE_BLOCK), n, 1],
         [CONV_UPDATE_BLOCK, 1, 1],
@@ -678,7 +711,7 @@ pub fn short_conv_own(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    let elem = element(OP, x.dtype)?;
     let (channels, c, k) = conv_extents(OP, x, y, conv_width)?;
     let groups = own_taps(OP, coeff, x, conv_width)?;
     let n = nonzero(OP, "rows", x.rows)?;
@@ -695,7 +728,7 @@ pub fn short_conv_own(
         OP,
         Fire::at(kernel(
             CONV_FILE,
-            &format!("::pie::attn::ssm_short_conv_own_update<::pie::bf16, {adds_input}>"),
+            &format!("::pie::attn::ssm_short_conv_own_update<{elem}, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [channels.div_ceil(CONV_UPDATE_BLOCK), n, 1],
@@ -734,7 +767,7 @@ pub fn short_conv_own_chunked(
     const OP: &str = "ssm.short_conv_chunked";
     const TILE_BLOCK: u32 = 128;
     const CONV_TT: u32 = 32;
-    dtype_dispatch!(OP, x.data.dtype, { Bf16 => () });
+    let elem = element(OP, x.data.dtype)?;
     let (channels, c, k) = conv_extents(OP, x.data, y, conv_width)?;
     let groups = own_taps(OP, coeff, x.data, conv_width)?;
     let lanes = requests(OP, x)?;
@@ -751,7 +784,7 @@ pub fn short_conv_own_chunked(
         OP,
         Fire::at(kernel(
             CONV_FILE,
-            &format!("::pie::attn::ssm_short_conv_own_chunked<::pie::bf16, {adds_input}>"),
+            &format!("::pie::attn::ssm_short_conv_own_chunked<{elem}, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [
@@ -784,7 +817,11 @@ pub fn short_conv_own_chunked(
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     ctx.fire(
         OP,
-        Fire::at(kernel(CONV_FILE, "::pie::attn::ssm_conv1d_state_commit")).apply(Launch::grid(
+        Fire::at(kernel(
+            CONV_FILE,
+            &format!("::pie::attn::ssm_conv1d_state_commit<{elem}>"),
+        ))
+        .apply(Launch::grid(
             [channels.div_ceil(TILE_BLOCK), lanes, 1],
             [TILE_BLOCK, 1, 1],
         )),
@@ -847,7 +884,7 @@ fn conv1d_chunked(
     const TILE_BLOCK: u32 = 128;
     const CONV_TT: u32 = 32;
 
-    dtype_dispatch!(op, x.data.dtype, { Bf16 => () });
+    let elem = element(op, x.data.dtype)?;
     let (channels, c, k) = conv_extents(op, x.data, y, conv_width)?;
     let dil = stated(op, nonzero(op, "the conv's dilation", dilation)?)?;
     let lanes = requests(op, x)?;
@@ -862,7 +899,8 @@ fn conv1d_chunked(
     let rows = state.rows(op, state.conv_slab, state.conv_stride, channels)?;
     // Dilation 1 at 2..=4 taps over whole 16-byte channel runs (a piece's
     // too) takes the eight-channel sliding walk (`ssm_conv1d_chunked_v8`).
-    let vectored = dil == 1
+    let vectored = x.data.dtype == Dtype::Bf16
+        && dil == 1
         && (2..=4).contains(&k)
         && channels % 8 == 0
         && crate::kernels_cuda::jit::aligned16(x.data.ptr)
@@ -901,7 +939,7 @@ fn conv1d_chunked(
             ],
         )?;
     } else {
-        let entrypoint = format!("::pie::attn::ssm_conv1d_chunked{}", out.args());
+        let entrypoint = format!("::pie::attn::ssm_conv1d_chunked{}", out.args(elem));
         let launch = Launch::grid(
             [
                 channels.div_ceil(TILE_BLOCK),
@@ -938,7 +976,11 @@ fn conv1d_chunked(
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     ctx.fire(
         op,
-        Fire::at(kernel(CONV_FILE, "::pie::attn::ssm_conv1d_state_commit")).apply(Launch::grid(
+        Fire::at(kernel(
+            CONV_FILE,
+            &format!("::pie::attn::ssm_conv1d_state_commit<{elem}>"),
+        ))
+        .apply(Launch::grid(
             [channels.div_ceil(TILE_BLOCK), lanes, 1],
             [TILE_BLOCK, 1, 1],
         )),
@@ -969,7 +1011,8 @@ pub fn gdn_gates(
     gates: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
-    dtype_dispatch!(OP, ba.dtype, { Bf16 => () });
+    let elem = element(OP, ba.dtype)?;
+    debug_assert_eq!(dt_bias.dtype, ba.dtype, "`{OP}` reads one element");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
@@ -989,7 +1032,11 @@ pub fn gdn_gates(
     let rows = nonzero(OP, "rows", ba.rows)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(GDN_FILE, "::pie::attn::ssm_gdn_prep_ba_gates")).apply(Launch::grid(
+        Fire::at(kernel(
+            GDN_FILE,
+            &format!("::pie::attn::ssm_gdn_prep_ba_gates<{elem}>"),
+        ))
+        .apply(Launch::grid(
             [rows, v_heads.div_ceil(BLOCK), 1],
             [BLOCK, 1, 1],
         )),
@@ -1084,6 +1131,7 @@ impl Delta {
         gates: Tensor,
         planes: StagePlanes,
     ) -> Result<DeltaStaged, Error> {
+        let elem = element(op, qkv.dtype)?;
         let key = self.elems(self.k_heads, self.k_dim);
         let val = self.elems(self.v_heads, self.v_dim);
         let decay = self.elems(self.v_heads, 1);
@@ -1104,8 +1152,11 @@ impl Delta {
         let q_scale = (self.k_dim as f32).sqrt().recip();
         ctx.fire(
             op,
-            Fire::at(kernel(GDN_FILE, "::pie::attn::ssm_gdn_prep_qk_norm<128>"))
-                .apply(Launch::grid([self.n, self.k_heads, 1], [PREP_BLOCK, 1, 1])),
+            Fire::at(kernel(
+                GDN_FILE,
+                &format!("::pie::attn::ssm_gdn_prep_qk_norm<128, {elem}>"),
+            ))
+            .apply(Launch::grid([self.n, self.k_heads, 1], [PREP_BLOCK, 1, 1])),
             &[
                 qkv.arg(),
                 ArgValue::Ptr(staged.q_norm),
@@ -1119,8 +1170,11 @@ impl Delta {
         )?;
         ctx.fire(
             op,
-            Fire::at(kernel(GDN_FILE, "::pie::attn::ssm_gdn_prep_v_gates<128>"))
-                .apply(Launch::grid([self.n, self.v_heads, 1], [PREP_BLOCK, 1, 1])),
+            Fire::at(kernel(
+                GDN_FILE,
+                &format!("::pie::attn::ssm_gdn_prep_v_gates<128, {elem}>"),
+            ))
+            .apply(Launch::grid([self.n, self.v_heads, 1], [PREP_BLOCK, 1, 1])),
             &[
                 qkv.arg(),
                 gates.arg(),
@@ -1139,47 +1193,203 @@ impl Delta {
     }
 }
 
-/// The gated delta product (`householder` updates a row): no ROCm kernel
-/// steps more than one, so it is refused by name.
+/// The updates a row of a gated delta product at most, the widest key head a
+/// thread holds a state column of, and the value columns a block
+/// (`kernels/ssm/gdp.hip`).
+const PRODUCT_MAX: u32 = 8;
+const PRODUCT_BK: u32 = 128;
+const PRODUCT_BV: u32 = 64;
+
+/// The gated delta product (`householder` updates a row, Gated
+/// DeltaProduct): a lane a row of `qkv` with no `qo_indptr` (a decode step,
+/// which first folds the rows its lane carries, `carry`'s planes gates,
+/// keys and corrected values), else each lane's rows in order (`ext`: an
+/// extended run, the lane's carried rows ahead of its own). The state
+/// stores at the lane's commit length (`state.commit_len`, its whole run
+/// where none), a prompt's snapshots land the state after their rows, and
+/// each own row past the commit lands its keys and corrected values (a
+/// decode step's its gates too) in the lane's buffer. A warp holds 32 value
+/// columns of a head's state whole, so the key width is at most 128; `y` f32
+/// or bf16.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product(
-    _ctx: &Ctx,
-    _qkv: Tensor,
-    _gates: Tensor,
-    _state: &RecurrentPool,
-    _qo_indptr: Option<Tensor>,
-    (_, _, _, _, householder): (u32, u32, u32, u32, u32),
-    _y: &mut Tensor,
-    _carry: &Carry,
-    _ext: bool,
+    ctx: &Ctx,
+    qkv: Tensor,
+    gates: Tensor,
+    state: &RecurrentPool,
+    qo_indptr: Option<Tensor>,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+    y: &mut Tensor,
+    carry: &Carry,
+    ext: bool,
 ) -> Result<(), Error> {
-    Err(refuse(
-        "ssm.gated_delta",
-        format!("{householder} updates a row (a gated delta product): the ROCm scan steps one"),
-    ))
+    const OP: &str = "ssm.gated_delta";
+    let elem = element(OP, qkv.dtype)?;
+    dtype_dispatch!(OP, gates.dtype, { F32 => () });
+    nonzero(OP, "the key heads this statement states", k_heads)?;
+    nonzero(OP, "the value heads this statement states", v_heads)?;
+    nonzero(OP, "the key head width this statement states", k_dim)?;
+    nonzero(OP, "the value head width this statement states", v_dim)?;
+    let n = nonzero(OP, "the updates a row this statement states", householder)?;
+    if !v_heads.is_multiple_of(k_heads) || k_dim > PRODUCT_BK {
+        return Err(refuse(
+            OP,
+            format!(
+                "{v_heads} value heads over {k_heads} key heads of {k_dim}: a thread holds a \
+                 value head's state column whole, over at most {PRODUCT_BK} keys"
+            ),
+        ));
+    }
+    if n > PRODUCT_MAX {
+        return Err(refuse(
+            OP,
+            format!(
+                "{n} updates a row: a lane holds a row's corrected values of at most \
+                 {PRODUCT_MAX}"
+            ),
+        ));
+    }
+    let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width);
+    let conv_dim =
+        widths(k_heads, k_dim) * u64::from(1 + n) + widths(v_heads, v_dim) * u64::from(n);
+    if u64::from(qkv.width) != conv_dim
+        || u64::from(gates.width) != widths(v_heads, 1 + n)
+        || u64::from(y.width) != widths(v_heads, v_dim)
+        || gates.rows != qkv.rows
+        || y.rows != qkv.rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {} `q k v`, {} gates and {} outputs, where {n} updates a row of \
+                 {k_heads} key heads of {k_dim} and {v_heads} value heads of {v_dim} read \
+                 {conv_dim}, {} and {}",
+                qkv.width,
+                gates.width,
+                y.width,
+                widths(v_heads, 1 + n),
+                widths(v_heads, v_dim)
+            ),
+        ));
+    }
+    f32_state(OP, state)?;
+    seated(OP, state, "gdn_product", true, true, false)?;
+    let out_t = match y.dtype {
+        Dtype::F32 => "float",
+        Dtype::Bf16 => "::pie::bf16",
+        dtype => return Err(Error::DtypeUnsupported { op: OP, dtype }),
+    };
+    let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
+    let (lanes, indptr) = match qo_indptr {
+        Some(indptr) => (
+            requests(OP, RaggedTensor { data: qkv, indptr })?,
+            indptr.arg(),
+        ),
+        None => (nonzero(OP, "rows", qkv.rows)?, ArgValue::ABSENT),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let q_scale = (k_dim as f32).sqrt().recip();
+    // A decode step's lanes take no snapshot: a single-token arm never
+    // meets one.
+    let [snap, snap_rows, snap_slots] = if qo_indptr.is_some() {
+        state.snapshots.args()
+    } else {
+        crate::kernels_cuda::Snapshots::NONE.args()
+    };
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            GDP_FILE,
+            &format!("::pie::attn::ssm_gdp_step<{out_t}, {elem}>"),
+        ))
+        .apply(Launch::grid(
+            [v_dim.div_ceil(PRODUCT_BV), lanes, v_heads],
+            [PRODUCT_BV, 1, 1],
+        )),
+        &[
+            qkv.arg(),
+            gates.arg(),
+            rows.arg(),
+            indptr,
+            y.arg(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            stated(OP, qkv.width)?.arg(),
+            q_scale.arg(),
+            state.write_state.arg(),
+            state.write_state_mask.arg(),
+            state.commit_len.arg(),
+            snap,
+            snap_rows,
+            snap_slots,
+            carry.arg(),
+            ext.arg(),
+            ctx.stage(),
+        ],
+    )
 }
 
-/// A beam group's fold of a gated delta product's state: refused by name,
-/// as the product is.
+/// Folds each beam group's fold rows (`carry`'s planes gates, keys,
+/// corrected values) into its gated-delta-product state, as a decode step
+/// folds them, the state stored once ([`gated_delta_fold`]'s table). The keys
+/// are held in the rows' element, `keys`.
+#[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product_fold(
-    _ctx: &Ctx,
-    _state: &RecurrentPool,
-    (_, _, _, _, householder): (u32, u32, u32, u32, u32),
-    _carry: &Carry,
-    _folds: Tensor,
-    _groups: u32,
+    ctx: &Ctx,
+    state: &RecurrentPool,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+    keys: Dtype,
+    carry: &Carry,
+    folds: Tensor,
+    groups: u32,
 ) -> Result<(), Error> {
-    Err(refuse(
-        "ssm.gated_delta group fold",
-        format!("{householder} updates a row (a gated delta product): the ROCm scan steps one"),
-    ))
+    const OP: &str = "ssm.gated_delta group fold";
+    if groups == 0 {
+        return Ok(());
+    }
+    if k_dim == 0
+        || k_dim > PRODUCT_BK
+        || v_dim == 0
+        || !(1..=PRODUCT_MAX).contains(&householder)
+        || !v_heads.is_multiple_of(k_heads.max(1))
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "a fold holds a value column of a head's {k_dim} key rows (at most \
+                 {PRODUCT_BK}) over {v_heads} value heads sharing {k_heads} key heads"
+            ),
+        ));
+    }
+    f32_state(OP, state)?;
+    let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(GDP_FILE, &gdp_fold(OP, keys)?)).apply(Launch::grid(
+            [v_dim.div_ceil(PRODUCT_BV), v_heads, 1],
+            [PRODUCT_BV, 1, 1],
+        )),
+        &[
+            rows.arg(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, householder)?.arg(),
+            carry.arg(),
+            folds.arg(),
+            stated(OP, groups)?.arg(),
+        ],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta(
     ctx: &Ctx,
     qkv: Tensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -1190,8 +1400,6 @@ pub fn gated_delta(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
 
-    let _ = z;
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
@@ -1204,7 +1412,11 @@ pub fn gated_delta(
         false,
     )?;
     // The state cuts along its value heads.
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
+    if qkv.dtype != Dtype::Bf16 {
+        return shape.step_plain(ctx, OP, qkv, gates, None, &rows, state, y, &Carry::NONE);
+    }
     // A block a (head, row) at any batch: even one row of 48 heads runs in
     // under half the tiled step's time.
     if shape.k_dim == CHUNK_HEAD
@@ -1258,9 +1470,10 @@ pub fn gated_delta_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, gated.ba.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, gated.dt_bias.dtype, { Bf16 => () });
+    debug_assert!(
+        gated.ba.dtype == qkv.dtype && gated.dt_bias.dtype == qkv.dtype,
+        "`{OP}` reads its rows, its gates' rows and their bias in one element"
+    );
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(
         gated.a_log.dtype,
@@ -1270,6 +1483,7 @@ pub fn gated_delta_carried(
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "ssm_gdn_step_carried", true, false, false)?;
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     if !carried_fits(&shape, &rows) {
         return Err(refuse(
@@ -1280,6 +1494,9 @@ pub fn gated_delta_carried(
                  and {v_heads} value heads of {v_dim} do not lie in it"
             ),
         ));
+    }
+    if qkv.dtype != Dtype::Bf16 {
+        return shape.step_plain(ctx, OP, qkv, gates, Some(gated), &rows, state, y, carry);
     }
     let n = nonzero(OP, "rows", qkv.rows)?;
     #[allow(clippy::cast_precision_loss)]
@@ -1367,7 +1584,7 @@ pub fn gated_delta_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
+    let elem = element(OP, qkv.dtype)?;
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -1381,11 +1598,16 @@ pub fn gated_delta_tail(
             ),
         ));
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
     ctx.fire(
         OP,
-        Fire::at(kernel(GDN_FILE, "::pie::attn::ssm_gdn_tail_corrected<16>")).apply(Launch::grid(
+        Fire::at(kernel(
+            GDN_FILE,
+            &format!("::pie::attn::ssm_gdn_tail_corrected<{CARRIED_BV}, {elem}>"),
+        ))
+        .apply(Launch::grid(
             [v_dim / CARRIED_BV, lanes, v_heads],
             [BLOCK, 1, 1],
         )),
@@ -1472,6 +1694,7 @@ pub fn gdn_step_fused(
     }
     // The state cuts along its value heads, the conv window along its
     // channels.
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let conv_rows = conv_state.rows(OP, conv_state.conv_slab, conv_state.conv_stride, channels)?;
     if !rows.keeps(8) {
@@ -1574,6 +1797,7 @@ pub fn gdn_step_fused_carried(
     if !covered {
         return Ok(false);
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let conv_rows = conv_state.rows(OP, conv_state.conv_slab, conv_state.conv_stride, channels)?;
     if !rows.keeps(8) {
@@ -1640,6 +1864,67 @@ fn fused_fits(shape: &Delta, rows: &StateRows) -> bool {
 const ROWS_STEP_FROM: u32 = 256;
 
 impl Delta {
+    /// The step over rows of any element, a lane's carried rows (`carry`,
+    /// their gates from `gated`) ahead of its own (`ssm_gdn_step_plain`).
+    #[allow(clippy::too_many_arguments)]
+    fn step_plain(
+        self,
+        ctx: &Ctx,
+        op: &'static str,
+        qkv: Tensor,
+        gates: Tensor,
+        gated: Option<GdnGated>,
+        rows: &StateRows,
+        state: &RecurrentPool,
+        y: &mut Tensor,
+        carry: &Carry,
+    ) -> Result<(), Error> {
+        let elem = element(op, qkv.dtype)?;
+        if !carried_fits(&self, rows) {
+            return Err(refuse(
+                op,
+                format!(
+                    "a step over {:?} rows holds 8-aligned rows, a value head in whole 16-wide \
+                     tiles and a key head of at most 128; this one is {} x {}",
+                    qkv.dtype, self.k_dim, self.v_dim
+                ),
+            ));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let q_scale = (self.k_dim as f32).sqrt().recip();
+        let given = |of: fn(GdnGated) -> Tensor| gated.map_or(ArgValue::ABSENT, |g| of(g).arg());
+        ctx.fire(
+            op,
+            Fire::at(kernel(
+                GDN_FILE,
+                &format!("::pie::attn::ssm_gdn_step_plain<{CARRIED_BV}, {elem}>"),
+            ))
+            .apply(Launch::grid(
+                [self.v_dim / CARRIED_BV, self.n, self.v_heads],
+                [BLOCK, 1, 1],
+            )),
+            &[
+                qkv.arg(),
+                gates.arg(),
+                given(|g| g.ba),
+                given(|g| g.dt_bias),
+                given(|g| g.a_log),
+                rows.arg(),
+                y.arg(),
+                stated(op, self.k_heads)?.arg(),
+                stated(op, self.v_heads)?.arg(),
+                stated(op, self.k_dim)?.arg(),
+                stated(op, self.v_dim)?.arg(),
+                stated(op, self.conv_dim)?.arg(),
+                q_scale.arg(),
+                state.write_state.arg(),
+                state.write_state_mask.arg(),
+                carry.arg(),
+                ctx.stage(),
+            ],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn decode_rows(
         self,
@@ -1719,7 +2004,6 @@ impl Delta {
 pub fn gated_delta_chunked_serial(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -1729,7 +2013,7 @@ pub fn gated_delta_chunked_serial(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = gated_delta_chunked(ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y);
+    let out = gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y);
     SERIAL_SCAN.with(|flag| flag.set(false));
     out
 }
@@ -1738,11 +2022,32 @@ thread_local! {
     static SERIAL_SCAN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+/// [`gated_delta_chunked`] over the rows each lane commits, then over those
+/// past them (`tail`), which read the state it left and fold none.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_chunked_with_tail(
+    ctx: &Ctx,
+    qkv: RaggedTensor,
+    gates: Tensor,
+    state: &RecurrentPool,
+    tail: Option<&RecurrentPool>,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y)?;
+    match tail {
+        Some(tail) => gated_delta_chunked(ctx, qkv, gates, tail, k_heads, v_heads, k_dim, v_dim, y),
+        None => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_chunked(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -1756,13 +2061,16 @@ pub fn gated_delta_chunked(
     /// State columns a scan block owns.
     const SCAN_BV: u32 = 128;
 
-    let _ = z;
-    dtype_dispatch!(OP, qkv.data.dtype, { Bf16 => () });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv.data, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = requests(OP, qkv)?;
-    if k_dim == CHUNK_HEAD && v_dim == CHUNK_HEAD && !SERIAL_SCAN.with(core::cell::Cell::get) {
+    // (the chunk-parallel passes read bf16 rows)
+    if qkv.data.dtype == Dtype::Bf16
+        && k_dim == CHUNK_HEAD
+        && v_dim == CHUNK_HEAD
+        && !SERIAL_SCAN.with(core::cell::Cell::get)
+    {
         return chunk_parallel(ctx, OP, &shape, qkv, gates, state, y);
     }
     let staged = shape.stage(ctx, OP, qkv.data, gates, StagePlanes::Chunk)?;
@@ -1779,6 +2087,7 @@ pub fn gated_delta_chunked(
         }
     };
     seated(OP, state, "ssm_gdn_scan", true, true, true)?;
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let bv = v_dim.min(SCAN_BV);
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
@@ -1809,7 +2118,6 @@ pub fn gated_delta_chunked(
             state.commit_len.arg(),
             state.write_state_mask.arg(),
             state.begin_at.arg(),
-            state.fused_decay.arg(),
             snap,
             snap_rows,
             snap_slots,
@@ -2126,6 +2434,7 @@ impl Kda {
         gate_floor: f32,
     ) -> Result<KdaStaged, Error> {
         const PLANES: u32 = 3;
+        let elem = element(op, mixed.dtype)?;
         /// Heads a staging wavefront norms.
         const PREP_HEADS: u32 = 4;
 
@@ -2144,7 +2453,11 @@ impl Kda {
 
         ctx.fire(
             op,
-            Fire::at(kernel(KDA_FILE, "::pie::attn::ssm_kda_qkv_prep<128>")).apply(Launch::grid(
+            Fire::at(kernel(
+                KDA_FILE,
+                &format!("::pie::attn::ssm_kda_qkv_prep<128, {elem}>"),
+            ))
+            .apply(Launch::grid(
                 [
                     self.n,
                     PLANES,
@@ -2165,7 +2478,11 @@ impl Kda {
         )?;
         ctx.fire(
             op,
-            Fire::at(kernel(KDA_FILE, "::pie::attn::ssm_kda_gate_beta")).apply(Launch::grid(
+            Fire::at(kernel(
+                KDA_FILE,
+                &format!("::pie::attn::ssm_kda_gate_beta<{elem}>"),
+            ))
+            .apply(Launch::grid(
                 [self.n, self.width.div_ceil(4 * PREP_BLOCK), 1],
                 [PREP_BLOCK, 1, 1],
             )),
@@ -2240,7 +2557,7 @@ pub fn kda(
 
     const STEP_BLOCK: u32 = 256;
 
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = element(OP, mixed.dtype)?;
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -2261,7 +2578,7 @@ pub fn kda(
         OP,
         Fire::at(kernel(
             KDA_FILE,
-            &format!("::pie::attn::ssm_kda_step_batched<{head_dim}, {rows}>"),
+            &format!("::pie::attn::ssm_kda_step_batched<{head_dim}, {rows}, {elem}>"),
         ))
         .apply(Launch::grid(
             [shape.heads, shape.n, head_dim / rows],
@@ -2311,7 +2628,7 @@ pub fn kda_carried(
 
     const STEP_BLOCK: u32 = 256;
 
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = element(OP, mixed.dtype)?;
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -2330,7 +2647,7 @@ pub fn kda_carried(
         OP,
         Fire::at(kernel(
             KDA_FILE,
-            &format!("::pie::attn::ssm_kda_step_carried<{head_dim}, {rows}>"),
+            &format!("::pie::attn::ssm_kda_step_carried<{head_dim}, {rows}, {elem}>"),
         ))
         .apply(Launch::grid(
             [shape.heads, shape.n, head_dim / rows],
@@ -2383,7 +2700,7 @@ pub fn kda_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = element(OP, mixed.dtype)?;
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -2396,7 +2713,7 @@ pub fn kda_tail(
         OP,
         Fire::at(kernel(
             KDA_FILE,
-            &format!("::pie::attn::ssm_kda_tail_corrected<{head_dim}, {rows}>"),
+            &format!("::pie::attn::ssm_kda_tail_corrected<{head_dim}, {rows}, {elem}>"),
         ))
         .apply(Launch::grid(
             [heads, lanes, head_dim / rows],
@@ -2436,6 +2753,7 @@ pub fn kda_fold(
     gate_floor: f32,
     dt_bias: Tensor,
     a_log: Tensor,
+    held: Dtype,
     carry: &Carry,
     folds: Tensor,
     groups: u32,
@@ -2445,6 +2763,7 @@ pub fn kda_fold(
     if groups == 0 {
         return Ok(());
     }
+    let elem = element(OP, held)?;
     f32_state(OP, state)?;
     kda_head(OP, head_dim)?;
     let state_rows = state.rows(OP, state.slab, state.slot_stride_elems, heads)?;
@@ -2453,7 +2772,7 @@ pub fn kda_fold(
         OP,
         Fire::at(kernel(
             KDA_FILE,
-            &format!("::pie::attn::ssm_kda_fold<{head_dim}, {rows}>"),
+            &format!("::pie::attn::ssm_kda_fold<{head_dim}, {rows}, {elem}>"),
         ))
         .apply(Launch::grid(
             [heads, head_dim / rows, 1],
@@ -2517,7 +2836,6 @@ pub fn kda_chunked(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda_chunked";
 
-    dtype_dispatch!(OP, mixed.data.dtype, { Bf16 => () });
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -2527,7 +2845,10 @@ pub fn kda_chunked(
     kda_head(OP, head_dim)?;
     seated(OP, state, "ssm_kda_chunked_batched", true, true, true)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, shape.heads)?;
-    if head_dim == CHUNK_HEAD && !SERIAL_SCAN.with(core::cell::Cell::get) {
+    if head_dim == CHUNK_HEAD
+        && mixed.data.dtype == Dtype::Bf16
+        && !SERIAL_SCAN.with(core::cell::Cell::get)
+    {
         return kda_chunk_parallel(
             ctx,
             OP,
@@ -2683,7 +3004,12 @@ pub struct Mamba2 {
 }
 
 impl Mamba2 {
-    /// Refuses all but 64-wide heads over a 128-wide state, the width of
+    /// The heads' width, by their norm's.
+    fn head_dim(&self) -> u32 {
+        self.norm.width * self.norm.rows.max(1) / self.heads.max(1)
+    }
+
+    /// Refuses all but 64- or 80-wide heads over a 128-wide state, the width of
     /// `xbc` (`x`, then each group's `B`, then its `C`) and `dt` against
     /// the heads, and a group count that does not split them.
     fn check(
@@ -2694,10 +3020,12 @@ impl Mamba2 {
         z: Tensor,
         y: &Tensor,
         state_dim: u32,
-    ) -> Result<(), Error> {
-        dtype_dispatch!(op, xbc.dtype, { Bf16 => () });
-        let inner = self.heads * 64;
+    ) -> Result<u32, Error> {
+        element(op, xbc.dtype)?;
+        let head_dim = z.width / self.heads.max(1);
+        let inner = self.heads * head_dim;
         if state_dim != 128
+            || !matches!(head_dim, 64 | 80)
             || self.groups == 0
             || !self.heads.is_multiple_of(self.groups)
             || xbc.width != inner + 2 * self.groups * state_dim
@@ -2708,7 +3036,7 @@ impl Mamba2 {
             return Err(refuse(
                 op,
                 format!(
-                    "Mamba-2 runs 64-wide heads over a 128-wide state in whole groups; this \
+                    "Mamba-2 runs 64- or 80-wide heads over a 128-wide state in whole groups; this \
                      fire states {} heads in {} groups of a {}-wide state, a {}-wide xbc, \
                      {}-wide dt, a {}-wide z and a {}-wide output",
                     self.heads, self.groups, state_dim, xbc.width, dt.width, z.width, y.width
@@ -2716,14 +3044,17 @@ impl Mamba2 {
             ));
         }
         for (what, t) in [("dt", dt.dtype), ("z", z.dtype), ("output", y.dtype)] {
-            if t != Dtype::Bf16 {
+            if t != xbc.dtype {
                 return Err(refuse(
                     op,
-                    format!("Mamba-2 reads and lands bf16, and its {what} is {t:?}"),
+                    format!(
+                        "Mamba-2 reads {:?} rows, and its {what} is {t:?}",
+                        xbc.dtype
+                    ),
                 ));
             }
         }
-        Ok(())
+        Ok(head_dim)
     }
 
     /// The gated output's group norm, in place.
@@ -2749,7 +3080,7 @@ pub fn mamba2(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.mamba2";
-    m.check(OP, xbc, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
     f32_state(OP, state)?;
     seated(OP, state, "ssm_mamba2_step", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
@@ -2757,8 +3088,11 @@ pub fn mamba2(
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2_FILE, "::pie::attn::ssm_mamba2_step"))
-            .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2_FILE,
+            &mamba2_entry(OP, "step", head_dim, xbc.dtype)?,
+        ))
+        .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -2796,15 +3130,18 @@ pub fn mamba2_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.mamba2";
-    m.check(OP, xbc, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
     f32_state(OP, state)?;
     seated(OP, state, "ssm_mamba2_step_carried", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2_FILE, "::pie::attn::ssm_mamba2_step_carried"))
-            .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2_FILE,
+            &mamba2_entry(OP, "step_carried", head_dim, xbc.dtype)?,
+        ))
+        .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -2846,7 +3183,6 @@ pub fn mamba2_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, xbc.dtype, { Bf16 => () });
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -2855,8 +3191,14 @@ pub fn mamba2_tail(
     let xb = inner + m.groups * state_dim;
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2_FILE, "::pie::attn::ssm_mamba2_tail_rows"))
-            .apply(Launch::grid([lanes, 1, 1], [TAIL_BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2_FILE,
+            &format!(
+                "::pie::attn::ssm_mamba2_tail_rows<{}>",
+                element(OP, xbc.dtype)?
+            ),
+        ))
+        .apply(Launch::grid([lanes, 1, 1], [TAIL_BLOCK, 1, 1])),
         &[
             xbc.arg(),
             qo_indptr.arg(),
@@ -2879,6 +3221,7 @@ pub fn mamba2_fold(
     ctx: &Ctx,
     state: &RecurrentPool,
     m: Mamba2,
+    held: Dtype,
     carry: &Carry,
     folds: Tensor,
     groups: u32,
@@ -2891,8 +3234,11 @@ pub fn mamba2_fold(
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2_FILE, "::pie::attn::ssm_mamba2_fold"))
-            .apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2_FILE,
+            &mamba2_entry(OP, "fold", m.head_dim(), held)?,
+        ))
+        .apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
             m.a_log.arg(),
@@ -2943,7 +3289,7 @@ fn mamba2_scan(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.mamba2_chunked";
-    m.check(OP, xbc.data, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc.data, dt, z, y, state_dim)?;
     let lanes = requests(OP, xbc)?;
     f32_state(OP, state)?;
     seated(OP, state, "ssm_mamba2_scan", true, true, true)?;
@@ -2951,8 +3297,11 @@ fn mamba2_scan(
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2_FILE, "::pie::attn::ssm_mamba2_scan"))
-            .apply(Launch::grid([lanes, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2_FILE,
+            &mamba2_entry(OP, "scan", head_dim, xbc.data.dtype)?,
+        ))
+        .apply(Launch::grid([lanes, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.data.arg(),
             dt.arg(),

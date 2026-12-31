@@ -2,12 +2,11 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("../models/t5.poem", "config")
-load("./lib/codec.poem", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "read_tensor", "read_weight", "shared_table")
 
 def read_hf(b, s):
     """Transformers' `T5ForConditionalGeneration` / `UMT5ForConditionalGeneration`."""
-    read_weight(b, s.shared, "shared.weight")
+    read_weight(b, s.shared, shared_table(""))
     if s.encoder.rel_bias != None:
         read_tensor(b, s.encoder.rel_bias, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
     for l, w in enumerate(s.encoder.layers):
@@ -50,24 +49,17 @@ def read_hf(b, s):
         read_weight(b, w.wo, ffn("DenseReluDense.wo.weight"))
     read_tensor(b, s.decoder.final_norm.w, "decoder.final_layer_norm.weight")
     # An untied release ships its head; a tied one reads the shared table.
-    # While probed, both: the checkpoint holds one.
-    probing = not b.reads_weights
-    if probing or has("lm_head.weight"):
-        read_weight(b, s.decoder.lm_head, "lm_head.weight")
-    if probing or not has("lm_head.weight"):
-        read_weight(b, s.decoder.lm_head, "shared.weight")
+    read_weight(b, s.decoder.lm_head, "lm_head.weight" if has("lm_head.weight") else shared_table(""))
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = {"layer_norm_epsilon": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: (
-                has("shared.weight") and
+                has(shared_table("")) and
                 has("encoder.block.0.layer.0.SelfAttention.q.weight") and
                 has("decoder.block.0.layer.1.EncDecAttention.q.weight") and
                 # Chronos is a T5 over patches.
@@ -76,3 +68,6 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "seq2seq.wasm"

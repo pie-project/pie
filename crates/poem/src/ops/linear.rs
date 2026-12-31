@@ -84,15 +84,13 @@ fn input_scales(r: &Recorder, w: &Weight, quant: ActQuant) -> Option<ValueId> {
         .then(|| r.weight_plane(w, poem_ir::INPUT_SCALES))
 }
 
-/// `w` is read by `op`, which multiplies activations as they are: a
-/// quantization its model states of what it stores is a product's, not
-/// this one's.
+/// `w` is read by `op`, which multiplies activations as they are: it
+/// computes in a float.
 fn unquantized(w: &Weight, op: &str) {
-    let of_fact = || crate::star::of_fact(&w.name);
     assert!(
-        (w.act.is_none() || of_fact()) && w.dtype.fp8_blocks().is_none(),
+        w.act.is_none() && w.dtype.fp8_blocks().is_none(),
         "`{}` quantizes its activations, and {op} reads them at their own dtype; \
-         declare it at its stored dtype",
+         state no such `dtype` there",
         w.name,
     );
 }
@@ -139,9 +137,33 @@ pub fn lm_head(act: &Value, w: &Weight) -> Value {
     y
 }
 
+/// The rows a route is of: a text's, read out or not, are its tokens; a
+/// tower's or a clip's, its own.
+fn routed(rows: Dim) -> Dim {
+    match rows {
+        Dim::Patches | Dim::Voxels | Dim::VoxelsScaled(..) => rows,
+        _ => Dim::Tokens,
+    }
+}
+
+/// The rows of `top_k` picks of each of `rows`: a token's lie together; a row
+/// of a tower's or a clip's takes its picks one at a time.
+fn picked(rows: Dim, top_k: u32) -> Dim {
+    match routed(rows) {
+        Dim::Tokens => Dim::TokensTimes(top_k),
+        rows => {
+            assert!(
+                top_k == 1,
+                "{rows:?} rows select one expert a row, not {top_k}: select each pick by itself"
+            );
+            rows
+        }
+    }
+}
+
 /// A token's `top_k` of `experts`, scored of `logits` as `routing` says:
 /// `bias` added before the pick where given, `scale` the per-expert gain or
-/// post-scale, `hint` an earlier pick to keep, `groups` the pick drawn from
+/// post-scale, `groups` the pick drawn from
 /// the best `kept` of `count` groups of experts. A hashed route reads its
 /// experts from `table` at the token's `ids`. Its routes and their weights,
 /// `top_k` wide, or `top_k + sink` for a route with sink slots.
@@ -153,7 +175,6 @@ pub fn moe_route(
     routing: RouteScore,
     bias: Option<&Weight>,
     scale: Option<&Weight>,
-    hint: Option<&Value>,
     ids: Option<&Value>,
     table: Option<&Weight>,
     groups: Option<(u32, u32)>,
@@ -189,11 +210,11 @@ pub fn moe_route(
         _ => top_k,
     };
     let r = logits.rec();
-    let routes = r.fresh(tensor(Dim::Tokens, fan, Dtype::I32));
-    let weights = r.fresh(tensor(Dim::Tokens, fan, Dtype::F32));
+    let rows = routed(logits.rows());
+    let routes = r.fresh(tensor(rows, fan, Dtype::I32));
+    let weights = r.fresh(tensor(rows, fan, Dtype::F32));
     let mut ins: Vec<&Value> = ids.into_iter().collect();
     ins.push(logits);
-    ins.extend(hint);
     r.push(
         Linear::MoeRoute {
             ids: ids.map(Value::id),
@@ -201,7 +222,6 @@ pub fn moe_route(
             logits: logits.id(),
             bias: bias.map(|b| r.weight(b)),
             scale: scale.map(|s| r.weight(s)),
-            hint: hint.map(Value::id),
             experts,
             top_k,
             score: routing,
@@ -338,6 +358,10 @@ pub fn sum_add(routed: &Value, shared: &Value) -> Value {
 /// indexed by the trace's implicit `RuntimeInput::AdapterRoutes` refined to
 /// `act`'s guard.
 pub fn adapter_matmul(act: &Value, bank: &AdapterWeight) -> Value {
+    if bank.shape.len() == 3 {
+        let (pages, top_k) = pages_of(bank);
+        return adapter_select(act, bank, &pages, top_k);
+    }
     assert_eq!(
         bank.shape.len(),
         2,
@@ -372,6 +396,71 @@ pub fn adapter_matmul(act: &Value, bank: &AdapterWeight) -> Value {
     y
 }
 
+thread_local! {
+    /// While a routed bank's rows are corrected: each row's page of its
+    /// adapter's banks, one an expert, and a token's picks.
+    static PAGES: std::cell::RefCell<Option<(Value, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `correct` over adapters' banks of a page an expert, each routed row
+/// reading the page of the expert `routes` picks it for.
+pub fn by_expert<R>(routes: &Value, experts: u64, top_k: u32, correct: impl FnOnce() -> R) -> R {
+    use super::elemwise::{add, cast, mul_scalar};
+    let routes = routes.on(crate::fact::has(crate::fact::Adapter));
+    // An adapter's experts lie one after another, so a row's page is its
+    // adapter's first and its expert past it: whole numbers f32 holds exactly.
+    let first = mul_scalar(
+        experts as f32,
+        &cast(&routes.rec().adapter_routes_for(&routes), Dtype::F32),
+    );
+    let pages = cast(&add(&cast(&routes, Dtype::F32), &first), Dtype::I32);
+    let was = PAGES.with(|p| p.replace(Some((pages, top_k))));
+    let corrected = correct();
+    PAGES.with(|p| p.replace(was));
+    corrected
+}
+
+/// The page each routed row reads of an adapter's banks, and a token's picks.
+pub(super) fn pages_of(bank: &AdapterWeight) -> (Value, u32) {
+    let pages = PAGES.with(|p| p.borrow().clone());
+    pages.unwrap_or_else(|| panic!("`{}` is a page an expert, read of no routed row", bank.name))
+}
+
+/// The rows a routed bank makes of `rows`, `top_k` picks a token.
+pub(super) fn routed_rows(rows: Dim, top_k: u32) -> Dim {
+    picked(rows, top_k)
+}
+
+/// Each routed row of `x` times its page of the adapters' `bank`,
+/// `[pages of one adapter, out, in]`.
+fn adapter_select(x: &Value, bank: &AdapterWeight, pages: &Value, top_k: u32) -> Value {
+    assert_eq!(
+        bank.shape[2],
+        x.width(),
+        "`{}` contracts over {} and the input is {}-wide",
+        bank.name,
+        bank.shape[2],
+        x.width(),
+    );
+    let r = x.rec();
+    let y = r.fresh(tensor(picked(x.rows(), top_k), bank.shape[1], x.dtype()));
+    r.push(
+        Linear::IndexedMatmul {
+            x: x.id(),
+            bank: r.adapter_bank(bank),
+            routes: pages.id(),
+            y: y.id(),
+            bias: None,
+            input_scales: None,
+            quantized: false,
+            quant: None,
+        },
+        &[x, pages],
+    );
+    y
+}
+
 /// A select's two lowerings, for a pattern that names the one it matches.
 pub mod select {
     use super::*;
@@ -379,7 +468,7 @@ pub mod select {
     pub fn plain(x: &Value, bank: &Weight, routes: &Value, top_k: u32) -> Value {
         unquantized(bank, "a dense bank's select");
         let r = x.rec();
-        let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
+        let y = r.fresh(tensor(picked(x.rows(), top_k), bank.dim(1), x.dtype()));
         r.push(
             Linear::IndexedMatmul {
                 x: x.id(),
@@ -400,7 +489,7 @@ pub mod select {
     /// activations has each route's quantized first.
     pub fn quantized(x: &Value, bank: &Weight, routes: &Value, top_k: u32) -> Value {
         let r = x.rec();
-        let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
+        let y = r.fresh(tensor(picked(x.rows(), top_k), bank.dim(1), x.dtype()));
         match bank.act {
             None => r.push(
                 Linear::IndexedMatmul {
@@ -435,7 +524,7 @@ pub mod select {
     pub fn biased(x: &Value, bank: &Weight, bias: &Weight, routes: &Value, top_k: u32) -> Value {
         unquantized(bank, "a biased select");
         let r = x.rec();
-        let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
+        let y = r.fresh(tensor(picked(x.rows(), top_k), bank.dim(1), x.dtype()));
         r.push(
             Linear::IndexedMatmul {
                 x: x.id(),

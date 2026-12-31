@@ -160,6 +160,16 @@ impl Refine for Input {
 }
 
 impl Input {
+    /// The rows `x` is on.
+    pub(crate) fn of(x: &Value) -> Input {
+        let rec = x.rec().clone();
+        Input {
+            caches: StateRows { rows: rec.caches() },
+            rec,
+            over: x.cond(),
+        }
+    }
+
     #[must_use]
     pub fn recorder(&self) -> &Recorder {
         &self.rec
@@ -194,21 +204,26 @@ impl Input {
         crate::record::partition(self, &self.rec, cases)
     }
 
-    /// [`Self::tokens`], where one pass of these rows no fire may cut carries
-    /// `lanes` lanes of them whole (a prompt a bidirectional encoder reads:
-    /// 1; a guided pair read together: 2), each at most `most` rows where
-    /// the program states the pass's length, stated where given.
+    /// [`Self::tokens`], a lane's rows of them stated where given: at most
+    /// `most`, or `default` at the program's default size.
     #[must_use]
-    pub fn tokens_passed(&self, lanes: Option<u32>, most: Option<u32>) -> Value {
-        if let Some(lanes) = lanes {
-            assert!(lanes != 0, "a token pass that is never cut carries no lane");
-            assert!(most != Some(0), "a token pass of no rows");
-            self.rec.whole_tokens(self.over.clone(), lanes, most);
-        } else {
+    pub fn tokens_stated(&self, most: Option<u32>, default: Option<u32>) -> Value {
+        assert!(
+            most != Some(0) && default != Some(0),
+            "a token lane of no rows"
+        );
+        if let (Some(default), Some(most)) = (default, most) {
             assert!(
-                most.is_none(),
-                "a token pass's length (`most`) states its lanes"
+                default <= most,
+                "a token lane of {default} rows at the default size, past its most, {most}"
             );
+        }
+        if most.is_some() || default.is_some() {
+            self.rec.token_rows(poem_ir::TokenRows {
+                over: self.over.clone(),
+                most,
+                default,
+            });
         }
         self.tokens()
     }
@@ -438,15 +453,6 @@ impl Input {
         self.read_geometry(GeomKind::RowValid)
     }
 
-    /// Whether the backend reads a router's hint of the experts the next
-    /// layer will take (to stream their weights ahead). No backend consumes
-    /// `MoeRoute.hint` today (`backend-cpu` rejects `hint: Some(_)`), so this
-    /// stays `false` until Tier-2 `Def::Bank` prefetch synthesis lands (N5).
-    #[must_use]
-    pub fn route_hints(&self) -> bool {
-        false
-    }
-
     /// Whether a decode attention takes readout rows for its queries, each
     /// attending as the token it reads out. Metal seats each readout's
     /// position and lane beside the tokens', and XLA gathers them from the
@@ -541,21 +547,20 @@ impl Input {
         let stated = poem_ir::GuestInput {
             name: name.to_string(),
             rows,
-            lanes: None,
             default: None,
             grid: None,
+            behind: false,
         };
-        self.input_passed(stated, dtype, axis, width)
+        self.input_passed(stated, None, dtype, axis, width)
     }
 
-    /// [`Self::input`] as `stated`: where one pass that is never cut
-    /// carries `lanes` lanes of it (a guided pair), and every picture of it
-    /// is `grid` (`[h, w]`), each stated where given. Its rows, where it
-    /// states none and a grid, are at most that picture's voxels.
+    /// [`Self::input`] as `stated`. Its rows, where it states none and every
+    /// picture of it is `grid`, are at most that picture's voxels.
     #[must_use]
-    pub fn input_passed(
+    pub(crate) fn input_passed(
         &self,
         stated: poem_ir::GuestInput,
+        said: Option<crate::handed::Said>,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
@@ -564,14 +569,17 @@ impl Input {
             ref name,
             rows,
             default,
-            lanes,
             grid,
+            behind,
         } = stated;
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
         );
-        assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
+        assert!(
+            !behind || (dtype == Dtype::I32 && axis == InputAxis::Row && width == 1),
+            "input `{name}` states a slot behind each row, and is no i32 a row"
+        );
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
             axis == InputAxis::Voxel
@@ -592,10 +600,6 @@ impl Input {
             "input `{name}` pads a clip's patches, and reads no clip"
         );
         assert!(
-            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Tiled { .. })),
-            "input `{name}` reads a clip in tiles, and reads no clip"
-        );
-        assert!(
             axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
@@ -603,39 +607,33 @@ impl Input {
             let [h, w] = grid?;
             h.checked_mul(w).map(poem_ir::RowCount::Most)
         });
-        // (after the grid's rows: a grid states a lane's rows as `rows` does)
-        assert!(
-            lanes.is_none()
-                || matches!(
-                    rows,
-                    Some(
-                        poem_ir::RowCount::Most(_)
-                            | poem_ir::RowCount::Sized { .. }
-                            | poem_ir::RowCount::Exact(_)
-                    )
-                ),
-            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
-        );
-        // (a default is a voxel input's, a lane's at the default size: at
+        // (a default is a lane's rows or voxels at the default size: at
         // most what a lane is stated to read, a tile's whole picture
         // included)
         assert!(
-            default.is_none() || axis == InputAxis::Voxel,
-            "input `{name}` states the voxels a lane reads at the default size, and reads no clip"
+            default.is_none() || axis != InputAxis::Lane,
+            "input `{name}` reads one row a lane, and states a default size"
         );
         assert!(
             default != Some(0),
-            "input `{name}`'s default size reads no voxel"
+            "input `{name}`'s default size reads nothing"
         );
         if let (Some(default), Some(most)) = (default, rows.and_then(poem_ir::RowCount::most)) {
             assert!(
                 default <= most,
-                "input `{name}` reads {default} voxels at the default size, past the {most} a \
-                 lane reads at most"
+                "input `{name}` reads {default} at the default size, past the {most} a lane \
+                 reads at most"
             );
         }
         self.rec
-            .guest(poem_ir::GuestInput { rows, ..stated }, dtype, axis, width)
+            .guest(
+                poem_ir::GuestInput { rows, ..stated },
+                said,
+                &self.over,
+                dtype,
+                axis,
+                width,
+            )
             .refined(self.over.clone())
     }
 
@@ -735,10 +733,16 @@ impl Input {
             .refined(self.over.clone())
     }
 
+    /// Whether the model keeps a row a token of any kind.
+    pub(crate) fn keeps_rows(&self) -> bool {
+        self.caches.per_token()
+    }
+
     fn per_token(&self) {
         assert!(
-            self.caches.per_token(),
-            "the model declares no per-token state",
+            self.keeps_rows(),
+            "this reads the rows a sequence keeps, and the model keeps none: give it a \
+             `state([tokens, width], dtype)` and `append` to it",
         );
     }
 

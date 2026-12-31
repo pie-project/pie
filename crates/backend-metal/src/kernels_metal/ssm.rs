@@ -804,7 +804,6 @@ pub fn gated_delta(
     ctx: &Ctx<'_>,
     tuning: &crate::kernels_metal::Tuning,
     qkv: Tensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -814,7 +813,6 @@ pub fn gated_delta(
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    let _ = z;
     let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gated_delta_bfloat16" });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -1119,7 +1117,6 @@ pub fn gated_delta_chunked(
     ctx: &Ctx<'_>,
     tuning: &crate::kernels_metal::Tuning,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -1129,7 +1126,7 @@ pub fn gated_delta_chunked(
     y: Tensor,
 ) -> Result<(), Error> {
     gated_delta_chunked_landing(
-        ctx, tuning, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y, None,
+        ctx, tuning, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y, None,
     )
 }
 
@@ -1140,7 +1137,6 @@ pub fn gated_delta_chunked_landing(
     ctx: &Ctx<'_>,
     tuning: &crate::kernels_metal::Tuning,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -1151,7 +1147,6 @@ pub fn gated_delta_chunked_landing(
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta_chunked";
-    let _ = z;
     let entry = dtype_dispatch!(OP, qkv.data.dtype, { Bf16 => "gated_delta_chunked_bfloat16" });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");

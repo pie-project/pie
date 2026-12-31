@@ -77,17 +77,31 @@ pub fn recipe(
     trace: &poem_ir::Trace,
     budgets: &Budgets,
 ) -> Result<poem_compiler::chunk::ChunkRecipe> {
-    recipe_near(trace, budgets, None)
+    recipe_near(trace, budgets, None, 0)
 }
 
 /// [`recipe`] aiming its chunk near `target` bytes where stated (a
-/// diagnostic: a miniature's records cut into pieces as a full model's are).
+/// diagnostic: a miniature's records cut into pieces as a full model's are),
+/// and no smaller than `adapter_plane`: the widest plane of an adapter a
+/// program brings ([`widest_adapter_plane`]), which lies in one chunk.
 pub fn recipe_near(
     trace: &poem_ir::Trace,
     budgets: &Budgets,
     target: Option<u64>,
+    adapter_plane: u64,
 ) -> Result<poem_compiler::chunk::ChunkRecipe> {
-    let mut chunk = ChunkProfile::ON_DEVICE_METAL;
+    let mut chunk = ChunkProfile {
+        least_chunk_bytes: adapter_plane,
+        ..ChunkProfile::ON_DEVICE_METAL
+    };
+    if adapter_plane > chunk.most() {
+        let rank = rank_within(trace, chunk.most()).unwrap_or(0);
+        return Err(crate::error::Fault::Residency(format!(
+            "an adapter a program brings has a plane of {adapter_plane} bytes here, and one \
+             lies in one chunk of at most {}: a rank of at most {rank} fits",
+            chunk.most()
+        )));
+    }
     if let Some(target) = target {
         chunk.target_chunk_bytes = target;
     }
@@ -100,6 +114,38 @@ pub fn recipe_near(
             what: format!("the on-device Metal chunk recipe of this trace: {why}"),
         }
     })
+}
+
+/// The adapter banks of `trace`: each one's plane of one adapter in bytes, and
+/// the rank it is shaped at.
+fn adapter_planes(trace: &poem_ir::Trace) -> impl Iterator<Item = (u64, u64)> {
+    (trace.banks.iter())
+        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
+        .map(|bank| {
+            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+            let bytes = bank.shape.iter().product::<u64>().saturating_mul(elem);
+            let rank = bank.shape.iter().rev().take(2).min().copied();
+            (bytes, rank.unwrap_or(1).max(1))
+        })
+}
+
+/// The bytes of the widest plane an adapter has at a bank of `trace`.
+#[must_use]
+pub fn widest_adapter_plane(trace: &poem_ir::Trace) -> u64 {
+    adapter_planes(trace)
+        .map(|(bytes, _)| bytes)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The largest rank at which `chunk` bytes hold those planes that are wider:
+/// none where none is.
+#[must_use]
+pub fn rank_within(trace: &poem_ir::Trace, chunk: u64) -> Option<u64> {
+    adapter_planes(trace)
+        .filter(|(bytes, _)| *bytes > chunk)
+        .map(|(bytes, rank)| chunk / (bytes / rank).max(1))
+        .min()
 }
 
 /// Metal's ring hook: a windowed lane's folded rows lie in

@@ -26,7 +26,9 @@ ROCm, Metal, Vulkan, XLA and WebGPU.
 ## Install
 
 This README describes `main`, built from source with
-[Rust](https://rustup.rs):
+[Rust](https://rustup.rs), and with
+[`slangc`](https://github.com/shader-slang/slang/releases) on the `PATH` for
+`vulkan` and `wgpu`:
 
 ```bash
 git clone https://github.com/pie-project/pie && cd pie
@@ -45,18 +47,26 @@ curl -fsSL https://pie-project.org/install.sh | bash        # Linux, macOS, WSL
 irm https://pie-project.org/install.ps1 | iex               # Windows PowerShell
 ```
 
-Import a checkpoint for an architecture (a file in `share/pie/models`;
-`ztensor families` lists them), then serve it (`hf` is
+Import a release from its folder, then serve it (`hf` is
 `pip install huggingface_hub`'s):
 
 ```bash
 hf download Qwen/Qwen3.5-0.8B --local-dir qwen3.5-0.8b
 ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
-pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt --driver chatml.wasm
+pie-server --weights qwen3.5-0.8b.zt
 ```
 
-`--precision u4g64` imports its weights at 4 bits, each group as the model's
-`precisions(target)` states; the artifact is served as it is.
+`--arch` names an architecture and `-a` its arguments (`ztensor families`
+lists them with their sizes). Left out, the import tells them by the release,
+and names the choices where it cannot. A GGUF is imported by its file's path.
+
+With `--arch` named, `--precision u4g64` imports its layers' weights at 4
+bits; the artifact is served as it is. A weight its release stores quantized
+keeps its codes, and with `--recode` is quantized again too.
+
+`-a drafter=mtp` takes the draft head a release holds, and `--aux <folder>`
+one released apart, its drafter and the model's size named. `--without vision`
+imports a release that lacks a part its model has.
 
 ## Write an inferlet
 
@@ -97,10 +107,11 @@ in [`examples/`](examples).
 ## Run
 
 Built from source, a Python or JavaScript inferlet needs its language
-component first (`uv tool install componentize-py`; Node for JavaScript):
+component first (built with [uv](https://docs.astral.sh/uv/) for Python, Node
+for JavaScript):
 
 ```bash
-bash scripts/build-languages.sh target/languages
+bash scripts/build-languages.sh target/languages python   # or: javascript
 tar -C target/share/pie -xzf target/languages/pie-language-python.tar.gz
 ```
 
@@ -111,14 +122,43 @@ pie run main.py -- --prompt "The capital of France is"
 ```
 
 `pie-server` also serves the OpenAI, Anthropic and Gemini APIs through the
-model's [driver](drivers/README.md) (`--driver` above, or `[routes]` in the
-config); without one they answer 404. Pie's own endpoints are under `/_pie/`.
+model's [driver](drivers/README.md), which its artifact names (`--driver`, or
+`[routes]` in the config, serves by another); without one they answer 404.
+Pie's own endpoints are under `/_pie/`.
 
 ```python
 from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
 print(client.chat.completions.create(model="default", messages=[{"role": "user", "content": "Hi"}]).choices[0].message.content)
 ```
+
+A `seed` repeats the draws, not the rounding: the same request can give
+another answer beside other requests, on another budget or machine, or as a
+server's first.
+
+LoRA adapters are served beside the model from the folders PEFT writes. A
+request's `model` names one, and requests to several share a batch:
+
+```toml
+[[adapters]]
+name = "terse"
+path = "/adapters/terse"
+```
+
+A correction of another kind is a file: what an adapter holds beside each
+matrix, and what it makes of the matrix's answer. This is all of `ia3.poem`:
+
+```python
+def banks(in_dim, out_dim, rank):
+    return struct(scale = adapter_weight([out_dim]))
+
+def forward(s, x, y):
+    return y * s.scale
+```
+
+`method = "ia3.poem"` beside the `path` serves one (or `"./mine.poem"`, your
+own), its folder's `adapter_model.safetensors` holding `<module>.scale` for
+each module it corrects.
 
 A client can hold an inferlet's state between runs and fork it
 ([`examples/working-set-handles`](examples/working-set-handles)):
@@ -128,6 +168,17 @@ ws = await client.working_set()
 await (await client.run("chat", ws=ws, prompt="Hi")).result()
 checkpoint = await ws.fork()
 await (await client.run("chat", ws=checkpoint, prompt="Instead...")).result()
+```
+
+Asked to stop, the server gives running requests 5 seconds and then cuts them
+off: a picture or a clip still being drawn is lost. If yours take longer, raise
+`drain`, and raise the limit of whatever stops the server to a few seconds more
+than that: Docker kills it after 10 s (`stop_grace_period`), systemd after 90 s
+(`TimeoutStopSec`).
+
+```toml
+[server]
+drain = "2m"
 ```
 
 Clients and embeddings: [`pie-client`](packages/python/client),

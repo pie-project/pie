@@ -231,8 +231,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // Multimodal rotary (M-RoPE) in place, one rotation pair a lane: each pair
 // turns by one of a (t, h, w) position triple, picked per pair by the
 // section layout. Interleaved, axes cycle t, h, w over the first `3 * s1`
-// and `3 * s2` pairs; blocked (`PIE_BLOCKED`), the sections tile one ladder
-// in order; split (`PIE_SPLIT`), each section is its own halves-rotation
+// and `3 * s2` pairs; blocked (`PIE_BLOCKED`), the sections tile the rotated
+// pairs in order, each at a ladder of its own; split (`PIE_SPLIT`), each section is its own halves-rotation
 // over its own columns; sections (`PIE_SECTIONS`), the section holding a
 // pair names its axis, the pair turning at the head's own frequency. Pairs may sit a bf16 half apart from a neighbour's,
 // so a lane writes its two values through atomics on their words.
@@ -283,17 +283,20 @@ void main(uint3 gid : SV_DispatchThreadID) {
     uint i2;
 #if defined(PIE_BLOCKED)
     int within = i;
+    int width = params.s0;
     axis_pos = pos.x;
     if (i >= params.s0 + params.s1) {
         axis_pos = pos.z;
         within = i - params.s0 - params.s1;
+        width = params.s2;
     } else if (i >= params.s0) {
         axis_pos = pos.y;
         within = i - params.s0;
+        width = params.s1;
     }
-    inv_freq = exp2(-(2.0 * float(within) / float(params.s0 + params.s1 + params.s2)) * params.base);
+    inv_freq = exp2(-(float(within) / float(width)) * params.base);
     i1 = row + uint(i);
-    i2 = i1 + uint(params.head_dim / 2);
+    i2 = i1 + uint(params.pairs);
 #elif defined(PIE_SECTIONS)
     axis_pos = pos.x;
     if (i >= params.s0 && i < params.s0 + params.s1) {

@@ -2,14 +2,16 @@
 # (`SIZES`). Masked discrete diffusion TTS on a bidirectional Qwen3 backbone
 # over 8 parallel audio codebooks, and the HiggsAudioV2 DAC audio tokenizer's
 # quantizer and decoder, together the part `audio`, which a deployment may
-# serve without. Its unmasking schedule (how many codes a step commits) is its
+# serve without, and the tokenizer's encoder, the part `clip`, by which it hears
+# the clip whose voice a request speaks in. Its unmasking schedule (how many codes a step commits) is its
 # caller's, by the release's settings its `meta` states.
 
-load("./lib/elemwise.poem", "residual_add")
+load("./lib/elemwise.poem", "elu", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
-load("./lib/vocoder.poem", "conv_transpose1d")
+load("./lib/vocoder.poem", "conv1d", "conv_transpose1d")
+load("./wav2vec2.poem", "feature_frontend", "speech_encoder", SPEECH_SIZES = "SIZES")
 
 # OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
 # 151643 merges' vocabulary then 33 added tokens.
@@ -51,9 +53,9 @@ def dac_res_unit(ch, dilation):
     s2 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         snake1 = snake1d(ch),
-        conv1 = conv3d(ch, ch, 7, dtype.bf16, bias = dtype.f32),
+        conv1 = conv3d(ch, ch, 7, bias = dtype.f32),
         snake2 = snake1d(ch),
-        conv2 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(ch, ch, 1, bias = dtype.f32),
     )
 
     def forward(s, x, grid):
@@ -72,7 +74,7 @@ def dac_block(c_in, c_out, rate):
     kernel, stride, pad, extra = dac_up(rate)
     s = struct(
         snake = snake1d(c_in),
-        up = conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype.bf16, bias = dtype.f32, output_padding = extra),
+        up = conv_transpose1d(c_in, c_out, kernel, stride, pad, bias = dtype.f32, output_padding = extra),
         units = [dac_res_unit(c_out, d) for d in [1, 3, 9]],
     )
 
@@ -93,15 +95,15 @@ def codec_decoder(c):
         blocks.append(dac_block(ch, c_out, r))
         ch = c_out
     s = struct(
-        conv1 = conv3d(c.codec_latent, c.codec_width, 7, dtype.bf16, bias = dtype.f32),
+        conv1 = conv3d(c.codec_latent, c.codec_width, 7, bias = dtype.f32),
         blocks = blocks,
         snake = snake1d(ch),
-        conv2 = conv3d(ch, 1, 7, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(ch, 1, 7, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = s.conv1(arm.input("latents", dtype.bf16, "voxel", c.codec_latent, rows = most(c.max_positions)), grid, k7)[0]
+        x = s.conv1(arm.input("latents", "voxel", c.codec_latent, rows = most(c.max_positions)), grid, k7)[0]
         for blk in s.blocks:
             x, grid = blk(x, grid)
         output("waveform", s.conv2(s.snake(x), grid, k7)[0], grid = grid)
@@ -110,17 +112,114 @@ def codec_decoder(c):
 
 def codec_quantizer(c):
     s = struct(
-        books = [embed(c.codec_book, c.codec_dim, dtype.bf16) for _ in range(c.codebooks)],
-        proj_out = [linear(c.codec_dim, c.codec_proj, dtype.bf16, bias = True) for _ in range(c.codebooks)],
-        fc2 = linear(c.codec_proj, c.codec_latent, dtype.bf16, bias = True),
+        books = [embed(c.codec_book, c.codec_dim) for _ in range(c.codebooks)],
+        proj_out = [linear(c.codec_dim, c.codec_proj, bias = True) for _ in range(c.codebooks)],
+        fc2 = linear(c.codec_proj, c.codec_latent, bias = True),
     )
 
     def forward(s, arm):
         acc = None
         for i in range(c.codebooks):
-            e = s.proj_out[i](s.books[i](arm.input("cb{}".format(i), dtype.i32, "row", 1)))
+            e = s.proj_out[i](s.books[i](arm.input("cb{}".format(i), "row", 1, dtype.i32)))
             acc = e if acc == None else residual_add(e, acc)
         output("latents", s.fc2(acc))
+
+    return module(s, forward)
+
+# The tokenizer's encoder: DAC's over the clip, HuBERT's over it at 16 kHz (the
+# mean of its layers, one row of two) and a small convolutional one over that,
+# joined and quantized by the books the decoder reads.
+
+# The seconds of a clip its fires are sized for: the release warns past 20 s.
+CLIP_SECONDS = 20
+
+# HuBERT base, as `wav2vec2.poem` states its kind: `clip` its samples, a frame
+# of silence shared by both ends.
+HEARS = amended(SPEECH_SIZES["base_960h"], has_ctc_head = False, meaned = True, clip = made_for([CLIP_SECONDS * 16000 + 320, 1, 1]))
+
+def dac_down(c_in, c_out, rate):
+    s = struct(
+        units = [dac_res_unit(c_in, d) for d in [1, 3, 9]],
+        snake = snake1d(c_in),
+        down = conv3d(c_in, c_out, 2 * rate, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        for u in s.units:
+            x = u(x, grid)
+        pad = (rate + 1) // 2
+        return s.down(s.snake(x), grid, conv([2 * rate, 1, 1], [rate, 1, 1], [pad, 0, 0]))
+
+    return module(s, forward)
+
+def acoustic_encoder(c):
+    blocks, ch = [], c.codec_hears
+    for r in c.codec_rates:
+        blocks.append(dac_down(ch, 2 * ch, r))
+        ch = 2 * ch
+    s = struct(
+        conv1 = conv3d(1, c.codec_hears, 7, bias = dtype.f32),
+        blocks = blocks,
+        snake = snake1d(ch),
+        conv2 = conv3d(ch, c.codec_latent, 3, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = s.conv1(arm.input("audio", "voxel", 1, rows = made_for([CLIP_SECONDS * 24000, 1, 1])), grid, conv1d(7, 3, 3))[0]
+        for block in s.blocks:
+            x, grid = block(x, grid)
+        output("acoustic", s.conv2(s.snake(x), grid, conv1d(3, 1, 1))[0].cast(dtype.f32), grid = grid)
+
+    return module(s, forward)
+
+def semantic_block(dim):
+    """Two residual units under ELU, then a convolution."""
+    s = struct(
+        units = [struct(conv1 = conv3d(dim, dim, 3), conv2 = linear(dim, dim)) for _ in range(2)],
+        conv = conv3d(dim, dim, 3, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        for u in s.units:
+            h = u.conv1(elu(x), grid, conv1d(3, 1, 1))[0]
+            x = residual_add(u.conv2(elu(h)), x)
+        return s.conv(x, grid, conv1d(3, 1, 1))[0]
+
+    return module(s, forward)
+
+def clip_encoder(c):
+    dim = HEARS.hidden
+    s = struct(
+        frontend = feature_frontend(HEARS),
+        encoder = speech_encoder(HEARS),
+        acoustic = acoustic_encoder(c),
+        semantic = conv3d(dim, dim, 3),
+        blocks = [semantic_block(dim) for _ in range(2)],
+        fc = linear(dim + c.codec_latent, c.codec_proj, bias = True),
+        proj_in = [linear(c.codec_proj, c.codec_dim, bias = True) for _ in range(c.codebooks)],
+        # Each code's squared norm, of its row as held.
+        norms = [weight([c.codec_book], dtype.f32) for _ in range(c.codebooks)],
+    )
+
+    def forward(s, reading, q):
+        s.frontend(reading("clip.wave"))
+        s.encoder(reading("clip.semantic"))
+        s.acoustic(reading("clip.acoustic"))
+        arm = reading("clip.codes")
+        grid = arm.grid()
+        rows = made_for([CLIP_SECONDS * 25, 1, 1])
+        x = s.semantic(arm.input("semantic", "voxel", dim, rows = rows), grid, conv1d(3, 1, 1))[0]
+        for block in s.blocks:
+            x = block(x, grid)
+        left = s.fc(ops.gather.concat_cols([arm.input("acoustic", "voxel", c.codec_latent), x])).cast(dtype.f32)
+        found = []
+        for i in range(c.codebooks):
+            near = ops.linear.matmul_f32(s.proj_in[i](left.cast()).cast(dtype.f32), q.books[i]) * 2.0 - s.norms[i]
+            code = ops.sampling.argmax([near])
+            found.append(code)
+            left = left - q.proj_out[i](q.books[i](code)).cast(dtype.f32)
+        output("codes", ops.gather.concat_cols(found).cast(dtype.f32), grid = grid)
 
     return module(s, forward)
 
@@ -139,23 +238,14 @@ def qwen3_bidir_layer(c):
         mlp = swiglu(c.hidden, c.inter),
     )
 
-    def forward(s, y, positions, g):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q = s.q_norm(s.q(x))
         k = s.k_norm(s.k(x))
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
+        o = ops.attention(q, k, v, hd, sm_scale)
+        y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
@@ -167,38 +257,41 @@ def omnivoice(c):
         tokenizer = TOKENIZER,
         codec_dec = codec_decoder(c),
         codec_q = codec_quantizer(c),
-        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
-        audio_embed = embed(audio_total, c.hidden, dtype.bf16),
+        clip = clip_encoder(c),
+        text_embed = embed(c.vocab, c.hidden),
+        audio_embed = embed(audio_total, c.hidden),
         layers = [qwen3_bidir_layer(c) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        audio_heads = linear(c.hidden, audio_total, dtype.bf16),
+        audio_heads = linear(c.hidden, audio_total),
     )
 
     def forward(s, inputs):
         switch("stream", ["text", "audio"])
         if s.codec_dec != None:
-            switch("reading", ["codec.decode", "codec.quantize", "lm"])
+            hears = ["clip.wave", "clip.semantic", "clip.acoustic", "clip.codes"] if s.clip != None else []
+            switch("reading", ["codec.decode", "codec.quantize", "lm"] + hears)
             reading = lambda name: inputs.on(fact.switch("reading", name))
             s.codec_dec(reading("codec.decode"))
             s.codec_q(reading("codec.quantize"))
+            if s.clip != None:
+                s.clip(reading, s.codec_q)
             lm_arm = reading("lm")
         else:
             lm_arm = inputs
 
         is_audio = fact.switch("stream", "audio")
         aud_arm, txt_arm = lm_arm.on(is_audio), lm_arm.on(~is_audio)
-        txt_y = s.text_embed(txt_arm.tokens(lanes = 3))
-        codes = aud_arm.input("codes", dtype.i32, "row", c.codebooks)
-        weights = aud_arm.input("code_weights", dtype.f32, "row", c.codebooks)
+        txt_y = s.text_embed(txt_arm.tokens())
+        codes = aud_arm.input("codes", "row", c.codebooks, dtype.i32)
+        weights = aud_arm.input("code_weights", "row", c.codebooks, dtype.f32)
         aud_y = ops.gather.embed_weighted(codes, weights, s.audio_embed, audio_total)
         y = merge([txt_y, aud_y])
 
         # Each row's position as the caller states it: a step reads the
         # turn and the clip beside the clip alone, each from 0.
-        positions = lm_arm.input("positions", dtype.i32, "row", 1)
-        g = struct(perm = lm_arm.row_permutation(), csr = lm_arm.group_indptr())
+        positions = lm_arm.input("positions", "row", 1, dtype.i32)
         for layer in s.layers:
-            y = layer(y, positions, g)
+            y = layer(y, positions)
         # Every row's logits: a step reads each masked code of the clip.
         output("audio_logits", ops.linear.lm_head(s.norm(y), s.audio_heads))
 
@@ -221,7 +314,6 @@ def omnivoice(c):
     meta = {
         "rate": 24000,
         "frame_samples": 960,
-        "decode_context": 16,
         "max_positions": c.max_positions,
         "unmask": {
             "mask": 1024,
@@ -312,10 +404,31 @@ def omnivoice(c):
         },
         "peak": 0.5,
     }
+    if s.clip != None:
+        # How a clip is heard (the release's `create_voice_clone_prompt`): one
+        # quieter than `rms` raised to it, and the speech lowered by as much;
+        # each silence longer than `silence_ms` under `db` cut to `keep_ms` of
+        # it beside its speech, `lead_ms` and `tail_ms` of quiet left at the
+        # ends; its semantic row one of `every`, read at `rate` between
+        # `pad` samples of silence; what it says closed by a mark if it ends in
+        # none of `ends`; and the marker (`open`) a turn that hears one opens by.
+        meta["clip"] = {
+            "rate": 16000,
+            "pad": 160,
+            "every": 2,
+            "rms": 0.1,
+            "split": {"silence_ms": 200, "db": -50.0, "keep_ms": 200},
+            "seek_ms": 10,
+            "lead_ms": 100,
+            "tail_ms": 200,
+            "ends": ";:,.!?…)]}\"'“”‘’；：，。！？、）】",
+            "close": [".", "。"],
+            "open": "<|denoise|>",
+        }
     return program(
         s,
         forward,
-        parts = {"audio": ["codec_dec", "codec_q"]},
+        parts = {"audio": ["codec_dec", "codec_q"], "clip": "clip"},
         meta = meta,
     )
 
@@ -348,13 +461,14 @@ SIZES = {
         codec_proj = 1024,
         codec_latent = 256,
         codec_width = 1024,
+        codec_hears = 64,
         codec_rates = [8, 5, 4, 2, 3],
     ),
 }
 
 def config(size = "0p6b", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("OmniVoice", SIZES, size, overrides = overrides)
 

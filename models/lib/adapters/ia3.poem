@@ -1,0 +1,7 @@
+# IA3: each of a matrix's outputs times a trained number.
+
+def banks(in_dim, out_dim, rank):
+    return struct(scale = adapter_weight([out_dim]))
+
+def forward(s, x, y):
+    return y * s.scale

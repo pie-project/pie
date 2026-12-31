@@ -47,12 +47,15 @@ echo "== drivers"
 rm -rf packages/javascript/server-web/pkg/drivers
 scripts/build-drivers.sh packages/javascript/server-web/pkg/drivers
 node - packages/javascript/server-web/pkg/drivers packages/javascript/server-web/pkg/drivers.mjs <<'JS'
-// The drivers' names, which the runtime refuses any other by.
+// The drivers' names, which the runtime refuses any other by, and the files
+// they ship beside them (`<name>.share/<file>`).
 const fs = require("node:fs");
 const [dir, out] = process.argv.slice(2);
 const names = fs.readdirSync(dir).filter((file) => file.endsWith(".wasm")).map((file) => file.slice(0, -5)).sort();
-fs.writeFileSync(out, `export default ${JSON.stringify(names)};\n`);
-console.log(`${names.length} drivers`);
+const shared = names.map((name) => `${name}.share`).filter((folder) => fs.existsSync(`${dir}/${folder}`))
+  .flatMap((folder) => fs.readdirSync(`${dir}/${folder}`).sort().map((file) => `${folder}/${file}`));
+fs.writeFileSync(out, `export default ${JSON.stringify(names)};\nexport const shared = ${JSON.stringify(shared)};\n`);
+console.log(`${names.length} drivers, ${shared.length} files beside them`);
 JS
 
 echo "== bundle"

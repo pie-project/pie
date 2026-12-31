@@ -138,14 +138,14 @@ seeded!(
     "apple9/apple-m4-pro.toml",
     "apple10.toml",
     "apple10/apple-m5-pro.toml",
-    // Committed measured profiles (`pie tune export --engine metal`).
+    // Committed measured profiles (`pie-tune export --engine metal`).
     "apple-m5-8-core.measured.toml",
     "apple-m5-max-40-core.measured.toml",
     "apple-m1-max-24-core.measured.toml",
 );
 
 /// The host covers committed for this backend's devices
-/// (`profiles/<device>.covers.json`, `pie tune export --engine metal`),
+/// (`profiles/<device>.covers.json`, `pie-tune export --engine metal`),
 /// each listed here: the runtime takes a cover whose key matches where the
 /// home's own cache holds none (`engine::Engine::committed_covers`).
 pub const COVERS: &[&str] = &[];
