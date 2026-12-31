@@ -1,5 +1,6 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
-//! Adapters of a routed bank, a page an expert, beside a plain lane.
+//! Adapters of a routed bank, a page an expert, beside a plain lane, and more
+//! adapters in one fire than a kernel once had places for.
 
 use crate::common::{contract_for, cosine};
 use std::collections::{BTreeMap, HashMap};
@@ -8,6 +9,7 @@ use std::path::Path;
 use crate::common::fnv;
 use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
+use poem::star::{Knobs, Program, Source};
 use poem_compiler::Budget;
 use poem_ir::{Dtype, Platform, Request, Trace};
 
@@ -17,6 +19,47 @@ const INTER: u64 = 256;
 const BANK_RANK: u64 = 16;
 const ACTIVE_RANK: u64 = 6;
 const PROMPT: [u32; 6] = [5, 19, 31, 47, 11, 23];
+
+/// Three projections with an adapter's place each, one of them widening.
+fn dense_trace() -> Trace {
+    let src = format!(
+        r#"
+s = struct(
+    embed = embed({VOCAB}, {HIDDEN}, dtype.bf16),
+    layers = [
+        struct(
+            p_in = linear({HIDDEN}, {HIDDEN}, dtype.bf16),
+            p_out = linear({HIDDEN}, {HIDDEN}, dtype.bf16),
+            p_up = linear({HIDDEN}, {INTER}, dtype.bf16),
+            p_down = linear({INTER}, {HIDDEN}, dtype.bf16),
+        )
+    ],
+    head = linear({HIDDEN}, {VOCAB}, dtype.bf16),
+)
+
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        x = l.p_in(x)
+        x = l.p_out(x)
+        x = l.p_down(ops.elemwise.silu(l.p_up(x)))
+    output("logits", s.head(x))
+
+def model():
+    return program(s, forward)
+"#
+    );
+    let knobs = Knobs {
+        adapters: ["p_in", "p_out", "p_up"]
+            .map(|leaf| (format!("layers.0.{leaf}"), BANK_RANK as u32))
+            .into(),
+        ..Knobs::default()
+    };
+    let source = Source::files([("peft_gpu.poem", src.as_str())]).unwrap();
+    Program::open(&source, "peft_gpu.poem")
+        .and_then(|p| p.trace("peft-gpu-micro", Platform::Cuda, &knobs))
+        .unwrap_or_else(|e| panic!("{e:#}"))
+}
 
 /// A small mixture of two layers, its adapters' places at the banks `placed` of
 /// each.
@@ -271,6 +314,68 @@ fn an_adapter_corrects_each_expert_beside_a_plain_lane() {
                     "{graphs:?} {step:?}: corrected as another, {near}"
                 );
             }
+        }
+    }
+}
+
+/// Sixteen adapters, no two alike, and a plain lane share one fire of the
+/// kernel that corrects dense projections: each answers as it does alone, and
+/// not as its neighbour.
+#[test]
+fn sixteen_adapters_share_one_fire() {
+    if !crate::common::require_device() {
+        return;
+    }
+    const MANY: usize = 16;
+    let trace = dense_trace();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("weights.zt");
+    write_weights(&path, &trace);
+    let mut shell = shell_of(trace.clone(), &path, MANY as u32 + 1, false, Graphs::Off);
+    let kernel = |cover: &poem_ir::Cover| {
+        (cover
+            .candidates
+            .iter()
+            .filter_map(|cand| cand.call.as_ref()))
+        .any(|call| call.symbol == "fused.lora_shrink_expand")
+    };
+    assert!(
+        shell.trace().covers.iter().any(kernel),
+        "one kernel corrects"
+    );
+    let mut lanes = vec![None];
+    for at in 0..MANY {
+        let rank = [BANK_RANK, ACTIVE_RANK][at % 2];
+        let (planes, _) = make_adapter_planes(&trace, 1000 + at as u32, rank, 0.45);
+        lanes.push(Some(bind_own(&mut shell, 100 + at as u64, &planes)));
+    }
+    let fire = |shell: &mut Shell, lanes: &[(u32, Option<u32>)]| {
+        let seated: Vec<Seated<'_>> = (lanes.iter())
+            .map(|&(slot, adapter)| Seated {
+                adapter,
+                ..Seated::of(Lane {
+                    slot,
+                    word: (trace.facts)
+                        .word(&Request::new(PROMPT.len() as u32, false).adapted(adapter.is_some())),
+                    tokens: &PROMPT,
+                })
+            })
+            .collect();
+        shell
+            .fire_rows(&seated, &vec![Readout::Last; lanes.len()])
+            .expect("it fires")
+    };
+    let lanes: Vec<(u32, Option<u32>)> = (0..).zip(lanes).collect();
+    let alone: Vec<Vec<f32>> = (lanes.iter())
+        .map(|&lane| fire(&mut shell, &[lane]).swap_remove(0))
+        .collect();
+    let beside = fire(&mut shell, &lanes);
+    for (at, (got, want)) in beside.iter().zip(&alone).enumerate() {
+        let near = cosine(got, want);
+        assert!(near >= 0.9995, "lane {at}: {near} from itself alone");
+        for (other, theirs) in alone.iter().enumerate().filter(|&(other, _)| other != at) {
+            let apart = poem_compiler::testing::worst(got, theirs);
+            assert!(apart > 1e-3, "lane {at} answers as lane {other}: {apart}");
         }
     }
 }
