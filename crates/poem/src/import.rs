@@ -2874,13 +2874,8 @@ fn affine_planes(
     parts: Vec<String>,
 ) -> Result<Vec<TensorContract>, Error> {
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
-    // Every part at `w`'s own codes, or at narrower ones it holds as they are.
     let held = parts.iter().try_fold(true, |all, part| {
-        Ok::<bool, Error>(
-            all && (mlx_widens(src, w, part)?.is_some()
-                || mlx_unnamed(src, w, part)?.is_none()
-                    && stored_affine(src, w, part, axis)? == w.dtype),
-        )
+        Ok::<bool, Error>(all && holds_codes(src, w, part, axis)?)
     })?;
     if !held
         && parts.len() == 1
@@ -2935,7 +2930,7 @@ fn affine_planes(
         factors(src, crate::biases_name(&w.name), &biases, counted, axis)?
             .offsetting(w.name.clone()),
     ]);
-    Ok(made)
+    factors_twice(src, w, &parts, made)
 }
 
 fn column_axis(src: &ztensor::Source, name: &str) -> Result<u8, Error> {
@@ -3722,6 +3717,61 @@ fn mlx_widens(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u8
     }))
 }
 
+/// Whether `w` holds `part`'s MLX codes as they are: at its own bits and
+/// grouping, narrower ([`mlx_widens`]), or in groups of two of its own.
+fn holds_codes(src: &ztensor::Source, w: &Weight, part: &str, axis: u8) -> Result<bool, Error> {
+    Ok(mlx_widens(src, w, part)?.is_some()
+        || mlx_twice(src, w, part)?
+        || mlx_unnamed(src, w, part)?.is_none() && stored_affine(src, w, part, axis)? == w.dtype)
+}
+
+/// Whether MLX stored `part` in eight bits a bf16 scale and bias to 128
+/// columns, and `w` holds eight bits in groups of 64.
+fn mlx_twice(src: &ztensor::Source, w: &Weight, part: &str) -> Result<bool, Error> {
+    let bf16 = encoding(Dtype::Bf16);
+    Ok(w.dtype == Dtype::U8g64
+        && mlx_unnamed(src, w, part)? == Some((8, 128))
+        && stored_encoding(src, &beside(w, part, Plane::Scales)?)? == bf16
+        && stored_encoding(src, &beside(w, part, Plane::Biases)?)? == bf16)
+}
+
+/// `read`, what `w` reads of `parts`, where a scale and a bias of a part cover
+/// two of its groups ([`mlx_twice`]): each read twice, no value changed.
+fn factors_twice(
+    src: &ztensor::Source,
+    w: &Weight,
+    parts: &[String],
+    read: Vec<TensorContract>,
+) -> Result<Vec<TensorContract>, Error> {
+    let (mut out, mut twice) = (Vec::new(), std::collections::BTreeMap::new());
+    for part in parts {
+        if !mlx_twice(src, w, part)? {
+            continue;
+        }
+        for plane in [Plane::Scales, Plane::Biases] {
+            let stored = beside(w, part, plane)?;
+            let held = (src.get(&stored)).ok_or_else(|| Error::Missing(stored.clone()))?;
+            let mut shape: Vec<i64> = held.shape().iter().map(|&n| n as i64).collect();
+            let last = shape.len() - 1;
+            shape[last] *= 2;
+            let expr = Expr::src(stored.clone()).gather(
+                last as u8,
+                (0..shape[last]).map(|group| group / 2).collect(),
+            );
+            // (named apart from the planes a join takes beside a weight)
+            let name = format!("{}.twice.{}", w.name, out.len());
+            let bf16 = encoding(Dtype::Bf16);
+            out.push(TensorContract::new(name.clone(), expr, shape, bf16).internal());
+            twice.insert(stored, name);
+        }
+    }
+    out.extend(read.into_iter().map(|mut tensor| {
+        tensor.expr = sourced_from_outputs(tensor.expr, &twice).0;
+        tensor
+    }));
+    Ok(out)
+}
+
 /// The MLX codes `part` as `w`'s leg `at`, under `lead` axes of one, and its
 /// extents: read as they lie, or, stored narrower ([`mlx_widens`]), each in
 /// `w`'s bits, a tensor of its own `made` for it.
@@ -4056,11 +4106,7 @@ fn affine_stacked(
     );
     let as_stored = affine
         && rows.iter().flatten().try_fold(true, |all, part| {
-            Ok::<bool, Error>(
-                all && (mlx_widens(src, w, part)?.is_some()
-                    || mlx_unnamed(src, w, part)?.is_none()
-                        && stored_affine(src, w, part, 0)? == w.dtype),
-            )
+            Ok::<bool, Error>(all && holds_codes(src, w, part, 0)?)
         })?;
     if !as_stored {
         return affine_stacked_decoded(src, w, &rows);
@@ -4171,7 +4217,8 @@ fn affine_stacked(
         TensorContract::new(scales_name, scales, counted.clone(), want.clone()).scaling(pairing),
         TensorContract::new(biases_name, biases, counted, want).offsetting(w.name.clone()),
     ]);
-    Ok(made)
+    let parts: Vec<String> = rows.into_iter().flatten().collect();
+    factors_twice(src, w, &parts, made)
 }
 
 fn mx_planes(
@@ -6544,6 +6591,77 @@ mod tests {
         assert!(
             declare(&src, &w, expr).is_err(),
             "read as stored, two schemes are not one weight's representation"
+        );
+    }
+
+    /// Eight-bit MLX codes under a scale and a bias a 128 columns are held as
+    /// they lie, each factor over two groups of 64: every code, under factors
+    /// of a release's own, decodes to the bytes it does of the release's groups.
+    #[test]
+    fn eight_bit_codes_in_groups_of_128_are_held_in_two_of_64() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        let bytes = |of: &[u16]| of.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // Every code under each pair of Qwen3-0.6B-MLX-8bit's first factors.
+        let codes: Vec<u8> = (0..4u32).flat_map(|_| 0..=255u8).collect();
+        let scales = [
+            0xba32u16, 0x3a37, 0x3a32, 0x39d0, 0xb9d2, 0xba31, 0xba2a, 0xb9fa,
+        ];
+        let biases = [
+            0x3dd3u16, 0xbdc4, 0xbdea, 0xbd56, 0x3d8d, 0x3dbd, 0x3ddc, 0x3d84,
+        ];
+        let landed = |group: u64, scales: &[u16], biases: &[u16], w: Weight| {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let path = dir.path().join("model.zt");
+            let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+            for (plane, last, leaf, held) in [
+                ("biases", 512 / group, ztensor::Leaf::BF16, bytes(biases)),
+                ("scales", 512 / group, ztensor::Leaf::BF16, bytes(scales)),
+                ("weight", 128, ztensor::Leaf::U32, codes.clone()),
+            ] {
+                (writer.add(format!("t.{plane}").as_str(), vec![2, last], leaf, &held))
+                    .expect(plane);
+            }
+            writer.finish().expect("the container closes");
+            let src = ztensor::Source::open(&path).expect("it opens");
+            let layout = layout::Layout {
+                scheme: Scheme::Affine,
+                dtype: w.dtype,
+                planes: [Plane::Scales, Plane::Biases]
+                    .into_iter()
+                    .zip(["t.scales".to_string(), "t.biases".to_string()])
+                    .collect(),
+            };
+            let layouts = [("t.weight".to_string(), layout)].into();
+            let tensors = layout::stating(layouts, || planes(&src, &w, "t.weight".to_string()));
+            let contract = ModelContract {
+                alignment: 64,
+                tensors: tensors.expect("it is read"),
+                factors: Default::default(),
+            };
+            let target = checkpoint::plan::StorageTarget {
+                tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+                ..Default::default()
+            };
+            let metadata = checkpoint::file::read::parse_metadata(&path).expect("it parses");
+            let plan = checkpoint::plan::compile(&metadata, &contract, target).expect("a plan");
+            let mut sink = MemorySink::default();
+            (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("it executes");
+            sink.tensors
+        };
+        let held = landed(
+            128,
+            &scales,
+            &biases,
+            Weight::sym("w", [2, 512], Dtype::U8g64),
+        );
+        let twice = |of: [u16; 8]| of.iter().flat_map(|v| [*v, *v]).collect::<Vec<u16>>();
+        assert_eq!(held["w"], codes);
+        assert_eq!(held["w.scales"], bytes(&twice(scales)));
+        assert_eq!(held["w.biases"], bytes(&twice(biases)));
+        let bf16 = || Weight::sym("w", [2, 512], Dtype::Bf16);
+        assert_eq!(
+            landed(64, &twice(scales), &twice(biases), bf16())["w"],
+            landed(128, &scales, &biases, bf16())["w"]
         );
     }
 

@@ -929,6 +929,9 @@ def _mlx(w, name, scales, biases):
     elif bits in [3, 5, 6] and group == 64:
         # Its codes as they are, each in more bits.
         held = dtype.u4g64 if bits < 4 else dtype.u8g64
+    elif (bits, group) == (8, 128) and _held(scales, [BF16]) and _held(biases, [BF16]):
+        # Its codes as they are, each scale and bias of two groups.
+        held = dtype.u8g64
     elif bits in [2, 3, 4, 5, 6, 8]:
         held = dtype.bf16
     else:
