@@ -775,14 +775,17 @@ fn group_engine(e: &config::EngineConfig, group_idx: usize, engine_idx: usize) -
 #[cfg(test)]
 mod a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it {
     use super::unread_stored;
-    use poem_ir::Dtype;
 
     /// The CPU engine, though served on CUDA's platform, holds a PTQ1_0
     /// bank widened; the CUDA engine as its build says, other engines not.
     #[test]
     fn a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it() {
-        let ternary = |unread: &poem_ir::Unread| unread.holds(Dtype::Ptq1_0, &[2, 256]);
-        assert!(unread_stored("cuda", true).iter().any(ternary));
+        // (built with the server's links, not into an app)
+        #[cfg(feature = "net")]
+        assert!(
+            (unread_stored("cuda", true).iter())
+                .any(|unread| unread.holds(poem_ir::Dtype::Ptq1_0, &[2, 256]))
+        );
         assert!(unread_stored("metal", false).is_empty());
         #[cfg(feature = "backend-cuda")]
         assert_eq!(unread_stored("cuda", false), backend_cuda::UNREAD_STORED);
