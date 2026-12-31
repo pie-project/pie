@@ -373,7 +373,7 @@ impl Core {
     /// WebGPU refuses two bindings of a buffer that overlap, which the
     /// one-segment forms are laid out to avoid (`pipelines::exact_views`).
     pub(crate) fn one_segment(&self) -> bool {
-        cfg!(target_arch = "wasm32")
+        backend_gpu::plugins::tab_road()
             || super::pipelines::one_segment(self.limits.max_storage_buffers_per_shader_stage)
     }
 

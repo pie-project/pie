@@ -48,9 +48,16 @@ pub fn bare_boot() -> DeviceBoot {
 pub fn device_boot() -> DeviceBoot {
     let profiles = profiles().to_path_buf();
     open(false);
+    let boot = DeviceBoot::default();
     crate::backend::asked_of(DeviceBoot {
         profiles: Some(profiles),
-        ..DeviceBoot::default()
+        // (a tab's road takes the matmul kernels each load times, which round
+        // apart: untimed, two loads take the same)
+        measure: match backend_gpu::plugins::tab_road() {
+            true => engine::rates::Measuring::Skip,
+            false => boot.measure,
+        },
+        ..boot
     })
 }
 

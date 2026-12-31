@@ -242,6 +242,17 @@ pub struct LoadedGpuPacks {
     max_workgroup_mem: u32,
 }
 
+/// Whether calls go as a tab's do, which evaluates no `configure`, maps no
+/// file and binds its pool as one segment: in a tab, and where `PIE_TEST_TAB_ROAD` asks it of a test's build
+/// (`test-limits`), which no served one is.
+#[must_use]
+pub fn tab_road() -> bool {
+    static ASKED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(feature = "test-limits") && std::env::var_os("PIE_TEST_TAB_ROAD").is_some()
+    });
+    cfg!(target_arch = "wasm32") || *ASKED
+}
+
 /// Process-wide built-in Vulkan/WGPU kernel catalog shared across `dispatch/*.rs`.
 pub(crate) fn builtin_packs(is_vulkan: bool) -> &'static LoadedGpuPacks {
     static VK_PACKS: std::sync::LazyLock<LoadedGpuPacks> =
@@ -308,7 +319,7 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.primitive_specs.contains_key(symbol)
+            !tab_road() && self.primitive_specs.contains_key(symbol)
         }
     }
 
@@ -329,6 +340,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
                 return Ok(false);
             };
@@ -358,6 +372,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let poem_ir::Binding::Pack(bid) = cand.binding else {
                 return Ok(false);
             };
