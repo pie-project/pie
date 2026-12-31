@@ -97,7 +97,7 @@ async fn cache_goes_by_the_chunks_it_lies_in() {
     for packs in [true, false] {
         let pool = beside_a_running_chat(packs, |at| if at % 3 == 2 { LIST } else { 0 });
         let before = pool.idle();
-        let mut waits = Box::pin(pool.planner.wait_bind_room(pool.pid, 2, 1, 5));
+        let mut waits = std::pin::pin!(pool.planner.wait_bind_room(pool.pid, 2, 1, 5));
         assert!(matches!(
             waits.as_mut().now_or_never(),
             Some(Ok(crate::planner::BindRoomWait::Served))
