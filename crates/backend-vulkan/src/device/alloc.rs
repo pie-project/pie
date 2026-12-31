@@ -146,6 +146,10 @@ impl Raw {
                     host: host.or_else(engine::reclaim::Host::now),
                 }),
                 Err((e, _)) if short(&e) => {
+                    // (a small heap the host maps falls back to the host's)
+                    if kind == Memory::Device {
+                        core.ask_afresh();
+                    }
                     made = Err(Fault::DeviceMemory {
                         what: if kind == Memory::Device {
                             "device memory"
