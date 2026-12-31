@@ -1453,6 +1453,19 @@ fn refuse_a_decode_of_packed_codes(
     Ok(())
 }
 
+/// That an import of `source` lands what `served` reads of it: the plan it
+/// runs by, compiled.
+pub(crate) fn lands(
+    served: &runtime::catalog::Deployment,
+    source: &ztensor::Source,
+    metadata: &Metadata,
+) -> Result<()> {
+    every_part_filled(&served.program().program, source, &[], &[])?;
+    let contract = served.canonical_contract(source)?;
+    checkpoint::plan::compile(metadata, &contract, decode_target())?;
+    Ok(())
+}
+
 fn decode_target() -> StorageTarget {
     StorageTarget {
         tile_map_mask: CONVERT_TILE_MAP_MASK,

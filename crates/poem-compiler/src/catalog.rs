@@ -872,6 +872,30 @@ impl Deployment {
             .joins
     }
 
+    /// This deployment of a release as `platform` serves the artifact an import
+    /// lands of it ([`Deployment::of_canonical`]): what the release stores at a
+    /// format the platform reads only widened, held at the model's own
+    /// precision.
+    pub fn as_landed(&self, platform: Platform) -> Result<Deployment, Refused> {
+        let mut knobs = self.served.knobs.clone();
+        let traced = self.recorded(platform)?;
+        let tables: BTreeSet<&str> = traced.gathered_tables().map(|p| p.name.as_str()).collect();
+        let declared = (self.served.program.declared_weights(&knobs, &[]))
+            .map_err(|why| Refused(why.to_string()))?;
+        let shape = |name: &str| {
+            let of = declared.iter().find(|weight| weight.name == name);
+            of.map_or(Vec::new(), |weight| weight.shape.clone())
+        };
+        let stored = (knobs.precisions.iter()).map(|(name, held)| (name.clone(), held.dtype));
+        let read = canonical_reads(&stored.collect(), &tables, shape, platform, &[]);
+        knobs.precisions.retain(|name, held| {
+            let read = read.get(name);
+            held.dtype = read.copied().unwrap_or(held.dtype);
+            read.is_some()
+        });
+        Ok(self.by(knobs))
+    }
+
     /// That the artifact `src` holds apart weights an import stores joined,
     /// said: a load joins them, in a copy where one stored joined is read as
     /// it lies.

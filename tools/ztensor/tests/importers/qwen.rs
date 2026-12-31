@@ -69,9 +69,9 @@ fn qwen(c: &Qwen) -> Tensors {
     t
 }
 
-#[test]
-fn qwen3_reads_a_release_whole() {
-    let c = Qwen {
+/// Qwen 3 0.6B, two layers deep.
+fn qwen3() -> Tensors {
+    qwen(&Qwen {
         vocab: 151936,
         hidden: 1024,
         layers: 2,
@@ -83,12 +83,38 @@ fn qwen3_reads_a_release_whole() {
         biased: false,
         qk_norm: true,
         experts: None,
-    };
-    reads_whole(
-        "qwen3.poem",
-        &["size=0p6b", "layers=2"],
-        &qwen(&c).release(),
-    );
+    })
+}
+
+#[test]
+fn qwen3_reads_a_release_whole() {
+    let args = ["size=0p6b", "layers=2"];
+    reads_whole("qwen3.poem", &args, &qwen3().release());
+}
+
+/// A check of a release judges what an import lands of it: a table in codes
+/// Metal's gather does not read is widened as it is loaded, and refuses none.
+#[test]
+fn a_check_judges_a_release_as_its_import_lands_it() {
+    let mut tensors = qwen3();
+    tensors
+        .held
+        .retain(|(name, ..)| !name.contains("embed_tokens"));
+    tensors.under("model.embed_tokens.");
+    tensors.put_as("weight", &[151936, 1024 * 2 / 32], Dtype::U32);
+    tensors.put("scales", &[151936, 1024 / 128]);
+    tensors.put("biases", &[151936, 1024 / 128]);
+    let release = tensors.release();
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_ztensor"))
+        .arg("--models-dir")
+        .arg(crate::common::models())
+        .args(["check", "--platform", "metal", "--arch", "qwen3.poem"])
+        .args(["-a", "size=0p6b", "-a", "layers=2"])
+        .arg(release.path())
+        .output()
+        .expect("it runs");
+    let said = String::from_utf8_lossy(&checked.stdout);
+    assert!(checked.status.success(), "{said}");
 }
 
 /// Ternary-Bonsai's MLX pack (the vendor runtime's loaded weights, bf16):
