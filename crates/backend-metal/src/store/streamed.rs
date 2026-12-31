@@ -120,7 +120,7 @@ fn read_off_the_selects(trace: &Trace, at: usize) -> bool {
 /// (the runtime then holds or streams them as it does routed banks): read
 /// only by the embedding gather, out of the checkpoint (as `backend-cuda`'s
 /// `layout::streamed_rows`): a bf16 plane of its own with no companion, or
-/// affine 4/8-bit codes (the gather `embed_gather.metal` reads through a
+/// affine 2/4/8-bit codes (the gather `embed_gather.metal` reads through a
 /// table) with their scales and zero points; or MXFP8 rows read side by
 /// side ([`mxfp8_rows`]).
 #[must_use]
@@ -232,8 +232,11 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
 }
 
 fn affine_rows(dtype: poem_ir::Dtype) -> bool {
-    use poem_ir::Dtype::{U4g32, U4g64, U8g32, U8g64};
-    matches!(dtype, U4g32 | U4g64 | U8g32 | U8g64)
+    use poem_ir::Dtype::{U2g32, U2g64, U2g128, U4g32, U4g64, U8g32, U8g64};
+    matches!(
+        dtype,
+        U2g32 | U2g64 | U2g128 | U4g32 | U4g64 | U8g32 | U8g64
+    )
 }
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
