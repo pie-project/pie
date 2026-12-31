@@ -1978,8 +1978,9 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
     });
     planner.with_inner(|inner| inner.queue.remove(&restore));
     let tried = |of: &[ProcessId]| of.iter().copied().collect::<HashSet<_>>();
-    let next =
-        |of: &[ProcessId]| planner.with_inner(|inner| inner.held_fire_to_take_back(&tried(of)));
+    let next = |of: &[ProcessId]| {
+        planner.with_inner(|inner| inner.held_fire_to_take_back(None, &tried(of)))
+    };
     assert_eq!(next(&pids[9..]), Some((pids[8], pids[0])));
     assert_eq!(next(&pids[1..]), None, "never the first");
     // One that could fire: what it frees comes.

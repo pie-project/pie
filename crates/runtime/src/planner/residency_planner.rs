@@ -1587,6 +1587,12 @@ impl ResidencyPlanner {
                         // room changes, as for a pause.
                         && !inner.host_swap_blocked.contains(&pid)
                         && !inner.prepare_blocked.contains(&pid)
+                        // As any victim: none whose fire is held for room,
+                        // which its eviction would wait for and be taken back
+                        // ([`Self::give_way`] is theirs), and none brought
+                        // back that has not fired since.
+                        && proc.room_held == 0
+                        && !inner.unfired_protects(pid)
                 })
                 .map(|(&pid, proc)| (pid, proc.rank()))
                 .collect();

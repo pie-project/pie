@@ -106,6 +106,10 @@ pub(super) struct Proc {
     /// rule's first half). Evicted back before it ran, a process would be
     /// moved again and again with the head it was moved for never served.
     pub(super) unfired: bool,
+    /// A fire of its landed since it was last brought back: until one does,
+    /// of those that hold fires for room another gives way before it
+    /// ([`super::inner::Inner::held_fire_to_take_back`]).
+    pub(super) stepped: bool,
     /// The head (its process) this one was evicted for: its restore is not
     /// served while that head waits unserved (the rule's second half),
     /// whatever key the head waits under now.
@@ -238,6 +242,7 @@ impl Proc {
             evicted_queued: false,
             bind_room: None,
             unfired: false,
+            stepped: true,
             evicted_for: None,
             binds_served: 0,
             restored_past: Vec::new(),

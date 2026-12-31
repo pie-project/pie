@@ -415,7 +415,13 @@ async fn restore(
                 needed,
                 "planner: vm restore pin exhausted; preempting victim and backing off"
             );
-            let _ = planner.preempt_for_pin_debt(needed);
+            // Where nobody but those whose fires are held for room could go,
+            // one of them gives way, or the restore would be tried for ever.
+            if planner.preempt_for_pin_debt(needed).is_empty()
+                && planner.with_inner(|inner| inner.evicting.is_empty())
+            {
+                planner.give_way(Some(pid));
+            }
             crate::scheduler::flush_vm_nonblocking(engine);
             planner.requeue_restore_after_pin_exhausted(pid);
         } else if not_resident(&error) && any_let_go(&stores, &working_sets, &rs_working_sets) {

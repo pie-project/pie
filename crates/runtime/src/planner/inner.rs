@@ -553,6 +553,11 @@ impl Inner {
                 {
                     return None;
                 }
+                // Nor one evicted for a process whose fire is held for room:
+                // it would take the room that was made for it.
+                if (self.queue.get(&key)).is_some_and(|waiter| head_at_bind(waiter.pid)) {
+                    return None;
+                }
                 key
             }
         };
@@ -946,11 +951,14 @@ impl Inner {
     }
 
     /// The process whose held fires are to be taken back, and whom it is done
-    /// for: the last in the policy's order of those holding one and not in
-    /// `tried`, for the queue's head or, with none, the first of them, and
-    /// never that one.
+    /// for: `head`, or the queue's head, or else the first of those holding
+    /// one, one brought back and not stepped since before any other. It is
+    /// the last of them in the policy's order that is not in `tried`, never
+    /// the one it is done for, and one not stepped since it was brought back
+    /// only where no other is left.
     pub(super) fn held_fire_to_take_back(
         &self,
+        head: Option<ProcessId>,
         tried: &HashSet<ProcessId>,
     ) -> Option<(ProcessId, ProcessId)> {
         let mut held: Vec<_> = self
@@ -963,14 +971,18 @@ impl Inner {
                     && !proc.snapshot
                     && !self.killing.contains(*pid)
             })
-            .map(|(&pid, proc)| (proc.rank(), proc.seq, pid))
+            .map(|(&pid, proc)| (proc.rank(), proc.seq, pid, proc.stepped))
             .collect();
         held.sort_unstable();
-        let head = self.unmet_head().map(|(_, head)| head.pid);
-        let first = head.or_else(|| held.first().map(|&(.., pid)| pid))?;
-        held.iter()
-            .rev()
-            .map(|&(.., pid)| pid)
+        let stepped = |stepped| held.iter().filter(move |held| held.3 == stepped);
+        let head = head.or_else(|| self.unmet_head().map(|(_, head)| head.pid));
+        let first = head.or_else(|| {
+            let mut first = stepped(false).chain(stepped(true));
+            first.next().map(|&(_, _, pid, _)| pid)
+        })?;
+        (stepped(true).rev())
+            .chain(stepped(false).rev())
+            .map(|&(_, _, pid, _)| pid)
             .find(|&pid| {
                 pid != first
                     && !tried.contains(&pid)

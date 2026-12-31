@@ -112,6 +112,7 @@ impl ResidencyPlanner {
                 inner.last_landing = Some(crate::rt::Instant::now());
             }
             proc.unfired = true;
+            proc.stepped = false;
             proc.evicted_for = None;
             proc.evicted_queued = false;
             // Back with room for it: the bind goes again.
