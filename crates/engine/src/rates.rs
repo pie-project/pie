@@ -855,12 +855,13 @@ pub struct Measured {
     pub unsettled: bool,
     /// The device ran slower at the step's end than at its warmed start
     /// (`Some(ratio)`, its reference kernel's time over its fastest seen):
-    /// the rates are this load's alone, never stored, and said so.
+    /// the rates are stored as such ([`profile::rates::Rates::as_slowed`]),
+    /// timed once more by the next load, and said so.
     pub throttled: Option<f64>,
     /// The step ran on a contended device (`Some(why)`: past its budget, or
     /// a fire cut to fit the bound at the ratio contention left): its
     /// rates err toward smaller fires, are stored as a busy device's
-    /// ([`profile::rates::Rates::as_busy`]), and said so.
+    /// ([`profile::rates::Rates::as_slowed`]), and said so.
     pub contended: Option<String>,
 }
 
@@ -1330,10 +1331,13 @@ pub fn resolve_at_load(
         .cloned()
         .filter(|_| stale_rates != StaleRates::Measured || measuring == Measuring::Skip)
         .unwrap_or_default();
+    // One timed on a slowed device is timed again here, once.
+    let before = stated.stale.as_deref().cloned().unwrap_or_default();
+    let again = |key: &str| measuring == Measuring::Time && before.slowed_once(key);
     let estimated: Vec<&'static str> = lacked
         .iter()
         .copied()
-        .filter(|key| stale.states(key))
+        .filter(|key| stale.states(key) && !again(key))
         .collect();
     let (chip, stated, lacked) = if estimated.is_empty() {
         (chip, stated, lacked)
@@ -1416,8 +1420,6 @@ pub fn resolve_at_load(
             rates.missing(keys)
         ));
     }
-    // The user's file is this load's own output (`save_rates`): rates
-    // timed on a device whose clock sagged during them serve this load alone.
     if let Some(why) = &contended {
         tracing::warn!(
             why = %why,
@@ -1425,24 +1427,24 @@ pub fn resolve_at_load(
              start on an idle device measures them faster and plans larger fires"
         );
     }
-    let saved_to = match throttled {
-        None => {
-            let measured = rates.only(&lacked);
-            let measured = match contended {
-                Some(_) => measured.as_busy(),
-                None => measured,
-            };
-            save.map(|save| save_rates(&save, &measured)).transpose()?
-        }
-        Some(ratio) => {
-            tracing::warn!(
-                ratio,
-                "rates: timed with the device {ratio:.2}x slower at the step's end than at its \
-                 warmed start (its reference kernel's fastest): served this load, not stored"
-            );
-            None
-        }
+    let measured = rates.only(&lacked);
+    let measured = match (throttled, &contended) {
+        (None, None) => measured,
+        _ => measured.as_slowed(throttled, &before),
     };
+    if let Some(ratio) = throttled {
+        let next = match lacked.iter().any(|key| measured.slowed_once(key)) {
+            true => "the next start times them once more",
+            false => "no start times them again",
+        };
+        tracing::warn!(
+            ratio,
+            "rates: timed with the device {ratio:.2}x slower at the step's end than at its \
+             warmed start (its reference kernel's fastest): stored as that; {next}"
+        );
+    }
+    let saved_to = save.map(|save| save_rates(&save, &measured)).transpose()?;
+    let rates = measured.over(rates);
     let mut tuned = chip.tuned().clone();
     tuned.rates = rates;
     tuned.measured_this_load = true;
@@ -1455,7 +1457,7 @@ pub fn resolve_at_load(
         }
         None => format!("rates ({})", lacked.join(", ")),
         Some(ratio) => format!(
-            "rates ({}; device {ratio:.2}x slower at the end than the start: not stored)",
+            "rates ({}; device {ratio:.2}x slower at the end than the start)",
             lacked.join(", ")
         ),
     });
@@ -1730,6 +1732,51 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("derived/card-x.toml"), "{err}");
         assert!(err.contains("`[rates] bytes_per_ns`"), "{err}");
+    }
+
+    /// A rate timed on a slowed device is timed again by the next load and by
+    /// none after it, which serves it as it stands.
+    #[test]
+    fn a_rate_timed_on_a_slowed_device_is_timed_once_more() {
+        let keyed = |rates: profile::rates::Rates| profile::rates::Rates {
+            measured_by: Some(
+                (profile::rates::KEYS.iter())
+                    .map(|key| ((*key).to_string(), Default::default()))
+                    .collect(),
+            ),
+            ..rates
+        };
+        let none = profile::rates::Rates::default();
+        let mut before = keyed(all()).as_slowed(Some(1.4), &none);
+        for (start, times) in [("the next", true), ("the one after", false)] {
+            let stale = profile::rates::Rates {
+                stale: Some(Box::new(before.clone())),
+                ..none.clone()
+            };
+            let timed = std::cell::Cell::new(false);
+            let served = resolve_at_load(
+                chip(stale),
+                &profile::rates::KEYS,
+                None,
+                None,
+                None,
+                Measuring::Time,
+                StaleRates::Served,
+                |_, _| {
+                    timed.set(true);
+                    Ok(Measured {
+                        rates: keyed(all()),
+                        unsettled: false,
+                        throttled: Some(1.5),
+                        contended: None,
+                    })
+                },
+            )
+            .expect("the load serves");
+            assert_eq!(timed.get(), times, "{start} load");
+            before = served.rates().only(&profile::rates::KEYS);
+            assert!(before.complete(&profile::rates::KEYS));
+        }
     }
 
     /// A queue the host held back teaches the admission nothing of the

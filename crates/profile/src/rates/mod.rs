@@ -757,11 +757,32 @@ mod tests {
         };
         let calm = read(before.clone());
         assert_eq!((calm.launch_ns, calm.stale), (before.launch_ns, None));
-        let busy = read(before.clone().as_busy());
+        let busy = read(before.clone().as_slowed(None, &Rates::default()));
         assert_eq!(busy.missing(&keys), keys);
         let estimates = busy.stale.expect("they serve as estimates");
         assert!(estimates.busy());
         assert_eq!(estimates.launch_ns, before.launch_ns);
         assert_eq!(estimates.gemm_tflops_by_rows, before.gemm_tflops_by_rows);
+        // Timed on a slowed device: once more, and the cleaner time stays.
+        let slowed = |rates: Rates, ratio, before: &Rates| {
+            *read(rates.as_slowed(ratio, before))
+                .stale
+                .expect("they serve")
+        };
+        let first = slowed(before.clone(), Some(1.4), &Rates::default());
+        assert!(first.slowed_once("launch_ns") && !first.busy());
+        let other = Rates {
+            launch_ns: Some(7),
+            ..before.clone()
+        };
+        for (ratio, launch) in [
+            (Some(1.5), before.launch_ns),
+            (None, before.launch_ns),
+            (Some(1.3), Some(7)),
+        ] {
+            let second = slowed(other.clone(), ratio, &first);
+            assert_eq!(second.launch_ns, launch, "{ratio:?}");
+            assert!(!second.slowed_once("launch_ns") && !second.busy());
+        }
     }
 }
