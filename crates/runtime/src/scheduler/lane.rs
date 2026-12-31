@@ -1990,7 +1990,7 @@ impl Lane {
                     crate::store::vm::flush_pending_ops(
                         engine_idx,
                         engine.as_mut(),
-                        &plan.records(),
+                        &std::collections::HashSet::new(),
                     )?;
                     clone_pages(engine, plan)
                 }) {
@@ -2291,10 +2291,10 @@ fn flush_for_slots(
 
 fn clone_pages(
     engine: &mut EngineBox,
-    PageClone { kind, pairs }: PageClone,
+    PageClone { pairs }: PageClone,
 ) -> anyhow::Result<SubmissionCompletion> {
     crate::engine::verbs::settled(if engine.supports_vm_memory() {
-        engine.clone_pages(kind, &pairs)
+        engine.clone_pages(::engine::wire::PageKind::Kv, &pairs)
     } else {
         Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
     })

@@ -1945,22 +1945,6 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
-                ShardMutation::ClonePages {
-                    kind: PageKind::Record,
-                    pairs,
-                } => {
-                    for (src, dst) in pairs {
-                        if !self.records.contains_key(&src) {
-                            return Err(Error::Invalid(format!("unknown source record {src}")));
-                        }
-                        self.records.insert(dst, PageState::Pinned);
-                        match self.states.get(&src).cloned() {
-                            Some(state) => self.states.insert(dst, state),
-                            None => self.states.remove(&dst),
-                        };
-                    }
-                    ApplyResult::Unit
-                }
                 ShardMutation::ClonePages { kind, pairs } => {
                     for (src, dst) in pairs {
                         if !self.pages.contains_key(&(kind, src)) {

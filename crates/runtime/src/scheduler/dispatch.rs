@@ -109,8 +109,7 @@ pub(crate) fn close_channels(engine_idx: EngineId, ids: Vec<::engine::ChannelId>
 
 pub(crate) fn clone_pages_tracked(
     engine_idx: EngineId,
-    kind: ::engine::wire::PageKind,
     pairs: Vec<(u32, u32)>,
 ) -> Result<super::ControlCompletion> {
-    scheduler_handle(engine_idx)?.copy_tracked(PageClone { kind, pairs })
+    scheduler_handle(engine_idx)?.copy_tracked(PageClone { pairs })
 }

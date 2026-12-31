@@ -175,8 +175,7 @@ pub(crate) async fn relist_beam<C: FireContext>(
                 .zip(&pages)
                 .map(|(src, dst)| (src.0, dst.0))
                 .collect();
-            let kind = ::engine::wire::PageKind::Kv;
-            let copied = match crate::scheduler::clone_pages_tracked(engine, kind, pairs) {
+            let copied = match crate::scheduler::clone_pages_tracked(engine, pairs) {
                 Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
                 Err(error) => Err(error.to_string()),
             };

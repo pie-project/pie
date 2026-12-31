@@ -4243,46 +4243,6 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn fork_record(
-        &mut self,
-        engine: &mut dyn DeviceDriver,
-        src: u32,
-        dst: u32,
-        events: &mut Vec<ShardEvent>,
-    ) -> Result<()> {
-        if !self.initialized || self.record_shapes.is_empty() {
-            return Ok(());
-        }
-        let (src_domain, src_pieces) = match self.records.get(&src) {
-            Some(RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. }) => {
-                (self.device_domain, pieces.clone())
-            }
-            Some(RecordState::Swapped { domain, pieces, .. }) => (*domain, pieces.clone()),
-            None => {
-                return Err(Error::Invalid(format!(
-                    "ForkRecord({src} -> {dst}): source missing"
-                )));
-            }
-        };
-        let ring = self.ring_len(&src_pieces);
-        let dst_pieces = self.alloc_record_pieces(engine, ring, events)?;
-        if let Err(err) = self.copy_piece_lists(
-            engine,
-            src_domain,
-            self.device_domain,
-            &src_pieces,
-            &dst_pieces,
-            src_domain != self.device_domain,
-        ) {
-            self.free_record_device_pieces(dst_pieces);
-            return Err(err);
-        }
-        self.drop_existing_record(dst);
-        self.records
-            .insert(dst, RecordState::Pinned { pieces: dst_pieces });
-        Ok(())
-    }
-
     pub fn unpin_records(
         &mut self,
         engine: &mut dyn DeviceDriver,
