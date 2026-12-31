@@ -153,3 +153,53 @@ async fn pages_behind_a_fire_are_waited_for_while_it_runs_and_no_longer() {
         assert!(passes - before < 50, "{} passes", passes - before);
     }
 }
+
+/// A lone chat asks for the room of cache let go behind a fire that landed,
+/// whose settle is still queued on the settle thread: with nothing in flight
+/// it waits for that queue, however often it is looked at, and is served.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lone_chat_waits_for_a_settle_still_queued() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut lane = TestLane::install(0);
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let pool = RegistryPool::new(model, 0, false);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool)));
+    tracker.on_capacity(stated(5));
+    let (chat, _held) = kv_holder(&planner, model, u64::from(4 * LIST));
+    let with_kv = move |f: &mut dyn FnMut(&mut crate::store::kv::KvStore)| {
+        crate::store::registry::with_kv_lock(&get(model, 0).kv, "test", |kv| f(kv));
+    };
+    let mut epoch = 0;
+    with_kv(&mut |kv| {
+        let ws = idle_cache_tests::shared_set(kv, 78, LIST);
+        epoch = kv.begin_fire();
+        kv.release_working_set(ws, epoch);
+    });
+    // The lane resolved the fire: its settle is the settle thread's to run.
+    let (run, runs) = std::sync::mpsc::channel::<()>();
+    let settles = Arc::clone(&planner);
+    let queue = move || {
+        crate::scheduler::lane::mark_engine_lane();
+        crate::pipeline::fire::settled_off_lane(move || {
+            let _ = runs.recv();
+            with_kv(&mut |kv| kv.settle(epoch));
+            settles.pages_freed();
+        });
+    };
+    std::thread::spawn(queue).join().expect("queued");
+    planner.arm_drain_task();
+    test_clock::start();
+    let mut waiting = ask(&planner, chat, pages(LIST / 2));
+    for seconds in [0, 1, 18] {
+        advance(seconds);
+        planner.poke();
+        assert!(read(&mut lane, &mut waiting).await.is_none(), "it waits");
+    }
+    assert!(planner.alone_on_device(chat), "it holds the pool alone");
+    run.send(()).expect("the settle thread");
+    let limit = std::time::Duration::from_secs(5);
+    let served = tokio::time::timeout(limit, waiting.as_mut()).await;
+    test_clock::stop();
+    assert!(matches!(served, Ok(Ok(_))), "served once the queue has run");
+}
