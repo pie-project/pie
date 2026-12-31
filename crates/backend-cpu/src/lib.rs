@@ -198,17 +198,18 @@ fn weights_by_contract(
         Error::Load(format!("checkpoint {}: {what}: {why}", path.display()))
     };
     let metadata = checkpoint::file::zt::parse(path).map_err(|e| said("read its header", &e))?;
-    let plan = checkpoint::plan::compile(
+    let plan = checkpoint::plan::compile_streaming(
         &metadata,
         contract,
         checkpoint::plan::StorageTarget::default(),
     )
     .map_err(|e| said("plan its load", &e))?;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let host = checkpoint::executor::Execution::new(&plan, dir)
+    let mut host = checkpoint::executor::Execution::new(&plan, dir)
+        .streaming()
         .run()
         .map_err(|e| said("load it", &e))?;
-    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut decoded: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut weight_bytes = 0u64;
     for param in &trace.params {
         if decoded.contains_key(&param.name) {
@@ -258,7 +259,7 @@ fn weights_by_contract(
             }
             .map_err(|why| said(&format!("`{}`", param.name), &why))?;
             weight_bytes = weight_bytes.saturating_add((bytes.len() + gains.len()) as u64);
-            decoded.insert(param.name.clone(), Arc::new(vals));
+            decoded.insert(param.name.clone(), vals);
             continue;
         }
         // The exponents of coded blocks, a plane beside them: each the power
@@ -268,7 +269,7 @@ fn weights_by_contract(
                 .map(|&e| checkpoint::codec::mxfp8::e8m0_scale(e))
                 .collect();
             weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
-            decoded.insert(param.name.clone(), Arc::new(vals));
+            decoded.insert(param.name.clone(), vals);
             continue;
         }
         let leaf = match decl.encoding {
@@ -290,19 +291,34 @@ fn weights_by_contract(
         };
         let vals = decode_zt_leaf_f32(leaf, bytes, expected)?;
         weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
-        decoded.insert(param.name.clone(), Arc::new(vals));
+        decoded.insert(param.name.clone(), vals);
+        // (what it was read of goes as it is read: no two of the whole are held)
+        host.tensors.remove(&param.name);
     }
-    Ok((served_weights(decoded), weight_bytes))
+    Ok((served_weights(trace, decoded), weight_bytes))
 }
 
-/// The weights `decoded` holds, by name: every param of the loaded trace.
-fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
-    let decoded = Arc::new(decoded);
+/// The weights `decoded` holds, by name: every param of the loaded trace, each
+/// handed over, not copied, to the last of `trace`'s values that reads it.
+fn served_weights(trace: &Trace, decoded: BTreeMap<String, Vec<f32>>) -> WeightFn {
+    let mut held: BTreeMap<String, (Vec<f32>, usize)> = (decoded.into_iter())
+        .map(|(name, v)| (name, (v, 0)))
+        .collect();
+    for value in &trace.values {
+        if let poem_ir::Def::Weight(p) = value.def
+            && let Some((_, reads)) = held.get_mut(&trace.params[p as usize].name)
+        {
+            *reads += 1;
+        }
+    }
+    let held = std::sync::Mutex::new(held);
     Arc::new(move |name: &str, count: usize| {
         // Every param the trace names was loaded, so a name or size outside
-        // it is a caller's bug: fail loudly rather than serve zeros.
-        let v = decoded
-            .get(name)
+        // it, or one more read than the trace's, is a caller's bug: fail
+        // loudly rather than serve zeros.
+        let mut held = held.lock().expect("no reader of a weight panics");
+        let (v, reads) = held
+            .get_mut(name)
             .unwrap_or_else(|| panic!("weight `{name}` is not a parameter of the loaded trace"));
         assert_eq!(
             v.len(),
@@ -310,7 +326,11 @@ fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
             "weight `{name}` holds {} values, but {count} were asked for",
             v.len()
         );
-        (**v).clone()
+        *reads = reads.saturating_sub(1);
+        match *reads {
+            0 => std::mem::take(v),
+            _ => v.clone(),
+        }
     })
 }
 
@@ -1234,19 +1254,44 @@ impl HostRoom {
         let available = engine::host_memory::available()?
             .bytes()
             .saturating_sub(engine::SAFETY_FLOOR_BYTES);
-        let weights: u64 = trace
-            .params
-            .iter()
-            .map(|param| {
-                let held = forward::by_weights(param.clone());
-                held.shape.iter().product::<u64>().saturating_mul(4)
-            })
-            .sum();
+        let weights: u64 = trace.params.iter().map(Self::weight).sum();
         let resident = if self.weights_held { weights } else { 0 };
         Ok(self
             .device
             .ceiling(available.saturating_add(resident))
             .saturating_sub(weights))
+    }
+
+    /// The bytes `param` takes, each element an `f32`.
+    fn weight(param: &poem_ir::Param) -> u64 {
+        let held = forward::by_weights(param.clone());
+        held.shape.iter().product::<u64>().saturating_mul(4)
+    }
+
+    /// Refuses a load of `trace` the host does not hold at its peak: its
+    /// weights, and the largest once more while it is laid out.
+    ///
+    /// # Errors
+    ///
+    /// By name, with what the load takes and what the host leaves it, or where
+    /// that cannot be read.
+    pub fn holds_load(self, trace: &Trace) -> std::result::Result<(), String> {
+        let host = engine::host_memory::available()?;
+        let free = host.bytes().saturating_sub(engine::SAFETY_FLOOR_BYTES);
+        let largest = (trace.params.iter()).map(Self::weight).max();
+        let weights: u64 = trace.params.iter().map(Self::weight).sum();
+        let (room, takes) = (self.device.ceiling(free), weights + largest.unwrap_or(0));
+        if takes <= room {
+            return Ok(());
+        }
+        Err(format!(
+            "loading `{}` on the cpu engine takes {} MiB, its weights held as f32, and the \
+             engine may take {} MiB (the host: {host}); allow it more (`[engine.memory] \
+             budget_device`, a cgroup's limit) or serve a smaller model",
+            trace.name,
+            takes.div_ceil(1 << 20),
+            room >> 20
+        ))
     }
 }
 
@@ -1644,6 +1689,10 @@ impl Backend for CpuBackend {
             .build_forward(plan.request.trace.clone())
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
+        // (the forward holds its own of what was read for it)
+        if weight_bytes > 0 {
+            self.weights = None;
+        }
 
         let axes = compile_axes_of(&plan.request.trace, &plan.request.budgets, host)
             .map_err(Error::Load)?;
@@ -3257,7 +3306,9 @@ mod tests {
         let source = ztensor::Source::open(&path).expect("it reads back");
         let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("the artifact's contract");
-        let (weights, _) = weights_by_contract(&path, &trace, &contract).expect("it lands");
+        // (a load hands each weight over once: one to look at, one to run)
+        let load = || weights_by_contract(&path, &trace, &contract).expect("it lands");
+        let ((weights, _), (run, _)) = (load(), load());
         std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
         const LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         for (name, codes, powers) in &banks {
@@ -3271,8 +3322,8 @@ mod tests {
             }
         }
         let word = trace.facts.word(&poem_ir::Request::new(3, false));
-        let mut forward = Forward::new(trace, None, &|name, count| weights(name, count))
-            .expect("the forward builds");
+        let mut forward =
+            Forward::new(trace, None, &|name, count| run(name, count)).expect("the forward builds");
         let outs = forward.step(&[5, 9, 2], 0, word).expect("a pass runs");
         let logits = outs.iter().find(|out| out.name == "logits");
         let Values::F32(logits) = &logits.expect("logits").values else {

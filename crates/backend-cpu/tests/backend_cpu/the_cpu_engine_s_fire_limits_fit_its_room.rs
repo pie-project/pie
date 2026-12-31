@@ -148,3 +148,39 @@ fn a_host_tier_stated_is_refused_naming_the_engine_s_own_budget() {
         "{why}"
     );
 }
+
+/// A load the host does not hold, its weights as f32 and the largest once more
+/// while it is laid out, is refused before it starts, with what it takes and
+/// what there is.
+#[test]
+fn a_load_past_the_host_s_room_is_refused_with_both_sizes() {
+    let trace = poem_compiler::catalog::trace_of(
+        "qwen3(size=0p6b)",
+        Dtype::Bf16,
+        Dtype::Bf16,
+        Platform::Cuda,
+    );
+    let bytes = |param: &poem_ir::Param| param.shape.iter().product::<u64>() * 4;
+    let weights: u64 = trace.params.iter().map(bytes).sum();
+    let takes = weights + trace.params.iter().map(bytes).max().expect("weights");
+    let load = |budget: u64| {
+        let device = engine::load::Allowance {
+            budget: Some(budget),
+        };
+        let host = backend_cpu::HostRoom {
+            device,
+            weights_held: false,
+        };
+        host.holds_load(&trace)
+    };
+    assert_eq!(load(takes), Ok(()));
+    let why = load(weights).expect_err("no room to lay the largest out");
+    let (takes, room) = (takes.div_ceil(1 << 20), weights >> 20);
+    for told in [
+        "qwen3".to_string(),
+        format!("takes {takes} MiB"),
+        format!("may take {room} MiB"),
+    ] {
+        assert!(why.contains(&told), "{why}: does not say {told}");
+    }
+}
