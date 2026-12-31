@@ -48,7 +48,7 @@ impl BatchScheduler {
                         // than on theirs.
                         if away {
                             if let Some(back) = &launch.give_back {
-                                back.give();
+                                back.give(&launch.request.request);
                             }
                             launch.request.room_held = None;
                             launch.request.held_since = None;
@@ -144,7 +144,7 @@ impl BatchScheduler {
             if let QueuedItem::Launch(launch) = item {
                 taken += 1;
                 if let Some(back) = &launch.give_back {
-                    back.give();
+                    back.give(&launch.request.request);
                 }
                 if launch.behind_held.is_none()
                     && let (Some(planner), Some(of)) = (&planner, launch.process_id)
@@ -169,7 +169,7 @@ impl BatchScheduler {
             request.room_held = None;
             request.held_since = None;
             if let Some(back) = &request.give_back {
-                back.give();
+                back.give(&request.request);
             }
         }
         held.push(HeldForPlacement {
@@ -204,19 +204,20 @@ impl BatchScheduler {
 
     /// Every lease of a batch given back taken again, or none.
     fn retake_batch(batch: &mut HeldForPlacement) -> bool {
-        let backs: Vec<&Arc<crate::scheduler::FireGiveBack>> = batch
+        let backs: Vec<(&Arc<crate::scheduler::FireGiveBack>, _)> = batch
             .requests
             .iter()
-            .filter_map(|request| request.give_back.as_ref())
+            .map(|request| &**request)
             .chain(batch.later.iter().filter_map(|item| match item {
-                QueuedItem::Launch(launch) => launch.give_back.as_ref(),
+                QueuedItem::Launch(launch) => Some(&*launch.request),
                 _ => None,
             }))
+            .filter_map(|request| Some((request.give_back.as_ref()?, &request.request)))
             .collect();
-        for (at, back) in backs.iter().enumerate() {
+        for (at, (back, _)) in backs.iter().enumerate() {
             if back.retake().is_err() {
-                for taken in &backs[..at] {
-                    taken.give();
+                for (taken, fire) in &backs[..at] {
+                    taken.give(fire);
                 }
                 batch.held_at = Some(Instant::now());
                 return false;
@@ -450,7 +451,7 @@ impl BatchScheduler {
                 }
                 if away {
                     if let Some(back) = &launch.give_back {
-                        back.give();
+                        back.give(&launch.request.request);
                     }
                     launch.request.room_held = None;
                     launch.request.held_since = None;

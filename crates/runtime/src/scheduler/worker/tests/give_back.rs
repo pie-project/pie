@@ -3,8 +3,11 @@
 //! leases, back once the leases are granted again, failed if it ends.
 
 use super::*;
-use crate::scheduler::FireGiveBack;
+use crate::scheduler::{FireGiveBack, KvEpochs};
+use crate::store::kv::page_table::{PhysicalKvPageId, WorkingSetId};
 use crate::store::kv::working_set::{KvFireLease, KvWorkingSet};
+use crate::store::kv::write::PageCommit;
+use crate::store::kv::{KvStore, KvStoreError};
 
 /// A working set of a test model, whose leases are what an eviction waits on.
 fn set() -> KvWorkingSet {
@@ -25,6 +28,7 @@ fn leased(
     let leases: Vec<KvFireLease> = sets.iter().map(|set| set.fire_lease().unwrap()).collect();
     request.give_back = Some(FireGiveBack::new(
         leases.iter().map(KvFireLease::back).collect(),
+        None,
         None,
         Vec::new(),
     ));
@@ -572,4 +576,269 @@ fn a_launch_held_behind_by_set_goes_away_with_its_process_s_fires() {
     assert!(held[0].away);
     assert_eq!(planner.held_tokens(a), (0, 2));
     crate::planner::set_test_planner(0, engine, None);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+const POOL: usize = 256;
+
+/// A fire opened in the kv order and not settled.
+struct Opened {
+    of: usize,
+    seqs: Vec<u64>,
+    /// The pages it names, and those it copies from.
+    reads: HashSet<PhysicalKvPageId>,
+    _lease: KvFireLease,
+}
+
+/// `ws` with its pages from `from` on written by a fire not settled yet: its
+/// epoch, and the pages it copies from.
+fn written(kv: &mut KvStore, ws: WorkingSetId, from: u64, to: u64) -> (u64, Vec<PhysicalKvPageId>) {
+    let have = kv.mapped_len(ws).unwrap();
+    if to > have {
+        kv.reserve(ws, to - have).unwrap();
+    }
+    let indexes: Vec<u64> = (from..to).collect();
+    let need = kv.write_demand(ws, &indexes).unwrap();
+    let mut granted = kv.reserve_device_pages(need).expect("the pool is large");
+    let prepared = kv
+        .prepare_write_reserved(ws, &indexes, &mut granted)
+        .unwrap();
+    let copied = prepared.copy_plan().map(|(from, _)| from).collect();
+    let commits: Vec<PageCommit> = (prepared.targets().iter())
+        .map(|_| PageCommit {
+            token_hashes: Vec::new(),
+            page_hash: None,
+        })
+        .collect();
+    (kv.publish_prepared(prepared, &commits).unwrap(), copied)
+}
+
+/// Fires of a few processes are opened, sent, held for room, given back while
+/// their process is away, taken again, landed, and left by a process that ends,
+/// in any order, while sets that share their pages are written, forked, cut and
+/// let go. No page a fire may still read is had by anyone else, and with
+/// nothing on the card and the held ones away, whatever is let go is free.
+#[test]
+fn pages_let_go_come_back_whatever_becomes_of_a_fire() {
+    let model = crate::store::registry::register_model(16, &[POOL], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let kv = |of: &mut dyn FnMut(&mut KvStore)| {
+        crate::store::registry::with_kv_lock(&stores.kv, "test", |kv| of(kv));
+    };
+    let engine = 9_979;
+    let mut counts = [0usize; 3];
+    for seed in 1..=400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let pid = |of: usize| ProcessId::from_u128(0x100 * u128::from(seed) + of as u128 + 1);
+        let on = |of: usize| ProcessId::from_u128(0x100 * u128::from(seed) + of as u128 + 0x81);
+        // Processes of one prefix, which none but the first wrote.
+        let mut prefix = None;
+        kv(&mut |kv| {
+            let ws = kv.create_working_set();
+            let (seq, _) = written(kv, ws, 0, 4);
+            kv.settle(seq);
+            prefix = Some(ws);
+        });
+        let mut sets: Vec<Option<KvWorkingSet>> = (0..4)
+            .map(|_| {
+                let mut ws = None;
+                kv(&mut |kv| ws = Some(kv.fork(prefix.unwrap()).unwrap()));
+                Some(KvWorkingSet::new(model, 0, ws.unwrap(), 16))
+            })
+            .collect();
+        let ids: Vec<WorkingSetId> = sets.iter().flatten().map(|set| set.id).collect();
+        let mut fires: HashMap<u64, Opened> = HashMap::new();
+        let mut sent: Vec<Box<PendingRequest>> = Vec::new();
+        let mut held: Vec<HeldForPlacement> = Vec::new();
+        let land = |fires: &mut HashMap<u64, Opened>, fire: u64| {
+            let opened = fires.remove(&fire).unwrap();
+            kv(&mut |kv| opened.seqs.iter().for_each(|&seq| kv.settle(seq)));
+        };
+        for step in 0..60u64 {
+            let of = rng.next(4);
+            let away = |held: &[HeldForPlacement], of| {
+                held.iter()
+                    .any(|b| b.away && b.requests.iter().any(|r| r.process_id == Some(pid(of))))
+            };
+            match rng.next(10) {
+                // A fire of a process that is there: it writes past what its
+                // set holds, or over a page others share.
+                0..=2 if !away(&held, of) && sets[of].is_some() => {
+                    let set = sets[of].as_ref().unwrap();
+                    let lease = set.fire_lease().unwrap();
+                    let mut opened = None;
+                    let over = rng.next(2) == 0;
+                    kv(&mut |kv| {
+                        let len = kv.mapped_len(set.id).unwrap();
+                        let from = if over { len.saturating_sub(1) } else { len };
+                        let (copy, copied) = written(kv, set.id, from, len + 1);
+                        let reads = kv.flat_table(set.id).unwrap().to_vec();
+                        opened = Some((vec![copy, kv.begin_fire()], reads, copied));
+                    });
+                    let (seqs, pages, copied) = opened.unwrap();
+                    let fire = seed * 1000 + step;
+                    let mut request = held_fire_of(fire, on(of), pid(of));
+                    let lane = crate::engine::FireLane {
+                        pages: pages.iter().map(|page| page.0).collect(),
+                        ws: Some(set.id),
+                        ..crate::engine::FireLane::default()
+                    };
+                    request.request.lanes = vec![lane];
+                    request.give_back = Some(FireGiveBack::new(
+                        vec![lease.back()],
+                        Some(KvEpochs {
+                            model,
+                            engine: 0,
+                            seqs: seqs.clone(),
+                        }),
+                        None,
+                        Vec::new(),
+                    ));
+                    fires.insert(
+                        fire,
+                        Opened {
+                            of,
+                            seqs,
+                            reads: pages.into_iter().chain(copied).collect(),
+                            _lease: lease,
+                        },
+                    );
+                    sent.push(request);
+                }
+                // One lands, whichever was sent first, or is refused for room
+                // and held.
+                3 if !sent.is_empty() => {
+                    let fire = sent.remove(rng.next(sent.len())).logical_fire_id;
+                    land(&mut fires, fire);
+                }
+                4 if !sent.is_empty() => {
+                    held.push(held_batch([sent.remove(0)], Vec::new(), true));
+                }
+                5 => {
+                    let given = BatchScheduler::give_back_held(&mut held, pid(of), engine);
+                    // Its set's pages are its own from here on.
+                    if given > 0 {
+                        let mut pages = Vec::new();
+                        kv(&mut |kv| pages.extend(kv.flat_table(ids[of]).unwrap_or_default()));
+                        let away = held.iter().filter(|batch| batch.away);
+                        for request in away.flat_map(|batch| &batch.requests) {
+                            let fire = fires.get_mut(&request.logical_fire_id).unwrap();
+                            if fire.of == of {
+                                fire.reads.extend(&pages);
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    BatchScheduler::retake_given_back(&mut held, pid(of));
+                    let (back, still): (Vec<_>, Vec<_>) = (std::mem::take(&mut held).into_iter())
+                        .partition(|batch| {
+                            !batch.away
+                                && batch.requests.iter().any(|r| r.process_id == Some(pid(of)))
+                        });
+                    held = still;
+                    sent.extend(back.into_iter().flat_map(|batch| batch.requests));
+                }
+                // Its process ends.
+                7 if rng.next(4) == 0 => {
+                    BatchScheduler::reject_ended_held(&mut held, &HashSet::from([pid(of)]));
+                    let gone = |fire: &u64| {
+                        fires[fire].of == of && !sent.iter().any(|r| r.logical_fire_id == *fire)
+                    };
+                    let gone: Vec<u64> = fires.keys().copied().filter(gone).collect();
+                    gone.into_iter().for_each(|fire| land(&mut fires, fire));
+                    if let Some(set) = sets[of].take() {
+                        set.release();
+                    }
+                }
+                // A set cut while its fires are away, none on the card (a cut
+                // waits for those), or the prefix let go.
+                8 if away(&held, of)
+                    && sets[of].is_some()
+                    && !held.iter().any(|b| {
+                        !b.away && b.requests.iter().any(|r| r.process_id == Some(pid(of)))
+                    })
+                    && !sent.iter().any(|r| r.process_id == Some(pid(of))) =>
+                {
+                    kv(
+                        &mut |kv| match kv.truncate(sets[of].as_ref().unwrap().id, 16) {
+                            Ok(()) | Err(KvStoreError::MoveInFlight) => {}
+                            Err(error) => panic!("{error}"),
+                        },
+                    )
+                }
+                // Another chat comes and goes: what its fire read last is let
+                // go behind it, newer than any held one.
+                9 => kv(&mut |kv| {
+                    let ws = kv.create_working_set();
+                    let (seq, _) = written(kv, ws, 0, 5);
+                    kv.settle(seq);
+                    kv.release_working_set(ws, seq);
+                }),
+                8 => kv(&mut |kv| {
+                    if let Some(ws) = prefix.take() {
+                        kv.release_working_set(ws, kv.current_epoch());
+                    }
+                }),
+                _ => {}
+            }
+            // One given back whose set is let go never runs again.
+            let away = held.iter().filter(|batch| batch.away);
+            for request in away.flat_map(|batch| &batch.requests) {
+                let fire = fires.get_mut(&request.logical_fire_id).unwrap();
+                kv(&mut |kv| {
+                    if kv.flat_table(ids[fire.of]).is_err() {
+                        fire.reads.clear();
+                    }
+                });
+            }
+            let quiet = sent.is_empty() && held.iter().all(|batch| batch.away);
+            let at = format!("seed {seed}, step {step}");
+            kv(&mut |kv| {
+                kv.retire_idle();
+                let n = kv.available_pages();
+                let free = kv.reserve_device_pages(n).unwrap();
+                for (fire, opened) in &fires {
+                    let had = free.iter().find(|page| opened.reads.contains(page));
+                    let on_card = sent.iter().any(|r| r.logical_fire_id == *fire);
+                    assert_eq!(
+                        had, None,
+                        "{at}: a page fire {fire} reads is free ({on_card})"
+                    );
+                }
+                kv.release_device_reservation(free);
+                if quiet {
+                    let mut kept: HashSet<PhysicalKvPageId> = HashSet::new();
+                    for ws in sets.iter().flatten().map(|set| set.id).chain(prefix) {
+                        kept.extend(kv.flat_table(ws).unwrap());
+                    }
+                    kept.extend(fires.values().flat_map(|fire| &fire.reads));
+                    assert_eq!(n, POOL - kept.len(), "{at}: pages let go stay away");
+                    counts[usize::from(!fires.is_empty())] += 1;
+                }
+            });
+            counts[2] += held.iter().filter(|batch| batch.away).count();
+        }
+        // All of it ends.
+        let left: Vec<u64> = fires.keys().copied().collect();
+        left.into_iter().for_each(|fire| land(&mut fires, fire));
+        sets.iter().flatten().for_each(KvWorkingSet::release);
+        kv(&mut |kv| {
+            if let Some(ws) = prefix.take() {
+                kv.release_working_set(ws, kv.retired_through());
+            }
+            assert_eq!(kv.available_pages(), POOL, "seed {seed}: nothing is lost");
+        });
+    }
+    assert!(counts.iter().all(|&seen| seen > 250), "{counts:?}");
 }

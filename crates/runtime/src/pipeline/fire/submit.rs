@@ -2296,8 +2296,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 return Ok(Err(rs::UNSTATED.to_string()));
             }
             let rstxns = RsTxnsGuard::new(model, engine, rs_prepared.txn);
-            let give_back =
-                super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
+            let give_back = super::give_back_of(
+                &stores,
+                parts.iter().map(|part| &part.lease),
+                &epoch,
+                parts.iter().map(|part| &part.kvtxn),
+                &rstxns,
+            );
             let completion = ctx
                 .resources()
                 .get_mut(&fwd)?

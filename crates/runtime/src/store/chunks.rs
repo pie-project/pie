@@ -610,6 +610,33 @@ impl<I: PoolId> ShapePool<I> {
         ids.retain(|id| pending.contains(id));
     }
 
+    /// Takes out of what waits behind epoch `from` or a later one the ids
+    /// `takes` names, each with its epoch.
+    pub fn take_pending(&mut self, from: u64, takes: impl Fn(I) -> bool) -> Vec<(u64, I)> {
+        let mut taken = Vec::new();
+        for (epoch, ids) in self.pending.iter_mut().filter(|(epoch, _)| *epoch >= from) {
+            ids.retain(|&id| {
+                let take = takes(id);
+                if take {
+                    taken.push((*epoch, id));
+                }
+                !take
+            });
+        }
+        self.pending.retain(|(_, ids)| !ids.is_empty());
+        taken
+    }
+
+    /// What waits behind any epoch whose every id `free` names goes back now.
+    pub fn retire_where(&mut self, free: impl Fn(I) -> bool) {
+        let (go, wait) = (std::mem::take(&mut self.pending).into_iter())
+            .partition(|(_, ids)| ids.iter().all(|&id| free(id)));
+        self.pending = wait;
+        for (_, ids) in go {
+            self.give_back(&ids);
+        }
+    }
+
     /// `ids`, which no fire has touched, go back now.
     pub fn release_reserved(&mut self, ids: Vec<I>) {
         self.give_back(&ids);

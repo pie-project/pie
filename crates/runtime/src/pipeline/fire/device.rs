@@ -598,7 +598,13 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         Some(&rs_prepared),
         &copies,
     );
-    let give_back = super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
+    let give_back = super::give_back_of(
+        &stores,
+        parts.iter().map(|part| &part.lease),
+        &epoch,
+        parts.iter().map(|part| &part.kvtxn),
+        &rstxns,
+    );
     let submit_error = crate::scheduler::submit_prebuilt_tracked_async_on(
         &scheduler,
         req,

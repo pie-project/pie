@@ -652,6 +652,16 @@ impl RsStore {
         self.slots.retire_through(completed);
         self.pages.retire_through(completed);
         self.wpages.retire_through(completed);
+        // A fire held out of the engine while its process is away settles
+        // only once that has its room back: nothing waits on its turn, but
+        // for what it touches itself.
+        if !self.parked_seqs.is_empty() {
+            let touched = &self.pending_touch;
+            let free = |id: RsSlotId| !touched.contains_key(&id.0);
+            self.slots.retire_where(free);
+            self.pages.retire_where(free);
+            self.wpages.retire_where(free);
+        }
     }
 
     #[must_use]
@@ -2736,6 +2746,7 @@ impl RsStore {
         for &ws in folds {
             *self.parked_folds.entry(ws).or_insert(0) += 1;
         }
+        self.retire_idle();
     }
 
     /// Takes back what [`Self::park_fire`] parked: the fires go to the

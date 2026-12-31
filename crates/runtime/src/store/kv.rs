@@ -105,6 +105,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// A fire that was held out of the engine while its process was away.
+struct ParkedFire {
+    /// Its epochs not settled yet.
+    seqs: BTreeSet<u64>,
+    /// Still held: its epochs hold nothing back.
+    away: bool,
+    /// The sets it is of: one let go meanwhile, it never runs again.
+    sets: HashSet<WorkingSetId>,
+    /// The pages it may read, its own until it settles.
+    reads: HashSet<PhysicalKvPageId>,
+    /// Those of them let go meanwhile, each with the epoch it went behind.
+    let_go: Vec<(u64, PhysicalKvPageId)>,
+}
+
 pub struct KvStore {
     /// Told as a fire that folds a set by a count placed when it settles is
     /// done with it.
@@ -150,6 +164,9 @@ pub struct KvStore {
     log_seq: u64,
     seq: u64,
     outstanding: BTreeSet<u64>,
+    /// The fires held out of the engine while their process is away
+    /// ([`Self::park_fire`]).
+    parked: Vec<ParkedFire>,
     /// The pages fires copy from, each with the epoch of the last such fire:
     /// the set it copies for no longer names the page, so nothing else says
     /// it is still to be read. None of a retired epoch.
@@ -341,6 +358,7 @@ impl KvStore {
             log_seq: 0,
             seq: 0,
             outstanding: BTreeSet::new(),
+            parked: Vec::new(),
             copied: Vec::new(),
             moved: Arc::new(tokio::sync::Notify::new()),
             cached: Arc::new(tokio::sync::Notify::new()),
@@ -787,8 +805,8 @@ impl KvStore {
 
     pub fn retire_idle(&mut self) {
         let retired = self.retired_through();
-        let (copied, landed) =
-            (std::mem::take(&mut self.copied).into_iter()).partition(|&(_, epoch)| epoch > retired);
+        let (copied, landed) = (std::mem::take(&mut self.copied).into_iter())
+            .partition(|&(_, epoch)| epoch > retired || self.is_parked(epoch));
         self.copied = copied;
         self.table.epochs(self.seq, retired);
         self.pool.retire_through(retired);
@@ -1973,6 +1991,14 @@ impl KvStore {
             self.keep_checkpoint(ws, pages, self.owner_of(ws));
         }
         self.due.remove(&ws);
+        let mut free = Vec::new();
+        for fire in &mut self.parked {
+            if fire.away && fire.sets.contains(&ws) {
+                fire.reads.clear();
+                free.append(&mut fire.let_go);
+            }
+        }
+        self.let_go_of_parked(free);
         let freed = self.table.release_working_set_backings(ws);
         tracing::debug!(target: "runtime::store::kv", ?ws, ?freed, "a set released");
         self.recycle_backings(freed, epoch);
@@ -2464,6 +2490,7 @@ impl KvStore {
         if let Some(reclaiming) = &mut self.reclaiming {
             reclaiming.extend(&resident);
         }
+        let resident = self.kept_for_parked(resident, epoch);
         // (one a fire on its way copies waits for that fire too)
         let (copied, resident): (Vec<_>, Vec<_>) = resident
             .into_iter()
@@ -2480,6 +2507,7 @@ impl KvStore {
     /// Gives back device pages whose sets' fires have all settled: now, or
     /// once a fire of another set on its way has copied them.
     fn give_back(&mut self, pages: Vec<PhysicalKvPageId>) {
+        let pages = self.kept_for_parked(pages, 0);
         let (copied, pages): (Vec<_>, Vec<_>) =
             (pages.into_iter()).partition(|&id| self.copied_through(id) > 0);
         for id in copied {
@@ -2699,7 +2727,120 @@ impl KvStore {
 
     pub fn settle(&mut self, seq: u64) {
         self.outstanding.remove(&seq);
+        if let Some(at) = self.parked.iter().position(|fire| fire.seqs.contains(&seq)) {
+            self.parked[at].seqs.remove(&seq);
+            if self.parked[at].seqs.is_empty() {
+                let free = self.parked.swap_remove(at).let_go;
+                self.let_go_of_parked(free);
+            }
+        }
         self.retire_idle();
+    }
+
+    /// The fire of epochs `seqs` is held out of the engine while its process
+    /// is away: it goes again only once that has its room back, so nothing
+    /// let go waits on its epochs any more, or its process would wait for
+    /// pages that wait for it. What it may read, the pages of `sets`, those it
+    /// names (`reads`) and those it copies, stays its own until it settles,
+    /// whoever lets go of it. Whether pages came free.
+    pub fn park_fire(
+        &mut self,
+        seqs: &[u64],
+        sets: impl IntoIterator<Item = WorkingSetId>,
+        reads: impl IntoIterator<Item = PhysicalKvPageId>,
+    ) -> bool {
+        let seqs: BTreeSet<u64> = (seqs.iter().copied())
+            .filter(|seq| self.outstanding.contains(seq))
+            .collect();
+        let Some(&first) = seqs.first() else {
+            return false;
+        };
+        let before = self.pool.available();
+        let mut reads: HashSet<PhysicalKvPageId> = reads.into_iter().collect();
+        let mut runs = true;
+        let sets: HashSet<WorkingSetId> = sets.into_iter().collect();
+        for &ws in &sets {
+            match self.flat_table(ws) {
+                Ok(pages) => reads.extend(pages),
+                Err(_) => runs = false,
+            }
+        }
+        let copies = self.copied.iter().filter(|(_, epoch)| seqs.contains(epoch));
+        reads.extend(copies.map(|&(page, _)| page));
+        // One of a set already let go is never granted its lease again: it
+        // reads nothing more.
+        if !runs {
+            reads.clear();
+        }
+        let let_go = self.pool.take_pending(first, |page| reads.contains(&page));
+        self.outstanding.retain(|seq| !seqs.contains(seq));
+        // (given back once more: what it kept stays kept, while it may run)
+        let mut free = Vec::new();
+        match (self.parked.iter_mut()).find(|fire| !fire.seqs.is_disjoint(&seqs)) {
+            Some(fire) => {
+                fire.away = true;
+                fire.reads.extend(reads);
+                fire.let_go.extend(let_go);
+                if !runs {
+                    fire.reads.clear();
+                    free = std::mem::take(&mut fire.let_go);
+                }
+            }
+            None => self.parked.push(ParkedFire {
+                seqs,
+                away: true,
+                sets,
+                reads,
+                let_go,
+            }),
+        }
+        self.let_go_of_parked(free);
+        self.retire_idle();
+        self.pool.available() > before
+    }
+
+    /// The fire [`Self::park_fire`] parked goes to the engine again: what is
+    /// let go from here on waits on it as on any other.
+    pub fn unpark_fire(&mut self, seqs: &[u64]) {
+        for fire in &mut self.parked {
+            if fire.away && seqs.iter().any(|seq| fire.seqs.contains(seq)) {
+                fire.away = false;
+                self.outstanding.extend(&fire.seqs);
+            }
+        }
+    }
+
+    /// What a parked fire kept goes behind the epoch it was let go behind.
+    fn let_go_of_parked(&mut self, pages: Vec<(u64, PhysicalKvPageId)>) {
+        for (epoch, page) in pages {
+            for page in self.kept_for_parked(vec![page], epoch) {
+                let epoch = epoch.max(self.copied_through(page));
+                self.pool.recycle_after_epoch(vec![page], epoch);
+            }
+        }
+    }
+
+    fn is_parked(&self, epoch: u64) -> bool {
+        self.parked.iter().any(|fire| fire.seqs.contains(&epoch))
+    }
+
+    /// Of `pages` let go behind `epoch`, those no fire that was parked may
+    /// read; the others wait for it to settle.
+    fn kept_for_parked(
+        &mut self,
+        mut pages: Vec<PhysicalKvPageId>,
+        epoch: u64,
+    ) -> Vec<PhysicalKvPageId> {
+        for fire in &mut self.parked {
+            pages.retain(|page| {
+                let reads = fire.reads.contains(page);
+                if reads {
+                    fire.let_go.push((epoch, *page));
+                }
+                !reads
+            });
+        }
+        pages
     }
 
     /// The chosen pool pages of a beam search's finish
@@ -2972,10 +3113,11 @@ impl KvStore {
     /// again at once: the fullest partly filled list chunks first, so the
     /// chunks only they held stand free whole, with no copy. As many come
     /// back as went, or none: the budget is another thread's to cut, and a
-    /// record may open what was given back, between the look and the take. None
-    /// back, they are free, and whoever gathered them gathers again. Only where that frees more chunks than the take opens
-    /// again: else they stay as they are (taken again, they would free and
-    /// fill the same room on every ask).
+    /// record may open what was given back, between the look and the take.
+    /// None back, they are free, and whoever gathered them gathers again.
+    /// Only where that frees more chunks than the take opens again: else they
+    /// stay as they are (taken again, they would free and fill the same room
+    /// on every ask).
     pub fn repack_reserved(&mut self, pages: Vec<PhysicalKvPageId>) -> Vec<PhysicalKvPageId> {
         let n = pages.len();
         if n == 0 || self.repack_frees(&pages) == 0 {

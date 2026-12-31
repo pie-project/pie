@@ -187,7 +187,7 @@ fn requote_on_drift(
 /// (what it frees is reused only by grants after it), so settles go in the
 /// order they are asked, on one thread of their own. Asked elsewhere, a
 /// settle runs where it is asked.
-fn settled_off_lane(settle: impl FnOnce() + Send + 'static) {
+pub(crate) fn settled_off_lane(settle: impl FnOnce() + Send + 'static) {
     type Settle = Box<dyn FnOnce() + Send>;
     // In the tab the queue is web_std's: its recv parks the settle green
     // thread, where std's spin-waits on the page's only thread.
@@ -288,7 +288,7 @@ impl Drop for KvTxnGuard {
 /// count drops after the epoch's settling, so the planner never reads a
 /// fire in flight that has settled.
 struct FireEpoch {
-    _txn: KvTxnGuard,
+    txn: KvTxnGuard,
     _in_flight: Option<crate::planner::FireInFlight>,
 }
 
@@ -301,7 +301,7 @@ impl FireEpoch {
     ) -> Self {
         let txn = crate::store::registry::with_kv_lock(&stores.kv, "fire-epoch", kv::begin_fire);
         Self {
-            _txn: KvTxnGuard::new(model, engine, Some(txn)),
+            txn: KvTxnGuard::new(model, engine, Some(txn)),
             _in_flight: crate::planner::planner_for(model, engine)
                 .map(|planner| planner.fire_in_flight(pid)),
         }
@@ -342,16 +342,25 @@ impl RsTxnsGuard {
 }
 
 /// What a fire gives back while its process is away and it is held out of
-/// the engine ([`crate::scheduler::FireGiveBack`]): its sets' leases and
-/// its recurrent-state writes' touches; its device folds are told once
+/// the engine ([`crate::scheduler::FireGiveBack`]): its sets' leases, its kv
+/// epochs and its recurrent-state writes' touches; its device folds are told once
 /// marked ([`note_device_folds`]).
 fn give_back_of<'a>(
     stores: &crate::store::registry::Stores,
     leases: impl IntoIterator<Item = &'a KvFireLease>,
+    epoch: &'a FireEpoch,
+    copies: impl IntoIterator<Item = &'a KvTxnGuard>,
     rstxns: &RsTxnsGuard,
 ) -> std::sync::Arc<crate::scheduler::FireGiveBack> {
     crate::scheduler::FireGiveBack::new(
         leases.into_iter().map(KvFireLease::back).collect(),
+        Some(crate::scheduler::KvEpochs {
+            model: epoch.txn.model,
+            engine: epoch.txn.engine,
+            seqs: (copies.into_iter().chain([&epoch.txn]))
+                .filter_map(|txn| txn.txn.as_ref().map(kv::KvTxn::seq))
+                .collect(),
+        }),
         Some(stores.rs.clone()),
         rstxns.seqs(),
     )

@@ -10,7 +10,7 @@ pub(crate) mod stats;
 pub mod worker;
 
 pub use frame::FrameStamp;
-pub(crate) use give_back::FireGiveBack;
+pub(crate) use give_back::{FireGiveBack, KvEpochs};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
