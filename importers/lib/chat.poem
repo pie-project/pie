@@ -31,7 +31,7 @@ DISTILLED = wording(has = ["<｜User｜>", "<think>"])
 
 def template_holds(words):
     """Whether the chat template the release being read states holds `words`:
-    what an importer's `serves` tells its driver of it. False where the
+    what an importer's `serves` tells of the chat's format. False where the
     release states none."""
     template = text_attribute("chat_template") or text_attribute("tokenizer.chat_template")
     return template != None and words in template
