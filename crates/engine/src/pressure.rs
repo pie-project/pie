@@ -238,6 +238,17 @@ impl Source {
         self.sample_beside(|| None)
     }
 
+    /// Whether macOS reports a memory warning or critical pressure.
+    /// # Errors
+    /// The system's reading is missing or invalid.
+    pub fn macos_warns() -> Result<bool, String> {
+        match macos::sysctl_u32(macos::PRESSURE)? {
+            1 => Ok(false),
+            2 | 4 => Ok(true),
+            level => Err(format!("unknown macOS pressure level {level}")),
+        }
+    }
+
     /// As [`Self::sample`], [`Source::MacosBesideOwn`] counting `own` bytes
     /// as this process's where it reads them, else its footprint.
     ///
@@ -429,6 +440,7 @@ mod beside_tests {
 #[allow(unsafe_code)]
 mod macos {
     pub(super) const AVAILABLE: &std::ffi::CStr = c"kern.memorystatus_level";
+    pub(super) const PRESSURE: &std::ffi::CStr = c"kern.memorystatus_vm_pressure_level";
 
     /// A `u32` sysctl by name.
     pub(super) fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
@@ -506,6 +518,7 @@ mod macos {
 #[cfg(not(target_os = "macos"))]
 mod macos {
     pub(super) const AVAILABLE: &str = "kern.memorystatus_level";
+    pub(super) const PRESSURE: &str = "kern.memorystatus_vm_pressure_level";
 
     pub(super) fn sysctl_u32(name: &str) -> Result<u32, String> {
         Err(format!("{name} is macOS's"))

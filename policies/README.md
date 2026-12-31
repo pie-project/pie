@@ -7,8 +7,9 @@ own. Build them into `share/pie/policies` with `scripts/build-policies.sh`.
 
 Default `default.wasm`. All but `noop` also do what `default` does: a
 finished process's cache stays on the device (its decoded tail evicted before
-its prompt), and starts wait while the pools are full. Hints are
-`x-plex-hint-<name>` request headers.
+its prompt), and starts wait while the pools are full. Only `default` lets an
+idle Metal worker give that cache back while other programs need the memory.
+Hints are `x-plex-hint-<name>` request headers.
 
 | Name | Order | Hints |
 |---|---|---|

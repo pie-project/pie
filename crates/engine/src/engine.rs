@@ -349,6 +349,12 @@ pub trait Engine: Send {
         None
     }
 
+    /// Yield through policy-authorized idle cache drops. Any positive yield
+    /// enables this path instead of proportionally lowering the pool target.
+    fn idle_only_yield(&self) -> bool {
+        false
+    }
+
     /// What it counts while it serves, read by the runtime from load on
     /// ([`crate::live`]): the fires served other than by a captured body.
     /// Nothing of arming: which rungs are armed and which eager is a load

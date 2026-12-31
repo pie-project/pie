@@ -4574,10 +4574,21 @@ impl VmPool {
                 return self.last_pressure;
             }
             self.last_pressure_at = Some(std::time::Instant::now());
-            match source.sample_beside(|| engine.own_memory_in_use()) {
-                Ok(sample) => {
+            let reading = || {
+                if engine.idle_only_yield()
+                    && !matches!(source, engine::pressure::Source::File(_))
+                    && !engine::pressure::Source::macos_warns()?
+                {
+                    return Ok(0.0);
+                }
+                source
+                    .sample_beside(|| engine.own_memory_in_use())
+                    .map(|sample| sample.pressure)
+            };
+            match reading() {
+                Ok(pressure) => {
                     self.last_pressure_failed = false;
-                    self.last_pressure = sample.pressure.clamp(0.0, 1.0);
+                    self.last_pressure = pressure.clamp(0.0, 1.0);
                 }
                 Err(why) => {
                     if !self.last_pressure_failed {
@@ -4696,6 +4707,11 @@ impl VmPool {
         let min_floor = self.promised_chunks().min(hard_chunks);
         let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
         let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
+        let pressure = if engine.idle_only_yield() {
+            0.0
+        } else {
+            pressure
+        };
         let mut target_bytes = engine::memory::target(
             floor_bytes,
             ceiling_bytes,
@@ -4845,6 +4861,21 @@ impl VmPool {
         Ok(true)
     }
 
+    pub(crate) fn idle_pressure(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        release: &dyn Fn() -> bool,
+    ) -> Option<(f64, bool)> {
+        let elastic = self.supports_pool && self.facts.segments.growth != Growth::Fixed;
+        let poll = elastic && self.committed_segments > 1 && self.yield_ratio > 0.0;
+        if !poll || !engine.idle_only_yield() {
+            return None;
+        }
+        let pressure = self.sample_pressure(engine, true);
+        let done = pressure > 0.0 && release() && self.release_tail(engine, self.segment_chunks);
+        Some((pressure, done))
+    }
+
     fn reclaim_to_budget(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -4868,6 +4899,11 @@ impl VmPool {
                 Err(refused) => return Err(refused),
             }
         }
+        self.release_tail(engine, target_limit);
+        Ok(())
+    }
+
+    fn release_tail(&mut self, engine: &mut dyn DeviceDriver, target_limit: u32) -> bool {
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit
                 .div_ceil(self.segment_chunks)
@@ -4894,10 +4930,11 @@ impl VmPool {
                 let target = self.committed_segments.saturating_sub(releasable);
                 if engine.release_segments(target).is_ok() {
                     self.committed_segments = target;
+                    return true;
                 }
             }
         }
-        Ok(())
+        false
     }
 
     /// The chunks past `limit` that find no room below it, one lent to the

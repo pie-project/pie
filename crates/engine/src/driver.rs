@@ -88,6 +88,10 @@ pub trait DeviceDriver: Send {
         None
     }
 
+    fn idle_only_yield(&self) -> bool {
+        false
+    }
+
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         None
     }
@@ -318,6 +322,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn own_memory_in_use(&self) -> Option<u64> {
         (**self).own_memory_in_use()
+    }
+    fn idle_only_yield(&self) -> bool {
+        (**self).idle_only_yield()
     }
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         (**self).fire_ceiling()
@@ -561,6 +568,9 @@ macro_rules! impl_device_driver_for_engine {
             }
             fn own_memory_in_use(&self) -> Option<u64> {
                 $crate::Engine::own_memory_in_use(self)
+            }
+            fn idle_only_yield(&self) -> bool {
+                $crate::Engine::idle_only_yield(self)
             }
             fn fire_ceiling(&self) -> Option<$crate::load::FireCeiling> {
                 $crate::Engine::fire_ceiling(self)

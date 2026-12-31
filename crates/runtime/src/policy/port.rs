@@ -337,7 +337,9 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         clock(&port.host);
+        let mut force = false;
         for event in first.into_iter().chain(events.try_iter()) {
+            force |= matches!(event, Event::OutsidePressure(_));
             match event {
                 Event::Reload(next, answer) => {
                     let _ = answer.send(port.reload(next));
@@ -345,11 +347,11 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
                 event => port.apply(event),
             }
         }
-        if port.host.due() {
+        if force || port.host.due() {
             port.put_worker();
             port.put_working_sets();
             port.host.tick(port.counters());
-            port.host.run(false);
+            port.host.run(force);
         }
         let version = port.host.version();
         if version != port.version {
@@ -650,6 +652,11 @@ impl Port {
                     Some(Value::Text(reading.band.name().into())),
                 );
             }
+            Event::OutsidePressure(ms) => host.attr(
+                Subject::Worker(WORKER.to_string()),
+                "pie/outside-pressure-ms",
+                Some(Value::Int(ms)),
+            ),
             Event::CacheEmptied(owner, by) => {
                 // A live process's working set ends with the process.
                 if self.procs.contains_key(&owner) {
