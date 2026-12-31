@@ -2136,7 +2136,73 @@ async fn a_move_that_ends_under_a_pass_was_in_flight() {
     assert_eq!(said(&|| planner.report_evicted(moves, LIST, freed)), 0);
     put(Residency::Evicting);
     assert_eq!(said(&|| planner.eviction_failed(moves)), 0);
+    // A fire that waits at a bind is in flight no more.
+    let fire = planner.fire_in_flight(moves);
+    assert_eq!(said(&|| planner.set_bind_waiting(moves, true)), 0);
+    planner.set_bind_waiting(moves, false);
+    drop(fire);
+    // One that left, and what it held once its last hold drops.
+    let hold = std::cell::RefCell::new(planner.departure(moves));
+    let _fire = planner.fire_in_flight(moves);
+    assert_eq!(said(&|| planner.unregister(moves)), 0);
+    planner.with_inner(|inner| assert!(inner.evicting.contains_key(&moves)));
+    assert_eq!(said(&|| drop(hold.take())), 0);
+    // One that left with nothing held: its fire goes with it.
+    let (bare, _bare) = process(&planner);
+    let _fires = planner.fire_in_flight(bare);
+    assert_eq!(said(&|| planner.unregister(bare)), 0);
+    planner.with_inner(|inner| assert!(inner.nothing_in_flight()));
     assert_eq!(said(&|| {}), 1, "nothing was in flight at all");
+}
+
+/// The same of a fire, at whatever point of its landing the pass looks: read
+/// between the fire's leaving the book and the count of those landed, it was
+/// said as a planner bug.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fire_that_lands_as_a_pass_ends_was_in_flight() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const ROUNDS: usize = 20_000;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    let (fires, _fires) = process(&planner);
+    let (head, _head) = process(&planner);
+    let key = planner.with_inner(|inner| {
+        let demand = pages(1);
+        inner.enqueue(head, crate::planner::wait::WaitKind::Restore { demand })
+    });
+    let (send, lands) = std::sync::mpsc::channel::<crate::planner::FireInFlight>();
+    let (begun, landed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for fire in lands {
+                begun.fetch_add(1, Ordering::AcqRel);
+                drop(fire);
+                landed.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        for round in 1..=ROUNDS {
+            let fire = planner.fire_in_flight(fires);
+            planner.pass_began();
+            send.send(fire).unwrap();
+            while begun.load(Ordering::Acquire) < round {
+                std::hint::spin_loop();
+            }
+            // (each round looks a little later into the landing)
+            for _ in 0..round % 64 {
+                std::hint::spin_loop();
+            }
+            planner.plan_ended(key, "something in flight, not funded", false, &[]);
+            while landed.load(Ordering::Acquire) < round {
+                std::hint::spin_loop();
+            }
+        }
+        drop(send);
+    });
+    assert_eq!(planner.stats.quiet_waits.load(Ordering::Relaxed), 0);
 }
 
 /// A chat put out for another and what it had, with the other's answer going

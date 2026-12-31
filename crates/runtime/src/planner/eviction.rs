@@ -793,8 +793,6 @@ impl ResidencyPlanner {
     /// A plan pass begins: what ends from here on ended under it
     /// ([`Self::plan_ended`]).
     pub(super) fn pass_began(&self) {
-        let landed = self.stats.fires_landed.load(Ordering::Acquire);
-        self.pass_landed.store(landed, Ordering::Release);
         let moved = self.with_inner(|inner| inner.moves_ended);
         self.pass_moved.store(moved, Ordering::Release);
         self.let_back_beside();
@@ -900,13 +898,10 @@ impl ResidencyPlanner {
         // chosen with nothing in flight is a planner bug, said as one.
         // A fire that landed while the pass ran was in flight when the
         // wait was chosen: its landing plans again, and the wait is no
-        // bug (the restored one's bind fired under the pass). So was an
-        // eviction or a restore that ended under it.
+        // bug (the restored one's bind fired under the pass). So was all
+        // else that ended under it, counted under the lock it is read under.
         tracing::debug!("plan ended head={head:?} ended={ended}");
-        let landed_since = self.stats.fires_landed.load(Ordering::Acquire)
-            != self.pass_landed.load(Ordering::Acquire);
         if WAITS_ON_FLIGHT.iter().any(|wait| ended.contains(wait))
-            && !landed_since
             && self.with_inner(|inner| {
                 inner.moves_ended == self.pass_moved.load(Ordering::Acquire)
                     && inner.nothing_in_flight()

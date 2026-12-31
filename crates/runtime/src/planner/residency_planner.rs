@@ -47,11 +47,8 @@ pub struct ResidencyPlanner {
     /// pass plans the head's need as if its placement did not stand, in
     /// chunks only moves empty, never a wait.
     pub(super) force_moves: AtomicBool,
-    /// Fires landed as the running pass began: a wait it chose on
-    /// something in flight is no quiet wait where one landed meanwhile.
-    pub(super) pass_landed: AtomicU64,
-    /// The same of the evictions and restores ended
-    /// ([`Inner::moves_ended`]).
+    /// [`Inner::moves_ended`] as the running pass began: a wait it chose on
+    /// something in flight is no quiet wait where one ended meanwhile.
     pub(super) pass_moved: AtomicU64,
     /// The generation the last pass ended on where it took no step (it
     /// ended where it began): a wake on that generation plans nothing new,
@@ -146,7 +143,6 @@ impl ResidencyPlanner {
             need_cache: parking_lot::Mutex::new(None),
             events: AtomicU64::new(0),
             force_moves: AtomicBool::new(false),
-            pass_landed: AtomicU64::new(0),
             pass_moved: AtomicU64::new(0),
             settled_at: parking_lot::Mutex::new(None),
             map_cache: parking_lot::Mutex::new(None),
@@ -1439,6 +1435,7 @@ impl ResidencyPlanner {
                 }
                 was != waiting
             });
+            inner.moves_ended += u64::from(changed && waiting);
             // The suspended bind it was restored for waits for room again:
             // its restore is over, and the next bind-suspended restore may
             // go. Held for it, every other one would wait on a bind that
@@ -1790,7 +1787,9 @@ impl ResidencyPlanner {
     /// `pid`'s last hold dropped: what its working sets held is back.
     pub(super) fn departed(self: &Arc<Self>, pid: ProcessId) {
         let settled = self.with_inner(|inner| {
-            !inner.procs.contains_key(&pid) && inner.evicting.remove(&pid).is_some()
+            let settled = !inner.procs.contains_key(&pid) && inner.evicting.remove(&pid).is_some();
+            inner.moves_ended += u64::from(settled);
+            settled
         });
         if settled {
             self.re_arm_idle_reclaim();
@@ -1812,6 +1811,7 @@ impl ResidencyPlanner {
             inner.failed.remove(&pid);
             inner.handed.remove(&pid);
             let departed = inner.procs.remove(&pid);
+            inner.moves_ended += u64::from(departed.is_some());
             inner.arrived(pid);
             inner.request_ended(pid);
             if inner.bind_restoring == Some(pid) {
