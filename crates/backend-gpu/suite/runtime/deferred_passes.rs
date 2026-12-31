@@ -4,7 +4,7 @@
 //! frame and goes into one of its own, never waiting on itself.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use backend_gpu::guest::defer::{DeferredPass, LandedPass, Owed, Recorded, Recording};
@@ -48,7 +48,7 @@ fn a_pass_with_no_room_beside_its_own_frame_goes_into_a_frame_of_its_own() {
     let recorder = std::thread::spawn(move || {
         let ring = Ring::new((), 256);
         let owing = Arc::new(Owed::default());
-        let faulted = Arc::new(AtomicBool::new(false));
+        let faulted = Arc::new(backend_gpu::guest::defer::Faulted::default());
         let passes: Vec<DeferredPass<()>> = (0..3)
             .map(|k| DeferredPass {
                 instance: InstanceId(k),

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
 use backend_gpu::pread::pread_jobs;
@@ -23,6 +23,9 @@ static IDS: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Raw {
     pub(crate) core: Arc<Core>,
     pub(crate) buffer: wgpu::Buffer,
+    /// The buffer in `buffer`'s place since a mapping of it failed
+    /// ([`make_anew`]): one kept for the host to read alone.
+    pub(crate) anew: Anew,
     pub(crate) size: u64,
     pub(crate) kind: Memory,
     pub(crate) mappable: bool,
@@ -33,6 +36,27 @@ pub(crate) struct Raw {
 }
 
 pub(crate) type Slab = Arc<Raw>;
+
+/// Where a buffer the host reads is made anew.
+pub(crate) type Anew = Arc<Mutex<Option<wgpu::Buffer>>>;
+
+/// Makes `dead`, a mapping of which failed with the device standing, `anew`
+/// for the next frame: a buffer the device refused, or let go, fails every
+/// mapping after. Refused as well, it fails that frame's read, which asks
+/// again.
+pub(crate) fn make_anew(core: &Core, dead: &wgpu::Buffer, anew: &Anew) {
+    if core.alive().is_err() {
+        return;
+    }
+    let made = core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: dead.size(),
+        usage: dead.usage(),
+        mapped_at_creation: false,
+    });
+    *anew.lock().expect("anew lock poisoned") = Some(made);
+    core.poller.destroy(dead);
+}
 
 impl Raw {
     pub(crate) fn new(core: &Arc<Core>, bytes: u64, kind: Memory, owner: Owner) -> Result<Slab> {
@@ -97,12 +121,21 @@ impl Raw {
         Ok(Arc::new(Raw {
             core: Arc::clone(core),
             buffer,
+            anew: Anew::default(),
             size,
             kind,
             mappable,
             id: IDS.fetch_add(1, Ordering::Relaxed),
             owner,
         }))
+    }
+
+    /// The buffer that stands: what a frame copies into, and the host maps.
+    pub(crate) fn standing(&self) -> wgpu::Buffer {
+        let anew = (self.kind == Memory::Readback)
+            .then(|| self.anew.lock().expect("anew lock poisoned").clone())
+            .flatten();
+        anew.unwrap_or_else(|| self.buffer.clone())
     }
 
     pub(crate) fn span(&self, offset: u64, len: u64) -> Result<()> {
@@ -174,23 +207,25 @@ impl Raw {
         let skip = (offset - start) as usize;
         let take = len as usize;
         if self.kind == Memory::Readback {
-            let mapped = self.buffer.clone();
-            let core = Arc::clone(core);
-            self.core
-                .poller
-                .map(self.buffer.slice(start..end), move |result| {
-                    let read = result
-                        .map_err(|e| core.fault("map_async", e))
-                        .and_then(|()| {
-                            let view = mapped
-                                .slice(start..end)
-                                .get_mapped_range()
-                                .map_err(|e| core.fault("get_mapped_range", e))?;
-                            Ok(view[skip..skip + take].to_vec())
-                        });
-                    mapped.unmap();
-                    on_read(read);
-                });
+            let mapped = self.standing();
+            let (core, anew) = (Arc::clone(core), Arc::clone(&self.anew));
+            (self.core.poller).map(self.standing().slice(start..end), move |result| {
+                let refused = result.is_err();
+                let read = result
+                    .map_err(|e| core.fault("map_async", e))
+                    .and_then(|()| {
+                        let view = mapped
+                            .slice(start..end)
+                            .get_mapped_range()
+                            .map_err(|e| core.fault("get_mapped_range", e))?;
+                        Ok(view[skip..skip + take].to_vec())
+                    });
+                mapped.unmap();
+                if refused {
+                    make_anew(&core, &mapped, &anew);
+                }
+                on_read(read);
+            });
             return;
         }
         core.destroy_spent();
@@ -255,7 +290,7 @@ impl Drop for Raw {
             self.core.books.give(owner, self.size);
         }
         // A browser frees the memory only when the JS wrapper is collected.
-        self.core.poller.destroy(&self.buffer);
+        self.core.poller.destroy(&self.standing());
     }
 }
 

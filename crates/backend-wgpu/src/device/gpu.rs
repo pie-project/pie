@@ -262,7 +262,7 @@ fn copy_unretained(
         encoder.copy_buffer_to_buffer(
             &source.slab().buffer,
             source_at,
-            &into.slab().buffer,
+            &into.slab().standing(),
             into_at,
             Some(len),
         );

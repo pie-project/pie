@@ -651,7 +651,23 @@ impl Poller {
     ) {
         slice.map_async(wgpu::MapMode::Read, move |mapped| {
             let _poke = Poke;
-            then(mapped.map_err(|e| e.to_string()));
+            let Err(why) = mapped else {
+                return then(Ok(()));
+            };
+            // A lost device's mappings fail before the browser says it is
+            // lost: that word comes in the page's next turn.
+            web_std::spawn(async move {
+                let mut waited = false;
+                std::future::poll_fn(|cx| {
+                    if std::mem::replace(&mut waited, true) {
+                        return Poll::Ready(());
+                    }
+                    web_std::executor::wake_next_tick(cx.waker().clone());
+                    Poll::Pending
+                })
+                .await;
+                then(Err(why.to_string()));
+            });
         });
     }
 }

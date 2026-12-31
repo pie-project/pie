@@ -378,9 +378,11 @@ impl Core {
     }
 
     /// `what` refused for `why`: a mapping refused marks the device lost,
-    /// and a lost device answers with its loss.
+    /// and a lost device answers with its loss. In the tab a mapping also
+    /// fails for a buffer the browser refused, of a device that stands: the
+    /// loss is the browser's own word there.
     pub(crate) fn fault(&self, what: &'static str, why: impl ToString) -> Fault {
-        if what == "map_async" {
+        if what == "map_async" && cfg!(not(target_arch = "wasm32")) {
             self.lost.mark(what, why.to_string());
         }
         self.lost.fault().unwrap_or_else(|| Fault::Wgpu {
@@ -1664,7 +1666,7 @@ impl Frame {
                 why: format!("copy of {len} bytes at {source_at} -> {into_at} is not 4-aligned"),
             });
         }
-        let (from, to) = (&source.slab().buffer, &into.slab().buffer);
+        let (from, to) = (&source.slab().buffer, &into.slab().standing());
         if from != to {
             return self.encode(|encoder| {
                 encoder.copy_buffer_to_buffer(from, source_at, to, into_at, Some(len))
@@ -2179,6 +2181,7 @@ mod tests {
         let slab = super::super::alloc::Raw {
             core: Arc::clone(&device.core),
             buffer: buffer.slab().buffer.clone(),
+            anew: Arc::default(),
             size: past,
             kind: super::super::Memory::Device,
             mappable: false,
@@ -2192,6 +2195,31 @@ mod tests {
         let mut got = [1u8; 4];
         buffer.read(0, &mut got).expect("the device stands");
         assert_eq!(got, [0; 4]);
+    }
+
+    /// A kept read-back buffer that maps no more (here destroyed) is made
+    /// anew, and the next copy into it is read.
+    #[test]
+    fn a_dead_read_back_buffer_is_made_anew() {
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
+        let owner = backend_gpu::books::owners::TEST;
+        let mut from = Buffer::zeroed(&device, 64, owner).unwrap();
+        from.write(0, &[7; 64]).unwrap();
+        let kept = Buffer::with(&device, 64, super::super::Memory::Readback, owner).unwrap();
+        kept.slab().buffer.destroy();
+        super::super::alloc::make_anew(device.core(), &kept.slab().buffer, &kept.slab().anew);
+        let mut frame = device.frame().unwrap();
+        frame.copy(&from, 0, &kept, 0, 64).unwrap();
+        frame.commit().unwrap();
+        let mut got = [0u8; 64];
+        kept.read(0, &mut got).unwrap();
+        assert_eq!(got, [7; 64]);
     }
 
     /// A device lost under a pass still running: its caller and the next

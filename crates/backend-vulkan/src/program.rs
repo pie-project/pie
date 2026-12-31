@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use backend_gpu::program::Place;
 use backend_gpu::store::Pools;
@@ -47,7 +46,7 @@ struct Instance {
     /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<Owed>,
     /// Set by a pass that faulted after its fire returned.
-    faulted: Arc<AtomicBool>,
+    faulted: Arc<backend_gpu::guest::defer::Faulted>,
 }
 
 use backend_gpu::serve::InputCell;
@@ -695,8 +694,8 @@ impl Plane {
             let ring = &seat.inst.channels[channel as usize];
             seat.landing.wait(ring, &seat.faulted);
         }
-        if seat.faulted.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.faulted.is_set() {
+            return Err(seat.faulted.refused(instance));
         }
         backend_gpu::program::descriptor_ports(
             &seat.plan,
@@ -800,8 +799,8 @@ impl Plane {
         };
         let ring = &seat.inst.channels[binding.channel as usize];
         seat.landing.wait(ring, &seat.faulted);
-        if seat.faulted.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.faulted.is_set() {
+            return Err(seat.faulted.refused(instance));
         }
         if ring.is_empty() {
             return Err(Refusal::Program(format!(
@@ -910,7 +909,7 @@ impl Plane {
                 Ok(true)
             }
             HostOp::WouldBlock => Ok(false),
-            HostOp::Poisoned => Err(Refusal::Program(format!("instance {instance} is poisoned"))),
+            HostOp::Poisoned => Err(seat.faulted.refused(instance)),
             HostOp::WrongRole => Err(Refusal::Program(format!(
                 "channel {channel} of instance {instance} is not host-written"
             ))),
@@ -927,8 +926,8 @@ impl Plane {
                 "instance {instance} carries no channel {channel}"
             )));
         }
-        if seat.faulted.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.faulted.is_set() {
+            return Err(seat.faulted.refused(instance));
         }
         let ring = &seat.inst.channels[channel as usize];
         if seat.landing.owes(ring) {
@@ -942,9 +941,7 @@ impl Plane {
                 Ok(Some(bytes))
             }
             (HostOp::Ok, None) | (HostOp::WouldBlock, _) => Ok(None),
-            (HostOp::Poisoned, _) => {
-                Err(Refusal::Program(format!("instance {instance} is poisoned")))
-            }
+            (HostOp::Poisoned, _) => Err(seat.faulted.refused(instance)),
             (HostOp::WrongRole, _) => Err(Refusal::Program(format!(
                 "channel {channel} of instance {instance} is not host-read"
             ))),
@@ -989,8 +986,8 @@ impl Plane {
             what: "instance",
             id: instance.0,
         })?;
-        if seat.faulted.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.faulted.is_set() {
+            return Err(seat.faulted.refused(instance));
         }
 
         #[cfg(feature = "vulkan")]
@@ -1090,9 +1087,7 @@ impl Plane {
     pub fn defers(&self, instance: InstanceId) -> bool {
         self.widen.is_some()
             && self.instances.get(&instance).is_some_and(|seat| {
-                seat.plan.package.plans.len() == 1
-                    && !seat.inst.poisoned
-                    && !seat.faulted.load(Ordering::Acquire)
+                seat.plan.package.plans.len() == 1 && !seat.inst.poisoned && !seat.faulted.is_set()
             })
     }
 

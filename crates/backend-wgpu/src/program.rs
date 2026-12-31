@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use backend_gpu::program::Place;
 use backend_gpu::store::Pools;
@@ -28,7 +28,7 @@ struct Instance {
 
     channels: Vec<ChannelId>,
 
-    poisoned: Arc<AtomicBool>,
+    poisoned: Arc<backend_gpu::guest::defer::Faulted>,
     /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<backend_gpu::guest::defer::Owed>,
     /// The channels whose device cells this instance holds itself (none
@@ -54,7 +54,7 @@ struct Instance {
 
 impl Instance {
     fn host(&mut self) -> &InterpInstance {
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.poisoned.is_set() {
             self.inst.poisoned = true;
         }
         &self.inst
@@ -83,7 +83,7 @@ pub(crate) struct Half {
     /// The taking of its pair's slots its session lies in
     /// (`engine::InstanceBinding::pair_generation`).
     pair_generation: u64,
-    poisoned: Arc<AtomicBool>,
+    poisoned: Arc<backend_gpu::guest::defer::Faulted>,
     /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<backend_gpu::guest::defer::Owed>,
 }
@@ -112,7 +112,7 @@ impl Half {
             eta_exec::step_with(&mut self.inst, &self.plan, &inputs, &mut runner, pass.at);
         let ran = runner.ran().len();
         if self.inst.poisoned {
-            self.poisoned.store(true, Ordering::Release);
+            self.poisoned.set(None);
         }
         if ran > 0 && tally.device.fetch_add(1, Ordering::AcqRel) == 0 {
             tracing::info!(stages = ran, "a guest pass dispatched on the device");
@@ -663,7 +663,7 @@ impl Plane {
         #[cfg(feature = "wgpu")]
         let poisoned = session.cells().faulted();
         #[cfg(not(feature = "wgpu"))]
-        let poisoned = Arc::new(AtomicBool::new(false));
+        let poisoned = Arc::new(backend_gpu::guest::defer::Faulted::default());
         let landing = Arc::clone(&self.landing);
         #[cfg(feature = "wgpu")]
         let scores = session.scores();
@@ -899,8 +899,8 @@ impl Plane {
             let ring = &seat.inst.channels[channel as usize];
             seat.landing.wait(ring, &seat.poisoned);
         }
-        if seat.poisoned.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.poisoned.is_set() {
+            return Err(seat.poisoned.refused(instance));
         }
         backend_gpu::program::descriptor_ports(
             &seat.plan,
@@ -1023,7 +1023,7 @@ impl Plane {
                 Ok(true)
             }
             HostOp::WouldBlock => Ok(false),
-            HostOp::Poisoned => Err(Refusal::Program(format!("instance {instance} is poisoned"))),
+            HostOp::Poisoned => Err(seat.poisoned.refused(instance)),
             HostOp::WrongRole => Err(Refusal::Program(format!(
                 "channel {channel} of instance {instance} is not host-written"
             ))),
@@ -1040,8 +1040,8 @@ impl Plane {
                 "instance {instance} carries no channel {channel}"
             )));
         }
-        if seat.poisoned.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.poisoned.is_set() {
+            return Err(seat.poisoned.refused(instance));
         }
         let ring = &seat.inst.channels[channel as usize];
         if seat.landing.owes(ring) {
@@ -1056,9 +1056,7 @@ impl Plane {
                 Ok(Some(bytes))
             }
             (HostOp::Ok, None) | (HostOp::WouldBlock, _) => Ok(None),
-            (HostOp::Poisoned, _) => {
-                Err(Refusal::Program(format!("instance {instance} is poisoned")))
-            }
+            (HostOp::Poisoned, _) => Err(seat.poisoned.refused(instance)),
             (HostOp::WrongRole, _) => Err(Refusal::Program(format!(
                 "channel {channel} of instance {instance} is not host-read"
             ))),
@@ -1184,8 +1182,8 @@ impl Plane {
         // A mask a deferred pass on the queue puts holds its placeholder in
         // the ring until that pass lands.
         seat.landing.wait(ring, &seat.poisoned);
-        if seat.poisoned.load(Ordering::Acquire) {
-            return Err(Refusal::Program(format!("instance {instance} is poisoned")));
+        if seat.poisoned.is_set() {
+            return Err(seat.poisoned.refused(instance));
         }
         if ring.is_empty() {
             return Err(Refusal::Program(format!(
@@ -1355,7 +1353,7 @@ impl Plane {
         self.widen.is_some()
             && self.instances.get(&instance).is_some_and(|seat| {
                 seat.plan.package.plans.len() == 1
-                    && !seat.poisoned.load(Ordering::Acquire)
+                    && !seat.poisoned.is_set()
                     && seat.gate.airborne() == 0
             })
     }
@@ -1480,7 +1478,7 @@ impl Plane {
                 };
             }
             if inst.poisoned {
-                poisoned.store(true, Ordering::Release);
+                poisoned.set(None);
             }
             if matches!(outcome, StepOutcome::Committed) {
                 tally.device.fetch_add(1, Ordering::AcqRel);
