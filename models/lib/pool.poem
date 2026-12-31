@@ -24,11 +24,13 @@ def pooled_embedding(y, pooling):
 
 def clip_mean(x, grid, part, compute):
     """Each channel's mean over its clip, on each of the clip's voxels: a
-    head of uniform attention (no query nor key) a `part` of the channels."""
+    head of uniform attention a `part` of the channels: a query of zeros, so
+    every key scores alike. The keys are ones, a value apart from the query's:
+    a browser refuses to bind one value twice."""
     parts = []
     rem = x.cast(compute)
     for i in range(x.width // part):
         v, rem = ops.gather.split_cols(rem, part) if i + 1 < x.width // part else (rem, None)
         zero = v * 0.0
-        parts.append(ops.attn.voxel(zero, zero, v, grid, 1.0))
+        parts.append(ops.attn.voxel(zero, zero + 1.0, v, grid, 1.0))
     return ops.gather.concat_cols(parts) if len(parts) > 1 else parts[0]
