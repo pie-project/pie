@@ -20,7 +20,32 @@ pub struct MeasuredBy {
 /// ([`Rates::as_busy`]): no build's, so a later load takes it as an estimate.
 pub const BUSY: u32 = 0;
 
+/// The methods a curve timed on a device under its clock, or beside other
+/// work, is stored under ([`MeasuredBy::as_slowed`]): no build's, so a later
+/// load takes it as an estimate, and times it again once
+/// ([`SLOWED_TWICE`]: it was). The low bits hold how much slower the device
+/// ran, in hundredths.
+const SLOWED: u32 = 1 << 30;
+const SLOWED_TWICE: u32 = 1 << 31;
+
 impl MeasuredBy {
+    /// Keyed as timed on a device `ratio` times slower than at its fastest,
+    /// `twice` where no later load is to time it again.
+    #[must_use]
+    pub fn as_slowed(mut self, ratio: f64, twice: bool) -> MeasuredBy {
+        let hundredths = (ratio.clamp(1.0, 1e6) * 100.0).round() as u32;
+        self.method = hundredths | if twice { SLOWED_TWICE } else { SLOWED };
+        self
+    }
+
+    /// How much slower than at its fastest the device ran as this was timed,
+    /// and whether a second time was no cleaner; `None` for any other key.
+    #[must_use]
+    pub fn slowed(&self) -> Option<(f64, bool)> {
+        let ratio = f64::from(self.method & (SLOWED - 1)) / 100.0;
+        (self.method >= SLOWED).then_some((ratio, self.method >= SLOWED_TWICE))
+    }
+
     /// Why a measurement by `self` is not valid under `now`, `None` where
     /// it is: its method's version moved, or a kernel's code changed or left
     /// the build.
@@ -28,6 +53,11 @@ impl MeasuredBy {
     pub fn stale(&self, what: &str, now: &dyn Now) -> Option<String> {
         if self.method == BUSY {
             return Some("it was timed on a busy device".to_string());
+        }
+        if let Some((ratio, _)) = self.slowed() {
+            return Some(format!(
+                "it was timed on a device running {ratio:.2}x slower than at its fastest"
+            ));
         }
         match now.method(what) {
             None => return Some(format!("`{what}` is measured by no method of this build")),
