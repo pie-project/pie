@@ -38,21 +38,22 @@ jobs:
         shell: python
         run: |
           import json, os
-          # Linux CUDA builds in the manylinux_2_28 container (glibc 2.28 floor);
+          # Linux builds in the manylinux_2_28 container (glibc 2.28 floor), on
+          # runners whose memory holds four fat-LTO links at once. CUDA's
           # device code is NVRTC-compiled at run time, so one build per
           # architecture serves every compute capability.
-          cuda = "nvidia/cuda:13.0.0-devel-rockylinux8"
+          rocky8 = "nvidia/cuda:13.0.0-devel-rockylinux8"
           rows = [
             dict(label="aarch64-macos-metal",    runner="macos-15",           triple="aarch64-apple-darwin",       features="metal"),
             dict(label="aarch64-macos-wgpu",     runner="macos-15",           triple="aarch64-apple-darwin",       features="wgpu"),
             dict(label="x86_64-windows-cuda",    runner="windows-large-x64",  triple="x86_64-pc-windows-msvc",     features="cuda"),
             dict(label="x86_64-windows-vulkan",  runner="windows-latest",     triple="x86_64-pc-windows-msvc",     features="vulkan"),
             dict(label="aarch64-windows-vulkan", runner="windows-11-arm",     triple="aarch64-pc-windows-msvc",    features="vulkan"),
-            dict(label="x86_64-linux-vulkan",    runner="ubuntu-latest",      triple="x86_64-unknown-linux-gnu",   features="vulkan"),
-            dict(label="x86_64-linux-wgpu",      runner="ubuntu-latest",      triple="x86_64-unknown-linux-gnu",   features="wgpu"),
-            dict(label="aarch64-linux-vulkan",   runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="vulkan"),
-            dict(label="x86_64-linux-cuda13.0",  runner="ubuntu-large-x64",   triple="x86_64-unknown-linux-gnu",   features="cuda", container=cuda),
-            dict(label="aarch64-linux-cuda13.0", runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="cuda", container=cuda),
+            dict(label="x86_64-linux-vulkan",    runner="ubuntu-large-x64",   triple="x86_64-unknown-linux-gnu",   features="vulkan", container=rocky8),
+            dict(label="x86_64-linux-wgpu",      runner="ubuntu-large-x64",   triple="x86_64-unknown-linux-gnu",   features="wgpu", container=rocky8),
+            dict(label="aarch64-linux-vulkan",   runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="vulkan", container=rocky8),
+            dict(label="x86_64-linux-cuda13.0",  runner="ubuntu-large-x64",   triple="x86_64-unknown-linux-gnu",   features="cuda", container=rocky8),
+            dict(label="aarch64-linux-cuda13.0", runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="cuda", container=rocky8),
           ]
           want = [w.strip() for w in "${{ inputs.targets }}".split(",") if w.strip()]
           if want == ["all"]:

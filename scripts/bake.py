@@ -24,6 +24,7 @@ HASHES = {
     "aarch64-linux.tar.xz": "ca14988c6da3d92512bd9c3bad6cbd06b1f5743b6911a9e709f1a6fa30637d7f",
     "aarch64-macos.tar.xz": "ea5a79261caa39819b863fd850879428cf90548353e1e5cf9bcbcc4e7addf2c1",
     "x86_64-macos.tar.xz": "b24513efff6a5dbeb196e2a01097ba632a8b0ea1563ba297ada26ceb3aa067d9",
+    "aarch64-windows.zip": "e3a5cf6a18b9af5e922f5e3434711278311b58da010765d9bb5b7885a1bf2095",
     "x86_64-windows.zip": "c95a3925acde6398808baabe5ad13d0b1df02b004bc256c00cf8e2a36daccea8",
 }
 
@@ -33,7 +34,7 @@ def wasmtime():
     if named:
         return named
     system = {"Darwin": "macos", "Windows": "windows"}.get(platform.system(), "linux")
-    arch = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
+    arch = {"arm64": "aarch64", "ARM64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
     asset = f"{arch}-{system}.{'zip' if system == 'windows' else 'tar.xz'}"
     if asset not in HASHES:
         sys.exit(f"no wasmtime {VERSION} is known for {arch}-{system}: name one in PIE_WASMTIME")
