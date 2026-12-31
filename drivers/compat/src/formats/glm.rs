@@ -8,7 +8,7 @@ use crate::args::Args;
 use crate::request::Still;
 use crate::tools::schema::{arguments, tojson, typed};
 use crate::vision::Vision;
-use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Part, Role, Splits, Thinking};
 use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
 
@@ -243,11 +243,9 @@ impl Variant {
         asked: Thinking,
     ) -> Result<(), String> {
         p.control("<|assistant|>");
-        let inline = (m.reasoning.is_empty()).then(|| inline(&m.content));
-        let (reasoning, content) = match inline.flatten() {
+        let (reasoning, content) = match m.inline(Splits::Unstated, THINK_OPEN, THINK_CLOSE) {
             Some((reasoning, content)) => (Some(reasoning), content),
-            None if m.reasoning.is_empty() => (None, m.content.as_str()),
-            None => (Some(m.reasoning.as_str()), m.content.as_str()),
+            None => (m.reasoning.as_deref(), m.content.as_str()),
         };
         // The text of the block, or none where the turn is written without.
         let block = match self.format {
@@ -370,16 +368,6 @@ value ::= ([^<] | "<" [^/])*
 tool-name ::= {names}"#
         ))
     }
-}
-
-/// Reasoning spelled inside the content, and what follows it.
-fn inline(content: &str) -> Option<(&str, &str)> {
-    let (reasoning, _) = content.split_once(THINK_CLOSE)?;
-    let (_, rest) = content.rsplit_once(THINK_CLOSE)?;
-    let reasoning = reasoning
-        .rsplit_once(THINK_OPEN)
-        .map_or(reasoning, |(_, after)| after);
-    Some((reasoning, rest))
 }
 
 /// A call's name and arguments from between its `<tool_call>` tokens, each

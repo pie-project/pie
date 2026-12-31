@@ -8,7 +8,7 @@
 use crate::args::Args;
 use crate::formats::chatml::{coder_tool, coder_value};
 use crate::tools::schema::{arguments, tojson, typed};
-use crate::{ChatRequest, Role, Thinking};
+use crate::{ChatRequest, Role, Splits, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
@@ -78,9 +78,7 @@ impl Variant {
             };
             p.control(TURN).control(role);
             if m.role == Role::Assistant {
-                p.control(THINK_OPEN)
-                    .data(&m.reasoning)
-                    .control(THINK_CLOSE);
+                p.control(THINK_OPEN).data(m.thought()).control(THINK_CLOSE);
                 p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
             } else {
                 p.data(&m.content);
@@ -149,12 +147,14 @@ impl Variant {
                 Role::Assistant | Role::Tool => "assistant\n",
             });
             if m.role == Role::Assistant {
+                let (reasoning, answer) = m
+                    .inline(Splits::Unstated, THINK_OPEN, THINK_CLOSE)
+                    .unwrap_or((m.thought(), &m.content));
                 p.control(THINK_OPEN);
                 if asked.is_none_or(|asked| at > asked) {
-                    p.data(&m.reasoning);
+                    p.data(reasoning);
                 }
-                p.control(THINK_CLOSE);
-                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
+                p.control(THINK_CLOSE).data(answer);
             } else {
                 p.data(&m.content);
             }
@@ -293,7 +293,7 @@ mod tests {
                 arguments: (*arguments).into(),
             });
             Message {
-                reasoning: reasoning.into(),
+                reasoning: Some(reasoning.into()),
                 tool_calls: calls.collect(),
                 ..Message::text(role, content)
             }

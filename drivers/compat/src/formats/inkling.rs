@@ -244,10 +244,10 @@ impl Format {
     /// turn of reasoning or calls alone has no text message (the request
     /// does not tell a null text from an empty one).
     fn assistant(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
-        if !m.reasoning.is_empty() {
-            message(p, MODEL, "", THINKING, &m.reasoning);
+        if !m.thought().is_empty() {
+            message(p, MODEL, "", THINKING, m.thought());
         }
-        if !m.content.is_empty() || (m.reasoning.is_empty() && m.tool_calls.is_empty()) {
+        if !m.content.is_empty() || (m.thought().is_empty() && m.tool_calls.is_empty()) {
             parts(p, MODEL, "", m, &[], &[]);
         }
         for call in &m.tool_calls {

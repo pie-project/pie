@@ -122,7 +122,7 @@ fn head(p: &mut Pieces, req: &ChatRequest, system: Option<&Message>) {
 
 /// A past turn of the model's, all its reasoning kept.
 fn turn(p: &mut Pieces, m: &Message) -> Result<(), String> {
-    p.data(&m.reasoning);
+    p.data(m.thought());
     if !m.content.is_empty() {
         p.control(USER[0]);
         field(p, CONTENT, &m.content);

@@ -4,7 +4,7 @@
 //! past assistant turn with a thinking block, and a turn's calls in one
 //! block.
 
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Role, Splits, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::Value;
 
@@ -102,11 +102,15 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
 
 /// An assistant turn up to its end marker.
 fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
-    let (reasoning, content) = if m.reasoning.is_empty() {
-        inline(&m.content)
+    // An empty reasoning is read as none stated.
+    let splits = if m.thought().is_empty() {
+        Splits::Always
     } else {
-        (m.reasoning.as_str(), m.content.as_str())
+        Splits::Never
     };
+    let (reasoning, content) = m
+        .inline(splits, THINK, THINK_END)
+        .unwrap_or((m.thought(), &m.content));
     p.control(START).control("assistant\n").control(THINK);
     if !off && !reasoning.trim().is_empty() {
         p.data(reasoning);
@@ -131,18 +135,6 @@ fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
     }
     p.control("</ernie:tool_call>");
     Ok(())
-}
-
-/// Reasoning spelled inside the content, and what follows its last close.
-fn inline(content: &str) -> (&str, &str) {
-    let (Some((before, _)), Some((_, rest))) = (
-        content.split_once(THINK_END),
-        content.rsplit_once(THINK_END),
-    ) else {
-        return ("", content);
-    };
-    let reasoning = before.rsplit_once(THINK).map_or(before, |(_, after)| after);
-    (reasoning, rest)
 }
 
 /// The grammar of forced calls to the tools of `names`.

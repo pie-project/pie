@@ -197,7 +197,7 @@ fn results<'a>(
 fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
     speak(p);
     if !off {
-        p.data(&m.reasoning);
+        p.data(m.thought());
     }
     p.control("</think>");
     if !m.content.is_empty() {

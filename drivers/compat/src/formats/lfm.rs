@@ -7,7 +7,7 @@ pub use crate::tools::pythonic;
 
 use crate::args::Args;
 use crate::tools::schema::{arguments, tojson, typed};
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
@@ -195,28 +195,27 @@ impl Variant {
     /// An assistant's turn, its reasoning `kept` past the last user's, or
     /// wherever the request preserves thinking.
     fn assistant(&self, p: &mut Pieces, m: &Message, kept: bool) -> Result<(), String> {
-        let after = |content: &str| match content.rsplit_once(THINK_CLOSE) {
-            Some((_, answer)) => answer.trim().to_string(),
-            None => content.to_string(),
-        };
+        // What a turn not kept writes, its reasoning cut whoever states it.
+        let answer = m
+            .inline(Splits::Always, THINK_OPEN, THINK_CLOSE)
+            .map_or(m.content.as_str(), |(_, answer)| answer.trim());
         match self.format {
             Format::Lfm2 => {
                 p.data(&m.content);
             }
             Format::Lfm25 | Format::Lfm3 if kept => {
-                let empty = self.format == Format::Lfm3 && !m.content.contains(THINK_CLOSE);
-                if !m.reasoning.is_empty() || empty {
-                    p.control(THINK_OPEN)
-                        .data(&m.reasoning)
-                        .control(THINK_CLOSE);
+                let empty = self.format == Format::Lfm3
+                    && (m.reasoning.is_some() || !m.content.contains(THINK_CLOSE));
+                if !m.thought().is_empty() || empty {
+                    p.control(THINK_OPEN).data(m.thought()).control(THINK_CLOSE);
                 }
                 p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
             }
             Format::Lfm25 => {
-                p.data(&after(&m.content));
+                p.data(answer);
             }
             Format::Lfm3 => {
-                p.control("<think></think>").data(&after(&m.content));
+                p.control("<think></think>").data(answer);
             }
         }
         if m.tool_calls.is_empty() {

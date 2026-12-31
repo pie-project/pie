@@ -175,11 +175,11 @@ fn content(p: &mut Pieces, m: &Message, media: &Media, at: usize) {
 /// An assistant's turn: its reasoning to itself, then its calls, its text
 /// left out beside them, or its answer to the user.
 fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
-    if !m.reasoning.is_empty() {
+    if !m.thought().is_empty() {
         p.control(START)
             .control("assistant to=self")
             .control(MESSAGE);
-        p.data(&m.reasoning).control(EOM);
+        p.data(m.thought()).control(EOM);
     }
     if m.tool_calls.is_empty() {
         p.control(START)

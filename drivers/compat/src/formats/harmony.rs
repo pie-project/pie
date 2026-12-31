@@ -112,7 +112,7 @@ pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
             }
             Role::Assistant => {
                 plain(&m.content)?;
-                plain(&m.reasoning)?;
+                plain(m.thought())?;
                 (calls, results) = (m.tool_calls.as_slice(), 0);
                 if calls.is_empty() {
                     on_channel(&mut p, "final", &m.content);
@@ -159,11 +159,11 @@ fn answered<'a>(calls: &'a [ToolCall], results: usize, result: &Message) -> Opti
 /// something ahead of its call said it on the commentary channel, so that is
 /// where its text goes back.
 fn thinking(p: &mut Pieces, m: &Message) {
-    match (m.reasoning.is_empty(), m.content.is_empty()) {
+    match (m.thought().is_empty(), m.content.is_empty()) {
         (true, true) => {}
         (true, false) => on_channel(p, "analysis", &m.content),
         (false, empty) => {
-            on_channel(p, "analysis", &m.reasoning);
+            on_channel(p, "analysis", m.thought());
             if !empty {
                 on_channel(p, "commentary", &m.content);
             }
@@ -359,7 +359,7 @@ mod tests {
 
     fn calling(reasoning: &str, content: &str, arguments: &str) -> Message {
         Message {
-            reasoning: reasoning.into(),
+            reasoning: Some(reasoning.into()),
             tool_calls: vec![ToolCall {
                 id: "c".into(),
                 name: "f".into(),

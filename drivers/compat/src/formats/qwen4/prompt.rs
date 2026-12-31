@@ -137,7 +137,7 @@ pub fn build_with<P>(
                     let reasoning = if forgets.iter().any(|f| std::ptr::eq(f, m)) {
                         ""
                     } else {
-                        &m.reasoning
+                        m.thought()
                     };
                     let turn = template::assistant(reasoning, texts(m), &calls)?;
                     out.push(&turn, encode)?;

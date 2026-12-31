@@ -318,9 +318,9 @@ fn assistant(r: &Release, p: &mut Pieces, m: &Message, continues: bool) -> Resul
             .control(to)
             .control(MESSAGE);
     };
-    if !m.reasoning.is_empty() {
+    if !m.thought().is_empty() {
         header(p, "self");
-        p.data(&r.esc(&m.reasoning)).control(EOM);
+        p.data(&r.esc(m.thought())).control(EOM);
     }
     let body = r.esc(&m.content);
     if !m.tool_calls.is_empty() {
@@ -337,7 +337,7 @@ fn assistant(r: &Release, p: &mut Pieces, m: &Message, continues: bool) -> Resul
             atem(r, p, &call.name, &call.arguments)?;
             p.control(if at == last && !continues { EOT } else { EOM });
         }
-    } else if !body.is_empty() || m.reasoning.is_empty() {
+    } else if !body.is_empty() || m.thought().is_empty() {
         header(p, "user");
         p.data(&body).control(EOT);
     }

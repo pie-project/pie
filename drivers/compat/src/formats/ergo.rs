@@ -131,7 +131,7 @@ fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
     p.control("Assistant")
         .control(BODY)
         .control(THINK)
-        .data(&m.reasoning)
+        .data(m.thought())
         .control(THINK_END)
         .data(&m.content);
     for call in &m.tool_calls {

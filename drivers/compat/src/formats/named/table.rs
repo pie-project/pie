@@ -55,7 +55,7 @@ fn request(system: Option<&str>, user: &str, thinking: Thinking) -> ChatRequest 
     req
 }
 
-type Runs = Vec<Vec<(Mark, String)>>;
+pub(super) type Runs = Vec<Vec<(Mark, String)>>;
 
 /// Where the recording tokenizer's ids start: a literal's, then a piece's.
 const LITERAL: u32 = 1 << 20;
@@ -126,7 +126,7 @@ fn spelled(tokens: &[u32]) -> Runs {
 }
 
 /// The runs `format` writes `req` in at `time`.
-fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
+pub(super) fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
     let recording = || Tokenizer {
         marked: recorded,
         plain: recorded_plain,

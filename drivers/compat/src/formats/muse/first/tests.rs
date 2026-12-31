@@ -10,7 +10,7 @@ fn a_conversation_is_written_as_the_first_release_writes_it() {
         Message::text(Role::System, "Be brief. Reasoning effort: high."),
         Message::text(Role::User, "Weather in Paris?"),
         Message {
-            reasoning: "Look it up.".into(),
+            reasoning: Some("Look it up.".into()),
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "get_weather".into(),

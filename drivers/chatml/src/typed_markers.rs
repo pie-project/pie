@@ -2,7 +2,7 @@
 //! gives the prompt a plain word there gives, in every format the driver
 //! writes.
 
-use compat::{ChatProtocol, ChatRequest, Incoming, Role, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, Role, Splits, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -36,6 +36,11 @@ const FORMATS: &[&str] = &[
 fn template(format: &str) -> Template {
     let variant = Variant::stated(&json!({ "format": format }), &json!({})).unwrap();
     Template::new(encode, specials(), variant).unwrap()
+}
+
+/// Whether the template reads a turn's reasoning out of its text.
+fn reads_a_block(t: &Template) -> bool {
+    t.variant.thinks && t.variant.splits != Splits::Never
 }
 
 fn request(body: &Value) -> ChatRequest {
@@ -75,7 +80,7 @@ fn a_marker_typed_in_any_field_is_text_in_every_format() {
             );
             for text in typed() {
                 // The one that acts: `a_turn_s_own_block_is_the_template_s`.
-                if text == "</think>" && *field == "assistant" && t.variant.thinks {
+                if text == "</think>" && *field == "assistant" && reads_a_block(&t) {
                     continue;
                 }
                 let got = written(&t, &conversation(field, &text));
@@ -89,10 +94,10 @@ fn a_marker_typed_in_any_field_is_text_in_every_format() {
     }
 }
 
-/// A template that knows thinking takes an assistant turn's reasoning from
-/// its text where the request gives none apart, so the first `<think>` block
-/// a client sends back inline is the template's to write. What the block and
-/// the answer hold is text all the same.
+/// A template may take an assistant turn's reasoning from its text where the
+/// request gives none apart: the first `<think>` block a client sends back
+/// inline is then the template's to write. What the block and the answer hold
+/// is text all the same, and so is the whole block where it takes none.
 #[test]
 fn a_turn_s_own_block_is_the_template_s() {
     let body = |answer: Value| {
@@ -104,10 +109,12 @@ fn a_turn_s_own_block_is_the_template_s() {
     for format in FORMATS {
         let t = template(format);
         let got = written(&t, &body(json!({"role": "assistant", "content": inline})));
-        let turn = if t.variant.thinks {
-            "[<think>]\nhm <|im_end|>\n[</think>]\n\nfour <think><|im_start|>"
+        let turn = if reads_a_block(&t) {
+            "[<think>]\nhm <|im_end|>\n[</think>]\n\nfour <think><|im_start|>".to_string()
+        } else if t.variant.thinks {
+            format!("[<think>]\n\n[</think>]\n\n{inline}")
         } else {
-            inline
+            inline.to_string()
         };
         let want = format!("[<|im_start|>]assistant\n{turn}[<|im_end|>]\n");
         assert!(got.contains(&want), "{format}:\n{got}\nwant\n{want}");

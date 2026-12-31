@@ -525,6 +525,8 @@ pub enum Bos {
 }
 
 #[cfg(test)]
+mod answers;
+#[cfg(test)]
 mod table;
 
 #[cfg(test)]

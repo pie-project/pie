@@ -84,7 +84,7 @@ pub use incoming::Incoming;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{
     ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Pace, Part,
-    ResponseFormat, Role, Sampling, Still, StructuralTag, Structure, Thinking, ToolCall,
+    ResponseFormat, Role, Sampling, Splits, Still, StructuralTag, Structure, Thinking, ToolCall,
     ToolChoice,
 };
 pub use sse::SseEvent;

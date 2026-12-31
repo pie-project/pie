@@ -276,7 +276,7 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
             return Err(invalid("only user messages may carry audio", Some(&param)));
         }
         if role == Role::Assistant {
-            message.reasoning = m.reasoning_content.or(m.reasoning).unwrap_or_default();
+            message.reasoning = m.reasoning_content.or(m.reasoning);
         }
         if role == Role::Assistant {
             for (j, call) in m.tool_calls.unwrap_or_default().into_iter().enumerate() {

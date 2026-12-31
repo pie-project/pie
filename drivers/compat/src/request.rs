@@ -122,7 +122,9 @@ pub struct Message {
     pub content: String,
     /// The reasoning an assistant turn carried (`reasoning_content`), which a
     /// template that replays reasoning writes back inside its thinking block.
-    pub reasoning: String,
+    /// `None` where the request states none: an empty one it does state is
+    /// `Some`, and [`Message::inline`] tells the two apart.
+    pub reasoning: Option<String>,
     /// The pictures of a user turn's `parts`.
     pub images: Vec<Still>,
     /// The pictures given by URL, each an index in `images` (empty until
@@ -145,7 +147,41 @@ pub struct Message {
     pub tool_call_id: Option<String>,
 }
 
+/// When a template takes an assistant turn's reasoning out of its text, up to
+/// a `</think>` there, and so leaves no such mark in the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Splits {
+    /// Never: the text is the answer, whatever it quotes.
+    Never,
+    /// Where the request states no reasoning ([`Message::reasoning`]).
+    Unstated,
+    /// Whatever the request states.
+    Always,
+}
+
 impl Message {
+    /// The reasoning stated, empty where there is none.
+    #[must_use]
+    pub fn thought(&self) -> &str {
+        self.reasoning.as_deref().unwrap_or_default()
+    }
+
+    /// The reasoning and the answer a template that `splits` reads out of
+    /// this turn's text: the one up to the first `close`, the other after the
+    /// last. `None` where it writes the text whole.
+    #[must_use]
+    pub fn inline(&self, splits: Splits, open: &str, close: &str) -> Option<(&str, &str)> {
+        match splits {
+            Splits::Never => return None,
+            Splits::Unstated if self.reasoning.is_some() => return None,
+            Splits::Unstated | Splits::Always => {}
+        }
+        let (head, _) = self.content.split_once(close)?;
+        let (_, answer) = self.content.rsplit_once(close)?;
+        let reasoning = head.rsplit_once(open).map_or(head, |(_, after)| after);
+        Some((reasoning, answer))
+    }
+
     /// A message with no content yet.
     pub fn new(role: Role) -> Self {
         Self {
@@ -153,7 +189,7 @@ impl Message {
             parts: Vec::new(),
             listed: false,
             content: String::new(),
-            reasoning: String::new(),
+            reasoning: None,
             images: Vec::new(),
             remote: Vec::new(),
             clips: Vec::new(),
@@ -709,6 +745,71 @@ impl Sampling {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Reasoning a request states and pie does not replay is stated all the
+    /// same, so no template looks for it in the text.
+    #[test]
+    fn each_api_says_whether_a_turn_s_reasoning_is_stated() {
+        use crate::chat::Pictures::User;
+        use crate::{anthropic, gemini, openai};
+        use serde_json::json;
+        let chat = |turn| {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}, turn]});
+            openai::chat::parse(body, User)
+        };
+        let messages = |content| {
+            let turns = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": content}]);
+            anthropic::parse(
+                json!({"model": "m", "max_tokens": 9, "messages": turns}),
+                User,
+            )
+        };
+        let responses = |items: &[Value]| {
+            let said = json!({"role": "assistant", "content": "a"});
+            let input = [&[json!({"role": "user", "content": "hi"})], items, &[said]].concat();
+            openai::responses::parse(json!({"model": "m", "input": input}), User)
+        };
+        let contents = |parts| {
+            gemini::parse(
+                &json!({"contents": [{"role": "model", "parts": parts}]}),
+                User,
+            )
+        };
+        let text = json!({"type": "text", "text": "a"});
+        for (got, want) in [
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": "r"})),
+                Some("r"),
+            ),
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": ""})),
+                Some(""),
+            ),
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": null})),
+                None,
+            ),
+            (chat(json!({"role": "assistant", "content": "a"})), None),
+            (
+                messages(json!([{"type": "thinking", "thinking": "r"}, text])),
+                Some(""),
+            ),
+            (messages(json!([text])), None),
+            (
+                responses(&[json!({"type": "reasoning", "summary": []})]),
+                Some(""),
+            ),
+            (responses(&[]), None),
+            (
+                contents(json!([{"text": "r", "thought": true}, {"text": "a"}])),
+                Some(""),
+            ),
+            (contents(json!([{"text": "a"}])), None),
+        ] {
+            let req = got.unwrap_or_else(|why| panic!("{}", why.body));
+            assert_eq!(req.messages.last().unwrap().reasoning.as_deref(), want);
+        }
+    }
 
     #[test]
     fn a_number_past_its_range_is_refused_by_name() {

@@ -215,10 +215,10 @@ impl Variant {
                 p.control("<|turn>").control(role(m)).control("\n");
             }
             let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
-            if !m.reasoning.is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
+            if !m.thought().is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
                 p.control(CHANNEL_OPEN)
                     .control("thought\n")
-                    .data(&m.reasoning)
+                    .data(m.thought())
                     .control("\n")
                     .control(CHANNEL_CLOSE);
             }

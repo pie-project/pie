@@ -18,7 +18,7 @@ pub mod prompt;
 use crate::args::Args;
 use crate::tools::schema::{retojson, tojson};
 use crate::vision::Vision;
-use crate::{Effort, Message};
+use crate::{Effort, Message, Splits};
 use inferlet::pieces::{Encoded, Mark, Pieces};
 use serde_json::Value;
 
@@ -128,6 +128,10 @@ pub struct Variant {
     /// A system message past the first is a turn of its own; otherwise the
     /// template writes the first alone (Qwen3-VL).
     pub later_systems: bool,
+    /// When a turn's reasoning is read out of its text. `Always` is QwQ's,
+    /// whose template knows no reasoning apart, and spares a turn nothing
+    /// follows.
+    pub splits: Splits,
     /// How the release reads a picture; `None` refuses one.
     pub vision: Option<Vision>,
 }
@@ -169,6 +173,7 @@ const FORMATS: &[Named] = &[
         think_cue: true,
         always_thinks: true,
         replays_loop: false,
+        splits: Splits::Always,
         default_tools_system: Some(String::new()),
         trims: false,
         ..qwen3()
@@ -235,6 +240,7 @@ fn qwen35() -> Variant {
         default_tools_system: None,
         trims: true,
         later_systems: true,
+        splits: Splits::Unstated,
         vision: None,
     }
 }
@@ -243,6 +249,7 @@ fn qwen38() -> Variant {
     Variant {
         preserve_thinking: true,
         reasoning_effort: true,
+        splits: Splits::Never,
         ..qwen35()
     }
 }
@@ -581,21 +588,40 @@ impl Template {
     /// (`preserve`: the templates that preserve it are those that read
     /// `preserve_thinking`), or for a turn after the last user query
     /// (`current`, the current tool loop): always there in the XML
-    /// templates, and in Hermes only when the turn has reasoning to replay. A
-    /// template that knows no thinking is replayed the text alone.
+    /// templates, and in Hermes only when the turn has reasoning to replay or
+    /// is the `last`, which no message follows. A template that knows no
+    /// thinking is replayed the text alone.
     ///
-    /// Where the request gives no reasoning of its own, a template that knows
-    /// thinking takes it from the text, up to its `</think>`, and writes the
-    /// block anew. Any other marker in a turn's text is text.
-    pub fn assistant(&self, p: &mut Pieces, m: &Message, current: bool, preserve: Option<bool>) {
+    /// Where the variant `splits` the text, the block is written anew of the
+    /// reasoning there. Any other marker in a turn's text is text.
+    pub fn assistant(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        current: bool,
+        last: bool,
+        preserve: Option<bool>,
+    ) {
         let blocks = self.think.is_some();
         let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (msg, calls) = (m.content.as_str(), &m.tool_calls);
-        let (reasoning, answer) = match m.reasoning.trim() {
-            _ if !blocks => ("", self.outer(msg)),
-            "" => split_reasoning(msg, trims),
-            reasoning if trims => (reasoning, msg.trim()),
-            reasoning => (reasoning, msg.trim_start_matches('\n')),
+        let splits = match self.variant.splits {
+            _ if !blocks => Splits::Never,
+            Splits::Always if last => Splits::Never,
+            splits => splits,
+        };
+        let (reasoning, answer) = match m.inline(splits, THINK_OPEN, THINK_CLOSE) {
+            Some((reasoning, answer)) if trims => (reasoning.trim(), answer.trim()),
+            Some((reasoning, answer)) => (
+                reasoning.trim_matches('\n'),
+                answer.trim_start_matches('\n'),
+            ),
+            None if !blocks => ("", self.outer(msg)),
+            None if trims => (m.thought().trim(), msg.trim()),
+            None => match m.thought().trim() {
+                "" => ("", msg),
+                reasoning => (reasoning, msg.trim_start_matches('\n')),
+            },
         };
         // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
         let coder = matches!(
@@ -617,7 +643,9 @@ impl Template {
         let keep = blocks
             && (preserves
                 || emptied
-                || (current && v.replays_loop && (v.tools.xml_calls() || !reasoning.is_empty())));
+                || (current
+                    && v.replays_loop
+                    && (v.tools.xml_calls() || last || !reasoning.is_empty())));
         turn(p, "assistant", |p| {
             if keep {
                 p.control("<think>\n").data(reasoning);
@@ -643,26 +671,6 @@ fn turn(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces)) {
     p.control(TURN).control(role).control("\n");
     write(p);
     p.control(TURN_END).close();
-}
-
-/// An assistant turn's reasoning and answer, split where its thinking block
-/// closes: the block ends at the first `</think>` and the answer starts behind
-/// the last. Each is without its outer spaces, or (`trims` false) without the
-/// newlines between it and the block's marks alone.
-fn split_reasoning(msg: &str, trims: bool) -> (&str, &str) {
-    let Some((head, rest)) = msg.split_once(THINK_CLOSE) else {
-        return ("", if trims { msg.trim() } else { msg });
-    };
-    let reasoning = head.rsplit(THINK_OPEN).next().unwrap_or(head);
-    let answer = rest.rsplit(THINK_CLOSE).next().unwrap_or(rest);
-    if trims {
-        (reasoning.trim(), answer.trim())
-    } else {
-        (
-            reasoning.trim_matches('\n'),
-            answer.trim_start_matches('\n'),
-        )
-    }
 }
 
 impl Template {
@@ -1021,7 +1029,13 @@ mod tests {
             }
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
-                spelled(&t, |p| t.assistant(p, &assistant(past, &[]), true, None)),
+                spelled(&t, |p| t.assistant(
+                    p,
+                    &assistant(past, &[]),
+                    true,
+                    false,
+                    None
+                )),
                 format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
             );
         }
@@ -1092,7 +1106,7 @@ mod tests {
         ];
         let written = text(|p| {
             t.open(p, None, &[coder_test_tool().to_string()], None);
-            t.assistant(p, &assistant(" So. ", &calls), true, None);
+            t.assistant(p, &assistant(" So. ", &calls), true, false, None);
             t.answers(p, &[" one ", "two"]);
             t.cue(p, false);
         });

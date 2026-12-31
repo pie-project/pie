@@ -169,7 +169,8 @@ fn write<P>(
                 }
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
-                    t.assistant(&mut p, m, current, req.preserve_thinking);
+                    let last = at + 1 == messages.len();
+                    t.assistant(&mut p, m, current, last, req.preserve_thinking);
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.
@@ -313,7 +314,7 @@ mod tests {
     #[test]
     fn a_template_that_replays_no_loop_drops_its_reasoning() {
         let mut call = Message::text(Role::Assistant, "Look.");
-        call.reasoning = "hm".into();
+        call.reasoning = Some("hm".into());
         let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi"), call]);
         let written = |format, req: &ChatRequest| build(req, &of(format)).unwrap().tokens;
         let blocks = |tokens: &[u32]| tokens.iter().filter(|t| **t == 1003).count();
