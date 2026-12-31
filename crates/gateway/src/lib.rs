@@ -330,19 +330,76 @@ pub struct Gateway {
     pub listen_addr: SocketAddr,
     pub worker_addr: SocketAddr,
     pub state: GatewayState,
-    listener: TcpListener,
+    listener: Accepted,
     app: Router,
     worker_task: tokio::task::JoinHandle<()>,
     aux: AbortOnDrop,
 }
 
-fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
-    use axum::serve::ListenerExt;
-    listener.tap_io(|tcp| {
-        if let Err(error) = tcp.set_nodelay(true) {
-            tracing::warn!(%error, "TCP_NODELAY refused on a client connection");
+/// Client connections, accepted on a thread of their own: on a worker busy
+/// with a crowd's first requests the next accept waits, and the kernel resets
+/// what comes past its queue (128 on macOS). Dropped, it stops listening.
+struct Accepted {
+    streams: tokio::sync::mpsc::UnboundedReceiver<(std::net::TcpStream, SocketAddr)>,
+    at: SocketAddr,
+}
+
+impl Accepted {
+    fn of(listener: TcpListener) -> std::io::Result<Self> {
+        let at = listener.local_addr()?;
+        let listener = listener.into_std()?;
+        let own = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (send, streams) = tokio::sync::mpsc::unbounded_channel();
+        let accept = async move {
+            let mut listener = TcpListener::from_std(listener)?;
+            loop {
+                let (tcp, from) = tokio::select! {
+                    () = send.closed() => return Ok(()),
+                    // (axum's own: it waits out a want of open files)
+                    got = axum::serve::Listener::accept(&mut listener) => got,
+                };
+                if let Err(error) = tcp.set_nodelay(true) {
+                    tracing::warn!(%error, "TCP_NODELAY refused on a client connection");
+                }
+                match tcp.into_std() {
+                    Ok(tcp) => drop(send.send((tcp, from))),
+                    Err(error) => tracing::warn!(%error, "a client connection was lost"),
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("gateway-accept".into())
+            .spawn(move || {
+                let ended: std::io::Result<()> = own.block_on(accept);
+                if let Err(error) = ended {
+                    tracing::error!(%error, "the gateway accepts no more clients");
+                }
+            })?;
+        Ok(Self { streams, at })
+    }
+}
+
+impl axum::serve::Listener for Accepted {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Some((tcp, from)) = self.streams.recv().await else {
+                return std::future::pending().await;
+            };
+            match tokio::net::TcpStream::from_std(tcp) {
+                Ok(tcp) => return (tcp, from),
+                Err(error) => tracing::warn!(%error, "a client connection was lost"),
+            }
         }
-    })
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.at)
+    }
 }
 
 impl Gateway {
@@ -359,7 +416,7 @@ impl Gateway {
     pub async fn serve(self) -> Result<()> {
         let _aux = self.aux;
         let _worker_task = self.worker_task;
-        axum::serve(no_nagle(self.listener), self.app)
+        axum::serve(self.listener, self.app)
             .await
             .context("gateway client-facing serve")?;
         Ok(())
@@ -376,7 +433,7 @@ impl Gateway {
         let serve_shutdown = shutdown.clone();
         let serve_task = tokio::spawn(async move {
             let graceful = async move { serve_shutdown.notified().await };
-            if let Err(e) = axum::serve(no_nagle(listener), app)
+            if let Err(e) = axum::serve(listener, app)
                 .with_graceful_shutdown(graceful)
                 .await
             {
@@ -570,7 +627,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         listen_addr,
         worker_addr,
         state,
-        listener,
+        listener: Accepted::of(listener).context("accept clients")?,
         app,
         worker_task: worker_server.task,
         aux,
@@ -595,4 +652,39 @@ pub async fn run_with<C: GatewayControl>(config: Config, control: C) -> Result<G
 enum Placed {
     List(Vec<WorkerId>),
     Located(WorkerId),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crowd past the kernel's queue is taken in while the one worker is
+    /// busy, and the port closes with the gateway's listener.
+    #[test]
+    fn a_crowd_is_accepted_while_the_workers_are_busy() {
+        let workers = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut accepted = workers
+            .block_on(async { Accepted::of(TcpListener::bind("127.0.0.1:0").await.unwrap()) })
+            .unwrap();
+        let at = accepted.at;
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        workers.spawn(async move { busy.recv() });
+        let crowd: Vec<_> = (0..400)
+            .map(|_| std::net::TcpStream::connect(at).expect("accepted"))
+            .collect();
+        free.send(()).unwrap();
+        workers.block_on(async {
+            for _ in &crowd {
+                axum::serve::Listener::accept(&mut accepted).await;
+            }
+        });
+        drop(accepted);
+        while std::net::TcpStream::connect(at).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
