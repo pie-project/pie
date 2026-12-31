@@ -835,17 +835,29 @@ def _own(reads, name, value):
     reads.push(tensor(name + ".bf16", value, BF16, internal = True))
     return out(name + ".bf16")
 
-def affine_values(reads, name):
-    """The matrix `name` as its values: as stored, or, stored in MLX's affine
-    codes, decoded to bf16."""
+# MLX's affine codes a dtype names, by their bits and the columns a scale
+# covers.
+MLX_AFFINE = {
+    (8, 64): dtype.u8g64,
+    (4, 64): dtype.u4g64,
+    (4, 32): dtype.u4g32,
+    (2, 32): dtype.u2g32,
+    (2, 64): dtype.u2g64,
+    (2, 128): dtype.u2g128,
+}
+
+def affine_values(reads, w, name):
+    """The matrix `name` as its values, as wide as `w`: as stored, or, stored
+    in MLX's affine codes, decoded to bf16."""
     stem = name[:-len(".weight")]
     if stored(name) != U32 or not has(scales_name(stem)):
         return src(name)
     words, groups = shape(name)[-1], shape(scales_name(stem))[-1]
-    held = {8: dtype.u4g64, 16: dtype.u8g64}.get(words // groups)
-    if held == None or words % groups != 0:
-        fail("`{}` packs {} words and {} scales a row, no MLX codes of 4 or 8 bits in groups of 64".format(name, words, groups))
-    dims = [shape(name)[0], 64 * groups]
+    columns = w.shape[-1]
+    held = MLX_AFFINE.get((32 * words / columns, columns / groups))
+    if held == None:
+        fail("`{}` packs {} words and {} scales a row over {} columns, MLX affine codes no read here takes".format(name, words, groups, columns))
+    dims = [shape(name)[0], columns]
     reads.extend([
         tensor(name + ".codes", src(name).transmute(dims, encoding(held)), encoding(held), internal = True),
         tensor(name + ".gains", src(scales_name(stem)), BF16, internal = True),
@@ -912,16 +924,8 @@ def _mlx(w, name, scales, biases):
     if columns <= 0 or groups <= 0 or (32 * words) % columns != 0 or columns % groups != 0:
         fail("`{}` packs {} words and {} scales a row over {} columns, which is no MLX affine width and grouping".format(name, words, groups, columns))
     bits, group = 32 * words // columns, columns // groups
-    named = {
-        (8, 64): dtype.u8g64,
-        (4, 64): dtype.u4g64,
-        (4, 32): dtype.u4g32,
-        (2, 32): dtype.u2g32,
-        (2, 64): dtype.u2g64,
-        (2, 128): dtype.u2g128,
-    }
-    if (bits, group) in named:
-        held = named[(bits, group)]
+    if (bits, group) in MLX_AFFINE:
+        held = MLX_AFFINE[(bits, group)]
     elif bits in [3, 5, 6] and group == 64:
         # Its codes as they are, each in more bits.
         held = dtype.u4g64 if bits < 4 else dtype.u8g64

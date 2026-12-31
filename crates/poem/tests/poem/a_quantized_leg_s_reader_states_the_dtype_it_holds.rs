@@ -295,7 +295,8 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
 
 /// A layer's table read out of the one that holds every layer's is told as its
 /// whole row is packed: no width is guessed of the scales a row has. Codes no
-/// dtype names (eight bits, a scale to 32) are told decoded.
+/// dtype names (eight bits, a scale to 32) are told decoded, and an importer
+/// that decodes a leg itself refuses them.
 #[test]
 fn columns_of_packed_codes_are_told_by_the_width_of_their_row() {
     const ROW: u64 = 2048;
@@ -336,5 +337,45 @@ fn columns_of_packed_codes_are_told_by_the_width_of_their_row() {
         let stored = stored.unwrap_or_else(|e| panic!("{bits} bits by {group}: {e:#}"));
         let told = (stored.get("ple.per_layer.0.table")).map_or(Dtype::Bf16, |p| p.dtype);
         assert_eq!(told, want, "{bits} bits by {group}");
+    }
+
+    let entry = r#"
+load("./lib/codec.poem", "affine_values", "land", "read_from")
+
+def forward(s, inputs):
+    output("logits", s.w(s.embed(inputs.tokens())))
+
+def read(b, s):
+    b.read(s.embed, "embed.weight")
+    read_from(b, [(s.w, "w.weight")], lambda: land(b, s.w, affine_values(b, s.w, "w.weight")), held = dtype.bf16)
+
+def checkpoints(b, s):
+    return [checkpoint("mlx", recognizes = lambda ckpt: has("w.weight"), extra = read)]
+
+def model():
+    return program(struct(embed = embed(8, 512, dtype.bf16), w = linear(512, 8)), forward, checkpoints = checkpoints)
+"#;
+    let files = Source::files([("m.poem", entry), ("lib/codec.poem", CODEC)]).unwrap();
+    let program = Program::open(&files, "m.poem").unwrap_or_else(|e| panic!("{e:#}"));
+    for (bits, group, reads) in [
+        (4, 64, true),
+        (8, 64, true),
+        (8, 32, false),
+        (4, 128, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let codes = [
+            ("w.weight", &[8, 512 * bits / 32][..], U32),
+            ("w.scales", &[8, 512 / group], BF16),
+            ("w.biases", &[8, 512 / group], BF16),
+        ];
+        let src = release(dir.path(), 512, &codes);
+        let read = program.import(&src, poem::Platform::Metal, &poem::star::Knobs::default());
+        assert_eq!(
+            read.is_ok(),
+            reads,
+            "{bits} bits by {group}: {:?}",
+            read.err()
+        );
     }
 }
