@@ -51,11 +51,14 @@ const char *pie_version(void);
    `*out`. `config` is JSON or TOML with any of these keys, or NULL for the
    defaults:
 
-     {"budget_device": "2GiB", "max_context": 4096, "yield": null,
+     {"budget_device": "2GiB", "max_context": null, "yield": null,
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
       "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false,
       "measure": true, "cache_dir": null, "share_dir": null, "arch": null,
       "args": null, "routes": null}
+
+   `max_context` null serves sequences of 4096 tokens at most, or the model's
+   own context where that is shorter.
 
    `arch` names the architecture that serves the artifact ("qwen35.poem", one
    of `<share_dir>/models`, or a path to one) and `args`, an object, its

@@ -981,6 +981,10 @@ pub struct EngineConfig {
     /// not fit.
     #[serde(default)]
     pub max_context: Option<u32>,
+    /// The longest an app that states no `max_context` is served, or the
+    /// model's own where that is shorter ([`crate::embed::Settings`]).
+    #[serde(skip)]
+    pub context_at_most: Option<u32>,
     /// The most patches of pictures one fire reads, so of one picture: a
     /// larger picture is scaled down to it. Omit for 4096 at most (about
     /// one megapixel at 16-pixel patches), or more where the model's
@@ -1206,6 +1210,12 @@ const fn default_ep_size() -> u32 {
 }
 
 impl EngineConfig {
+    /// The context a load of the served program states.
+    pub(crate) fn context(&self) -> Option<u32> {
+        let own = || crate::backend::declared_context().unwrap_or(u32::MAX);
+        (self.max_context).or_else(|| self.context_at_most.map(|most| most.min(own())))
+    }
+
     /// The named engine's own keys as its options struct.
     ///
     /// # Errors

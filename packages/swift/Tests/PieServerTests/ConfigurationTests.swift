@@ -7,7 +7,7 @@ struct ConfigurationTests {
         let configuration = PieServer.Configuration()
         let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as? [String: Any]
         #expect(Set(object?.keys ?? [:].keys) == [
-            "max_context", "sandbox_memory_mb", "max_concurrent_processes",
+            "sandbox_memory_mb", "max_concurrent_processes",
         ])
     }
 

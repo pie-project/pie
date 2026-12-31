@@ -324,7 +324,7 @@ fn default_disk_kv_dir(
         reason = "with no engine and no remote stages nothing loads a model"
     )
 )]
-fn declared_context() -> Option<u32> {
+pub(crate) fn declared_context() -> Option<u32> {
     let served = runtime::catalog::served_program()?;
     u32::try_from(poem::meta::context(&served.meta())?).ok()
 }
