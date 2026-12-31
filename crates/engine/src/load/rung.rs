@@ -823,8 +823,13 @@ pub fn default_rung(asked: u32, facts: &Facts) -> Option<u32> {
 /// in one fire (`Facts::picture_rows`), the narrowest feasible rung that
 /// holds the still: refused, naming the still's rows, where no rung does.
 pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
+    holding_still(rungs, holding_fire(rungs, top, facts), facts)
+}
+
+/// [`holding`] of the fire no guest cuts alone.
+fn holding_fire(rungs: &[RungFacts], top: u32, facts: &Facts) -> u32 {
     let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
-    let top = match facts.fire_rows.filter(|&rows| rows > top) {
+    match facts.fire_rows.filter(|&rows| rows > top) {
         Some(rows) => feasible()
             .map(|r| r.tokens)
             .filter(|&tokens| tokens >= rows)
@@ -862,7 +867,11 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
             })
             .map_or(top, |held| held.max(top)),
         None => top,
-    };
+    }
+}
+
+/// [`holding`] of the largest still alone.
+fn holding_still(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
     let Some(span) = facts.picture_rows.filter(|&span| span > top) else {
         return Ok(top);
     };
@@ -886,18 +895,22 @@ pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, Stri
 }
 
 /// [`holding`] of a chosen rung: `pick`, or the rung that holds the model's
-/// widest fire.
+/// widest fire. A still is one lane's, so the rung it takes adds no lanes to
+/// the ones held without it; its span is stated at its own.
 pub fn holding_top(rungs: &[RungFacts], pick: TopRung, facts: &Facts) -> Result<TopRung, String> {
-    let tokens = holding(rungs, pick.tokens, facts)?;
-    Ok(rungs
-        .iter()
-        .find(|r| r.tokens == tokens && tokens != pick.tokens)
-        .map_or(pick, |r| TopRung {
-            tokens,
-            lanes: r.lanes,
-            span_bytes: r.span_bytes,
-            why: pick.why,
-        }))
+    let fire = holding_fire(rungs, pick.tokens, facts);
+    let tokens = holding_still(rungs, fire, facts)?;
+    let at = |tokens: u32| {
+        (rungs.iter())
+            .find(|r| r.tokens == tokens && tokens != pick.tokens)
+            .map_or((pick.lanes, pick.span_bytes), |r| (r.lanes, r.span_bytes))
+    };
+    Ok(TopRung {
+        tokens,
+        lanes: at(fire).0,
+        span_bytes: at(tokens).1,
+        why: pick.why,
+    })
 }
 
 /// The key a model is named by on a device's checks: its deployment (the
@@ -1121,6 +1134,31 @@ mod tests {
         rungs[1].infeasible = Some("no room");
         rungs[2].infeasible = Some("no room");
         assert!(holding(&rungs, 256, &still(Some(273))).is_err_and(|why| why.contains("273")));
+    }
+
+    #[test]
+    fn a_still_takes_a_wider_rung_and_none_of_its_lanes() {
+        let rungs = [rung(128, 1), rung(512, 2), rung(1024, 4)];
+        let pick = TopRung {
+            tokens: 128,
+            lanes: 128,
+            span_bytes: MIB,
+            why: TopWhy::OnlyFeasible,
+        };
+        let held = |fire_rows, picture_rows| {
+            let facts = Facts {
+                fire_rows,
+                picture_rows,
+                ..Facts::default()
+            };
+            let held = holding_top(&rungs, pick, &facts).unwrap();
+            (held.tokens, held.lanes)
+        };
+        assert_eq!(held(None, None), (128, 128));
+        assert_eq!(held(None, Some(273)), (512, 128));
+        // A fire no guest cuts may be of many lanes: its rung's are kept.
+        assert_eq!(held(Some(300), None), (512, 256));
+        assert_eq!(held(Some(300), Some(600)), (1024, 256));
     }
 
     #[test]
