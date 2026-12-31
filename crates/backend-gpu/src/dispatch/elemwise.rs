@@ -940,6 +940,12 @@ impl<B: GpuApi> Run<'_, B> {
                     self.ctx, x, head_dim, m.eps, y, window,
                 )
             }
+            // (a row is one head as wide as itself)
+            (NormWeight::None, NormAxis::Row) => {
+                crate::kernels_slang::elemwise::norm::rmsnorm_no_scale(
+                    self.ctx, x, x.width, m.eps, y, window,
+                )
+            }
             (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
                 crate::kernels_slang::elemwise::norm::rmsnorm_grouped_plus_one(
                     self.ctx,
