@@ -22,11 +22,11 @@
     "derive-wit": "node scripts/derive-js-wit.mjs"
   },
   "devDependencies": {
-    "@bytecodealliance/componentize-js": "^0.24.0",
+    "@bytecodealliance/componentize-js": "^0.25.1",
     "@bytecodealliance/jco": "^1.42.0",
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "files": [
