@@ -844,12 +844,14 @@ SIZES["next_80b_a3b_thinking"] = SIZES["next_80b_a3b"]
 # Qwen3 Coder Next (`Qwen/Qwen3-Coder-Next`): their dimensions, its rope turning
 # at half their theta; its release ships no draft head.
 SIZES["coder_next"] = amended(SIZES["next_80b_a3b"], family = "Qwen3-Coder-Next", theta = 5000000.0, drafters = [])
-# Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
+# Ornith 1.5: Qwen 3.5's configurations, releases of its own.
+SIZES["ornith1p5_9b"] = amended(SIZES["d9b"], family = "Ornith 1.5")
+SIZES["ornith1p5_35b_a3b"] = amended(SIZES["a3b"], family = "Ornith 1.5")
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "coder_next": "qwen3_coder_next", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
+FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "coder_next": "qwen3_coder_next", "next_80b_a3b": "qwen3_instruct", "next_80b_a3b_thinking": "qwen3_thinking", "ornith1p5_9b": "ornith15", "ornith1p5_35b_a3b": "ornith15", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
 
 # What each release samples by where a request says nothing
 # (`generation_config.json`), of the sizes whose release says.
@@ -869,11 +871,14 @@ SAMPLING = {
     "coder_next": {"temperature": 1.0, "top_p": 0.95, "top_k": 40},
     "next_80b_a3b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
     "next_80b_a3b_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    # (the 9B's card: its release has no `generation_config.json`)
+    "ornith1p5_9b": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "ornith1p5_35b_a3b": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
     "ornith1p5_397b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
 }
 
 # The longest context each size's release serves (its `config.json`).
-CONTEXT = {"3p8_max": 262144, "122b_a10b": 262144, "397b_a17b": 262144, "3p6_27b": 262144, "3p6_35b_a3b": 262144, "3p8_27b": 262144, "a3b": 262144, "coder_next": 262144, "d0p8b": 262144, "d2b": 262144, "d4b": 262144, "d9b": 262144, "next_80b_a3b": 262144, "next_80b_a3b_thinking": 262144, "ornith1p5_397b": 262144}
+CONTEXT = {"3p8_max": 262144, "122b_a10b": 262144, "397b_a17b": 262144, "3p6_27b": 262144, "3p6_35b_a3b": 262144, "3p8_27b": 262144, "a3b": 262144, "coder_next": 262144, "d0p8b": 262144, "d2b": 262144, "d4b": 262144, "d9b": 262144, "next_80b_a3b": 262144, "next_80b_a3b_thinking": 262144, "ornith1p5_9b": 262144, "ornith1p5_35b_a3b": 262144, "ornith1p5_397b": 262144}
 
 def over_text_alone(c, drafter):
     """Whether the drafter `drafter` names drafts over text alone, in a model

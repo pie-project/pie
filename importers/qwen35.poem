@@ -10,6 +10,8 @@
 #   3p8_27b         Qwen/Qwen3.8-27B@37561816
 #   next_80b_a3b    Qwen/Qwen3-Next-80B-A3B-Instruct@9c7f2fbe
 #   coder_next      Qwen/Qwen3-Coder-Next@a7fbcb5c
+#   ornith1p5_9b    ornith-ai/Ornith-1.5-9B@489cb979
+#   ornith1p5_35b_a3b ornith-ai/Ornith-1.5-35B-A3B@10fbf86f
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
@@ -449,6 +451,9 @@ def recurs(trunk):
     its q, k and v fused apart from its z: many families hold the table."""
     return has(trunk + "layers.0.linear_attn.norm.weight") and not has(NEXT_QKVZ)
 
+# How Ornith 1.5's template opens a past turn, right after its reasoning.
+ORNITH_TURN = "reasoning_content|trim %}\n        {{- '<|im_start|>'"
+
 # What the family's GGUF releases state they are: Qwen 3.5's to 3.8's dense
 # and routed sizes, and Qwen3-Next.
 GGUF_ARCHITECTURES = ["qwen35", "qwen35moe", "qwen3next"]
@@ -464,8 +469,9 @@ def checkpoints(b, s, c):
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
         "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
         "qwen38": wording(has = ["reasoning_effort"]),
-        # Ornith's shows every past turn's reasoning.
-        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+        # Ornith's shows every past turn's reasoning, by a line no template of
+        # Qwen's has: one that merely lacks Qwen's is a changed copy's.
+        "ornith15": wording(has = [ORNITH_TURN], lacks = ["loop.index0 > ns.last_query_index"]),
     })))
     return [
         checkpoint(
