@@ -926,7 +926,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
 
     /// `ids` whole and the one row their windows' rows start at, with the
     /// first's count, or each cut, from row 0, where their first rows part.
-    fn stepped_together<const N: usize>(
+    pub(crate) fn stepped_together<const N: usize>(
         &self,
         ids: [ValueId; N],
     ) -> ([Tensor; N], crate::kernels_slang::ssm::RowSpan) {

@@ -167,11 +167,12 @@ impl<B: GpuApi> Run<'_, B> {
                 concat: false,
                 ..
             } => match self.banked(*table) {
+                // (ids a token routes land a row each, so `y` counts more rows)
                 // A table past one binding lands a run of its rows at a time.
                 _ if !self.row_pieces(*table).is_empty() => {
                     use crate::kernels_slang::gather::embed;
                     for &(first, piece) in self.row_pieces(*table) {
-                        let ([y, ids], window) = self.windowed([*y, *ids]);
+                        let ([y, ids], window) = self.stepped_together([*y, *ids]);
                         match piece {
                             WeightRow::Planes(bank) => embed::embed_banked_rows(
                                 self.ctx,
@@ -209,7 +210,7 @@ impl<B: GpuApi> Run<'_, B> {
                     )? {
                         return Ok(());
                     }
-                    let ([y, ids], window) = self.windowed([*y, *ids]);
+                    let ([y, ids], window) = self.stepped_together([*y, *ids]);
                     crate::kernels_slang::gather::embed::embed_banked(
                         self.ctx, ids, bank, *vocab, y, window,
                     )
@@ -246,7 +247,7 @@ impl<B: GpuApi> Run<'_, B> {
                     )? {
                         return Ok(());
                     }
-                    let ([y, ids], window) = self.windowed([*y, *ids]);
+                    let ([y, ids], window) = self.stepped_together([*y, *ids]);
                     crate::kernels_slang::gather::embed::embed(
                         self.ctx,
                         ids,
