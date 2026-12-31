@@ -8,10 +8,12 @@ gemm.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
 moe.path = [{ when = "coopmat", use = "coopmat" }, { use = "tiled" }]
 attn.dense.path = [{ when = "coopmat_bf16", use = "coopmat" }, { use = "tiled" }]
 qmm = [
-  { when = "coopmat and rows >= 12", use = "coopmat" },
-  { when = "rows >= 12", use = "tiled", crossover_tg = 160 },
+  { when = "coopmat and rows >= 16", use = "coopmat" },
+  { when = "rows >= 16", use = "tiled", crossover_tg = 160 },
   { when = "subgroup >= 32", use = "one_row", lanes = 32, rows = 1 },
-  { use = "qmv", vecs = 4 },
+  { when = "rows <= 2", use = "qmv", vecs = 2 },
+  { when = "rows <= 4", use = "qmv", vecs = 4 },
+  { use = "qmv", vecs = 8 },
 ]
 sdpa.decode.split = [
   { when = "cores > 0", use = "per_core", per = 1 },

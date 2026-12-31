@@ -5,11 +5,19 @@ device = "NVIDIA RTX PRO 4500 Blackwell"
 assumes = { coopmat = true }
 
 [provenance]
-measured = ["kernel.gemm.path"]
+measured = ["kernel.qmm"]
 
 [kernel]
-# `pie tune --quick` over Qwen3-0.6B's and Qwen3-8B's bf16 projections: below
-# 96 rows the 64-row cooperative-matrix tile launches one row of workgroups
-# and runs 1.2-1.8x the 32x32 tiled kernel's time; from 96 it runs 0.5-0.95x.
-# The fitted path runs at 1.011x the per-point best, coopmat everywhere 1.164x.
-gemm.path = [{ when = "rows < 96", use = "tiled" }, "coopmat"]
+# `pie-tune --quick` over 2-, 4- and 8-bit banks, and chats served of a 4-bit
+# 0.6B and 9B: the 64-row cooperative-matrix tile takes one time from 1 row to
+# 64, which the vector kernel passes at 16 rows, and at 8 over wide banks of 4
+# bits and fewer.
+qmm = [
+  { when = "coopmat and rows >= 8 and fill >= 5 and bits <= 4", use = "coopmat" },
+  { when = "coopmat and rows >= 16", use = "coopmat" },
+  { when = "rows >= 16", use = "tiled", crossover_tg = 160 },
+  { when = "subgroup >= 32", use = "one_row", lanes = 32, rows = 1 },
+  { when = "rows <= 2", use = "qmv", vecs = 2 },
+  { when = "rows <= 4", use = "qmv", vecs = 4 },
+  { use = "qmv", vecs = 8 },
+]
