@@ -364,14 +364,18 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        let kv_pages = vec![first(layout.list); context.div_ceil(page_size) as usize];
+        // A lane's page list reaches the rows it holds and those a fire
+        // brings, not the context: each fire of the walk writes it anew.
+        let held = 1u32;
+        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(held));
+        let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
         let windows: Vec<Vec<u32>> = layout
             .window_lists()
             .map(|window| {
                 vec![
                     window.slots.per_chunk * past_tables;
-                    context.div_ceil(window.tokens.max(1)) as usize
+                    reach.div_ceil(window.tokens.max(1)) as usize
                 ]
             })
             .collect();
@@ -379,12 +383,11 @@ impl Shell {
             let per = layout.rs_tokens.max(1);
             let rs_ref = first(layout.rs);
             let pages = |tokens: u32| vec![rs_ref; tokens.div_ceil(per).max(1) as usize];
-            let held = 1u32;
             vec![
                 (engine::fire::RsVerb::Fold, 0),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(0),
@@ -394,7 +397,7 @@ impl Shell {
                 ),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(held),
