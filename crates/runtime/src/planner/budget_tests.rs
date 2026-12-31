@@ -10,6 +10,7 @@
 //!
 //! [`SlotPool::headroom`]: crate::store::slots::SlotPool::headroom
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -2335,4 +2336,218 @@ async fn a_chat_put_out_comes_back_beside_a_long_answer_once() {
         let fits = (pair.planner).with_inner(|inner| inner.procs[&pair.out.0].fits_beside);
         assert!(!fits, "{room} chunks, a record of {record:?}");
     }
+}
+
+/// Another program holds the memory of the pool's last chunk, and the card
+/// refuses it under the flush that places twelve fresh prompts, granted before
+/// that was known: one of them gives way, and the rest fit. Asked room for
+/// though it was away, that one's pages kept every flush refused, and chat
+/// after chat gave way. Back, it finds its pages placed anew.
+#[tokio::test(flavor = "current_thread")]
+async fn one_gives_way_where_the_card_refuses_what_was_granted() {
+    use crate::planner::proc::Residency;
+    use crate::store::kv::working_set::KvWorkingSet;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut lane = crate::scheduler::worker::test_lane::TestLane::install(0);
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    tracker.on_capacity(stated(24));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    crate::rt::test_clock::start();
+    let none = HashSet::new();
+    let (mut shard, card) = crate::store::vm::tests::open_card((24 * LIST) as usize);
+    let (old, _residency) = kv_holder(&planner, model, u64::from(12 * LIST));
+    tracker.flush_pending_ops(&mut shard, &none).unwrap();
+    // Twelve prompts of a chunk, each with a step submitted.
+    let fresh: Vec<_> = (0..12)
+        .map(|_| {
+            let set = KvWorkingSet::new(model, 0, kv_set(model, 0, u64::from(LIST)), PAGE_TOKENS);
+            let (pid, residency) = process(&planner);
+            (residency.lock().unwrap().kv_working_sets)
+                .insert((model, 0, set.id), set.suspend_handle());
+            (pid, set, residency)
+        })
+        .collect();
+    let mut held = std::collections::HashMap::new();
+    let olds = planner.fire_held_for_room(old);
+    card.lock().unwrap().room = (23 * LIST) as usize;
+    lane.shard = Some((Arc::clone(&tracker), shard));
+
+    let away = || -> Vec<ProcessId> {
+        planner.with_inner(|inner| {
+            let out = |pid: &ProcessId| inner.procs[pid].state != Residency::Resident;
+            fresh.iter().map(|chat| chat.0).filter(out).collect()
+        })
+    };
+    let mut placed = false;
+    for _ in 0..60 {
+        lane.take();
+        for (pid, answer) in std::mem::take(&mut lane.give_backs) {
+            let _ = answer.send(usize::from(held.remove(&pid).is_some()));
+        }
+        let (_, shard) = lane.shard.as_mut().unwrap();
+        placed = tracker.flush_pending_ops(shard, &none).is_ok();
+        if placed {
+            break;
+        }
+        // The refusal states what the pool then has.
+        tracker.on_capacity(::engine::CapacityUpdate {
+            refused_at: Some(23),
+            ..stated(23)
+        });
+        for (pid, set, _) in &fresh {
+            if !away().contains(pid)
+                && !held.contains_key(pid)
+                && let Ok(lease) = set.fire_lease()
+            {
+                held.insert(*pid, (planner.fire_held_for_room(*pid), lease));
+            }
+        }
+        crate::rt::test_clock::advance(std::time::Duration::from_millis(50));
+        planner.tick();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let gave_way = away().len();
+
+    // The older chat ends: the one put out comes back, its pages with it.
+    held.clear();
+    drop(olds);
+    planner.unregister(old);
+    tracker.on_capacity(stated(36));
+    card.lock().unwrap().room = (36 * LIST) as usize;
+    planner.pages_freed();
+    for _ in 0..20 {
+        lane.take();
+        planner.tick();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    crate::rt::test_clock::stop();
+    let still = away().len();
+    let out = get(model, 0).kv.lock().pages_out() as usize;
+    let on_card = card.lock().unwrap().held.len();
+    for (_, set, _) in &fresh {
+        set.release();
+    }
+    assert!(placed, "{gave_way} gave way, and no step went");
+    assert_eq!(gave_way, 1, "one chunk was short");
+    assert_eq!((still, on_card), (0, out));
+}
+
+/// Sets that grow, fork, are put out, brought back and let go in any order,
+/// over a card whose room moves, flushes refused in the middle of a batch
+/// among them. Whenever what is out fits the card, a flush goes; the card then
+/// holds just what is out, every page of a running set among it, and no page
+/// once written is ever let go under a set that maps it.
+#[test]
+fn what_is_out_and_what_the_card_holds_agree_in_any_order() {
+    use crate::store::kv::page_table::{KvPageBacking, WorkingSetId};
+    let (mut refused, mut anew, mut failed) = (0, 0, 0);
+    for seed in 0..300 {
+        let mut rng = Rng(seed * 7919 + 1);
+        let tracker = Arc::new(VmTracker::new(64));
+        let model = budgeted_model(&tracker, None);
+        tracker.on_capacity(stated(24));
+        let (mut shard, card) = crate::store::vm::tests::open_card(40);
+        let stores = get(model, 0);
+        let kv = &mut *stores.kv.lock();
+        let mut sets: Vec<(WorkingSetId, bool)> = Vec::new();
+        let mut written: HashSet<u32> = HashSet::new();
+        for step in 0..120 {
+            let at = format!("seed {seed}, step {step}");
+            let pick = rng.next(sets.len().max(1) as u64) as usize;
+            let mut went = false;
+            match (rng.next(9), sets.get(pick).copied()) {
+                (0 | 1, _) if kv.available_pages() > 8 => {
+                    sets.push((kv_set_in(kv, 1 + rng.next(6)), false));
+                }
+                (2, Some((ws, false))) if kv.available_pages() > 8 => {
+                    kv_grown(kv, ws, 1 + rng.next(2));
+                }
+                (3, Some((ws, false))) => sets.push((kv.fork(ws).unwrap(), false)),
+                (4, Some((ws, false))) => {
+                    kv.vm_suspend(&HashSet::from([ws]));
+                    sets[pick].1 = true;
+                }
+                (5, Some((ws, true))) => {
+                    let of = HashSet::from([ws]);
+                    let away = kv.swapped_page_count(&of).unwrap();
+                    let Some(mut granted) = kv.reserve_device_pages(away) else {
+                        continue;
+                    };
+                    let (txn, pins) = kv.vm_prepare_restore(&of, &mut granted).unwrap();
+                    let names = |id: &u32| tracker.is_unplaced(::engine::wire::PageKind::Kv, *id);
+                    anew += (pins.iter())
+                        .filter(|op| match op {
+                            ::engine::wire::ShardMutation::PinPages { pages, .. } => {
+                                pages.iter().any(names)
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    match tracker.apply_vm_pins(&mut shard, pins) {
+                        Ok(()) => {
+                            kv.vm_commit_restore(txn);
+                            sets[pick].1 = false;
+                            went = true;
+                        }
+                        Err(::engine::Error::Exhausted { .. }) => {
+                            failed += 1;
+                            kv.vm_abort_restore(txn);
+                        }
+                        Err(error) => panic!("{at}: {error}"),
+                    }
+                }
+                (6, Some((ws, _))) => {
+                    kv.release_working_set(ws, kv.retired_through());
+                    sets.remove(pick);
+                }
+                (7, _) => card.lock().unwrap().room = 10 + rng.next(50) as usize,
+                _ => match tracker.flush_pending_ops(&mut shard, &HashSet::new()) {
+                    Ok(_) => went = true,
+                    Err(_) => {
+                        refused += 1;
+                        let room = card.lock().unwrap().room;
+                        assert!(kv.pages_out() as usize > room, "{at}: refused, and it fits");
+                    }
+                },
+            }
+            let mut mapped = HashSet::new();
+            let mut running = HashSet::new();
+            for &(ws, away) in &sets {
+                let (pin, set) = kv.export(ws).unwrap();
+                for page in &set.pages {
+                    let KvPageBacking::Resident(id) = page.backing else {
+                        panic!("{at}: not a device page");
+                    };
+                    mapped.insert(id.0);
+                    if !away {
+                        running.insert(id.0);
+                    }
+                }
+                kv.release_reader(pin);
+            }
+            written.retain(|id| mapped.contains(id));
+            let card = card.lock().unwrap();
+            let held: HashSet<u32> = card.held.iter().map(|&(_, id)| id).collect();
+            let below: HashSet<u32> = card.below.iter().map(|&(_, id)| id).collect();
+            if went {
+                assert_eq!(held.len(), kv.pages_out() as usize, "{at}");
+                assert!(running.is_subset(&held), "{at}: a running set's page");
+                written.extend(&running);
+            }
+            for id in &written {
+                assert!(held.contains(id) || below.contains(id), "{at}: {id} lost");
+            }
+        }
+    }
+    assert!(
+        refused > 100 && anew > 100 && failed > 50,
+        "{refused} flushes refused, {anew} returns allocate, {failed} returns fail"
+    );
 }
