@@ -736,6 +736,7 @@ impl Deployment {
                 mrope: image.mrope,
                 row_end: image.row_end,
                 end: image.end,
+                most: image.most,
             }),
         )
     }
