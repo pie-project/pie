@@ -85,14 +85,18 @@ impl ToolSyntax {
 }
 
 /// Where the ChatML releases differ, as a route's `args` state
-/// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// think_default, default_system, default_tools_system, trims, later_systems }`.
+/// it: `{ format, preserve_thinking, tools, python_calls, reasoning_effort,
+/// think_cue, thinks, think_default, default_system, default_tools_system,
+/// trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
     /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
     pub preserve_thinking: bool,
     pub tools: ToolSyntax,
+    /// A past [`ToolSyntax::Xml`] call's booleans and nulls are Python's, as
+    /// Qwen 3.5's template writes them; otherwise JSON's.
+    pub python_calls: bool,
     /// A thinking request's system turn opens with its reasoning-effort
     /// instruction, and an empty system message writes no turn (Qwen3.8).
     pub reasoning_effort: bool,
@@ -220,6 +224,7 @@ fn qwen35() -> Variant {
     Variant {
         preserve_thinking: false,
         tools: ToolSyntax::Xml,
+        python_calls: false,
         reasoning_effort: false,
         think_cue: true,
         think_default: true,
@@ -276,6 +281,7 @@ impl Variant {
         args.flag("think_cue", &mut variant.think_cue)?;
         args.flag("think_default", &mut variant.think_default)?;
         args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
+        args.flag("python_calls", &mut variant.python_calls)?;
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;
         args.flag("later_systems", &mut variant.later_systems)?;
@@ -697,6 +703,9 @@ impl Template {
                 p.control("\", \"arguments\": ");
                 p.data(&retojson(arguments)).control("}");
             }
+            ToolSyntax::Xml if self.variant.python_calls => {
+                xml_call(p, name, arguments, coder_value);
+            }
             ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call(p, name, arguments, tojson),
             ToolSyntax::Coder => xml_call(p, name, arguments, coder_value),
             ToolSyntax::CoderJson => xml_call(p, name, arguments, coder_json),
@@ -1048,6 +1057,24 @@ mod tests {
             text(|p| xml_call(p, "f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value)),
             "<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>"
         );
+    }
+
+    /// As Qwen 3.5's template and Qwen 3.6's write one: text is as it came
+    /// in either, and what a list or a table holds is JSON.
+    #[test]
+    fn a_past_call_s_values_are_spelled_as_the_args_state() {
+        for (python, spelled) in [(true, ["True", "None"]), (false, ["true", "null"])] {
+            let args = serde_json::json!({"python_calls": python});
+            let t = stated(find(marked::ADDED).unwrap(), args).unwrap();
+            let arguments = r#"{"a":true,"b":null,"c":"true","d":[false,null]}"#;
+            let [a, b] = spelled;
+            assert_eq!(
+                text(|p| t.call(p, "f", arguments)),
+                format!(
+                    "<tool_call>\n<function=f>\n<parameter=a>\n{a}\n</parameter>\n<parameter=b>\n{b}\n</parameter>\n<parameter=c>\ntrue\n</parameter>\n<parameter=d>\n[false, null]\n</parameter>\n</function>\n</tool_call>"
+                )
+            );
+        }
     }
 
     /// What Qwen3-Coder-Next's own template renders of a tool, two calls and

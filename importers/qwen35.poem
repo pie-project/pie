@@ -13,7 +13,7 @@
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
-load("./lib/chat.poem", "QWEN3", "templated")
+load("./lib/chat.poem", "QWEN3", "template_holds", "templated")
 load("./lib/codec.poem", "at_path", "flattened", "held", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
 load("./lib/gguf.poem", "v_head_order")
 load("./lib/rope.poem", "computes")
@@ -512,5 +512,9 @@ def precisions(target, _c):
         "layers.*.mlp.shared_gate": scores,
     }
 
-# The file that answers for it.
-serves = "chatml.wasm"
+def serves(_c):
+    """The file that answers for its release, told where the release's chat
+    template writes a past call's booleans and nulls as Python does: Qwen
+    3.5's do and 3.6's do not, and a copy of either may do the other."""
+    python = template_holds("args_value is mapping or")
+    return ("chatml.wasm", {"python_calls": True} if python else {})
