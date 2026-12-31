@@ -1686,6 +1686,51 @@ def kernel_rows(name, want, channels = 3):
     last = len(held) - 1
     return src(name).permute(held, [0, last] + list(range(1, last)), stored(name)).transmute(want, stored(name))
 
+def conv_rows(e, name, want):
+    """`e`, the convolution stored as `name` or rows of it, as `want`, a row
+    an output's kernel. Its channels are stored second; one that holds them
+    last is refused, and with it its release: a kernel of 3 x 3 over three
+    channels looks the same either way."""
+    held = shape(name, assumed = want)
+    if len(held) in [4, 5] and held[-1] != held[-2]:
+        fail("`{}` is stored {}: a convolution's channels are read second, before its taps".format(name, held))
+    return e.transmute(want, stored(name))
+
+def read_conv(b, cv, stem, rows = None):
+    """The convolution `cv` of a picture or a clip from `stem`, or its `rows`
+    in their order, its bias where it has one beside."""
+    name = stem + ".weight"
+    if rows == None:
+        _read_kernel(b, cv.w, name, conv_rows(src(name), name, cv.w.shape))
+        if cv.bias != None:
+            b.read(cv.bias, stem + ".bias")
+        return
+    b.read_over(cv.w, name, lambda e: conv_rows(e.gather(0, rows), name, cv.w.shape))
+    b.read_over(cv.bias, stem + ".bias", lambda e: e.gather(0, rows))
+
+def read_conv_head(b, cv, stem, held):
+    """`cv` from the first of the `held` rows of the convolution at `stem`."""
+    name, rows = stem + ".weight", cv.w.shape[0]
+    whole = [held] + list(cv.w.shape[1:])
+    _read_kernel(b, cv.w, name, conv_rows(src(name), name, whole).slice(0, 0, rows))
+    b.read_over(cv.bias, stem + ".bias", lambda e: e.slice(0, 0, rows))
+
+def _read_kernel(b, w, name, e):
+    # `./staged.poem`'s handle notes the names itself.
+    if hasattr(b, "reads_weights"):
+        read_expr(b, w, name, lambda: e)
+    else:
+        b.read_expr(w, e, names = name)
+
+def read_deconv(b, w, bias, stem, c_in, c_out, factor):
+    """A transposed convolution of `factor` squared taps, `factor` apart, as
+    the product `w` to `c_out` channels of as many cells, and its `bias`."""
+    name, dims = stem + ".weight", [c_in, c_out, factor, factor]
+    if list(shape(name, assumed = dims)) != dims:
+        fail("`{}` is stored {} and read {}, in by out by its taps".format(name, shape(name), dims))
+    b.read_expr(w, src(name).permute(dims, [1, 2, 3, 0], stored(name)).transmute([c_out * factor * factor, c_in], stored(name)))
+    b.read(bias, stem + ".bias")
+
 def squeezed(name):
     """A depthwise convolution bank stored `[channels, 1, kernel]` or
     `[channels, kernel, 1]`, read as `[channels, kernel]`."""

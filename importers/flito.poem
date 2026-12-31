@@ -9,7 +9,7 @@
 # model's state.
 
 load("./dino2.poem", "read_hf")
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "read_conv", "read_wb")
 
 STATE = "state_dict."
 TOKENIZER = STATE + "pretrained_tokenizer."
@@ -22,11 +22,6 @@ FILES = {
     "4step_dmdinit": "flito_4step_dmdinit.ckpt",
     "teacher_fm": "flito_teacher_fm.ckpt",
 }
-
-def read_conv(b, cv, stem):
-    name = stem + ".weight"
-    b.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-    b.read(cv.bias, stem + ".bias")
 
 def read_self_attention(b, w, p):
     read_wb(b, w.qkv, p + "linear_qkv")

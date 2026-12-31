@@ -3,30 +3,13 @@
 # modulation its double-stream blocks share. Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
+load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
 
 def read_biased(reads, proj, stem):
     reads.read(proj.w, stem + ".weight")
     reads.read(proj.bias, stem + ".bias")
-
-def read_conv(reads, cv, stem):
-    name = stem + ".weight"
-    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    reads.read(cv.bias, stem + ".bias")
-
-def conv_head(reads, cv, stem, rows_stored):
-    kernel = stem + ".weight"
-    natural = list(cv.w.shape)
-    natural[0] = rows_stored
-    rows = cv.w.shape[0]
-    reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-    bias = stem + ".bias"
-    held = stored(bias)
-    want = encoding(cv.bias.dtype)
-    head = cv.bias.name + ".head"
-    reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-    reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
 
 def read_group_norm(reads, n, stem):
     reads.read(n.w, stem + ".weight")
@@ -73,7 +56,7 @@ def batch_norm(reads, v, mean, var):
 def read_vae(reads, v):
     batch_norm(reads, v, "vae.bn.running_mean", "vae.bn.running_var")
     read_conv(reads, v.post_quant_conv, "vae.post_quant_conv")
-    conv_head(reads, v.quant_conv, "vae.quant_conv", 64)
+    read_conv_head(reads, v.quant_conv, "vae.quant_conv", 64)
 
     at = lambda tail: "vae." + tail
     d = v.decoder

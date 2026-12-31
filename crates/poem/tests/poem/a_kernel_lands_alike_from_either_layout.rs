@@ -20,7 +20,10 @@ def model():
 fn kernels(reader: &str, last: bool) -> [Vec<f32>; 2] {
     let importer = format!(
         r#"
-load("./lib/codec.poem", "flattened", "kernel_rows")
+load("./lib/codec.poem", "conv_rows", "flattened", "kernel_rows")
+
+def second(name, want):
+    return conv_rows(src(name), name, want)
 
 def read(b, s):
     b.read(s.e, "e")
@@ -62,10 +65,17 @@ fn a_kernel_lands_alike_from_either_layout() {
     let rows = [24, 48].map(|n| (0..n).map(|i| i as f32).collect::<Vec<_>>());
     assert_eq!(kernels("kernel_rows", false), rows);
     assert_eq!(kernels("kernel_rows", true), rows);
+    assert_eq!(kernels("second", false), rows);
 }
 
 #[test]
 #[should_panic(expected = "its channels last")]
 fn a_kernel_with_its_channels_last_is_not_read_flat() {
     kernels("flattened", true);
+}
+
+#[test]
+#[should_panic(expected = "channels are read second")]
+fn a_convolution_with_its_channels_last_is_refused() {
+    kernels("second", true);
 }

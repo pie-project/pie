@@ -5,7 +5,7 @@
 #   t2v_1p3b  Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a
 #   i2v_a14b  Wan-AI/Wan2.2-I2V-A14B-Diffusers@596658fd
 
-load("./lib/codec.poem", "shared_table")
+load("./lib/codec.poem", "conv_rows", "read_conv", "shared_table")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
 
@@ -172,16 +172,6 @@ def reads_of(c):
             reads.read(w.wo, ffn_k("DenseReluDense.wo.weight"))
         reads.read(te.final_norm.w, at("encoder.final_layer_norm.weight"))
 
-    def read_conv(reads, cv, stem, rows = None):
-        name = stem + ".weight"
-        held = stored(name)
-        if rows != None:
-            reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
-            reads.read_over(cv.bias, stem + ".bias", lambda e: e.gather(0, rows))
-        else:
-            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
-            reads.read(cv.bias, stem + ".bias")
-
     def read_resnet(reads, r, stem):
         transmuted(reads, r.norm1.w, stem + ".norm1.gamma")
         read_conv(reads, r.conv1, stem + ".conv1")
@@ -225,9 +215,8 @@ def reads_of(c):
         if residual:
             read_conv(reads, dec.conv_out, at("decoder.conv_out"), conv_out_rows())
             name = at("encoder.conv_in.weight")
-            held = stored(name)
             cols = conv_out_rows()
-            reads.read_over(enc.conv_in.w, name, lambda x: x.gather(1, cols).transmute(enc.conv_in.w.shape, held))
+            reads.read_over(enc.conv_in.w, name, lambda x: conv_rows(x.gather(1, cols), name, enc.conv_in.w.shape))
             reads.read(enc.conv_in.bias, at("encoder.conv_in.bias"))
             for i, b in enumerate(enc.down):
                 for r, res in enumerate(b.resnets):

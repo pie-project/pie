@@ -2,12 +2,7 @@
 # `models/convnext.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_wb")
-
-def read_conv(b, cv, stem):
-    w = stem + ".weight"
-    b.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
-    b.read(cv.bias, stem + ".bias")
+load("./lib/codec.poem", "read_conv", "read_wb")
 
 def read_timm(b, s):
     """timm's: `stem.{0,1}`, `stages.{s}.blocks.{b}`, `head.{norm,fc}`."""

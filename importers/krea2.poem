@@ -2,7 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "weight")
+load("./lib/codec.poem", "read_conv", "read_conv_head", "weight")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
 
@@ -65,24 +65,6 @@ def checkpoints_of(c):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
-
     def read_gamma(reads, w, name):
         reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
 
@@ -125,7 +107,7 @@ def checkpoints_of(c):
         diffusers = has("vae.decoder.conv_in.weight")
         at = lambda tail: "vae." + (VAE[tail] if diffusers else tail)
         read_conv(reads, v.post_quant_conv, at("conv2"))
-        conv_head(reads, v.quant_conv, at("conv1"), 2 * c.latent_ch)
+        read_conv_head(reads, v.quant_conv, at("conv1"), 2 * c.latent_ch)
 
         read_conv(reads, v.dec_in, at("decoder.conv1"))
         read_mid(reads, v.dec_mid, "vae.decoder.", diffusers)

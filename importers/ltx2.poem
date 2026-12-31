@@ -7,6 +7,7 @@
 # in the layout it is in.
 
 load("./lib/bigvgan.poem", "read_aa_generator")
+load("./lib/codec.poem", "conv_rows")
 load("./lib/staged.poem", "renamed", staged = "reads")
 
 # The files a part each, by where their release holds them.
@@ -118,13 +119,12 @@ def zero_row(reads, w):
 
 def read_vae_conv(reads, cv, stem, rows = None):
     name = stem + ".conv.weight"
-    held = stored(filed(name))
     bias = stem + ".conv.bias"
     if rows != None:
-        reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
+        reads.read_over(cv.w, name, lambda e: conv_rows(e.gather(0, rows), filed(name), cv.w.shape))
         reads.read_over(cv.bias, bias, lambda e: e.gather(0, rows))
     else:
-        reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
+        reads.read_over(cv.w, name, lambda e: conv_rows(e, filed(name), cv.w.shape))
         reads.read(cv.bias, bias)
 
 def read_sound(reads, b, d, c):
