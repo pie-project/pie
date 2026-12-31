@@ -131,7 +131,7 @@ fn results_of(plan: &LaunchStagePlan, node: u32) -> std::ops::Range<u32> {
 }
 
 /// A stage's scratch as Metal lays it ([`launches`]): what the kernels'
-/// offsets, `FireFacts::a_lane` and the stride all read, the same at
+/// offsets and the stride both read, the same at
 /// every call. A view takes its source's offset.
 fn layout_of(
     plan: &LaunchStagePlan,
@@ -383,27 +383,6 @@ impl Rings {
             .iter_mut()
             .flatten()
             .try_for_each(|cells| cells.rebind(pools))
-    }
-
-    /// Moves the pooled rings `rings` names to their new slots.
-    pub fn retarget(&mut self, pools: &Pools, rings: &[engine::program::RingSlots]) -> Result<()> {
-        for ring in rings {
-            let cells = self
-                .own
-                .get_mut(ring.channel as usize)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| {
-                    Fault::program(
-                        "program::launch",
-                        format!(
-                            "channel {} is not a ring this instance holds itself",
-                            ring.channel
-                        ),
-                    )
-                })?;
-            cells.retarget(pools, ring)?;
-        }
-        Ok(())
     }
 
     #[must_use]
@@ -930,29 +909,6 @@ pub(crate) struct StepWord {
     reserved: u32,
 }
 
-/// Test builds (`test-slot-fill`): `len` bytes of guest scratch from `at`
-/// set to 0xFF (NaN in every float width) in `frame`, so a value read
-/// before its step writes it fails the test that reads it. Elsewhere
-/// nothing: every guest value is written before it is read (a streamed
-/// step writes each node it publishes, the lay_out gives a value's bytes on
-/// only after its last reader, and the kernels that accumulate clear their
-/// own buffers), so the scratch goes unfilled.
-#[cfg(target_vendor = "apple")]
-pub(crate) fn poison_scratch(
-    frame: &mut Frame,
-    slab: &crate::device::alloc::Slab,
-    at: u64,
-    len: u64,
-) -> Result<()> {
-    #[cfg(feature = "test-slot-fill")]
-    {
-        frame.fill_with(slab, at, len, 0xff)?;
-        frame.next_pass()?;
-    }
-    let _ = (frame, slab, at, len);
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 struct StreamedKnobs {
@@ -1145,27 +1101,6 @@ pub struct BatchKey {
 }
 
 impl Prepared {
-    /// Moves each pooled table to the ref `to` maps its slot to.
-    pub fn retarget(&mut self, pools: &Pools, to: &impl Fn(u32) -> Result<u32>) -> Result<()> {
-        let grouped = self.grouped.as_mut().into_iter().flat_map(Grouped::helds);
-        for held in [
-            &mut self.descriptors,
-            &mut self.params,
-            &mut self.offsets,
-            &mut self.status,
-            &mut self.addresses,
-            &mut self.row_tables,
-        ]
-        .into_iter()
-        .chain(grouped)
-        {
-            if let Some(slot) = held.slot() {
-                held.retarget(pools, to(slot)?)?;
-            }
-        }
-        self.recommit()
-    }
-
     /// Points the pooled bind-time tables at the chunks their slots sit in
     /// now.
     pub fn rebind(&mut self, pools: &Pools) -> Result<()> {
@@ -1184,26 +1119,6 @@ impl Prepared {
             held.rebind(pools)?;
         }
         self.recommit()
-    }
-
-    /// Whether the lane table, as the pool holds it, names the status word
-    /// where it lies now; `None` for a stage with no lane table.
-    #[cfg(test)]
-    pub fn commit_slot_names_status(&self) -> Result<Option<bool>> {
-        let Some(grouped) = self.grouped.as_ref() else {
-            return Ok(None);
-        };
-        let at = grouped.shape.record_offset(THE_LANE).ok_or_else(|| {
-            Fault::program("program::launch", "the one lane is outside the lane table")
-        })?;
-        let mut word = [0u8; 8];
-        grouped.table.read(
-            at + std::mem::offset_of!(LaneRecord, commit_slot) as u64,
-            &mut word,
-        )?;
-        Ok(Some(
-            Some(u64::from_le_bytes(word)) == self.status.address_at(0),
-        ))
     }
 
     /// The lane record names the status word where it lies now: its GPU
@@ -1524,19 +1439,6 @@ impl Prepared {
                 "a stage fired before its fire seated its value scratch in the span",
             )
         })
-    }
-
-    /// Test builds: poisons the seated scratch ([`poison_scratch`]) ahead
-    /// of the stage's passes.
-    #[cfg(target_vendor = "apple")]
-    pub fn poison_scratch_on(&mut self, frame: &mut Frame) -> Result<()> {
-        let scratch = self.scratch()?.clone();
-        poison_scratch(
-            frame,
-            scratch.buffer.slab(),
-            scratch.offset,
-            self.scratch_bytes,
-        )
     }
 
     pub fn refresh_cells(&mut self, rings: &Rings, cursors: &[Cursor]) -> Result<()> {
@@ -2199,17 +2101,11 @@ impl Prepared {
         ]
     }
 
-    /// Fires `region` in a frame of its own; `zero` (a stage's first
-    /// region) first poisons the seated scratch in test builds.
     /// `region` encoded into `frame` as a pass of its own after what the
-    /// frame holds (a stage's first poisons its scratch first): in order
-    /// with the regions before it, as a command buffer each was.
-    pub fn encode_region(&mut self, frame: &mut Frame, region: &Region, zero: bool) -> Result<()> {
+    /// frame holds: in order with the regions before it.
+    pub fn encode_region(&mut self, frame: &mut Frame, region: &Region) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
-            if zero {
-                self.poison_scratch_on(frame)?;
-            }
             frame.next_pass()?;
             self.encode_into(frame, region)?;
             frame.next_pass()?;
@@ -2217,7 +2113,7 @@ impl Prepared {
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (frame, region, zero);
+            let _ = (frame, region);
             Err(Fault::Deviceless)
         }
     }
@@ -2546,10 +2442,10 @@ impl Batch {
         Ok(())
     }
 
-    /// This fire's lanes' scratch, one a member: refused where the fire
-    /// seated other than `count` lanes.
+    /// Refuses a fire of `count` lanes that seated another number of lanes'
+    /// scratch.
     #[cfg(target_vendor = "apple")]
-    fn lanes_scratch(&self, count: u32) -> Result<&[ScratchAt]> {
+    fn seated(&self, count: u32) -> Result<()> {
         if self.scratch.len() as u64 != u64::from(count) {
             return Err(Fault::program(
                 "program::launch",
@@ -2559,7 +2455,7 @@ impl Batch {
                 ),
             ));
         }
-        Ok(&self.scratch)
+        Ok(())
     }
 
     #[must_use]
@@ -2589,16 +2485,12 @@ impl Batch {
         if count == 0 {
             return Ok(());
         }
-        #[cfg(target_vendor = "apple")]
-        let stride = u64::from(self.key.scratch_stride);
         self.pending_flags.zero_span(
             0,
             u64::from(count) * u64::from(self.shape.channel_slots_per_lane),
         )?;
         #[cfg(target_vendor = "apple")]
-        for lane in self.lanes_scratch(count)? {
-            poison_scratch(frame, lane.buffer.slab(), lane.offset, stride)?;
-        }
+        self.seated(count)?;
         let frame: &Frame = frame;
         let vocab = members[0]
             .grouped

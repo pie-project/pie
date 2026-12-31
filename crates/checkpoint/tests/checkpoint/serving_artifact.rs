@@ -121,7 +121,6 @@ fn flip(path: &Path, object: &str, at: u64) {
 
 #[test]
 fn serving_artifact_every_case() {
-    every_plane_reads_back_as_the_bytes_that_were_written();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     a_chunked_mount_is_verified_across_its_seams();
     a_walk_checks_what_it_reads();
@@ -182,7 +181,7 @@ fn a_table_read_by_rows_is_checked_by_the_pages_its_rows_lie_in() {
     );
     missed(&prompt).unwrap();
     assert_eq!(artifact.checked_bytes(), asked, "checked once");
-    artifact.verify_all().unwrap();
+    artifact.verify(&artifact.sequence()).unwrap();
     assert!(walk(&path, &["table"]).unwrap()["table"] == bytes);
 
     // A bad byte is found where a row of its block is read, each time, and
@@ -360,7 +359,7 @@ fn a_chunked_mount_is_verified_across_its_seams() {
     let err = artifact.object("embed").unwrap_err().to_string();
     assert!(err.contains("two chunks"), "{err}");
     assert!(artifact.plane("embed").is_err());
-    artifact.verify_all().unwrap();
+    artifact.verify(&artifact.sequence()).unwrap();
     serve::read_head(fake).unwrap();
     assert_eq!(
         checkpoint::file::zt::artifact_identity(fake).unwrap(),
@@ -380,39 +379,6 @@ fn a_chunked_mount_is_verified_across_its_seams() {
 
     ztensor::memfs::unmount(fake);
     assert!(Artifact::open(fake).is_err());
-}
-
-fn every_plane_reads_back_as_the_bytes_that_were_written() {
-    let fixture = Fixture::write("roundtrip", emit::SERVING_ALIGN);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-
-    assert_eq!(
-        artifact.sequence(),
-        vec!["embed", "head", "layer.0.expert_down_bank", "layer.0.norm"],
-    );
-    assert_eq!(artifact.plane("embed").unwrap(), fixture.embed);
-    assert_eq!(
-        artifact.plane("layer.0.expert_down_bank").unwrap(),
-        fixture.codes,
-    );
-    assert_eq!(
-        artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
-        fixture.scales,
-    );
-    assert_eq!(artifact.plane("layer.0.norm").unwrap(), fixture.norm);
-    assert_eq!(artifact.plane("head").unwrap(), fixture.embed);
-    let bank = artifact.object("layer.0.expert_down_bank").unwrap();
-    let align = ztensor::format::PLANE_ALIGN as usize;
-    let scales_at = fixture.codes.len().div_ceil(align) * align;
-    assert_eq!(&bank[..fixture.codes.len()], &fixture.codes[..]);
-    assert_eq!(&bank[scales_at..], &fixture.scales[..]);
-
-    let spans = artifact.spans();
-    assert_eq!(spans.len(), 4, "four weights, one of which has two planes");
-    assert_eq!(artifact.alignment(), emit::SERVING_ALIGN);
-    assert!(serve::tiling_fault(&spans, artifact.alignment()).is_none());
-    assert!(spans[0].offset > 0 && spans[0].end() > spans[0].offset);
-    artifact.verify_all().unwrap();
 }
 
 fn a_flipped_byte_is_named_by_its_object_and_its_block() {

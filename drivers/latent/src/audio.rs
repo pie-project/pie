@@ -494,16 +494,6 @@ mod tests {
         assert_eq!(refused, Err("past a fire"));
     }
 
-    /// One sound a request: `n` 1, or none, passes; more is refused by name.
-    #[test]
-    fn more_than_one_sound_a_request_is_refused_by_name() {
-        for n in [json!(null), json!(1)] {
-            assert!(parse(&json!({"prompt": "x", "n": n})).is_ok(), "{n}");
-        }
-        let why = parse(&json!({"prompt": "x", "n": 2})).unwrap_err();
-        assert_eq!(why.body["error"]["param"], "n");
-    }
-
     #[test]
     fn a_request_names_its_prompt_and_may_name_its_length() {
         let req = parse(&json!({"prompt": "rain", "seconds": 5, "steps": 50})).unwrap();

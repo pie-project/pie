@@ -23,7 +23,7 @@ use engine::chunk::{
 use engine::error::{Error, Result};
 use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
 use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
-use engine::program::{FireFacts, ReadoutFacts};
+use engine::program::ReadoutFacts;
 use engine::transfer::MemoryDomain;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
@@ -295,62 +295,6 @@ fn weights_by_contract(
     Ok((served_weights(decoded), weight_bytes))
 }
 
-/// The params of `trace` from a rank-slice cache at `path`
-/// (`checkpoint::stream::fetch_rank_slices_to_cache`), which stores each
-/// under the param's own name.
-#[cfg(not(target_arch = "wasm32"))]
-fn weights_of_slices(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
-    let src = ztensor::Source::open(path)
-        .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
-
-    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
-    let mut weight_bytes = 0u64;
-
-    for param in &trace.params {
-        if decoded.contains_key(&param.name) {
-            continue;
-        }
-        let tensor = src.tensor(&param.name).map_err(|e| {
-            Error::Load(format!(
-                "checkpoint {} missing parameter `{}`: {e}",
-                path.display(),
-                param.name
-            ))
-        })?;
-        let slice = tensor.bytes().map_err(|e| {
-            Error::Load(format!(
-                "checkpoint {} cannot decode `{}`: {e}",
-                path.display(),
-                param.name
-            ))
-        })?;
-        let stored = &tensor.entry().shape;
-        let shape = forward::by_weights(param.clone()).shape;
-        if *stored != shape {
-            return Err(Error::Load(format!(
-                "checkpoint {} stores `{}` as {stored:?}, but the trace declares {shape:?}",
-                path.display(),
-                param.name
-            )));
-        }
-        let expected: usize = stored.iter().copied().product::<u64>() as usize;
-        let leaf = match tensor.term() {
-            Some(ztensor::Term::Leaf(l)) => *l,
-            other => {
-                return Err(Error::Load(format!(
-                    "cpu backend expects dense leaf tensor for `{}`, got {other:?}",
-                    param.name
-                )));
-            }
-        };
-        let vals = decode_zt_leaf_f32(leaf, &slice, expected)?;
-        weight_bytes = weight_bytes.saturating_add(slice.len() as u64);
-        decoded.insert(param.name.clone(), Arc::new(vals));
-    }
-
-    Ok((served_weights(decoded), weight_bytes))
-}
-
 /// The weights `decoded` holds, by name: every param of the loaded trace.
 fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
     let decoded = Arc::new(decoded);
@@ -391,8 +335,6 @@ pub struct CpuBackend {
     trace: Option<Trace>,
     owns_eta: bool,
     pp_stage: u32,
-    /// Stage-local direct-exit bulk output ports (`PortKind::BulkOutput`, Rev 7 §2.3).
-    bulk_output_ports: BTreeMap<String, poem_ir::PortId>,
     guest: GuestPlane,
     page_size: u32,
     max_context: u32,
@@ -418,8 +360,6 @@ pub struct CpuBackend {
     kv_page_store: BTreeMap<u32, crate::forward::Page>,
     /// Canonical per-shard layout populated at `Open`.
     shard_layout: Option<state::ShardLayout>,
-    /// Per-`WaveSlot` last staged [`StepControl`].
-    wave_controls: BTreeMap<u32, StepControl>,
     /// Logical pages tracked per [`PageKind`].
     pages: BTreeMap<(PageKind, u32), PageState>,
     /// Logical records tracked by ID.
@@ -455,7 +395,6 @@ impl CpuBackend {
             trace: None,
             owns_eta: true,
             pp_stage: 0,
-            bulk_output_ports: BTreeMap::new(),
             guest: GuestPlane::default(),
             page_size: 16,
             max_context: 4096,
@@ -469,7 +408,6 @@ impl CpuBackend {
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
             shard_layout: None,
-            wave_controls: BTreeMap::new(),
             pages: BTreeMap::new(),
             records: BTreeMap::new(),
             states: BTreeMap::new(),
@@ -584,12 +522,6 @@ impl CpuBackend {
     #[must_use]
     pub fn deterministic(seed: u64) -> Self {
         Self::with_weights(deterministic_weights(seed))
-    }
-
-    /// Last [`StepControl`] executed on `wave_slot`.
-    #[must_use]
-    pub fn last_control(&self, wave_slot: u32) -> Option<&StepControl> {
-        self.wave_controls.get(&wave_slot)
     }
 
     fn emit(&mut self, event: ShardEvent) {
@@ -971,13 +903,6 @@ fn select_readout(out: &crate::forward::Output, readout: &Readout) -> Option<Lan
         values: picked,
         clips: Vec::new(),
     })
-}
-
-fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
-    match &out.values {
-        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        Values::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-    }
 }
 
 /// A stream unit's members' rows on each axis an output may lie on.
@@ -1700,66 +1625,10 @@ impl Backend for CpuBackend {
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
-                Checkpoint::Remote {
-                    local_path,
-                    stream_addr,
-                    model_tag,
-                } => {
-                    let (wfn, bytes) = if local_path.is_file() {
-                        self.artifact_weights(local_path, &plan)?
-                    } else {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let cache_dir = std::env::temp_dir().join("pie-blob-cache");
-                            let params = plan
-                                .request
-                                .trace
-                                .params
-                                .iter()
-                                .map(|p| checkpoint::stream::ParamSliceRequest {
-                                    name: p.name.clone(),
-                                    block_group: 1,
-                                    cut: match &p.shard {
-                                        poem_ir::Split::Cut {
-                                            axis,
-                                            segments,
-                                            heads,
-                                        } => Some(checkpoint::stream::ParamCut {
-                                            axis: *axis,
-                                            segments: segments.clone(),
-                                            heads: heads.clone(),
-                                        }),
-                                        _ => None,
-                                    },
-                                })
-                                .collect();
-                            let req = checkpoint::stream::RankSliceRequest {
-                                model_tag: model_tag.clone(),
-                                tp_rank: plan.coord.tp_rank,
-                                tp_world: plan.coord.tp_size.max(1),
-                                params,
-                                have_key: None,
-                                auth_token: self.auth_token.clone(),
-                            };
-                            let mat = checkpoint::stream::fetch_rank_slices_to_cache(
-                                stream_addr,
-                                &req,
-                                &cache_dir,
-                                checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
-                            )
-                            .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
-                            weights_of_slices(&mat.path, &plan.request.trace)?
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let _ = (stream_addr, model_tag);
-                            return Err(Error::Load(
-                                "remote weight streaming is unavailable on wasm32".into(),
-                            ));
-                        }
-                    };
-                    self.weights = Some(wfn);
-                    weight_bytes = bytes;
+                Checkpoint::Remote { .. } => {
+                    return Err(Error::Load(
+                        "a remote checkpoint is fetched by the shard that opens this engine".into(),
+                    ));
                 }
                 Checkpoint::None => {
                     self.weights = Some(deterministic_weights(1));
@@ -1805,21 +1674,10 @@ impl Backend for CpuBackend {
             .target(max_context.div_ceil(page_size), max_lanes.max(1));
         self.owns_eta = owns_eta;
         self.pp_stage = plan.coord.pp_stage;
-        self.bulk_output_ports.clear();
-        if let Some(ga) = &plan.global_analysis {
-            for port in &ga.ports {
-                if port.kind == poem_ir::PortKind::BulkOutput
-                    && port.producer_stage == Some(plan.coord.pp_stage)
-                {
-                    self.bulk_output_ports.insert(port.name.clone(), port.id);
-                }
-            }
-        }
         self.slots.clear();
         self.slot_pages.clear();
         self.kv_page_store.clear();
         self.states.clear();
-        self.wave_controls.clear();
         self.resolved_prologues.clear();
 
         self.emit(ShardEvent::CapacityChanged {
@@ -1886,7 +1744,6 @@ impl Backend for CpuBackend {
             },
             ports: PortMask::DECODE_ENVELOPE,
             geometry: GeometryClass::DecodeEnvelope,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: false,
@@ -1929,7 +1786,6 @@ impl Backend for CpuBackend {
                 page_size: Some(page_size),
                 context: Default::default(),
             }),
-            tap_groups: Some(vec![vec![(0, u64::from(page_size) * 4)]]),
             cover_fingerprint: None,
             kernel_consensus_digest: None,
             committed_covers: Vec::new(),
@@ -1945,7 +1801,6 @@ impl Backend for CpuBackend {
                 engine::wire::ChannelHoldPolicy::None
             },
             supports_peers: true,
-            supports_taps: true,
             supports_vm_memory: true,
             vm_packs_records: false,
             vm_swap_pages: 0,
@@ -1959,11 +1814,13 @@ impl Backend for CpuBackend {
         let saved_pages = self.pages.clone();
         let saved_records = self.records.clone();
         let saved_states = self.states.clone();
+        let saved_kv = self.kv_page_store.clone();
         let res = self.apply_inner(mutations);
         if res.is_err() {
             self.pages = saved_pages;
             self.records = saved_records;
             self.states = saved_states;
+            self.kv_page_store = saved_kv;
         }
         res
     }
@@ -2115,7 +1972,10 @@ impl CpuBackend {
                 }
                 // No weight cache of its own: nothing lent.
                 ShardMutation::CapWeightLoan(_) => ApplyResult::U64(0),
-                ShardMutation::BackMore { .. } => ApplyResult::Unit,
+                // (every fire has run as its submit returns)
+                ShardMutation::BackMore { .. }
+                | ShardMutation::TickBudget
+                | ShardMutation::AwaitDevice => ApplyResult::Unit,
                 ShardMutation::UpdateBudget {
                     device_bytes,
                     yield_ratio,
@@ -2144,7 +2004,6 @@ impl CpuBackend {
                     } else {
                         ApplyResult::ProgramRegistered {
                             id: self.guest.register(&reg)?,
-                            fire_facts: FireFacts::default(),
                         }
                     }
                 }
@@ -2156,7 +2015,8 @@ impl CpuBackend {
                     ApplyResult::BoundInstance(self.guest.bind(&b)?)
                 }
                 ShardMutation::CloseInstance(id) if self.owns_eta => {
-                    ApplyResult::U64(self.guest.close_instance(id)?)
+                    self.guest.close_instance(id)?;
+                    ApplyResult::Unit
                 }
                 ShardMutation::OpenChannel(reg) if self.owns_eta => {
                     ApplyResult::RegisteredChannel(self.guest.open_channel(&reg)?)
@@ -2964,13 +2824,7 @@ impl CpuBackend {
                     }
                     let outs = unit_outs.remove(&lane_idx).unwrap_or_default();
                     for out in &outs {
-                        if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
-                            self.emit(ShardEvent::Tapped(engine::Tapped {
-                                tag: packet.frame_id.0,
-                                group: port_id.0,
-                                bytes: Ok(output_to_le_bytes(out)),
-                            }));
-                        } else if !matches!(lane.readout, Readout::None) {
+                        if !matches!(lane.readout, Readout::None) {
                             // the pass's rows read out already: every row is its readout
                             let rows = (0..u32::try_from(out.rows).unwrap_or(u32::MAX)).collect();
                             step_readouts.extend(select_readout(out, &Readout::Rows(rows)));
@@ -3015,35 +2869,10 @@ impl CpuBackend {
                         })
                     })?
                 };
-                let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
-                    if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
-                        direct_taps.push(engine::Tapped {
-                            tag: packet.frame_id.0,
-                            group: port_id.0,
-                            bytes: Ok(output_to_le_bytes(out)),
-                        });
-                    } else if let Some(ro) =
-                        select_readout(out, &self.rows_read(out, &lane.readout))
-                    {
+                    if let Some(ro) = select_readout(out, &self.rows_read(out, &lane.readout)) {
                         step_readouts.push(ro);
                     }
-                }
-                if let Some(tap) = &lane.tap {
-                    let mut raw = Vec::new();
-                    raw.extend_from_slice(&self.pp_stage.to_le_bytes());
-                    raw.extend_from_slice(&lane.slot.to_le_bytes());
-                    for &tok in tokens {
-                        raw.extend_from_slice(&tok.to_le_bytes());
-                    }
-                    direct_taps.push(engine::Tapped {
-                        tag: tap.tag,
-                        group: self.pp_stage,
-                        bytes: Ok(raw),
-                    });
-                }
-                for tapped in direct_taps {
-                    self.emit(ShardEvent::Tapped(tapped));
                 }
                 lane_outputs.push(outs);
             }
@@ -3080,7 +2909,6 @@ impl CpuBackend {
                 }
             }
 
-            self.wave_controls.insert(packet.wave_slot.0, ctrl);
             self.guest.live().fired(step_pkt.step.shape);
             let fire_id = FireId(self.next_fire_id);
             self.next_fire_id = self.next_fire_id.wrapping_add(1).max(1);
@@ -3363,70 +3191,6 @@ mod tests {
         assert_eq!(named, [0, 1, 3], "{refused:?}");
     }
 
-    #[test]
-    fn cpu_backend_local_and_loopback_match_reference_forward_bitwise() {
-        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
-        let weights = deterministic_weights(42);
-
-        // Reference direct `crate::Forward`.
-        let mut reference =
-            Forward::new(trace.clone(), None, &|n, c| weights(n, c)).expect("reference forward");
-        reference = reference.at_context(128, PAGE);
-        let prompt = vec![1u32, 4, 9, 12];
-        let ref_prefill = reference.step(&prompt, 0, 0).expect("ref prefill");
-        let Values::F32(ref_p_vals) = &ref_prefill[0].values else {
-            panic!("expected f32 logits");
-        };
-        let ref_p_last = &ref_p_vals[(prompt.len() - 1) * VOCAB as usize..];
-        let ref_decode = reference.step(&[7], 4, 0).expect("ref decode");
-        let Values::F32(ref_d_vals) = &ref_decode[0].values else {
-            panic!("expected f32 logits");
-        };
-
-        // Shard::local over CpuBackend.
-        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        local.load(load_request(trace.clone())).expect("local load");
-        let t1 = local
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, prompt.clone(), vec![0, 1, 2, 3], 0),
-            ))
-            .expect("local prefill");
-        assert_eq!(t1.steps[0].readouts[0].values.as_slice(), ref_p_last);
-        let t2 = local
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, vec![7], vec![4], 4),
-            ))
-            .expect("local decode");
-        assert_eq!(
-            t2.steps[0].readouts[0].values.as_slice(),
-            ref_d_vals.as_slice()
-        );
-
-        // Shard::loopback over CpuBackend (dedicated thread + compact binary wire framing).
-        let mut loopback =
-            Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        loopback.load(load_request(trace)).expect("loopback load");
-        let l1 = loopback
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, prompt, vec![0, 1, 2, 3], 0),
-            ))
-            .expect("loopback prefill");
-        assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
-        let l2 = loopback
-            .submit(&FrameSubmission::of(
-                engine::fire::TOP_RUNG,
-                step_for(0, vec![7], vec![4], 4),
-            ))
-            .expect("loopback decode");
-        assert_eq!(
-            l2.steps[0].readouts[0].values.as_slice(),
-            ref_d_vals.as_slice()
-        );
-    }
-
     /// A table's rows, those read out alone through its head.
     struct TinyHead;
 
@@ -3608,7 +3372,7 @@ mod tests {
                     frame_id: FrameId(0),
                     wave_slot: WaveSlot(0),
                     steps: vec![StepPacket {
-                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        control: ControlPlan::Inline(StepControl::from_step(&step)),
                         step,
                         inbound_cells: Vec::new(),
                     }],
@@ -3716,7 +3480,7 @@ mod tests {
                 wave_slot: WaveSlot(0),
                 cleared: engine::fire::TOP_RUNG,
                 steps: vec![StepPacket {
-                    control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                    control: ControlPlan::Inline(StepControl::from_step(&step)),
                     step,
                     inbound_cells: Vec::new(),
                 }],
@@ -3815,7 +3579,7 @@ mod tests {
                     wave_slot: WaveSlot(0),
                     cleared: engine::fire::TOP_RUNG,
                     steps: vec![StepPacket {
-                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        control: ControlPlan::Inline(StepControl::from_step(&step)),
                         step,
                         inbound_cells: Vec::new(),
                     }],
@@ -4173,25 +3937,6 @@ mod tests {
             }])
             .expect_err("evicted page must fail PinPages");
         assert!(matches!(err, Error::Exhausted { .. }));
-
-        // Fire with explicit StepControl on WaveSlot(2) records control cleanly.
-        let step = step_for(0, vec![1, 2], vec![0, 1], 0);
-        let ctrl = StepControl::from_step(&step, PAGE);
-        let ack = backend
-            .fire(FramePacket {
-                frame_id: FrameId(9),
-                wave_slot: WaveSlot(2),
-                steps: vec![StepPacket {
-                    step,
-                    control: ControlPlan::Inline(ctrl.clone()),
-                    inbound_cells: Vec::new(),
-                }],
-                barrier: false,
-                cleared: engine::fire::TOP_RUNG,
-            })
-            .expect("fire");
-        assert_eq!(ack.frame_id, FrameId(9));
-        assert_eq!(backend.last_control(2), Some(&ctrl));
     }
 
     #[test]
@@ -4244,6 +3989,30 @@ mod tests {
         assert!(
             !backend.kv_page_store.contains_key(&42),
             "FreePages must evict kv_page_store entry"
+        );
+
+        // A batch that fails past a FreePages keeps the page's rows.
+        let alloc = ShardMutation::AllocPages {
+            kind: PageKind::Kv,
+            pages: vec![42],
+        };
+        backend.apply(vec![alloc]).unwrap();
+        backend.kv_page_store.insert(42, Default::default());
+        backend
+            .apply(vec![
+                ShardMutation::FreePages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages: vec![999],
+                },
+            ])
+            .expect_err("PinPages(999) must fail");
+        assert!(
+            backend.kv_page_store.contains_key(&42),
+            "a failed batch must keep the rows of a page it freed"
         );
     }
 }

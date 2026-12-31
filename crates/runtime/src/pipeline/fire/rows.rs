@@ -221,11 +221,11 @@ pub(super) fn fire_rungs(
     Some(shared.lock().unwrap().rung_replays().0)
 }
 
-/// The widest rung a host pass's pieces ask, each piece as it is cut
+/// Whether some activation rung holds each piece of a host pass as it is cut
 /// ([`replay_rung`]: its own rows and the rows it carries in, against every
-/// rung's stated bounds); refused by name where some piece no rung holds.
-/// The uncut pass's own rows are no piece's.
-pub(super) fn pieces_rung(
+/// rung's stated bounds); refused by name where none holds one. The uncut
+/// pass's own rows are no piece's.
+pub(super) fn pieces_fit_a_rung(
     stores: &crate::store::registry::Stores,
     engine: usize,
     full: &crate::engine::FireRequest,
@@ -233,11 +233,10 @@ pub(super) fn pieces_rung(
     frozen: &[Option<u32>],
     folds_each: bool,
     scratch: &PassScratch<'_>,
-) -> Result<u32, String> {
-    let mut widest = 0u32;
+) -> Result<(), String> {
     for (at, piece) in cuts.iter().enumerate() {
         let behind = folds_each && at > 0;
-        let rows = replay_rung(
+        replay_rung(
             stores,
             engine,
             piece_rows(full, piece, frozen, behind),
@@ -245,9 +244,8 @@ pub(super) fn pieces_rung(
             piece_lanes(piece),
             scratch.compact(stores, full, piece, frozen, behind),
         )?;
-        widest = widest.max(rows);
     }
-    Ok(widest)
+    Ok(())
 }
 
 /// The lanes with rows in `piece`.
@@ -463,10 +461,7 @@ pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
     let live = crate::inferlet::process::live_count();
     crate::engine::get_spec(engine).map_or(u32::MAX, |spec| {
         let share = crate::inferlet::host::model::prefill_share(
-            // Within the pool's activation rung (SPEC decision 6).
-            crate::inferlet::host::model::prefill_budget(spec.limits)
-                .min(crate::store::shared::fire_cap(engine) as usize)
-                .max(1),
+            crate::inferlet::host::model::prefill_budget(spec.limits).max(1),
             live,
             page as usize,
         );
@@ -504,18 +499,3 @@ pub(crate) const LONE_PIECE_ROWS: u32 = 4096;
 
 const MIXED_PIECE_PER_LANE: usize = 8;
 const MIXED_PIECE_FLOOR: usize = 1024;
-
-/// The rows a fire on `engine` takes to carry `rows` of a prompt whole
-/// beside the decode row each other live lane spends in it
-/// ([`crate::inferlet::host::model::prefill_share`]), up to what the
-/// largest activation rung holds: what a pass asks the rung for
-/// ([`crate::store::shared::want_rows`]).
-pub(super) fn prefill_want(rows: usize, engine: usize) -> u32 {
-    let live = crate::inferlet::process::live_count();
-    let wide = rows.saturating_add(live.saturating_sub(1));
-    let wide = u32::try_from(wide).unwrap_or(u32::MAX);
-    crate::engine::get_spec(engine).map_or(wide, |spec| {
-        let budget = crate::inferlet::host::model::prefill_budget(spec.limits).max(1);
-        wide.min(u32::try_from(budget).unwrap_or(u32::MAX))
-    })
-}

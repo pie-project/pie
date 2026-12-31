@@ -1,63 +1,9 @@
-//! Where other workers' state is: the gateway's directory, and the links to
-//! fetch it by key. Both are the link layer's, set when it connects.
+//! What this worker tells the cluster's directory it holds.
 
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
-
-use anyhow::Result;
-use futures::future::BoxFuture;
 
 use crate::store::kv::hash::Hash256;
 use crate::store::registry::with_kv_lock;
-
-/// A worker that holds a run from token 0: how many pages of it, and where
-/// it serves its peers.
-#[derive(Debug, Clone)]
-pub struct Holder {
-    pub addr: String,
-    pub pages: u32,
-}
-
-pub trait Directory: Send + Sync {
-    /// The workers, not this one, that hold a run of `keys`, longest first.
-    fn locate(&self, keys: Vec<Hash256>) -> BoxFuture<'static, Result<Vec<Holder>>>;
-}
-
-pub trait Remote: Send + Sync {
-    /// The bytes of pages `keys[from..]` at the worker serving `addr`.
-    fn fetch(
-        &self,
-        addr: String,
-        keys: Vec<Hash256>,
-        from: u32,
-    ) -> BoxFuture<'static, Result<super::prefill::PageStream>>;
-}
-
-static DIRECTORY: RwLock<Option<Arc<dyn Directory>>> = RwLock::new(None);
-static REMOTE: RwLock<Option<Arc<dyn Remote>>> = RwLock::new(None);
-
-/// Forgets the boot's directory and remote: the next boot's worker sets
-/// its own, or none.
-pub(crate) fn reset() {
-    *DIRECTORY.write().unwrap() = None;
-    *REMOTE.write().unwrap() = None;
-}
-
-pub fn set_directory(directory: Option<Arc<dyn Directory>>) {
-    *DIRECTORY.write().unwrap() = directory;
-}
-
-pub fn set_remote(remote: Option<Arc<dyn Remote>>) {
-    *REMOTE.write().unwrap() = remote;
-}
-
-pub(crate) fn directory() -> Option<Arc<dyn Directory>> {
-    DIRECTORY.read().unwrap().clone()
-}
-
-pub(crate) fn remote() -> Option<Arc<dyn Remote>> {
-    REMOTE.read().unwrap().clone()
-}
 
 /// The nodes or cache entries a report reads under the lock every guest's
 /// fire waits on before it lets go: a full cache read in one go held it tens

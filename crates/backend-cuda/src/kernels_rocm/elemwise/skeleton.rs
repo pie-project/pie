@@ -1,20 +1,13 @@
 //! The row skeleton (`elemwise/skeleton.hip`), kernels-cuda's over AMD's
 //! wavefronts: one row a block (or, narrower than a block's vectors, a run
 //! of its lanes a row), held whole in registers, around a body that
-//! computes it in hooks over the skeleton. The body here is written by hand
-//! (`elemwise/skeleton_body.hip`), the skeleton's own reference; generated
-//! ones ([`crate::kernels_cuda::synth`]) fire through the same launch.
+//! computes it in hooks over the skeleton, a generated one
+//! ([`crate::kernels_cuda::synth`]).
 
 use super::{BLOCK, WARP};
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, nonzero, refuse,
-};
+use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, nonzero, refuse};
 use crate::kernels_cuda::tensor::Tensor;
-use dtype::Dtype;
-
-const SKELETON: &str = "elemwise/skeleton_body.hip";
-
 /// The elements of one vector a thread loads: a row's width is whole
 /// vectors of it.
 pub const VEC_WIDTH: u32 = 8;
@@ -83,27 +76,6 @@ impl Store {
         page_stride: 0,
     };
 
-    /// Window `w`'s columns (a head-major one's heads, one after another),
-    /// at the row `cache`'s page and slot name where it lands in one.
-    pub(crate) fn of(w: poem_loop::Window, cache: Option<&Cache>) -> Store {
-        let c = cache.map_or((0, 0, 0, 0, None, 0), |c| {
-            (c.page, c.slot, c.valid, c.page_size, c.e4m3, c.page_stride)
-        });
-        Store {
-            page: c.0,
-            slot: c.1,
-            valid: c.2,
-            from: w.from,
-            to: w.end(),
-            page_size: c.3,
-            e4m3: c.4.is_some(),
-            scale: c.4.unwrap_or(1.0),
-            head: w.head,
-            stride: w.stride,
-            page_stride: c.5,
-        }
-    }
-
     /// Its words, as a fire passes them.
     pub(crate) fn words(self) -> [u64; 7] {
         [
@@ -116,24 +88,6 @@ impl Store {
             u64::from(self.stride) | u64::from(self.page_stride) << 32,
         ]
     }
-}
-
-/// A paged cache's plane as a result lands in it: its rows `cells` of
-/// `width`, each row's page and slot (`page`, `slot`, i32 a row), which rows
-/// are live (`valid`, a byte a row, or 0: every one), the page's rows, and
-/// whether its elements are e4m3 under `scale` (else bf16).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cache {
-    pub base: u64,
-    pub width: u32,
-    pub page: u64,
-    pub slot: u64,
-    pub valid: u64,
-    pub page_size: u32,
-    pub e4m3: Option<f32>,
-    /// The plane's elements from one page's rows to the next page's; 0
-    /// where the pages lie one right after another.
-    pub page_stride: u32,
 }
 
 impl Plane {
@@ -162,23 +116,6 @@ impl Plane {
             period: t.rows.saturating_mul(t.width),
             bound: 0,
             store: Store::WHOLE,
-        }
-    }
-
-    /// One element a row, its own (a position): `t`'s rows one element
-    /// each, or the first of each.
-    #[must_use]
-    pub fn each(t: &Tensor) -> Self {
-        Self::rows(t)
-    }
-
-    /// Row `r` reads the table's row `ids[r]` (an embedding's rows, a lane's
-    /// modulation), `ids` a plane of i32 a row.
-    #[must_use]
-    pub fn gathered(table: &Tensor, ids: &Tensor) -> Self {
-        Self {
-            ids: ids.ptr,
-            ..Self::rows(table)
         }
     }
 
@@ -214,30 +151,6 @@ impl Plane {
         Self {
             ids: ids.ptr,
             ..self
-        }
-    }
-
-    /// A result landing the columns `from..from + width` of each of its
-    /// rows (a split's piece) in `t`, its rows `width` wide.
-    #[must_use]
-    pub fn window(t: &Tensor, from: u32, width: u32) -> Self {
-        Self {
-            store: Store::of(poem_loop::Window::of(from, width), None),
-            ..Self::rows(t)
-        }
-    }
-
-    /// A result landing the columns `from..from + width` of each row in
-    /// `cache`'s row its page and slot name.
-    #[must_use]
-    pub fn paged(cache: Cache, from: u32, width: u32) -> Self {
-        Self {
-            base: cache.base,
-            row_stride: i64::from(cache.width),
-            ids: 0,
-            period: 0,
-            bound: 0,
-            store: Store::of(poem_loop::Window::of(from, width), Some(&cache)),
         }
     }
 
@@ -283,8 +196,6 @@ pub enum Schedule {
 }
 
 impl Schedule {
-    pub const ALL: [Schedule; 2] = [Schedule::Packed, Schedule::Spread];
-
     /// The schedule for `rows` rows of `width` on a device of
     /// `multiprocessors`: rows narrower than a block are spread while
     /// packing them takes at most a block for each eight multiprocessors,
@@ -563,61 +474,5 @@ pub(crate) fn fire_universal(
         op,
         Fire::at(kernel).apply(Launch::per_row(blocks, BLOCK)),
         &[ArgValue::of_slice(&planes), fields, ctx.stage()],
-    )
-}
-
-/// A residual norm as a row skeleton's body: `y += x` in place, then `out` the
-/// RMS norm of `y` by `weight` (by `1 + weight` with `plus_one`), its
-/// squares summed a pair at a time. Rows up to 8192 bf16 wide, every plane
-/// 16-byte aligned.
-pub fn residual_add_rmsnorm(
-    ctx: &Ctx,
-    x: Tensor,
-    y: &mut Tensor,
-    weight: Tensor,
-    plus_one: bool,
-    eps: f32,
-    out: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "fused.residual_add_rmsnorm";
-    if y.dtype != Dtype::Bf16 {
-        return Err(Error::DtypeUnsupported {
-            op: OP,
-            dtype: y.dtype,
-        });
-    }
-    debug_assert!(
-        x.rows == y.rows && x.width == y.width && out.rows == y.rows && out.width == y.width,
-        "the residual, the stream and the normed row share one shape"
-    );
-    let per = per(OP, y.width)?;
-    let body = format!("::pie::elemwise::ResidualAddRmsnorm<{plus_one}>");
-    fire(
-        ctx,
-        OP,
-        kernel(
-            SKELETON,
-            &entrypoint(
-                &body,
-                y.width,
-                per,
-                &[Stored::Bf16; 3],
-                &[Stored::Bf16; 2],
-                (0, 0, 0),
-                false,
-                Schedule::Packed,
-            ),
-        ),
-        eps.arg(),
-        (
-            &[Plane::rows(&x), Plane::rows(y), Plane::shared(&weight)],
-            &[Stored::Bf16; 3],
-        ),
-        (&[Plane::rows(out), Plane::rows(y)], &[Stored::Bf16; 2]),
-        (y.rows, 1),
-        y.width,
-        0,
-        Shared::default(),
-        Schedule::Packed,
     )
 }

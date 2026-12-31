@@ -144,13 +144,6 @@ impl Session {
                         ),
                     );
 
-                    // Prefills a peer asked for streamed that went whole:
-                    // this engine streams no layer out as it computes.
-                    stats.insert(
-                        format!("{}.offload.prefill_unstreamed", model_name),
-                        serde_json::Value::from(crate::offload::stream::unstreamed()),
-                    );
-
                     let inf = crate::scheduler::get_stats().await;
                     // How often the engine lanes slept between requests,
                     // and stayed awake for work owed them instead.
@@ -194,30 +187,6 @@ impl Session {
                     stats.insert(
                         format!("{}.avg_batch_latency_us", model_name),
                         serde_json::Value::from(inf.avg_batch_latency_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.batch_build_us", model_name),
-                        serde_json::Value::from(inf.fire.execute.avg_batch_build_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.engine_fire_us", model_name),
-                        serde_json::Value::from(inf.fire.execute.avg_engine_fire_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.batch_build_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.execute.batch_build_us_sum),
-                    );
-                    stats.insert(
-                        format!("{}.fire.execute.engine_fire_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.execute.engine_fire_us_sum),
-                    );
-                    stats.insert(
-                        format!("{}.fire.post_dispatch.stats_update_us", model_name),
-                        serde_json::Value::from(inf.fire.post_dispatch.avg_stats_update_us),
-                    );
-                    stats.insert(
-                        format!("{}.fire.post_dispatch.stats_update_us_sum", model_name),
-                        serde_json::Value::from(inf.fire.post_dispatch.stats_update_us_sum),
                     );
                     stats.insert(
                         format!("{}.fire.quorum.inter_batch_bubble_us", model_name),

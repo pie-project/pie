@@ -1,10 +1,9 @@
 //! Reading another worker's kv in place. A worker whose engine exported its
-//! kv (`engine::Peers::export`) opens one transfer agent, its kv
+//! kv (an [`engine::KvHandle`]) opens one transfer agent, its kv
 //! registered with it, and says so in its peer [`Hello`]; a worker that
 //! greets it and holds kv of the same layout learns its agent, and reads its
 //! pages straight into its own.
-//!
-//!
+
 use anyhow::Result;
 use futures::future::BoxFuture;
 
@@ -68,7 +67,7 @@ mod transfers {
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow, bail};
+    use anyhow::{Result, bail};
 
     /// How long a transfer is left between looks at its status. NIXL tells
     /// the side that posts a transfer of its end only when asked
@@ -281,6 +280,8 @@ mod transfers {
     mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
+
+        use anyhow::anyhow;
 
         use super::*;
 

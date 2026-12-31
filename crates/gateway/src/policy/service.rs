@@ -6,12 +6,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use client::{ClientMessage, Props};
 use fabric::control::{
-    BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder,
-    ShareGrants,
+    BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ShareGrants,
 };
 use fabric::gateway::Request;
 use ids::{GatewayId, ReqId, WorkerId};
@@ -30,9 +29,6 @@ pub enum By {
     Client,
 }
 
-/// A copy asked of a worker and not yet seen done is asked again after this.
-const REPLICATE_RETRY: Duration = Duration::from_secs(30);
-
 /// The controller's decisions about this gateway's processes, as last heard.
 #[derive(Default)]
 struct Decided {
@@ -48,8 +44,6 @@ struct Acted {
     cancelled: HashSet<u64>,
     /// Moves asked of the sessions: (process, target).
     moves: HashSet<(u64, WorkerId)>,
-    /// Copies asked of workers, and when.
-    asked: HashMap<(String, WorkerId), Instant>,
     /// The helpers each running process was last given.
     helpers: HashMap<u64, Vec<WorkerId>>,
 }
@@ -135,9 +129,8 @@ pub type Started = (
 impl Cluster {
     /// Takes part in the cluster policies through `control`, once this
     /// gateway has an id (`me`): tells them of its processes and the workers
-    /// linked to it (`connected`), and applies their decisions; as the
-    /// routing table's author, it carries their copies to workers
-    /// (`fleet`).
+    /// linked to it (`connected`), and applies their decisions
+    /// to its workers (`fleet`).
     pub fn start<C: GatewayControl>(
         control: C,
         mut me: watch::Receiver<Option<GatewayId>>,
@@ -470,9 +463,8 @@ impl Cluster {
 }
 
 /// Applies the controller's view: the gate and the placement as it says;
-/// a process it ended refused at the gate or cancelled once admitted; a
-/// running process it placed elsewhere moved, once per target; and, for the
-/// gateway that carries them, its copies asked of workers.
+/// a process it ended refused at the gate or cancelled once admitted; and a
+/// running process it placed elsewhere moved, once per target.
 fn apply(shared: &Shared, view: GatewayDecisions, fleet: &crate::worker::WorkerRegistry) {
     shared.gate_ms.store(view.gate_ms, Ordering::Release);
     {
@@ -491,7 +483,6 @@ fn apply(shared: &Shared, view: GatewayDecisions, fleet: &crate::worker::WorkerR
             }
         }
     }
-    carry(&mut acted.asked, view.replicate, fleet);
     retell_helpers(shared, &mut acted, fleet);
     drop(acted);
     shared.grants.lock().unwrap().0 = view.share;
@@ -585,8 +576,6 @@ fn move_misplaced(shared: &Shared) {
     }
 }
 
-/// Asks each worker for the copies `orders` names, again after
-/// [`REPLICATE_RETRY`] while the order stands.
 /// A running process whose `placement/helpers` changed hears its new list
 /// on its worker.
 fn retell_helpers(shared: &Shared, acted: &mut Acted, fleet: &crate::worker::WorkerRegistry) {
@@ -613,45 +602,6 @@ fn retell_helpers(shared: &Shared, acted: &mut Acted, fleet: &crate::worker::Wor
                 .await
             {
                 tracing::warn!(req = id, %worker, %error, "new helpers not delivered");
-            }
-        });
-    }
-}
-
-fn carry(
-    asked: &mut HashMap<(String, WorkerId), Instant>,
-    orders: Vec<ReplicateOrder>,
-    fleet: &crate::worker::WorkerRegistry,
-) {
-    let now = Instant::now();
-    asked.retain(|_, at| now.duration_since(*at) < REPLICATE_RETRY);
-    for order in orders {
-        let key = (order.group.clone(), order.worker);
-        if asked.contains_key(&key) {
-            continue;
-        }
-        let Some(client) = fleet.client(order.worker) else {
-            continue;
-        };
-        asked.insert(key, now);
-        tokio::spawn(async move {
-            let mut ctx = tarpc::context::current();
-            ctx.deadline = Instant::now() + Duration::from_secs(120);
-            let ReplicateOrder {
-                group,
-                worker,
-                keys,
-                from,
-                table,
-            } = order;
-            match client.replicate(ctx, keys, from).await {
-                Ok(Ok(pages)) => tracing::info!(%group, %worker, table, pages, "replicated"),
-                Ok(Err(why)) => {
-                    tracing::warn!(%group, %worker, table, %why, "replication refused")
-                }
-                Err(error) => {
-                    tracing::warn!(%group, %worker, table, %error, "replication not delivered")
-                }
             }
         });
     }
@@ -714,7 +664,6 @@ mod tests {
     fn table(kv: u8) -> RoutingTable {
         RoutingTable {
             epoch: 1,
-            author: None,
             workers: vec![
                 RoutableWorker {
                     id: WorkerId(1),

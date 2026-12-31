@@ -236,13 +236,6 @@ impl StateMap {
         self.slot(ids[(atom / self.piece_atoms) as usize])
             + u64::from(atom % self.piece_atoms) * atom_elems
     }
-
-    /// Whether this is [`StateMap::whole`]'s layout, which needs no piece
-    /// table of its own.
-    #[must_use]
-    pub fn is_whole(&self) -> bool {
-        *self == Self::whole(self.slot_stride)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

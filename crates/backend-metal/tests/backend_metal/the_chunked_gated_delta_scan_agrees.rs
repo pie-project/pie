@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The chunked gated-delta prompt scan (`ssm/gdn_chunk.metal`) agrees with
 //! the sequential one an Apple10 profile runs (the staged scan): the bank
 //! each request leaves and every row's output, under the rms floor the
@@ -212,11 +210,10 @@ fn scan(
 
 #[test]
 fn the_chunked_gated_delta_scan_agrees() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let gpu = Gpu {
         device,
         handles: Handles::new(),

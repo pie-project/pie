@@ -119,9 +119,9 @@ jobs:
         run: |
           python3 -m pip install maturin
           bash scripts/build-share.sh packages/python/server/python/pie/share/pie
-          remap="$(python3 scripts/build-path-audit.py --cargo-config)"
+          export RUSTFLAGS="$(python3 scripts/build-path-audit.py --rustflags)"
           cd packages/python/server
-          python3 -m maturin build --profile dist --config "$remap" --target ${{ matrix.target.triple }} \
+          python3 -m maturin build --profile dist --target ${{ matrix.target.triple }} \
             --no-default-features --features ${{ matrix.target.features }} --out dist \
             ${{ matrix.target.manylinux && format('--compatibility {0}', matrix.target.manylinux) || '' }}
           cd ../../..
@@ -142,8 +142,13 @@ jobs:
         with:
           python-version: '3.12'
       - run: bash scripts/build-share.sh packages/python/server/python/pie/share/pie
-      - run: python -m pip install maturin && maturin sdist --out dist
-        working-directory: packages/python/server
+      - run: python -m pip install maturin && bash packages/python/server/build-sdist.sh
+      - name: it compiles where it is unpacked
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf packages/python/server/dist/*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP"/unpacked/*
+          cargo check -p pie-server-py --no-default-features
       - uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
@@ -175,7 +180,7 @@ jobs:
           case "${{ inputs.package }}" in
             pie-client) smoke/bin/pip install dist/*.whl && smoke/bin/python -c "import pie_client" && smoke/bin/pie-client --help >/dev/null ;;
             inferlet)   smoke/bin/pip install dist/*.whl && smoke/bin/pip show inferlet >/dev/null ;;  # `import inferlet` needs a componentize-py build
-            pie-server) smoke/bin/pip install dist/pie_server-*-manylinux*x86_64.whl && smoke/bin/python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert (server._SHARE_DIR / 'policies/default.wasm').is_file(), 'the wheel ships no policies'" ;;
+            pie-server) smoke/bin/pip install dist/pie_server-*-manylinux*x86_64.whl && smoke/bin/python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35.poem', 'importers/lib/codec.poem')), 'the wheel ships no whole share/pie'" ;;
           esac
       - if: inputs.dry_run == false
         uses: pypa/gh-action-pypi-publish@release/v1

@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 use crate::common::{bytes, f32s, mask_bits, mask_words, u32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -8,10 +7,10 @@ use poem_ir::Dtype;
 
 #[test]
 fn mma_attention_matches_fp64() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     // The simdgroup-matrix form, and where the chip has the tensor ops the

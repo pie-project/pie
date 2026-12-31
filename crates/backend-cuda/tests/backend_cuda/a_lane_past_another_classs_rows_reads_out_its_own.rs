@@ -7,23 +7,16 @@
 //! as an encoder's pass beside another request's decode does. What the
 //! decodes rank over their own token rows feeds what they read out.
 
+use crate::common::Weights;
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
+use crate::common::micro::{self, CONTEXT, HEAD_DIM, HEADS, PAGE, WIDTH, w};
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, ops, trace_hybrid,
-};
-use poem_compiler::Budget;
+use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, fact, ops, trace_hybrid};
 use poem_compiler::testing;
 
 const VOCAB: u32 = 128;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
-const PAGE: u32 = 16;
 const PROMPT: u32 = 40;
 const SLOTS: u32 = 4;
 
@@ -34,42 +27,20 @@ struct Micro;
 impl ForwardHybrid for Micro {
     fn states(&self) -> StateRows {
         let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
+        micro::kv(&mut spec, HEADS, HEAD_DIM);
         spec
     }
 
     fn forward(&self, inputs: Input) {
-        inputs
-            .recorder()
-            .declare_switch("reading", &["text", "float"]);
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+        (inputs.recorder()).declare_switch("reading", &["text", "float"]);
         let table = w("embed", u64::from(VOCAB), WIDTH);
         let float = inputs.on(fact::switch_is("reading", "float"));
         let f = ops::gather::embed(&float.tokens(), &table, VOCAB);
-        poem::output(
-            "float",
-            &ops::linear::matmul(&f, &w("f", WIDTH, WIDTH)),
-            None,
-        );
+        let f = ops::linear::matmul(&f, &w("f", WIDTH, WIDTH));
+        poem::output("float", &f, None);
         let text = inputs.on(fact::switch_is("reading", "text"));
         let x = ops::gather::embed(&text.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            text.kv(KV_ROW),
-            &text.write_page(KV_ROW),
-            &text.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &text, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, false, None, None,
-            false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+        let h = micro::attended(&text, &x, false);
         let picked = ops::gather::embed(&ops::sampling::argmax(&[&h]), &table, VOCAB);
         let (best, _) = ops::sampling::top_k(&h, 8);
         let best = ops::linear::matmul(&ops::elemwise::cast(&best, Dtype::Bf16), &w("b", WIDTH, 8));
@@ -80,22 +51,7 @@ impl ForwardHybrid for Micro {
 }
 
 fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
-    let contract = contract_for(trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((graphs, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(
-            trace.clone(),
-            &contract,
-            path,
-            Budget::new(4, 64),
-            256,
-            SLOTS,
-        )
-    })
-    .expect("the shell loads");
+    let mut shell = micro::load(trace, path, (4, 64), CONTEXT, SLOTS, micro::pinned(graphs));
     let pages: Vec<Vec<u32>> = (0..SLOTS)
         .map(|slot| {
             let per = 256 / PAGE;
@@ -144,9 +100,6 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) {
             .collect();
         shell.fire_rows(&seated, &want).expect("the fire serves")
     };
-    for slot in 0..SLOTS {
-        shell.open(slot).expect("a slot opens");
-    }
     let prompt = |salt: u32| -> Vec<u32> {
         (0..PROMPT)
             .map(|t| (t * 7 + 11 + salt * 13) % VOCAB)

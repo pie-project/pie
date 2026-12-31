@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The gated-delta scans agree: each kernel fired directly from its file
 //! (`ssm/gated_delta.metal`'s per-step and committed entries) and each
 //! through `backend_metal::kernels_metal::ssm`'s dispatch (the step, committed and chunked
@@ -82,23 +80,24 @@ fn compare(want: &[f32], got: &[f32]) -> (f64, f64) {
 
 #[test]
 fn the_scans_agree() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     scans_agree("");
 }
 
 /// The staged scan, as an Apple10 profile picks it.
 #[test]
 fn the_staged_scans_agree() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     scans_agree("[kernel]\ngdn.scan = \"staged\"");
 }
 
 fn scans_agree(kernel: &str) {
     let tuning = backend_metal::chip::tuning(kernel, false);
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
 

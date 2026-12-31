@@ -2,7 +2,6 @@ pub mod api;
 pub mod boot;
 pub mod check;
 pub mod chip;
-pub mod comm;
 pub mod device;
 pub mod encode;
 pub mod guest;
@@ -15,7 +14,7 @@ pub mod tuning;
 
 pub use boot::open;
 
-/// The built-in kernel specs this backend implements (`kernels/gpu/optim.star`).
+/// The built-in kernel specs this backend implements (`kernels/vulkan/`).
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {
     poem_compiler::kernels::builtin_specs("vulkan")

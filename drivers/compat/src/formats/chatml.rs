@@ -16,6 +16,7 @@ pub mod demux;
 pub mod prompt;
 
 use crate::args::Args;
+use crate::tools::schema::{retojson, tojson};
 use crate::vision::Vision;
 use crate::{Effort, Message};
 use inferlet::pieces::{Encoded, Mark, Pieces};
@@ -899,8 +900,7 @@ pub fn parse_json_call(span: &str) -> Option<(String, String)> {
 }
 
 /// A `<function=NAME><parameter=K>V</parameter>…</function>` span as the
-/// name and its arguments' JSON object; each value JSON where it reads as
-/// JSON, and a string where it does not.
+/// name and its arguments' JSON object, each value the text the model wrote.
 pub fn parse_call(span: &str) -> Option<(String, String)> {
     const FUNCTION_OPEN: &str = "<function=";
     const FUNCTION_CLOSE: &str = "</function>";
@@ -922,97 +922,10 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         let end = value.find(PARAMETER_CLOSE)?;
         let text = value[..end].strip_prefix('\n').unwrap_or(&value[..end]);
         let text = text.strip_suffix('\n').unwrap_or(text);
-        let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
-        arguments.insert(key, parsed);
+        arguments.insert(key, Value::String(text.to_string()));
         body = &value[end + PARAMETER_CLOSE.len()..];
     }
     Some((name, Value::Object(arguments).to_string()))
-}
-
-/// The arguments of a call to one of `tools`, `True`, `False` and `None` read
-/// as JSON's where the tool's schema has the argument a boolean or nullable:
-/// Qwen3-Coder's template shows the model its past calls spelled so. One the
-/// schema has a string, or does not name, stays the text it is.
-pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<String> {
-    let tool = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let tool = tool.get("function").cloned().unwrap_or(tool);
-        (tool["name"] == name).then_some(tool)
-    })?;
-    let properties = tool["parameters"]["properties"].as_object()?;
-    let mut arguments: Value = serde_json::from_str(arguments).ok()?;
-    for (key, value) in arguments.as_object_mut()? {
-        let (kind, read) = match value.as_str() {
-            Some("True") => ("boolean", Value::Bool(true)),
-            Some("False") => ("boolean", Value::Bool(false)),
-            Some("None") => ("null", Value::Null),
-            _ => continue,
-        };
-        if properties.get(key).is_some_and(|of| allows(of, kind)) {
-            *value = read;
-        }
-    }
-    Some(arguments.to_string())
-}
-
-/// Whether `schema` names `kind` among its types: its `type`, one or a list,
-/// or a branch of its `anyOf` or `oneOf`; OpenAPI's `nullable` names null.
-fn allows(schema: &Value, kind: &str) -> bool {
-    let branches = |key: &str| {
-        schema[key]
-            .as_array()
-            .is_some_and(|of| of.iter().any(|branch| allows(branch, kind)))
-    };
-    schema["type"] == kind
-        || schema["type"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|named| named == kind))
-        || branches("anyOf")
-        || branches("oneOf")
-        || (kind == "null" && schema["nullable"] == true)
-}
-
-/// JSON as the reference template writes it: Jinja's `tojson`, which is
-/// Python's `json.dumps` with `", "` and `": "` between items, keys in the
-/// order they came, and non-ASCII text as it is.
-pub fn tojson(value: &Value) -> String {
-    let mut out = String::new();
-    write_json(value, &mut out);
-    out
-}
-
-fn write_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&Value::String(key.clone()).to_string());
-                out.push_str(": ");
-                write_json(item, out);
-            }
-            out.push('}');
-        }
-        scalar => out.push_str(&scalar.to_string()),
-    }
-}
-
-/// A JSON document re-written as `tojson` writes it; text that is not JSON
-/// stays as it is.
-pub fn retojson(text: &str) -> String {
-    serde_json::from_str::<Value>(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
 }
 
 #[cfg(test)]
@@ -1030,44 +943,15 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_the_model_and_args_and_refused_by_name() {
-        use serde_json::json;
-        let model = |format: &str| json!({ "format": format });
-        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(qwen35()));
-        let over = json!({"reasoning_effort": false, "trims": true});
-        assert_eq!(
-            Variant::stated(&model("qwen38"), &over),
-            Variant::stated(&model("ornith15"), &json!({}))
-        );
-        // A template told it knows no block cues and keeps none.
-        let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();
-        assert!(!none.think_cue && !none.preserve_thinking);
-        for meta in [Value::Null, json!({}), json!({"tools": "json"})] {
-            let why = Variant::stated(&meta, &json!({})).unwrap_err();
-            assert!(why.contains("states its `format`"), "{why}");
-        }
-        let why = Variant::stated(&model("qwen35"), &json!({"format": "qwen38"})).unwrap_err();
-        assert!(why.contains("stated by its meta"), "{why}");
-        for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
-            let mut args = json!({});
-            args[key] = value;
-            let why = Variant::stated(&model("qwen35"), &args).unwrap_err();
-            assert!(why.contains(key), "{why}");
-        }
-        for tools in [serde_json::json!("yaml"), true.into()] {
-            let why = Variant::stated(&model("qwen35"), &json!({ "tools": tools })).unwrap_err();
-            assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
-        }
-        assert!(Variant::stated(&model("qwen35"), &serde_json::json!([1])).is_err());
-    }
-
-    #[test]
-    fn a_call_reads_back_with_json_values_where_they_read() {
+    fn a_call_reads_back_with_its_values_as_text() {
         let call = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
                     <parameter=days>\n3\n</parameter>\n</function>";
         assert_eq!(
             parse_call(call),
-            Some(("get_weather".into(), r#"{"city":"Paris","days":3}"#.into()))
+            Some((
+                "get_weather".into(),
+                r#"{"city":"Paris","days":"3"}"#.into()
+            ))
         );
     }
 

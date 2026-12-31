@@ -556,22 +556,10 @@ pub fn webp(rgb: &[u8], alpha: Option<&[u8]>, width: u32, height: u32) -> Result
 mod tests {
     use super::*;
 
-    #[test]
-    fn still_every_case() {
-        a_png_decodes_back_to_the_pixels_it_encoded();
-        a_covering_resize_is_pillow_s_to_the_byte();
-        a_cubic_resize_without_antialiasing_is_opencv_s();
-        a_crop_cuts_within_and_pads_past_the_picture();
-        a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
-        jpeg_and_webp_carry_the_same_picture();
-        a_jpeg_decodes_to_the_bytes_pillow_reads();
-        a_picture_turns_upright_as_its_exif_says();
-        a_picture_that_shows_through_is_resized_and_laid_over_as_pillow_does();
-    }
-
     /// Pillow 13's `resize` of an RGBA picture, and its `paste` of one by its
     /// own alpha over white; a png keeps the alpha, and an opaque picture
     /// decodes to none.
+    #[test]
     fn a_picture_that_shows_through_is_resized_and_laid_over_as_pillow_does() {
         let rgb: Vec<u8> = (0..72).map(|i| (i * 37 + 11) as u8).collect();
         let alpha: Vec<u8> = (0..24).map(|i| (i * 53) as u8).collect();
@@ -619,6 +607,7 @@ mod tests {
         assert_eq!(over([204, 153], true), nearest);
     }
 
+    #[test]
     fn a_png_decodes_back_to_the_pixels_it_encoded() {
         let (w, h) = (7u32, 5u32);
         let rgb = gradient(w, h);
@@ -631,6 +620,7 @@ mod tests {
     /// Two white quarters of a 4 x 4 still touching at its center, at 8 x 8:
     /// the bytes Pillow's bicubic and Lanczos make of it, each. Kept
     /// unrounded between the passes, what overshoots would lie up to 11 off.
+    #[test]
     fn a_covering_resize_is_pillow_s_to_the_byte() {
         let quarters: Vec<u8> = (0..16)
             .flat_map(|i| [255 * u8::from((i / 8 == 0) == (i % 4 < 2)); 3])
@@ -665,6 +655,7 @@ mod tests {
     }
 
     /// `cv2.resize` of a 5 x 7 pattern to 3 x 4, in floats, rounded after.
+    #[test]
     fn a_cubic_resize_without_antialiasing_is_opencv_s() {
         let pattern: Vec<u8> = (0..5u32)
             .flat_map(|y| (0..7u32).map(move |x| (y, x)))
@@ -683,6 +674,7 @@ mod tests {
 
     /// A window over a picture: what it covers is the picture's, what it
     /// reaches past is the fill.
+    #[test]
     fn a_crop_cuts_within_and_pads_past_the_picture() {
         let (w, h) = (4u32, 3u32);
         let rgb = gradient(w, h);
@@ -698,6 +690,7 @@ mod tests {
 
     /// A picture set on a larger canvas reads itself mirrored past its
     /// edges: about the edge pixel (reflect) or the edge (symmetric).
+    #[test]
     fn a_mirrored_canvas_reads_the_picture_as_numpy_pads_it() {
         // One row `a b c` (the red channel 1, 2, 3), padded 4 left, 2 right.
         let rgb: Vec<u8> = [1u8, 2, 3].iter().flat_map(|&v| [v, 0, 0]).collect();
@@ -735,6 +728,7 @@ mod tests {
 
     /// A 16 x 8 4:2:0 JPEG Pillow wrote, and the bytes Pillow (libjpeg-turbo)
     /// reads back from it: what every release's processor is given.
+    #[test]
     fn a_jpeg_decodes_to_the_bytes_pillow_reads() {
         const JPEG: [u8; 350] = [
             255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0,
@@ -784,6 +778,7 @@ mod tests {
 
     /// A 3 x 2 PNG of six shades carrying each EXIF orientation in an `eXIf`
     /// chunk, and the shades Pillow's `ImageOps.exif_transpose` lays out.
+    #[test]
     fn a_picture_turns_upright_as_its_exif_says() {
         let upright: [&[&[u8]]; 8] = [
             &[&[0, 1, 2], &[3, 4, 5]],
@@ -832,6 +827,7 @@ mod tests {
         })
     }
 
+    #[test]
     fn jpeg_and_webp_carry_the_same_picture() {
         let (w, h) = (16, 8);
         let src = gradient(w, h);

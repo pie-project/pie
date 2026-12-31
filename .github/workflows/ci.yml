@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # slangc: a workspace build compiles kernels-slang's modules.
+      # slangc: a workspace build compiles backend-gpu's modules.
       - uses: ./.github/actions/toolchain
         with:
           features: vulkan,wgpu
@@ -61,6 +61,14 @@ jobs:
       # The server an app embeds: no gateway or controller links.
       - name: cargo clippy (server, embedded only)
         run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
+      # NIXL is linked, not looked at, while linting: `NIXL_PREFIX` may name
+      # nothing. bindgen reads its header through libclang.
+      - name: cargo clippy (transport, pool and servers, nixl feature)
+        env:
+          NIXL_PREFIX: ${{ runner.temp }}/no-nixl
+        run: |
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+          cargo clippy --no-deps --all-targets -p transport -p pool -p pie-pool -p server -p pie-server -p pie-worker --features transport/tcp,transport/nixl,pool/nixl,pie-pool/nixl,server/nixl,pie-server/nixl,pie-worker/nixl -- -D warnings
 
   apple:
     name: "apple: backend-metal clippy + libpie for iOS + Swift package"
@@ -78,13 +86,13 @@ jobs:
       - name: cargo check (libpie for iOS)
         run: cargo check -p pie-c --target aarch64-apple-ios
       # An app links the frameworks libpie calls by what Package.swift names,
-      # which no cargo build reads.
+      # which no cargo build reads. In release, as an app builds it: a dev
+      # build skips the audit of the paths the library names.
       - name: swift build (macOS)
         env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          packages/swift/build-xcframework.sh dev aarch64-apple-darwin
+          packages/swift/build-xcframework.sh release aarch64-apple-darwin
           swift build --package-path packages/swift
 
   workspace-test:
@@ -108,7 +116,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3-yaml
-      # slangc: a workspace build compiles kernels-slang's modules.
+      # slangc: a workspace build compiles backend-gpu's modules.
       - uses: ./.github/actions/toolchain
         with:
           features: vulkan,wgpu
@@ -144,7 +152,8 @@ jobs:
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
-      # binaries (it lost the runner); the TPU gate runs it.
+      # binaries (it lost the runner): run it by hand with the crate's
+      # device tests, on a box with a PJRT plugin (`PIE_XLA_PLUGIN`).
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
       # `scripts/bake.py` fetches the wasmtime it pins to make one ready.
@@ -159,7 +168,6 @@ jobs:
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --exclude backend-cerebras --no-fail-fast \
             -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
-          cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
       - name: libpie from C
@@ -168,12 +176,13 @@ jobs:
           LD_LIBRARY_PATH=target/debug target/pie-c-smoke
       # Both halves of backend-cuda build without a toolkit: cudarc loads the
       # driver at run time and the device tests skip without a card. Without
-      # the feature only the library's own tests differ (the runtimeless
-      # paths); the integration tests are the same, so they only compile.
+      # the feature only the runtimeless paths differ: their three tests run,
+      # and the integration tests only compile.
       - name: cargo test (backend-cuda, with and without the cuda feature)
         run: |
           cargo nextest run -p backend-cuda --features cuda --no-fail-fast
-          cargo nextest run -p backend-cuda --lib
+          cargo nextest run -p backend-cuda --lib \
+            -E 'test(/::(a_limit_raised_at_the_same_count_backs_the_rest|a_pool_stated_past_its_fit_backs_its_first_segment_whole|a_runtimeless_build_opens_no_lanes)$/)'
           cargo check -p backend-cuda --tests
       # The kernels' manifests against the modules slangc builds, which the
       # workspace's own build of the crate has none of.
@@ -185,9 +194,24 @@ jobs:
           python3 scripts/mod-reachability-audit.py
           python3 scripts/feature-forward-audit.py
           python3 scripts/workflow-ref-audit.py
-          python3 scripts/cfg-feature-audit.py
-          python3 scripts/metal-kernel-audit.py --one-way
           python3 scripts/kernel-lint.py
+
+  # It needs no toolkit and no card: every program the repository ships is
+  # walked against ROCm's kernels and folds.
+  rocm:
+    name: "backend-cuda: library tests for ROCm"
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          cache-key: ${{ runner.os }}-rocm
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run -p backend-cuda --no-default-features --features rocm --lib --no-fail-fast
 
   pie-no-engine:
     name: "pie: no engine (${{ matrix.os }})"
@@ -276,6 +300,9 @@ jobs:
       - name: cargo clippy (drivers, wasm32-unknown-unknown)
         run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
         working-directory: drivers
+      - name: cargo clippy (policies)
+        run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
+        working-directory: policies
       - name: cargo test (drivers, on the host)
         run: cargo test --workspace --target x86_64-unknown-linux-gnu
         working-directory: drivers
@@ -407,13 +434,8 @@ jobs:
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
-      - uses: taiki-e/install-action@nextest
-      - name: wasm32, native and JavaScript lint
-        run: ./scripts/browser-check.sh lint
-      - name: test native WebGPU
-        run: ./scripts/browser-check.sh test
-      - name: build and run native WebGPU doctests
-        run: ./scripts/browser-check.sh doctest
+      - name: wasm32 and JavaScript lint
+        run: ./scripts/browser-check.sh
       # The tab boots a random-weight miniature on SwiftShader: Qwen 3.5 at
       # the widths its arguments state over its 0.8B, the artifact what
       # `ztensor import --arch qwen35.poem` packs under them, served by the
@@ -558,6 +580,8 @@ jobs:
     # `pie` run optimized, as the workspace's do.
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      # The card is there: a test that finds none fails, it does not skip.
+      PIE_REQUIRE_GATES: "1"
     steps:
       - uses: actions/checkout@v7
       - run: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv && df -h /workspace

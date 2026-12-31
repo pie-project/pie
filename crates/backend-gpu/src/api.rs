@@ -274,9 +274,6 @@ pub struct Gpu<B: Host> {
     /// The rows of the loaded model's widest token table: a token id a
     /// guest resolves at or past it is out of bounds.
     vocab: Option<u32>,
-    /// What the work behind serving was last said to be doing
-    /// ([`Gpu::behind_state`]).
-    said_behind: Option<&'static str>,
     /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
     #[cfg(not(target_arch = "wasm32"))]
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
@@ -295,28 +292,6 @@ pub struct Gpu<B: Host> {
 }
 
 impl<B: Host> Gpu<B> {
-    /// The pending frame's numbers, each step's rows read back from its
-    /// readout seats where not read yet ([`Engine::settle_frame`] takes
-    /// them from here): what frees the seats on an idle turn.
-    fn take_pending_rows(&mut self) -> EngineResult<()> {
-        let (Some((_, pending)), Some(shell)) = (self.pending.as_mut(), self.shell.as_mut()) else {
-            return Ok(());
-        };
-        for step in pending.iter_mut().filter(|step| step.rows.is_none()) {
-            step.rows = Some(shell.rows_of(&step.landed).map_err(fault)?);
-        }
-        Ok(())
-    }
-
-    /// What the work left behind serving is doing now, said once each time
-    /// it changes: running, or why it does not run.
-    fn behind_state(&mut self, state: &'static str) {
-        if self.said_behind != Some(state) {
-            self.said_behind = Some(state);
-            tracing::info!(state, "behind serving: {state}");
-        }
-    }
-
     /// The lanes of `step` that land in a class the kernels refuse, each
     /// told so ([`crate::naming::Unservable::told`]): a pass that reads
     /// nothing out binds no program its bind could refuse.
@@ -417,27 +392,27 @@ impl<B: Host> Gpu<B> {
     }
 
     /// Under a stated submit bound, where `step` is past it even a layer at
-    /// a time: the piece to fire before it and the rest, cut at the ratio
-    /// read now (`crate::submit::next_cut`). `None` where it is admitted as
+    /// a time: the piece to fire before it, the rest, and the lane cut, at the
+    /// ratio read now (`crate::submit::next_cut`). `None` where it is admitted as
     /// it is, where no bound is stated, or where it cannot be cut (then
     /// refused by name as it is admitted, the reason said here).
-    fn next_piece(&mut self, step: &Step) -> Option<(Step, Step)> {
+    fn next_piece(&mut self, step: &Step) -> Option<(Step, Step, u32)> {
         let shell = self.shell.as_mut()?;
         shell.track();
         let held = shell.submit_bound()?;
         let rows = crate::submit::StepRows::of(step);
         match crate::submit::next_cut(held, step, &shell.trace().facts) {
             Ok(None) => None,
-            Ok(Some((piece, rest, piece_rows))) => {
+            Ok(Some((piece, rest, lane))) => {
                 tracing::debug!(
                     rows = rows.rows,
                     lanes = rows.lanes,
                     keys = rows.keys,
-                    piece_rows,
+                    piece_rows = piece.lanes[0].rows(),
                     ratio = held.ratio_for(rows),
                     "submit bound: a step past the bound a layer at a time: a piece cut by rows"
                 );
-                Some((piece, rest))
+                Some((piece, rest, lane))
             }
             Err(why) => {
                 tracing::warn!(
@@ -477,7 +452,6 @@ impl<B: Host> Gpu<B> {
             guest_built: 0,
             warned_in_fire: false,
             vocab: None,
-            said_behind: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_comm: None,
             overlay_root: 0,
@@ -1342,9 +1316,7 @@ where
             .map_err(fault)?;
         // The dense kernel at each rung as a stored or committed settle of
         // the load's key decided it, else the nearest settle's or the
-        // curves': nothing fires before ready; what no settle decided is
-        // weighed behind serving (`Engine::measure_behind`) and stored for
-        // the next load. What a newly taken kernel binds is built by a
+        // curves'. What a newly taken kernel binds is built by a
         // second bind walk, and what it walked is the load's; where the
         // settle changed no pick, every shape binds what the first walk
         // built, and there is none.
@@ -1355,11 +1327,6 @@ where
         let settling = crate::Instant::now();
         let picks = shell.dense_picks().clone();
         shell.settle_dense().map_err(fault)?;
-        tracing::info!(
-            engine = B::KIND,
-            "after load phases: the behind probe is laid"
-        );
-        shell.lay_behind_probe().map_err(fault)?;
         tracing::info!(
             settle_ms = settling.elapsed().as_millis() as u64,
             "load phases: the dense settle's picks (nothing fires before ready)"
@@ -1458,7 +1425,6 @@ where
             ports: B::ports(),
             geometry: GeometryClass::DeviceGeometry,
 
-            kv_handle: None,
             media_encode: false,
             rs_verbs: shell.serves_rs_verbs(),
             // Windowed layers are ring + buffer (CONTRACT-BC 19, 21).
@@ -1629,74 +1595,20 @@ where
         self.submit_with_frame_id(None, frame)
     }
 
-    fn measures_behind(&self) -> bool {
-        self.shell.as_ref().is_some_and(Shell::measures_behind)
-    }
-
-    fn behind_need(&self) -> Option<engine::BehindNeed> {
-        self.shell.as_ref().and_then(Shell::behind_need)
-    }
-
-    fn measure_behind(&mut self, behind: &engine::BehindServing<'_>) -> EngineResult<bool> {
-        // A frame whose numbers are not yet taken holds its readout seats,
-        // which a settle fire would write: on an idle turn they are taken
-        // now (they are due anyway; the frame's settle reads them back from
-        // here), so the seats are free for what runs behind serving.
-        if self.pending.is_some() {
-            self.take_pending_rows()?;
-        }
+    fn await_device(&mut self) -> EngineResult<()> {
         let Some(shell) = self.shell.as_mut() else {
-            return Ok(false);
+            return Ok(());
         };
-        shell.set_served_step(behind.step);
-        // The settle's ranges, decode's rows before the large ones, where
-        // the runtime took the slots its next fire asks for. Behind serving
-        // is the settle alone: a stale rate or curve needs device buffers
-        // of its own, which nothing lays after ready, and is served by its
-        // stale figure until the export round or `pie-tune`.
-        let need = shell.behind_need();
-        let seats_short = match (need, behind.seats) {
-            (Some(need), Some(seats)) => seats.len() < need.lanes as usize,
-            _ => false,
-        };
-        // A point longer than one decode step never runs behind serving
-        // (an arrival landing on it would wait for it): the settle ends
-        // there, what it decided stored, the rest of its ranges serving
-        // the fallback picks until the export round or `pie-tune` weighs
-        // them.
-        if need.is_some_and(|need| need.long) {
-            shell.end_behind_settle();
-            return Ok(false);
-        }
-        if !shell.measures_behind() {
-            return Ok(false);
-        }
-        if seats_short {
-            self.behind_state(
-                "waiting: the pool holds no room for one settle point's slots beyond live work \
-                 (the settle runs on a later idle turn; the fallback picks serve)",
-            );
-            return Ok(false);
-        }
-        self.behind_state("running: the dense settle");
-        let Some(shell) = self.shell.as_mut() else {
-            return Ok(false);
-        };
-        let fired = shell
-            .measure_behind(behind.others, behind.arrived, behind.seats)
-            .map_err(fault)?;
-        // What the settle decided so far, kept in the user's profile for
-        // the next load of the same curves, model, rungs and build.
-        if let Some(settled) = shell.take_settled() {
-            let rates = profile::rates::Rates {
-                dense_settled: vec![settled],
-                ..profile::rates::Rates::default()
-            };
-            if let Err(why) = B::save_rates(shell.device(), &self.boot, &rates) {
-                tracing::warn!(%why, "the dense settle was not kept in the profile");
+        // A step harvested lost is told so and out of flight: on to the rest.
+        loop {
+            let flying = shell.inflight.len();
+            match shell.drain() {
+                Ok(()) => break,
+                Err(_) if shell.inflight.len() < flying => {}
+                Err(why) => return Err(fault(why)),
             }
         }
-        Ok(fired)
+        self.programs.quiesce().map_err(refusal)
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -1857,13 +1769,6 @@ where
         layout.state(&facts).map_err(|why| step_fault(program, why))
     }
 
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        let shell = self.shell.as_ref().ok_or_else(unloaded::<B>)?;
-        self.programs
-            .rebind_slots(shell.pools(), &rebind)
-            .map_err(refusal)
-    }
-
     fn register(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {
         let registered = self.programs.register(registration).map_err(refusal);
         self.count_registered();
@@ -2003,17 +1908,15 @@ where
         Ok(bound)
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         if let (Some(held), Some(shell)) = (self.adapters.remove(&id), self.shell.as_mut()) {
             shell.release_adapter(&held);
         }
-        // A guest's tables lie in its slots and its scratch in a buffer of
-        // its own: nothing standing in the span.
         self.programs.close_instance(id).map_err(refusal)?;
         if let Some(shell) = self.shell.as_ref() {
             shell.beam_forget(id);
         }
-        Ok(0)
+        Ok(())
     }
 
     fn adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {
@@ -2152,10 +2055,6 @@ where
             .map(|()| 0)
             .map_err(fault)
     }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        self.loaded_mut()?.weight_uses().map_err(fault)
-    }
 }
 
 impl<B: Host> engine::Tiers for Gpu<B>
@@ -2195,25 +2094,6 @@ where
         let copied = self.loaded_mut()?.copy_slots(copy).map_err(fault);
         self.count_drained();
         copied
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        let read = self.loaded_mut()?.read_tier_slots(slots).map_err(fault);
-        self.count_drained();
-        read
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        let written = self
-            .loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault);
-        self.count_drained();
-        written
     }
 
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {
@@ -2405,11 +2285,13 @@ where
             // estimated where no bound is stated.
             let mut rest: Option<Step> = None;
             let mut piece_failed = None;
+            // The lanes whose leading pieces ran.
+            let mut cut: Vec<u32> = Vec::new();
             loop {
                 let current = rest.as_ref().unwrap_or(step);
                 // The first piece at the ratio read now: the pieces landed
                 // before move it (`crate::submit::Measured`).
-                let Some((piece, after)) = self.next_piece(current) else {
+                let Some((piece, after, lane)) = self.next_piece(current) else {
                     break;
                 };
                 if self.admit_step(&piece, at).is_some() {
@@ -2425,12 +2307,16 @@ where
                     shell.estimate_next(None);
                 }
                 if let Err(error) = fired {
-                    piece_failed = Some(error);
+                    piece_failed = Some(crate::submit::of_piece(error, lane));
                     break;
+                }
+                if !cut.contains(&lane) {
+                    cut.push(lane);
                 }
                 rest = Some(after);
             }
             if let Some(error) = piece_failed {
+                let error = crate::submit::past_pieces(error, step, &cut);
                 self.hold_prologues(&error);
                 if error.stops_frame_at(index) {
                     refused = Some(error);
@@ -2444,6 +2330,7 @@ where
             if let Some(refused_lanes) =
                 (self.unserved_lanes(step)).or_else(|| self.admit_step(step, at))
             {
+                let refused_lanes = crate::submit::past_pieces(refused_lanes, step, &cut);
                 self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);
@@ -2453,7 +2340,8 @@ where
                 self.count_built();
                 return Err(refused_lanes);
             }
-            let fired = B::step(self, step, at);
+            let fired = B::step(self, step, at)
+                .map_err(|error| crate::submit::past_pieces(error, step, &cut));
             if let Some(shell) = self.shell.as_mut() {
                 shell.split_next(None);
                 shell.estimate_next(None);

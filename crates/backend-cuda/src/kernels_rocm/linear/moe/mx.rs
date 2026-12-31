@@ -20,10 +20,9 @@ pub(super) fn matmul_select_mxfp4(
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
-    debug_assert!(
-        bias.is_none_or(|bias| bias.dtype == x.dtype),
-        "the expert bias rides the activation's dtype"
-    );
+    if let Some(bias) = bias {
+        reads(op, "the experts' bias", bias.dtype, x.dtype)?;
+    }
     let fan = selected(op, x, routes, y)?;
     if x.width == 0 || !x.width.is_multiple_of(MXFP4_BLOCK) {
         return Err(refuse(
@@ -404,30 +403,8 @@ pub fn fp8_tiles(x: Tensor, codes: Tensor, scales: Tensor, y: &Tensor) -> bool {
         && u64::from(scales.width) == 4 * n.div_ceil(128) * k.div_ceil(128)
 }
 
-/// An fp8 bank (`e4m3tile128`, its codes made canonical at load) against
-/// the routes' activation rows (bf16) quantized as e4m3 under f32 scales a
-/// 1x128 block (`quantized_codes`), on the FP8 matrix core: at decode
-/// batches items of the least of 16, 32 and 64 routes holding what an expert
-/// averages; past 64 routes an expert the prefill tile, items of 128 against
-/// 256 weight rows. An expert past its item takes another.
-pub fn matmul_select_fp8_mfma(
-    ctx: &Ctx,
-    x: Tensor,
-    codes: Tensor,
-    scales: Tensor,
-    routes: Tensor,
-    y: &mut Tensor,
-    table: ExpertTable,
-) -> Result<(), Error> {
-    const OP: &str = "linear.indexed_matmul";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let (q, act_scales) =
-        crate::kernels_cuda::linear::act_quant::quantized_codes(ctx, OP, x, 128, false, 1)?;
-    matmul_select_fp8_quantized(ctx, x, q, act_scales, codes, scales, routes, y, table)
-}
-
-/// `matmul_select_fp8_mfma` over rows already quantized (`q`, `act_scales`
-/// of `x`'s rows, `x` itself the routes' bf16 rows they came from).
+/// A routed product over an fp8 bank on the matrix cores, the rows already
+/// quantized (`q`, `act_scales` of `x`'s rows, `x` itself the routes' bf16 rows they came from).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_select_fp8_quantized(
     ctx: &Ctx,

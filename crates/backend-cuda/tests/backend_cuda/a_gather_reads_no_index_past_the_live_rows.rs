@@ -3,6 +3,7 @@
 //! rows about so, and a pass short of its bucket followed what an earlier fire
 //! had left there, off the device's memory.
 
+use crate::common::i32_bytes;
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::kernels_cuda::Tensor;
 use poem::Dtype;
@@ -11,10 +12,6 @@ use poem_ir::{BoundAttr, KernelImpl, LaunchArg, PassOp};
 
 const ROWS: usize = 6;
 const WIDTH: usize = 5;
-
-fn bytes(values: &[i32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
 
 /// `fan` gathered rows a row of the window, `rows` of it live from `first`.
 fn gathered(device: &Context, fan: usize, first: usize, rows: usize) {
@@ -29,7 +26,7 @@ fn gathered(device: &Context, fan: usize, first: usize, rows: usize) {
         .collect();
     let held = |values: &[i32]| {
         let mut buffer = Buffer::zeroed(values.len() * 4).expect("a buffer");
-        buffer.write(0, &bytes(values)).expect("it lands");
+        buffer.write(0, &i32_bytes(values)).expect("it lands");
         buffer
     };
     let untouched = vec![-7; index.len() * WIDTH];
@@ -57,7 +54,7 @@ fn gathered(device: &Context, fan: usize, first: usize, rows: usize) {
             true => &wide[index[at] as usize * WIDTH..][..WIDTH],
             false => &untouched[..WIDTH],
         };
-        assert_eq!(row, bytes(want), "row {at}, live {live:?}");
+        assert_eq!(row, i32_bytes(want), "row {at}, live {live:?}");
     }
 }
 

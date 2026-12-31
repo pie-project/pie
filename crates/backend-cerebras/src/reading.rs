@@ -1152,20 +1152,6 @@ impl Reading {
         Ok(())
     }
 
-    /// One sequence's page table: lane slot 0's pages in order.
-    #[must_use]
-    pub fn one_sequence(&self) -> Vec<u32> {
-        let Some(g) = self.paging else {
-            return Vec::new();
-        };
-        // (the rest, and past lane slot 0's, the scratch page: the column's last)
-        let mut table = vec![g.pages - 1; (g.lanes * g.pages) as usize];
-        for (j, w) in table.iter_mut().take(g.pages as usize - 1).enumerate() {
-            *w = j as u32;
-        }
-        table
-    }
-
     /// The attention PEs told each lane slot's pages (`pages` a slot).
     pub fn write_pages(&self, rt: &mut dyn Fabric, table: &[u32]) -> R<()> {
         self.pages_held(table)?;

@@ -15,8 +15,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use fabric::control::{
-    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, PoolInfo, PoolOrders,
-    ProcessEvent, RoutingTable, StateReport, WorkerInfo, WorkerStatus,
+    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Neighbors, PoolInfo, ProcessEvent,
+    RoutingTable, StateReport, WorkerInfo, WorkerStatus,
 };
 use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
@@ -130,10 +130,9 @@ pub struct ControllerHandle {
     directory_rx: watch::Receiver<DirectoryView>,
     /// The cluster policies, when any run.
     cluster: Arc<Mutex<Option<Arc<cluster::Host>>>>,
-    /// What gateways and pools are told while no cluster policy runs. Held
+    /// What gateways are told while no cluster policy runs. Held
     /// here, as a watch whose sender is gone ends every wait on it at once.
     undecided: watch::Sender<GatewayDecisions>,
-    no_orders: watch::Sender<PoolOrders>,
     listen_addr: Option<String>,
     shutdown: CancellationToken,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -243,10 +242,6 @@ impl ControllerHandle {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn locate(&self, asker: WorkerId, keys: &[Key]) -> Vec<(WorkerId, String, u32)> {
-        self.directory.holders(asker, keys)
-    }
-
     pub fn link(&self, worker: WorkerId) -> Option<String> {
         self.directory.link(worker)
     }
@@ -290,26 +285,6 @@ impl ControllerHandle {
         }
     }
 
-    pub fn pool_orders_watch(&self, pool: PoolId) -> watch::Receiver<PoolOrders> {
-        match self.cluster.lock().unwrap().as_ref() {
-            Some(host) => host.pool_orders(pool),
-            None => self.no_orders.subscribe(),
-        }
-    }
-
-    pub(crate) async fn watch_pool_poll(&self, pool: PoolId, since: u64) -> PoolOrders {
-        loop {
-            let mut rx = self.pool_orders_watch(pool);
-            if rx.borrow().epoch > since {
-                return rx.borrow().clone();
-            }
-            match tokio::time::timeout(T_HANG, rx.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => return rx.borrow().clone(),
-            }
-        }
-    }
-
     /// Swaps the cluster policies for those `specs` names (SIGHUP): the new
     /// set loads whole, or the old one runs on. With none running, starts
     /// them.
@@ -326,9 +301,8 @@ impl ControllerHandle {
                 let host =
                     start_cluster(programs, self.gateway_rx.clone(), self.directory_rx.clone())?;
                 *self.cluster.lock().unwrap() = Some(host);
-                // Wakes who waits on the views that stood in for it.
+                // Wakes who waits on the view that stood in for it.
                 self.undecided.send_modify(|_| {});
-                self.no_orders.send_modify(|_| {});
                 Ok(())
             }
         }
@@ -463,10 +437,6 @@ pub fn embed(config: Config) -> ControllerHandle {
             heard: u64::MAX,
             ..GatewayDecisions::default()
         }),
-        no_orders: watch::Sender::new(PoolOrders {
-            epoch: cluster::NO_POLICY,
-            replicate: Vec::new(),
-        }),
         listen_addr: None,
         shutdown,
         tasks: Arc::new(Mutex::new(vec![actor_task, reaper_task, directory_task])),
@@ -567,31 +537,6 @@ pub async fn run(config: Config) -> Result<ControllerHandle> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lib_every_case() {
-        parse_overrides_fields();
-    }
-
-    fn parse_overrides_fields() {
-        let cfg = Config::parse(
-            r#"
-            listen = "127.0.0.1:9000"
-            heartbeat_timeout = "12s"
-            tick_interval = "500ms"
-            cluster_policies = ["my-policy.wasm"]
-            "#,
-        )
-        .expect("valid config parses");
-        assert_eq!(cfg.listen, "127.0.0.1:9000");
-        assert_eq!(cfg.heartbeat_timeout, Duration::from_secs(12));
-        assert_eq!(cfg.tick_interval, Duration::from_millis(500));
-        assert_eq!(cfg.cluster_policies, ["my-policy.wasm"]);
-        assert!(
-            Config::parse("heartbeat_timeout = 12").is_err(),
-            "a duration is written with its unit"
-        );
-    }
-
     #[tokio::test]
     async fn a_report_goes_out_as_a_directory_view_and_quiet_ones_do_not() {
         let handle = embed(Config::parse("").unwrap());
@@ -599,7 +544,6 @@ mod tests {
         handle.report_state(
             WorkerId(4),
             StateReport {
-                peer: Some("w:4".into()),
                 added: vec![[1; 32]],
                 full: true,
                 runs_added: vec![vec![[1; 32]]],
@@ -614,10 +558,6 @@ mod tests {
         assert_eq!(view.epoch, 1);
         assert_eq!(view.groups[0].1.sites, vec![WorkerId(4)]);
         assert_eq!(handle.link(WorkerId(4)), None);
-        assert_eq!(
-            handle.locate(WorkerId(9), &[[1; 32]]),
-            vec![(WorkerId(4), "w:4".to_string(), 1)]
-        );
         assert_eq!(handle.watch_directory_poll(0).await.epoch, 1);
 
         handle.report_state(WorkerId(4), StateReport::default());
@@ -670,20 +610,11 @@ mod tests {
             |view| view.epoch,
             |c, ctx, since| async move { c.watch_decisions(ctx, GatewayId(0), since).await },
         );
-        let mut orders = link.watch(
-            "watch_pool",
-            PoolOrders::default(),
-            |view| view.epoch,
-            |c, ctx, since| async move { c.watch_pool(ctx, PoolId(0), since).await },
-        );
-        for first in [
-            tokio::time::timeout(Duration::from_secs(5), decisions.changed()).await,
-            tokio::time::timeout(Duration::from_secs(5), orders.changed()).await,
-        ] {
-            first.expect("the view as it stands").unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(5), decisions.changed())
+            .await
+            .expect("the view as it stands")
+            .unwrap();
         decisions.borrow_and_update();
-        orders.borrow_and_update();
 
         let mut answers = 0;
         let second = tokio::time::sleep(Duration::from_secs(1));
@@ -692,7 +623,6 @@ mod tests {
             tokio::select! {
                 _ = &mut second => break,
                 changed = decisions.changed() => changed.unwrap(),
-                changed = orders.changed() => changed.unwrap(),
             }
             answers += 1;
         }

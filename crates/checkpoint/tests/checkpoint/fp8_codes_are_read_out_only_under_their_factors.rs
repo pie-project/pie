@@ -139,7 +139,6 @@ fn read_under(
     let contract = ModelContract {
         alignment: 256,
         tensors,
-        groups: Vec::new(),
         factors: (named.iter())
             .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
             .collect(),

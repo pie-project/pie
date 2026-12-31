@@ -88,12 +88,6 @@ pub struct WeightShape {
 }
 
 impl WeightShape {
-    /// Every atom resident: the bytes the weight takes unstreamed.
-    #[must_use]
-    pub fn all_bytes(&self) -> u64 {
-        self.slot_bytes.saturating_mul(u64::from(self.count))
-    }
-
     #[must_use]
     pub fn floor_bytes(&self) -> u64 {
         self.slot_bytes.saturating_mul(u64::from(self.floor_slots))
@@ -147,27 +141,6 @@ pub struct WeightResidency {
     /// never followed by one that names fewer atoms.
     #[serde(default)]
     pub held: bool,
-}
-
-/// How often fires read each atom since the engine last said, misses
-/// included: `(atom, reads)`, each atom at most once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightUses {
-    pub uses: Vec<(WeightAtom, u32)>,
-    /// Where each weight shape's atoms lie as this is answered, for an
-    /// engine that counts them: a statistic, which residency does not read.
-    #[serde(default)]
-    pub held: Vec<WeightHeld>,
-}
-
-/// A weight shape's atoms by where a fire reads them now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightHeld {
-    pub shape: ShapeId,
-    /// Atoms in a slot of the pool.
-    pub resident: u32,
-    /// Atoms read from the host copy, or streamed through staging.
-    pub host: u32,
 }
 
 /// The experts a fire's `routes` name, each once and ascending: what a

@@ -44,9 +44,9 @@ pub enum Kernel {
     /// The tensor-op tile of 32 bank rows, its contraction split between the
     /// threadgroup's 4 simdgroups: `m` activation rows a tile (16 or 32).
     Split { m: u32 },
-    /// The tensor-op tile of 64 bank rows over the whole contraction: `m`
-    /// activation rows a tile (32 or 64).
-    Tile { m: u32 },
+    /// The tensor-op tile of 64 bank rows over the whole contraction: 64
+    /// activation rows a tile.
+    Tile,
     /// The register-fed tensor-op tile (`ptq1_0_qmm_nax`): 64 activation rows
     /// by 64 bank rows, each half block decoded a step ahead of the multiply.
     Nax,
@@ -60,7 +60,7 @@ impl Kernel {
             Kernel::Qmv { vecs: 1 } => "ptq1_0_qmv_bfloat16",
             Kernel::Qmv { vecs } => symbol(&format!("ptq1_0_qmv_bfloat16_v{vecs}")),
             Kernel::Split { m } => symbol(&format!("ptq1_0_qmm_split_m{m}")),
-            Kernel::Tile { m } => symbol(&format!("ptq1_0_qmm_mpp_m{m}")),
+            Kernel::Tile => "ptq1_0_qmm_mpp_m64",
             Kernel::Nax => "ptq1_0_qmm_nax",
         }
     }
@@ -88,7 +88,7 @@ pub fn route(tuning: &Tuning, rows: u32, columns: u32) -> Kernel {
     } else if columns.is_multiple_of(NAX_COLUMNS) {
         Kernel::Nax
     } else {
-        Kernel::Tile { m: 64 }
+        Kernel::Tile
     }
 }
 
@@ -150,7 +150,7 @@ pub fn fire_kernel(
     let k = stated(op, contraction)?;
     let file = match kernel {
         Kernel::Qmv { .. } => PTQ1_0_FILE,
-        Kernel::Split { .. } | Kernel::Tile { .. } | Kernel::Nax => PTQ1_0_QMM_FILE,
+        Kernel::Split { .. } | Kernel::Tile | Kernel::Nax => PTQ1_0_QMM_FILE,
     };
     if kernel == Kernel::Nax && !columns.is_multiple_of(NAX_COLUMNS) {
         return Err(refuse(
@@ -199,9 +199,9 @@ pub fn fire_kernel(
                 k.arg(),
             ],
         ),
-        Kernel::Tile { m: tile_m } => ctx.fire(
+        Kernel::Tile => ctx.fire(
             fire.apply(Grid::of(
-                [128 * columns.div_ceil(64), rows.div_ceil(tile_m), 1],
+                [128 * columns.div_ceil(64), rows.div_ceil(64), 1],
                 [128, 1, 1],
             )),
             &[

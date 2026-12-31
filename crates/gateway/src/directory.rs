@@ -54,30 +54,4 @@ impl Directory {
     pub fn pools(&self) -> Vec<WorkerId> {
         self.view.pools.clone()
     }
-
-    /// What each worker's policy published about it.
-    pub fn published_by_workers(&self) -> HashMap<WorkerId, HashMap<String, serde_json::Value>> {
-        self.view
-            .published
-            .iter()
-            .map(|(worker, own)| {
-                let own = own
-                    .iter()
-                    .filter_map(|(name, json)| {
-                        Some((name.clone(), serde_json::from_str(json).ok()?))
-                    })
-                    .collect();
-                (*worker, own)
-            })
-            .collect()
-    }
-
-    /// Where `worker` serves its pages' bytes.
-    pub fn peer(&self, worker: WorkerId) -> Option<String> {
-        self.view
-            .peers
-            .iter()
-            .find(|(w, _)| *w == worker)
-            .map(|(_, peer)| peer.clone())
-    }
 }

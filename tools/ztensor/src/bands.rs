@@ -139,7 +139,6 @@ fn bands_of(
         bands.push(ModelContract {
             alignment: contract.whole.alignment,
             tensors: all,
-            groups: Vec::new(),
             factors: contract.whole.factors.clone(),
         });
         start += part.len;
@@ -572,7 +571,6 @@ mod tests {
                     f32s.clone(),
                 ),
             ],
-            groups: Vec::new(),
             factors: BTreeMap::new(),
         };
         let run = |contract: &ModelContract, into: &mut Joined| {

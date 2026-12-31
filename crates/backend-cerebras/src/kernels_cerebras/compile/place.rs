@@ -7,7 +7,6 @@
 pub mod anneal;
 pub mod bundle;
 pub mod cost;
-pub mod decode;
 pub mod flow;
 pub mod pack;
 pub mod route;

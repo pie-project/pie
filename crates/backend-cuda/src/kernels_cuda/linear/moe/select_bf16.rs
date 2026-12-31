@@ -29,20 +29,7 @@ pub(super) fn select_bf16_wgmma(
         offsets,
         work,
         work_cap,
-    } = route_order_sliced(
-        ctx,
-        op,
-        routes,
-        fan,
-        experts,
-        slice,
-        true,
-        if KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
-    )?;
+    } = route_order_sliced(ctx, op, routes, fan, experts, slice, true, Share::Take)?;
     let table = stage_misses(ctx, op, offsets, experts, slice, fan.route_count, table)?;
     // A CTA 64 of the expert's rows, K 128 a stage where it divides (fewer
     // barriers a row: 3.0 TB/s at Gemma 4 26B-A4B's gate-up, every expert
@@ -144,20 +131,7 @@ pub(super) fn select_bf16_mma(
         offsets,
         work,
         work_cap,
-    } = route_order_sliced(
-        ctx,
-        op,
-        routes,
-        fan,
-        experts,
-        8 * nb,
-        true,
-        if KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
-    )?;
+    } = route_order_sliced(ctx, op, routes, fan, experts, 8 * nb, true, Share::Take)?;
     let table = stage_misses(ctx, op, offsets, experts, 8 * nb, fan.route_count, table)?;
     let grid = [work_cap, y.width.div_ceil(COLS), 1];
     // Three stages of 128 weight rows and 8 nb route rows, each a K step of
@@ -272,7 +246,7 @@ pub fn select_bf16_tiled(
     let n = stated(op, nonzero(op, "N, the bank's output width", bank_rows)?)?;
     let inter = stated(op, y.width)?;
     let act_div = if fan.by_token { fan.top_k } else { 1 };
-    let share = if glu.is_some() || KEEP_NEXT.with(core::cell::Cell::get) {
+    let share = if glu.is_some() {
         Share::Keep
     } else {
         Share::Take
@@ -469,7 +443,7 @@ pub fn select_bf16_copy(
         experts,
         128,
         true,
-        if glu.is_some() || KEEP_NEXT.with(core::cell::Cell::get) {
+        if glu.is_some() {
             Share::Keep
         } else {
             Share::Take

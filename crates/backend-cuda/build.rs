@@ -282,7 +282,8 @@ fn emit_cuda_headers(manifest: &Path, out: &Path) {
 /// FlashAttention-3's Hopper forward (`vendor/fa3`) and its pie entry
 /// (`native/fa3_prefill.cu`), compiled with nvcc for `sm_90a` into a static
 /// library the crate links, the CUDA runtime with it; `cfg(pie_fa3)` says it
-/// is there. Without the `cuda` feature or nvcc, nothing: the arm is off.
+/// is there. Without the `cuda` feature or nvcc, nothing: the arm is off,
+/// unless `PIE_NVCC` names the nvcc, as a release's build does.
 /// The archive is kept in `OUT_DIR` under the hash of its inputs, so a
 /// rebuild of the crate does not recompile it.
 fn build_fa3(manifest: &Path, out: &Path) {
@@ -301,6 +302,11 @@ fn build_fa3(manifest: &Path, out: &Path) {
         .map(PathBuf::from)
         .unwrap_or_else(|| cuda_home.join("bin/nvcc"));
     if !nvcc.exists() {
+        assert!(
+            std::env::var_os("PIE_NVCC").is_none(),
+            "PIE_NVCC names {}, which is not there",
+            nvcc.display()
+        );
         println!(
             "cargo:warning=nvcc not found at {}: the FA3 prefill arm is off",
             nvcc.display()
@@ -336,6 +342,11 @@ fn build_fa3(manifest: &Path, out: &Path) {
     .chain([
         format!("-I{}", vendor.join("hopper").display()),
         format!("-I{}", vendor.join("cutlass/include").display()),
+        // (an assertion of theirs names its file: by the crate, not by where it lay)
+        format!(
+            "-Xcompiler=-ffile-prefix-map={}=backend-cuda",
+            manifest.display()
+        ),
     ])
     .collect();
 

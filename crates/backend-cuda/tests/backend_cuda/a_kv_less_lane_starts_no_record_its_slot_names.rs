@@ -4,6 +4,7 @@
 //! leaves the seated lane's recurrent state as the step found it: the
 //! seated lane's decode answers what the same decode answers alone.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
 use backend_cuda::serve::StepView;
@@ -13,8 +14,6 @@ use poem::star::{Program, Source};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::testing;
-
-use crate::common_encoder::{Weights, contract_for};
 
 const VOCAB: u32 = 64;
 const PROMPT: u32 = 12;

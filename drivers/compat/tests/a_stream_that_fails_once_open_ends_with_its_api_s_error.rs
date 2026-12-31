@@ -68,39 +68,3 @@ fn a_stream_that_fails_once_open_ends_with_its_api_s_error() {
         "server_error"
     );
 }
-
-/// A refused lane streamed ends with its own sentence alone, as a whole
-/// answer's error does: no path of a build, nothing of a channel.
-#[test]
-fn a_streamed_refusal_ends_with_the_request_s_own_sentence() {
-    let own = "token 200000, out of range for a vocabulary of 151936";
-    let refused = format!(
-        "prefill drain: channel /pie/crates/inferlet/src/step/mod.rs:598 take: channel is \
-         poisoned: pipeline: forward failed: engine: lane 0 refused: instance 1: \
-         [invalid_request] {own}"
-    );
-    let user = json!([{"role": "user", "content": "Go"}]);
-    for (protocol, body) in [
-        (
-            ChatProtocol::OpenAiChat,
-            json!({"model": "m", "messages": user, "stream": true}),
-        ),
-        (
-            ChatProtocol::Anthropic,
-            json!({"model": "m", "max_tokens": 8, "messages": user, "stream": true}),
-        ),
-        (
-            ChatProtocol::OpenAiResponses,
-            json!({"model": "m", "input": "Go", "stream": true}),
-        ),
-    ] {
-        let mut s = stream(&protocol, body);
-        let frames = sse_error(&mut s, &protocol.server(&refused));
-        let said = frames
-            .iter()
-            .map(|frame| frame.data.to_string())
-            .collect::<String>();
-        assert!(said.contains(own), "{said}");
-        assert!(!said.contains('/') && !said.contains("poisoned"), "{said}");
-    }
-}

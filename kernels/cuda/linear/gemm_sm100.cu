@@ -24,7 +24,6 @@ __host__ __device__ constexpr unsigned pow2_cols(unsigned n) {
 
 }
 
-
 // What the epilogue does past the product (host mirror: tc5.rs `EpiArgs`).
 struct Epi {
     int inter;               // a GLU's output columns (its gate rows; up rows follow)
@@ -240,7 +239,6 @@ __device__ __forceinline__ size_t atom_at(int row, int col, int cols) {
 }
 
 }
-
 
 template <int kKind, int kFmtP, int kFmtQ, int kGranP, int kGranQ, int kBN, int kStages,
           int kSwap, int kPair, int kGroup, int kGlu, int kOut, int kMix>
@@ -1328,7 +1326,7 @@ __device__ __forceinline__ void tc5_gemm_body(
                         return __fdividef(g, 1.f + __expf(-g)) * u;
                     }
                 }
-                // SwiGLU clamped with alpha likewise, in `swiglu_clamp_alpha`'s
+                // SwiGLU clamped with alpha likewise, in the unfused GLU's
                 // precise quotient.
                 if constexpr (kOut == 2 && kGlu == 3) {
                     if (epi.in_scale != nullptr) {

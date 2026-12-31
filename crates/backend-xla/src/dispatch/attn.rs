@@ -221,27 +221,20 @@ impl Run<'_> {
                 let fire = self.bindings();
                 let (positions, t) = (fire.cache_rows, fire.tables);
 
-                if self.is_step_window() {
-                    let built = attn::plan_decode(
-                        kv_len,
-                        self.cut_rows(positions),
-                        self.cut_rows(t.request_of_token),
-                        self.cut_rows(t.mask),
-                        self.cut_rows(t.mask_enabled),
-                        t.mask_stride,
-                    )?;
-                    self.put(*plan, StructSlot::Decode(built));
+                let tables = crate::handle::Tables {
+                    kv_len,
+                    positions: self.cut_rows(positions),
+                    request_of_token: self.cut_rows(t.request_of_token),
+                    mask: self.cut_rows(t.mask),
+                    mask_enabled: self.cut_rows(t.mask_enabled),
+                    mask_stride: t.mask_stride,
+                };
+                let built = if self.is_step_window() {
+                    StructSlot::Decode(tables.agreed("attn.plan_decode")?)
                 } else {
-                    let built = attn::plan_prefill(
-                        kv_len,
-                        self.cut_rows(positions),
-                        self.cut_rows(t.request_of_token),
-                        self.cut_rows(t.mask),
-                        self.cut_rows(t.mask_enabled),
-                        t.mask_stride,
-                    )?;
-                    self.put(*plan, StructSlot::Prefill(built));
-                }
+                    StructSlot::Prefill(tables.agreed("attn.plan_prefill")?)
+                };
+                self.put(*plan, built);
                 Ok(())
             }
             Attn::Paged {
@@ -271,7 +264,7 @@ impl Run<'_> {
                 let decoded = if self.is_decode_plan(*plan) {
                     *self.decode_plan(*plan)
                 } else {
-                    self.readout_decode_plan(*plan)
+                    self.any_plan(*plan)
                 };
                 let call = attn::decode(
                     self.tensor(*q),
@@ -324,7 +317,7 @@ impl Run<'_> {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::prefill(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &self.any_plan(*plan),
                     &pool,
                     *window,
                     *head_dim,
@@ -455,7 +448,7 @@ impl Run<'_> {
                 lse: None,
             } => {
                 let pool = *self.pool(*cache);
-                let mut plan = self.prefill_plan(*plan);
+                let mut plan = self.any_plan(*plan);
                 plan.mask = self.cut_rows(self.mask_bits(*mask));
                 let call = attn::prefill_selected(
                     self.ragged(*q),
@@ -646,7 +639,7 @@ impl Run<'_> {
                 let pool = *self.pool(*cache);
                 let call = attn::rel::prefill_rel(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &self.any_plan(*plan),
                     &pool,
                     attn::rel::RelBias {
                         bias: self.tensor(*bias),
@@ -686,7 +679,7 @@ impl Run<'_> {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &self.any_plan(*plan),
                     self.cut_rows(self.mask_bits(*mask)),
                     *window,
                     *causal,
@@ -763,7 +756,7 @@ impl Run<'_> {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::masked_lse(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &self.any_plan(*plan),
                     self.cut_rows(self.mask_bits(*mask)),
                     *window,
                     *causal,
@@ -803,7 +796,7 @@ impl Run<'_> {
                 let pool = *self.pool(*cache);
                 let call = attn::arbiter::prefill_lse(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &self.any_plan(*plan),
                     &pool,
                     *window,
                     *head_dim,

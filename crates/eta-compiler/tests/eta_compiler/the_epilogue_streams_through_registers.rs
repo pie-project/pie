@@ -1,5 +1,5 @@
 use crate::msl_corpus::Served;
-use eta_compiler::codegen::cuda::emit_fused_region;
+use eta_compiler::codegen::cuda::emit_region;
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -120,7 +120,7 @@ fn the_row_kinds_lie_in_constant_memory() {
         }
         let name = format!("k{index}");
         for emitted in [
-            emit_fused_region(&name, stage, region).expect("cuda emits"),
+            emit_region(&name, stage, region).expect("cuda emits"),
             eta_compiler::codegen::hip::emit_region(&name, stage, region).expect("hip emits"),
         ] {
             let entry = emitted.find("__global__").expect("the entry point");

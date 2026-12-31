@@ -4,9 +4,8 @@
 //! widens each weight to bf16, by one rounding more. Over f32 rows each reads
 //! the codes exactly and rounds nothing to bf16.
 
-use super::a_gated_delta_product_answers_the_host_reference::{
-    Lcg, bf16_bits, bf16_value, f32_bytes, i32_bytes, read_f32, tensor, upload,
-};
+use crate::common::card::{read_f32, tensor, upload};
+use crate::common::{Lcg, bf16, bf16_bytes, bf16_value, f32_bytes, i32_bytes};
 use backend_cuda::device::Buffer;
 use backend_cuda::device::ctx::Context;
 use backend_cuda::kernels_cuda::linear::moe;
@@ -27,10 +26,6 @@ fn error(got: &[f64], want: &[f64]) -> f64 {
     (off / size).sqrt()
 }
 
-fn bf16(xs: impl Iterator<Item = f32>) -> Vec<u8> {
-    xs.flat_map(|x| bf16_bits(x).to_le_bytes()).collect()
-}
-
 #[test]
 fn an_affine_expert_select_answers_its_reference() {
     if !crate::common::require_device() {
@@ -41,12 +36,12 @@ fn an_affine_expert_select_answers_its_reference() {
     let (mut scales, mut biases, mut codes) = (Vec::new(), Vec::new(), Vec::new());
     let mut weights = Vec::new();
     for _ in 0..EXPERTS * N * K / GROUP {
-        let scale = bf16_value(bf16_bits(0.004 + 0.001 * rng.next()));
-        let bias = bf16_value(bf16_bits(-7.5 * scale));
+        let scale = bf16(0.004 + 0.001 * rng.wide());
+        let bias = bf16(-7.5 * scale);
         scales.push(scale);
         biases.push(bias);
         for _ in 0..GROUP / 2 {
-            let pair = [(); 2].map(|()| ((rng.next() + 1.0) * 8.0) as u8 & 15);
+            let pair = [(); 2].map(|()| ((rng.wide() + 1.0) * 8.0) as u8 & 15);
             weights.extend(pair.map(|c| f64::from(c) * f64::from(scale) + f64::from(bias)));
             codes.push(pair[0] | pair[1] << 4);
         }
@@ -54,17 +49,15 @@ fn an_affine_expert_select_answers_its_reference() {
     let bank = |bytes: &Buffer, width| tensor(bytes, EXPERTS, width, Dtype::U8);
     let factors = 2 * N * K / GROUP;
     let codes = upload(&codes);
-    let scales = upload(&bf16(scales.into_iter()));
-    let biases = upload(&bf16(biases.into_iter()));
+    let scales = upload(&bf16_bytes(&scales));
+    let biases = upload(&bf16_bytes(&biases));
     let mut device = Context::bind(0, None).expect("the device binds");
     // The up's rows, a token's under each of its routes, and the down's, a
     // route's own: fewer than a slice of the grouped kernel's, and several.
     for (tokens, a_row) in [(6, TOP_K), (90, 1)] {
         let count = tokens * TOP_K;
         let rows = count / a_row;
-        let x: Vec<f32> = (0..rows * K)
-            .map(|_| bf16_value(bf16_bits(rng.next())))
-            .collect();
+        let x: Vec<f32> = (0..rows * K).map(|_| bf16(rng.wide())).collect();
         let routes: Vec<i32> = (0..count)
             .map(|r| i32::try_from((r / TOP_K * 5 + r % TOP_K * 3) % EXPERTS).unwrap())
             .collect();
@@ -78,12 +71,10 @@ fn an_affine_expert_select_answers_its_reference() {
             }));
         }
         #[allow(clippy::cast_possible_truncation)]
-        let rounded: Vec<f64> = (want.iter())
-            .map(|&w| f64::from(bf16_value(bf16_bits(w as f32))))
-            .collect();
+        let rounded: Vec<f64> = (want.iter()).map(|&w| f64::from(bf16(w as f32))).collect();
         let floor = error(&rounded, &want);
         let wide = upload(&f32_bytes(&x));
-        let (x, routes) = (upload(&bf16(x.into_iter())), upload(&i32_bytes(&routes)));
+        let (x, routes) = (upload(&bf16_bytes(&x)), upload(&i32_bytes(&routes)));
         for (words, within) in [
             ("moe.affine_grouped = false", 1.05),
             (

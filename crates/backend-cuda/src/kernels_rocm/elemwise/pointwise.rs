@@ -128,10 +128,6 @@ pub fn tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.unary", "1", x, o)
 }
 
-pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    crate::kernels_cuda::linear::glu::gelu_tanh(ctx, x, 1, o)
-}
-
 pub fn sqrt(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.unary", "2", x, o)
 }
@@ -233,82 +229,6 @@ fn fire_binary(
             o.arg(),
             sweep.count(),
             stated(op, o.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-const CLIP_UNIT: &str = "elemwise/clip.hip";
-
-pub fn clamp(ctx: &Ctx, lo: f32, hi: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.clamp";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if !(lo <= hi) {
-        return Err(refuse(
-            OP,
-            format!(
-                "the bounds {lo} and {hi} cross, and a clamp between them is the constant {hi}"
-            ),
-        ));
-    }
-    let sweep = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            CLIP_UNIT,
-            &format!("::pie::elemwise::clamp<{t}, {}>", sweep.index()),
-        ))
-        .apply(sweep.launch),
-        &[
-            x.arg(),
-            lo.arg(),
-            hi.arg(),
-            sweep.count(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn clamp_learned(ctx: &Ctx, lo: Tensor, hi: Tensor, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.clamp";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    for (what, bound) in [("lower", lo), ("upper", hi)] {
-        if bound.dtype != x.dtype {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} bound is {:?} and the rows it clamps are {:?}; a learned bound \
-                     rides the activation's element",
-                    bound.dtype, x.dtype
-                ),
-            ));
-        }
-        if bound.elements() != 1 {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} bound is a {} x {} plane, and this clamp reads one scalar",
-                    bound.rows, bound.width
-                ),
-            ));
-        }
-    }
-    let sweep = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            CLIP_UNIT,
-            &format!("::pie::elemwise::clamp_learned<{t}, {}>", sweep.index()),
-        ))
-        .apply(sweep.launch),
-        &[
-            x.arg(),
-            lo.arg(),
-            hi.arg(),
-            sweep.count(),
-            stated(OP, x.width)?.arg(),
             ctx.stage(),
         ],
     )

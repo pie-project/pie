@@ -33,13 +33,10 @@ mod seat_tests;
 #[cfg(test)]
 mod service_order_tests;
 #[cfg(test)]
-mod sim_tests;
-#[cfg(test)]
 mod starvation_race_tests;
 
 pub use acquire::{Acquired, BindRoomWait};
 pub use departure::{Departure, DepartureWatch, follow_restart};
-pub use diagnostics::{PlannerDiagnostics, PlannerQueueEntry};
 pub use error::{
     ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, PlannerError, STARVED, StarveCause,
     TIERS_FULL, coded, lead_code, told,
@@ -54,7 +51,7 @@ pub use global::{
 pub use grant::{AllocationGrant, Demand};
 pub(crate) use in_flight::HELD_WHILE;
 pub use in_flight::{FireBehindHeld, FireInFlight, RoomHeldFire};
-pub use pool::{ChunkMap, ChunkStats, PoolPort, RegistryPool, RiseRoom};
+pub use pool::{ChunkMap, ChunkStats, PoolPort, RegistryPool};
 pub use residency_planner::ResidencyPlanner;
 pub use stats::PlannerStats;
 

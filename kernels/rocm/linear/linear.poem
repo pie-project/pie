@@ -382,45 +382,6 @@ kernel(
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_softcap_bf16)],
 )
 
-def _rocm_lora_add_bf16(call, dev):
-    w = call.cols("base_y")
-    if w <= 0:
-        return None
-    return launch(
-        source = "moe_k3.hip",
-        entry = "pie_lora_add_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_hip_block(w), 1, 1],
-        args = [IN("base_y"), IN("lora_y"), OUT("out"), WINDOW, LIVE_ROWS, w, call.attr("scale", 1.0)],
-    )
-
-kernel(
-    "linear.lora",
-    target = "rocm",
-    stage = "pre",
-    variants = [variant(when = {"base_y.dtype": dtype.bf16}, configure = _rocm_lora_add_bf16)],
-)
-
-def _rocm_moe_combine_bf16(call, dev):
-    w = call.cols("routed")
-    top_k = call.attr("top_k", 2)
-    if w <= 0 or top_k <= 0:
-        return None
-    return launch(
-        source = "moe_k3.hip",
-        entry = "pie_moe_combine_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_hip_block(w), 1, 1],
-        args = [IN("routed"), IN("weights"), OUT("out"), WINDOW, LIVE_ROWS, w, top_k],
-    )
-
-kernel(
-    "linear.moe_mega",
-    target = "rocm",
-    stage = "pre",
-    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_moe_combine_bf16)],
-)
-
 # ---------------------------------------------------------------------------
 # ROCm Decode Skinny GEMV Fusion (`gemv.hip`: `pie_skinny_norm_bf16` /
 # `pie_skinny_bf16`). Mirrors `kernels_rocm/linear/gemv.rs` `skinny_plan` so
@@ -473,9 +434,9 @@ def _rocm_skinny_plan(m, rows, k, swiglu, cus):
 
 # The turned kernel (`skinnyt_bf16` via `pie_skinnyt_bf16`) for decode rungs
 # past the skinny norm's four rows. Mirrors `kernels_rocm/linear/gemv.rs`
-# `turn_plan` / `turn_fits` / `skinnyt_norm_covers` and `dense.rs` `route`
+# `turn_plan` / `turn_fits` and `dense.rs` `route`
 # (`gemm.turn_until` 16 on gfx94; banks under `gemm.skinny_batch_min_n`).
-# `fold_pays`: the norm folds where every block's redundant reads of the
+# The norm folds where every block's redundant reads of the
 # rows, at the device's measured cached read rate (`dev.cached_gbps`), stay
 # under one launch (`dev.launch_ns`); unmeasured, MI300X's figures stand in.
 _ROCM_TURN_WAVE_LDS = 8192
@@ -608,7 +569,7 @@ kernel(
 )
 
 # Past four rows: the gate_up pass on the turned kernel (norm prologue and
-# SwiGLU epilogue, as `dense.rs` `act_x_wt_swiglu_normed` routes it), the
+# SwiGLU epilogue), the
 # down pass on the skinny kernel as `_rocm_matmul_swiglu_matmul_bf16`'s.
 def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
     if m > 2 and m * inter * 2 > 65536 and n < 8192:

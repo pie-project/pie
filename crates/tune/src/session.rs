@@ -94,7 +94,6 @@ pub fn run_session(
         refit: opts.refit,
         check_estimate: opts.check_estimate.is_some(),
         dissect: &opts.dissect,
-        rates: opts.rates,
         mix,
         arch: arch.as_ref(),
         ..TuneRequest::at(target_profiles, cache_dir, &cache)
@@ -111,7 +110,7 @@ pub fn run_session(
         ));
         return Ok(out);
     }
-    if req.rates {
+    if opts.rates {
         let rated = rates(&backend, &req, say)?;
         let head = format!(
             "{}: rates measured in {:.0} s\n{}",

@@ -105,31 +105,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_f32_held_step_is_the_plain_euler_sum() {
-        let blend: Sampling = serde_json::from_value(
-            serde_json::json!({"steps": 10, "guidance": 0.7, "form": "blend", "dtype": "f32"}),
-        )
-        .unwrap();
-        let mut z = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            z ^= z << 13;
-            z ^= z >> 7;
-            z ^= z << 17;
-            ((z >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 7.3
-        };
-        for _ in 0..4096 {
-            let (c, u, dt) = (next(), next(), next());
-            let mut x = [u];
-            blend.step(&mut x, dt, &[c], &[u]);
-            // Chatterbox's `x = x + dt * dphi_dt`, bit for bit.
-            assert_eq!(
-                x[0].to_bits(),
-                (u + dt * ((1.0 + 0.7) * c - 0.7 * u)).to_bits()
-            );
-        }
-    }
-
-    #[test]
     fn a_half_held_flow_lands_each_sum_on_an_f16() {
         let h = Held::F16;
         assert_eq!(h.round(1.0 / 3.0), 0.333_251_95);

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A dense model served on Metal, its fused kernels as the `kernels/metal`
 //! manifests launch them, answers what the `backend-cpu` oracle answers over
 //! the same seeded planes: a prompt, then a fixed script teacher-forced (each
@@ -82,10 +80,9 @@ fn the_served_logits_answer_the_cpu_oracle() {
 }
 
 fn answers_the_oracle(model: &str, layers: u32) {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let fixture = fixture_of(model, Some(layers));
     let word = |n: u32| fixture.trace.facts.word(&Request::new(n, false));
     let mut tokens: Vec<u32> = (0..PROMPT).map(|at| (11 + at * 37) % 997).collect();

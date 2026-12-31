@@ -106,7 +106,7 @@ def read_mla(b, a, n, c, part = None):
     if has(n("self_attn.embed_q.weight")):
         # mlx_lm splits the latent up-projection in two.
         halves = [n("self_attn.embed_q.weight"), n("self_attn.unembed_out.weight")]
-        read_from(b, [(a.kv_b_proj, halves)], lambda: mlx_kv_b(b, c, a.kv_b_proj, n("self_attn.")), part = part)
+        read_from(b, [(a.kv_b_proj, halves)], lambda: mlx_kv_b(b, c, a.kv_b_proj, n("self_attn.")), held = dtype.bf16, part = part)
     else:
         read_weight(b, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen", part = part)
     read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen", part = part)

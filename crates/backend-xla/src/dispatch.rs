@@ -1,4 +1,4 @@
-//! Every `Dispatch*` trait, answered by a kernels-xla entry.
+//! Every `Dispatch*` trait, answered by an entry of `crate::lower::stablehlo`.
 
 mod attn;
 mod collective;

@@ -1,12 +1,12 @@
 //! The generated row kernels a load fires: one for each `fused.region`
 //! region (poem-loop's, as the compiler folded it) and width its trace
 //! holds (`compiler.synth_regions`), each held to the row skeleton's contract
-//! ([`crate::kernels_cuda::synth::supports`]), printed by kernels-cuda and loaded
+//! ([`crate::kernels_cuda::synth::supports`]), printed by the kernel library and loaded
 //! with the model, so that no fire compiles one or loads its module.
 //!
 //! And the contraction skeletons' epilogues a load fires: one for each
 //! `fused.anchored` anchored region (`compiler.synth_anchors`), formed only
-//! where kernels-cuda serves it ([`crate::kernels_cuda::linear::skeleton::serves`])
+//! where the kernel library serves it ([`crate::kernels_cuda::linear::skeleton::serves`])
 //! and its every kernel loaded with the model.
 //!
 //! The fold forms only regions the skeleton takes; one it does not is the
@@ -384,9 +384,8 @@ impl Regions {
         self.len() == 0
     }
 
-    /// Deterministic content fingerprint of the loaded synthesized row kernels
-    /// and anchored epilogues, used by step-boundary hot-swap (`ReloadPiepack`)
-    /// to detect schedule changes even when `.piepack` is unchanged.
+    /// A digest of the loaded row kernels and anchored epilogues, a part of
+    /// the load's schedule (`poem_exec::reload`).
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;

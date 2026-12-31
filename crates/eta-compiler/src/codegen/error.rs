@@ -2,26 +2,20 @@ use core::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmitterKind {
-    CudaSingleton,
     CudaFused,
     CudaOrder,
     CudaScan,
     CudaMatMul,
-    MetalReadiness,
-    MetalCommit,
     MetalFused,
 }
 
 impl EmitterKind {
     fn label(self) -> &'static str {
         match self {
-            EmitterKind::CudaSingleton => "CUDA singleton",
             EmitterKind::CudaFused => "CUDA fused",
             EmitterKind::CudaOrder => "CUDA order",
             EmitterKind::CudaScan => "CUDA scan",
             EmitterKind::CudaMatMul => "CUDA matmul",
-            EmitterKind::MetalReadiness => "readiness kernel",
-            EmitterKind::MetalCommit => "commit kernel",
             EmitterKind::MetalFused => "fused region",
         }
     }
@@ -31,12 +25,9 @@ impl EmitterKind {
 #[non_exhaustive]
 pub enum EmitError {
     EntryNameNotCIdentifier(EmitterKind),
-    UnsupportedSingletonOpcode { tag: u8 },
 
     ChannelLimitExceeded { emitter: EmitterKind, limit: usize },
-    UnsupportedKernelBoundary,
     UnbindableOutput { name_index: u16 },
-    UnsupportedSinkBoundary,
     FusedRequiresGeneratedRegion,
     GeneratedRegionHasBoundary { library_op: &'static str },
 
@@ -51,11 +42,6 @@ pub enum EmitError {
     ChannelRootBindingOutOfRange,
     ChannelSinkBindingOutOfRange,
 
-    SingletonPlanIdentityInvalid,
-    SingletonPartitionArityMismatch,
-    WholeStageFallbackWithoutCause,
-    SingletonRegionOrderingMismatch,
-
     NormalizedValueTypeInvalid,
     NormalizedValueShapeOverflow,
     NormalizedOpArityMismatch,
@@ -63,7 +49,7 @@ pub enum EmitError {
     NormalizedOperandNotPriorValue,
     PivotPredicatePayloadOutOfRange,
     NormalizedChannelSlotInvalid,
-    NormalizedValueLayoutMismatch(ValueLayoutSite),
+    NormalizedValueLayoutMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,36 +64,21 @@ pub enum RegionForm {
     Unnamed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueLayoutSite {
-    CudaFusedStage,
-    MetalNormalized,
-}
-
 impl fmt::Display for EmitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EmitError::EntryNameNotCIdentifier(emitter) => {
                 write!(f, "{} entry name is not a C identifier", emitter.label())
             }
-            EmitError::UnsupportedSingletonOpcode { tag } => {
-                write!(f, "unsupported CUDA singleton opcode tag {tag}")
-            }
             EmitError::ChannelLimitExceeded { emitter, limit } => write!(
                 f,
                 "{} exceeds the {limit}-channel direct-binding limit",
                 emitter.label()
             ),
-            EmitError::UnsupportedKernelBoundary => {
-                f.write_str("unsupported Metal semantic kernel boundary")
-            }
             EmitError::UnbindableOutput { name_index } => write!(
                 f,
                 "Metal has no gather for output name #{name_index}'s element type"
             ),
-            EmitError::UnsupportedSinkBoundary => {
-                f.write_str("unsupported Metal semantic sink boundary")
-            }
             EmitError::FusedRequiresGeneratedRegion => {
                 f.write_str("fused CUDA emitter requires a non-library generated region")
             }
@@ -165,18 +136,6 @@ impl fmt::Display for EmitError {
             EmitError::ChannelSinkBindingOutOfRange => {
                 f.write_str("fused channel sink binding out of range")
             }
-            EmitError::SingletonPlanIdentityInvalid => {
-                f.write_str("invalid singleton plan identity")
-            }
-            EmitError::SingletonPartitionArityMismatch => {
-                f.write_str("singleton partition must contain one region per normalized op")
-            }
-            EmitError::WholeStageFallbackWithoutCause => f.write_str(
-                "singleton plan requests whole-stage fallback without an identifiable unsupported op",
-            ),
-            EmitError::SingletonRegionOrderingMismatch => {
-                f.write_str("singleton region/node ordering mismatch")
-            }
             EmitError::NormalizedValueTypeInvalid => f.write_str("invalid normalized value type"),
             EmitError::NormalizedValueShapeOverflow => {
                 f.write_str("normalized value shape product exceeds u32")
@@ -194,14 +153,9 @@ impl fmt::Display for EmitError {
             EmitError::NormalizedChannelSlotInvalid => {
                 f.write_str("normalized channel slot is invalid")
             }
-            EmitError::NormalizedValueLayoutMismatch(site) => match site {
-                ValueLayoutSite::CudaFusedStage => {
-                    f.write_str("fused stage value layout does not match normalized ops")
-                }
-                ValueLayoutSite::MetalNormalized => {
-                    f.write_str("normalized value layout does not match op results")
-                }
-            },
+            EmitError::NormalizedValueLayoutMismatch => {
+                f.write_str("fused stage value layout does not match normalized ops")
+            }
         }
     }
 }

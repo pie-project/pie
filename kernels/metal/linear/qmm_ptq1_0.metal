@@ -148,7 +148,6 @@ template <int M>
       const device uint8_t *, const device bfloat *, device bfloat *, constant int &,             \
       constant int &, constant int &, uint3, uint);
 
-instantiate_ptq1_0_qmm_mpp(32)
 instantiate_ptq1_0_qmm_mpp(64)
 
 // The few-row form: a batch of decode rows (`rows <= M` a row tile), where a

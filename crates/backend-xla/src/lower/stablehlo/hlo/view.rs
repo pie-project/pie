@@ -711,7 +711,7 @@ impl Func {
             && g % len == 0
             && self.blocked(rows_total, nr)
             && batch * nr * LANES * 4 <= SMALL_BY_XLA;
-        if aligned && g % len == 0 && k > 1 && !self.xla_reads && !small {
+        if aligned && g % len == 0 && k > 1 && !small {
             // Whole blocks by DMA, any number of rows: no element
             // reinterpreted (`crate::lower::stablehlo::blocks`).
             let at = self.block_of(row, nr)?;

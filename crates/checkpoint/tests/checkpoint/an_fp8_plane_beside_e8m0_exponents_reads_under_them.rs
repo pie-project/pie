@@ -7,7 +7,7 @@ use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
 use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::read::parse_metadata;
-use checkpoint::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile, compile_streaming};
+use checkpoint::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile_streaming};
 use checkpoint::types::{Axis, DType, Encoding, QuantScheme, QuantSpec};
 
 fn code(row: usize, col: usize) -> u8 {
@@ -79,7 +79,6 @@ fn contract(plane: &Plane, encoding: Encoding) -> ModelContract {
             vec![plane.rows as i64, plane.cols as i64],
             encoding,
         )],
-        groups: Vec::new(),
         // Its codes are scaled by the exponents beside them, as stated.
         factors: [("w.weight", "w.scale")]
             .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
@@ -130,99 +129,6 @@ fn an_fp8_plane_beside_e8m0_exponents_reads_out_to_bf16() {
                 let got = u16::from_le_bytes([landed[at], landed[at + 1]]);
                 let want = half::bf16::from_f32(plane.value(row, col)).to_bits();
                 assert_eq!(got, want, "group {}: w[{row}, {col}]", plane.group);
-            }
-        }
-    }
-}
-
-// Two planes fused along their rows, as a gate and an up leg are read into
-// one; leg `b` raises every exponent by one, so a leg read under the other's
-// exponents (or none) reads off by a factor.
-const LEGS: [(&str, u8); 2] = [("a", 0), ("b", 1)];
-
-fn fused_value(plane: &Plane, leg: usize, row: usize, col: usize) -> f32 {
-    plane.value(row, col) * if leg == 1 { 2.0 } else { 1.0 }
-}
-
-fn write_fused(dir: &std::path::Path, plane: &Plane) {
-    let [scale_rows, scale_cols] = plane.scale_shape();
-    let mut writer =
-        crate::release::Release::create(dir.join("model.safetensors")).expect("the release opens");
-    for (leg, raise) in LEGS {
-        let shape = vec![plane.rows as u64, plane.cols as u64];
-        let exponents: Vec<u8> = (0..scale_rows)
-            .flat_map(|r| (0..scale_cols).map(move |c| exponent(r, c) + raise))
-            .collect();
-        let codes: Vec<u8> = (0..plane.rows)
-            .flat_map(|row| (0..plane.cols).map(move |col| code(row, col)))
-            .collect();
-        writer
-            .add(
-                format!("{leg}.scale"),
-                vec![scale_rows as u64, scale_cols as u64],
-                ztensor::Leaf::E8M0,
-                &exponents,
-            )
-            .expect("the exponents land");
-        writer
-            .add(format!("{leg}.weight"), shape, ztensor::Leaf::E4M3, &codes)
-            .expect("the codes land");
-    }
-    writer.finish().expect("the release is written");
-}
-
-fn fused_contract(plane: &Plane, encoding: Encoding) -> ModelContract {
-    ModelContract {
-        alignment: 256,
-        tensors: vec![TensorContract::new(
-            "w",
-            Expr::concat(0, vec![Expr::src("a.weight"), Expr::src("b.weight")])
-                .cast(encoding.clone()),
-            vec![2 * plane.rows as i64, plane.cols as i64],
-            encoding,
-        )],
-        groups: Vec::new(),
-        // Each leg is scaled by its own exponents, as stated.
-        factors: [("a.weight", "a.scale"), ("b.weight", "b.scale")]
-            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
-            .into(),
-    }
-}
-
-#[test]
-fn fused_fp8_planes_each_read_under_their_own_exponents() {
-    let plane = &PLANES[0];
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    write_fused(dir.path(), plane);
-    let contract = fused_contract(plane, Encoding::Raw(DType::Bf16));
-    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
-    for streamed in [false, true] {
-        let plan = if streamed {
-            compile_streaming(&metadata, &contract, StorageTarget::default())
-        } else {
-            let target = StorageTarget {
-                tile_map_mask: CONVERT_TILE_MAP_MASK,
-                ..StorageTarget::default()
-            };
-            compile(&metadata, &contract, target)
-        }
-        .expect("the fused read compiles");
-        let mut sink = MemorySink::default();
-        let run = Execution::new(&plan, dir.path()).sink(&mut sink);
-        let run = if streamed { run.streaming() } else { run };
-        run.run().expect("the fused read runs on the host");
-        let landed = &sink.tensors["w"];
-        for leg in 0..LEGS.len() {
-            for row in 0..plane.rows {
-                for col in 0..plane.cols {
-                    let at = ((leg * plane.rows + row) * plane.cols + col) * 2;
-                    let got = u16::from_le_bytes([landed[at], landed[at + 1]]);
-                    assert_eq!(
-                        got,
-                        half::bf16::from_f32(fused_value(plane, leg, row, col)).to_bits(),
-                        "streamed {streamed}: leg {leg} [{row}, {col}]"
-                    );
-                }
             }
         }
     }

@@ -9,14 +9,11 @@
 //! attention mass a key of the load's context, summed over the layers and
 //! averaged over the query heads, and that summed a kv page.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::serve::Attached;
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -107,20 +104,6 @@ impl ForwardHybrid for Micro {
 fn shell(trace: Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        voxels: None,
-        residency: backend_cuda::experts::Plan::default(),
-        trace,
-        contract: &contract,
-        checkpoint: path,
-        budget: Budget::new(LANES, ROWS),
-        patches: None,
-        page_size: PAGE,
-        context: CONTEXT,
-        slots: LANES,
-        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
         knobs: backend_cuda::Knobs {
             // Every lane fires in one fire: the load lays its rungs to the
             // rows its budget states, not to the top the estimate would
@@ -129,12 +112,14 @@ fn shell(trace: Trace, path: &Path) -> Shell {
             pin: Some((Graphs::Off, None)),
             ..backend_cuda::Knobs::default()
         },
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace,
+            &contract,
+            path,
+            Budget::new(LANES, ROWS),
+            CONTEXT,
+            LANES,
+        )
     })
     .expect("the shell loads");
     open_all(&mut shell);
@@ -189,29 +174,10 @@ fn bind(shell: &mut Shell, rows: u32) -> (engine::InstanceId, u32) {
     };
     let bound = eta_ir::validate::bind(reader(), vec![vec![decl]], crate::bound::caps())
         .expect("the reader binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0x5c07e,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(&bound, 0x5c07e))
         .expect("the program registers");
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
+    let mut guest = crate::guest::Guest::in_shell(shell);
     let extents = Extents {
         row_count: rows,
         token_count: rows,
@@ -219,13 +185,8 @@ fn bind(shell: &mut Shell, rows: u32) -> (engine::InstanceId, u32) {
         query_len: rows,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
-    let first = slots.0[0];
+    let seat = guest.seat(shell, program, extents, |_| false);
+    let first = seat.instance[0];
     let backed = shell.footprint().1;
     let instance = shell
         .bind_program(
@@ -236,14 +197,7 @@ fn bind(shell: &mut Shell, rows: u32) -> (engine::InstanceId, u32) {
             PortMask::default(),
             &[None],
             &[engine::ChannelId(1)],
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the reader binds");
     assert_eq!(

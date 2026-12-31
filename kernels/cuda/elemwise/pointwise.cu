@@ -92,24 +92,6 @@ __global__ void scale_scalar(const T* __restrict__ x, const TS* __restrict__ s, 
     windowed<&scale_scalar_rows<T, TS>>(win, by_rows(x, width), s, by_rows(o, width), n, width);
 }
 
-template <class T, class TB>
-__device__ __forceinline__ void add_bias_rows(Live live, T* __restrict__ out,
-                                              const TB* __restrict__ bias, int dim)
-{
-    if (live.past<u32>(blockIdx.x)) return;
-    T* row = out + static_cast<long long>(blockIdx.x) * dim;
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        const float v = Elem<T>::to_f32(row[d]) + Elem<TB>::to_f32(bias[d]);
-        row[d] = Elem<T>::from_f32(v);
-    }
-}
-
-template <class T, class TB = T>
-__global__ void add_bias(T* __restrict__ out, const TB* __restrict__ bias, int dim, FireWindow win)
-{
-    windowed<&add_bias_rows<T, TB>>(win, by_rows(out, dim), bias, dim);
-}
-
 constexpr int kBinAdd = 0;
 constexpr int kBinMul = 1;
 constexpr int kBinDiv = 2;
@@ -167,67 +149,6 @@ __global__ void activation(const T* __restrict__ x, T* __restrict__ o, i64 n, i3
                            FireWindow win)
 {
     windowed<&activation_rows<T, ACT>>(win, by_rows(x, width), by_rows(o, width), n, width);
-}
-
-// SnakeBeta in place, `x + sin²(x·e^alpha) / (e^beta + 1e-9)`; `alpha` and
-// `beta` are f32 logs, one a channel of the `width`-wide rows.
-template <class T>
-__device__ __forceinline__ void snake_rows(Live live, T* __restrict__ x,
-                                           const float* __restrict__ alpha,
-                                           const float* __restrict__ beta, usize n, int width) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n || live.past<usize>(i, width)) return;
-
-    const int c = static_cast<int>(i % static_cast<usize>(width));
-    const float v = Elem<T>::to_f32(x[i]);
-    const float s = sinf(v * expf(alpha[c]));
-    x[i] = Elem<T>::from_f32(v + s * s / (expf(beta[c]) + 1e-9f));
-}
-
-template <class T>
-__global__ void snake(T* __restrict__ x, const float* __restrict__ alpha,
-                      const float* __restrict__ beta, usize n, int width, FireWindow win) {
-    windowed<&snake_rows<T>>(win, by_rows(x, width), alpha, beta, n, width);
-}
-
-template <class T>
-__device__ __forceinline__ void clamp_rows(Live live, T* __restrict__ x, float lo, float hi,
-                                           usize n, int width)
-{
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n || live.past<usize>(i, width)) return;
-
-    const float lo_r = Elem<T>::to_f32(Elem<T>::from_f32(lo));
-    const float hi_r = Elem<T>::to_f32(Elem<T>::from_f32(hi));
-    const float v = Elem<T>::to_f32(x[i]);
-    x[i] = Elem<T>::from_f32(fminf(fmaxf(v, lo_r), hi_r));
-}
-
-template <class T>
-__global__ void clamp(T* __restrict__ x, float lo, float hi, usize n, int width, FireWindow win)
-{
-    windowed<&clamp_rows<T>>(win, by_rows(x, width), lo, hi, n, width);
-}
-
-template <class T>
-__device__ __forceinline__ void clamp_learned_rows(Live live, T* __restrict__ x,
-                                                   const T* __restrict__ lo,
-                                                   const T* __restrict__ hi, usize n, int width)
-{
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n || live.past<usize>(i, width)) return;
-
-    const float lo_v = Elem<T>::to_f32(lo[0]);
-    const float hi_v = Elem<T>::to_f32(hi[0]);
-    const float v = Elem<T>::to_f32(x[i]);
-    x[i] = Elem<T>::from_f32(fminf(fmaxf(v, lo_v), hi_v));
-}
-
-template <class T>
-__global__ void clamp_learned(T* __restrict__ x, const T* __restrict__ lo,
-                              const T* __restrict__ hi, usize n, int width, FireWindow win)
-{
-    windowed<&clamp_learned_rows<T>>(win, by_rows(x, width), lo, hi, n, width);
 }
 
 }

@@ -115,19 +115,6 @@ pub(crate) fn half_bits(x: f32) -> u16 {
     sign | h as u16
 }
 
-/// The f32 of IEEE f16 bits `h`.
-pub(crate) fn half_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = i32::from((h >> 10) & 0x1f);
-    let m = f32::from(h & 0x3ff);
-    sign * match e {
-        0 => m * 2f32.powi(-24),
-        31 if m == 0.0 => f32::INFINITY,
-        31 => f32::NAN,
-        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
-    }
-}
-
 /// The trace row of a unit's own row `t`.
 fn trace_row(p: &Program, unit: usize, t: u32) -> usize {
     match &p.units[unit].sched {

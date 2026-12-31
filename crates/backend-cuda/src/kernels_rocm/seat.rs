@@ -7,13 +7,6 @@ pub struct Lanes(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Routes(pub u32);
 
-impl Rows {
-    #[must_use]
-    pub const fn fan(self, fan: u32) -> Routes {
-        Routes(self.0 * fan)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reads {
     Nothing,

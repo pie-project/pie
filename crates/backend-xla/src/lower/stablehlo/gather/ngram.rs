@@ -13,8 +13,8 @@ use dtype::Dtype;
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Func, Val};
 use crate::lower::stablehlo::lanes::{
-    Committed, LaneTables, Lanes, clamp_i, cmp_i, committed_lanes, count_le, csr_lanes,
-    decode_lanes, flat_i32, land_rows, nonzero, ragged_lanes, take,
+    LaneTables, Lanes, clamp_i, cmp_i, committed_lanes, count_le, csr_lanes, decode_lanes,
+    flat_i32, land_rows, nonzero, ragged_lanes, take,
 };
 use crate::lower::stablehlo::tensor::{Landing, Operand, RaggedTensor, Stored};
 
@@ -420,29 +420,6 @@ pub fn ngram_ids_chunked(
         slots,
     };
     ngram(f, OP, ids.data, lanes, state, &h, map, ngram_ids)
-}
-
-/// A rollback seat's extended ids: the own rows (past each lane's replay)
-/// land in `ngram_ids` at their own positions, the window after each lane's
-/// committed prefix lands in the state.
-pub fn ngram_ids_committed(
-    f: &mut Func,
-    ids: Operand,
-    indptr: Operand,
-    seat: Committed<Operand>,
-    state: Operand,
-    eos: u32,
-    mults: &[u64],
-    primes: &[u64],
-    offsets: &[u64],
-    heads_per_ngram: u32,
-    map: Option<Operand>,
-    ngram_ids: Landing,
-) -> Result<(Val, Val), Error> {
-    const OP: &str = "gather.ngram_ids_committed";
-    let h = hash(OP, eos, mults, primes, offsets, heads_per_ngram)?;
-    let lanes = LaneTables::Committed { indptr, seat };
-    ngram(f, OP, ids, lanes, state, &h, map, ngram_ids)
 }
 
 // ------------------------------------------------------------ selector walk

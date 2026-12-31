@@ -305,44 +305,6 @@ pub fn all_gather(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
     }
 }
 
-/// Runs `body`'s collectives as one NCCL group, so several small gathers on
-/// the same communicator and stream go out as one launch instead of one each.
-pub fn grouped<R>(op: &'static str, body: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
-    #[cfg(feature = "cuda")]
-    {
-        use cudarc::nccl::sys as nccl;
-
-        // SAFETY: takes no arguments; it opens a group on this thread that
-        // the `ncclGroupEnd` below closes whatever `body` returns.
-        answered(op, "ncclGroupStart", unsafe {
-            if crate::kernels_cuda::sizing::active() {
-                // A size-only walk (`crate::kernels_cuda::sizing`) runs no collective.
-                nccl::ncclResult_t::ncclSuccess
-            } else {
-                nccl::ncclGroupStart()
-            }
-        })?;
-        let ran = body();
-        // SAFETY: closes the group opened above, on the same thread.
-        let ended = answered(op, "ncclGroupEnd", unsafe {
-            if crate::kernels_cuda::sizing::active() {
-                // A size-only walk (`crate::kernels_cuda::sizing`) runs no collective.
-                nccl::ncclResult_t::ncclSuccess
-            } else {
-                nccl::ncclGroupEnd()
-            }
-        });
-        let out = ran?;
-        ended?;
-        Ok(out)
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = op;
-        body()
-    }
-}
-
 pub fn reduce_scatter(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "collective.reduce_scatter";
     let comm = ctx.comm(OP)?;

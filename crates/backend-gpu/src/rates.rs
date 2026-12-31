@@ -870,17 +870,6 @@ impl crate::kernels_slang::Encode for Recording<'_, '_> {
         self.inner.binds_overlap()
     }
 
-    fn comm(
-        &self,
-        op: &'static str,
-    ) -> std::result::Result<crate::kernels_slang::Comm, crate::kernels_slang::Error> {
-        self.inner.comm(op)
-    }
-
-    fn rendezvous(&self, op: &'static str) -> std::result::Result<(), crate::kernels_slang::Error> {
-        self.inner.rendezvous(op)
-    }
-
     fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         self.inner.naming()
     }
@@ -4296,56 +4285,6 @@ fn copy_after<B: Serve>(
         call: IMPLAUSIBLE,
         why,
     })
-}
-
-/// The attention rate of `device` at `shape` through the kernel a served
-/// fire takes there ([`attention`]'s one micro-fire): a check of the
-/// estimate times it beside a served fire's attention at the same shape.
-pub fn attention_rate<B: Serve, T: Tactics + ?Sized>(
-    device: &B::Context,
-    tactics: &T,
-    tier: crate::kernels_slang::Tier,
-    timer: Timer<'_, B>,
-    shape: engine::rates::AttnShape,
-    launch: f64,
-) -> Result<f64> {
-    let mut rig = Rig::<B>::new(device, None);
-    attention(
-        &mut rig,
-        tactics,
-        tier,
-        timer,
-        shape,
-        launch,
-        Kind::Attention,
-    )
-}
-
-/// The bf16 matmul rate of `device` at `(m, n, k)` under `tactic`: a check
-/// of the estimate times the model's own planes with it.
-pub fn gemm_rate<B: Serve>(
-    device: &B::Context,
-    tactic: crate::kernels_slang::linear::gemm::Tactic,
-    timer: Timer<'_, B>,
-    (m, n, k): (u32, u32, u32),
-) -> Result<f64> {
-    let mut rig = Rig::<B>::new(device, None);
-    let act = rig.operand(m, k, Dtype::Bf16)?;
-    let w = rig.operand(n, k, Dtype::Bf16)?;
-    let y = rig.zeros(m, n, Dtype::Bf16)?;
-    rig.step(format!("check matmul {m}x{n}x{k}"), Work::matmul(m, n, k));
-    let ns = rig.each(timer, &Touched::default(), 1, &|sink| {
-        crate::kernels_slang::linear::gemm::matmul(
-            sink,
-            tactic,
-            act,
-            w,
-            y,
-            crate::kernels_slang::ssm::RowSpan::whole(act),
-        )
-        .map_err(fault("rates: matmul"))
-    })?;
-    Ok(2.0 * f64::from(m) * f64::from(n) * f64::from(k) / ns as f64)
 }
 
 /// What a load that skips measuring (`engine::rates::Measuring::Skip`) times

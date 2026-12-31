@@ -239,8 +239,6 @@ struct RcclApi {
     ncclGetUniqueId: unsafe extern "C" fn(*mut RcclUniqueId) -> c_int,
     ncclCommInitRank: unsafe extern "C" fn(*mut *mut c_void, c_int, RcclUniqueId, c_int) -> c_int,
     ncclCommDestroy: unsafe extern "C" fn(*mut c_void) -> c_int,
-    ncclGroupStart: unsafe extern "C" fn() -> c_int,
-    ncclGroupEnd: unsafe extern "C" fn() -> c_int,
     ncclAllReduce: unsafe extern "C" fn(
         *const c_void,
         *mut c_void,
@@ -297,8 +295,6 @@ fn rccl() -> CommResult<&'static RcclApi> {
                 ncclGetUniqueId: sym(&lib, b"ncclGetUniqueId\0").map_err(|e| e.to_string())?,
                 ncclCommInitRank: sym(&lib, b"ncclCommInitRank\0").map_err(|e| e.to_string())?,
                 ncclCommDestroy: sym(&lib, b"ncclCommDestroy\0").map_err(|e| e.to_string())?,
-                ncclGroupStart: sym(&lib, b"ncclGroupStart\0").map_err(|e| e.to_string())?,
-                ncclGroupEnd: sym(&lib, b"ncclGroupEnd\0").map_err(|e| e.to_string())?,
                 ncclAllReduce: sym(&lib, b"ncclAllReduce\0").map_err(|e| e.to_string())?,
                 ncclAllGather: sym(&lib, b"ncclAllGather\0").map_err(|e| e.to_string())?,
                 ncclReduceScatter: sym(&lib, b"ncclReduceScatter\0").map_err(|e| e.to_string())?,
@@ -372,18 +368,6 @@ impl Drop for HipDeviceGuard {
             }
         }
     }
-}
-
-pub(super) fn rccl_group_start() -> CommResult<()> {
-    let api = rccl()?;
-    // SAFETY: standard RCCL group batching call.
-    rccl_ok("ncclGroupStart", unsafe { (api.ncclGroupStart)() })
-}
-
-pub(super) fn rccl_group_end() -> CommResult<()> {
-    let api = rccl()?;
-    // SAFETY: pairs with `rccl_group_start`.
-    rccl_ok("ncclGroupEnd", unsafe { (api.ncclGroupEnd)() })
 }
 
 pub(super) fn memcpy_d2d_async(

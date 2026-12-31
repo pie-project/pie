@@ -19,11 +19,6 @@ pub enum ConvOut {
     Plain,
 }
 
-/// A gated delta rule's updates a row, where its op states none.
-const fn one_update() -> u32 {
-    1
-}
-
 /// Recurrent sequence mixers: each reads and advances a per-request state
 /// held in a cache, cleared where the sequence starts and landed at the
 /// cache's dtype when a fire ends. Single-token vs. multi-token chunked execution is selected
@@ -52,11 +47,9 @@ pub enum Ssm {
         /// input), summed with the weight's in f32. The state still holds
         /// the raw inputs; the taps apply at the step.
         #[input]
-        #[serde(default)]
         coeff: Option<ValueId>,
         conv_width: u32,
         dilation: u32,
-        #[serde(default)]
         epilogue: ConvOut,
         #[output]
         y: ValueId,
@@ -104,7 +97,6 @@ pub enum Ssm {
         v_heads: u32,
         k_dim: u32,
         v_dim: u32,
-        #[serde(default = "one_update")]
         householder: u32,
         #[output]
         y: ValueId,

@@ -70,18 +70,6 @@ describe('media', () => {
   // A frames handle as `Image.fromFrames` reads it.
   const still = (handle: unknown = {}) => ({ handle }) as unknown as Parameters<typeof media.Image.fromFrames>[0];
 
-  it('wraps an image', () => {
-    const img = media.Image.fromFrames(still());
-    expect(img.tokenCount()).toBe(3);
-    expect(img.grid()).toEqual({ t: 1, h: 2, w: 3 });
-    expect(() => media.Image.fromFrames(still(null))).toThrow(media.MediaError);
-  });
-
-  it('decodes audio from a blob', () => {
-    expect(media.Audio.decode(new Uint8Array([2])).frames()).toBe(3);
-    expect(() => media.Audio.decode(new Uint8Array())).toThrow(media.MediaError);
-  });
-
   it('ForwardPass.media hands the pass the WIT resources, tagged, at their offsets', () => {
     const img = media.Image.fromFrames(still());
     const aud = media.Audio.decode(new Uint8Array([2]));

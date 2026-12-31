@@ -5,11 +5,6 @@
 use super::*;
 
 impl SchedulerHandle {
-    #[cfg(test)]
-    pub(crate) fn device_domain(&self) -> ::engine::MemoryDomain {
-        self.inner.device_domain
-    }
-
     pub(super) fn send(&self, item: SchedulerItem) -> Result<()> {
         if !self.inner.accepting.load(Ordering::SeqCst) {
             return Err(anyhow!("scheduler shutting down"));
@@ -242,55 +237,19 @@ impl SchedulerHandle {
             .program_id(pipeline_id.unwrap_or_default(), program)
             .await?;
         bind.binding.program = program_id;
-        // The fire term of the program at these extents counts while the
-        // bind is under way, and the activation the fires may take holds it
-        // before the bind is sent (`store::shared::programs`). The engine is
-        // asked the pair's facts once, at its first bind.
-        let _open = match crate::store::registry::try_get(0, bind.engine_id)
-            .and_then(|stores| stores.shared)
+        // A lane that alone reads out more than the engine's readout store
+        // holds is refused before the bind is sent. Float lanes' rows are
+        // not held there.
+        if !bind.float
+            && let Some(shared) =
+                crate::store::registry::try_get(0, bind.engine_id).and_then(|stores| stores.shared)
         {
-            Some(shared) => {
-                let key = crate::store::shared::programs::FireKey {
-                    program: program_id,
-                    extents: bind.binding.extents,
-                };
-                if !shared.lock().unwrap().knows_fire(&key) {
-                    self.request(|response| SchedulerItem::FireFacts { key, response })
-                        .await??;
-                }
-                // Guest standing is managed shard-side in `VmPool` (always 0 added
-                // in the runtime's local standing table), so avoid a 2-hop lane
-                // round-trip and `InstanceBinding` deep clone on every request bind.
-                let standing = shared.lock().unwrap().standing_added(0);
-                let open = if bind.float {
-                    crate::store::shared::programs::ProgramOpen::float(&shared, key, standing)
-                } else {
-                    crate::store::shared::programs::ProgramOpen::new(&shared, key, standing)
-                }
-                .map_err(|why| anyhow!("pipeline: {why}"))?;
-                let engine = bind.engine_id;
-                let pid = pipeline_id.unwrap_or_default();
-                crate::inferlet::process::said(
-                    "bind: the program's fire span",
-                    pid,
-                    crate::store::shared::programs::fund_span(
-                        &shared,
-                        || crate::store::shared::fire_cap(engine),
-                        &crate::store::shared::programs::Planner { pid, quorum: pid },
-                        &crate::store::shared::programs::LaneMover {
-                            engine,
-                            epoch_now: || crate::store::shared::programs::epoch_of(engine),
-                        },
-                    ),
-                )
-                .await
-                .map_err(|why| {
-                    anyhow!("pipeline: a program's fires need a wider activation span: {why}")
-                })?;
-                Some(open)
+            let refused =
+                (shared.lock().unwrap()).readouts_refused(program_id, &bind.binding.extents);
+            if let Some(why) = refused {
+                return Err(anyhow!("pipeline: {why}"));
             }
-            None => None,
-        };
+        }
         let pid = pipeline_id.unwrap_or_default();
         let lane_bind = || {
             let (plans, bind) = (plans.clone(), bind.clone());
@@ -323,64 +282,9 @@ impl SchedulerHandle {
                 None => Err(crate::planner::PlannerError::Cancelled),
             }
         };
-        // Short of a free run for its guest state, it waits on the walk to
-        // commit a segment, as a kv admission does, never refused while a
-        // segment is left to commit within the budget.
         let engine = bind.engine_id;
-        let grown = |prefix: u32, run: u32| async move {
-            let shared = crate::store::registry::try_get(0, engine)
-                .and_then(|stores| stores.shared)
-                .ok_or_else(|| format!("engine {engine} has no shared pool to grow"))?;
-            crate::inferlet::process::said(
-                "bind: a segment for its guest state",
-                pid,
-                crate::store::roles::grow_for_guest(&shared, engine, prefix, run),
-            )
-            .await
-        };
-        // Short of room the budget holds, with no segment left to commit,
-        // it waits for room given back (a process completing, or parked),
-        // as an admission waits on pages, never refused for it.
-        let room = || {
-            crate::store::registry::try_get(0, engine)
-                .and_then(|stores| stores.roles)
-                .map(|roles| roles.lock().unwrap().room_watch())
-        };
-        // Whether `pieces` runs of `run` chunks and `singles` chunks beside
-        // them stand free for its state.
-        let fits = |run: u32, pieces: u32, singles: u32| {
-            crate::store::registry::try_get(0, engine)
-                .and_then(|stores| stores.roles)
-                .is_some_and(|roles| roles.lock().unwrap().room_free(run, pieces, singles))
-        };
-        // Holding guest state of its own, it is suspended instead: waiting,
-        // it would hold room its own bind lacks.
-        let holds = || {
-            crate::store::registry::try_get(0, engine)
-                .and_then(|stores| stores.roles)
-                .is_some_and(|roles| roles.lock().unwrap().holds_guest_state(pid))
-        };
-        // No process is moved off the device for room idle cache holds.
-        let idle = |run: u32, pieces: u32, singles: u32| async move {
-            let Some(planner) = crate::planner::planner_of(pid).filter(|_| holds()) else {
-                return Ok(crate::planner::BindRoomWait::IdleOut);
-            };
-            crate::inferlet::process::said(
-                "bind: idle cache's room for its guest state",
-                pid,
-                planner.wait_idle_room(pid, run, pieces, singles),
-            )
-            .await
-            .map_err(|why| why.coded())
-        };
-        let suspend = |run: u32, pieces: u32, singles: u32| {
-            holds()
-                && crate::planner::planner_of(pid)
-                    .is_some_and(|planner| planner.suspend_for_room(pid, run, pieces, singles))
-        };
         // Waiting, it is a waiter in the planner's queue: idle cache goes
-        // first, then a resident is parked for it, as for a restore short
-        // of room for its roles.
+        // first, then a resident is parked for it.
         let planned = |run: u32, pieces: u32, singles: u32| async move {
             let planner = crate::planner::planner_of(pid)
                 .ok_or_else(|| "its process has no planner".to_string())?;
@@ -391,14 +295,6 @@ impl SchedulerHandle {
             )
             .await
             .map_err(|why| why.coded())
-        };
-        // However the bind ends, the pool no longer counts its need.
-        let leave = move || {
-            if let Some(roles) =
-                crate::store::registry::try_get(0, engine).and_then(|stores| stores.roles)
-            {
-                roles.lock().unwrap().leave_guest_wait(pid);
-            }
         };
         // Waiting at the bind for room, the process is a victim the
         // planner may park for an older head, as an idle one is.
@@ -411,9 +307,8 @@ impl SchedulerHandle {
         // its leases back: nothing else finalizes it while its guest is in
         // this bind.
         let settle = move || crate::pipeline::fire::settle_process_fires(pid);
-        let (registered, _, bound) = crate::store::roles::bind_when_resident(
-            pid, lane_bind, resident, grown, room, fits, idle, suspend, planned, leave, waiting,
-            settle,
+        let (registered, _, bound) = crate::store::bind::bind_when_resident(
+            pid, lane_bind, resident, planned, waiting, settle,
         )
         .await?;
         if let Some(tracker) = crate::store::vm::tracker(engine) {
@@ -425,7 +320,7 @@ impl SchedulerHandle {
         Ok((registered, bound))
     }
 
-    pub(crate) fn copy_tracked(&self, plan: PoolCopy) -> Result<ControlCompletion> {
+    pub(crate) fn copy_tracked(&self, plan: PageClone) -> Result<ControlCompletion> {
         let completion = ControlCompletion::new();
         self.send(SchedulerItem::CopyTracked {
             plan,

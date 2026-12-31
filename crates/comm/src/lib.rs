@@ -1,6 +1,6 @@
 //! `crates/comm`: Collective, P2P, host-collective, stage-scoped EP rendezvous,
-//! GPU-to-GPU (`CudaIpc` / `Nccl`, gated behind the optional `cuda` feature),
-//! and MoE rebalance contracts (Rev 7 §2.3, §3.4).
+//! and GPU-to-GPU contracts (`CudaIpc` / `Nccl`, gated behind the optional
+//! `cuda` feature).
 //!
 //! Strictly acyclic leaf crate: `wasm32-unknown-unknown`-clean by default.
 
@@ -16,7 +16,6 @@ pub mod host;
 pub mod metal_tp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod p2p;
-pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tb_rdma;
@@ -42,9 +41,6 @@ pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verif
 pub use host::{HostClient, HostCoordinator, TransportAddr};
 #[cfg(not(target_arch = "wasm32"))]
 pub use p2p::{LinkTransport, P2pMesh};
-pub use rebalance::{
-    ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
-};
 pub use rendezvous::{EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tb_rdma::{
@@ -55,7 +51,7 @@ pub use wait::{PeerWait, abort_peer_waits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
-/// Errors returned by collective, P2P, rendezvous, and rebalance operations.
+/// Errors returned by collective, P2P and rendezvous operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum CommError {
     #[error("unknown communicator {0:?}")]
@@ -92,15 +88,13 @@ pub enum CommGroupKind {
     /// Device-resident `Stage P-1 -> Stage 0` control/token feedback channel
     /// backing `ControlPlan::Overlay`.
     OverlayFeedback,
-    /// Host-side lightweight coordination channel (EP rendezvous, rebalance, quorum).
+    /// Host-side lightweight coordination channel (EP rendezvous, quorum).
     HostCollective,
 }
 
 /// Transport backing a communicator channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommTransportKind {
-    /// Deterministic in-process channel (used by `backend-cpu` and loopback tests).
-    InProcess,
     /// NVIDIA NCCL / NVLink / InfiniBand.
     Nccl,
     /// Same-node CUDA IPC (`cudaIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
@@ -111,16 +105,11 @@ pub enum CommTransportKind {
     /// Same-node AMD HIP IPC (`hipIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
     /// for zero-host-sync GPU-to-GPU collectives/P2P across OS processes.
     HipIpc,
-    /// Same-node Vulkan external-memory/semaphore FD IPC (`VK_KHR_external_memory_fd` +
-    /// `VK_KHR_external_semaphore_fd` over UDS `SCM_RIGHTS`) for D2D collectives/P2P.
-    VkIpc,
     /// Same-node Apple Silicon Metal collective: one POSIX shared-memory slab
     /// every rank's GPU maps, ordered by `MTLSharedEvent`s
     /// (`backend_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
     /// channel's UDS coordinator.
     MetalShm,
-    /// NIXL RDMA / GPUDirect P2P transfer.
-    Nixl,
     /// macOS Thunderbolt 5 RDMA over UC verbs (`/usr/lib/librdma.dylib`,
     /// LID-only per-link L2 segments, `RDMA_WRITE_WITH_IMM` + TCP OOB bootstrap).
     TbRdma,
@@ -203,8 +192,6 @@ pub enum CommAuth {
     None,
     /// Pre-shared cluster secret identifier (secret material never rides wire JSON).
     SharedSecret { token_id: String },
-    /// Mutual TLS peer certificate fingerprint.
-    Mtls { cert_fingerprint: String },
 }
 
 /// Addressable peer endpoint participating in a communicator channel.
@@ -366,7 +353,7 @@ pub enum ReduceOp {
 /// Device/shard-side collective and point-to-point backend contract keyed by [`CommId`].
 ///
 /// Implementations wrap in-process channels (`backend-cpu`), NCCL/RCCL
-/// (`backend-cuda`), NIXL RDMA, or TCP/SHM links for cross-node/heterogeneous PP.
+/// (`backend-cuda`), or TCP/SHM links for cross-node/heterogeneous PP.
 pub trait CollectiveBackend: Send + Sync {
     /// Returns the local rank within `comm`.
     fn rank(&self, comm: CommId) -> CommResult<u32>;
@@ -418,7 +405,7 @@ mod tests {
             channels: vec![CommChannelConfig {
                 id: CommId(0),
                 kind: CommGroupKind::Tp,
-                transport: CommTransportKind::InProcess,
+                transport: CommTransportKind::Tcp,
                 world_size: 2,
                 local_rank: 2,
                 peers: Vec::new(),
@@ -438,7 +425,7 @@ mod tests {
                 CommChannelConfig {
                     id: CommId(5),
                     kind: CommGroupKind::Tp,
-                    transport: CommTransportKind::InProcess,
+                    transport: CommTransportKind::Tcp,
                     world_size: 1,
                     local_rank: 0,
                     peers: Vec::new(),
@@ -449,7 +436,7 @@ mod tests {
                 CommChannelConfig {
                     id: CommId(5),
                     kind: CommGroupKind::OverlayFeedback,
-                    transport: CommTransportKind::InProcess,
+                    transport: CommTransportKind::Tcp,
                     world_size: 1,
                     local_rank: 0,
                     peers: Vec::new(),

@@ -31,18 +31,11 @@ pub type Program = *mut c_void;
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIPRTC_SUCCESS: HiprtcResult = 0;
 
-pub const ERROR_OUT_OF_MEMORY: HipError = 2;
-
 pub const MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const MEMCPY_DEVICE_TO_HOST: c_int = 2;
-pub const MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
-
-pub const STREAM_CAPTURE_STATUS_NONE: c_int = 0;
 
 /// `hipDeviceAttributeMultiprocessorCount`.
 pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
-/// `hipDeviceAttributeWarpSize`.
-pub const ATTR_WARP_SIZE: c_int = 87;
 /// `hipDeviceAttributeComputeCapabilityMajor`: the gfx major (9 on CDNA).
 pub const ATTR_COMPUTE_CAPABILITY_MAJOR: c_int = 23;
 /// `hipDeviceAttributeMaxSharedMemoryPerMultiprocessor`.
@@ -211,8 +204,6 @@ table!(Rccl from "librccl.so" {
     fn ncclCommInitRank(comm: *mut Comm, ranks: c_int, id: UniqueId, rank: c_int) -> NcclResult;
     fn ncclCommAbort(comm: Comm) -> NcclResult;
     fn ncclCommUserRank(comm: Comm, rank: *mut c_int) -> NcclResult;
-    fn ncclGroupStart() -> NcclResult;
-    fn ncclGroupEnd() -> NcclResult;
     fn ncclAllReduce(
         send: *const c_void, recv: *mut c_void, count: usize,
         dtype: NcclDataType, op: NcclRedOp, comm: Comm, stream: Stream,
@@ -256,13 +247,11 @@ pub const BLAS_ALGO_STANDARD: c_int = 0;
 
 table!(Rocblas from "librocblas.so" {
     fn rocblas_create_handle(handle: *mut Blas) -> BlasStatus;
-    fn rocblas_destroy_handle(handle: Blas) -> BlasStatus;
     fn rocblas_set_stream(handle: Blas, stream: Stream) -> BlasStatus;
     fn rocblas_status_to_string(status: BlasStatus) -> *const c_char;
     fn rocblas_start_device_memory_size_query(handle: Blas) -> BlasStatus;
     fn rocblas_stop_device_memory_size_query(handle: Blas, size: *mut usize) -> BlasStatus;
     fn rocblas_set_workspace(handle: Blas, addr: *mut c_void, size: usize) -> BlasStatus;
-    fn rocblas_get_device_memory_size(handle: Blas, size: *mut usize) -> BlasStatus;
     fn rocblas_gemm_ex(
         handle: Blas, trans_a: BlasOp, trans_b: BlasOp, m: c_int, n: c_int, k: c_int,
         alpha: *const c_void,

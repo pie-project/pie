@@ -891,55 +891,34 @@ struct Landing<'a> {
     /// holds them (`crate::store::streamed`).
     streamed: Option<&'a mut crate::store::streamed::Streamed>,
     kept: std::collections::BTreeSet<usize>,
-    /// On-disk `<cache_dir>/blobs/<xxh3>` LRU blob cache for ColMajor /
-    /// untile transforms (`checkpoint::recipe::TensorRecipe`).
+    /// The transposed planes an earlier load left on disk.
     blobs: Option<checkpoint::blobs::BlobStore>,
     blob_stats: checkpoint::executor::BlobStats,
 }
 
 impl Landing<'_> {
-    fn materialize_recipe(
+    /// The plane of param `at` transposed, `elem_bytes` an element.
+    fn transposed_plane(
         &mut self,
         at: usize,
         shape: [u64; 2],
-        elem_bits: u32,
-        stored: checkpoint::recipe::Layout,
-        req: checkpoint::recipe::Layout,
+        elem_bytes: usize,
         bytes: &[u8],
     ) -> Result<Vec<u8>> {
-        let digest = checkpoint::blobs::BlobKey::of(bytes).0;
-        let desc = checkpoint::recipe::SourceTensorDesc {
-            name: self.trace.params[at].name.clone(),
+        let (out, hit) = checkpoint::recipe::transposed(
+            &self.trace.params[at].name,
             shape,
-            elem_bits,
-            stored_layout: stored,
-            file_offset: 0,
-            byte_len: bytes.len() as u64,
-            source_digest: digest,
-        };
-        let plan =
-            checkpoint::recipe::TensorRecipe::plan(&desc, checkpoint::recipe::Split::Whole, req)
-                .map_err(|why| Fault::Recipe(why.to_string()))?;
-        let mat = checkpoint::recipe::TensorRecipe::materialize(&plan, bytes, self.blobs.as_ref())
-            .map_err(|why| Fault::Recipe(why.to_string()))?;
-        match mat {
-            checkpoint::recipe::Materialized::ZeroCopy { .. } => {
-                self.blob_stats.zero_copy_slices += 1;
-                Ok(mat.as_contiguous().into_owned())
-            }
-            checkpoint::recipe::Materialized::Transformed {
-                bytes: out,
-                cache_hit,
-                ..
-            } => {
-                if cache_hit {
-                    self.blob_stats.cache_hits += 1;
-                } else {
-                    self.blob_stats.cache_misses += 1;
-                }
-                Ok(out)
-            }
+            elem_bytes,
+            bytes,
+            self.blobs.as_ref(),
+        )
+        .map_err(|why| Fault::Recipe(why.to_string()))?;
+        if hit {
+            self.blob_stats.cache_hits += 1;
+        } else {
+            self.blob_stats.cache_misses += 1;
         }
+        Ok(out)
     }
 
     fn upload(&mut self, at: usize, dtype: Dtype, width: u64, bytes: &[u8]) -> Result<()> {
@@ -957,25 +936,8 @@ impl Landing<'_> {
     /// Lands a param as declared; a bank's codes one code per byte; a
     /// gemm-only weight as `[width, rows]`.
     fn plain(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
-        let mut dtype = self.trace.params[at].dtype;
+        let dtype = self.trace.params[at].dtype;
         let (rows, width) = (self.shape_of)(at);
-        // Orthogonal layout resolution (Axiom 2.2): if a CUDA-tiled U4g64
-        // plane arrives on XLA, untile it via `TensorRecipe` + `BlobStore`.
-        let untiled;
-        let bytes = if dtype == Dtype::U4g64tiled {
-            untiled = self.materialize_recipe(
-                at,
-                [rows, width],
-                4,
-                checkpoint::recipe::Layout::U4g64Tiled,
-                checkpoint::recipe::Layout::Natural,
-                bytes,
-            )?;
-            dtype = Dtype::U4g64;
-            untiled.as_slice()
-        } else {
-            bytes
-        };
         if dtype == Dtype::I64 {
             // An i64 table lands as its u32 words: a TPU splits every s64
             // array a program reads into its halves, the whole table every
@@ -983,14 +945,7 @@ impl Landing<'_> {
             return self.upload(at, Dtype::U32, width * 2, bytes);
         }
         if self.tied_gemm.contains(&at) {
-            let t = self.materialize_recipe(
-                at,
-                [rows, width],
-                16,
-                checkpoint::recipe::Layout::Natural,
-                checkpoint::recipe::Layout::ColMajor,
-                bytes,
-            )?;
+            let t = self.transposed_plane(at, [rows, width], 2, bytes)?;
             self.gemm_buffers.insert(
                 at as u32,
                 self.device.upload(
@@ -1024,15 +979,8 @@ impl Landing<'_> {
             return Ok(());
         }
         if self.transposed.contains(&at) {
-            let elem_bits = if dtype == Dtype::E4m3 { 8 } else { 16 };
-            let t = self.materialize_recipe(
-                at,
-                [rows, width],
-                elem_bits,
-                checkpoint::recipe::Layout::Natural,
-                checkpoint::recipe::Layout::ColMajor,
-                bytes,
-            )?;
+            let elem_bytes = if dtype == Dtype::E4m3 { 1 } else { 2 };
+            let t = self.transposed_plane(at, [rows, width], elem_bytes, bytes)?;
             self.buffers[at] = Some(self.device.upload(
                 dtype,
                 u32::try_from(width).unwrap_or(u32::MAX),
@@ -1128,7 +1076,7 @@ impl TensorSink for Landing<'_> {
     }
 }
 
-/// Weights for a dry shell (`crate::dry`): the handle table a landing would
+/// Weights for a dry shell: the handle table a landing would
 /// mint, and no buffers. A quantized param `X` pairs with the params
 /// `X.scales` (and `X.biases`) the plan declares beside it, as the landing
 /// plan's attachments pair them; an mxfp4 bank lands pre-scaled when

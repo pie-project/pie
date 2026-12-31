@@ -1,5 +1,5 @@
 //! A fire's walk: plan values resolved to handles, every node dispatched to
-//! a kernels-xla entry that emits into the fire's tracer.
+//! an entry of `crate::lower::stablehlo` that emits into the fire's tracer.
 //!
 //! This is backend-wgpu's `Run` with the device-memory machinery taken out:
 //! no expert seats, pumps or scratch rooms (every weight is resident and XLA
@@ -7,7 +7,7 @@
 //! free).
 
 use crate::emit::Ctx;
-use crate::handle::{Bank, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor};
+use crate::handle::{Bank, KvPool, RaggedTensor, RecurrentPool, Tables, Tensor};
 use poem_exec::fire::operand::Operands;
 use poem_exec::fire::{At, reach};
 use poem_ir::{Def, Dim, Dtype, GeomKind, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
@@ -184,9 +184,9 @@ pub struct FireBindings {
 
 #[derive(Clone, Copy, Debug)]
 pub enum StructSlot {
-    Decode(DecodePlan),
+    Decode(Tables),
 
-    Prefill(PrefillPlan),
+    Prefill(Tables),
 
     Mla(crate::lower::stablehlo::attn::mla::MlaPlan),
 }
@@ -326,7 +326,6 @@ impl<'c> Run<'c> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn values(&self) -> &'c [ValueDecl] {
         self.values
     }
@@ -1178,7 +1177,7 @@ impl<'c> Run<'c> {
         matches!(self.slot(id), Some(StructSlot::Decode(_)))
     }
 
-    pub(crate) fn decode_plan(&self, id: ValueId) -> &DecodePlan {
+    pub(crate) fn decode_plan(&self, id: ValueId) -> &Tables {
         match &self.structs[self.struct_at(id)] {
             Some(StructSlot::Decode(plan)) => plan,
             Some(_) => panic!(
@@ -1193,45 +1192,12 @@ impl<'c> Run<'c> {
         }
     }
 
-    /// Reads an attention plan as a [`DecodePlan`] for single-row-per-lane
-    /// readout attention (`Dim::Readouts` with [`Self::attends_a_row_a_lane`]),
-    /// whether the enclosing window built a decode or prefill slot.
-    pub(crate) fn readout_decode_plan(&self, id: ValueId) -> DecodePlan {
+    /// The fire tables of an attention's plan, whichever kind its window built.
+    pub(crate) fn any_plan(&self, id: ValueId) -> Tables {
         match &self.structs[self.struct_at(id)] {
-            Some(StructSlot::Decode(plan)) => *plan,
-            Some(StructSlot::Prefill(plan)) => DecodePlan {
-                kv_len: plan.kv_len,
-                positions: plan.positions,
-                request_of_token: plan.request_of_token,
-                mask: plan.mask,
-                mask_enabled: plan.mask_enabled,
-                mask_stride: plan.mask_stride,
-            },
+            Some(StructSlot::Prefill(plan) | StructSlot::Decode(plan)) => *plan,
             Some(_) => panic!(
                 "value {} holds another plan kind, and this op consumes an attention plan",
-                id.0
-            ),
-            None => panic!(
-                "value {} holds no plan payload; its plan op has not fired, and the \
-                 prepare phase runs first",
-                id.0
-            ),
-        }
-    }
-
-    pub(crate) fn prefill_plan(&self, id: ValueId) -> PrefillPlan {
-        match &self.structs[self.struct_at(id)] {
-            Some(StructSlot::Prefill(plan)) => *plan,
-            Some(StructSlot::Decode(d)) => PrefillPlan {
-                kv_len: d.kv_len,
-                positions: d.positions,
-                request_of_token: d.request_of_token,
-                mask: d.mask,
-                mask_enabled: d.mask_enabled,
-                mask_stride: d.mask_stride,
-            },
-            Some(_) => panic!(
-                "value {} holds another plan kind, and this op consumes a prefill plan",
                 id.0
             ),
             None => panic!(

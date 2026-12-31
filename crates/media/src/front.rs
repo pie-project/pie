@@ -282,11 +282,6 @@ mod tests {
     }
 
     #[test]
-    fn front_every_case() {
-        patches_land_in_block_order_with_their_positions();
-        a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks();
-    }
-
     fn a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks() {
         // Unlimited-OCR's base view: 64 x 64 patches of 16, 4 x 4 of them a
         // block, so 16 x 16 blocks, each row of them closed by a newline and
@@ -326,6 +321,7 @@ mod tests {
         assert!(blocks.iter().all(|&r| marks[r as usize] == 0));
     }
 
+    #[test]
     fn patches_land_in_block_order_with_their_positions() {
         let image = Image {
             patch: 2,

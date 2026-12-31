@@ -1,6 +1,8 @@
 //! The adapters a load serves: lanes of two of them and one of none share a
 //! fire, and each answers what its own adapter makes of the model, computed
-//! here. The second adapter corrects one of the two `linear`s the first does.
+//! here. The first adapter is of the widest rank, which sizes the seats, the
+//! second of a narrow one, and it corrects one of the two `linear`s the first
+//! does.
 //!
 //! Every engine's suite holds this file beside `paired.rs`.
 
@@ -16,7 +18,9 @@ use crate::paired::{Rig, bf16, load, mixed, values};
 
 const HIDDEN: usize = 64;
 const VOCAB: usize = 96;
-const RANK: usize = 4;
+/// Each adapter's rank, and the one a seat holds: the widest.
+const RANKS: [usize; 2] = [256, 4];
+const SEAT: usize = RANKS[0];
 
 const MODEL: &str = r#"
 s = struct(
@@ -37,7 +41,7 @@ def model():
 fn trace(platform: Platform) -> Trace {
     let knobs = Knobs {
         adapters: ["q", "o"]
-            .map(|path| (path.to_string(), RANK as u32))
+            .map(|path| (path.to_string(), SEAT as u32))
             .into(),
         ..Knobs::default()
     };
@@ -47,12 +51,19 @@ fn trace(platform: Platform) -> Trace {
         .unwrap_or_else(|why| panic!("{why:#}"))
 }
 
-/// The plane of `bank` in the adapter `id`, of values a bf16 holds; none where
-/// the adapter leaves its `linear` alone.
+/// The plane of `bank` in the adapter `id`, of values a bf16 holds, zeros past
+/// its own rank; none where the adapter leaves its `linear` alone.
 fn plane(bank: &poem_ir::BankDecl, id: usize) -> Option<Vec<f32>> {
     (id == 0 || bank.name.starts_with("q.")).then(|| {
-        (0..bank.shape.iter().product::<u64>() as u32)
-            .map(|at| (mixed(at, 77 + id as u32) % 33) as f32 / 64.0 - 0.25)
+        let of = |at: usize| match bank.name.ends_with(".lora_a") {
+            true => at / HIDDEN,
+            false => at % SEAT,
+        };
+        (0..bank.shape.iter().product::<u64>() as usize)
+            .map(|at| match of(at) < RANKS[id] {
+                true => (mixed(at as u32, 77 + id as u32) % 33) as f32 / 64.0 - 0.25,
+                false => 0.0,
+            })
             .collect()
     })
 }

@@ -23,7 +23,7 @@ pub mod hiprtc;
 pub(crate) mod root;
 
 pub use abi::{Arg, ArgValue};
-pub use ctx::{Ctx, Fire, Launch, PLACED_ALIGN, Pad, SlabKey, Slabs, TICKETS};
+pub use ctx::{Ctx, Fire, Launch, Pad, SlabKey, Slabs};
 pub(crate) use kernel::generated;
 pub use kernel::{Kernel, kernel};
 pub use root::Root;
@@ -40,6 +40,22 @@ pub(crate) fn refuse(op: &'static str, detail: impl Into<String>) -> Error {
         op,
         detail: detail.into(),
     }
+}
+
+/// Refuses `op` where `what` a program states is not as the kernel reads it.
+pub(crate) fn reads<T: PartialEq + std::fmt::Debug>(
+    op: &'static str,
+    what: &str,
+    stated: T,
+    want: T,
+) -> Result<(), Error> {
+    if stated == want {
+        return Ok(());
+    }
+    Err(refuse(
+        op,
+        format!("{what} is {stated:?}, and this kernel reads {want:?}"),
+    ))
 }
 
 pub(crate) fn nonzero(op: &'static str, axis: &'static str, v: u32) -> Result<u32, Error> {

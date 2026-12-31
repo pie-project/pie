@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 use crate::common::noise;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -15,10 +13,10 @@ use poem_ir::Dtype;
 /// copy to run as they are.
 #[test]
 fn the_split_product_lands_its_halves() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     if device.family() < 10 {
         return;
     }

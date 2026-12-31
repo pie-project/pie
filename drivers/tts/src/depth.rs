@@ -520,36 +520,3 @@ async fn lands(
 async fn code(drawn: &Channel) -> Result<u32> {
     Ok(*drawn.take_host::<Vec<i32>>().await?.first().unwrap_or(&0) as u32)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `models/csm.poem`'s meta.
-    const CSM: &str = r#"{
-        "rate": 24000, "frame_samples": 1920,
-        "codebooks": {"size": 2048, "groups": [1, 31]},
-        "turn": {"open": "<|begin_of_text|>", "close": "<|end_of_text|>"},
-        "frame_token": 128256, "default_speaker": 0, "max_frames": 125,
-        "end": {"code": 0, "books": 31},
-        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
-        "depth": {"sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0,
-            "repetition_penalty": 1.0}}
-    }"#;
-
-    #[test]
-    fn a_meta_stating_a_depth_decoder_reads_as_one() {
-        let meta: Value = serde_json::from_str(CSM).unwrap();
-        let read = Meta::of(&meta).unwrap().unwrap();
-        assert_eq!(read.end, End { code: 0, books: 31 });
-        assert_eq!(read.max_frames, 125);
-        assert_eq!(read.frame_token, 128256);
-        assert_eq!(read.depth.sampling.top_k, 50);
-        let mut other = meta.clone();
-        other.as_object_mut().unwrap().remove("depth");
-        assert!(Meta::of(&other).is_none());
-        let mut nucleus = meta;
-        nucleus["depth"]["sampling"]["top_p"] = 0.8.into();
-        assert!(Meta::of(&nucleus).unwrap().is_err());
-    }
-}

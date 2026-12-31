@@ -1,18 +1,14 @@
-//! Giving slots back: release, the room signal it tells, and the fences a
-//! released slot waits on before it is free.
+//! Giving slots back: release, and the room signal it tells.
 
 use super::*;
 
 impl SlotPool {
     /// Drops `holder`'s reference on each of `slots`. A slot no one holds
-    /// any more is handed out again once the later of `epoch` and the last
-    /// fire that touched it retires.
+    /// any more is free.
     #[track_caller]
-    pub fn release(&mut self, holder: Holder, slots: &[Slot], epoch: u64) {
+    pub fn release(&mut self, holder: Holder, slots: &[Slot]) {
         let live = holder.is_live();
         let mut immediate = Vec::new();
-        // Let go slots by the epoch they wait on; few epochs per call.
-        let mut waiting: Vec<(u64, Vec<Slot>)> = Vec::new();
         for &slot in slots {
             let (state, at) = self.locate(slot);
             let was = state.refs[at];
@@ -30,14 +26,7 @@ impl SlotPool {
             state.refs[at] = now;
             state.reclassify(was, now);
             if now.live + now.cache == 0 {
-                let after = now.touched.max(epoch);
-                if after <= self.retired {
-                    immediate.push(slot);
-                } else if let Some((_, batch)) = waiting.iter_mut().find(|(at, _)| *at == after) {
-                    batch.push(slot);
-                } else {
-                    waiting.push((after, vec![slot]));
-                }
+                immediate.push(slot);
             }
         }
         if !slots.is_empty() {
@@ -50,16 +39,6 @@ impl SlotPool {
                 self.holders.remove(&holder);
             }
         }
-        for (after, batch) in waiting {
-            match self.pending.entry(after) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(batch);
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().extend(batch);
-                }
-            }
-        }
         let freed = !immediate.is_empty();
         for slot in immediate {
             self.give_back(slot);
@@ -69,20 +48,32 @@ impl SlotPool {
         }
     }
 
+    /// What is held in the first slot of each pair is held in the second
+    /// from here on, by all who hold it (a cache entry beside the store),
+    /// and the first is free. `taker` took the second for the move alone.
+    pub fn move_holds(&mut self, taker: Holder, moves: &[(Slot, Slot)]) {
+        for &(from, to) in moves {
+            let (state, at) = self.locate(from);
+            let held = std::mem::take(&mut state.refs[at]);
+            state.reclassify(held, SlotRefs::default());
+            let (state, at) = self.locate(to);
+            let taken = std::mem::replace(&mut state.refs[at], held);
+            state.reclassify(taken, held);
+            self.give_back(from);
+        }
+        if !moves.is_empty() {
+            let count = (self.holders.get_mut(&taker)).expect("it took the slots moved to");
+            *count -= moves.len() as u64;
+            self.slots_freed();
+        }
+    }
+
     /// Calls `signal` with this pool's counts each time slots come free
-    /// ([`RoomGiven::signal`]), once a release or a retire however many
+    /// ([`RoomGiven::signal`]), once a release however many
     /// came: set once, by the planner of the engine this pool backs, its
     /// tier and the shape whose free slots it counts.
     pub fn set_room_signal(&self, signal: RoomSignal, tier: RoomTier, counts: Option<ShapeId>) {
         let _ = self.given.signal.set((signal, tier, counts));
-    }
-
-    /// Test builds: each slot given back from here on is pushed to `queue`
-    /// as its physical byte range, for the engine that backs this pool to
-    /// poison before its next verb ([`::engine::chunk::PoisonQueue`]).
-    #[cfg(feature = "test-slot-fill")]
-    pub fn poison_into(&mut self, queue: ::engine::chunk::PoisonQueue) {
-        self.poison = PoisonTap(Some(queue));
     }
 
     pub(super) fn slots_freed(&self) {
@@ -93,68 +84,5 @@ impl SlotPool {
                 slots: counts.map_or(0, |shape| self.available(shape)),
             });
         }
-    }
-
-    /// Every fire through `epoch` has retired: what waited on them is free.
-    /// The chunks fenced until `from` stay fenced until `to` instead.
-    pub fn refence(&mut self, from: u64, to: u64) {
-        if let Some(chunks) = self.fences.remove(&from) {
-            self.fences.entry(to).or_default().extend(chunks);
-        }
-    }
-
-    pub fn retire_through(&mut self, epoch: u64) {
-        self.retired = self.retired.max(epoch);
-        let later = self.fences.split_off(&(epoch.saturating_add(1)));
-        let mut due = std::mem::replace(&mut self.fences, later);
-        if epoch == u64::MAX {
-            due.append(&mut self.fences);
-        }
-        for chunk in due.into_values().flatten() {
-            self.fenced.clear(chunk);
-            self.reopen(chunk);
-        }
-        let later = self.pending.split_off(&(epoch.saturating_add(1)));
-        let due = std::mem::replace(&mut self.pending, later);
-        let mut freed = false;
-        if epoch == u64::MAX {
-            // split_off(MAX) leaves MAX itself behind.
-            let rest = std::mem::take(&mut self.pending);
-            for slot in rest.into_values().flatten() {
-                self.give_back(slot);
-                freed = true;
-            }
-        }
-        for slot in due.into_values().flatten() {
-            self.give_back(slot);
-            freed = true;
-        }
-        if freed {
-            self.slots_freed();
-        }
-    }
-
-    /// Per class of `shape` ([`ChunkMeta::class`]), its partly filled
-    /// chunks and their free slots: what segregating by class holds back.
-    pub fn partial_classes(&self, shape: ShapeId) -> Vec<(u32, usize, u64)> {
-        let Some(state) = self.shapes.get(shape as usize) else {
-            return Vec::new();
-        };
-        state
-            .partial
-            .iter()
-            .map(|(&class, chunks)| {
-                let free = chunks
-                    .iter()
-                    .map(|&(std::cmp::Reverse(used), _, _)| u64::from(state.spc() - used))
-                    .sum();
-                (class, chunks.len(), free)
-            })
-            .collect()
-    }
-
-    /// Slots let go and waiting on a fire.
-    pub fn pending_slots(&self) -> usize {
-        self.pending.values().map(Vec::len).sum()
     }
 }

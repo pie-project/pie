@@ -146,7 +146,6 @@ impl ResidencyPlanner {
             held: self.device_pages_held(victim),
             device: self.port.device_stats(),
             host: self.port.host_stats(),
-            disk: self.port.disk_stats(),
         };
         if !self.end_process(victim, tiers, None) {
             return false;
@@ -164,7 +163,7 @@ impl ResidencyPlanner {
             let (_, head) = inner.unmet_head()?;
             let need = match head.kind {
                 WaitKind::BindRoom { pages, .. } => pages,
-                WaitKind::Allocation { rise: false, .. } => head.kv_need(),
+                WaitKind::Allocation { .. } => head.kv_need(),
                 _ => return None,
             };
             Some((head.pid, need))
@@ -179,7 +178,13 @@ impl ResidencyPlanner {
         }
         let held = self.device_pages_held(pid);
         let total = held.saturating_add(free);
-        let hog = PlannerError::Hog { need, held, total };
+        let refused = self.port.device_refuses();
+        let hog = PlannerError::Hog {
+            need,
+            held,
+            total,
+            refused,
+        };
         if !self.end_process(pid, hog, None) {
             return false;
         }
@@ -266,7 +271,6 @@ impl ResidencyPlanner {
             return false;
         };
         let reason = error.coded();
-        self.stats.starvations.fetch_add(1, Ordering::Relaxed);
         crate::scheduler::worker::notify_process_resume(victim);
         if let Some(signal) = signal {
             signal.notify_waiters();
@@ -315,8 +319,7 @@ impl ResidencyPlanner {
                 .is_some_and(|proc| proc.state == Residency::Resident)
         });
         // Its move takes below its kv pages and the guest state it still
-        // holds on the device (live parts park to the host, else the disk
-        // tier's slot file; [`crate::store::roles`]).
+        // holds on the device.
         // What the shard placed stays whatever moves: with nothing beside it
         // to move, its eviction gives no room.
         let fixed = self.port.guest_fixed_pages_of(victim);
@@ -326,8 +329,6 @@ impl ResidencyPlanner {
         let fits = need <= room.pages && (fixed.is_none() || need > 0);
         let (device_free, device_total) = self.port.device_stats();
         let (host_free, host_total) = self.port.host_stats();
-        let (disk_free, disk_total) = self.port.disk_stats();
-        let (host_idle, disk_idle) = self.port.idle_below_device();
         let held = held_page_count(victim, model, engine);
         let swapped = super::holdings::swapped_page_count(victim, model, engine);
         let checks = self.with_inner(|inner| {
@@ -367,9 +368,7 @@ impl ResidencyPlanner {
         });
         let census = format!(
             "device free {device_free}/{device_total} pages ({} whole chunks free); \
-             host free {host_free}/{host_total} (+{host_idle} idle it lets go); \
-             disk free {disk_free}/{disk_total} (+{disk_idle} idle); host/disk are slot tiers, \
-             no compaction changes them; swap room {} pages, host rs rows {:?}; \
+             host free {host_free}/{host_total}; swap room {} pages, host rs rows {:?}; \
              victim holds {held} device kv pages ({swapped} swapped), {guest} guest pages ({guest_device} on the device), \
              suspendable rs {rs:?}; resident={resident}: its move takes {need} pages below \
              (kv quote {quote:?}), its rs {} below; {checks}",
@@ -481,11 +480,15 @@ impl ResidencyPlanner {
             if outcome.is_some() {
                 return None;
             }
-            *outcome = Some(Err(PlannerError::RsHog { need, held, total }));
+            *outcome = Some(Err(PlannerError::RsHog {
+                need,
+                held,
+                total,
+                refused: self.port.device_refuses(),
+            }));
             Some(notify.clone())
         });
         if let Some(notify) = notify {
-            self.stats.hog_failures.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 %need,
                 %free,
@@ -522,12 +525,6 @@ impl ResidencyPlanner {
             if self.waits_on_policy() {
                 return;
             }
-        }
-        // Idle cache on its way to the host is neither dropped nor swept
-        // while it moves, and frees its device pages when it lands (which
-        // pokes the planner): the pool is not starved, it is waiting.
-        if self.demoting.load(Ordering::Acquire) || self.sweeping.load(Ordering::Acquire) {
-            return;
         }
         if self.salvage_free_pages() {
             self.poke();
@@ -632,7 +629,6 @@ impl ResidencyPlanner {
             Some((notify, victim_pid))
         });
         if let Some((notify, victim_pid)) = notify {
-            self.stats.starvations.fetch_add(1, Ordering::Relaxed);
             let restarting = cause != StarveCause::SoleHolder
                 && crate::inferlet::process::request_restart(victim_pid);
             if restarting {
@@ -656,9 +652,7 @@ impl ResidencyPlanner {
     }
 
     /// `pid` holds all that is held in the pool: no other process holds kv
-    /// pages or state or guest state on the device
-    /// ([`super::PoolPort::holds_device_room`]: its instances' scratch, its
-    /// parked role slots lying there), none is on its way back, and no idle
+    /// pages or state on the device, none is on its way back, and no idle
     /// cache could go.
     /// Stalled (nothing of it in flight), it is stuck on what it holds
     /// itself, and a restart frees only that to ask for the same again.
@@ -678,7 +672,6 @@ impl ResidencyPlanner {
             && others.into_iter().all(|other| {
                 held_page_count(other, model, engine) == 0
                     && held_rs_units(other, model, engine).is_zero()
-                    && !self.port.holds_device_room(other)
             })
     }
 
@@ -703,13 +696,12 @@ impl ResidencyPlanner {
         };
         self.port.reclaimable_idle() == 0
             && others.into_iter().all(|(other, state)| {
-                let off = state == Residency::Evicted
+                state == Residency::Evicted
                     || (held_page_count(other, model, engine)
                         <= super::holdings::swapped_page_count(other, model, engine)
                         && held_rs_units(other, model, engine)
                             .sub(super::holdings::swapped_rs_units(other, model, engine))
-                            .is_zero());
-                off && !self.port.holds_device_room(other)
+                            .is_zero())
             })
     }
 
@@ -799,22 +791,23 @@ impl ResidencyPlanner {
                 demand,
                 notify,
                 outcome,
-                rise,
                 ..
             } = &mut waiter.kind
             else {
                 return None;
             };
             let need = demand.kv_pages;
-            // A rise moves the requester's own pages, holding none past its
-            // grant: what one process holds the load seats beside the
-            // largest rung, so a rise is no hog.
             let hog = need.saturating_add(held) > most;
-            if outcome.is_some() || *rise || (!hog && past == 0) {
+            if outcome.is_some() || (!hog && past == 0) {
                 return None;
             }
             *outcome = Some(Err(if hog {
-                PlannerError::Hog { need, held, total }
+                PlannerError::Hog {
+                    need,
+                    held,
+                    total,
+                    refused: self.port.device_refuses(),
+                }
             } else {
                 PlannerError::PastDevice {
                     need: total.saturating_add(past),
@@ -828,7 +821,6 @@ impl ResidencyPlanner {
         let Some(notify) = notify else {
             return false;
         };
-        self.stats.hog_failures.fetch_add(1, Ordering::Relaxed);
         notify.notify_waiters();
         true
     }

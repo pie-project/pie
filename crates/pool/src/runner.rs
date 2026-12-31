@@ -1,28 +1,22 @@
 //! A pool node: it loads no model and computes nothing. It keeps the sealed
 //! pages workers send it (`crate::Pool`), serves them back by key on the bulk
-//! link, registers directly with `pie-controller` (`PoolInfo`), reports its
-//! resident pages and runs to the controller's directory, and executes
-//! cluster-policy `ReplicateOrder`s streamed from `watch_pool`.
+//! link, registers directly with `pie-controller` (`PoolInfo`), and reports its
+//! resident pages and runs to the controller's directory.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use fabric::control::{
-    Ack, ControllerLink, HEARTBEAT_INTERVAL, PoolInfo, PoolOrders, ReplicateOrder,
-    STARTUP_DIAL_TIMEOUT, StateReport,
+    Ack, ControllerLink, HEARTBEAT_INTERVAL, PoolInfo, STARTUP_DIAL_TIMEOUT, StateReport,
 };
 use ids::{MemberId, PoolId, WorkerId};
 use tokio::sync::Notify;
 
 /// How often the pool tells the controller's directory what it holds.
 const REPORT_EVERY: Duration = Duration::from_secs(1);
-
-/// How long an in-flight or recently completed `(group)` replication order is
-/// suppressed before retrying if still absent from the directory.
-const REPLICATE_RETRY: Duration = Duration::from_secs(30);
 
 /// Where a pool keeps every page beyond its memory.
 pub enum PoolStore {
@@ -126,7 +120,7 @@ impl PoolHandle {
 
 /// Opens `store`, binds the bulk page listener on `listen`, registers directly
 /// with `controller` to obtain an assigned [`PoolId`], and spawns the bulk
-/// server, heartbeat loop, directory reporter, and `watch_pool` replicator.
+/// server, heartbeat loop and directory reporter.
 pub async fn run(
     listen: &str,
     controller: &str,
@@ -172,26 +166,24 @@ pub async fn run(
     let hb_task = spawn_heartbeat(
         control.clone(),
         id,
-        advertised.clone(),
+        advertised,
         Arc::clone(&force_full),
         Arc::clone(&report_now),
     );
     let state_task = spawn_state_reporter(
         control.clone(),
         id,
-        advertised,
         pool.clone(),
         force_full,
         Arc::clone(&report_now),
     );
-    let orders_task = spawn_orders_watcher(control.clone(), id, pool, report_now);
 
     Ok(PoolHandle {
         id,
         listen_addr,
         control,
         serve_task,
-        control_tasks: vec![hb_task, state_task, orders_task],
+        control_tasks: vec![hb_task, state_task],
     })
 }
 
@@ -231,7 +223,7 @@ fn spawn_heartbeat(
                         }
                         Ok(granted) => {
                             // Another pool took our id while we were unreachable; continuing with
-                            // the stale `id` in heartbeat/state/orders loops would corrupt cluster
+                            // the stale `id` in the heartbeat and state loops would corrupt cluster
                             // identity. Fail fast so the external supervisor (K8s/systemd) restarts.
                             tracing::error!(
                                 prior = %id,
@@ -263,7 +255,6 @@ fn spawn_heartbeat(
 fn spawn_state_reporter(
     control: ControllerLink,
     id: PoolId,
-    advertised: String,
     pool: crate::Pool,
     force_full: Arc<AtomicBool>,
     report_now: Arc<Notify>,
@@ -312,7 +303,6 @@ fn spawn_state_reporter(
                 || !runs_removed.is_empty()
             {
                 let report = StateReport {
-                    peer: Some(advertised.clone()),
                     added,
                     removed,
                     full,
@@ -350,78 +340,13 @@ fn spawn_state_reporter(
     })
 }
 
-fn spawn_orders_watcher(
-    control: ControllerLink,
-    id: PoolId,
-    pool: crate::Pool,
-    report_now: Arc<Notify>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut rx = control.watch(
-            "watch_pool",
-            PoolOrders::default(),
-            |orders| orders.epoch,
-            move |c, ctx, since| async move { c.watch_pool(ctx, id, since).await },
-        );
-        let mut asked: HashMap<String, Instant> = HashMap::new();
-        loop {
-            let orders = rx.borrow_and_update().replicate.clone();
-            let now = Instant::now();
-            asked.retain(|_, at| now.duration_since(*at) < REPLICATE_RETRY);
-            for ReplicateOrder {
-                group,
-                keys,
-                from,
-                table,
-                ..
-            } in orders
-            {
-                if asked.contains_key(&group) {
-                    continue;
-                }
-                asked.insert(group.clone(), now);
-                let pool = pool.clone();
-                let notify = Arc::clone(&report_now);
-                tokio::spawn(async move {
-                    match transport::tcp::fetch(&from, &keys, 0).await {
-                        Ok(pages) => {
-                            let count = pages.count as u32;
-                            let res =
-                                tokio::task::spawn_blocking(move || pool.put_run(&keys, 0, pages))
-                                    .await;
-                            match res {
-                                Ok(Ok(())) => {
-                                    tracing::info!(pool = %id, %group, table, pages = count, %from, "pool replicated run");
-                                    notify.notify_one();
-                                }
-                                Ok(Err(why)) => {
-                                    tracing::warn!(pool = %id, %group, table, %why, "pool replication store refused");
-                                }
-                                Err(err) => {
-                                    tracing::warn!(pool = %id, %group, table, %err, "pool replication worker panicked");
-                                }
-                            }
-                        }
-                        Err(why) => {
-                            tracing::warn!(pool = %id, %group, table, %from, %why, "pool replication fetch failed");
-                        }
-                    }
-                });
-            }
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use fabric::control::{Role, WorkerInfo};
 
     #[tokio::test]
-    async fn pool_registers_with_controller_advertises_in_neighbors_replicates_and_cleans_up() {
+    async fn pool_registers_with_controller_advertises_in_neighbors_and_cleans_up() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ctrl_addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -458,24 +383,6 @@ mod tests {
         assert_eq!(neighbors.pools[0].id, PoolId(1));
         assert_eq!(neighbors.pools[0].addr, pool_handle.listen_addr.to_string());
 
-        // Start a mock bulk source holding a 1-page run and report it as w0's state.
-        let src_pool = crate::Pool::new(4 << 20);
-        let key = [0x5Au8; 32];
-        src_pool
-            .put(
-                &[key],
-                transport::tcp::Pages {
-                    data: vec![7u8; 64],
-                    count: 1,
-                    meta: b"layout".to_vec(),
-                    slots: vec![],
-                },
-            )
-            .unwrap();
-        let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let src_addr = src_listener.local_addr().unwrap().to_string();
-        let src_task = tokio::spawn(transport::tcp::serve(src_listener, Arc::new(src_pool)));
-
         let mut dir_rx = ctrl.directory_watch();
         // Wait until the pool's initial state report registers it in DirectoryView.pools.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -485,35 +392,6 @@ mod tests {
         })
         .await
         .expect("pool present in directory");
-
-        // Report w0 holding `key`; default-cluster policy emits a ReplicateOrder to PoolId(1),
-        // which `watch_pool` delivers directly to `pie-pool` without any gateway!
-        ctrl.report_state(
-            w0,
-            StateReport {
-                peer: Some(src_addr),
-                added: vec![key],
-                full: true,
-                runs_added: vec![vec![key]],
-                ..Default::default()
-            },
-        );
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let view = dir_rx.borrow_and_update().clone();
-                let held_by_pool = view
-                    .groups
-                    .iter()
-                    .any(|(k, g)| *k == key && g.sites.contains(&WorkerId(1)));
-                if held_by_pool {
-                    break;
-                }
-                dir_rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("pool replicated run via watch_pool and reported back to directory");
 
         // Shutting down the pool deregisters it and removes its state from DirectoryView & Neighbors.
         pool_handle.shutdown().await;
@@ -527,7 +405,6 @@ mod tests {
         .await
         .expect("deregistered pool removed from neighbors and directory");
 
-        src_task.abort();
         ctrl.shutdown().await;
     }
 }

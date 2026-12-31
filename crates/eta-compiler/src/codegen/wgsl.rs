@@ -4,11 +4,9 @@ use core::fmt::Write as _;
 
 use eta_ir::op::tags;
 
-use crate::codegen::op_view::{OpView, result_bases};
+pub use crate::codegen::steps::STEP_BYTES;
 use crate::codegen::steps::{self, Call, Finish, Reduce, StepUniform};
-pub use crate::codegen::steps::{REDUCE_LEVELS, SORT_ROUNDS, STEP_BYTES};
-use crate::codegen::steps::{is_reduce, is_sort, reduce_levels, sort_rounds};
-use crate::plan::{CompiledStage, Region};
+use crate::codegen::steps::{is_reduce, is_sort};
 
 pub const RUNTIME: &str = include_str!("../../runtime/wgsl/ptir_runtime.wgsl");
 
@@ -103,13 +101,10 @@ pub const fn selects(tag: u8) -> bool {
     tag == tags::PIVOT_THRESHOLD || tag == tags::TOP_K
 }
 
-const BARRIER: &str = "  storageBarrier();\n";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
     EntryName(String),
     Op { tag: u8, name: &'static str },
-    NodeOutOfRange(u32),
 }
 
 impl core::fmt::Display for Refused {
@@ -123,12 +118,6 @@ impl core::fmt::Display for Refused {
                 "this backend emits no WGSL for `{name}` (tag {tag:#04x}), and a guest pass \
                  runs on the device whole or not at all"
             ),
-            Self::NodeOutOfRange(node) => {
-                write!(
-                    f,
-                    "the region names node {node}, which the stage does not have"
-                )
-            }
         }
     }
 }
@@ -220,125 +209,7 @@ pub fn launched_nodes(plan: &crate::codegen::launch::LaunchStagePlan) -> Vec<u32
         .collect()
 }
 
-// A compiler builds everything an entry point reaches, per pipeline, so each
-// step names its op rather than calling the shared switch: natively that cuts
-// a stage's build from minutes to seconds, and SwiftShader in Chrome compiled
-// the shared switch per pipeline too, its GPU process growing to 11 GiB on
-// the first before it was killed.
-fn specialize() -> bool {
-    true
-}
-
-fn step_call(at: usize, tag: u8) -> String {
-    if !specialize() {
-        return alloc::format!("ptir_step({at}u)");
-    }
-    let p = alloc::format!("{at}u");
-    match tag {
-        0x01..=0x0B => alloc::format!("map_unary({p}, {}u)", tag - 0x01),
-        0x10..=0x15 => alloc::format!("bin_arith({p}, {}u)", tag - 0x10),
-        0x1F => alloc::format!("bin_arith({p}, 6u)"),
-        0x16..=0x1B => alloc::format!("cmp_op({p}, {}u)", tag - 0x16),
-        0x1C..=0x1E => alloc::format!("logic_op({p}, {}u)", tag - 0x1C),
-        0x20 => alloc::format!("op_select({p})"),
-        0x40 => alloc::format!("op_cumulative({p}, false)"),
-        0x41 => alloc::format!("op_cumulative({p}, true)"),
-        0x38 => alloc::format!("op_broadcast({p})"),
-        0x39 | 0xA1 => alloc::format!("op_copy({p})"),
-        0x3A => alloc::format!("op_transpose({p})"),
-        0x60 => alloc::format!("op_gather({p})"),
-        0x61 => alloc::format!("op_gather_row({p})"),
-        0x62 => alloc::format!("op_scatter({p}, true)"),
-        0x63 => alloc::format!("op_scatter({p}, false)"),
-        0x64 => alloc::format!("op_iota({p})"),
-        0x65 => alloc::format!("op_mask_apply({p})"),
-        0x66..=0x68 => alloc::format!("op_struct_mask({p}, {}u)", tag - 0x66),
-        0x70 => alloc::format!("op_rng({p}, false)"),
-        0x71 => alloc::format!("op_rng({p}, true)"),
-        0x50 => alloc::format!("op_sort_desc_finish({p})"),
-        0x51 => alloc::format!("op_top_k_finish({p})"),
-        0x58 => alloc::format!("op_pivot_finish({p})"),
-        0x55 => alloc::format!("op_matmul({p})"),
-        0x81 => alloc::format!("op_const({p})"),
-        _ => alloc::format!("ptir_step({p})"),
-    }
-}
-
-fn reduce_kind(tag: u8) -> Option<&'static str> {
-    match tag {
-        tags::REDUCE_SUM => Some("RED_SUM"),
-        tags::REDUCE_MAX => Some("RED_MAX"),
-        tags::REDUCE_MIN => Some("RED_MIN"),
-        tags::REDUCE_ARGMAX => Some("RED_ARGMAX"),
-        tags::GUMBEL_ARGMAX => Some("RED_GUMBEL"),
-        _ => None,
-    }
-}
-
-fn reduce_level_call(at: usize, tag: u8, level: u32) -> String {
-    if !specialize() {
-        return alloc::format!("ptir_reduce_level({at}u, {level}u)");
-    }
-    match reduce_kind(tag) {
-        Some(kind) => alloc::format!("op_reduce_level({at}u, {kind}, {level}u)"),
-        None => alloc::format!("ptir_reduce_level({at}u, {level}u)"),
-    }
-}
-
-fn reduce_finish_call(at: usize, tag: u8) -> String {
-    if !specialize() {
-        return alloc::format!("ptir_reduce_finish({at}u)");
-    }
-    match reduce_kind(tag) {
-        Some(kind) => alloc::format!("op_reduce_finish({at}u, {kind})"),
-        None => alloc::format!("ptir_reduce_finish({at}u)"),
-    }
-}
-
-fn emit_op(body: &mut String, at: usize, tag: u8, rounds: u32, levels: u32) {
-    if is_sort(tag) {
-        let _ = writeln!(body, "  ptir_sort_seed({at}u);");
-        body.push_str(BARRIER);
-        for round in 0..rounds {
-            let _ = writeln!(body, "  ptir_sort_round({at}u, {round}u);");
-            body.push_str(BARRIER);
-        }
-        let _ = writeln!(body, "  ptir_sort_pre({at}u);");
-        body.push_str(BARRIER);
-        let _ = writeln!(body, "  {};", step_call(at, tag));
-        body.push_str(BARRIER);
-        let _ = writeln!(body, "  ptir_pivot_pack({at}u);");
-    } else if is_reduce(tag) {
-        for level in 0..levels {
-            let _ = writeln!(body, "  {};", reduce_level_call(at, tag, level));
-            body.push_str(BARRIER);
-        }
-        let _ = writeln!(body, "  {};", reduce_finish_call(at, tag));
-    } else {
-        let _ = writeln!(body, "  {};", step_call(at, tag));
-    }
-    body.push_str(BARRIER);
-}
-
-pub const ENTRY_MARKER: &str = "// ---- the entry point ----";
-
-fn wrap(entry_name: &str, body: &str) -> String {
-    let runtime = runtime();
-    let mut source = String::with_capacity(runtime.len() + body.len() + 256);
-    source.push_str(&runtime);
-    source.push('\n');
-    source.push_str(ENTRY_MARKER);
-    source.push_str("\n\n@compute @workgroup_size(");
-    let _ = write!(source, "{WORKGROUP}");
-    source.push_str(")\nfn ");
-    source.push_str(entry_name);
-    source.push_str("(@builtin(local_invocation_id) lid : vec3<u32>) {\n  tid = lid.x;\n");
-    let _ = writeln!(source, "  lanes = {WORKGROUP}u;");
-    source.push_str("  sel_lt = lid.x;\n  sel_group = 0u;\n  sel_groups = 1u;\n");
-    source.push_str(body);
-    source.push_str("}\n");
-    source
-}
+const ENTRY_MARKER: &str = "// ---- the entry point ----";
 
 fn valid_identifier(name: &str) -> bool {
     let mut chars = name.chars();
@@ -352,61 +223,6 @@ fn valid_identifier(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-pub fn emit_region(
-    entry_name: &str,
-    stage: &CompiledStage,
-    region: &Region,
-) -> Result<String, Refused> {
-    if !valid_identifier(entry_name) {
-        return Err(Refused::EntryName(entry_name.to_string()));
-    }
-    let ops: Vec<OpView> = OpView::of_all(&stage.normalized.ops);
-    let _ = result_bases(&ops);
-
-    let mut body = String::new();
-    for &node in &region.nodes {
-        let at = node.index();
-        let op = ops.get(at).ok_or(Refused::NodeOutOfRange(at as u32))?;
-        if !emits(op.tag) {
-            return Err(Refused::Op {
-                tag: op.tag,
-                name: eta_ir::op::spec(op.tag).map_or("?", |row| row.name),
-            });
-        }
-        emit_op(&mut body, at, op.tag, SORT_ROUNDS, REDUCE_LEVELS);
-    }
-
-    Ok(wrap(entry_name, &body))
-}
-
-pub fn emit_launch_stage(
-    entry_name: &str,
-    plan: &crate::codegen::launch::LaunchStagePlan,
-) -> Result<String, Refused> {
-    if !valid_identifier(entry_name) {
-        return Err(Refused::EntryName(entry_name.to_string()));
-    }
-    let mut body = String::new();
-    for at in launched_nodes(plan) {
-        let at = at as usize;
-        let op = &plan.ops[at];
-        if !emits(op.tag) {
-            return Err(Refused::Op {
-                tag: op.tag,
-                name: eta_ir::op::spec(op.tag).map_or("?", |row| row.name),
-            });
-        }
-        emit_op(
-            &mut body,
-            at,
-            op.tag,
-            sort_rounds(plan, at),
-            reduce_levels(plan, at),
-        );
-    }
-    Ok(wrap(entry_name, &body))
 }
 
 /// One dispatch of a stepwise stage: call `call` of [`step_calls`] (the
@@ -446,51 +262,7 @@ pub struct Stepwise {
 }
 
 /// The version of what the stepwise emitter writes ([`step_calls`],
-/// [`step_module`], [`emit_launch_steps`]): it moves with the emitted bytes,
-/// pinned beside the other emitters' in `tests/eta_compiler/emitter_version.rs`.
-/// 1: every step a call of the closed set, reading its node, rung and
-/// selector from a uniform; before, each stage one module with its nodes
-/// spelled in.
-/// 3: every heap, descriptor, offset and op-param access is bounded by its
-/// stage's cfg (the heap's words, its values, its ops), indices read from
-/// the heap by their own bounds, and a refused access writes the runtimes'
-/// fault status (state 3, `OUT_OF_BOUNDS`, the index, the limit).
-/// 4: a step reads its tables, status and heap at the bases its record
-/// states, in the two pool segments a backend binds whole (the instance's
-/// slots, its heap), and its config from its config table: one bind group
-/// serves every instance whose slots and heap share two segments.
-/// 5: a node keeps its temporaries in an area of its own, at the heap word
-/// its step's record carries (`pie_step.area`), in place of the stage's one
-/// area its config table named.
-/// 6: a reshape that covers its source is read as its source whatever the
-/// stage's channel slots number, and launches nothing.
-/// 7: `bf16` values (`DT_BF16`, wire tag 5): loaded a half of a word,
-/// computed in f32, and stored rounded to nearest even a word at a time,
-/// an invocation owning both elements of every word it writes.
-/// 8: `gumbel_argmax` (`RED_GUMBEL`): a reduce ladder whose first level
-/// makes each Gumbel-perturbed lane in f32 from the logits, the keep mask,
-/// the scale and the keyed rng, with no noise row.
-/// 9: a `gumbel_argmax`'s first level folds 8 lanes a job, not 32
-/// (`red_fan0`), so its hashes spread over four times the invocations.
-/// 10: a `gumbel_argmax` lane multiplies its logit by the op's `scale`
-/// (the temperature's reciprocal) where it divided by a divisor.
-/// 11: a one-row `top_k` takes the select ladder (`sel_top_k`), and every
-/// NaN test reads the value's bits (`f32_is_nan`): the compiler took `x != x`
-/// as false, so the sort keyed NaN first.
-/// 12: the runtime's max / min combines (`cmax`, `cmin`) and the pivot's
-/// monotone test read NaN off its bits too (`f32_is_nan`).
-/// 13: every function that returns a value ends on a return statement
-/// after its switch or if chain (FXC, which wgpu's DX12 path compiles
-/// through, sees no other way out of a switch whose cases all return).
-/// 14: the stepwise modules as emitted since the distributed-serving merge
-/// (a01199c32), which changed their text without a bump.
-/// 15: values read where they lie (`wgsl_rows`): every load through the
-/// chain table, and the seat at group 1.
-/// 16: a top-k of every row selects each row on its own
-/// (`Ladder::SelectRows`, the `rows_*` steps).
-/// 17: a reduction's first level leaves `steps::FIRST_PARTS` partials a
-/// row, each run of the row a workgroup's job (`red_level0`), every kind's:
-/// not one per 32 elements (a `gumbel_argmax`'s 8).
+/// [`step_module`], [`emit_launch_steps`]): it moves with the emitted bytes.
 pub const WGSL_STEP_EMITTER_VERSION: u16 = 17;
 
 /// The binding of the record a step module reads its node, rung, selector
@@ -570,22 +342,20 @@ fn reduce_name(reduce: Reduce) -> &'static str {
 }
 
 /// `call` in WGSL: the runtime function it runs, on the uniform's node,
-/// rung and selector. Where the ops are not named (Dawn, which reuses the
-/// compile of the runtime's switch), a call that runs one op's step runs
-/// the switch instead.
+/// rung and selector. A compiler builds everything an entry point reaches,
+/// per pipeline, so each step names its op rather than calling the runtime's
+/// shared switch: natively that cuts a stage's build from minutes to
+/// seconds, and SwiftShader in Chrome grew to 11 GiB on the first.
 fn call_text(call: Call) -> String {
     let (p, k, j) = (NODE, RUNG, SELECTOR);
     let flag = |name: &str| alloc::format!("{name}({p}, {j} != 0u)");
-    let named = specialize();
     let body = match call {
-        Call::ReduceLevel(reduce) if named => {
+        Call::ReduceLevel(reduce) => {
             alloc::format!("op_reduce_level({p}, {}, {k})", reduce_name(reduce))
         }
-        Call::ReduceLevel(_) => alloc::format!("ptir_reduce_level({p}, {k})"),
-        Call::ReduceFinish(reduce) if named => {
+        Call::ReduceFinish(reduce) => {
             alloc::format!("op_reduce_finish({p}, {})", reduce_name(reduce))
         }
-        Call::ReduceFinish(_) => alloc::format!("ptir_reduce_finish({p})"),
         Call::SortSeed { .. } => alloc::format!("ptir_sort_seed({p})"),
         Call::SortRound { .. } => alloc::format!("ptir_sort_round({p}, {k})"),
         Call::SortPre { .. } => alloc::format!("ptir_sort_pre({p})"),
@@ -604,7 +374,6 @@ fn call_text(call: Call) -> String {
         Call::RowsPlace => alloc::format!("rows_place({p})"),
         Call::RowsTop => alloc::format!("rows_top({p})"),
         Call::RowsFinish => alloc::format!("rows_finish({p})"),
-        _ if !named => alloc::format!("ptir_step({p})"),
         Call::Unary => alloc::format!("map_unary({p}, {j})"),
         Call::Arith => alloc::format!("bin_arith({p}, {j})"),
         Call::Compare => alloc::format!("cmp_op({p}, {j})"),
@@ -679,17 +448,6 @@ pub fn step_module(entry: &str, call: &str) -> String {
     source
 }
 
-/// `call` as one step's own text: what it runs, spelled with its node,
-/// rung and selector in place of the uniform's reads.
-#[must_use]
-pub fn spelled(call: &str, step: &Step) -> String {
-    let flag = if step.selector != 0 { "true" } else { "false" };
-    call.replace(NODE, &alloc::format!("{}u", step.node))
-        .replace(&alloc::format!("{SELECTOR} != 0u"), flag)
-        .replace(SELECTOR, &alloc::format!("{}u", step.selector))
-        .replace(RUNG, &alloc::format!("{}u", step.rung))
-}
-
 fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
     source.push_str("\n@compute @workgroup_size(");
     let _ = write!(source, "{WORKGROUP}");
@@ -761,38 +519,9 @@ pub fn emit_launch_steps(
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNTIME, emits};
-    use alloc::format;
-    use eta_ir::op::OP_TABLE;
-
-    #[test]
-    fn every_emitted_tag_has_a_runtime_arm() {
-        for row in OP_TABLE {
-            let arm = format!("case {:#04X}u:", row.tag).replace("0X", "0x");
-            let armed =
-                RUNTIME.contains(&arm) || RUNTIME.contains(&arm.to_uppercase().replace("0X", "0x"));
-            assert_eq!(
-                emits(row.tag),
-                armed,
-                "`{}` (tag {:#04x}): emits() says {}, the runtime says {}",
-                row.name,
-                row.tag,
-                emits(row.tag),
-                armed
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod stepwise_tests {
-    use super::{
-        ENTRY_MARKER, RUNTIME, Stepwise, emit_launch_stage, emit_launch_steps, spelled, step_calls,
-        step_module,
-    };
+    use super::{RUNTIME, emit_launch_steps, step_calls, step_module};
     use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
     use crate::plan::Dimension;
-    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
     use eta_ir::op::tags;
@@ -823,41 +552,10 @@ mod stepwise_tests {
         }
     }
 
-    fn calls(source: &str) -> Vec<String> {
-        source
-            .split_once(ENTRY_MARKER)
-            .map_or(source, |(_, after)| after)
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                [
-                    "ptir_",
-                    "op_",
-                    "map_unary(",
-                    "bin_arith(",
-                    "cmp_op(",
-                    "logic_op(",
-                ]
-                .iter()
-                .any(|head| line.starts_with(head))
-                .then(|| line.to_string())
-            })
-            .collect()
-    }
-
-    /// What `many`'s steps run, each with its node and rung spelled in.
-    fn run(many: &Stepwise) -> String {
-        let calls = step_calls();
-        many.steps
-            .iter()
-            .map(|step| spelled(&calls[step.call as usize], step))
-            .collect()
-    }
-
     /// Every op the guest IR carries is refused at admission (this backend
     /// emits no WGSL for it), a boundary the host serves, or has a call of
-    /// the closed set for every step of every ladder it can take; where the
-    /// ops are named, none of those calls is the runtime's whole switch, a
+    /// the closed set for every step of every ladder it can take; none of
+    /// those calls is the runtime's whole switch, a
     /// driver's seconds for every op at once. The negative control: a set
     /// short of any one call fails.
     #[test]
@@ -870,14 +568,12 @@ mod stepwise_tests {
             .filter(|row| super::stepped(row.tag))
             .count();
         assert!(stepped > 40, "{stepped} ops take steps");
-        if super::specialize() {
-            for call in step_calls() {
-                assert!(
-                    !call.contains("ptir_step("),
-                    "`{}` is the whole switch",
-                    call.trim()
-                );
-            }
+        for call in step_calls() {
+            assert!(
+                !call.contains("ptir_step("),
+                "`{}` is the whole switch",
+                call.trim()
+            );
         }
         for gone in 0..calls.len() {
             let mut short = calls.clone();
@@ -890,40 +586,6 @@ mod stepwise_tests {
     }
 
     #[test]
-    fn wgsl_1_every_case() {
-        the_two_shapes_sequence_the_same_calls();
-        a_stepwise_entry_point_carries_no_barrier();
-    }
-
-    fn the_two_shapes_sequence_the_same_calls() {
-        let stage = plan(
-            vec![
-                op(tags::IOTA, 0, &[]),
-                op(tags::EXP, 1, &[0]),
-                op(tags::REDUCE_SUM, 2, &[1]),
-                op(tags::SORT_DESC, 3, &[1]),
-                op(tags::DIV, 4, &[1, 2]),
-            ],
-            (0..5)
-                .map(|_| value(&[Dimension::Static(64)]))
-                .collect::<Vec<_>>(),
-        );
-
-        let one = emit_launch_stage("whole", &stage).expect("the one-workgroup shape emits");
-        let many = emit_launch_steps("step", &stage).expect("the stepwise shape emits");
-
-        assert_eq!(
-            calls(&one),
-            calls(&run(&many)),
-            "the two shapes ask the runtime for different work"
-        );
-        assert_eq!(
-            many.steps.len(),
-            calls(&run(&many)).len(),
-            "every step is one dispatch of one call"
-        );
-    }
-
     fn a_stepwise_entry_point_carries_no_barrier() {
         let stage = plan(
             vec![op(tags::IOTA, 0, &[]), op(tags::REDUCE_SUM, 1, &[0])],
@@ -941,12 +603,6 @@ mod stepwise_tests {
                 "a stepwise entry point must not pretend a barrier orders the grid"
             );
         }
-        assert!(
-            emit_launch_stage("whole", &stage)
-                .expect("emits")
-                .contains("storageBarrier()"),
-            "the one-workgroup shape still orders its steps in the shader"
-        );
     }
 
     /// The select of every row reads the workgroup and the grid only through

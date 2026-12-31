@@ -221,92 +221,6 @@ template <typename T, int group_size, int bits>
       w, scales, biases, x, y, in_vec_size, ld, out_vec_size, tid, simd_gid, simd_lid);
 }
 
-template <typename T, int group_size, int bits>
-METAL_FUNC void qmv_fast_residual_impl(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device T* y,
-    const device T* residual,
-    const constant int& in_vec_size,
-    const constant int& ld,
-    const constant int& out_vec_size,
-    uint3 tid,
-    uint simd_gid,
-    uint simd_lid) {
-  constexpr int packs_per_thread = 2;
-  constexpr int num_simdgroups = 2;
-  constexpr int results_per_simdgroup = 4;
-  constexpr int pack_factor = get_pack_factor<bits, 32>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();
-  constexpr int values_per_thread = pack_factor * packs_per_thread;
-  constexpr int block_size = values_per_thread * SIMD_SIZE;
-  constexpr int scale_step_per_thread = group_size / values_per_thread;
-
-  const device uint8_t* ws = (const device uint8_t*)w;
-  typedef float U;
-
-  thread U x_thread[values_per_thread];
-  thread U result[results_per_simdgroup] = {0};
-
-  const int in_vec_size_w = ld * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = ld / group_size;
-  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
-      simd_gid * results_per_simdgroup;
-
-  ws += int64_t(out_row) * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-  scales += int64_t(out_row) * in_vec_size_g + simd_lid / scale_step_per_thread;
-  biases += int64_t(out_row) * in_vec_size_g + simd_lid / scale_step_per_thread;
-  x += int64_t(tid.x) * in_vec_size + simd_lid * values_per_thread;
-  y += tid.x * out_vec_size + out_row;
-  residual += tid.x * out_vec_size + out_row;
-
-  for (int k = 0; k < in_vec_size; k += block_size) {
-    if (k + int(simd_lid) * values_per_thread < in_vec_size) {
-      U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
-      for (int row = 0; row < results_per_simdgroup; row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device T* sl = scales + row * in_vec_size_g;
-        const device T* bl = biases + row * in_vec_size_g;
-        U s = sl[0];
-        U b = bl[0];
-        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
-      }
-    }
-    ws += block_size * bytes_per_pack / pack_factor;
-    scales += block_size / group_size;
-    biases += block_size / group_size;
-    x += block_size;
-  }
-
-  for (int row = 0; row < results_per_simdgroup; row++) {
-    result[row] = simd_sum(result[row]);
-    if (simd_lid == 0 && out_row + row < out_vec_size) {
-      T q = static_cast<T>(result[row]);
-      y[row] = static_cast<T>(float(q) + float(residual[row]));
-    }
-  }
-}
-
-template <typename T, int group_size, int bits>
-[[kernel]] void affine_qmv_fast_residual(
-    const device uint32_t* w   [[buffer(0)]],
-    const device T* scales     [[buffer(1)]],
-    const device T* biases     [[buffer(2)]],
-    const device T* x          [[buffer(3)]],
-    device T* y                [[buffer(4)]],
-    const constant int& in_vec_size  [[buffer(5)]],
-    const constant int& out_vec_size [[buffer(6)]],
-    const constant int& ld     [[buffer(12)]],
-    const device T* residual   [[buffer(7)]],
-    uint3 tid       [[threadgroup_position_in_grid]],
-    uint simd_gid   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid   [[thread_index_in_simdgroup]]) {
-  qmv_fast_residual_impl<T, group_size, bits>(
-      w, scales, biases, x, y, residual, in_vec_size, ld, out_vec_size, tid, simd_gid, simd_lid);
-}
-
 #define instantiate_qmv_fast(name, itype, gs, b)                         \
   template [[host_name("affine_qmv_fast_" #name "_gs_" #gs "_b_" #b)]]    \
   [[kernel]] void affine_qmv_fast<itype, gs, b>(                         \
@@ -438,22 +352,6 @@ instantiate_qmv_split(bfloat16, bfloat, 32, 8)
 instantiate_qmv_split(bfloat16, bfloat, 64, 8)
 instantiate_qmv_split(bfloat16, bfloat, 128, 8)
 
-#define instantiate_qmv_fast_residual(name, itype, gs, b)                       \
-  template [[host_name("affine_qmv_fast_residual_" #name "_gs_" #gs "_b_" #b)]] \
-  [[kernel]] void affine_qmv_fast_residual<itype, gs, b>(                       \
-      const device uint32_t*, const device itype*, const device itype*,         \
-      const device itype*, device itype*, const constant int&,                  \
-      const constant int&, const constant int&, const device itype*, uint3, uint, uint);
-
-instantiate_qmv_fast_residual(bfloat16, bfloat, 64, 4)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 32, 4)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 128, 4)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 64, 8)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 32, 8)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 128, 8)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 64, 2)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 32, 2)
-instantiate_qmv_fast_residual(bfloat16, bfloat, 128, 2)
 
 constant float kMxfp4Lut[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
@@ -817,7 +715,6 @@ METAL_FUNC void qmv_codec_impl(
   }
 
 qmv_codec_kernel(qmv_tail, false, false, 2, false)
-qmv_codec_kernel(qmv_tail_bias, true, false, 2, false)
 
 qmv_codec_kernel(qmv_routed_bias, true, true, 1, false)
 qmv_codec_kernel(qmv_routed, false, true, 1, false)
@@ -846,8 +743,6 @@ qmv_codec_kernel(qmv_routed_p2_slots, false, true, 2, true)
       const constant int&, const constant int&, device atomic_uint*,          \
       const constant uint&, uint3, uint, uint);
 
-instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU4, bfloat16, bfloat, 64, 4)
-instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4_gs32, bfloat16, bfloat, 32, 4)
@@ -876,9 +771,7 @@ instantiate_qmv_codec(row_fp8_qmv, qmv_tail, RowFp8, bfloat16, bfloat, 128, 8)
 instantiate_qmv_codec(fp8b128_qmv, qmv_tail, Fp8b128, bfloat16, bfloat, 128, 8)
 instantiate_qmv_codec(fp8b32_qmv, qmv_tail, Fp8b32, bfloat16, bfloat, 32, 8)
 
-instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU8, bfloat16, bfloat, 64, 8)
 
-instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU8, bfloat16, bfloat, 64, 8)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU8, bfloat16, bfloat, 64, 8)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU8, bfloat16, bfloat, 64, 8)
 

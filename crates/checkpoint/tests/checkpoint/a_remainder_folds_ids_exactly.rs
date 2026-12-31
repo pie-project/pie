@@ -36,7 +36,6 @@ fn folded(label: &str, bytes: &[u8], dtype: DType, modulus: u32) -> Vec<[u8; 8]>
     let plan = compile_load_plan(
         &metadata,
         &ModelContract {
-            groups: Vec::new(),
             alignment: 1,
             tensors: vec![TensorContract::new(
                 "folded",

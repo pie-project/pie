@@ -9,41 +9,6 @@ use profile::{Decision, Profile, Registry};
 #[decision(id = "kernel.moe.grouped", flag, default = true, tune = search)]
 pub struct MoeGrouped;
 
-/// Whether a dense bank's grouped prefill may take hipBLASLt's grouped GEMM
-/// kernels (hip/lt_grouped.rs), from the routes an expert below.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.lt_grouped", flag, default = false, tune = search)]
-pub struct MoeLtGrouped;
-
-/// Routes an expert from which a routed swiglu MLP keeps its rows by expert
-/// from the gate-up to the fold over hipBLASLt's grouped GEMM (0: never).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.lt_mlp_from", constant(range(0..=1_048_576)), default = 0, tune = search)]
-pub struct MoeLtMlpFrom(pub u32);
-
-/// The grouped GEMM tile hipBLASLt's leg takes over a contraction of at
-/// least `kernel.moe.lt_deep_k`, as MT0·10⁶ + MT1·10³ + depth (256_192_064
-/// is MT256x192x64).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.lt_tile_deep", constant(range(0..=4_000_000_000)), default = 256_192_064, tune = search)]
-pub struct MoeLtTileDeep(pub u32);
-
-/// The same over a shorter contraction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.lt_tile_shallow", constant(range(0..=4_000_000_000)), default = 256_160_032, tune = search)]
-pub struct MoeLtTileShallow(pub u32);
-
-/// The contraction from which hipBLASLt's leg takes the deep tile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.lt_deep_k", constant(range(0..=1_048_576)), default = 2048, tune = search)]
-pub struct MoeLtDeepK(pub u32);
-
-/// Routes an expert from which a routed swiglu MLP keeps its routes in
-/// expert order between the native grouped legs (0: never).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.ordered_from", constant(range(0..=1_048_576)), default = 0, tune = search)]
-pub struct MoeOrderedFrom(pub u32);
-
 /// The same for mxfp4 banks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.moe.mxfp4_grouped", flag, default = true, tune = search)]
@@ -286,12 +251,6 @@ pub struct SsmGdnWideFrom(pub u32);
 pub fn register(registry: &mut Registry) {
     registry
         .add::<MoeGrouped>()
-        .add::<MoeLtGrouped>()
-        .add::<MoeLtMlpFrom>()
-        .add::<MoeLtTileDeep>()
-        .add::<MoeLtTileShallow>()
-        .add::<MoeLtDeepK>()
-        .add::<MoeOrderedFrom>()
         .add::<MoeMxfp4Grouped>()
         .add::<MoeMxfp4Wmma>()
         .add::<DecodeChunkFloorTokens>()
@@ -463,12 +422,6 @@ macro_rules! tuning {
 
 tuning! {
     moe_grouped: bool = true, on MoeGrouped;
-    moe_lt_grouped: bool = false, on MoeLtGrouped;
-    moe_lt_mlp_from: u32 = 0, get MoeLtMlpFrom;
-    moe_lt_tile_deep: u32 = 256_192_064, get MoeLtTileDeep;
-    moe_lt_tile_shallow: u32 = 256_160_032, get MoeLtTileShallow;
-    moe_lt_deep_k: u32 = 2048, get MoeLtDeepK;
-    moe_ordered_from: u32 = 0, get MoeOrderedFrom;
     mxfp4_grouped: bool = true, on MoeMxfp4Grouped;
     mxfp4_wmma: bool = true, on MoeMxfp4Wmma;
     decode_chunk_floor_tokens: u32 = 64, get DecodeChunkFloorTokens;

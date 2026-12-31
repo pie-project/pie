@@ -81,14 +81,11 @@ pub(crate) fn shape(
     let grouped: &[&str] = if grouped { &crate::GROUPED } else { &[] };
     let mut profile = DeviceProfile::of(chip, num_sm, &crate::EXCLUSIVE, grouped);
     let no_kernels = knobs.no_kernels || poem_compiler::kernels::reference_floor_enabled();
-    if no_kernels && !knobs.disable_synth_regions {
+    if no_kernels {
         // `--no-kernels` Reference Floor always keeps `poem-loop` auto-fusion
         // active so pure-math primitives (`cast`, `binary`, `unary`, `reduce`)
         // synthesize automatically with 0 custom `Binding::Pack` covers.
         profile.synth_regions = true;
-    } else if knobs.disable_synth_regions {
-        profile.synth_regions = false;
-        profile.synth_anchors = false;
     }
     let mut catalog = if no_kernels {
         poem_compiler::kernels::empty_catalog()
@@ -114,7 +111,7 @@ pub(crate) fn shape(
         .scalar_axes
         .iter()
         .any(|a| a.field == poem_ir::ScalarField::LaneTokens);
-    let rep = poem_compiler::regime::desugar_with_defaults(trace, &[])?;
+    let rep = poem_compiler::regime::desugar_with_defaults(trace)?;
     let desugared_single_token = (!had_single_token)
         .then(|| {
             trace
@@ -136,14 +133,13 @@ pub(crate) fn shape(
             expanded_nodes = rep.expanded_nodes,
             arm_nodes = rep.arm_nodes_created,
             merges = rep.merges_created,
-            prepares = rep.prepares.len(),
             "desugared RegimeSplits to Guard + Def::Merge"
         );
     }
     // An arm's own copy of the unguarded chain it shares with its twin,
-    // over the desugared arms (`split_arm::ARM_CLONES`).
+    // over the desugared arms, for ROCm's fused gated-delta step.
     #[cfg(feature = "rocm")]
-    if crate::split_arm::ARM_CLONES {
+    {
         *trace = crate::split_arm::clone_shared_into_arms(trace.clone());
     }
     let locked_benefits = std::collections::BTreeMap::new();
@@ -213,8 +209,8 @@ pub(crate) fn shape(
     // In normal mode (`!no_kernels`), first annotate vectorized `row_skeleton`
     // regions (`width <= MAX_WIDTH`, multiple of 8), drop any 1:1 standalone
     // `SynthRegion` that matches an unconditional `PostChain` hand leaf kernel
-    // verbatim (avoiding extra JIT compiles and matching `main`'s hand-tuned
-    // standalone `rmsnorm`/`residual_add`/`glu`), let `PostChain` hand leaf
+    // verbatim (a hand-tuned `rmsnorm`, `residual_add` or `glu` that needs no
+    // extra compile), let `PostChain` hand leaf
     // kernels claim those spans, and finally allow the Universal Loop Floor
     // (`serves_region`) to cover any remaining uncovered pure-math ops.
     let mut regions = if profile.synth_regions {
@@ -763,7 +759,7 @@ pub(super) fn bake(
         }
     }
     let rates = chip.rates();
-    let packs = crate::plugins::LoadedPacks::load_with_rates_and_overlays(
+    let packs = crate::plugins::LoadedPacks::load(
         &device,
         &boot.trace,
         &catalog.patterns,
@@ -772,18 +768,8 @@ pub(super) fn bake(
         rates.cached_gbps,
         !no_kernels,
     )?;
-    // Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
-    let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
-        &boot.trace,
-        poem_compiler::zero_cliff::ZeroCliffPolicy::default(),
-    )?;
-    if !zc.load_time_evals.is_empty() {
-        tracing::info!(
-            load_time_evals = zc.load_time_evals.len(),
-            covered_weight_nodes = zc.covered_weight_nodes,
-            "zero-cliff weight gate complete"
-        );
-    }
+    // Zero-Cliff Weight Materialization Gate.
+    poem_compiler::zero_cliff::enforce_zero_cliff(&boot.trace)?;
     // The tables the weight cache streams by their rows keep their copy on
     // the pinned host tier: a row not cached is read from it in place. Told
     // of the trace as the load runs it: a table whose gather a rewrite
@@ -3312,16 +3298,8 @@ pub(super) fn bake(
         patches: boot.patches.clone(),
         voxels: boot.voxels.clone(),
     };
-    let compiled = if boot.knobs.force_identity_order {
-        poem_compiler::compile_axes_with_order(
-            &boot.trace,
-            &budgets,
-            &profile,
-            Some(&poem_compiler::ClassOrder::Identity),
-        )?
-    } else {
-        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?
-    };
+    let compiled =
+        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?;
     if derive_voxels && boot.voxels.is_some() {
         let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
         let seats = poem_exec::feeds::voxel_seats(&boot.trace, &compiled, &feeds);
@@ -4030,7 +4008,7 @@ impl Shell {
                     region = region_idx,
                     nodes = ?region.nodes,
                     eager_bindings = ?symbols,
-                    "region marked eager-only by capability-typed ABI (Axiom 4.1); excluded from graph capture"
+                    "region marked eager-only by capability-typed ABI; excluded from graph capture"
                 );
             }
         }
@@ -4058,12 +4036,11 @@ impl Shell {
         })?;
         // The streams a serving load copies on: synchronous copies on the
         // null stream (the weights' upload among them), fires and read-backs
-        // on the device's, taps on its tap stream, tier moves on its swap.
+        // on the device's, tier moves on its swap.
         #[cfg(feature = "rocm")]
         crate::kernels_cuda::hip::warm_copies(&[
             core::ptr::null_mut(),
             device.stream().cast(),
-            device.tap_stream().cast(),
             device.swap_stream().cast(),
         ])
         .map_err(|why| Fault::Unbound {
@@ -4449,11 +4426,6 @@ impl Shell {
         let served_adapters = boot.knobs.adapters.served.len() as u32;
         let adapter_fact = adapter_fact(&compiled.classes, &corrected);
         let compiled_towered = compiled.order_for(poem_ir::RowAxis::Patches).is_some();
-        // A tensor-parallel rank holds its band of every page's heads, not
-        // the page: it reads nothing out.
-        let kv_taps = (boot.world.size <= 1)
-            .then(|| pools.tap_groups(&crate::tap::row_last_nodes(&boot.trace)))
-            .flatten();
         let ring_runs = pools
             .ring()
             .map(|(_, ring)| ring.pages)
@@ -4615,8 +4587,6 @@ impl Shell {
             programs,
             settlement: crate::settle::Settlement::open(boot.runahead.staging_depth())?,
             taps: Vec::new(),
-            kv_taps,
-            tap_sink: None,
             airborne,
             owed: super::Owed::new(),
             guest_faults: Vec::new(),
@@ -5320,7 +5290,7 @@ pub(super) struct Baked {
     pub(super) programs: ProgramPlane,
     /// The active [`poem_ir::KernelSpec`] table on this shard.
     pub(super) specs: Vec<poem_ir::KernelSpec>,
-    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins.
+    /// The kernel packs, loaded.
     pub(super) packs: crate::plugins::LoadedPacks,
     /// The budget asked before the card cut its tokens at the asked lanes.
     /// What this load's stored measurements are keyed by.

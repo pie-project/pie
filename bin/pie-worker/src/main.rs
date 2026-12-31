@@ -654,13 +654,6 @@ fn apply_worker_fields(worker: &mut server::Config, args: &Cli) {
 }
 
 #[cfg(test)]
-fn apply_worker_overrides(worker: &mut server::Config, args: &Cli) -> Result<()> {
-    cli::apply_common_overrides(worker, &args.common_overrides())?;
-    apply_worker_fields(worker, args);
-    worker.validate()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
@@ -714,21 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_rendezvous_and_join_together() {
-        let res = Cli::try_parse_from([
-            "pie-worker",
-            "--weights",
-            "/tmp/qwen.zt",
-            "--rendezvous",
-            "127.0.0.1:9100",
-            "--join",
-            "127.0.0.1:9100",
-        ]);
-        assert!(res.is_err(), "--rendezvous and --join must conflict");
-    }
-
-    #[test]
-    fn apply_worker_overrides_sets_mesh_degrees_and_memory_budgets() {
+    fn a_flag_wins_over_the_config_and_what_it_leaves_stands() {
         let toml_with_cfg_budget = r#"
 [server]
 listen = "127.0.0.1:8080"
@@ -743,7 +722,6 @@ budget_device = "8GiB"
 budget_host = "4GiB"
 yield = 0.25
 "#;
-        let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
         let mut no_cli = empty_worker_cli();
         no_cli.model.weights = None;
         no_cli.model.arch = None;
@@ -754,7 +732,7 @@ yield = 0.25
         no_cli.budget_device = None;
         no_cli.budget_host = None;
         no_cli.yield_ratio = None;
-        apply_worker_overrides(&mut cfg, &no_cli).unwrap();
+        let cfg = build_worker_config(toml_with_cfg_budget, None, &no_cli).unwrap();
         assert_eq!(
             cfg.engine.memory.residency().device.budget,
             Some(8u64 << 30)
@@ -774,7 +752,7 @@ yield = 0.25
         with_cli.budget_device = Some(2_300_000_000);
         with_cli.budget_host = Some(1_500_000_000);
         with_cli.yield_ratio = Some(0.75);
-        apply_worker_overrides(&mut cfg, &with_cli).unwrap();
+        let cfg = build_worker_config(toml_with_cfg_budget, None, &with_cli).unwrap();
         assert_eq!(cfg.model.name, "default");
         assert_eq!(cfg.model.weights, "org/model-\"quoted\"\\path.zt");
         assert_eq!(cfg.model.arch.as_deref(), Some("family.poem"));

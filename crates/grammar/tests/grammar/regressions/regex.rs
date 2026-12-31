@@ -3,11 +3,6 @@ use ::grammar::grammar::Grammar;
 use ::grammar::regex::regex_to_grammar;
 
 #[test]
-fn regex_every_case() {
-    unicode_literals_quantifiers_and_classes();
-    exact_zero_repetition_matches_empty_string();
-}
-
 fn unicode_literals_quantifiers_and_classes() {
     let grammar = regex_to_grammar("é").unwrap();
     assert!(grammar_accepts(grammar.clone(), "é"));
@@ -26,6 +21,7 @@ fn unicode_literals_quantifiers_and_classes() {
     assert!(!grammar_accepts(character_class, "e"));
 }
 
+#[test]
 fn exact_zero_repetition_matches_empty_string() {
     let grammar = Grammar::from_ebnf(r#"root ::= "a"{0}"#, "root").unwrap();
     assert!(grammar_accepts(grammar, ""));

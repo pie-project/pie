@@ -1,6 +1,5 @@
-use serde::{Deserialize, Serialize};
-
 use poem_ir::Dtype;
+use serde::{Deserialize, Serialize};
 
 /// Where memory sits, by who can address it, never by whose device it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -227,23 +226,6 @@ impl KvCopy {
         }
         Ok(runs)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateMove {
-    pub src_slot_id: u32,
-    pub dst_slot_id: u32,
-    pub src_token_offset: u32,
-    pub dst_token_offset: u32,
-    pub token_count: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct StateCopy {
-    pub moves: Vec<StateMove>,
-    /// Buffer pages, moved whole: the ids name pages.
-    #[serde(default)]
-    pub pages: Vec<StateMove>,
 }
 
 #[cfg(test)]

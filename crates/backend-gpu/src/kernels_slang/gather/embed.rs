@@ -74,6 +74,9 @@ fn embedded(
         return Err(Error::DtypeUnsupported { op: OP, dtype });
     }
     nonzero(OP, "the row count this embedding table states", vocab)?;
+    if halves % 2 == 1 {
+        return embedded_odd(ctx, OP, ids, table, first, vocab, y, window);
+    }
     let words = words(OP, "embedding row", halves)?;
     let grid = Grid::of(elementwise_rows(OP, words, window.rows)?, [GROUP, 1, 1]);
     let (halves, vocab) = (stated(OP, halves)?, stated(OP, vocab)?);
@@ -107,13 +110,53 @@ fn embedded(
     }
 }
 
+/// The values `window` lands of `y`, a launch of a word an invocation.
+fn odd_grid(op: &'static str, y: Tensor, window: RowSpan) -> Result<Grid, Error> {
+    let rows = nonzero(op, "rows", window.rows)?;
+    super::rows::by_halves(op, u64::from(rows) * u64::from(y.width))
+}
+
+/// [`embedded`] of bf16 rows of an odd width, which start or end mid-word.
+#[allow(clippy::too_many_arguments)]
+fn embedded_odd(
+    ctx: &Ctx<'_>,
+    op: &'static str,
+    ids: Tensor,
+    table: Tensor,
+    first: Option<u32>,
+    vocab: u32,
+    y: Tensor,
+    window: RowSpan,
+) -> Result<(), Error> {
+    let entry = match first {
+        None => "gather_embed_halves",
+        Some(_) => "gather_embed_rows_halves",
+    };
+    let mut args = vec![
+        ids.arg(),
+        table.arg(),
+        y.arg_mut(),
+        stated(op, y.width)?.arg(),
+        stated(op, vocab)?.arg(),
+    ];
+    if let Some(first) = first {
+        args.extend([stated(op, first)?.arg(), stated(op, table.rows)?.arg()]);
+    }
+    args.extend([window.row0.arg(), 1u32.arg(), window.rows.arg()]);
+    ctx.fire(
+        Fire::at(EMBED, entry).apply(odd_grid(op, y, window)?),
+        &args,
+    )
+}
+
 /// A table the weight cache streams by its rows, as [`embed_tabled`] reads
 /// it: block `b` (`block_rows` rows) lies in pool unit `blocks[b]` (a slot,
 /// `unit_words` words a unit) or, `u32::MAX`, is not held, its rows this
 /// fire's `stage` rows (`staged[first + n]` row `n`'s, `u32::MAX` none: a
-/// stage laid by the fire's rows, read by a gather of rows from `first`).
-/// In a slot the table's row of id `i` starts `origin + (i % block_rows) *
-/// atom_words` words in. `hits` counts a read a row of its block.
+/// stage laid by the fire's rows, each on a word, read by a gather of rows
+/// from `first`). In a slot the table's row of id `i` starts `origin + (i %
+/// block_rows) * atom` 16-bit values in. `hits` counts a read a row of its
+/// block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowTable {
     pub blocks: Tensor,
@@ -124,7 +167,7 @@ pub struct RowTable {
     pub block_rows: u32,
     pub unit_words: u32,
     pub origin: u32,
-    pub atom_words: u32,
+    pub atom: u32,
     pub first: u32,
 }
 
@@ -145,12 +188,27 @@ pub fn embed_tabled(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     nonzero(OP, "the row count this embedding table states", vocab)?;
     nonzero(OP, "the rows a block of this table holds", table.block_rows)?;
-    let words = words(OP, "embedding row", y.width)?;
+    // A row, or the atom it lies in, of an odd count of 16-bit values starts
+    // or ends mid-word.
+    let odd = [y.width, table.origin, table.atom]
+        .iter()
+        .any(|n| n % 2 == 1);
+    let (fire, origin, atom) = if odd {
+        let fire = Fire::at(EMBED, "gather_embed_tabled_halves");
+        (
+            fire.apply(odd_grid(OP, y, window)?),
+            table.origin,
+            table.atom,
+        )
+    } else {
+        let words = words(OP, "embedding row", y.width)?;
+        let grid = Grid::of(elementwise_rows(OP, words, window.rows)?, [GROUP, 1, 1]);
+        let fire = Fire::at(EMBED, "gather_embed_tabled_bf16");
+        (fire.apply(grid), table.origin / 2, table.atom / 2)
+    };
+    let count = window.rows.arg();
     ctx.fire(
-        Fire::at(EMBED, "gather_embed_tabled_bf16").apply(Grid::of(
-            elementwise_rows(OP, words, window.rows)?,
-            [GROUP, 1, 1],
-        )),
+        fire,
         &[
             &[
                 ids.arg(),
@@ -167,12 +225,17 @@ pub fn embed_tabled(
                 table.block_rows.arg(),
                 table.pool.words.arg(),
                 table.unit_words.arg(),
-                table.origin.arg(),
-                table.atom_words.arg(),
+                origin.arg(),
+                atom.arg(),
                 table.first.arg(),
                 window.row0.arg(),
                 ids.at.arg(),
             ],
+            if odd {
+                std::slice::from_ref(&count)
+            } else {
+                &[]
+            },
         ]
         .concat(),
     )

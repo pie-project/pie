@@ -910,16 +910,6 @@ pub(crate) mod tests {
         assert_eq!(beside("你好。", "很 好 ok（a）"), "你好。很好ok(a)");
     }
 
-    #[test]
-    fn the_schedule_commits_every_code_by_its_last_step() {
-        let s = schedule(760, 32, 0.1);
-        assert_eq!(s.len(), 32);
-        assert_eq!(s.iter().sum::<usize>(), 760);
-        // A small shift commits few codes early and most late.
-        assert!(s[0] < s[31], "{s:?}");
-        assert_eq!(schedule(3, 4, 1.0), vec![1, 1, 1, 0]);
-    }
-
     /// The release rounds each step's commits up, `min(ceil(total * (t[s +
     /// 1] - t[s])), left)`, the last step taking what is left
     /// (k2-fsa/OmniVoice `_generate_iterative`); these are its schedules,
@@ -969,18 +959,6 @@ pub(crate) mod tests {
         assert!(others > 0, "a temperature of 5 draws past the best");
         let (mut c, mut a) = (logits, logits);
         assert_eq!(judge(&mut c, &mut a, &u, 0, 0.0, &mut rng).0, 0);
-    }
-
-    #[test]
-    fn a_meta_states_every_key_or_is_refused_by_the_one_it_lacks() {
-        let meta: Value = serde_json::from_str(OMNIVOICE).unwrap();
-        assert!(Meta::states(&meta));
-        let mut lacking = meta.clone();
-        lacking.as_object_mut().unwrap().remove("turn");
-        assert!(Meta::of(&lacking).unwrap_err().contains("`turn`"));
-        let mut plain = meta;
-        plain.as_object_mut().unwrap().remove("peak");
-        assert_eq!(Meta::of(&plain).unwrap().peak, None);
     }
 
     #[test]

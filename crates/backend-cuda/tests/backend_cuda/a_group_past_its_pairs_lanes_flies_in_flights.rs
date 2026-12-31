@@ -8,9 +8,7 @@ use backend_cuda::ProgramPlane;
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::{Fired, Launched};
-use engine::{ChannelId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
+use engine::ChannelId;
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -60,22 +58,8 @@ fn register(context: &Context, plane: &mut ProgramPlane) -> engine::ProgramId {
     };
     let bound = eta_ir::validate::bind(container, vec![vec![decl]], EngineCaps::default())
         .expect("the epilogue binds");
-    let stages = compile_bound(&bound);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     plane
-        .register(
-            context,
-            &ProgramRegistration {
-                program_hash: 0xf119,
-                emitted_kernels: emit_program(backend, &stages, &bound),
-                emitter_version: backend.emitter_version(),
-                region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(
-                    &stages,
-                ),
-                launch: eta_compiler::codegen::launch::build(&bound, &stages),
-                ..Default::default()
-            },
-        )
+        .register(context, &crate::guest::registration(&bound, 0xf119))
         .expect("the program compiles for the device")
 }
 

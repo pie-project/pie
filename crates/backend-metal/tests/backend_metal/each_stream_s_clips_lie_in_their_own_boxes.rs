@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Three streams of one fire each patch a clip of their own and lay it back,
 //! the first and the last read together: their tokens then lie in another
 //! order than their voxels, and the last's voxels start past the token rows
@@ -65,11 +63,9 @@ impl ForwardHybrid for Streams {
 
 #[test]
 fn each_stream_s_clips_lie_in_their_own_boxes() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-clips-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");

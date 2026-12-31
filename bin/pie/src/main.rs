@@ -583,10 +583,6 @@ fn print_model_status(addr: &str, status: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client::message::{ClientMessage, ProcessInfo, ServerMessage};
-    use futures::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     #[test]
     fn url_and_config_resolution_every_case() {
@@ -621,55 +617,5 @@ mod tests {
         let cfg_zero = tmp.path().join("zero.toml");
         std::fs::write(&cfg_zero, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
         assert!(resolve_ws_url(None, Some(&cfg_zero)).is_err());
-    }
-
-    #[tokio::test]
-    async fn thin_client_speaks_wire_protocol_to_mock_gateway() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(tcp).await.unwrap();
-            while let Some(Ok(Message::Binary(frame))) = ws.next().await {
-                let msg: ClientMessage = rmp_serde::from_slice(&frame).unwrap();
-                let resp = match msg {
-                    ClientMessage::AuthIdentify { corr_id, .. } => ServerMessage::Response {
-                        corr_id,
-                        ok: true,
-                        result: "Authenticated (Engine disabled authentication)".into(),
-                    },
-                    ClientMessage::Ping { corr_id } => ServerMessage::Response {
-                        corr_id,
-                        ok: true,
-                        result: "pong".into(),
-                    },
-                    ClientMessage::ListProcesses { corr_id } => ServerMessage::Response {
-                        corr_id,
-                        ok: true,
-                        result: serde_json::to_string(&vec![ProcessInfo {
-                            id: "11111111-2222-3333-4444-555555555555".into(),
-                            tenant: "default".into(),
-                            username: "pie-cli".into(),
-                            program: "driver".into(),
-                            input: "{}".into(),
-                            elapsed_secs: 7,
-                        }])
-                        .unwrap(),
-                    },
-                    _ => break,
-                };
-                let bytes = rmp_serde::to_vec_named(&resp).unwrap();
-                ws.send(Message::Binary(bytes.into())).await.unwrap();
-            }
-        });
-
-        let cli = Cli::parse_from(["pie", "--server", &addr.to_string(), "ping"]);
-        let (_, client) = connect_authenticated(&cli).await.unwrap();
-        client.ping().await.unwrap();
-        let resolved = resolve_process_id(&client, "11111111").await.unwrap();
-        assert_eq!(resolved, "11111111-2222-3333-4444-555555555555");
-        let _ = client.close().await;
-        server_task.abort();
     }
 }

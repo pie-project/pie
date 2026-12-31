@@ -328,7 +328,6 @@ fn no_disk() -> Fault {
     }
 }
 
-/// A fire the warm ladder traced and has not compiled yet.
 /// A warm program the load compiled and parked in the disk cache (the host
 /// held no more in memory): what the first fire of its shape loads it from.
 #[derive(Clone)]
@@ -342,6 +341,7 @@ pub(crate) struct Parked {
     order: (bool, u8, u32, u32),
 }
 
+/// A fire the warm ladder traced and has not compiled yet.
 pub(crate) struct Deferred {
     key: [u8; 32],
     shape_key: Option<[u8; 32]>,
@@ -434,11 +434,11 @@ pub struct Shell {
     /// The fire limits the load stated beside its mixed lanes
     /// (`Capabilities::limits`), as the runtime's cutter reads them.
     stated_limits: Option<engine::FireLimits>,
-    /// The stage-only pass (`size`): a fire stops once its inputs are
-    /// staged, before anything is traced, leaving their rows here.
     /// The budget the load asked (`Boot::budget`), before the padding room
     /// the ladder adds: what its step set is stated over.
     asked: Budget,
+    /// The stage-only pass (`size`): a fire stops once its inputs are
+    /// staged, before anything is traced, leaving their rows here.
     sizing: Option<u32>,
     /// The bucket the fire `sizing` measured ran at.
     sized_bucket: u32,
@@ -707,7 +707,7 @@ impl Shell {
     /// the ring's rows, the output's width, an I32 output as I32 and any
     /// other as F32), so the load states them all before any fire, and a
     /// program's registration compiles each stage for them
-    /// (`Stages::compile_all`). An output no ring holds lands no plane.
+    /// (`Stages::wanted`). An output no ring holds lands no plane.
     #[must_use]
     pub fn guest_planes(&self) -> Vec<(String, u32, u32, u32, bool, Dtype, bool)> {
         (self.readout_specs.iter())
@@ -743,7 +743,7 @@ impl Shell {
     /// A shell over a dry device (`Device::dry`): it traces every fire and
     /// runs none, with no weights landed (`boot.contract` and
     /// `boot.checkpoint` are not read). `compile` also compiles each program
-    /// on the plugin's device. See `crate::dry`.
+    /// on the plugin's device.
     pub fn load_dry(
         boot: Boot<'_>,
         voxels: Option<poem_compiler::VoxelLadder>,
@@ -860,12 +860,10 @@ impl Shell {
         // (half of what lies beside the weights: a fire's arena and inputs)
         let fires =
             limit.map(|limit| limit.saturating_sub(weight_floor).saturating_sub(headroom) / 2);
-        let started = std::time::Instant::now();
         let (staging, wide) = match pass {
             Some(wide) => (crate::store::Staging::default(), wide.to_vec()),
             None => passes::laid(&boot, voxels.as_ref(), pad.room, fires)?,
         };
-        let pass_ms = started.elapsed().as_secs_f64() * 1e3;
         let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
         let mut boot = Boot {
             trace: poem_compiler::fuse::select::annotate_specs(
@@ -1199,7 +1197,6 @@ impl Shell {
             .sum();
         let reserved = reserved + readout_bytes;
         let staging_facts = StagingFacts {
-            pass_ms,
             slab_rows: staging.rows,
             slab_bytes: slab,
             ring_slots: staging.slots,
@@ -1665,11 +1662,6 @@ impl Shell {
     }
 
     #[must_use]
-    pub fn compiled_model(&self) -> &CompiledModel {
-        &self.compiled
-    }
-
-    #[must_use]
     pub fn budget(&self) -> &Budget {
         &self.budgets.tokens
     }
@@ -1690,6 +1682,18 @@ impl Shell {
     #[must_use]
     pub fn serves_windowed_state(&self) -> bool {
         self.pools.layout().ring().is_some()
+    }
+
+    /// The weights streamed through the pool, and where each atom lies.
+    #[must_use]
+    pub fn streamed(&self) -> &crate::store::streamed::Streamed {
+        &self.streamed
+    }
+
+    /// What the last fire staged read the streamed weights through.
+    #[must_use]
+    pub fn fire_streamed(&self) -> Option<&crate::store::streamed::Fire> {
+        self.fire_streamed.as_deref()
     }
 
     /// The device, shared: what a registration's compile, off the engine
@@ -2089,73 +2093,6 @@ impl Shell {
         Ok(())
     }
 
-    /// Where each of `slots` (host tier refs, shape by shape) lies in the
-    /// host chunks, and its bytes, in order.
-    fn tier_spans(&self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> Result<Vec<(u64, u64)>> {
-        let facts = self.pools.facts();
-        let chunk = facts.chunk_bytes;
-        let mut spans = Vec::new();
-        for (id, refs) in slots {
-            let shape = facts.shape(*id).ok_or_else(|| Fault::Unbound {
-                what: format!("slot shape {id}, which this load does not state"),
-            })?;
-            for &slot in refs {
-                spans.push((shape.tier_offset(chunk, slot), shape.slot_bytes));
-            }
-        }
-        Ok(spans)
-    }
-
-    /// See `Tiers::read`: host tier slots' bytes, shape by
-    /// shape, each as `copy_tier` lays it (the device slot's bytes). Copies
-    /// into the host tier land before `copy_tier` returns.
-    pub fn read_tier_slots(&self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> Result<Vec<u8>> {
-        let spans = self.tier_spans(slots)?;
-        let total: u64 = spans.iter().map(|&(_, len)| len).sum();
-        let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        for (offset, len) in spans {
-            out.extend_from_slice(self.host.read(offset, len)?);
-        }
-        Ok(out)
-    }
-
-    /// See `Tiers::write`: `bytes`, laid out as
-    /// [`Self::read_tier_slots`] returns them, into host tier slots; refused
-    /// whole when the byte count differs.
-    pub fn write_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> Result<()> {
-        let spans = self.tier_spans(slots)?;
-        let need: u64 = spans.iter().map(|&(_, len)| len).sum();
-        if bytes.len() as u64 != need {
-            return Err(Fault::Ceiling {
-                what: "bytes of host tier slots",
-                need,
-                have: bytes.len() as u64,
-            });
-        }
-        // every span inside the tier before any lands
-        for &(offset, len) in &spans {
-            self.host.read(offset, len)?;
-        }
-        let new: u64 = (spans.iter())
-            .filter(|&&(offset, _)| self.host.lands_new(offset))
-            .map(|&(_, len)| len)
-            .sum();
-        if new > 0 {
-            self.make_host_room(new, None)?;
-        }
-        let mut at = 0usize;
-        for (offset, len) in spans {
-            let len = usize::try_from(len).unwrap_or(usize::MAX);
-            self.host.write(offset, &bytes[at..at + len])?;
-            at += len;
-        }
-        Ok(())
-    }
-
     #[must_use]
     pub fn bank_seats(&self) -> Vec<crate::weights::BankSeat> {
         self.weights.bank_seats()
@@ -2164,7 +2101,7 @@ impl Shell {
     /// Lands the adapter `instance` carries: `planes` (bank, bytes), in
     /// [`crate::adapter::plane_banks`] order, one an `Adapter` slot of
     /// `slots`. Where the runtime handed slots another instance landed (the
-    /// same content key) it joins that landing. Its id, what its lanes route
+    /// same adapter channels) it joins that landing. Its id, what its lanes route
     /// by: the first slot.
     pub fn land_adapter(
         &mut self,
@@ -2266,17 +2203,6 @@ impl Shell {
     /// `instance` lets go of adapter `id`.
     pub fn release_adapter(&mut self, instance: engine::program::InstanceId, id: u32) {
         self.adapters.release(instance, id);
-    }
-
-    /// Adapter `id` moved to `slots`; its id now.
-    pub fn rebind_adapter(&mut self, id: u32, slots: &[u32]) -> Option<u32> {
-        match self.adapters.slots(id) {
-            Some(_) => self.adapters.rebind(id, slots),
-            None => slots
-                .first()
-                .copied()
-                .filter(|&first| self.adapters.slots(first).is_some()),
-        }
     }
 
     #[must_use]
@@ -2510,23 +2436,6 @@ impl Shell {
         result
     }
 
-    /// Fires lanes that carry clips and answers each one's pixels and output
-    /// boxes (backend-cuda `Shell::fire_voxels`).
-    pub fn fire_voxels(
-        &mut self,
-        lanes: &[Seated<'_>],
-        clips: &[Clips<'_>],
-    ) -> Result<Vec<Pixels>> {
-        let fired = self.fire_full_with(lanes, clips)?;
-        if fired.pixels.is_empty() {
-            return Err(Fault::Unbound {
-                what: "pixels, which this plan reads out none of".to_string(),
-            });
-        }
-        Ok(fired.pixels)
-    }
-
-    #[allow(clippy::too_many_lines)]
     /// States the shape of the next fire (`engine::fire::Step::shape`).
     pub fn shape_next(&mut self, shape: Option<engine::FireShape>) {
         self.fire_shape = shape;
@@ -2586,7 +2495,7 @@ impl Shell {
             && clips.is_empty()
             && let Some(pads) = self.canonical_pads(lanes, real_rows)
         {
-            return self.fire_padded(lanes, clips, &pads, true);
+            return self.fire_padded(lanes, clips, &pads);
         }
         let bucket = poem_exec::fire::rung_of(&self.budgets.tokens.buckets, real_rows)
             .max(self.buffered_rung().unwrap_or(0));
@@ -2602,9 +2511,9 @@ impl Shell {
         if lanes.len() + pad_lanes.len() > self.budgets.tokens.max_lanes as usize {
             // Not enough lane headroom to pad lane by lane: one lane holds it all.
             let one = [(pad, pad_word)];
-            return self.fire_padded(lanes, clips, if pad == 0 { &[] } else { &one }, false);
+            return self.fire_padded(lanes, clips, if pad == 0 { &[] } else { &one });
         }
-        self.fire_padded(lanes, clips, &pad_lanes, false)
+        self.fire_padded(lanes, clips, &pad_lanes)
     }
 
     /// The padding lanes that give a fire which prefills a canonical shape:
@@ -2935,7 +2844,6 @@ impl Shell {
         lanes: &[Seated<'_>],
         clips: &[Clips<'_>],
         pad_lanes: &[(u32, u64)],
-        canonical: bool,
     ) -> Result<Fired> {
         let t0 = std::time::Instant::now();
         let real = lanes.len();
@@ -3421,7 +3329,6 @@ impl Shell {
                 rows: row.rows,
                 wide: self.wide.contains(row.class as usize),
             });
-            let runs_correction = self.corrected.contains(row.class as usize);
             if seated.adapter.is_some() && self.corrected.is_empty() {
                 return Err(Fault::Adapterless { lane: row.source });
             }
@@ -3434,7 +3341,6 @@ impl Shell {
                 });
                 adapter_routes.extend(std::iter::repeat_n(route, row.rows as usize));
             }
-            let _ = runs_correction;
             if !matches!(seated.rs, engine::fire::RsVerb::Fold) {
                 if self.rs_layout.is_none() {
                     return Err(Fault::Program {
@@ -3493,7 +3399,6 @@ impl Shell {
                     .max()
             })
             .unwrap_or(1);
-        let _ = canonical;
         // A lane's walks stop at the bound.
         if max_pages > cap {
             return Err(Fault::Ceiling {
@@ -3706,15 +3611,6 @@ impl Shell {
                     .map_or((0, feed.lane), |row| (row.row_offset, feed.lane))
             })
             .collect();
-        let mut real_rows = vec![false; tokens.len()];
-        for row in composition.lanes() {
-            if (row.source as usize) < real {
-                let from = row.row_offset as usize;
-                for r in real_rows.iter_mut().skip(from).take(row.rows as usize) {
-                    *r = true;
-                }
-            }
-        }
         let runs_now = self.deferred.is_none() && !self.device.is_dry();
         let staged_weights = stream::stream_fire(
             &mut self.streamed,
@@ -3725,7 +3621,6 @@ impl Shell {
             &tokens,
             &token_feeds,
             &feed_rows,
-            &real_rows,
             runs_now,
             self.stage_all,
         )?;
@@ -3914,7 +3809,6 @@ impl Shell {
                 // (`crate::rs::rung_replay`), whether it carries any this time
                 // or not: one program a shape, the one the warm ladder lays
                 // for a shape the step set states buffered.
-                let replays = true;
                 let mut maps = std::collections::HashMap::new();
                 for window in windows.all() {
                     if window.bounds.is_empty() {
@@ -3930,7 +3824,7 @@ impl Shell {
                         &window.bounds,
                         span.lane_offset,
                         paging.page_size.max(1),
-                        replays.then_some(descriptor.bucket),
+                        descriptor.bucket,
                     )?;
                     maps.insert(
                         key,
@@ -5976,8 +5870,6 @@ fn narrow(n: u64) -> i32 {
 /// What a load stages its fires' inputs in, as its load line states it.
 #[derive(Debug, Clone, Default)]
 pub struct StagingFacts {
-    /// The stage-only pass's wall time.
-    pub pass_ms: f64,
     /// The slab's rows and bytes in the pool (whole chunks).
     pub slab_rows: u32,
     pub slab_bytes: u64,
@@ -5997,16 +5889,14 @@ pub struct StagingFacts {
 }
 
 /// Lane `lane` of the next fire reads its tokens off the device
-/// (`Shell::feed_tokens`).
+/// (`Shell::feed_tokens`): the pool row and lane each lies at, in the fed
+/// ring's slots (`crate::program::Tokens::Device`).
 #[derive(Debug, Clone)]
-/// A lane's tokens the device put: the pool row and lane each lies at, in
-/// the fed ring's slots (`crate::program::Tokens::Device`).
 pub struct TokenFeed {
     pub lane: usize,
     pub at: Vec<(u32, u32)>,
 }
 
-/// `PIE_XLA_TIMING=1` prints where each fire's host time goes.
 /// `PIE_XLA_SHAPE_CHECK=1`: trace every fire a shape key would skip and
 /// log when the two programs differ.
 fn shape_check() -> bool {
@@ -6020,6 +5910,7 @@ fn timing_epoch() -> &'static std::time::Instant {
     EPOCH.get_or_init(std::time::Instant::now)
 }
 
+/// `PIE_XLA_TIMING=1` prints where each fire's host time goes.
 pub(crate) fn timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PIE_XLA_TIMING").is_some_and(|v| v != "0"))
@@ -6112,7 +6003,7 @@ fn normal_exports(trace: &poem_ir::Trace, exports: &[poem_exec::feeds::ClassOutp
 impl Shell {
     /// What the runtime's host cover depends on here
     /// (`engine::Engine::cover_fingerprint`): the TPU, the kernels its
-    /// fires' programs lower through (kernels-xla's sources, fingerprinted
+    /// fires' programs lower through (`crate::lower::stablehlo`'s sources, fingerprinted
     /// at build), the tuning and chip they are laid by, and the compiler's
     /// flags. Not the binary: a build that changes none of these reuses an
     /// earlier boot's cover, and a cover committed for the device
@@ -6144,13 +6035,6 @@ impl Shell {
 const TRACE_RECORDS: &str = "xla-traced-fires-3";
 
 impl Shell {
-    /// The scope a load's traced fires' records lie in: a hash of all a
-    /// fire's program text depends on beside the fire's own key, namely
-    /// the records' method, the code that emits programs (this crate's and
-    /// kernels-xla's sources), the model's trace, the budgets, tuning and
-    /// chip, the pool's and the streamed weights' layouts, the staging and
-    /// the compiler's flags. Not the pie version: an upgrade that changes
-    /// none of these reuses every record.
     /// This load's traced-fire records: the fires taken from them, whether
     /// they held (`false`: one parted from its trace, and the load traced
     /// every fire), and how many named a program that would not load (each
@@ -6170,6 +6054,13 @@ impl Shell {
         self.device.trace_records_dir(self.trace_scope.as_deref()?)
     }
 
+    /// The scope a load's traced fires' records lie in: a hash of all a
+    /// fire's program text depends on beside the fire's own key, namely
+    /// the records' method, the code that emits programs (this crate's
+    /// sources), the model's trace, the budgets, tuning and
+    /// chip, the pool's and the streamed weights' layouts, the staging and
+    /// the compiler's flags. Not the pie version: an upgrade that changes
+    /// none of these reuses every record.
     pub(crate) fn trace_scope(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(TRACE_RECORDS.as_bytes());

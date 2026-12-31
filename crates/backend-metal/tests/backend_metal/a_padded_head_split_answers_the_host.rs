@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A packed row of narrow heads, cut into q, k and v of wider ones, each zero
 //! past its width: the queries and keys of one width, the values of another.
 
@@ -13,11 +11,10 @@ use poem_ir::Dtype;
 #[test]
 fn a_padded_head_split_answers_the_host() {
     const ROWS: usize = 3;
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let pipelines = Pipelines::new();
     for (heads, widths, wide) in [([4, 2], [16, 16], 32), ([3, 1], [24, 40], 64)] {
         let handles = Handles::new();

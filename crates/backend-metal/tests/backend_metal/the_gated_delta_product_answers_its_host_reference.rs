@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The gated delta product (three updates a row) through
 //! `backend_metal::kernels_metal::ssm` against a host reference: a decode
 //! step (a lane a row) and a prompt (each lane's rows in order, one lane
@@ -199,11 +197,10 @@ fn snap_row(snaps: &[(i32, i32)]) -> Vec<i32> {
 
 #[test]
 fn the_gated_delta_product_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     // A decode step of three lanes, then a prompt of two lanes of 3 and 2,
     // the first landing its state after 2 rows in slot 2.
     check(&device, DIMS, None, &[2, 0, 1], None, 0x11);

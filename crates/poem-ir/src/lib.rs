@@ -10,13 +10,11 @@ pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod kernel;
-pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod packing;
 pub mod reach;
 pub mod reads;
-pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
@@ -42,17 +40,14 @@ pub use decode::{
     decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink, decode_sink_prefix,
     decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
-pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
-pub use fact::{
-    Builtin, Decode, DefaultFire, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField,
-    SwitchDecl,
-};
+pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute};
+pub use fact::{Builtin, Decode, DefaultFire, Fact, Facts, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
-    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue,
-    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass,
-    MosaicSpec, PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec,
-    StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
+    BlasGemmPass, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue, KernelImpl,
+    KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass, PassOp, PatternAlt,
+    PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, SpecTable, StepPrepareSpec, TensorReq,
+    WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
@@ -65,9 +60,6 @@ pub use ops::{
 pub use packing::{packing_rowed, pairs_readouts, readout_rowed};
 pub use poem_ir_macros::Op;
 pub use reads::{Bound, Reading, Whole};
-pub use regime::{
-    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
-};
 pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, ClassReach, ExpertSlots, GuestInput, InputDecl,

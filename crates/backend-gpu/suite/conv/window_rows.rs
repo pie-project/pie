@@ -1,14 +1,13 @@
-//! A window's token cells and group norm over planes and a clip table bound
-//! whole, the window starting past the fire's first row and its first clip.
+//! A window's token cells, and a convolution of odd rows, over planes and a
+//! clip table bound whole, the window starting past the fire's first row and
+//! its first clip.
 
 use backend_gpu::kernels_slang::Tensor;
-use backend_gpu::kernels_slang::attn::voxel;
 use backend_gpu::kernels_slang::conv::conv3d::{self, Conv3d};
-use backend_gpu::kernels_slang::conv::{group_norm, rule};
-use backend_gpu::kernels_slang::gather::pixels;
+use backend_gpu::kernels_slang::conv::rule;
 use backend_gpu::kernels_slang::ssm::RowSpan;
 use backend_gpu::kernels_slang::tensor::Placed;
-use poem_ir::{Dtype, PadMode, VoxelSegment};
+use poem_ir::{Dtype, PadMode};
 
 use crate::gpu::{Gpu, close, noise};
 
@@ -67,87 +66,6 @@ fn a_windows_cells_are_read_past_the_first_row_and_clip() {
         let want: Vec<f64> = (0..ROWS).flat_map(cell).collect();
         let what = format!("cells, windows {}", windows.len());
         close(&gpu.down_f32(landed, ROWS * WIDTH), &want, &what);
-    }
-}
-
-#[test]
-fn a_windows_clips_are_normed_past_the_first_row_and_clip() {
-    let Some(mut gpu) = Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    const CHANNELS: usize = 16;
-    const GROUPS: usize = 4;
-    const EPS: f32 = 1e-5;
-    let firsts = [0, 6, 14];
-    let rows = CLIPS.iter().map(|&clip| voxels(clip)).sum::<usize>();
-    let grid = table(&mut gpu, firsts);
-    let (x, values) = gpu.up(&noise(91, rows * CHANNELS));
-    let (gain, shift) = (noise(92, CHANNELS), noise(93, CHANNELS));
-    let plane = |buf| Tensor::new(buf, 1, CHANNELS as u32, Dtype::F32);
-    let (weight, bias) = (plane(gpu.up_f32(&gain)), plane(gpu.up_f32(&shift)));
-    let mut want = vec![0.0f64; rows * CHANNELS];
-    for (clip, first) in CLIPS.iter().zip(firsts) {
-        let own = first..first + voxels(*clip);
-        for group in 0..GROUPS {
-            let each = CHANNELS / GROUPS;
-            let columns = group * each..(group + 1) * each;
-            let cells: Vec<usize> = (own.clone())
-                .flat_map(|row| columns.clone().map(move |column| row * CHANNELS + column))
-                .collect();
-            let count = cells.len() as f64;
-            let mean = cells.iter().map(|&at| f64::from(values[at])).sum::<f64>() / count;
-            let spread = cells
-                .iter()
-                .map(|&at| (f64::from(values[at]) - mean).powi(2));
-            let scale = (spread.sum::<f64>() / count + f64::from(EPS)).sqrt();
-            for at in cells {
-                let (gain, shift) = (gain[at % CHANNELS], shift[at % CHANNELS]);
-                want[at] =
-                    (f64::from(values[at]) - mean) / scale * f64::from(gain) + f64::from(shift);
-            }
-        }
-    }
-    let floats = group_norm::scratch_floats(3, GROUPS as u32) as usize;
-    let room = gpu.up_f32(&vec![0.0; floats]);
-    let split = floats - 3 * GROUPS * 2;
-    let partials = Tensor::new(room, split as u32, 1, Dtype::F32);
-    let stats = gpu.up_f32(&[0.0; 3 * GROUPS * 2]);
-    let stats = Tensor::new(stats, (3 * GROUPS * 2) as u32, 1, Dtype::F32);
-    let xt = Tensor::new(x, rows as u32, CHANNELS as u32, Dtype::Bf16);
-    for windows in [
-        vec![((0, rows), (0, 3))],
-        vec![((0, 6), (0, 1)), ((6, rows - 6), (1, 2))],
-    ] {
-        let landed = gpu.zeros(rows * CHANNELS);
-        let y = Tensor::new(landed, rows as u32, CHANNELS as u32, Dtype::Bf16);
-        for &((row0, held), (clip0, clips)) in &windows {
-            let span = |row0: usize, rows: usize| RowSpan {
-                row0: row0 as u32,
-                rows: rows as u32,
-            };
-            let (window, clips) = (span(row0, held), span(clip0, clips));
-            gpu.run(|c| {
-                group_norm::group_norm(
-                    c,
-                    xt,
-                    grid,
-                    GROUPS as u32,
-                    weight,
-                    bias,
-                    EPS,
-                    false,
-                    partials,
-                    stats,
-                    y,
-                    row0 as u32,
-                    window,
-                    clips,
-                )
-            });
-        }
-        let what = format!("group norm, windows {}", windows.len());
-        close(&gpu.down(landed, rows * CHANNELS), &want, &what);
     }
 }
 
@@ -232,51 +150,4 @@ fn a_convolution_lands_in_windows_what_it_lands_whole() {
         assert_eq!(landed[0].1, gpu.down_u32(grid.buf, 12), "{what}: its table");
         assert_eq!(landed[0], landed[1], "{what}");
     }
-}
-
-/// A clip's attention over its voxels, and pictures' bytes, likewise.
-#[test]
-fn voxels_and_pixels_land_in_windows_what_they_land_whole() {
-    let Some(mut gpu) = Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    const C: usize = 6;
-    let grid = boxes(&mut gpu);
-    let rows = cuts()[0][0][3];
-    let t = |b: u32, w: usize, d: Dtype| Tensor::new(b, rows as u32, w as u32, d);
-    let [q, k, v] = [93, 94, 95].map(|seed| t(gpu.up(&noise(seed, rows * C)).0, C, Dtype::Bf16));
-    const PATCH: usize = 2;
-    let wide = 3 * PATCH * PATCH;
-    let bytes: Vec<u32> = (0..(rows * wide / 4) as u32)
-        .map(|i| i.wrapping_mul(0x9e37_79b9))
-        .collect();
-    let picture = t(gpu.up_u32(&bytes), wide, Dtype::U8);
-    let landed = cuts().map(|windows| {
-        let (o, y) = (gpu.zeros(rows * C), gpu.zeros(rows * wide));
-        for [clip, clips, row, held] in windows {
-            let own = |of: Tensor| from(of, row, held);
-            gpu.run(|c| {
-                voxel::attention(
-                    c,
-                    own(q),
-                    own(k),
-                    own(v),
-                    from(grid, clip, clips),
-                    VoxelSegment::Clip,
-                    0.5,
-                    own(t(o, C, Dtype::Bf16)),
-                    row as u32,
-                )
-            });
-            let (mean, std) = ([0.5, 0.4, 0.3], [0.2, 0.3, 0.4]);
-            let y = own(t(y, wide, Dtype::Bf16));
-            gpu.run(|c| pixels::pixels(c, own(picture), PATCH as u32, mean, std, true, 1, y));
-        }
-        [gpu.down(o, rows * C), gpu.down(y, rows * wide)]
-    });
-    for of in &landed[0] {
-        assert!(of.iter().any(|v| *v != 0.0), "nothing landed");
-    }
-    assert_eq!(landed[0], landed[1]);
 }

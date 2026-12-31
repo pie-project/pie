@@ -2,21 +2,11 @@
 //! kernels (`kernels-cuda/kernels/conv/*.cu`). Every fire holds two clips
 //! of different boxes and trailing rows no lane covers.
 
+use crate::common::host::data;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::lower::stablehlo::attn;
 use backend_xla::lower::stablehlo::conv::{self, Conv3d};
 use poem_ir::PadMode;
-
-fn data(n: usize, seed: u32) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let h = (i as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(seed.wrapping_mul(40503));
-            round_bf16(((h >> 8) % 2000) as f32 / 1000.0 - 1.0)
-        })
-        .collect()
-}
 
 type Clip = [i32; 4];
 
@@ -131,7 +121,7 @@ fn conv_ref(
     y
 }
 
-/// `cases` over two clips, by gather and by convolution, against the host's.
+/// `cases` over two clips against the host's.
 fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
     let clips: Vec<Clip> = vec![[3, 4, 5, 0], [2, 3, 2, 60]];
     let rows = 76u32;
@@ -158,7 +148,6 @@ fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
         let wt = b.bf16(c_out as u32, (taps * read) as u32, &w);
         let yg = b.i32(2, 4, &flat(&y_clips));
         let y = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
-        let yb = b.bf16(y_rows as u32, c_out as u32, &vec![7.0; y_rows * c_out]);
         let cache = conv.causal_t.then_some(ct);
         let want = conv_ref(
             &x,
@@ -172,12 +161,11 @@ fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
             &y_clips,
             y_rows,
         );
-        runs.push((*conv, wt, yg, y, yb, cache, y_clips, want));
+        runs.push((*conv, wt, yg, y, cache, want));
     }
-    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
     if !b
         .run(|ctx| {
-            for (conv, wt, yg, y, yb, cache, y_clips, _) in &runs {
+            for (conv, wt, yg, y, cache, _) in &runs {
                 backend_xla::lower::lower(ctx, |l| {
                     let y_grid_v = l.read(*yg)?;
                     let grid_v = l.read(gt)?;
@@ -200,25 +188,6 @@ fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
                     )?;
                     l.land(o_y, v)
                 })?;
-                backend_xla::lower::lower(ctx, |l| {
-                    let w_v = l.read(*wt)?;
-                    let x_v = l.read(xt)?;
-                    let cache_v = l.read_opt(*cache)?;
-                    let bias_v = l.read_opt(Some(bt))?;
-                    let o_y = *yb;
-                    let v = conv::conv3d::conv3d_boxed(
-                        l.f(),
-                        x_v,
-                        &host(&clips),
-                        w_v,
-                        bias_v,
-                        *conv,
-                        cache_v,
-                        o_y.landing(),
-                        &host(y_clips),
-                    )?;
-                    l.land(o_y, v)
-                })?;
             }
             Ok(())
         })
@@ -227,15 +196,14 @@ fn conv3d_answers(cases: &[Conv3d], c_in: usize, c_out: usize) {
     {
         return;
     }
-    for (i, (_, _, _, y, yb, _, _, want)) in runs.iter().enumerate() {
+    for (i, (_, _, _, y, _, want)) in runs.iter().enumerate() {
         eprintln!("case {i}");
         assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
-        assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
     }
 }
 
 #[test]
-fn conv3d_answers_by_gather_and_by_convolution() {
+fn conv3d_answers_the_host() {
     let cases = [
         Conv3d {
             k: [3, 3, 3],
@@ -335,7 +303,7 @@ const REFLECT_EVERY: [f32; 60] = [
 const REFLECT_BACK: [f32; 8] = [1.0, 4.0, 1.0, -1.0, 6.0, -6.0, 1.0, -1.0];
 
 #[test]
-fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convolution() {
+fn a_conv_reflecting_its_pads_answers_what_torch_answers() {
     const C_IN: usize = 2;
     let cases = [
         (
@@ -385,13 +353,11 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
         let wt = b.bf16(1, (taps * C_IN) as u32, &w);
         let yg = b.i32(1, 4, &flat(&y_clips));
         let y = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
-        let yb = b.bf16(y_rows, 1, &vec![7.0; want.len()]);
-        runs.push((conv, clip, xt, gt, wt, yg, y, yb, y_clips, want));
+        runs.push((conv, xt, gt, wt, yg, y, want));
     }
-    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
     if !b
         .run(|ctx| {
-            for (conv, clip, xt, gt, wt, yg, y, yb, y_clips, _) in &runs {
+            for (conv, xt, gt, wt, yg, y, _) in &runs {
                 backend_xla::lower::lower(ctx, |l| {
                     let y_grid_v = l.read(*yg)?;
                     let grid_v = l.read(*gt)?;
@@ -414,25 +380,6 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
                     )?;
                     l.land(o_y, v)
                 })?;
-                backend_xla::lower::lower(ctx, |l| {
-                    let w_v = l.read(*wt)?;
-                    let x_v = l.read(*xt)?;
-                    let cache_v = l.read_opt(None)?;
-                    let bias_v = l.read_opt(None)?;
-                    let o_y = *yb;
-                    let v = conv::conv3d::conv3d_boxed(
-                        l.f(),
-                        x_v,
-                        &host(&[*clip]),
-                        w_v,
-                        bias_v,
-                        *conv,
-                        cache_v,
-                        o_y.landing(),
-                        &host(y_clips),
-                    )?;
-                    l.land(o_y, v)
-                })?;
             }
             Ok(())
         })
@@ -441,10 +388,9 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
     {
         return;
     }
-    for (i, (.., y, yb, _, want)) in runs.iter().enumerate() {
+    for (i, (.., y, want)) in runs.iter().enumerate() {
         eprintln!("case {i}");
         assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
-        assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
     }
 }
 
@@ -1000,7 +946,7 @@ fn a_plane_cut_into_windows_is_laid_back() {
     }
 }
 
-/// A convolution over f16 rows and weight, by gather and by convolution, and
+/// A convolution over f16 rows and weight, and
 /// a clip's blocks shuffled in f32, there and back.
 #[test]
 fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
@@ -1024,13 +970,12 @@ fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
         .collect();
     let mut b = Bench::new();
     let grid = b.i32(2, 4, &flat(&clips));
-    let host = |v: &[Clip]| -> Vec<[u32; 4]> { v.iter().map(|c| c.map(|n| n as u32)).collect() };
     let xt = b.bf16(rows as u32, c_in as u32, &x);
     let wt = b.bf16(c_out as u32, 7 * c_in as u32, &w);
     let xh = b.zeros(F16, rows as u32, c_in as u32);
     let wh = b.zeros(F16, c_out as u32, 7 * c_in as u32);
-    let halves = [(); 2].map(|()| b.zeros(F16, rows as u32, c_out as u32));
-    let outs = [(); 2].map(|()| b.zeros(F32, rows as u32, c_out as u32));
+    let half = b.zeros(F16, rows as u32, c_out as u32);
+    let y = b.zeros(F32, rows as u32, c_out as u32);
     // Blocks of 3 by 2 by 1, a third of each value past what a half holds.
     let (packed, whole): (Vec<Clip>, Vec<Clip>) = (
         vec![[2, 2, 3, 0], [1, 1, 2, 12]],
@@ -1051,29 +996,13 @@ fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
             })?;
             backend_xla::lower::lower(ctx, |l| {
                 let (g, x, w) = (l.read(grid)?, l.read(xh)?, l.read(wh)?);
-                let [y, yb] = halves;
-                let v =
-                    conv::conv3d::conv3d(l.f(), x, g, w, None, conv, None, y.landing(), g, [0, 0])?;
-                l.land(y, v)?;
-                let c = host(&clips);
-                let v = conv::conv3d::conv3d_boxed(
-                    l.f(),
-                    x,
-                    &c,
-                    w,
-                    None,
-                    conv,
-                    None,
-                    yb.landing(),
-                    &c,
-                )?;
-                l.land(yb, v)
+                let to = half.landing();
+                let v = conv::conv3d::conv3d(l.f(), x, g, w, None, conv, None, to, g, [0, 0])?;
+                l.land(half, v)
             })?;
             backend_xla::lower::lower(ctx, |l| {
-                for (from, to) in halves.into_iter().zip(outs) {
-                    let v = l.read(from)?.f32(l.f());
-                    l.land(to, v)?;
-                }
+                let v = l.read(half)?.f32(l.f());
+                l.land(y, v)?;
                 let (x, pg, wg) = (l.read(deep_t)?, l.read(pg)?, l.read(wg)?);
                 let v = conv::resample::unpatchify(
                     l.f(),
@@ -1101,9 +1030,7 @@ fn a_convolution_of_halves_and_a_shuffle_of_full_rows_answer_the_host() {
     let want = conv_ref(
         &x, &clips, &w, &none, &conv, None, c_in, c_out, &clips, rows,
     );
-    for y in outs {
-        assert_close(&b.read_f32(y), &want, 5e-3, 5e-3);
-    }
+    assert_close(&b.read_f32(y), &want, 5e-3, 5e-3);
     let mut shuffled = vec![0.0f32; 84 * 2];
     for m in 0..84 {
         let (l, og) = lane_of(&whole, m).unwrap();

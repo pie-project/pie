@@ -44,8 +44,6 @@ xla = ["dep:backend-xla"]
 cerebras = ["dep:backend-cerebras"]
 nixl = ["dep:transport", "transport/nixl"]
 
-profile-fire = ["runtime/profile-fire"]
-test-slot-fill = ["runtime/test-slot-fill", "backend-cuda?/test-slot-fill", "backend-metal?/test-slot-fill"]
 fault-injection = [
     "backend-cuda?/fault-injection",
     "backend-vulkan?/fault-injection",

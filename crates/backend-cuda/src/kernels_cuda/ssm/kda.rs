@@ -2,7 +2,7 @@
 //! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 use crate::kernels_cuda::ssm::kda_chunk::kda_chunked_mma;
 
 const KDA: &str = "ssm/kda.cu";
@@ -46,19 +46,16 @@ impl Kda {
                 format!("the KDA plane will not size: {heads} heads x {head_dim} wide"),
             )
         })?;
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(mixed.width),
             3 * u64::from(width),
-            "the post-convolution `[q | k | v]` row is three head planes"
-        );
-        debug_assert!(
-            f.rows == mixed.rows && f.width == width,
-            "the forget projection's row is one head plane"
-        );
-        debug_assert!(
-            b.rows == mixed.rows && b.width == heads,
-            "the beta projection's row is one entry per head"
-        );
+        )?;
+        reads(op, "the forget projection's width", f.width, width)?;
+        debug_assert_eq!(f.rows, mixed.rows, "one forget row a row");
+        reads(op, "the beta projection's width", b.width, heads)?;
+        debug_assert_eq!(b.rows, mixed.rows, "one beta row a row");
         debug_assert!(
             y.rows == mixed.rows && y.width == width,
             "the recurrence lands one head plane per row"
@@ -222,8 +219,8 @@ pub fn kda(
     const STEP_BLOCK: u32 = 256;
 
     let elem = conv1d::element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -329,8 +326,8 @@ pub fn kda_carried(
     const STEP_BLOCK: u32 = 256;
     const BLOCK_ROWS: u32 = 32;
     let elem = conv1d::element(OP, mixed.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed, f, b, y, heads, head_dim)?;
     f32_state(OP, state)?;
@@ -501,8 +498,8 @@ pub fn kda_chunked(
 
     const PREFILL_MAX_WARPS: u32 = 32;
 
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Kda::of(OP, mixed.data, f, b, y, heads, head_dim)?;
     let lanes = requests(OP, mixed)?;
@@ -582,8 +579,8 @@ pub fn kda_fold(
     if groups == 0 {
         return Ok(());
     }
-    debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, Dtype::F32)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     f32_state(OP, state)?;
     if !matches!(head_dim, 32 | 64 | 128) {
         return Err(refuse(

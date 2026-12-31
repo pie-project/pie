@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dtype::Dtype;
 
-pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
+pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane};
 pub use poem_loop::Region;
 use poem_loop::{Op, Shape};
 
@@ -351,14 +351,6 @@ pub struct Synthesized {
 /// The most parameters (or results) one generated kernel reads/writes.
 const MAX_PARAMS: usize = 32;
 
-/// The kernel for `region` (one [`supports`] takes) over parameters stored
-/// as `ins` and `outs` bf16 results: its body printed ([`Body::of`]), then
-/// [`synth_body`]. Nothing compiles here; [`Synthesized::load`] does.
-pub fn synth(region: &Region, ins: &[In], outs: usize) -> Result<Synthesized, Error> {
-    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
-    synth_typed(region, ins, &out_forms)
-}
-
 /// The kernel for `region` over parameters stored as `ins` and results stored
 /// as `outs` (`Dtype::Bf16` or `Dtype::F32`).
 pub fn synth_typed(region: &Region, ins: &[In], outs: &[Out]) -> Result<Synthesized, Error> {
@@ -376,17 +368,8 @@ pub fn synth_typed_aliased(
     synth_body_typed(&body, ins, outs, region.width, allow_alias)
 }
 
-/// The kernel for `body` (a body in the row skeleton's hook form) over
-/// parameters stored as `ins` and `outs` bf16 results, rows `width` wide: the
-/// same one for every call with the same body and shape. Nothing compiles
-/// here; [`Synthesized::load`] does.
-pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Synthesized, Error> {
-    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
-    synth_body_typed(body, ins, &out_forms, width, false)
-}
-
-/// [`synth_body`] with typed output planes (`Bf16`/`F32`) and optional in-place
-/// aliasing.
+/// The kernel for a printed `body`, its output planes typed (`Bf16`/`F32`), in
+/// place where `allow_alias`.
 pub fn synth_body_typed(
     body: &Body,
     ins: &[In],
@@ -608,11 +591,6 @@ fn unit(body: &Body) -> Result<Root, Error> {
 }
 
 impl Synthesized {
-    #[must_use]
-    pub const fn kernel(self) -> &'static Kernel {
-        self.kernel
-    }
-
     /// Compiles the kernel (or reads it from the disk cache) and loads it on
     /// the current device: what a fire of it needs done first. If the packed
     /// tile spills to HIP scratch while a narrower `spread` tile loads
@@ -631,18 +609,7 @@ impl Synthesized {
         Ok(())
     }
 
-    /// Fires the kernel over `rows` rows, the stage window's live ones
-    /// (`ctx.stage()`) where one is armed: `ins[k]` is the region's
-    /// parameter `k` and `outs[k]` its result `k`, each a 16-byte aligned
-    /// plane of the dtype the kernel was made for (a scalar parameter's,
-    /// [`In::One`] or [`In::Each`], its element, any alignment), no result
-    /// over a parameter. Refused unless [`Synthesized::load`] loaded it on
-    /// this device.
-    pub fn fire(self, ctx: &Ctx, ins: &[Plane], outs: &[Plane], rows: u32) -> Result<(), Error> {
-        self.fire_parts(ctx, ins, outs, rows, 1)
-    }
-
-    /// [`Synthesized::fire`] over `rows` rows of planes each `parts` of the
+    /// Fires the kernel over `rows` rows of planes each `parts` of the
     /// kernel's rows wide (a row of heads, the kernel's row one head): a
     /// row's planes cut into `parts` rows of the kernel's, a scalar
     /// parameter's element (a position) read by every part of its row.

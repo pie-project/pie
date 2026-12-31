@@ -252,7 +252,7 @@ fn an_answer_goes_on_past_a_picture() {
             frame_id: FrameId(0),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                control: ControlPlan::Inline(StepControl::from_step(&step)),
                 step,
                 inbound_cells: Vec::new(),
             }],

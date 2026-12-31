@@ -126,13 +126,6 @@ impl Endpoint {
         self.slots.lock().expect("slots lock poisoned").clone()
     }
 
-    /// The cells lie in `slots` now, at `at`, where the runtime copied
-    /// them.
-    pub fn rebind(&self, at: u64, slots: Vec<u32>) {
-        *self.slots.lock().expect("slots lock poisoned") = slots;
-        self.rebase(at);
-    }
-
     /// The cells lie at `at` now: their slots' chunk moved.
     pub fn rebase(&self, at: u64) {
         self.cells.store(at, Ordering::Release);
@@ -195,18 +188,8 @@ impl Endpoint {
     }
 
     #[must_use]
-    pub fn words_host(&self) -> u64 {
-        self.words.host() as u64
-    }
-
-    #[must_use]
     pub fn mirror_device(&self) -> u64 {
         self.mirror.device()
-    }
-
-    #[must_use]
-    pub fn mirror_host(&self) -> u64 {
-        self.mirror.host() as u64
     }
 
     #[must_use]

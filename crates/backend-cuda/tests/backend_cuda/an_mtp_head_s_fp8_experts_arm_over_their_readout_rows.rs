@@ -7,7 +7,7 @@
 //! its rows over the window's: armed at any ceiling, the load sizes and
 //! fires every prompt width.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::common::{contract_of, fnv};
 use backend_cuda::Lane;
@@ -28,14 +28,6 @@ const SHAPES: [(u32, u32); 2] = [(4, 4096), (16, 2048)];
 const CONTEXT: u32 = 4096;
 /// The widest prompt fired.
 const WIDEST: u32 = 40;
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The trace's planes seeded by name, each stored as the plane it is: bf16
 /// and f32 values, block-FP8 codes as small e4m3 bytes beside small f32
@@ -118,27 +110,17 @@ fn loads(artifact: &Path, trace: &Trace, lanes: u32, ceiling: u32) -> Result<(),
         let prospect = backend_cuda::weights::prospect(&trace, &contract, &artifact, target)
             .map_err(|why| why.to_string())?;
         backend_cuda::Shell::load(backend_cuda::Boot {
-            voxels: None,
             patches: backend_cuda::tune::patches(&trace, lanes),
-            trace,
-            contract: &contract,
-            checkpoint: &artifact,
-            budget: Budget::new(lanes, ceiling),
-            page_size: 16,
-            context: CONTEXT,
-            slots: lanes,
             kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            context_declared: false,
-            ordinal: 0,
-            knobs: backend_cuda::Knobs::default(),
-            cache_dir: None,
-            runahead: engine::runahead::Runahead::F1,
             residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
-            world: backend_cuda::World::default(),
-            expert: backend_cuda::World::default(),
-            comm: core::ptr::null_mut(),
-            steps: engine::StepRules::runtime(),
+            ..crate::common::boot(
+                trace,
+                &contract,
+                &artifact,
+                Budget::new(lanes, ceiling),
+                CONTEXT,
+                lanes,
+            )
         })
         .map_err(|why| why.to_string())
         .and_then(|mut shell| {
@@ -185,20 +167,7 @@ fn an_mtp_head_s_fp8_experts_arm_over_their_readout_rows() {
             trace.params.iter().any(|param| param.dtype == Dtype::E4m3),
             "{row} holds block-FP8 experts"
         );
-        let dir = std::env::temp_dir().join(format!("pie-mtp-fp8-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-        let scratch = Scratch(dir);
-        let floats = scratch.0.join("floats.zt");
-        write_planes(&floats, &trace);
-        let artifact = scratch.0.join("serving.zt");
-        checkpoint::testkit::artifact::import(
-            &floats,
-            &contract_of(&floats, &trace),
-            &checkpoint::layout::Records::canonical(),
-            &artifact,
-        )
-        .unwrap_or_else(|why| panic!("{row} imports: {why}"));
-        drop(std::fs::remove_file(&floats));
+        let (_scratch, artifact, _) = crate::common::imported(&trace, write_planes);
         let refused: Vec<(u32, u32, String)> = SHAPES
             .iter()
             .filter_map(|&(lanes, ceiling)| {

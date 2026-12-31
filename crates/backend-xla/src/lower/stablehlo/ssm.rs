@@ -37,42 +37,6 @@ use crate::lower::stablehlo::tensor::{Landing, Operand, RaggedTensor, Stored};
 /// The GDN's q/k l2-norm epsilon, as the GPU kernels state it.
 const GDN_EPS: f64 = 1e-6;
 
-/// Whether a ragged GDN fire's chunks run as the fused Mosaic kernel
-/// (`chunk`): on, unless a test turns it off (`fused_chunks`).
-static FUSED_CHUNKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-/// Turns the fused chunk kernel on or off for this process (`None`: on),
-/// for tests that run both forms.
-pub fn fused_chunks(on: Option<bool>) {
-    let v = on.map_or(2, u8::from);
-    FUSED_CHUNKS.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn fused_chunks_on() -> bool {
-    match FUSED_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) {
-        2 => true,
-        v => v == 1,
-    }
-}
-
-/// Whether a GDN decode fire steps its lanes as the Mosaic kernel (`step`):
-/// on, unless a test turns it off (`step_kernel`).
-static STEP_KERNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-/// Turns the decode step kernel on or off for this process (`None`: on),
-/// for tests that run both forms.
-pub fn step_kernel(on: Option<bool>) {
-    let v = on.map_or(2, u8::from);
-    STEP_KERNEL.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn step_kernel_on() -> bool {
-    match STEP_KERNEL.load(std::sync::atomic::Ordering::Relaxed) {
-        2 => true,
-        v => v == 1,
-    }
-}
-
 // --------------------------------------------------------------------- conv
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1825,7 +1789,6 @@ fn delta(
                 && matches!(input, DeltaIn::Gdn { .. })
                 && input.rule()
                 && exact
-                && step_kernel_on()
                 && let Some(out) =
                     step::gdn_step(fq, &heads, lanes.slot, slab, per, tuning.ssm.step_mxu)?
             {
@@ -1965,7 +1928,7 @@ fn delta(
             };
             let fq = &mut *f;
             let l = lanes.count(fq);
-            let kernel = ragged && exact && t > chunk && fused_chunks_on();
+            let kernel = ragged && exact && t > chunk;
             let fused = if kernel {
                 chunk::gdn_chunks(
                     fq,

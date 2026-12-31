@@ -88,21 +88,6 @@ pub enum Killer<'a> {
     Minfree { levels: &'a str, zoneinfo: &'a str },
 }
 
-/// The room what the host has `available` leaves under `killer`, in pages
-/// of `page` bytes: the one rule every host that shares its memory sizes
-/// by.
-///
-/// # Errors
-///
-/// Names the reading the rule needed and could not take.
-pub fn room_of(
-    available: Available,
-    killer: Killer<'_>,
-    page: u64,
-) -> std::result::Result<Room, String> {
-    Ok(room_within(available, defended_by(killer, page)?))
-}
-
 /// The bytes `killer` defends past `MemAvailable`, in pages of `page`
 /// bytes. Its levels and the zones' reserve do not change while a process
 /// serves, so a reader takes this once.
@@ -353,14 +338,6 @@ mod tests {
 
     const PAGE: u64 = 4096;
 
-    /// An SM8850's, abridged.
-    const AVAILABLE: u64 = 3_692_416 * 1024;
-    const MEMINFO: Available = Available {
-        host: AVAILABLE,
-        cgroup: None,
-        binding: None,
-    };
-
     /// An SM8850's, abridged: only Normal manages pages; its reserve is
     /// 31150 pages.
     const ZONEINFO: &str = "Node 0, zone    DMA32\n  pages free     0\n        min      0\n\
@@ -373,8 +350,7 @@ mod tests {
 
     #[test]
     fn a_reading_the_rule_needs_is_refused_by_name() {
-        let err = room_of(
-            MEMINFO,
+        let err = defended_by(
             Killer::Minfree {
                 levels: "18432",
                 zoneinfo: ZONEINFO,
@@ -383,8 +359,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("pages:adj"), "{err}");
-        let err = room_of(
-            MEMINFO,
+        let err = defended_by(
             Killer::Minfree {
                 levels: "18432:0",
                 zoneinfo: "Node 0, zone Normal\n high 5\n",

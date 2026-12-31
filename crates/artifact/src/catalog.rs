@@ -148,16 +148,6 @@ pub(crate) fn shipped_as(path: &Path) -> Option<String> {
     (one && !overlaid).then(|| name.to_string())
 }
 
-/// The directory currently overlaid onto the shipped catalog, if any.
-#[must_use]
-pub fn overlay_path() -> Option<PathBuf> {
-    OVERLAID
-        .read()
-        .expect("the catalog overlay lock poisoned")
-        .as_ref()
-        .and_then(|o| o.dir.clone())
-}
-
 /// Serves the shipped packages with `files` over them, for a host with no
 /// models directory on disk (such as a browser tab): each is named by its
 /// relative `.poem` path. Refuses a package that does not load.

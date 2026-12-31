@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A weight no walk reads, taken from where it lies in the serving file, is
 //! checked against the file's digests at load: one changed byte refuses the
 //! load by the weight's name, a dense weight mapped and a table seated.
@@ -49,10 +47,9 @@ fn write(path: &Path) {
 
 #[test]
 fn a_damaged_weight_read_where_it_lies_is_refused() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-damaged-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let load = |damaged: Option<&str>| {

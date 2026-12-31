@@ -56,13 +56,6 @@ impl Shortfall {
             .or_insert(Short { bytes });
     }
 
-    /// Waiter `id` lacks `bytes` on the host, whatever it lacks on the
-    /// device.
-    pub(super) fn note_host(&mut self, id: u64, bytes: u64) {
-        let device = self.waiters.get(&id).map_or(0, |short| short.bytes[0]);
-        self.note(id, [device, bytes]);
-    }
-
     /// Nothing is short and nothing was said: there is nothing to tell.
     pub(super) fn quiet(&self) -> bool {
         self.waiters.is_empty() && self.said == [0, 0]

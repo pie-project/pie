@@ -4,18 +4,12 @@ use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::MlaPlan;
-use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
-};
+use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, kernel, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 pub mod prep;
 
 const BLOCK: u32 = 256;
-
-const fn rms(rows: u32) -> Launch {
-    Launch::per_row(rows, BLOCK).smem((BLOCK / 32) * 4)
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Layer {
@@ -93,97 +87,6 @@ fn rope_per_head(op: &'static str, q_pe: Tensor, heads: i32) -> Result<i32, Erro
         ));
     }
     Ok(width / heads)
-}
-
-fn split_kv_a_norm(
-    ctx: &Ctx,
-    op: &'static str,
-    kv_a: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, kv_a.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let kv_lora = count(op, "the latent width this cut states", kv_c.width)?;
-    let rope = stated(op, k_pe.width)?;
-    let src_row_stride = stated(op, kv_a.width)?;
-    if src_row_stride < kv_lora + rope {
-        return Err(refuse(
-            op,
-            format!(
-                "the {src_row_stride}-wide source row does not hold the {kv_lora}-wide \
-                 latent beside the {rope}-wide rope plane"
-            ),
-        ));
-    }
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            "attn/mla.hip",
-            &format!("::pie::attn::mla_latents<{t}, 256>"),
-        ))
-        .apply(rms(kv_a.rows)),
-        &[
-            kv_a.arg(),
-            weight.arg(),
-            kv_c.arg(),
-            k_pe.arg(),
-            kv_lora.arg(),
-            rope.arg(),
-            src_row_stride.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn latents(
-    ctx: &Ctx,
-    kv_a: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_lora_rank: u32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.mla_latents";
-    debug_assert_eq!(
-        kv_c.width, kv_lora_rank,
-        "the latent output is the stated rank wide"
-    );
-    split_kv_a_norm(ctx, OP, kv_a, weight, eps, kv_c, k_pe)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn latents_rope(
-    ctx: &Ctx,
-    kv_a: Tensor,
-    positions: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_lora_rank: u32,
-    rope_dim: u32,
-    theta: f32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.mla_latents_rope";
-    dtype_dispatch!(OP, kv_a.dtype, { Bf16 => () });
-    debug_assert_eq!(
-        kv_c.width, kv_lora_rank,
-        "the latent output is the stated rank wide"
-    );
-    split_kv_a_norm(ctx, OP, kv_a, weight, eps, kv_c, k_pe)?;
-    crate::kernels_cuda::elemwise::rope::partial_q(
-        ctx,
-        k_pe,
-        positions,
-        rope_dim,
-        rope_dim,
-        theta,
-        rope_dim / 2,
-    )
 }
 
 /// `y[t, h] = x[t, h] · W_h` for the f32 rows no product here multiplies

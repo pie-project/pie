@@ -31,9 +31,7 @@ mod root;
 pub(crate) use root::FLOAT_CONTRACT;
 
 pub use abi::{Arg, ArgValue};
-pub use ctx::{
-    Ctx, Fire, Launch, PLACED_ALIGN, Pad, SlabKey, Slabs, count_fires, fire_counts, fires,
-};
+pub use ctx::{Ctx, Fire, Launch, Pad, SlabKey, Slabs};
 pub(crate) use kernel::generated;
 pub use kernel::{Kernel, kernel, load_batch};
 pub use root::{Features, Root, Toolchain, specific_of};
@@ -90,6 +88,22 @@ pub(crate) fn refuse(op: &'static str, detail: impl Into<String>) -> Error {
         op,
         detail: detail.into(),
     }
+}
+
+/// Refuses `op` where `what` a program states is not as the kernel reads it.
+pub(crate) fn reads<T: PartialEq + std::fmt::Debug>(
+    op: &'static str,
+    what: &str,
+    stated: T,
+    want: T,
+) -> Result<(), Error> {
+    if stated == want {
+        return Ok(());
+    }
+    Err(refuse(
+        op,
+        format!("{what} is {stated:?}, and this kernel reads {want:?}"),
+    ))
 }
 
 pub(crate) fn nonzero(op: &'static str, axis: &'static str, v: u32) -> Result<u32, Error> {
@@ -196,17 +210,17 @@ mod tests {
     #[test]
     fn unplaced_fault_preserves_is_unplaced_flag() {
         let err = Fault::Unplaced {
-            name: "attn.mla.expand",
+            name: "a scratch slab",
             have: 0,
             need: 1 << 30,
         }
-        .at("attn.mla_expand");
+        .at("attn.prefill");
         assert!(err.is_unplaced());
         let dev = Fault::Device {
             call: "cudaLaunchKernel",
             code: 2,
         }
-        .at("attn.mla_expand");
+        .at("attn.prefill");
         assert!(!dev.is_unplaced());
     }
 }

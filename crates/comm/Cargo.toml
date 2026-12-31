@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Collective, P2P, host-collective, stage-scoped EP rendezvous, and MoE rebalance contracts and UDS+SHM/TCP transports for distributed Pie execution. Pure leaf crate with zero GPU SDK hard dependencies."
+description = "Collective, P2P, host-collective, and stage-scoped EP rendezvous contracts and UDS+SHM/TCP transports for distributed Pie execution. Pure leaf crate with zero GPU SDK hard dependencies."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 

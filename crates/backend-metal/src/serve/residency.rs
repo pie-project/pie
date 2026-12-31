@@ -127,13 +127,6 @@ impl Shell {
         Ok(self.arena.rung_reach(to).div_ceil(chunk) * chunk)
     }
 
-    /// The bytes the span backs from the range's end now: the rung's
-    /// carve, and nothing guest beside it.
-    #[must_use]
-    pub fn span_covered(&self) -> u64 {
-        self.pools.covered()
-    }
-
     /// See `Engine::guest_state`: what an instance of `program_id` at
     /// `extents` and its pair hold in `Instance` slots.
     pub fn guest_state(
@@ -149,15 +142,6 @@ impl Shell {
     /// first (tuning, the tests).
     pub fn raise_whole(&mut self) -> Result<()> {
         self.set_rung(0, u32::MAX)
-    }
-
-    /// See `Engine::release_span`: every frame drains first.
-    #[allow(unsafe_code)]
-    pub fn release_span(&mut self, segments: u32) -> Result<()> {
-        self.drain()?;
-        // SAFETY: drained just above, on the one thread that submits; the
-        // runtime holds no state chunk in what goes back.
-        unsafe { self.pools.release_span(segments) }
     }
 
     /// See `Engine::release_segments`: every frame drains first.
@@ -481,17 +465,6 @@ impl Shell {
     #[must_use]
     pub fn disk_chunk_bytes(&self) -> u64 {
         self.pools.disk_chunk_bytes()
-    }
-
-    /// Test builds (`test-slot-fill`): the runtime's given-back slots
-    /// poisoned before this engine's next verb ([`engine::chunk::PoisonQueue`]):
-    /// a slot is given back only once every fire that touched it retired
-    /// and every copy reading it landed, and its next owner writes nothing
-    /// before a verb of its own, so a host fill here races neither. The
-    /// ranges poisoned.
-    #[cfg(feature = "test-slot-fill")]
-    pub fn poison_given_back(&self, ranges: &[(u64, u64)]) -> usize {
-        self.pools.poison_ranges(ranges)
     }
 
     /// See `Engine::settle_copies`: every copy submitted since the last retires,

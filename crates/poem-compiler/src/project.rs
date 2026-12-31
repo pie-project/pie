@@ -155,14 +155,12 @@ impl MeshPlan {
     }
 }
 
-/// Layer range and weighted cost estimate for one pipeline stage.
+/// The layers one pipeline stage holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageSpec {
     pub pp_stage: u32,
     pub layer_start: u32,
     pub layer_end: u32,
-    pub estimated_weight_bytes: u64,
-    pub estimated_flops: u64,
 }
 
 /// Result of projecting one pipeline stage (shared across its `TP x EP` ranks).
@@ -171,10 +169,6 @@ pub struct RankProjection {
     pub trace: Trace,
     pub global: GlobalAnalysis,
     pub stage: StageSpec,
-    pub comm_tp: CommId,
-    pub comm_ep: CommId,
-    pub comm_pp_in: Option<CommId>,
-    pub comm_pp_out: Option<CommId>,
     /// Parameter names replicated across Stage `0` and Stage `P-1` (e.g. tied embeddings).
     pub replicated_tied_params: Vec<String>,
 }
@@ -573,35 +567,11 @@ fn layer_costs(
     (costs, head_weight_bytes, tail_weight_bytes)
 }
 
-/// Partitions `0..effective_decoder_layers` into `pp` contiguous stages minimizing
-/// maximum stage cost (memory + FLOPs + Stage 0 embed + Stage `P-1` tail overhead)
-/// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
-pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String> {
-    partition_stages_inner(trace, pp, None, None)
-}
-
-/// Partitions `0..effective_decoder_layers` into `pp` contiguous stages weighted by
-/// per-stage capacity ratios `weights` (e.g. `[64, 128, 128]` or `[1, 2, 2]`),
+/// Partitions `0..effective_decoder_layers` into `pp` contiguous stages, evenly or
+/// by per-stage capacity ratios `weights` (e.g. `[64, 128, 128]` or `[1, 2, 2]`),
 /// minimizing the maximum normalized stage pressure (`stage_cost / weights[s]`)
 /// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
-pub fn partition_stages_weighted(
-    trace: &Trace,
-    pp: u32,
-    weights: &[u64],
-) -> Result<Vec<StageSpec>, String> {
-    if weights.len() != pp as usize {
-        return Err(format!(
-            "pp_weights has {} entries, expected pp={pp}",
-            weights.len()
-        ));
-    }
-    if let Some((idx, &w)) = weights.iter().enumerate().find(|&(_, &w)| w == 0) {
-        return Err(format!("pp_weights[{idx}] must be > 0, got {w}"));
-    }
-    partition_stages_inner(trace, pp, Some(weights), None)
-}
-
-fn partition_stages_inner(
+fn partition_stages(
     trace: &Trace,
     pp: u32,
     weights: Option<&[u64]>,
@@ -614,19 +584,10 @@ fn partition_stages_inner(
     validate_recovered_blocks(pp, total_layers, expected_layers)?;
     let (costs, head_overhead, tail_overhead) = layer_costs(trace, &node_layers, total_layers);
     if pp == 1 {
-        let wb: u64 = costs
-            .iter()
-            .map(|c| c.0)
-            .sum::<u64>()
-            .saturating_add(head_overhead)
-            .saturating_add(tail_overhead);
-        let fl: u64 = costs.iter().map(|c| c.1).sum();
         return Ok(vec![StageSpec {
             pp_stage: 0,
             layer_start: 0,
             layer_end: total_layers,
-            estimated_weight_bytes: wb,
-            estimated_flops: fl,
         }]);
     }
     if total_layers < pp {
@@ -661,23 +622,17 @@ fn partition_stages_inner(
         ));
     }
 
-    let block_cost: Vec<(u64, u64)> = blocks
+    // Weighted scalar cost per block (memory + FLOPs).
+    let scalar: Vec<u64> = blocks
         .iter()
         .map(|&(s, e)| {
-            let mut wb = 0u64;
-            let mut fl = 0u64;
+            let (mut wb, mut fl) = (0u64, 0u64);
             for l in s..e {
                 wb = wb.saturating_add(costs[l as usize].0);
                 fl = fl.saturating_add(costs[l as usize].1);
             }
-            (wb, fl)
+            wb.saturating_add(fl).max(1)
         })
-        .collect();
-
-    // Combined weighted scalar cost per block (memory + FLOPs).
-    let scalar: Vec<u64> = block_cost
-        .iter()
-        .map(|&(wb, fl)| wb.saturating_add(fl).max(1))
         .collect();
 
     let nb = blocks.len();
@@ -738,14 +693,10 @@ fn partition_stages_inner(
     for (s, (b0, b1)) in stage_blocks.into_iter().enumerate() {
         let layer_start = blocks[b0].0;
         let layer_end = blocks[b1 - 1].1;
-        let wb: u64 = (b0..b1).map(|b| block_cost[b].0).sum();
-        let fl: u64 = (b0..b1).map(|b| block_cost[b].1).sum();
         out.push(StageSpec {
             pp_stage: s as u32,
             layer_start,
             layer_end,
-            estimated_weight_bytes: wb,
-            estimated_flops: fl,
         });
     }
     Ok(out)
@@ -785,9 +736,7 @@ pub fn project_all_stages(
 
     // 2. Compute or validate stage layer partitions on the canonical trace.
     let stages = match &mesh.stage_cuts {
-        StageCut::Balanced => {
-            partition_stages_inner(whole_trace, mesh.pp, None, mesh.expected_layers)?
-        }
+        StageCut::Balanced => partition_stages(whole_trace, mesh.pp, None, mesh.expected_layers)?,
         StageCut::Weighted(weights) => {
             if weights.len() != mesh.pp as usize {
                 return Err(format!(
@@ -799,7 +748,7 @@ pub fn project_all_stages(
             if let Some((idx, &w)) = weights.iter().enumerate().find(|&(_, &w)| w == 0) {
                 return Err(format!("pp_weights[{idx}] must be > 0, got {w}"));
             }
-            partition_stages_inner(whole_trace, mesh.pp, Some(weights), mesh.expected_layers)?
+            partition_stages(whole_trace, mesh.pp, Some(weights), mesh.expected_layers)?
         }
         StageCut::Explicit(cuts) => {
             if cuts.len() != mesh.pp as usize {
@@ -811,7 +760,6 @@ pub fn project_all_stages(
             }
             let (node_layers, total_layers) = effective_node_layers(whole_trace);
             validate_recovered_blocks(mesh.pp, total_layers, mesh.expected_layers)?;
-            let (costs, _, _) = layer_costs(whole_trace, &node_layers, total_layers);
             let forbidden = find_cut_forbidden_intervals_with_layers(whole_trace, &node_layers);
             let mut prev = 0u32;
             let mut specs = Vec::with_capacity(cuts.len());
@@ -831,20 +779,10 @@ pub fn project_all_stages(
                         "explicit cut at layer {lo} splits cache-sharing interval {forbidden:?}"
                     ));
                 }
-                let wb: u64 = (lo..hi)
-                    .filter_map(|l| costs.get(l as usize))
-                    .map(|c| c.0)
-                    .sum();
-                let fl: u64 = (lo..hi)
-                    .filter_map(|l| costs.get(l as usize))
-                    .map(|c| c.1)
-                    .sum();
                 specs.push(StageSpec {
                     pp_stage: idx as u32,
                     layer_start: lo,
                     layer_end: hi,
-                    estimated_weight_bytes: wb,
-                    estimated_flops: fl,
                 });
                 prev = hi;
             }
@@ -883,10 +821,6 @@ pub fn project_all_stages(
             trace: lowered,
             global,
             stage: stages[0].clone(),
-            comm_tp: COMM_TP,
-            comm_ep: COMM_EP,
-            comm_pp_in: None,
-            comm_pp_out: None,
             replicated_tied_params: Vec::new(),
         }]);
     }
@@ -1012,10 +946,6 @@ pub fn project_all_stages(
             trace: stage_trace,
             global: global.clone(),
             stage: stage_spec.clone(),
-            comm_tp: COMM_TP,
-            comm_ep: COMM_EP,
-            comm_pp_in: (s > 0).then(|| pp_edge_comm(s - 1)),
-            comm_pp_out: (s + 1 < mesh.pp).then(|| pp_edge_comm(s)),
             replicated_tied_params: if s == 0 || s == tail_stage {
                 replicated_tied_params.clone()
             } else {
@@ -1616,32 +1546,6 @@ mod tests {
     use super::*;
     use poem_ir::{Platform, Split};
 
-    #[test]
-    fn shared_tail_cut_forbidden_keeps_shared_cache_together() {
-        // Real Gemma 4 E4B model has shared_tail (layers 24..42 borrow earlier KV caches).
-        let dep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
-            .expect("gemma4(size=e4b)-bf16-kv-bf16 in catalog");
-        let trace = dep
-            .recorded(Platform::Cuda)
-            .expect("trace gemma4(size=e4b)");
-
-        let forbidden = find_cut_forbidden_intervals(&trace);
-        assert!(
-            !forbidden.is_empty(),
-            "gemma4(size=e4b) must detect shared_tail cut-forbidden intervals"
-        );
-
-        let stages = partition_stages(&trace, 2).expect("partition gemma4(size=e4b) into 2 stages");
-        assert_eq!(stages.len(), 2);
-        let cut_layer = stages[1].layer_start;
-        for &(lo, hi) in &forbidden {
-            assert!(
-                !(lo < cut_layer && cut_layer <= hi),
-                "cut at layer {cut_layer} violated forbidden interval ({lo}, {hi})"
-            );
-        }
-    }
-
     /// A stage reads each weight in the layout its contract, which is the
     /// whole program's lowering, stores it in.
     #[test]
@@ -1714,8 +1618,8 @@ mod tests {
         let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
             .expect("qwen3(size=0p6b) in catalog");
         let qtrace = qdep.recorded(Platform::Cuda).unwrap();
-        let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
-        let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
+        let w_small = partition_stages(&qtrace, 3, Some(&[1, 2, 2]), None).expect("1:2:2 split");
+        let w_gb = partition_stages(&qtrace, 3, Some(&[64, 128, 128]), None).expect("64:128:128");
         assert_eq!(w_small, w_gb, "weighted partition must be scale-invariant");
         let l0 = w_small[0].layer_end - w_small[0].layer_start;
         let l1 = w_small[1].layer_end - w_small[1].layer_start;
@@ -1725,22 +1629,28 @@ mod tests {
             l0 < l1 && l0 < l2,
             "Stage 0 (weight 1) must hold fewer layers than Stages 1/2 (weight 2): {l0}/{l1}/{l2}"
         );
-        assert!(partition_stages_weighted(&qtrace, 3, &[1, 0, 2]).is_err());
-        assert!(partition_stages_weighted(&qtrace, 3, &[1, 2]).is_err());
+        for bad in [vec![1, 0, 2], vec![1, 2]] {
+            let mesh = MeshPlan::new(3, 1, 1).with_stage_cuts(StageCut::Weighted(bad));
+            assert!(project_all_stages(&qtrace, &mesh).is_err());
+        }
 
-        // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
+        // Gemma 4 E4B's shared_tail (layers 24..42) borrows earlier KV caches: no cut,
+        // even or weighted, falls inside an interval that shares one.
         let gdep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
             .expect("gemma4(size=e4b) in catalog");
         let gtrace = gdep.recorded(Platform::Cuda).unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
-        let gstages =
-            partition_stages_weighted(&gtrace, 2, &[64, 256]).expect("gemma4 64:256 split");
-        let cut = gstages[1].layer_start;
-        for &(lo, hi) in &forbidden {
-            assert!(
-                !(lo < cut && cut <= hi),
-                "weighted cut at {cut} violated forbidden interval ({lo}, {hi})"
-            );
+        assert!(!forbidden.is_empty());
+        for weights in [None, Some(&[64, 256][..])] {
+            let stages = partition_stages(&gtrace, 2, weights, None).expect("gemma4 splits");
+            assert_eq!(stages.len(), 2);
+            let cut = stages[1].layer_start;
+            for &(lo, hi) in &forbidden {
+                assert!(
+                    !(lo < cut && cut <= hi),
+                    "cut at {cut} by {weights:?} violated forbidden interval ({lo}, {hi})"
+                );
+            }
         }
     }
 

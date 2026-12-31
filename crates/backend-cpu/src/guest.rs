@@ -200,16 +200,15 @@ impl GuestPlane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
-    pub(crate) fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    pub(crate) fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         self.instances.remove(&id).ok_or(Error::Closed {
             what: "instance",
             id: id.0,
         })?;
-        Ok(0)
+        Ok(())
     }
 
     pub(crate) fn publish(

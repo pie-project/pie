@@ -1,4 +1,3 @@
-#![cfg(target_vendor = "apple")]
 //! What moves a plane's voxels without weights answers a host reference over
 //! two clips of a fire: a bilinear resize, a block's largest value, and
 //! windows (padded, whole and one across an axis) with their bounds and
@@ -42,10 +41,10 @@ fn voxels(clips: &[[usize; 3]]) -> Vec<(usize, usize, [usize; 3])> {
 
 #[test]
 fn a_resampled_plane_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let upload = |bytes: &[u8]| {

@@ -302,7 +302,6 @@ impl Config {
         self.runtime.validate(Self::max_frames(self.engine.kind))?;
         self.sandbox.validate()?;
         self.cluster.validate()?;
-        self.offload.validate()?;
         Ok(())
     }
 
@@ -342,67 +341,24 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OffloadConfig {
-    /// Shortest uncached suffix worth a helper's prefill. Unset, this
-    /// worker's passes stay home whatever helpers the cluster names
-    /// (`placement/helpers`).
+    /// Shortest uncached suffix worth a helper's prefill, its pages carried
+    /// by the cluster's `pie-pool`: while the cluster has none, every pass
+    /// runs at home, said once in the log. Unset, this worker's passes stay
+    /// home whatever helpers the cluster names (`placement/helpers`).
     #[serde(default)]
     pub prefill_min_suffix_tokens: Option<usize>,
-    /// How KV pages cross between workers — see [`OffloadTransfer`].
-    #[serde(default)]
-    pub transfer: OffloadTransfer,
     /// Where this worker serves other workers' passes (`host:port`); omit to
     /// serve none. The cluster reads it as the worker's `pie/prefill-listen`:
     /// the default cluster policy names every such worker a helper. Which
-    /// workers prefill this one's passes, and which pools keep its runs, are
-    /// the cluster policy's (`placement/helpers`, `replication/workers`).
+    /// workers prefill this one's passes is the cluster policy's
+    /// (`placement/helpers`).
     #[serde(default)]
     pub listen: Option<String>,
 }
 
-impl Default for OffloadConfig {
-    fn default() -> Self {
-        Self {
-            prefill_min_suffix_tokens: None,
-            transfer: OffloadTransfer::Auto,
-            listen: None,
-        }
-    }
-}
-
-impl OffloadConfig {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            cfg!(feature = "nixl") || self.transfer != OffloadTransfer::Nixl,
-            "[offload] transfer = \"nixl\" needs a build with the `nixl` feature; \"auto\" \
-             takes the bulk link"
-        );
-        Ok(())
-    }
-}
-
-/// How KV pages cross between workers.
-///
-/// `Nixl` reads a peer's kv in place, device to device, where both workers
-/// export kv of one layout; a build without the `nixl` feature (built
-/// against `NIXL_PREFIX`) refuses it. Otherwise the pages' bytes ride the
-/// bulk link, a peer's prefill streamed back a layer at a time as it is
-/// computed. `Auto` takes the bulk link: the stream overlaps the transfer
-/// with the prefill, a read in place starts only once it is done, and only
-/// the operator knows whether NIXL reaches the peer's device memory directly
-/// (RDMA, NVLink) or copies it through host memory over TCP.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OffloadTransfer {
-    Inline,
-    Nixl,
-    #[default]
-    Auto,
-}
-
-/// Cluster topology this worker joins (`pie-controller` + role + gateways).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
@@ -602,14 +558,13 @@ pub struct SandboxConfig {
     /// `allow_fs` is set.
     #[serde(default = "default_scratch_dir")]
     pub scratch_dir: PathBuf,
-    /// Allow outbound network from inferlets at all. `false` is the tight
-    /// setting -- it is the only one that also stops `wasi:http`.
+    /// Allow outbound network from inferlets at all.
     #[serde(default = "default_true")]
     pub allow_network: bool,
-    /// Hosts an inferlet may reach, `["*"]` for any.
-    ///
-    /// Filters `wasi:sockets` only; `wasi:http` bypasses it, so use
-    /// `allow_network = false` instead when that matters.
+    /// The addresses an inferlet's requests may reach (`10.0.0.0/8`,
+    /// `127.0.0.1:8080`, `[::1]:80-90`), `["*"]` for any. No names: a
+    /// request's host is resolved, and refused unless every address it has is
+    /// among these.
     #[serde(default = "default_network_allowed_hosts")]
     pub network_allowed_hosts: Vec<String>,
     /// Instances the wasmtime pooling allocator may hold. A ceiling on
@@ -1128,7 +1083,17 @@ pub struct MemoryConfig {
     /// be read is refused by name. The floor is what the load promised: one
     /// lane at the full `max_context`, the reserved chunks, the activation
     /// span and the dense weights, so a long `max_context` raises the floor
-    /// and with it lowers how far yield can press. Once pressure goes, the
+    /// and with it lowers how far yield can press: at the default context
+    /// (the model's own, where the device holds one sequence of it) the floor
+    /// may be most of the budget, and yield then does little. State a
+    /// `max_context` no longer than the requests need for it to give back
+    /// more. Nothing else that moves
+    /// the budget (the room the host has, a policy's budget) goes below it
+    /// either, for there no request is served; where the device refuses the
+    /// pool even that, a request that finds no room is refused by name until
+    /// the memory is let go.
+    /// The pressure is read each second while nothing runs too, so an idle
+    /// server gives back what it holds unused. Once pressure goes, the
     /// pool grows back only on demand, up to the target: nothing is
     /// allocated for nobody. At `1` the pool trims under moderate pressure
     /// too, by design; `0` never trims. Omitted, it is `0`: the pool holds
@@ -1179,7 +1144,6 @@ impl MemoryConfig {
             // Absent: the engine's derived tier; a stated 0: none.
             disk_kv_budget: self.budget_disk.map(|b| b.as_bytes()),
             disk_kv_dir: self.disk_path.clone(),
-            kv_export: false,
             host_programs: None,
             weights_held: true,
             weights_stay: self.stream_weights == Some(false),

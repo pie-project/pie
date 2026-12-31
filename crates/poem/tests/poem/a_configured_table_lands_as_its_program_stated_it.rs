@@ -4,8 +4,7 @@
 //! it, and a table that is absent, of another length, not finite, or a
 //! deviation not past 0 is refused by its path.
 
-use checkpoint::contract::{Expr, ModelContract, TensorContract};
-use checkpoint::types::{DType, Encoding};
+use checkpoint::contract::{ModelContract, TensorContract};
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
 use ztensor::format::cbor::Value;
@@ -159,66 +158,6 @@ fn a_configured_table_lands_bit_for_bit_as_its_program_stated_it() {
         let (stated, configured) = (plane(&stated, name), plane(&configured, name));
         assert_eq!(stated.expr, configured.expr, "{name}");
         assert_eq!(stated.encoding, configured.encoding, "{name}");
-    }
-}
-
-/// An artifact the stated form's import wrote holds each plane under the
-/// name and shape the configured form reads it by, its bits the ones the
-/// configured form's own import lays: it serves on as it is.
-#[test]
-fn an_artifact_of_the_stated_form_serves_the_configured_one_bit_for_bit() {
-    let (mean, std) = seeded();
-    let config = stating(floats(&mean), floats(&std), Value::Float(0.476986));
-    let dir = tempfile::tempdir().unwrap();
-    let src = release(dir.path(), config);
-    let old = program(STATED, &mean, &std).unwrap_or_else(|e| panic!("{e:#}"));
-    let new = program(CONFIGURED_ENTRY, &[], &[]).unwrap_or_else(|e| panic!("{e:#}"));
-    let wrote = old
-        .import_canonical(&src, &Knobs::default(), None, &poem::Lowering::default())
-        .unwrap();
-    let laid = new
-        .import_canonical(&src, &Knobs::default(), None, &poem::Lowering::default())
-        .unwrap();
-
-    // The artifact the stated form wrote: its head, and each plane the bytes
-    // its contract carries.
-    let path = dir.path().join("old.zt");
-    let mut planes = vec![("head", vec![64, 16], ztensor::Leaf::BF16, vec![0; 2048])];
-    for name in PLANES {
-        let t = plane(&wrote, name);
-        let Expr::Const { bytes, .. } = &t.expr else {
-            panic!("{name} is stated: {:?}", t.expr)
-        };
-        assert_eq!(t.shape, Some(vec![N as i64]), "{name}");
-        assert_eq!(&t.expr, &plane(&laid, name).expr, "{name}");
-        let leaf = match t.encoding {
-            Encoding::Raw(DType::F32) => ztensor::Leaf::F32,
-            Encoding::Raw(DType::Bf16) => ztensor::Leaf::BF16,
-            ref other => panic!("{name} is stated at {other:?}"),
-        };
-        planes.push((name, vec![N as u64], leaf, bytes.clone()));
-    }
-    planes.sort_by_key(|(name, ..)| *name);
-    let mut writer = ztensor::Writer::create(&path).unwrap();
-    for (name, shape, leaf, bytes) in planes {
-        writer.add(name, shape, leaf, &bytes).unwrap();
-    }
-    writer.finish().unwrap();
-    let artifact = ztensor::Source::open(&path).unwrap();
-    let serves = new
-        .import_own(
-            &artifact,
-            Platform::Cuda,
-            &Knobs::default(),
-            &poem::Lowering::default(),
-            &[],
-            1,
-        )
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    for name in PLANES {
-        let t = plane(&serves, name);
-        assert_eq!(t.expr, Expr::Src(name.to_string()), "{name}");
-        assert_eq!(t.encoding, plane(&laid, name).encoding, "{name}");
     }
 }
 

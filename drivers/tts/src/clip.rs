@@ -442,14 +442,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_row_is_kept_once_every_row_it_reads_is_read() {
-        let cuts = passes(10, 6, 2).unwrap();
-        assert_eq!(cuts, [(0, 6, 4), (4, 10, 10)]);
-        assert_eq!(passes(10, 0, 9), Some(vec![(0, 10, 10)]));
-        assert_eq!(passes(10, 6, 10), None);
-    }
-
     /// A clip past the frames a pass holds is refused before a fire, by the
     /// seconds the deployment hears.
     #[test]

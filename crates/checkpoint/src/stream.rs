@@ -1,12 +1,12 @@
-//! Remote `.zt` `TensorRecipe` slice streaming from Head to cold remote shards
-//! into `<cache_dir>/blobs/<xxh3>.zt` (Rev 7 §2.3).
+//! Remote `.zt` weight slice streaming from Head to cold remote shards
+//! into `<cache_dir>/shards/<xxh3>.zt` (Rev 7 §2.3).
 //!
 //! - When a shard already has the canonical `.zt` locally, it reads via zero-copy
 //!   local `mmap` (`0` extra disk bytes, `0` network bytes).
 //! - When a remote shard does not have the canonical `.zt` locally, Head opens a
 //!   [`SliceStreamServer`] over its canonical `.zt` and streams only that rank's
-//!   projected `TensorRecipe` slices (with per-tensor `xxh3` integrity checks) into
-//!   the remote shard's LRU-bounded [`BlobCache`] (`<cache_dir>/blobs/`).
+//!   projected weight slices (with per-tensor `xxh3` integrity checks) into
+//!   the remote shard's LRU-bounded [`BlobCache`] (`<cache_dir>/shards/`).
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -75,7 +75,7 @@ const STATUS_ERR: u8 = 0;
 const STATUS_CACHE_HIT: u8 = 1;
 const STATUS_STREAM: u8 = 2;
 
-/// Default LRU cap for remote streamed weight blobs (`<cache_dir>/blobs/`).
+/// Default LRU cap for remote streamed weight blobs (`<cache_dir>/shards/`).
 pub const DEFAULT_BLOB_CACHE_BYTES: u64 = 32 << 30;
 
 /// Serialized TP cut specification for one checkpoint parameter.
@@ -558,7 +558,7 @@ fn handle_client(stream: &mut TcpStream, zt_path: &Path, auth_token: Option<&str
     let _ = stream.flush();
 }
 
-/// Head-side TCP server streaming rank-specific `TensorRecipe` slices directly
+/// Head-side TCP server streaming rank-specific weight slices directly
 /// from a canonical `.zt` file with zero extra disk writes on Head.
 pub struct SliceStreamServer {
     addr: SocketAddr,
@@ -677,9 +677,9 @@ fn request_index_key(req: &RankSliceRequest) -> String {
     format!("idx-{:016x}.key", h.digest())
 }
 
-/// Fetches a remote rank's projected `TensorRecipe` slices from `head_addr`,
+/// Fetches a remote rank's projected weight slices from `head_addr`,
 /// verifies every tensor's `xxh3` checksum, and materializes the minimal rank `.zt`
-/// into `cache_dir` (`<cache_dir>/blobs/<xxh3>.zt`) under LRU cap `max_cache_bytes`.
+/// into `cache_dir` (`<cache_dir>/shards/<xxh3>.zt`) under LRU cap `max_cache_bytes`.
 pub fn fetch_rank_slices_to_cache(
     head_addr: &str,
     req: &RankSliceRequest,
@@ -693,8 +693,16 @@ pub fn fetch_rank_slices_to_cache(
         && let Ok(cached_key) = fs::read_to_string(&idx_path)
     {
         let trimmed = cached_key.trim().to_string();
-        if !trimmed.is_empty() && cache_dir.join(&trimmed).is_file() {
-            wire_req.have_key = Some(trimmed);
+        let kept = cache_dir.join(&trimmed);
+        if !trimmed.is_empty() && kept.is_file() {
+            // One a power cut left short, or zeroed in part, is fetched anew.
+            match crate::file::zt::verify(&kept) {
+                Ok(_) => wire_req.have_key = Some(trimmed),
+                Err(why) => {
+                    tracing::warn!(path = %kept.display(), %why, "a kept shard is not whole: fetching it again");
+                    fs::remove_file(&kept).map_err(|e| io_err("remove a broken shard", e))?;
+                }
+            }
         }
     }
 
@@ -1130,5 +1138,50 @@ mod tests {
                 .as_ref(),
             &bytes(8, 10.0)
         );
+    }
+
+    /// What a power cut leaves of a kept shard, cut short or its end zeroed,
+    /// is no shard to load: it is fetched again, and the whole one kept.
+    #[test]
+    fn a_kept_shard_that_is_not_whole_is_fetched_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zt_path = tmp.path().join("canonical.zt");
+        let mut writer = ztensor::Writer::create(&zt_path).unwrap();
+        writer
+            .add("w", vec![1 << 15], ztensor::Leaf::U8, &[7; 1 << 15])
+            .unwrap();
+        writer.finish().unwrap();
+        let srv =
+            SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
+        let req = RankSliceRequest {
+            model_tag: "cut".into(),
+            tp_rank: 0,
+            tp_world: 1,
+            params: vec![ParamSliceRequest {
+                name: "w".into(),
+                block_group: 1,
+                cut: None,
+            }],
+            have_key: None,
+            auth_token: None,
+        };
+        let shards = tmp.path().join("shards");
+        let fetch =
+            || fetch_rank_slices_to_cache(&srv.addr().to_string(), &req, &shards, 1 << 20).unwrap();
+        let path = fetch().path;
+        let whole = fs::read(&path).unwrap();
+        let short = whole[..whole.len() / 2].to_vec();
+        let mut zeroed = whole.clone();
+        zeroed[whole.len() / 2..].fill(0);
+        for (what, left) in [("short", short), ("zeroed", zeroed)] {
+            fs::write(&path, left).unwrap();
+            let again = fetch();
+            assert!(
+                fs::read(&again.path).unwrap() == whole && !again.cache_hit,
+                "{what}: kept, and a load answers {:?}",
+                crate::file::zt::verify(&again.path)
+            );
+            assert!(fetch().cache_hit, "{what}: the whole one is kept");
+        }
     }
 }

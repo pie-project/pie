@@ -81,7 +81,7 @@ pub fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> Frame
         }],
         ..Step::default()
     };
-    let ctrl = StepControl::from_step(&step, 16);
+    let ctrl = StepControl::from_step(&step);
     FramePacket {
         frame_id: FrameId(frame_id),
         wave_slot: WaveSlot(0),

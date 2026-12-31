@@ -71,13 +71,6 @@ __device__ __forceinline__ void plan_impl(
     }
 }
 
-__global__ void plan(const int* __restrict__ positions, const int* __restrict__ ends,
-                            int readouts, int steps, int* __restrict__ lists,
-                            int* __restrict__ counts, int* __restrict__ depth,
-                            unsigned long long* __restrict__ keys) {
-    plan_impl(positions, ends, readouts, steps, lists, counts, depth, keys);
-}
-
 template <typename T>
 using Elem = ::pie::Elem<T>;
 
@@ -149,14 +142,6 @@ __device__ __forceinline__ void gather_impl(
     const int tok = depth[r] == 0 ? tokens[r] : pick_of(keys[r - 1]);
     reinterpret_cast<uint4*>(gathered + static_cast<long long>(i) * kRank)[lane] =
         __ldg(reinterpret_cast<const uint4*>(embed + static_cast<long long>(tok) * kRank) + lane);
-}
-
-__global__ void gather(const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ embed,
-                              const int* __restrict__ lists, const int* __restrict__ counts,
-                              const int* __restrict__ depth,
-                              const unsigned long long* __restrict__ keys,
-                              __nv_bfloat16* __restrict__ gathered, int readouts, int s) {
-    gather_impl(tokens, embed, lists, counts, depth, keys, gathered, readouts, s);
 }
 
 // A shared row of the head's tile or a chunk's embeddings, padded 16 bytes
@@ -315,17 +300,6 @@ __device__ __forceinline__ void step_impl(
     }
 }
 
-template <typename T>
-__global__ void __launch_bounds__(kThreads, 2) step(
-    const T* __restrict__ logits,
-    const __nv_bfloat16* __restrict__ gathered, const __nv_bfloat16* __restrict__ head,
-    T* __restrict__ biased, const int* __restrict__ lists, const int* __restrict__ counts,
-    const int* __restrict__ depth,
-    unsigned long long* __restrict__ keys, int readouts, int vocab, int s) {
-    extern __shared__ __align__(128) unsigned char smem[];
-    step_impl<T>(logits, gathered, head, biased, lists, counts, depth, keys, readouts, vocab, s, smem);
-}
-
 // `step` over an f32 embedding table and head, which no mma reads: a block a
 // (run of 256 vocab rows, readout), every readout its own; those at another
 // depth leave at once.
@@ -370,11 +344,6 @@ __device__ __forceinline__ void picks_impl(
     const unsigned long long* __restrict__ keys, int* __restrict__ out_picks, int readouts) {
     const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (r < readouts) out_picks[r] = pick_of(keys[r]);
-}
-
-__global__ void picks(const unsigned long long* __restrict__ keys, int* __restrict__ picks,
-                             int readouts) {
-    picks_impl(keys, picks, readouts);
 }
 
 struct MarkovScratch {

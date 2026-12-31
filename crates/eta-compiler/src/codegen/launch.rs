@@ -12,8 +12,8 @@ use crate::codegen::op_view::OpView;
 
 pub use eta_ir::artifact::{
     LaunchChannel, LaunchChannelRule, LaunchOp, LaunchPackage, LaunchPlanValue, LaunchPort,
-    LaunchPut, LaunchRegion, LaunchStage, LaunchStagePlan, LaunchValue, NO_BF16, REDUCE_CHUNK,
-    StageNeeds, ValueOrigin, generated_temporary_bytes, reduction_chunks, reduction_floats,
+    LaunchPut, LaunchRegion, LaunchStage, LaunchStagePlan, LaunchValue, REDUCE_CHUNK, StageNeeds,
+    ValueOrigin, generated_temporary_bytes, reduction_chunks, reduction_floats,
 };
 
 pub fn build(bound: &BoundTrace, stages: &[CompiledStage]) -> LaunchPackage {
@@ -263,7 +263,6 @@ fn lower_plan(stage: &CompiledStage) -> LaunchStagePlan {
             .collect(),
         channel_bindings: normalized.channel_bindings.clone(),
         names: normalized.names.clone(),
-        singleton: lower_partition(stage, &stage.singleton),
         fused: lower_partition(stage, &stage.fused),
         used_extents: grouped.used_extents,
         channel_rules: grouped.channel_rules,

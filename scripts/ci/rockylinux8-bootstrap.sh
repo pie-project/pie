@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The manylinux_2_28 build host: a `rockylinux:8`-based container (glibc
-# 2.28) with gcc-toolset-12, cmake/ninja, gh and a Rust toolchain. Every
-# Linux binary pie publishes is built here so it runs on RHEL 8 / Ubuntu
-# 20.04 / Debian 11 and newer. Sourced by the workflows; appends to
+# 2.28) with gcc-toolset-12, cmake/ninja, gh and a Rust toolchain. The
+# Linux CUDA archives are built here so they run on RHEL 8 / Ubuntu 20.04 /
+# Debian 11 and newer. Sourced by the workflows; appends to
 # GITHUB_ENV and GITHUB_PATH.
 set -euxo pipefail
 

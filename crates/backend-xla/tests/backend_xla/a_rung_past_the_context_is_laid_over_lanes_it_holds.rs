@@ -3,9 +3,7 @@
 //! lanes the context holds, and every fire those rungs serve runs a program
 //! the load laid. Over a dry device: fires are staged and lowered, none is run.
 
-use std::path::Path;
-
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell, Xla};
+use backend_xla::{DeviceBoot, Lane, Seated, Shell, Xla};
 use engine::Engine;
 use engine::fire::{Mask, Masking};
 use poem::{Dtype, Platform, Request};
@@ -27,29 +25,17 @@ fn served(name: &str, context: u32) -> (Shell, engine::Budgets) {
     let paging = backend_xla::store::kv::Paging::of(asked.page_size, context, slots, pages)
         .expect("the paging lays out");
     let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        groups: Vec::new(),
-        factors: Default::default(),
-    };
-    let shell = Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(asked.max_lanes, asked.max_tokens),
-            patches: None,
-            page_size: asked.page_size,
-            context: asked.max_context,
-            slots,
-            kv_budget: Some(kv_budget),
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&engine::StepRules::runtime()),
-        },
+    let shell = crate::common::dry(
+        trace,
+        poem_compiler::Budget::new(asked.max_lanes, asked.max_tokens),
         None,
-        false,
+        |boot| {
+            boot.page_size = asked.page_size;
+            boot.context = asked.max_context;
+            boot.slots = slots;
+            boot.kv_budget = Some(kv_budget);
+            boot.steps = Some(crate::common::rules());
+        },
     )
     .unwrap_or_else(|why| panic!("{name} loads at a context of {context}: {why}"));
     (shell, asked)

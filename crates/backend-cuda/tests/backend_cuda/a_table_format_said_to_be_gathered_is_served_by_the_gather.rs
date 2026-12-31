@@ -7,11 +7,10 @@
 //! reads leave it, each of the latter lands widened and serves, a 2-bit
 //! affine table's rows its codes times their scales past their zero points.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 use backend_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Platform, Weight, ops};
 use poem_compiler::Budget;
 
 const VOCAB: u32 = 256;
@@ -19,31 +18,16 @@ const HIDDEN: u64 = 256;
 const PAGE: u32 = 16;
 const TOKENS: u32 = 1;
 
-/// Each serve's own scratch directory, whichever test thread serves.
-static SERVED: AtomicUsize = AtomicUsize::new(0);
-
 struct Micro {
     embed: Weight,
     head: Weight,
 }
 
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Micro {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let logits = ops::linear::lm_head(&x, &self.head);
         poem::output("logits", &logits, None);
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -133,15 +117,9 @@ fn serve(
         embed: Weight::sym("embed", [u64::from(VOCAB), HIDDEN], declared),
         head: Weight::sym("lm_head", [u64::from(VOCAB), HIDDEN], Dtype::Bf16),
     };
-    let trace = trace_hybrid("table-sweep", &micro, Platform::Cuda);
-    let dir = std::env::temp_dir().join(format!(
-        "pie-table-sweep-{table:?}-{declared:?}-{}-{}",
-        std::process::id(),
-        SERVED.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let _scratch = Scratch(dir.clone());
+    let trace = crate::common::recorded("table-sweep", |inputs| micro.forward(inputs));
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let container = dir.join("micro.zt");
     write(&container, table, planes).map_err(|e| format!("fixture: {e}"))?;
     let source = ztensor::Source::open(&container).map_err(|e| e.to_string())?;
@@ -150,19 +128,6 @@ fn serve(
     drop(source);
     let ceiling = TOKENS.next_multiple_of(PAGE);
     let mut shell = Shell::load(Boot {
-        trace: trace.clone(),
-        contract: &contract,
-        checkpoint: &container,
-        budget: Budget::new(1, ceiling),
-        patches: None,
-        voxels: None,
-        page_size: PAGE,
-        context: ceiling,
-        slots: 1,
-        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
-        allowance: engine::Allowance::WHOLE,
-        context_declared: false,
-        ordinal: 0,
         knobs: Knobs {
             pin: Some((Graphs::Off, None)),
             diagnostics: Diagnostics {
@@ -171,13 +136,14 @@ fn serve(
             },
             ..Knobs::default()
         },
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
-        residency: backend_cuda::experts::Plan::default(),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            &container,
+            Budget::new(1, ceiling),
+            ceiling,
+            1,
+        )
     })
     .map_err(|e| format!("load: {e}"))?;
     shell.open(0).map_err(|e| e.to_string())?;

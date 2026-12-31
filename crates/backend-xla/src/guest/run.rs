@@ -124,7 +124,7 @@ pub struct Stages {
     /// dtype. A registration's outputs are checked against these, and each
     /// stage compiled for them.
     pub planes: Vec<(String, u32, u32, u32, bool, Dtype, bool)>,
-    /// Stages a fire compiled (`Stages::get` past `compile_all`): a defect.
+    /// Stages a fire compiled (`Stages::get` past a registration's): a defect.
     pub fire_compiles: u64,
 }
 
@@ -479,7 +479,7 @@ fn stage(
 
 impl Stages {
     /// Stage `at` of `package` for `batch`, as registration compiled it
-    /// (`Stages::compile_all`). A shape registration did not reach
+    /// (`Stages::wanted`). A shape registration did not reach
     /// compiles here, inside the fire, counted (`fire_compiles`) and, where
     /// the load sealed its ladder, a miss (WARM_STRICT refuses it).
     pub fn get(
@@ -510,22 +510,6 @@ impl Stages {
         self.map.insert(slot, Arc::clone(&staged));
         self.yield_room(key, available_memory());
         Ok(staged)
-    }
-
-    /// Compiles every stage of `package` for every shape a pass can take
-    /// (`Stages::wanted`), in place: a registration whole, on the calling
-    /// thread. The first refusal refuses the program.
-    pub fn compile_all(
-        &mut self,
-        device: &Device,
-        package: &LaunchPackage,
-        key: [u8; 32],
-        carried: &[u32],
-    ) -> Result<(), String> {
-        let wanted = self.wanted(package, key, carried)?;
-        let staged = compile_wanted(device, package, &wanted, self.pool_rows)?;
-        self.install(key, wanted, staged);
-        Ok(())
     }
 
     /// Every shape a pass of `package` can take that no stage compiled yet
@@ -707,50 +691,6 @@ impl Stages {
     /// ([`Device::forget_key`]) so their memory is freed.
     pub fn take_evicted(&mut self) -> Vec<[u8; 32]> {
         std::mem::take(&mut self.evicted)
-    }
-
-    /// What a pass of the program `key` names takes on the device beyond
-    /// the load's own (`Engine::fire_facts`), from its stages as
-    /// registration compiled them: at each lane rung, the largest temp past
-    /// `load_temp` (the runtime's one temp reservation is the largest loaded
-    /// program's) and the outputs its stages return (not the pool they
-    /// alias). `fixed + lanes · a_lane` covers every rung, up to `top`.
-    /// `carried` names the group variant (the program's carried channels).
-    #[must_use]
-    pub fn fire_facts(
-        &self,
-        key: [u8; 32],
-        carried: &[u32],
-        load_temp: u64,
-    ) -> engine::program::FireFacts {
-        let mut by_lanes: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        // A group's passes (the carried variants): what a fire holds.
-        for ((k, _, batch, c), staged) in &self.map {
-            if *k != key || c.as_slice() != carried {
-                continue;
-            }
-            let Some(program) = &staged.program else {
-                continue;
-            };
-            let m = program.memory;
-            let entry = by_lanes.entry(batch.lanes).or_default();
-            entry.0 = entry.0.max(m.temp.saturating_sub(load_temp));
-            entry.1 += m.output.saturating_sub(m.alias);
-        }
-        let bytes = |lanes: u32| by_lanes.get(&lanes).map_or(0, |&(t, o)| t + o);
-        let one = bytes(1);
-        let a_lane = by_lanes
-            .keys()
-            .filter(|&&r| r > 1)
-            .map(|&r| bytes(r).saturating_sub(one).div_ceil(u64::from(r - 1)))
-            .max()
-            .unwrap_or(0);
-        engine::program::FireFacts {
-            a_lane,
-            fixed: one.saturating_sub(a_lane),
-            max_lanes: by_lanes.keys().copied().max().unwrap_or(0),
-            laid: engine::program::LaidLanes::PowerOfTwo,
-        }
     }
 
     #[must_use]

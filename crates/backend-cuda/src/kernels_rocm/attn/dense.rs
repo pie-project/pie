@@ -1,7 +1,7 @@
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -47,8 +47,8 @@ pub fn bidirectional(
 ) -> Result<(), Error> {
     const OP: &str = "attn.dense";
     dtype_dispatch!(OP, q.dtype, { Bf16 => () });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
-    debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
+    reads(OP, "`k`", k.dtype, q.dtype)?;
+    reads(OP, "`v`", v.dtype, q.dtype)?;
     let head_dim = count(OP, "the head width this attention states", head_dim)?;
     let head_width = head_dim.unsigned_abs();
     let Some(stamp) = stamp_for(head_width) else {

@@ -52,7 +52,6 @@ fn landed(dir: &std::path::Path, max_tile_bytes: u64) -> BTreeMap<String, Vec<u8
             ),
             tensor("u4_of_fp8", Expr::src("fp8"), 3 * ROWS, &u4),
         ],
-        groups: Vec::new(),
         factors: [("fp8".to_string(), "fp8.scale".to_string())].into(),
     };
     let metadata = parse_metadata(dir).expect("the checkpoint reads");

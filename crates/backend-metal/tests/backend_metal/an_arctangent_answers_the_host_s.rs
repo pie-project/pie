@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! `elemwise.unary`'s arctangent answers the host's, signs, zeros and
 //! infinities among its arguments, at f32 and bf16.
 
@@ -15,11 +13,10 @@ const ATAN: u32 = 17;
 
 #[test]
 fn an_arctangent_answers_the_host_s() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let mut x = vec![0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, 1e-20, 1e30];
     x.extend((-60..60).map(|k| (k as f32 / 6.0).sinh()));

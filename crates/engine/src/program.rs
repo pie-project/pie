@@ -1,13 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use eta_ir::artifact::{EmittedKernel, LaunchPackage, RegionAnalysis};
+use eta_ir::artifact::{EmittedKernel, LaunchPackage};
 use eta_ir::registry::GeometryClass;
 
 use crate::channel::ChannelSeed;
-
-mod term;
-
-pub use term::{FirePair, GuestTerm};
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
@@ -34,7 +30,6 @@ pub struct ProgramRegistration {
     pub program_hash: u64,
     pub emitted_kernels: Vec<EmittedKernel>,
     pub emitter_version: u32,
-    pub region_analysis: Vec<RegionAnalysis>,
     pub launch: LaunchPackage,
     pub reference_ptir: Vec<u8>,
 }
@@ -118,7 +113,7 @@ pub struct InstanceBinding {
 /// taken at the bind and held while bound ([`InstanceBinding::scratch`],
 /// [`InstanceBinding::pair`], [`ScratchPlace`]). Their contents are dead
 /// between fires: a park gives them back and an unpark takes fresh room,
-/// nothing copied, the engine told where ([`Rebind::Instance`]).
+/// nothing copied.
 ///
 /// A guest pair holds no GPU-written state across fires: anything a fire
 /// writes that a later fire reads lives in resident ([`GuestState::resident`]),
@@ -139,8 +134,7 @@ pub struct GuestState {
     /// Bytes an instance holds from bind to unbind that a later fire reads
     /// as a fire left them (a beam group's state, capture rows): laid with
     /// the scratch at [`InstanceBinding::scratch`], copied down a tier at a
-    /// park and back into fresh room at an unpark byte for byte, the engine
-    /// told where ([`Rebind::Instance`]). Where it is stated, the whole
+    /// park and back into fresh room at an unpark byte for byte. Where it is stated, the whole
     /// place is copied, its scratch with it. Per-fire bytes are stated as
     /// [`Self::scratch`], never here.
     #[serde(default)]
@@ -243,101 +237,6 @@ pub struct ProgramFacts {
     pub adapter_channels: Vec<u32>,
 }
 
-/// The lanes an engine lays a guest program's flight of `members` lanes
-/// for, stated in [`FireFacts::laid`]: what a fire of `members` takes of
-/// the span is the bytes of the lanes laid, not of the members in it, so
-/// the term a rung backs counts these lanes.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub enum LaidLanes {
-    /// The members themselves: each takes its own lane's bytes.
-    #[default]
-    Exact,
-    /// The power of two over the members: the engine keeps one layout of a
-    /// flight's lane tables (or one executable) for every count in a power
-    /// of two, so 170 members are laid as 256.
-    PowerOfTwo,
-}
-
-impl LaidLanes {
-    /// The lanes laid for a flight of `members`.
-    #[must_use]
-    pub fn of(self, members: u64) -> u64 {
-        match self {
-            LaidLanes::Exact => members,
-            // No member lays no lane (the power of two over 0 is 1).
-            LaidLanes::PowerOfTwo if members == 0 => 0,
-            LaidLanes::PowerOfTwo => members.checked_next_power_of_two().unwrap_or(u64::MAX),
-        }
-    }
-}
-
-/// What a fire holding lanes of a program bound at given extents needs
-/// beside the model's own activation (REDESIGN 2.4, §6): the per-batch
-/// tables and value scratch of the program's stage, sized by the binding's
-/// [`BindExtents`] (the same program at 256 and 4096 rows differs 16x).
-///
-/// The facts are a pair's, a (program, extents) bound; the term is a
-/// fire's. A fire of a rung of `r` tokens carries `min(r,
-/// FireLimits::max_lanes)` members in all, split among the pairs open. A
-/// pair given `m ≥ 1` of them (no more than its bound instances) is laid
-/// as `l = min(laid.of(m), max_lanes)` lanes and needs `fixed + l ×
-/// a_lane` bytes; a pair given none needs nothing, its `fixed` neither.
-/// The runtime sets aside, at every rung, what the worst such fire takes
-/// ([`GuestTerm`], [`crate::Engine::fire_facts`]), and an engine that
-/// backs its own carve counts the same, from the same function. A program
-/// registers after load, so `ChunkFacts` cannot state it.
-///
-/// `fixed` is charged to each pair a fire carries. An engine may charge to
-/// it a table it lays once a fire whatever the pairs in it (CUDA: its
-/// wave's rows): the term then counts that table once for every pair
-/// carried where the fire lays it once, an upper bound over what the fire
-/// lays by `(pairs carried − 1) ×` that table.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FireFacts {
-    #[serde(default)]
-    pub a_lane: u64,
-    #[serde(default)]
-    pub fixed: u64,
-    /// The most lanes one fire of the program flies (CUDA: its flight, a
-    /// power of two under the SM count); 0: no cap of its own, the fire's
-    /// `FireLimits::max_lanes` only.
-    #[serde(default)]
-    pub max_lanes: u32,
-    /// The lanes the engine lays for a flight's members. The engine states
-    /// it and lays by it; the runtime sizes the term by it and has no rule
-    /// of its own.
-    #[serde(default)]
-    pub laid: LaidLanes,
-}
-
-impl FireFacts {
-    /// The lanes a fire carrying `members` instances of the program lays:
-    /// [`Self::laid`] over them, capped by [`Self::max_lanes`] where it
-    /// states one.
-    #[must_use]
-    pub fn lanes(&self, members: u64) -> u64 {
-        let laid = self.laid.of(members);
-        if self.max_lanes == 0 {
-            laid
-        } else {
-            laid.min(u64::from(self.max_lanes))
-        }
-    }
-
-    /// The bytes a fire of `members` instances needs for the program; a
-    /// fire that carries none of it needs none, its `fixed` neither.
-    #[must_use]
-    pub fn bytes(&self, members: u64) -> u64 {
-        if members == 0 {
-            return 0;
-        }
-        self.fixed
-            .saturating_add(self.lanes(members).saturating_mul(self.a_lane))
-    }
-}
-
 /// Where the rows a fire reads out land ([`ReadoutFacts::landing`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadoutLanding {
@@ -356,7 +255,7 @@ pub enum ReadoutLanding {
 /// ([`crate::Engine::readout_facts`]): a fire bound, never a load
 /// allocation sized at a ceiling. The facts are the engine's, whatever
 /// programs a fire carries: every fire reads out (a plain decode its last
-/// row), so they are no (program, extents) pair's [`FireFacts`].
+/// row).
 ///
 /// The rows one fire's sequence lanes read out (sampled rows: a decode's
 /// last, a verify's block) are at most its tokens, at most the engine's
@@ -436,56 +335,6 @@ pub struct RingFacts {
     pub footprint: Footprint,
 }
 
-/// Pool slots the runtime moved, as [`crate::Engine::rebind_slots`] tells
-/// them: it parked them on another tier and copied them back into fresh
-/// refs of the same shapes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Rebind {
-    /// An instance's tables (`Instance` slots, as
-    /// [`InstanceBinding::instance_slots`]) and the rings it holds itself
-    /// (those no registered channel covers, in [`ProgramFacts::rings`]
-    /// order, as [`InstanceBinding::ring_slots`]).
-    Instance {
-        id: InstanceId,
-        instance: Vec<u32>,
-        rings: Vec<RingSlots>,
-        /// Its adapter's `Adapter` slots, as
-        /// [`InstanceBinding::adapter_slots`].
-        #[serde(default)]
-        adapter: Vec<u32>,
-        /// Its scratch, as [`InstanceBinding::scratch`].
-        #[serde(default)]
-        scratch: ScratchPlace,
-        /// Its pair's, as [`InstanceBinding::pair`].
-        #[serde(default)]
-        pair: ScratchPlace,
-        /// The taking of the pair's slots it names, as
-        /// [`InstanceBinding::pair_generation`].
-        #[serde(default)]
-        pair_generation: u64,
-    },
-    /// A registered channel's ring (`Channel` slots, as
-    /// [`crate::channel::ChannelRegistration::slots`]).
-    Channel {
-        id: crate::channel::ChannelId,
-        slots: Vec<u32>,
-    },
-    /// Instance `id`'s process parked: the slots it was last bound or
-    /// rebound at are given back (its live parts copied down a tier, or
-    /// left where they lie with its scratch given back), and another owner
-    /// may take them once this returns. Sent after the park's copies have
-    /// landed and before any of those slots is handed out again. Until a
-    /// [`Rebind::Instance`] names where it lies again, no fire names it,
-    /// and the engine holds and writes nothing at its old slots: no claim
-    /// on them, nothing laid there (an evacuation repoints none of it, and
-    /// a pair none of whose instances is bound is laid by none), nothing
-    /// read. `kept`: its tables and rings stayed where they lie (no tier
-    /// below took them; only its scratch and its share of its pair were
-    /// given back), still its own, which the rebind names again; else
-    /// they went down a tier with the rest.
-    Parked { id: InstanceId, kept: bool },
-}
-
 /// The `Channel` slots the runtime took for one of an instance's rings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingSlots {
@@ -503,10 +352,4 @@ pub struct BoundInstance {
     pub id: InstanceId,
     pub program: ProgramId,
     pub geometry: GeometryClass,
-    /// The engine's standing guest bytes once this instance is bound
-    /// ([`crate::Engine::standing_after`]): its total over every live
-    /// instance, a set shared by instances counted once. 0 where the
-    /// engine keeps none.
-    #[serde(default)]
-    pub standing_guest_bytes: u64,
 }

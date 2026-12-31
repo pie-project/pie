@@ -18,11 +18,10 @@ pub mod mosaic;
 pub mod pack;
 pub mod sampling;
 pub mod ssm;
-pub mod synth;
 pub mod tensor;
 pub mod tuning;
 
-pub use attn::{DecodePlan, PrefillPlan};
+pub use attn::paged::Tables;
 pub use check::elem_of;
 pub use error::Error;
 pub use tensor::{Bank, KvPool, Landing, Operand, RaggedTensor, RecurrentPool, Stored};

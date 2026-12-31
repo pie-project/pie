@@ -1029,20 +1029,7 @@ impl Builder<'_> {
                  to split across the threadgroup. This region is none of the four"
             )));
         }
-        let slot = match u32::try_from(plan.singleton.len())
-            .ok()
-            .and_then(|offset| offset.checked_add(region_index))
-        {
-            Some(slot) => slot,
-            None => {
-                return Ok(GroupedAnswer::Declined(format!(
-                    "the grouped slot index overflows: {} singleton regions plus \
-                     region {region_index}",
-                    plan.singleton.len()
-                )));
-            }
-        };
-        let (source, entry) = match index.get(KERNEL_GROUPED, stage_index, slot) {
+        let (source, entry) = match index.get(KERNEL_GROUPED, stage_index, region_index) {
             Slot::Kernel { source, entry, .. } => (source, entry),
             Slot::Refused(why) => {
                 return Ok(GroupedAnswer::Declined(format!(
@@ -1052,14 +1039,12 @@ impl Builder<'_> {
             Slot::Absent => {
                 return Ok(GroupedAnswer::Declined(format!(
                     "the emitted table has no grouped kernel at (stage {stage_index}, \
-                     region {slot}), which is where this shell reads a fused region's \
-                     grouped form — {} singleton regions plus region {region_index}",
-                    plan.singleton.len()
+                     region {region_index})"
                 )));
             }
             Slot::Malformed => {
                 return Ok(GroupedAnswer::Declined(format!(
-                    "the grouped kernel at (stage {stage_index}, region {slot}) was \
+                    "the grouped kernel at (stage {stage_index}, region {region_index}) was \
                      emitted with neither a source nor a reason for declining"
                 )));
             }

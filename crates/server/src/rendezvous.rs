@@ -282,7 +282,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         all(feature = "metal", target_vendor = "apple")
     ))]
     let wrap = |eng: crate::backend::DriverBox| -> Result<Box<dyn Backend>> {
-        let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("blobs"));
+        let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("shards"));
         if let Some(snap) = &shard_snapshot_dir {
             core = core.with_snapshot_dir(snap.clone())?;
         }

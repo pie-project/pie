@@ -6,7 +6,7 @@ use backend_gpu::program::Place;
 use backend_gpu::store::Pools;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::program::{
-    BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, Rebind, RingFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, RingFacts,
 };
 use eta_exec::{ChannelState, ExecPlan, HostOp, InterpInstance, Value};
 #[cfg(feature = "wgpu")]
@@ -83,14 +83,6 @@ pub(crate) struct Half {
     /// The taking of its pair's slots its session lies in
     /// (`engine::InstanceBinding::pair_generation`).
     pair_generation: u64,
-    /// Its process parked (`engine::Rebind::Parked`): its slots are
-    /// another owner's until a rebind names where it lies, so nothing of
-    /// it is repointed, claimed or fired meanwhile.
-    parked: bool,
-    /// Its park kept its tables in place (`Rebind::Parked { kept }`): they
-    /// stay claimed, and an evacuation moves their claim as a bound
-    /// instance's.
-    kept: bool,
     poisoned: Arc<AtomicBool>,
     /// The ring cells every pass on the queue has yet to land (the plane's).
     landing: Arc<backend_gpu::guest::defer::Owed>,
@@ -103,16 +95,6 @@ pub(crate) struct Pass<'a> {
     pub at: Stage,
 }
 
-/// A fire naming an instance whose process parked, before a rebind named
-/// where it lies (`engine::Rebind::Parked`): the runtime's ordering broke.
-#[cfg(feature = "wgpu")]
-fn parked_fire(instance: InstanceId) -> Refusal {
-    Refusal::Program(format!(
-        "instance {instance} is fired while parked: its slots are another owner's until a \
-         rebind names where it lies"
-    ))
-}
-
 #[cfg(feature = "wgpu")]
 impl Half {
     pub(crate) fn fire(
@@ -123,9 +105,6 @@ impl Half {
         pass: Pass<'_>,
     ) -> Result<(), Refusal> {
         let instance = self.id;
-        if self.parked {
-            return Err(parked_fire(instance));
-        }
         let inputs = PassInputs::none();
         let mut runner =
             crate::guest::run::OnDevice::new(device, &mut self.session, widen, pass.seats);
@@ -699,8 +678,6 @@ impl Plane {
                     inst: inst.clone(),
                     session,
                     pair_generation: binding.pair_generation,
-                    parked: false,
-                    kept: false,
                     poisoned: Arc::clone(&poisoned),
                     landing: Arc::clone(&landing),
                 })),
@@ -723,7 +700,6 @@ impl Plane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
@@ -743,11 +719,8 @@ impl Plane {
         #[cfg(feature = "wgpu")]
         {
             let half = seat.half.lock().expect("half lock poisoned");
-            // A parked one left its taking at its park.
-            if !half.parked {
-                self.takings
-                    .give(half.session.pair_place(), half.pair_generation);
-            }
+            self.takings
+                .give(half.session.pair_place(), half.pair_generation);
             let mut kept = self.kept.lock().expect("kept cells lock poisoned");
             for channel in &seat.own_cells {
                 kept.remove(channel);
@@ -1346,8 +1319,7 @@ impl Plane {
         // took for them.
         let instance =
             backend_gpu::guest::state::Placed::at(place.pools, &binding.scratch, layout.instance)
-                .map_err(|why| format!("its state does not lie at {:?}: {why}", binding.scratch))?
-                .keeping(layout.resident);
+                .map_err(|why| format!("its state does not lie at {:?}: {why}", binding.scratch))?;
         let pair = backend_gpu::guest::state::Placed::at(place.pools, &binding.pair, layout.pair)
             .map_err(|why| {
             format!("its pair's state does not lie at {:?}: {why}", binding.pair)
@@ -1430,15 +1402,6 @@ impl Plane {
         done: Option<backend_gpu::settle::Done>,
     ) -> Result<(), Refusal> {
         use backend_gpu::guest::defer::{Recorded, Recording, outcome_of};
-        // A pass of a parked instance refuses the whole fire, before any
-        // pass is recorded.
-        if let Some(pass) = passes.iter().find(|pass| {
-            self.instances
-                .get(&pass.instance)
-                .is_some_and(|seat| seat.half.lock().expect("half lock poisoned").parked)
-        }) {
-            return Err(parked_fire(pass.instance));
-        }
         let widen = Arc::clone(self.widen.as_ref().ok_or_else(|| {
             Refusal::Program(
                 "a deferred guest pass has a device half, but the plane built no readout widen"
@@ -1650,10 +1613,7 @@ impl Plane {
         {
             let mut sessions = Vec::with_capacity(self.instances.len());
             // Every holder's runs where the evacuation leaves them, claimed
-            // in one step before a record is written there. A parked
-            // instance that shed its state holds nothing here: repointed
-            // and claimed at its rebind. One whose park kept its tables in
-            // place holds them, where the evacuation moves them.
+            // in one step before a record is written there.
             let mut moved: Vec<(engine::guest_claims::Holder, Vec<engine::guest_claims::Run>)> =
                 Vec::new();
             let mut beams = Vec::new();
@@ -1666,14 +1626,7 @@ impl Plane {
                     beams.push((id, beam));
                 }
                 let mut half = seat.half.lock().expect("half lock poisoned");
-                if half.parked && !half.kept {
-                    continue;
-                }
-                let parked = half.parked;
-                let session = half
-                    .session
-                    .resolve(pools, parked)
-                    .map_err(Refusal::fault)?;
+                let session = half.session.resolve(pools).map_err(Refusal::fault)?;
                 moved.push(session.own.clone());
                 // A pair's members each name its runs: claimed once.
                 if let Some(pair) = &session.pair_runs
@@ -1734,141 +1687,6 @@ impl Plane {
         #[cfg(not(feature = "wgpu"))]
         let Rebound = rebound;
         Ok(())
-    }
-
-    /// Moves an instance's tables to the slots `rebind` names.
-    pub fn rebind_slots(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        rebind: &Rebind,
-    ) -> Result<(), Refusal> {
-        match rebind {
-            Rebind::Instance {
-                id,
-                instance,
-                rings,
-                scratch,
-                pair,
-                pair_generation,
-                ..
-            } => {
-                let seat = self.instances.get_mut(id).ok_or(Refusal::Closed {
-                    what: "instance",
-                    id: id.0,
-                })?;
-                // Its beam group's state moved with its place: the runtime
-                // copied it to the head of `scratch`.
-                if let Some(beam) = seat.beam.as_mut() {
-                    beam.retarget(pools, scratch)
-                        .map_err(|fault| Refusal::Program(fault.to_string()))?;
-                }
-                #[cfg(feature = "wgpu")]
-                {
-                    seat.gate.settle(*id)?;
-                    let mut half = seat.half.lock().expect("half lock poisoned");
-                    let was = (half.session.pair_place().clone(), half.pair_generation);
-                    // The pair's taking it binds on is claimed by the group
-                    // bound on it, this member joining it with its own runs.
-                    let fresh_pair = self.takings.take(pair, *pair_generation);
-                    let group = self
-                        .takings
-                        .group(pair, *pair_generation)
-                        .map(|group| (group, *pair_generation));
-                    if let Err(fault) = half.session.retarget(pools, instance, scratch, pair, group)
-                    {
-                        self.takings.give(pair, *pair_generation);
-                        return Err(Refusal::fault(fault));
-                    }
-                    // The unpark's room is fresh past its resident state; the pair's is cleared where
-                    // this is the first instance on its new taking.
-                    // A parked one left its taking at its park.
-                    if !half.parked {
-                        self.takings.give(&was.0, was.1);
-                    }
-                    half.pair_generation = *pair_generation;
-                    half.parked = false;
-                    half.kept = false;
-                    half.session
-                        .clear_moved(fresh_pair)
-                        .map_err(Refusal::fault)?;
-                    seat.scores = half.session.scores();
-                    drop(half);
-                    let mut kept = self.kept.lock().expect("kept cells lock poisoned");
-                    for ring in rings {
-                        let channel =
-                            seat.channels.get(ring.channel as usize).ok_or_else(|| {
-                                Refusal::Program(format!(
-                                    "instance {id} rebinds ring {}, past its channels",
-                                    ring.channel
-                                ))
-                            })?;
-                        kept.get_mut(channel)
-                            .ok_or_else(|| {
-                                Refusal::Program(format!(
-                                    "instance {id} holds no device cell for channel {channel}"
-                                ))
-                            })?
-                            .retarget(pools, &ring.slots)
-                            .map_err(Refusal::fault)?;
-                    }
-                }
-                #[cfg(not(feature = "wgpu"))]
-                let _ = (seat, pools, instance, scratch, pair, pair_generation, rings);
-                Ok(())
-            }
-            Rebind::Channel { id, slots } => {
-                #[cfg(feature = "wgpu")]
-                {
-                    // The passes reading it land first.
-                    for (&instance, seat) in &self.instances {
-                        if seat.channels.contains(id) {
-                            seat.gate.settle(instance)?;
-                            seat.half
-                                .lock()
-                                .expect("half lock poisoned")
-                                .session
-                                .settle()
-                                .map_err(Refusal::fault)?;
-                        }
-                    }
-                    self.kept
-                        .lock()
-                        .expect("kept cells lock poisoned")
-                        .get_mut(id)
-                        .ok_or_else(|| {
-                            Refusal::Program(format!("channel {id} holds no device cell"))
-                        })?
-                        .retarget(pools, slots)
-                        .map_err(Refusal::fault)?;
-                }
-                #[cfg(not(feature = "wgpu"))]
-                let _ = (id, slots);
-                Ok(())
-            }
-            Rebind::Parked { id, kept } => {
-                let seat = self.instances.get_mut(id).ok_or(Refusal::Closed {
-                    what: "instance",
-                    id: id.0,
-                })?;
-                #[cfg(feature = "wgpu")]
-                {
-                    seat.gate.settle(*id)?;
-                    let mut half = seat.half.lock().expect("half lock poisoned");
-                    // Said again by a move down of its tables: kept nowhere now.
-                    half.session.park(*kept);
-                    half.kept = *kept;
-                    if !half.parked {
-                        // It leaves its pair's taking as it leaves the group.
-                        self.takings
-                            .give(half.session.pair_place(), half.pair_generation);
-                        half.parked = true;
-                    }
-                }
-                #[cfg(not(feature = "wgpu"))]
-                let _ = (seat, kept);
-                Ok(())
-            }
-        }
     }
 
     fn instance_mut(&mut self, id: InstanceId) -> Result<&mut Instance, Refusal> {
@@ -1958,13 +1776,6 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
             .map_or(0, |library| library.built_serving())
     }
 
-    #[cfg(feature = "wgpu")]
-    fn forget_step(&mut self, call: u32) {
-        if let Some(library) = &self.library {
-            library.forget(call);
-        }
-    }
-
     fn facts(
         &self,
         program: ProgramId,
@@ -2010,14 +1821,6 @@ impl backend_gpu::program::Programs<crate::device::Api> for Plane {
 
     fn install_rebind(&mut self, rebound: Rebound) -> Result<(), Refusal> {
         Plane::install_rebind(self, rebound)
-    }
-
-    fn rebind_slots(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        rebind: &Rebind,
-    ) -> Result<(), Refusal> {
-        Plane::rebind_slots(self, pools, rebind)
     }
 
     fn close_channel(&mut self, id: ChannelId) -> Result<(), Refusal> {

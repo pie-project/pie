@@ -222,8 +222,6 @@ fn run_ahead_stating(fires: u32, state: Option<u32>, finals: &[u32]) -> anyhow::
     let model = crate::store::registry::register_model_with_swap(
         16,
         &[64],
-        &[0],
-        &[0],
         &[crate::store::registry::StatePool { slots: 1, pages: 4 }],
         &[0],
     );

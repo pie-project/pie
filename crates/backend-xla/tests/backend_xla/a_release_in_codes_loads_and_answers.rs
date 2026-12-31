@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use backend_xla::{Boot, DeviceBoot, Shell, Xla};
+use backend_xla::{DeviceBoot, Xla};
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
@@ -120,28 +120,12 @@ fn a_release_in_codes_lowers_in_every_fire() {
                 wrong.push(format!("{case}: left out, {left_out:?}"));
             }
         }
-        let contract = checkpoint::contract::ModelContract {
-            alignment: 1,
-            tensors: Vec::new(),
-            groups: Vec::new(),
-            factors: Default::default(),
-        };
-        let rules = engine::StepRules::runtime();
-        let boot = Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(2, 16),
-            patches: None,
-            page_size: 16,
-            context: 64,
-            slots: 2,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&rules),
-        };
-        match Shell::load_dry(boot, None, false) {
+        let loaded = crate::common::dry(trace, poem_compiler::Budget::new(2, 16), None, |boot| {
+            boot.context = 64;
+            boot.slots = 2;
+            boot.steps = Some(crate::common::rules());
+        });
+        match loaded {
             Ok(mut shell) => {
                 if let Err(why) = shell.prewarm() {
                     wrong.push(format!("{case}: a fire of the ladder: {why}"));

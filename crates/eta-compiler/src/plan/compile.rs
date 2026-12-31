@@ -1,5 +1,3 @@
-use alloc::collections::BTreeSet;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use eta_ir::Fnv1a;
@@ -28,67 +26,7 @@ pub const REGION_PLAN_VERSION: u16 = 10;
 pub struct CompiledStage {
     pub normalized: NormalizedStage,
     pub signature: StageSignature,
-    pub singleton: RegionPartition,
     pub fused: RegionPartition,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlanMetrics {
-    pub source_ops: u32,
-    pub normalized_ops: u32,
-    pub singleton_regions: u32,
-    pub fused_regions: u32,
-    pub library_regions: u32,
-    pub static_scratch_bytes: u64,
-    pub direct_channel_sink_bytes: u64,
-}
-
-impl CompiledStage {
-    pub fn metrics(&self) -> PlanMetrics {
-        let static_bytes = |value_type: &SymbolicType| {
-            let mut elements = 1u64;
-            for dimension in &value_type.dims {
-                let Dimension::Static(dimension) = dimension else {
-                    return 0;
-                };
-                elements = elements.saturating_mul(*dimension as u64);
-            }
-            elements.saturating_mul(eta_ir::container::const_elem_size(value_type.dtype) as u64)
-        };
-        let direct_values: BTreeSet<u32> = self
-            .fused
-            .regions
-            .iter()
-            .flat_map(|region| region.sinks.iter().map(|sink| sink.value))
-            .collect();
-        let direct_channel_sink_bytes = direct_values
-            .iter()
-            .filter_map(|value| self.normalized.value_types.get(*value as usize))
-            .map(static_bytes)
-            .sum();
-        let static_scratch_bytes = self
-            .normalized
-            .value_types
-            .iter()
-            .enumerate()
-            .filter(|(value, _)| !direct_values.contains(&(*value as u32)))
-            .map(|(_, value_type)| static_bytes(value_type))
-            .sum();
-        PlanMetrics {
-            source_ops: self.normalized.source_op_count,
-            normalized_ops: self.normalized.ops.len() as u32,
-            singleton_regions: self.singleton.regions.len() as u32,
-            fused_regions: self.fused.regions.len() as u32,
-            library_regions: self
-                .fused
-                .regions
-                .iter()
-                .filter(|region| matches!(region.kind, RegionKind::Library(_)))
-                .count() as u32,
-            static_scratch_bytes,
-            direct_channel_sink_bytes,
-        }
-    }
 }
 
 pub use eta_ir::artifact::LibraryForms;
@@ -126,63 +64,13 @@ fn compile_stage_with(
     localize_stage(bound, &mut normalized);
     let signature = stage_signature(bound, &normalized);
     let index = StageIndex::of(&normalized);
-    let singleton = singleton_partition(&normalized, &index);
     let matches = recognize_library_dataflows(&normalized, &index, forms);
     let fused = fused_partition(&normalized, &index, &matches);
     CompiledStage {
         normalized,
         signature,
-        singleton,
         fused,
     }
-}
-
-pub fn debug_stage_plan(stage: &CompiledStage) -> String {
-    use core::fmt::Write;
-
-    let mut output = String::new();
-    let _ = writeln!(
-        output,
-        "{} signature={:016x} ops={} values={}",
-        stage.normalized.stage.name(),
-        stage.signature.hash,
-        stage.normalized.ops.len(),
-        stage.normalized.value_types.len()
-    );
-    let (bases, _) = result_layout(&stage.normalized.ops);
-    for (node, op) in stage.normalized.ops.iter().enumerate() {
-        let _ = writeln!(
-            output,
-            "  n{node} v{} +{} {:?} <- {:?} source={:?}",
-            bases[node],
-            op.result_count(),
-            op,
-            op.operands(),
-            stage.normalized.source_ops[node]
-        );
-    }
-    for partition in [&stage.singleton, &stage.fused] {
-        let _ = writeln!(
-            output,
-            "  {:?} fallback={} regions={}",
-            partition.kind,
-            partition.whole_stage_fallback,
-            partition.regions.len()
-        );
-        for (index, region) in partition.regions.iter().enumerate() {
-            let _ = writeln!(
-                output,
-                "    r{index} {:?}/{:?} nodes={:?} in={:?} out={:?} sinks={:?}",
-                region.kind,
-                region.schedule,
-                region.nodes,
-                region.inputs,
-                region.outputs,
-                region.sinks
-            );
-        }
-    }
-    output
 }
 
 pub fn stage_identity(stage: &CompiledStage) -> u64 {
@@ -190,8 +78,9 @@ pub fn stage_identity(stage: &CompiledStage) -> u64 {
     hash.byte(stage.normalized.stage as u8);
     hash.u32_le(stage.signature.canonical_bytes.len() as u32);
     hash.bytes(&stage.signature.canonical_bytes);
-    hash.byte(stage.fused.kind as u8);
-    hash.byte(u8::from(stage.fused.whole_stage_fallback));
+    // The bytes of a partition's kind and of a fallback, which there was one
+    // of each: a stage keeps the identity its kernels are stored under.
+    hash.bytes(&[1, 0]);
     hash.u32_le(stage.fused.regions.len() as u32);
     for region in &stage.fused.regions {
         hash.byte(region.schedule as u8);

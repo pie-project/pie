@@ -17,12 +17,6 @@ unsafe extern "C" {
     fn pie_fa3_prefill_hd256(params: *mut *mut c_void, count: u32, stream: *mut c_void) -> i32;
 }
 
-/// Whether this build links FlashAttention-3's Hopper forward (`vendor/fa3`).
-#[must_use]
-pub const fn has_fa3() -> bool {
-    cfg!(pie_fa3)
-}
-
 /// The entry `name` names, if this build links it.
 #[must_use]
 pub fn entry(name: &str) -> Option<Entry> {

@@ -75,9 +75,6 @@ pub struct Weights {
     /// Of `filed`, the windows past the first of a weight read in place
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
-    /// The bytes a window over a weight read in place spans at most, where
-    /// the plan states fewer than the device binds (`Plan::window_ceiling`).
-    window_ceiling: Option<u64>,
     places: Vec<Place>,
 }
 
@@ -172,13 +169,9 @@ impl Weights {
         // windows, read out of the serving file through a window of its own
         // that only a miss opens: a held set seats it in the pool, a
         // streaming one reads a few atoms of it at a time.
-        let apart: std::collections::BTreeSet<usize> = if !plan.whole_weights() {
-            crate::store::streamed::streamed(trace)
-                .into_iter()
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let apart: std::collections::BTreeSet<usize> = crate::store::streamed::streamed(trace)
+            .into_iter()
+            .collect();
 
         match warm(
             device,
@@ -193,10 +186,7 @@ impl Weights {
             &pairings,
             &apart,
         ) {
-            Ok(mut weights) => {
-                weights.window_ceiling = plan.window_ceiling();
-                return Ok(weights);
-            }
+            Ok(weights) => return Ok(weights),
             Err(Unwarmed::Refused(fault)) => return Err(fault),
             Err(Unwarmed::Cold(None)) => {}
             Err(Unwarmed::Cold(Some(why))) => {
@@ -277,7 +267,6 @@ impl Weights {
             unchecked: None,
             shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
-            window_ceiling: None,
             places,
         })
     }
@@ -605,9 +594,7 @@ impl Weights {
             });
         }
         // A window spans whole pages around its bytes: a page either side.
-        let most = mapping::ceiling(device.max_buffer())
-            .min(self.window_ceiling.unwrap_or(u64::MAX))
-            .saturating_sub(2 * mapping::page() as u64);
+        let most = mapping::ceiling(device.max_buffer()).saturating_sub(2 * mapping::page() as u64);
         let span = window_span(bytes, grain, most)?;
         let mut opened = Vec::new();
         let mut pieces = Vec::new();
@@ -642,25 +629,6 @@ impl Weights {
             self.pieces.insert(param, pieces);
         }
         Ok(Some(opened))
-    }
-
-    /// Each weight read out of the serving file in place: its param, its
-    /// bytes and the windows it is read through (none until a miss opens
-    /// them).
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn read_in_place(&self) -> Vec<(usize, u64, usize)> {
-        self.filed
-            .iter()
-            .map(|(&param, &(_, _, bytes))| {
-                let opened = usize::from(self.hosted.contains_key(&param));
-                (
-                    param,
-                    bytes,
-                    opened + self.pieces.get(&param).map_or(0, Vec::len),
-                )
-            })
-            .collect()
     }
 
     /// Checks the weights kept apart against the serving file's digests, but
@@ -1930,7 +1898,6 @@ fn warm(
         let only = ModelContract {
             alignment: contract.alignment,
             tensors: landed,
-            groups: Vec::new(),
             factors: contract.factors.clone(),
         };
         let plan = compile_streaming(metadata, &only, target).map_err(|why| {
@@ -2089,7 +2056,6 @@ fn warm(
             .map(|(index, (share, _))| (index, share))
             .collect(),
         pieces: BTreeMap::new(),
-        window_ceiling: None,
         places: Vec::new(),
     })
 }
@@ -2242,7 +2208,6 @@ mod tests {
             scales: None,
             zero_points: None,
             visibility: Default::default(),
-            composite_axis: None,
         };
         let contract = ModelContract {
             alignment: 256,
@@ -2264,7 +2229,6 @@ mod tests {
                     },
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
 
@@ -2473,7 +2437,6 @@ mod shares {
                 TensorContract::inferred("down", down.clone(), Encoding::Raw(DType::Bf16)),
                 TensorContract::inferred("gate_up", gate_up.clone(), Encoding::Raw(DType::Bf16)),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = zt::parse(&path).expect("the scratch file parses");

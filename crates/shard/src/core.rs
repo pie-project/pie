@@ -79,8 +79,6 @@ pub struct ShardCore<D: DeviceDriver> {
     /// Where this machine keeps its shards' shares of snapshots
     /// ([`crate::snapshot_store`]); `None` keeps none.
     snapshot_dir: Option<std::path::PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
-    _snapshot_lock: Option<std::fs::File>,
     /// The snapshots being kept and written back, by job
     /// ([`engine::wire::SnapshotSlots::job`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -228,8 +226,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             blob_cache_dir: None,
             snapshot_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
-            _snapshot_lock: None,
-            #[cfg(not(target_arch = "wasm32"))]
             saving: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             loading: std::collections::HashMap::new(),
@@ -277,12 +273,9 @@ impl<D: DeviceDriver> ShardCore<D> {
     pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let lock = crate::lock_store(&dir, true)
-                .map_err(|e| Error::Device(format!("locking the snapshot store: {e}")))?;
             if let Err(error) = crate::snapshot_store::sweep(&dir) {
                 tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
             }
-            self._snapshot_lock = Some(lock);
         }
         self.snapshot_dir = Some(dir);
         Ok(self)
@@ -316,11 +309,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         &self.driver
     }
 
-    pub fn inner_mut(&mut self) -> &mut D {
-        &mut self.driver
-    }
-
-    /// Primes completion/tap sinks and captures capabilities from a pre-built
+    /// Primes the completion sinks and captures capabilities from a pre-built
     /// [`DriverLoaded`] without invoking [`DeviceDriver::load`] (used by unit-test mocks).
     pub fn prime_without_load(&mut self, info: DriverLoaded) -> ShardFacts {
         self.install_sinks();
@@ -336,7 +325,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -354,7 +342,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: false,
             vm_packs_records: false,
             vm_swap_pages: 0,
@@ -756,6 +743,15 @@ impl<D: DeviceDriver> ShardCore<D> {
             (0..frame.steps.len()).for_each(|step| losses.given(step_of(id, step)));
         }
         let submitted = self.driver.submit(id, frame);
+        // Refused, it may have sent the device what its answer names none
+        // of, and all of it goes back with that answer. Seldom: a shortage
+        // of room is met at the flush, before the engine is asked.
+        let refused = (submitted.as_ref()).is_ok_and(|ticket| !ticket.refused.is_empty());
+        if (submitted.is_err() || refused)
+            && let Err(why) = self.driver.await_device()
+        {
+            tracing::error!(frame = id.0, %why, "a refused frame's sent part was not waited for");
+        }
         match &submitted {
             Ok(ticket) => self.never_ran(id, ticket.steps.len()..frame.steps.len()),
             Err(error) => self.failed(id, frame.steps.len(), error),
@@ -828,10 +824,6 @@ impl<D: DeviceDriver> ShardCore<D> {
                     },
                 );
             }));
-        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
-        self.driver.on_tapped(Arc::new(move |t| {
-            push_event(&sink, &events, ShardEvent::Tapped(t))
-        }));
         // A device that died under the engine settles nothing more: its fault
         // is the shard's fatal fault, which fails what is in flight and ends
         // the process in the structured fatal exit.
@@ -850,13 +842,8 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.driver.prewarm_programs(&[reg])?;
                     Ok(ApplyResult::Unit)
                 } else {
-                    let (id, fire_facts) = self.driver.register_program(&reg)?;
-                    let fire_facts = if self.vm_pool.is_initialized() {
-                        engine::FireFacts::default()
-                    } else {
-                        fire_facts
-                    };
-                    Ok(ApplyResult::ProgramRegistered { id, fire_facts })
+                    let id = self.driver.register_program(&reg)?;
+                    Ok(ApplyResult::ProgramRegistered { id })
                 }
             }
             ShardMutation::CloseProgram(id) => {
@@ -884,9 +871,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::BoundInstance(bound))
             }
             ShardMutation::CloseInstance(id) => {
-                let freed = self.driver.close_instance(id)?;
+                self.driver.close_instance(id)?;
                 self.vm_pool.release_instance(id);
-                Ok(ApplyResult::U64(freed))
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::BeamList { instance, beam } => {
                 let phys = self.driver.beam_list(instance, beam)?;
@@ -1115,6 +1102,14 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.back_more(d, chunks, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::AwaitDevice => {
+                self.driver.await_device()?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::TickBudget => {
+                self.tick_pressure();
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::CapWeightLoan(cap) => Ok(ApplyResult::U64(
                 self.run_vm(|vm, d, _| vm.cap_weight_loan(d, cap))?,
             )),
@@ -1127,10 +1122,8 @@ impl<D: DeviceDriver> ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let _ = page_size;
         if frame.steps.is_empty() {
             return Err(Error::Invalid("FrameSubmission carries no steps".into()));
         }
@@ -1566,6 +1559,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 device_domain,
                 info.initial_chunk_table.take(),
             );
+            self.vm_pool
+                .promise_context(info.loaded.caps.limits.max_context);
             if info.supports_pool {
                 commit_boot_activation_span(
                     &mut self.driver,
@@ -1588,7 +1583,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -1606,7 +1600,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: vm_active,
             vm_packs_records: self.vm_pool.packs_records(),
             vm_swap_pages: self.vm_pool.swap_kv_pages(),
@@ -1643,10 +1636,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let res = self.fire_local_inner(client_frame_id, frame, page_size, barrier);
+        let res = self.fire_local_inner(client_frame_id, frame, barrier);
         if let Err(e) = &res
             && self.multi_shard
         {
@@ -1827,9 +1819,6 @@ mod tests {
                 self.spans.push(segments);
                 Ok(())
             }
-            fn chunk_table(&mut self) -> Result<ChunkTable> {
-                Ok(self.table.clone())
-            }
             fn evacuate(&mut self, ev: &engine::chunk::Evacuation) -> Result<()> {
                 self.table.apply(ev)
             }
@@ -1931,7 +1920,7 @@ mod tests {
                 steps: Vec::new(),
                 cleared: engine::fire::TOP_RUNG,
             };
-            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, 16, true).is_err());
+            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, true).is_err());
             let got = aborts.lock().unwrap().clone();
             if multi {
                 assert_eq!(got.len(), 2, "both fire paths abort: {got:?}");
@@ -1940,6 +1929,106 @@ mod tests {
                 assert!(got.is_empty(), "a lone shard has no peers to fail: {got:?}");
             }
         }
+    }
+
+    /// A frame that fails, or stops at lanes a step refuses, is answered once
+    /// the device is done with what it sent: its caller gives back what that
+    /// reads and writes. It is the device that is waited for, not the
+    /// landing, which here only this thread tells, once it has the answer.
+    /// A frame that fires whole is not waited for.
+    #[test]
+    fn a_refused_frame_is_answered_once_the_device_is_done_with_it() {
+        type Answer = fn(FrameId) -> Result<FrameTicket>;
+        /// Sends a step with each submit: its device is done a while after,
+        /// and its landing told at the next publish, on the caller's thread.
+        struct Sending {
+            answer: Answer,
+            device: Option<std::thread::JoinHandle<()>>,
+            sink: Option<engine::CompletionSink>,
+            untold: Vec<StepDone>,
+            busy: Arc<AtomicU32>,
+        }
+        impl DeviceDriver for Sending {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn on_complete(&mut self, sink: engine::CompletionSink) {
+                self.sink = Some(sink);
+            }
+            fn submit(&mut self, id: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                let busy = Arc::clone(&self.busy);
+                busy.store(1, Ordering::Release);
+                self.device = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    busy.store(0, Ordering::Release);
+                }));
+                self.untold.push(step_of(id, 0));
+                (self.answer)(id)
+            }
+            fn await_device(&mut self) -> Result<()> {
+                if let Some(device) = self.device.take() {
+                    device.join().expect("the device");
+                }
+                Ok(())
+            }
+            fn publish_landed(&mut self) -> Result<()> {
+                for at in self.untold.drain(..) {
+                    self.sink.as_ref().expect("a sink")(at, StepOutcome::committed());
+                }
+                Ok(())
+            }
+        }
+        // Whether the device was still at it when the answer came, and the
+        // landings told before the answer and after.
+        let fires = |answer: Answer| {
+            let busy = Arc::new(AtomicU32::new(0));
+            let mut core = ShardCore::new(Sending {
+                answer,
+                device: None,
+                sink: None,
+                untold: Vec::new(),
+                busy: Arc::clone(&busy),
+            });
+            core.install_sinks();
+            // (in flight past its submit, as an engine that tells landings)
+            core.asynchronous = true;
+            let frame = FrameSubmission {
+                steps: vec![engine::Step::default(); 2],
+                cleared: engine::fire::TOP_RUNG,
+            };
+            let _ = Backend::fire_local(&mut core, FrameId(1), &frame, false);
+            let still = busy.load(Ordering::Acquire) == 1;
+            let before = drained(&core);
+            core.driver.publish_landed().expect("told");
+            (still, before, drained(&core))
+        };
+        fn drained<D: DeviceDriver>(core: &ShardCore<D>) -> usize {
+            (core.events.lock().unwrap().drain(..))
+                .filter(|event| matches!(event, ShardEvent::StepSettled { .. }))
+                .count()
+        }
+        // Its second step failed, the first on the device; its second step's
+        // lanes were refused once a piece of it had gone.
+        let failed: Answer = |_| Err(Error::Invalid("step 1".into()));
+        let refused: Answer = |id| {
+            let steps = vec![engine::FireTicket::default()];
+            Ok(FrameTicket::of(id, steps, Some(Error::lane(0, "no room"))))
+        };
+        for answer in [failed, refused] {
+            assert_eq!(fires(answer), (false, 0, 1), "answered with it at work");
+        }
+        let whole: Answer = |id| {
+            let steps = vec![engine::FireTicket::default(); 2];
+            Ok(FrameTicket::of(id, steps, None))
+        };
+        assert_eq!(
+            fires(whole),
+            (true, 0, 1),
+            "a frame that fired is not waited for"
+        );
     }
 
     /// A device that lost several rounds of steps is asked whether it stands
@@ -1997,7 +2086,7 @@ mod tests {
             };
             let said: Vec<String> = (0..5)
                 .map(|id| {
-                    let fired = Backend::fire_local(&mut core, FrameId(id), &frame, 16, false);
+                    let fired = Backend::fire_local(&mut core, FrameId(id), &frame, false);
                     fired.expect_err("lost").to_string()
                 })
                 .collect();

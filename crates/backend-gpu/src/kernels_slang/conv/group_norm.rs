@@ -80,12 +80,13 @@ pub fn group_norm(
             ));
         }
     }
-    if x.rows != y.rows || x.width != y.width {
+    let end = window.row0.saturating_add(window.rows);
+    if x.width != y.width || x.rows < end || y.rows < end {
         return Err(refuse(
             OP,
             format!(
-                "the input is {} x {} and the answer {} x {}",
-                x.rows, x.width, y.rows, y.width
+                "the input is {} x {} and the answer {} x {}, for {} rows from {}",
+                x.rows, x.width, y.rows, y.width, window.rows, window.row0
             ),
         ));
     }

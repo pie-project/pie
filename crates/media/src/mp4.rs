@@ -766,20 +766,11 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn mp4_every_case() {
-        nal_units_ignore_start_code_length();
-        parameter_sets_leave_the_sample_and_land_in_avcc();
-        a_stream_without_parameter_sets_is_refused_by_name();
-        a_truncated_box_length_is_caught_rather_than_walked_past();
-        a_sound_rides_beside_the_pictures_as_long_as_they_last();
-        a_sound_that_is_no_sound_is_refused_by_name();
-    }
-
     fn word(mp4: &[u8], at: usize) -> u32 {
         u32::from_be_bytes(mp4[at..at + 4].try_into().unwrap())
     }
 
+    #[test]
     fn a_sound_rides_beside_the_pictures_as_long_as_they_last() {
         // 3 pictures at 25 fps are 0.12 s: 1920 sound frames at 16 kHz.
         // A sound of 1000 frames is padded with silence, one of 4000 cut.
@@ -857,6 +848,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn a_sound_that_is_no_sound_is_refused_by_name() {
         let samples = [0.0f32; 3];
         for (rate, channels, what) in [(0, 1, "no sound"), (96000, 1, "65535"), (8000, 2, "divide")]
@@ -871,6 +863,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn nal_units_ignore_start_code_length() {
         let s = [0u8, 0, 0, 1, 0xaa, 0xbb, 0, 0, 1, 0xcc];
         let n = nal_units(&s);
@@ -879,6 +872,7 @@ mod tests {
         assert_eq!(n[1], &[0xcc]);
     }
 
+    #[test]
     fn parameter_sets_leave_the_sample_and_land_in_avcc() {
         let pics = synthetic(3);
         let mp4 = mux_annexb(64, 64, 25.0, &pics, None).expect("mux");
@@ -908,11 +902,13 @@ mod tests {
         }
     }
 
+    #[test]
     fn a_stream_without_parameter_sets_is_refused_by_name() {
         let err = mux_annexb(16, 16, 25.0, &[vec![0, 0, 0, 1, 0x41, 0x00]], None).unwrap_err();
         assert!(err.contains("SPS"), "{err}");
     }
 
+    #[test]
     fn a_truncated_box_length_is_caught_rather_than_walked_past() {
         let mut mp4 = mux_annexb(16, 16, 25.0, &synthetic(1), None).expect("mux");
         let n = mp4.len();

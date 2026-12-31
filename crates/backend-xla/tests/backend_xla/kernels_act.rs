@@ -1,38 +1,12 @@
 //! Pointwise activations and binaries against host references.
 
+use crate::common::host::data;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::lower::stablehlo::elemwise::act;
 use dtype::Dtype;
 
-fn data(n: usize, seed: u32) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let h = (i as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(seed.wrapping_mul(40503));
-            round_bf16(((h >> 8) % 2000) as f32 / 1000.0 - 1.0)
-        })
-        .collect()
-}
-
-fn sigmoid(v: f32) -> f32 {
-    1.0 / (1.0 + (-v).exp())
-}
-
-fn erf(x: f32) -> f32 {
-    // Abramowitz–Stegun 7.1.26 in f64: 1.5e-7, far under bf16.
-    let x = f64::from(x);
-    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-x * x).exp();
-    (x.signum() * y) as f32
-}
-
 #[test]
-fn activations_and_binaries_answer_the_host() {
+fn a_gelu_and_the_binaries_answer_the_host() {
     let (rows, width) = (5u32, 72u32);
     let xs: Vec<f32> = data((rows * width) as usize, 1)
         .iter()
@@ -42,54 +16,17 @@ fn activations_and_binaries_answer_the_host() {
     let mut b = Bench::new();
     let x = b.bf16(rows, width, &xs);
     let y = b.bf16(rows, width, &ys);
-    let outs: Vec<_> = (0..6).map(|_| b.zeros(Dtype::Bf16, rows, width)).collect();
-    let xf = b.f32(rows, width, &xs);
-    let of = b.zeros(Dtype::F32, rows, width);
+    let [gelu, sum, product] = [(); 3].map(|()| b.zeros(Dtype::Bf16, rows, width));
     if !b
         .run(|ctx| {
             backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let o_o = outs[0];
-                let v = act::silu(l.f(), x_v, o_o.landing())?;
-                l.land(o_o, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let o_o = outs[1];
-                let v = act::tanh(l.f(), x_v, o_o.landing())?;
-                l.land(o_o, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let o_o = outs[2];
-                let v = act::gelu_tanh(l.f(), x_v, o_o.landing())?;
-                l.land(o_o, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let o_o = outs[3];
-                let v = act::gelu_erf(l.f(), x_v, o_o.landing())?;
-                l.land(o_o, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let y_v = l.read(y)?;
-                let o_z = outs[4];
-                let v = act::add(l.f(), x_v, y_v, o_z.landing())?;
-                l.land(o_z, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(x)?;
-                let y_v = l.read(y)?;
-                let o_z = outs[5];
-                let v = act::mul(l.f(), x_v, y_v, o_z.landing())?;
-                l.land(o_z, v)
-            })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let x_v = l.read(xf)?;
-                let o_o = of;
-                let v = act::silu(l.f(), x_v, o_o.landing())?;
-                l.land(o_o, v)
+                let (x, y) = (l.read(x)?, l.read(y)?);
+                let v = act::gelu_tanh(l.f(), x, gelu.landing())?;
+                l.land(gelu, v)?;
+                let v = act::add(l.f(), x, y, sum.landing())?;
+                l.land(sum, v)?;
+                let v = act::mul(l.f(), x, y, product.landing())?;
+                l.land(product, v)
             })
         })
         .unwrap()
@@ -97,24 +34,15 @@ fn activations_and_binaries_answer_the_host() {
         return;
     }
     let k = (2.0f32 / std::f32::consts::PI).sqrt();
-    let fs: [Box<dyn Fn(f32, f32) -> f32>; 6] = [
-        Box::new(|v, _| v * sigmoid(v)),
-        Box::new(|v, _| v.tanh()),
-        Box::new(move |v, _| 0.5 * v * (1.0 + (k * (v + 0.044715 * v * v * v)).tanh())),
-        Box::new(|v, _| 0.5 * v * (1.0 + erf(v / std::f32::consts::SQRT_2))),
-        Box::new(|v, w| v + w),
-        Box::new(|v, w| v * w),
-    ];
-    for (o, f) in outs.iter().zip(&fs) {
-        let want: Vec<f32> = xs
-            .iter()
-            .zip(&ys)
+    let host = |f: &dyn Fn(f32, f32) -> f32| -> Vec<f32> {
+        (xs.iter().zip(&ys))
             .map(|(&v, &w)| round_bf16(f(v, w)))
-            .collect();
-        assert_close(&b.read_f32(*o), &want, 1e-2, 1e-2);
-    }
-    let want: Vec<f32> = xs.iter().map(|&v| v * sigmoid(v)).collect();
-    assert_close(&b.read_f32(of), &want, 1e-5, 1e-5);
+            .collect()
+    };
+    let want = host(&|v, _| 0.5 * v * (1.0 + (k * (v + 0.044715 * v * v * v)).tanh()));
+    assert_close(&b.read_f32(gelu), &want, 1e-2, 1e-2);
+    assert_close(&b.read_f32(sum), &host(&|v, w| v + w), 1e-2, 1e-2);
+    assert_close(&b.read_f32(product), &host(&|v, w| v * w), 1e-2, 1e-2);
 }
 
 /// A binary's operand spread over its result: `g` values a row each over

@@ -341,29 +341,6 @@ impl<B: GpuApi> Cell<B> {
             *place = held;
         }
     }
-
-    pub fn retarget(&mut self, pools: &Pools<B>, slots: &[u32]) -> Result<()> {
-        let need = held::item_slots(
-            self.bytes,
-            pools.slot_bytes(CHANNEL)?,
-            pools.slots_per_chunk(CHANNEL)?,
-        )
-        .map_or(0, |(slots, _)| slots);
-        match &mut self.place {
-            CellPlace::Pooled(held) if slots.len() == need as usize && held::consecutive(slots) => {
-                held.retarget(pools, slots[0])
-            }
-            _ => Err(Fault::Program {
-                at: "guest::defer",
-                why: format!(
-                    "a {}-byte channel cell rebound to {} slot(s), not the {need} it takes in \
-                     one run",
-                    self.bytes,
-                    slots.len()
-                ),
-            }),
-        }
-    }
 }
 
 /// An instance's view of the kept cells: its channels by their program's

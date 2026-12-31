@@ -125,25 +125,6 @@ __device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_impl(
     }
 }
 
-template <int BLOCK, bool USE_ROPE_TABLE>
-__global__ __launch_bounds__(BLOCK) void qkv_decode_qk_norm_rope_vnorm_write_kv(
-    const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
-    bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight,
-    const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
-    const float* __restrict__ rope_table, const u32* __restrict__ page_indices,
-    const u32* __restrict__ page_indptr, const u32* __restrict__ last_page_lens,
-    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
-    FireWindow win, int num_q_heads, int num_kv_heads, int head_dim, int page_size, bool hnd_layout,
-    float theta, float eps, bool v_norm, int rotary_dim, long long stride) {
-    windowed<&qkv_decode_qk_norm_rope_vnorm_write_kv_impl<BLOCK, USE_ROPE_TABLE>>(
-        win, by_rows(packed, (1ull * num_q_heads + 2ull * num_kv_heads) * head_dim),
-        by_rows(q_out, 1ull * num_q_heads * head_dim), k_pages, v_pages, q_weight, k_weight,
-        by_rows(positions, 1), by_rows(rope_table, head_dim), page_indices, page_indptr,
-        last_page_lens, by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), num_q_heads,
-        num_kv_heads, head_dim, page_size, hnd_layout, theta, eps, v_norm, rotary_dim, stride,
-        0x7fffffffu);
-}
-
 // A 64-, 128-, 256- or 512-wide head: HEAD_DIM / E lanes per head (a
 // wavefront at E = HEAD_DIM / 64, a 16-byte run a lane at E = 8), a block
 // over consecutive heads of one row (grid: rows × head groups), heads
@@ -286,27 +267,6 @@ __device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp_impl
     reinterpret_cast<Run*>(dst)[ln] = out;
 }
 
-template <int HEAD_DIM, bool USE_ROPE_TABLE, int E, bool FP8>
-__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
-    const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
-    bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight,
-    const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
-    const float* __restrict__ rope_table, const u32* __restrict__ page_indices,
-    const u32* __restrict__ page_indptr, const u32* __restrict__ last_page_lens,
-    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
-    FireWindow win, int num_q_heads, int num_kv_heads, int page_size, bool hnd_layout, float theta,
-    float eps, bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale, int qk_width,
-    int v_width, long long stride) {
-    windowed<&qkv_decode_qk_norm_rope_vnorm_write_kv_warp_impl<HEAD_DIM, USE_ROPE_TABLE, E, FP8>>(
-        win,
-        by_rows(packed, (1ull * num_q_heads * qk_width + 1ull * num_kv_heads * (qk_width + v_width))),
-        by_rows(q_out, 1ull * num_q_heads * HEAD_DIM), k_pages, v_pages, q_weight, k_weight,
-        by_rows(positions, 1), by_rows(rope_table, HEAD_DIM), page_indices, page_indptr,
-        last_page_lens, by_rows(w_page, 1), by_rows(w_off, 1), by_rows(row_valid, 1), num_q_heads,
-        num_kv_heads, page_size, hnd_layout, theta, eps, v_norm, rotary_dim, span, qk_norm, v_scale,
-        qk_width, v_width, stride, 0x7fffffffu);
-}
-
 // Qwen's gated attention prologue in one pass: the gates split from q, q
 // and k ← RMSNorm·(w + 1) per head then the partial NeoX rotation, k and v
 // to the row's kv slot unless dead. Each step rounds where `split_q_gate`,
@@ -425,25 +385,6 @@ __device__ __forceinline__ void q_gate_k_norm_rope_append_impl(
             : attn::kv_at<false>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride);
         *reinterpret_cast<P8*>(k_pages + dst) = o;
     }
-}
-
-template <int HEAD_DIM, int WAVES, bool HND>
-__global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
-    const bf16* __restrict__ qg, const bf16* __restrict__ k, const bf16* __restrict__ v,
-    const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
-    const i32* __restrict__ positions, bf16* __restrict__ q_out, bf16* __restrict__ gate_out,
-    bf16* __restrict__ q_split, bf16* __restrict__ k_pages, bf16* __restrict__ v_pages,
-    const u32* __restrict__ w_page, const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
-    FireWindow win, int num_q_heads, int num_kv_heads, int page_size, float q_eps, float k_eps,
-    int rotary_dim, int span, float theta, long long stride) {
-    windowed<&q_gate_k_norm_rope_append_impl<HEAD_DIM, WAVES>>(
-        win, by_rows(qg, 2ull * num_q_heads * HEAD_DIM), by_rows(k, 1ull * num_kv_heads * HEAD_DIM),
-        by_rows(v, 1ull * num_kv_heads * HEAD_DIM), q_weight, k_weight, by_rows(positions, 1),
-        by_rows(q_out, 1ull * num_q_heads * HEAD_DIM),
-        by_rows(gate_out, 1ull * num_q_heads * HEAD_DIM),
-        by_rows(q_split, 1ull * num_q_heads * HEAD_DIM), k_pages, v_pages, by_rows(w_page, 1),
-        by_rows(w_off, 1), by_rows(row_valid, 1), num_q_heads, num_kv_heads, page_size, HND, q_eps,
-        k_eps, rotary_dim, span, theta, stride, 0x7fffffffu, false, 0, 0);
 }
 
 }  // namespace pie::custom

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A buffering fire's extended rows laid through its page table
 //! (`runtime/blit.metal`'s `rs_extend_paged`, `rs_scatter_paged`): each
 //! lane's carried rows from the pages its table row names, across a page's
@@ -28,11 +26,10 @@ const LANES: [(usize, i32, i32, [i32; 4]); 5] = [
 
 #[test]
 fn buffered_rows_go_through_the_page_table() {
-    let Ok(device) = Context::bind() else {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
-    let device = &device;
+    let device = &Context::bind().expect("the device binds");
     let (handles, pipelines) = (Handles::new(), Pipelines::new());
     let window = &LANES[1..];
     let own_rows: usize = window.iter().map(|lane| lane.0).sum();

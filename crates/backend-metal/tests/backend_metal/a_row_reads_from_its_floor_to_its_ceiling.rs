@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A row reads its keys between its floor and its ceiling (`attn.paged`'s
 //! `floor` and `ceiling`, its last key outright): an encoder-decoder's token
 //! reads the tokens past its memory, and the memory before it, both from one
@@ -88,10 +86,9 @@ impl ForwardHybrid for Micro {
 // ceiling, or to its own key where it states none.
 #[test]
 fn a_row_reads_from_its_floor_to_its_ceiling() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let lanes = [(43u32, [40usize, 1, 1, 1]), (36, [33, 1, 1, 1])]
         .map(|(rows, fires)| {
             (

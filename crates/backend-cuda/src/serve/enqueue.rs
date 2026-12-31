@@ -88,57 +88,6 @@ fn noted(faults: &mut Vec<GuestFault>, flying: &Flying, fired: Fired) {
 }
 
 impl Shell {
-    /// The taps the fire's lanes ask for, a group a layer, each with every
-    /// tapped lane's copies and landings.
-    fn tapping(
-        &mut self,
-        lanes: &[super::lanes::Seated<'_>],
-    ) -> Result<Option<crate::tap::Tapping>> {
-        let taps: Vec<&engine::fire::Tap> = lanes.iter().filter_map(|seated| seated.tap).collect();
-        if taps.is_empty() {
-            return Ok(None);
-        }
-        let (Some(plan), Some(sink)) = (self.kv_taps.as_ref(), self.tap_sink.clone()) else {
-            return Err(Fault::Unsupported(
-                "a lane asks for a tap, and this load reads no layer out as it goes".to_string(),
-            ));
-        };
-        if let Some(tap) = taps.iter().find(|tap| tap.pages.len() != tap.slots.len()) {
-            return Err(Fault::program(
-                "serve::tap",
-                format!(
-                    "a tap names {} pages and {} host slots",
-                    tap.pages.len(),
-                    tap.slots.len()
-                ),
-            ));
-        }
-        let mut groups = Vec::with_capacity(plan.len());
-        for (index, group) in plan.iter().enumerate() {
-            let mut copies = Vec::new();
-            let mut lands = Vec::with_capacity(taps.len());
-            for tap in &taps {
-                let spans = self
-                    .pools
-                    .tap_spans(&group.planes, &tap.pages, &tap.slots)?;
-                copies.extend(spans.copies);
-                lands.push((tap.tag, spans.lands));
-            }
-            groups.push(crate::tap::Group {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                last_node: group.last_node,
-                copies,
-                lands,
-            });
-        }
-        Ok(Some(crate::tap::Tapping::new(
-            groups,
-            self.device.stream(),
-            self.device.tap_stream(),
-            sink,
-        )))
-    }
-
     pub(super) fn enqueue_on(
         &mut self,
         p: &mut Prepared<'_>,
@@ -155,14 +104,12 @@ impl Shell {
             .buffers
             .as_ref()
             .map(|buffers| buffers.scratch(&self.pools));
-        let tapping = self.tapping(p.lanes)?;
         // The folded rows a windowed fire's own pages and slots start with, from
         // their ring pages: one launch of every copy.
         self.copy_ring_runs(&p.ring_work.fills)?;
         let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,
-            tapping: tapping.as_ref(),
             device: &self.device,
             trace: &self.trace,
             grid_makers: &self.grid_makers,
@@ -234,17 +181,6 @@ impl Shell {
         // the ring pages they read.
         self.copy_ring_runs(&p.ring_work.snaps)?;
         self.fold_rings(&p.ring_work)?;
-        if tapping.is_some() {
-            // The read-outs hold the tapped pages and the host slots they
-            // fill until they land: a later fire that writes a page waits for
-            // them (`Pools::fence_swaps`), and so does the host before it
-            // touches a slot (`Pools::settle_host_slots`).
-            let taps = || p.lanes.iter().filter_map(|seated| seated.tap);
-            let pages: Vec<u32> = taps().flat_map(|tap| tap.pages.iter().copied()).collect();
-            let slots: Vec<u32> = taps().flat_map(|tap| tap.slots.iter().copied()).collect();
-            self.pools
-                .hold_until(self.device.tap_stream(), pages, slots)?;
-        }
         super::btrace::flush(seq);
         Ok((p.windows.launches(), readback))
     }
@@ -282,8 +218,6 @@ struct FireCtx<'a> {
     /// What the runtime reads of this shell: how a serving fire was served
     /// is counted on it.
     live: &'a engine::live::Live,
-    /// The fire's taps, when a lane asks for one.
-    tapping: Option<&'a crate::tap::Tapping>,
     device: &'a Context,
     trace: &'a Trace,
     /// The trace's grid makers ([`crate::voxels::GridMakers`]).
@@ -1190,7 +1124,6 @@ impl FireCtx<'_> {
         .across(&side_ctx, &stream)
         .ceilings(ceilings)
         .decoded_tiles(self.decoded_tiles)
-        .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
         .packing_rowed(self.packing_rowed)
@@ -1203,12 +1136,7 @@ impl FireCtx<'_> {
         .with_host_comm(self.host_comm)
         .with_gpu_comm(self.gpu_comm)
         .with_overlay_root(self.overlay_root);
-        self.packs.prepare_step_with_run(
-            &run,
-            p.descriptor.rows,
-            p.descriptor.bucket,
-            self.device.stream(),
-        )?;
+        self.packs.prepare_step(&run, self.device.stream())?;
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }
@@ -1400,12 +1328,6 @@ impl FireCtx<'_> {
         #[cfg(feature = "rocm")]
         if !self.arming {
             self.tally_rocm(rocm_before, compiled_before, walked.is_ok());
-        }
-        if let Some(tapping) = self.tapping {
-            match &walked {
-                Ok(()) => tapping.finish(),
-                Err(error) => tapping.fail(&error.to_string()),
-            }
         }
         self.device.ctx().disarm();
         self.device.ctx().disarm_stage();

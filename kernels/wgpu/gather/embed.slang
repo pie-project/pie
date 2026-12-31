@@ -1,4 +1,5 @@
 #include "prim/bf16.slang"
+#include "prim/flat.slang"
 #include "prim/params.slang"
 
 // Embedding lookups into bf16 rows, a word (two columns) a lane and a landed
@@ -11,6 +12,41 @@
 // The ids and the landed rows are bound whole, a launch's from row `row0` on:
 // an id a row starts at no offset a binding may. `per` table rows lie side by
 // side in a landed row.
+//
+// `PIE_HALVES`, of the gathers by id: rows of an odd count of 16-bit values,
+// whose rows start or end mid-word, landed flat, a word (two values, of one
+// row or of two) an invocation, so no two write one word; a value outside the
+// `count` rows landed is kept as it was. `landed` says what a value is.
+
+#if defined(PIE_HALVES)
+#define PIE_LAND_HALVES \
+    [shader("compute")] \
+    [numthreads(PIE_GROUP_X, 1, 1)] \
+    void main(uint3 gid : SV_DispatchThreadID) { \
+        uint hidden = uint(max(params.hidden, 0)); \
+        uint lead = PIE_FIRE(row0) * hidden; \
+        uint end = lead + PIE_FIRE(count) * hidden; \
+        uint lane = (lead >> 1u) + PIE_FLAT_LANE(gid); \
+        uint lo = 2u * lane; \
+        uint low = 0u; \
+        uint high = 0u; \
+        bool lands_low = lo >= lead && lo < end && landed(lo - lead, hidden, low); \
+        bool lands_high = lo + 1u < end && landed(lo + 1u - lead, hidden, high); \
+        if (!lands_low && !lands_high) { \
+            return; \
+        } \
+        if (!lands_low || !lands_high) { \
+            uint was = y[lane]; \
+            low = lands_low ? low : was & 0xffffu; \
+            high = lands_high ? high : was >> 16u; \
+        } \
+        y[lane] = low | (high << 16u); \
+    }
+
+uint half_of(uint word, uint at) {
+    return (word >> ((at & 1u) * 16u)) & 0xffffu;
+}
+#endif
 
 #if defined(PIE_EMBED) || defined(PIE_ROWS) || defined(PIE_CONCAT)
 
@@ -28,8 +64,33 @@ struct Params {
 #endif
     uint row0;
     uint per;
+#if defined(PIE_HALVES)
+    uint count;
+#endif
 };
 PIE_PARAMS_FIRED(3, Params, params);
+
+#if defined(PIE_HALVES)
+
+bool landed(uint at, uint hidden, out uint v) {
+    v = 0u;
+    uint n = at / hidden;
+    int raw = ids[PIE_FIRE(row0) + n];
+    uint row = (raw >= 0 && raw < params.vocab) ? uint(raw) : 0u;
+#if defined(PIE_ROWS)
+    if (row < uint(PIE_FIRE(first)) || row - uint(PIE_FIRE(first)) >= uint(PIE_FIRE(rows))) {
+        return false;
+    }
+    row -= uint(PIE_FIRE(first));
+#endif
+    uint from = row * hidden + (at - n * hidden);
+    v = half_of(table[from >> 1u], from);
+    return true;
+}
+
+PIE_LAND_HALVES
+
+#else
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -53,6 +114,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
     y[n * words + c] = table[(inside ? uint(raw) : 0u) * words + c];
 #endif
 }
+
+#endif
 
 #elif defined(PIE_AFFINE)
 
@@ -113,7 +176,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // held was staged for this fire, `staged[first + n]` its row of `stage`
 // (a stage laid by the fire's rows, this gather reading those from
 // `first`, its ids from `ids0` and its landed rows from `row0`: an id a landed
-// row, so several of each where a token has several ids). Each row read counts one use of its block in `hits`.
+// row, so several of each where a token has several ids). Each row read counts
+// one use of its block in `hits`. A staged row starts on a word. Under
+// `PIE_HALVES` `origin` and `atom_words` count 16-bit values.
 
 #define NOT_HELD 0xffffffffu
 
@@ -136,9 +201,40 @@ struct Params {
     uint first;
     uint row0;
     uint ids0;
+#if defined(PIE_HALVES)
+    uint count;
+#endif
 };
 PIE_PARAMS_FIRED(10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
+
+#if defined(PIE_HALVES)
+
+bool landed(uint at, uint hidden, out uint v) {
+    v = 0u;
+    uint n = at / hidden;
+    uint c = at - n * hidden;
+    int raw = ids[PIE_FIRE(ids0) + n];
+    uint id = (raw >= 0 && raw < params.vocab) ? uint(raw) : 0u;
+    uint block = id / params.block_rows;
+    if (c == 0u) {
+        hits[block].add(1u);
+    }
+    uint unit = blocks[block];
+    if (unit != NOT_HELD) {
+        // (the values counted from the slot: a pool holds more than a u32 counts)
+        uint from = params.origin + (id % params.block_rows) * params.atom_words + c;
+        v = half_of(pie_pool_get(unit * params.unit_words + (from >> 1u)), from);
+    } else {
+        uint row = staged[PIE_FIRE(first) + n];
+        v = row != NOT_HELD ? half_of(stage[row * ((hidden + 1u) >> 1u) + (c >> 1u)], c) : 0u;
+    }
+    return true;
+}
+
+PIE_LAND_HALVES
+
+#else
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -165,6 +261,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
         y[at_row * words + c] = at != NOT_HELD ? stage[at * words + c] : 0u;
     }
 }
+
+#endif
 
 #elif defined(PIE_WEIGHTED)
 
@@ -208,9 +306,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #endif
 
 // pie:instantiate gather_embed_bf16 PIE_EMBED=1 PIE_GROUP_X=256
+// pie:instantiate gather_embed_halves PIE_EMBED=1 PIE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_rows_bf16 PIE_ROWS=1 PIE_GROUP_X=256
+// pie:instantiate gather_embed_rows_halves PIE_ROWS=1 PIE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_concat_bf16 PIE_CONCAT=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_tabled_bf16 PIE_TABLED=1 PIE_GROUP_X=256
+// pie:instantiate gather_embed_tabled_halves PIE_TABLED=1 PIE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_weighted_bf16 PIE_WEIGHTED=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_affine_bf16_gs_32_b_2 PIE_AFFINE=1 PIE_GROUP=32 PIE_BITS=2 PIE_GROUP_X=256
 // pie:instantiate gather_embed_affine_bf16_gs_32_b_4 PIE_AFFINE=1 PIE_GROUP=32 PIE_BITS=4 PIE_GROUP_X=256

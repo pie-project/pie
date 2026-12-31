@@ -1351,7 +1351,7 @@ impl Serve for Api {
             .unwrap_or(0);
         // Under a stated submit bound, the step's device time from its
         // timestamps, read now its fence was waited (`Shell::timed`).
-        if flight.estimate.is_some() || shell.spans_wanted() {
+        if flight.estimate.is_some() {
             let time = backend_gpu::submit::DeviceTime::default();
             match flight.api.pending.span_ns()? {
                 Some(ns) => time.set(ns),

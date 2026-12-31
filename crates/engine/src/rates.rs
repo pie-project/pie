@@ -42,7 +42,7 @@
 //!   same work at the rate its full curve states ([`workgroups_per_core`]).
 //!
 //! Each backend's estimate weighs a fire by the keys it names
-//! ([`rates_at_load`]'s `keys`, of `profile::rates::KEYS`); a rate measured
+//! ([`resolve_at_load`]'s `keys`, of `profile::rates::KEYS`); a rate measured
 //! or stated at or below zero, or not finite, is refused by its key
 //! ([`unmeasured`]), never saved or divided by.
 
@@ -335,7 +335,7 @@ pub fn launch_from(chain_ns: f64, one_ns: f64, n: u32) -> f64 {
 /// at or below zero, or not finite (a timing that settled at nothing), by
 /// its key and where. A launch of 0 ns is a measurement (a launch the work
 /// hides); nothing divides by it. Such a rate is refused by name wherever
-/// rates are read ([`rates_at_load`], `crate::roofline::Constants::of`):
+/// rates are read ([`resolve_at_load`], `crate::roofline::Constants::of`):
 /// nothing divides by it.
 #[must_use]
 pub fn unmeasured(rates: &profile::rates::Rates) -> Option<(&'static str, String)> {
@@ -864,17 +864,6 @@ pub struct Measured {
     pub contended: Option<String>,
 }
 
-/// The order a rates step times `len` points in: a fixed stride through
-/// them ([`attn_page_order`]'s), not ascending, so a drift left after the
-/// warm-up spreads over the grid rather than biasing its widest rows.
-#[must_use]
-pub fn spread_order(len: usize) -> Vec<usize> {
-    attn_page_order(u32::try_from(len).unwrap_or(u32::MAX))
-        .into_iter()
-        .map(|i| i as usize)
-        .collect()
-}
-
 /// The bytes of q, k and v sets an attention's timed fires rotate through
 /// at least: [`WEIGHT_BYTES`]' bound, past every last-level cache, since a
 /// served fire reads each layer's kv (and its q) cold.
@@ -1237,43 +1226,6 @@ pub fn saved_text(
     text
 }
 
-/// The roofline a load weighs its fires by, one rule for every engine: the
-/// rates `chip`'s layers state where they state every one of `keys` (those
-/// the backend's estimate weighs a fire by, of `profile::rates::KEYS`) (a checked-in
-/// profile's over a saved one, `profile::Registry::resolve`); else, before
-/// the load is ready, the device's own, measured by `measure` (the backend's
-/// `pie-tune --rates` step, seconds long, its frames sized by
-/// [`timed_frames`] under the device's `max_submit` where it states one),
-/// each rate a layer states kept over the measured one, and what was
-/// measured saved to `save` (with its provenance) so later loads read it
-/// and measure nothing. The returned profile's rates are marked measured
-/// this load, where they were saved and whether a frame stopped at the
-/// bound unsettled, and the load line says so (`engine::load::line_of`).
-/// The step runs at the start of the load, its buffers of `room` (what the
-/// load's budget leaves the device, where the engine can say): where that
-/// holds less than it lays at most ([`step_bytes`]) the load is refused,
-/// as is a rate the step settled at nothing ([`unmeasured`]), before
-/// anything is saved.
-pub fn rates_at_load(
-    chip: profile::Profile,
-    keys: &[&'static str],
-    save: Option<SaveTo<'_>>,
-    room: Option<u64>,
-    max_submit: Option<std::time::Duration>,
-    measure: impl FnOnce(Option<std::time::Duration>) -> Result<Measured, String>,
-) -> Result<profile::Profile, String> {
-    resolve_at_load(
-        chip,
-        keys,
-        save,
-        room,
-        max_submit,
-        Measuring::Time,
-        StaleRates::Measured,
-        |max_submit, _| measure(max_submit),
-    )
-}
-
 /// What an engine does with a rate (or curve) a layer states of its device
 /// under a stale key (a kernel's code or the measuring method changed): a
 /// statement of the engine's, by platform.
@@ -1312,7 +1264,25 @@ impl Measuring {
     }
 }
 
-/// [`rates_at_load`] under `measuring`: where it skips, nothing is timed or
+/// The roofline a load weighs its fires by, one rule for every engine: the
+/// rates `chip`'s layers state where they state every one of `keys` (those
+/// the backend's estimate weighs a fire by, of `profile::rates::KEYS`) (a checked-in
+/// profile's over a saved one, `profile::Registry::resolve`); else, before
+/// the load is ready, the device's own, measured by `measure` (the backend's
+/// `pie-tune --rates` step, seconds long, its frames sized by
+/// [`timed_frames`] under the device's `max_submit` where it states one),
+/// each rate a layer states kept over the measured one, and what was
+/// measured saved to `save` (with its provenance) so later loads read it
+/// and measure nothing. The returned profile's rates are marked measured
+/// this load, where they were saved and whether a frame stopped at the
+/// bound unsettled, and the load line says so (`engine::load::line_of`).
+/// The step runs at the start of the load, its buffers of `room` (what the
+/// load's budget leaves the device, where the engine can say): where that
+/// holds less than it lays at most ([`step_bytes`]) the load is refused,
+/// as is a rate the step settled at nothing ([`unmeasured`]), before
+/// anything is saved.
+///
+/// Under `measuring`: where it skips, nothing is timed or
 /// saved, each key of `keys` no layer states is said, by name, to be served
 /// by the estimate, and kept as skipped in the profile
 /// (`profile::rates::Tuned::skipped`), so each choice that reads it takes
@@ -1740,14 +1710,23 @@ mod tests {
         let registry = profile::Registry::new("toy", &[], &[]);
         let facts = profile::Facts::of(&registry);
         let (chip, _) = SHELF.resolve(&registry, "Card X", &facts, None);
-        let err = rates_at_load(chip, &profile::rates::KEYS, None, None, None, |_| {
-            Ok(Measured {
-                rates: all(),
-                unsettled: false,
-                throttled: None,
-                contended: None,
-            })
-        })
+        let err = resolve_at_load(
+            chip,
+            &profile::rates::KEYS,
+            None,
+            None,
+            None,
+            Measuring::Time,
+            StaleRates::Measured,
+            |_, _| {
+                Ok(Measured {
+                    rates: all(),
+                    unsettled: false,
+                    throttled: None,
+                    contended: None,
+                })
+            },
+        )
         .unwrap_err();
         assert!(err.contains("derived/card-x.toml"), "{err}");
         assert!(err.contains("`[rates] bytes_per_ns`"), "{err}");
@@ -1813,13 +1792,15 @@ mod tests {
                 provenance: ("rates", "\"measured at load\"".to_string()),
                 registry: &registry,
             };
-            let err = rates_at_load(
+            let err = resolve_at_load(
                 chip(profile::rates::Rates::default()),
                 &profile::rates::KEYS,
                 Some(save),
                 None,
                 None,
-                |_| {
+                Measuring::Time,
+                StaleRates::Measured,
+                |_, _| {
                     Ok(Measured {
                         rates: zero,
                         unsettled: false,

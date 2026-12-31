@@ -273,7 +273,6 @@ pub fn take_engine_backend(engine_id: usize) -> Result<EngineBox> {
 /// Forgets the boot's engines, so the next boot's first is 0 again.
 pub(crate) fn reset() {
     registry().lock().unwrap().clear();
-    crate::engine::completion::reset();
 }
 
 pub fn unregister_engine(engine_id: usize) -> Result<()> {
@@ -363,6 +362,9 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         fn settle_frame(&mut self, t: &mut ::engine::fire::FrameTicket) -> ::engine::Result<()> {
             self.inner.settle_frame(t)
         }
+        fn await_device(&mut self) -> ::engine::Result<()> {
+            self.inner.await_device()
+        }
         fn publish_landed(&mut self) -> ::engine::Result<()> {
             if let Some(c) = self.inner.completion() {
                 c.publish_landed()
@@ -383,19 +385,12 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         fn register_program(
             &mut self,
             reg: &::engine::ProgramRegistration,
-        ) -> ::engine::Result<(::engine::ProgramId, ::engine::FireFacts)> {
+        ) -> ::engine::Result<::engine::ProgramId> {
             let k = self.inner.kind();
-            let id = self
-                .inner
+            self.inner
                 .programs()
                 .ok_or_else(|| ::engine::Error::unsupported(k, "register_program"))?
-                .register(reg)?;
-            let ff = self
-                .inner
-                .programs_ref()
-                .and_then(|p| p.fire_facts(id, &::engine::BindExtents::default()).ok())
-                .unwrap_or_default();
-            Ok((id, ff))
+                .register(reg)
         }
         fn close_program(&mut self, id: ::engine::ProgramId) -> ::engine::Result<()> {
             let k = self.inner.kind();
@@ -414,7 +409,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 .ok_or_else(|| ::engine::Error::unsupported(k, "bind_instance"))?
                 .bind(b)
         }
-        fn close_instance(&mut self, id: ::engine::InstanceId) -> ::engine::Result<u64> {
+        fn close_instance(&mut self, id: ::engine::InstanceId) -> ::engine::Result<()> {
             let k = self.inner.kind();
             self.inner
                 .programs()
@@ -511,7 +506,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             },
             ports: eta_ir::registry::PortMask::NONE,
             geometry: eta_ir::registry::GeometryClass::Host,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: false,
             windowed_state: false,
@@ -541,7 +535,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         device_facts: engine.device_facts().cloned(),
         readout_facts: engine.readout_facts().unwrap_or_default(),
         fire_ceiling: engine.fire_ceiling(),
-        tap_groups: engine.taps().and_then(|t| t.groups()),
         cover_fingerprint: engine.cover_fingerprint(),
         kernel_consensus_digest: engine.kernel_consensus_digest(),
         committed_covers: engine.committed_covers(),
@@ -556,7 +549,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         supports_channels: engine.channels_ref().is_some(),
         channel_hold_policy: ::engine::driver::channel_hold_policy_of(&engine),
         supports_peers: engine.peers().is_some(),
-        supports_taps: engine.taps().is_some(),
         initial_chunk_table: None,
     };
     let mut core = shard::ShardCore::new(TestEngineDriver {

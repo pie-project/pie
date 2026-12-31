@@ -638,16 +638,6 @@ impl Builder<'_> {
                  this rank's Slice, and byte offsets cannot be symbolic"
                     .to_string(),
             )),
-            Expr::SrcIndexed(template) => Err(Error::Internal(format!(
-                "SrcIndexed('{template}') reached lowering; Resolver::specialize \
-                 substitutes this instance's index, and a tensor name cannot be \
-                 symbolic"
-            ))),
-            Expr::Select { .. } => Err(Error::Internal(
-                "Select reached lowering; Resolver::specialize rewrites it into \
-                 this instance's Slice, and byte offsets cannot be symbolic"
-                    .to_string(),
-            )),
         }
     }
 

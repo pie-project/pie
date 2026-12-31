@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A model served out of the chunk pool lands the same logits, bit for bit,
 //! wherever its slots sit: its kv pages and its recurrent record in the
 //! seats' own runs, or scattered over chunks the runtime names by slot refs
@@ -14,8 +12,9 @@ use backend_metal::serve::Seated;
 use backend_metal::store::layout::{FIXED, LIST};
 use backend_metal::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine::chunk::{Evacuation, Growth};
+use engine::chunk::{Evacuation, Growth, SlotCopy};
 use engine::fire::{FoldLen, Lineage, WindowFold};
+use engine::{DeviceReach, MemoryDomain};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
@@ -690,10 +689,6 @@ pub(super) fn same(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
 }
 
 fn check(model: &str, hybrid: bool) {
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
     check_near(
         model,
         hybrid,
@@ -863,11 +858,9 @@ fn check_placed(
 /// at the refs they lay in, the seats' logits bit for bit.
 #[test]
 fn a_refused_evacuation_moves_nothing() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     for model in ["qwen3(layers=2,size=0p6b)", "qwen35(layers=4,size=d0p8b)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
@@ -942,120 +935,119 @@ fn a_refused_evacuation_moves_nothing() {
     }
 }
 
+/// A hybrid's record and a kv page moved out to the slot file mid-decode,
+/// their slots written over, and moved back read as they lay, byte for byte,
+/// and the decode runs on to the bit as one that moved nothing. The page
+/// lies last in its disk chunk and the record's pieces side by side in the
+/// next, so a slot's aligned span covers bytes of its neighbours'.
+#[test]
+fn a_record_and_a_page_come_back_from_disk_as_they_lay() {
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
+    const STEPS: usize = 8;
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = load_with(&fixture, CONTEXT);
+    let facts = shell.pool_chunk_facts();
+    let layout = shell.pool_layout();
+    let per = |id| facts.shape(id).expect("a hybrid's shape").slots_per_chunk;
+    let (per_list, per_fixed) = (per(LIST), per(FIXED));
+    let place = Placement::Refs {
+        first: layout.free_chunk(),
+        paged: paged(Some(per_list)),
+        per_list: Some(per_list),
+        per_fixed,
+        pieces: layout.pieces,
+        ring: None,
+    };
+    shell
+        .commit_segments((layout.free_chunk() + place.held()).div_ceil(facts.segment_chunks))
+        .expect("the segments commit");
+
+    let dir = Profiles::new("record-to-disk");
+    let chunks = 1 + (1 + layout.pieces).div_ceil(per_fixed);
+    let budget = u64::from(chunks) * shell.disk_chunk_bytes();
+    let seated = shell
+        .seat_disk_kv(Some(budget), Some(&dir.path()), SEATS, CONTEXT)
+        .expect("the slot file opens");
+    assert_eq!(seated, chunks);
+
+    let trace = &fixture.trace;
+    let want = serve(&mut shell, trace, &place, STEPS, usize::MAX, &mut |_| {});
+    let got = serve(&mut shell, trace, &place, STEPS, STEPS / 2, &mut |shell| {
+        let device = MemoryDomain::Device {
+            ordinal: 0,
+            reach: DeviceReach::HostShared,
+        };
+        // Each shape's slots `(on the device, on disk)`.
+        let page = vec![(place.page(0, 0), per_list - 1)];
+        let record = (place.record(0).into_iter())
+            .zip(per_fixed + 1..)
+            .collect::<Vec<_>>();
+        let moved = [(LIST, page), (FIXED, record)];
+        let slots: Vec<_> = (moved.iter())
+            .flat_map(|(shape, slots)| slots.iter().map(|&(slot, _)| (*shape, slot)))
+            .collect();
+        let copy = |shell: &mut Shell, out: bool| {
+            for (shape, slots) in &moved {
+                let (src, dst) = if out {
+                    (device, MemoryDomain::LocalDisk)
+                } else {
+                    (MemoryDomain::LocalDisk, device)
+                };
+                let turn = |&(slot, disk)| if out { (slot, disk) } else { (disk, slot) };
+                shell
+                    .copy_slots(&SlotCopy {
+                        shape: *shape,
+                        src,
+                        dst,
+                        slots: slots.iter().map(turn).collect(),
+                        runs: Vec::new(),
+                    })
+                    .expect("the slots move");
+            }
+            shell.settle_copies().expect("the copies land");
+        };
+        let lay = shell.read_slots(&slots).expect("the slots read");
+        assert!(
+            lay[0].iter().any(|&byte| byte != 0) && lay[1..].concat().iter().any(|&byte| byte != 0),
+            "the page and the record hold something"
+        );
+        copy(shell, true);
+        let over: Vec<Vec<u8>> = lay.iter().map(|bytes| vec![0xa5; bytes.len()]).collect();
+        shell.write_slots(&slots, &over).expect("written over");
+        assert!(shell.read_slots(&slots).expect("the slots read") == over);
+        copy(shell, false);
+        let back = shell.read_slots(&slots).expect("the slots read");
+        for ((slot, lay), back) in slots.iter().zip(&lay).zip(&back) {
+            assert!(lay == back, "slot {slot:?} came back other than it lay");
+        }
+    });
+    same("decoding on past a move to disk and back", &got, &want);
+}
+
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     check("qwen3(layers=2,size=0p6b)", false);
 }
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     check("gemma4(layers=1,size=e4b,vision=false)", false);
 }
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
-    let _device = crate::device_alone();
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
     check("qwen35(layers=4,size=d0p8b)", true);
-}
-
-/// A gated-delta model's prompts, served under the device's own profile,
-/// take the scan its load measured faster at their rows: the chunked one
-/// where the load's own timings say so of either prompt, whichever way they
-/// fell. The fixture is Qwen3.5-0.8B's head shape (16 key and 16 value
-/// heads, 128 wide), on an Apple10 GPU, whose profile picks the prompt scan
-/// by measurement. The load's walk and timings fire before the recording
-/// starts: what it keeps is what the served prompts and decodes fired.
-#[test]
-fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
-    let family = backend_metal::device::Context::bind()
-        .expect("the device binds")
-        .family();
-    if !backend_metal::kernels_metal::tuning::apple10(family) {
-        eprintln!("skipping: the measured prompt scan is Apple10's");
-        return;
-    }
-    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
-    let mut shell = Load::default()
-        .boot(&fixture)
-        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
-        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
-    let _ = backend_metal::encode::record_fired(true);
-    serve(
-        &mut shell,
-        &fixture.trace,
-        &Placement::Seats,
-        2,
-        usize::MAX,
-        &mut |_| {},
-    );
-    let fired = backend_metal::encode::record_fired(false);
-    let chunked = prompts().iter().any(|prompt| {
-        let rows = prompt.len() as u32;
-        let chunk = backend_metal::kernels_metal::ssm::GDN_CHUNK_ROWS;
-        shell.tuning().gdn_chunked((16, 16, 128, 128), rows, chunk)
-    });
-    assert_eq!(
-        fired.contains(&"ssm/gdn_chunk.metal"),
-        chunked,
-        "the served prompts fired {fired:?}"
-    );
-    assert!(shell.tuning().gdn_costs((16, 16, 128, 128)).is_some());
-}
-
-/// A gated-delta layer's grouped in-projection lands its two halves where
-/// its split would copy them, when its prompt's product runs on the
-/// tensor-op tile and the split falls on its column tiles: the packed
-/// fixture's (Qwen3.5-0.8B's head shape, a 6144-column convolved half and a
-/// 2048-column gate) prompts of 150 and 90 rows fire no copy of a split.
-/// Prefills only, recorded after the load: a decode's product of one row
-/// runs on the vector forms, whose split copies.
-#[test]
-fn a_prompt_lands_its_projections_split_without_a_copy() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
-    let family = backend_metal::device::Context::bind()
-        .expect("the device binds")
-        .family();
-    if !backend_metal::kernels_metal::tuning::apple10(family) {
-        eprintln!("skipping: the tensor-op tile is Apple10's");
-        return;
-    }
-    // Packed as an import lays a served artifact: the in-projection's qkv
-    // and z one product split back after it, beta and alpha one product.
-    let model = "qwen35(layers=4,size=d0p8b)";
-    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
-    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces: {}", why.0));
-    let shape = poem_compiler::pack::shape(&trace);
-    let fixture = fixture_from(poem_compiler::pack::pack_as(trace, &shape), "packed-qwen35");
-    let mut shell = Load::default()
-        .boot(&fixture)
-        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
-        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
-    let _ = backend_metal::encode::record_fired(true);
-    serve(
-        &mut shell,
-        &fixture.trace,
-        &Placement::Seats,
-        0,
-        usize::MAX,
-        &mut |_| {},
-    );
-    let fired = backend_metal::encode::record_fired(false);
-    assert!(
-        !fired.contains(&"gather/deinterleave.metal"),
-        "the prompts copied a split: {fired:?}"
-    );
 }
 
 /// Caps each buffer of a pool loaded while it lives, so a small model's range
@@ -1082,10 +1074,9 @@ impl Drop for OverBuffers {
 /// buffer's place from the first, give the seats' logits.
 #[test]
 fn a_pool_over_buffers_serves_the_same_logits() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let _over = OverBuffers::segments(128 << 20);
     check("qwen3(layers=2,size=0p6b)", false);
     check("qwen35(layers=4,size=d0p8b)", true);
@@ -1099,10 +1090,9 @@ fn a_pool_over_buffers_serves_the_same_logits() {
 /// first mid-decode, give the seats' logits.
 #[test]
 fn a_pool_over_a_few_buffers_serves_the_same_logits() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     for (model, hybrid) in [
         ("qwen3(layers=2,size=0p6b)", false),
         ("qwen35(layers=4,size=d0p8b)", true),
@@ -1134,11 +1124,9 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
 /// whole record's under the profile's own chunk.
 #[test]
 fn a_record_in_pieces_serves_the_whole_records_logits() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let model = "qwen35(layers=4,size=d0p8b)";
     const CHUNK: u64 = 512 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
@@ -1156,98 +1144,4 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         &cut,
         &whole,
     );
-}
-
-/// The pools a GDN hybrid's catalog trace lays on this device, no weights
-/// landed: one chunk space with a list, a record and an rs buffer shape, none
-/// pinned; segments commit from the bottom and go back.
-#[test]
-#[allow(unsafe_code)]
-fn a_reserved_hybrid_pool_states_shared_chunks() {
-    let _device = crate::device_alone();
-    use backend_metal::store::layout::Layout;
-    use backend_metal::store::{Pools, Rows};
-
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
-    let name = "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16";
-    let trace = poem_compiler::catalog::deployment(name)
-        .expect("the deployment is listed")
-        .trace(Platform::Metal);
-    let device = backend_metal::Context::bind().expect("the system device");
-    let facts = backend_metal::store::kv::probe(&trace).expect("the kv facts");
-    let budgets = poem_compiler::Budgets::of(Budget::new(SEATS, 64));
-    let recipe = backend_metal::chunks::recipe(&trace, &budgets).expect("a recipe");
-    let rs = backend_metal::rs::Layout::read(&trace).expect("the rs layout");
-    let rows = Rows::plan(&trace, &recipe, &facts, rs.as_ref())
-        .unwrap_or_else(|why| panic!("{name}: the recipe and this shell disagree: {why}"));
-    let chunk = rows.chunk_bytes;
-    let segment = backend_metal::store::pool::segment_chunks(chunk);
-    let layout = Layout::new(
-        chunk,
-        3 * segment,
-        segment,
-        rows.tokens,
-        [rows.list_bytes, rows.fixed_bytes],
-        rows.pieces,
-        SEATS,
-        4,
-    )
-    .expect("a layout")
-    // The state maps' run of the engine's tables, as a load sizes it.
-    .with_tables(
-        u32::try_from(Pools::map_bytes(rows.state_rows(), 4).div_ceil(chunk))
-            .expect("a chunk count"),
-    );
-    let paging =
-        backend_metal::store::kv::Paging::of(rows.tokens, 256, SEATS, 1).expect("a paging");
-    let bands = rows.bands.clone();
-    let mut pools = Pools::reserve(&device, rows, layout, paging).expect("a pool");
-    let facts = pools.chunk_facts();
-    eprintln!(
-        "{name}: {} chunks of {} B, segments {:?}, shapes {:?}",
-        facts.total_chunks,
-        facts.chunk_bytes,
-        facts.segments,
-        facts
-            .shapes
-            .iter()
-            .map(|s| (s.id.0, s.kind, s.slot_bytes, s.slots_per_chunk))
-            .collect::<Vec<_>>()
-    );
-    facts.validate().expect("the facts hang together");
-    eprintln!("{name}: bands {bands:?}");
-    assert_eq!(
-        pools.bands().iter().sum::<u32>() as usize,
-        bands.iter().map(Vec::len).sum::<usize>()
-    );
-    for id in [LIST, FIXED] {
-        let shape = facts.shape(id).expect("the shape stands");
-        assert!(shape.pinned.is_none());
-        assert!(shape.slot_bytes * u64::from(shape.slots_per_chunk) <= facts.chunk_bytes);
-    }
-    assert_eq!(facts.chunk_bytes % facts.shape(LIST).unwrap().slot_bytes, 0);
-    assert_eq!(facts.segments.max, 3);
-    assert!(
-        facts.act_chunks.is_empty(),
-        "a layout with no activation span states none"
-    );
-    if facts.segments.growth != Growth::Bottom {
-        assert_eq!(facts.segments.committed, 3);
-        return;
-    }
-    // The engine's tables run is backed from the load: its segments, and
-    // no other.
-    assert_eq!(
-        facts.segments.committed,
-        (1 + pools.layout().tables).div_ceil(segment)
-    );
-    pools.commit_segments(2).expect("two segments");
-    assert_eq!(pools.chunk_facts().segments.committed, 2);
-    assert!(pools.committed_bytes() >= 2 * u64::from(segment) * chunk);
-    // SAFETY: nothing ran on this pool.
-    unsafe { pools.release_segments(1) }.expect("one goes back");
-    assert_eq!(pools.chunk_facts().segments.committed, 1);
 }

@@ -37,7 +37,7 @@ runs:
       shell: bash
       run: brew install cmake ninja libomp
 
-    # kernels-slang compiles its modules at build time: SPIR-V (vulkan) and
+    # backend-gpu compiles its modules at build time: SPIR-V (vulkan) and
     # WGSL (wgpu).
     - if: contains(inputs.features, 'vulkan') || contains(inputs.features, 'wgpu')
       shell: bash
@@ -59,6 +59,35 @@ runs:
           *.zip) 7z x -o"${RUNNER_TEMP}/slang" "${RUNNER_TEMP}/${asset}" >/dev/null; echo "PIE_SLANGC=${RUNNER_TEMP}/slang/bin/slangc.exe" >> "$GITHUB_ENV" ;;
           *)     tar xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/slang"; echo "PIE_SLANGC=${RUNNER_TEMP}/slang/bin/slangc" >> "$GITHUB_ENV" ;;
         esac
+
+    # nvcc builds backend-cuda's Hopper prefill, which a build without one
+    # leaves out: named here, it has to be there. The CUDA container brings it.
+    - if: runner.os == 'Linux' && contains(inputs.features, 'cuda')
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -x /usr/local/cuda/bin/nvcc ]; then
+          arch=x86_64; [ "$(uname -m)" = aarch64 ] && arch=sbsa
+          curl -fsSL --retry 6 --retry-all-errors -o "${RUNNER_TEMP}/cuda-keyring.deb" \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${arch}/cuda-keyring_1.1-1_all.deb"
+          sudo dpkg -i "${RUNNER_TEMP}/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-0
+        fi
+        /usr/local/cuda/bin/nvcc --version
+        echo "PIE_NVCC=/usr/local/cuda/bin/nvcc" >> "$GITHUB_ENV"
+
+    # nvcc's three files beside rustc's crates pass a hosted runner's 16 GB.
+    - if: runner.os == 'Linux' && runner.environment == 'github-hosted' && contains(inputs.features, 'cuda')
+      shell: bash
+      run: |
+        free -g; df -h /
+        sudo swapoff -a || true
+        sudo rm -f /pie.swap
+        sudo fallocate -l 10G /pie.swap
+        sudo chmod 600 /pie.swap
+        sudo mkswap /pie.swap
+        sudo swapon /pie.swap
 
     # The toolkit must match the CUDA 13 ABI backend-cuda's cudarc line pins.
     - if: runner.os == 'Windows' && contains(inputs.features, 'cuda')
@@ -103,7 +132,7 @@ runs:
           ~/.cargo/git
           target
           C:/t/pie
-          C:/t/pie-inferlets
+          C:/t/pie-wasm
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
 
@@ -115,7 +144,7 @@ runs:
           ~/.cargo/git
           target
           C:/t/pie
-          C:/t/pie-inferlets
+          C:/t/pie-wasm
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
 

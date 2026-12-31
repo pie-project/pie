@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::engine::{LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
+use crate::engine::{LaneFault, StepDone, StepOutcome};
 use crate::error::{Error, Result};
-use crate::fire::{FireTicket, FrameId, Masking, Readout, Step};
+use crate::fire::{FireTicket, FrameId, Step};
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
-    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
-    ReadoutFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration, ReadoutFacts,
 };
 
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
@@ -144,10 +143,6 @@ impl MeshDims {
         }
     }
     #[must_use]
-    pub const fn replica_shards(&self) -> u32 {
-        self.pp.saturating_mul(self.tp)
-    }
-    #[must_use]
     pub const fn total_shards(&self) -> u32 {
         self.dp
             .saturating_mul(self.ep)
@@ -194,14 +189,6 @@ impl PipelineRole {
     #[must_use]
     pub const fn owns_eta(self) -> bool {
         matches!(self, Self::Solo | Self::Tail)
-    }
-    #[must_use]
-    pub const fn receives_upstream(self) -> bool {
-        matches!(self, Self::Interior | Self::Tail)
-    }
-    #[must_use]
-    pub const fn sends_downstream(self) -> bool {
-        matches!(self, Self::Head | Self::Interior)
     }
 }
 
@@ -349,7 +336,6 @@ pub struct ShardFacts {
     pub device_facts: Option<DeviceFacts>,
     pub readout_facts: ReadoutFacts,
     pub fire_ceiling: Option<FireCeiling>,
-    pub tap_groups: Option<TapGroups>,
     pub cover_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_consensus_digest: Option<[u8; 32]>,
@@ -363,7 +349,6 @@ pub struct ShardFacts {
     #[serde(default)]
     pub channel_hold_policy: ChannelHoldPolicy,
     pub supports_peers: bool,
-    pub supports_taps: bool,
     #[serde(default)]
     pub supports_vm_memory: bool,
     /// The shard packs the records of partly filled chunks to free whole ones.
@@ -592,70 +577,18 @@ pub struct StepControl {
     pub qo_indptr: Vec<u32>,
     #[serde(default, with = "u32_vec_bytes")]
     pub positions: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub kv_len: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub write_page: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub write_offset: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub fold_counts: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub readout_indices: Vec<u32>,
-    #[serde(default)]
-    pub mask_bits: Vec<Option<Masking>>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub beam_parents: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub rs_commit_bits: Vec<u32>,
-    #[serde(default, with = "u32_vec_bytes")]
-    pub adapter_slots: Vec<u32>,
 }
 
 impl StepControl {
-    pub const NO_ADAPTER: u32 = u32::MAX;
-
     #[must_use]
-    pub fn from_step(step: &Step, page_size: u32) -> StepControl {
-        let page_size = page_size.max(1);
-        let lane_count = step.lanes.len();
+    pub fn from_step(step: &Step) -> StepControl {
         let total_rows: usize = step.lanes.iter().map(|l| l.rows() as usize).sum();
-        let has_mask = step.lanes.iter().any(|l| l.mask.is_some());
-        let has_adapter = step.lanes.iter().any(|l| l.adapter.is_some());
-        let has_fold = step
-            .lanes
-            .iter()
-            .any(|l| matches!(l.rs, crate::fire::RsVerb::Fold));
-
         let mut c = StepControl {
             tokens: Vec::with_capacity(total_rows),
-            qo_indptr: Vec::with_capacity(lane_count + 1),
+            qo_indptr: Vec::with_capacity(step.lanes.len() + 1),
             positions: Vec::with_capacity(total_rows),
-            kv_len: Vec::with_capacity(lane_count),
-            write_page: Vec::with_capacity(total_rows),
-            write_offset: Vec::with_capacity(total_rows),
-            fold_counts: if has_fold {
-                Vec::with_capacity(lane_count)
-            } else {
-                Vec::new()
-            },
-            readout_indices: Vec::new(),
-            mask_bits: if has_mask {
-                Vec::with_capacity(lane_count)
-            } else {
-                Vec::new()
-            },
-            beam_parents: Vec::new(),
-            rs_commit_bits: Vec::with_capacity(lane_count),
-            adapter_slots: if has_adapter {
-                Vec::with_capacity(lane_count)
-            } else {
-                Vec::new()
-            },
         };
         c.qo_indptr.push(0);
-        let mut cursor = 0u32;
-
         for lane in &step.lanes {
             let rows = lane.rows();
             c.tokens.extend_from_slice(&lane.tokens);
@@ -667,45 +600,7 @@ impl StepControl {
             for i in lane.positions.len()..rows as usize {
                 c.positions.push(lane.kv.held.saturating_add(i as u32));
             }
-            let held = lane.kv.held;
-            c.kv_len.push(held.saturating_add(rows));
-
-            let kv_pages = lane.tables.first().map_or(&[][..], |(_, p)| p.as_slice());
-            for r in 0..rows {
-                let slot = held.saturating_add(r);
-                c.write_page.push(
-                    kv_pages
-                        .get((slot / page_size) as usize)
-                        .copied()
-                        .unwrap_or(0),
-                );
-                c.write_offset.push(slot % page_size);
-            }
-            if has_fold {
-                c.fold_counts
-                    .push(if matches!(lane.rs, crate::fire::RsVerb::Fold) {
-                        rows
-                    } else {
-                        0
-                    });
-            }
-            match &lane.readout {
-                Readout::Last if rows > 0 => c.readout_indices.push(cursor + rows - 1),
-                Readout::Rows(idxs) => c
-                    .readout_indices
-                    .extend(idxs.iter().map(|&i| cursor.saturating_add(i))),
-                Readout::Last | Readout::None => {}
-            }
-            if has_mask {
-                c.mask_bits.push(lane.mask.clone());
-            }
-            c.rs_commit_bits.push(1);
-            if has_adapter {
-                c.adapter_slots
-                    .push(lane.adapter.unwrap_or(Self::NO_ADAPTER));
-            }
-            cursor = cursor.saturating_add(rows);
-            c.qo_indptr.push(cursor);
+            c.qo_indptr.push(c.rows().saturating_add(rows));
         }
         c
     }
@@ -735,23 +630,6 @@ impl ControlPlan {
     pub fn base(&self) -> &StepControl {
         match self {
             ControlPlan::Inline(c) | ControlPlan::Overlay { host_base: c, .. } => c,
-        }
-    }
-    #[must_use]
-    pub fn into_base(self) -> StepControl {
-        match self {
-            ControlPlan::Inline(c) | ControlPlan::Overlay { host_base: c, .. } => c,
-        }
-    }
-    #[must_use]
-    pub fn is_device_lane(&self, lane: usize) -> bool {
-        match self {
-            ControlPlan::Inline(_) => false,
-            ControlPlan::Overlay {
-                device_lane_mask, ..
-            } => device_lane_mask
-                .get(lane / 64)
-                .is_some_and(|w| (w & (1u64 << (lane % 64))) != 0),
         }
     }
 }
@@ -895,12 +773,20 @@ pub enum ShardMutation {
     BackMore {
         chunks: u32,
     },
+    /// The shard reads the system's pressure and its host's room and moves
+    /// its budget to them, as it does ahead of a fire: what an idle runtime
+    /// sends, so memory is given back, and room taken up again, with no fire
+    /// to do it. A move is told as [`ShardEvent::CapacityChanged`].
+    TickBudget,
     /// The bytes of pool chunks the shard lends the engine's own weight
     /// caches (`WeightShape::lendable`), cut to at most `cap` where given
     /// (the loan split again within it): answers the bytes lent after, as
     /// `ApplyResult::U64`. The ranks of one tensor-parallel stage fire in
     /// lockstep, so the group cuts each to the least of them.
     CapWeightLoan(Option<u64>),
+    /// Waits until the device is done with every fire posted before
+    /// ([`crate::Engine::await_device`]).
+    AwaitDevice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -913,7 +799,6 @@ pub enum ApplyResult {
     U32Vec(Vec<u32>),
     ProgramRegistered {
         id: ProgramId,
-        fire_facts: FireFacts,
     },
     BoundInstance(BoundInstance),
     RegisteredChannel(RegisteredChannel),
@@ -990,7 +875,6 @@ pub enum ShardEvent {
         #[serde(default)]
         outbound_drained: bool,
     },
-    Tapped(Tapped),
     EvictedDroppable {
         kind: PageKind,
         pages: Vec<u32>,
@@ -1151,10 +1035,7 @@ const KNOWN_VERBS: &[&str] = &[
     "prewarm_programs",
     "close_program",
     "program_facts",
-    "adapter_key",
-    "fire_facts",
     "guest_state",
-    "standing_after",
     "rebind_slots",
     "bind_instance",
     "close_instance",
@@ -1174,7 +1055,6 @@ const KNOWN_VERBS: &[&str] = &[
     "evacuate",
     "copy_slots",
     "copy_kv",
-    "copy_state",
     "weight_residency",
     "weight_uses",
 ];
@@ -1260,14 +1140,13 @@ pub trait Backend: Send {
         &mut self,
         frame_id: FrameId,
         frame: &crate::fire::FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<crate::fire::FrameTicket> {
         let steps = frame
             .steps
             .iter()
             .map(|step| StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
+                control: ControlPlan::Inline(StepControl::from_step(step)),
                 step: step.clone(),
                 inbound_cells: Vec::new(),
             })
@@ -1322,55 +1201,4 @@ pub enum WireResponse {
     Opened(std::result::Result<Box<ShardFacts>, WireError>),
     Applied(std::result::Result<ApplyAck, WireError>),
     Events(Vec<ShardEvent>),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fire::{KvDelta, Lane};
-
-    #[test]
-    fn step_control_round_trips_mixed_lanes() {
-        let step = Step {
-            lanes: vec![
-                Lane {
-                    slot: 0,
-                    tokens: vec![10, 11, 12],
-                    positions: vec![0, 1, 2],
-                    kv: KvDelta {
-                        held: 0,
-                        ..KvDelta::default()
-                    },
-                    readout: Readout::Last,
-                    adapter: Some(2),
-                    ..Lane::default()
-                },
-                Lane {
-                    slot: 1,
-                    tokens: vec![99],
-                    positions: vec![16],
-                    kv: KvDelta {
-                        held: 16,
-                        ..KvDelta::default()
-                    },
-                    readout: Readout::Last,
-                    ..Lane::default()
-                },
-            ],
-            ..Step::default()
-        };
-        let ctrl = StepControl::from_step(&step, 16);
-        assert_eq!((ctrl.lanes(), ctrl.rows()), (2, 4));
-        assert_eq!(ctrl.qo_indptr, vec![0, 3, 4]);
-        assert_eq!(ctrl.kv_len, vec![3, 17]);
-        assert_eq!(ctrl.readout_indices, vec![2, 3]);
-        assert_eq!(ctrl.adapter_slots, vec![2, StepControl::NO_ADAPTER]);
-
-        let plan = ControlPlan::Overlay {
-            host_base: ctrl,
-            device_lane_mask: vec![0b10],
-            comm_id: CommId(7),
-        };
-        assert!(!plan.is_device_lane(0) && plan.is_device_lane(1));
-    }
 }

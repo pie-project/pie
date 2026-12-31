@@ -2,34 +2,11 @@
 //! DSpark window with its sinks, against host references (backend-cuda's
 //! `attn/kv_window.cu` and `attn/compressed/decode.cu`).
 
+use crate::common::host::{CELLS, PAGES, PS, Rng, kv_pool};
 use backend_xla::bench::{Bench, assert_close, round_bf16};
-use backend_xla::handle::{KvPool, RaggedTensor, RecurrentPool, Tensor};
+use backend_xla::handle::{RaggedTensor, RecurrentPool};
 use backend_xla::lower::attn;
 use dtype::Dtype;
-
-const PS: usize = 4;
-/// Request 0 holds pages 3, 1, 4; request 1 pages 0, 2.
-const PAGES: [&[u32]; 2] = [&[3, 1, 4], &[0, 2]];
-const CELLS: usize = 5 * PS;
-
-fn kv_pool(b: &mut Bench, keys: Tensor) -> KvPool {
-    let indices: Vec<i32> = PAGES
-        .iter()
-        .flat_map(|p| p.iter().map(|&x| x as i32))
-        .collect();
-    KvPool {
-        keys,
-        values: keys,
-        page_indices: b.i32(indices.len() as u32, 1, &indices),
-        page_indptr: b.i32(3, 1, &[0, 3, 5]),
-        page_size: PS as i32,
-        max_pages: 3,
-        seq_stride: u64::from(keys.width),
-        head_stride: u64::from(keys.width),
-        keys_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
-        values_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
-    }
-}
 
 #[test]
 fn a_replay_floor_marks_its_lanes_or_reads_their_state() {
@@ -101,13 +78,8 @@ fn a_window_with_sinks_reads_the_keys_that_end_at_its_position() {
     let ends = [9i32, 9, 6, 1];
     let reqs = [0i32, 0, 1, 1];
     let rows = ends.len();
-    let mut seed = 11u64;
-    let mut next = || {
-        seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        round_bf16(((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
-    };
+    let mut rng = Rng(11);
+    let mut next = || round_bf16(rng.next());
     let q: Vec<f32> = (0..rows * heads * d).map(|_| next()).collect();
     let kv: Vec<f32> = (0..CELLS * d).map(|_| next()).collect();
     let sinks: Vec<f32> = (0..heads).map(|_| next()).collect();

@@ -1,16 +1,14 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Weights, contract_for};
 use poem_compiler::testing;
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, PAGE, VOCAB};
 use backend_cuda::serve::Attached;
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::ProgramRegistration;
 use engine::fire::{Mask, Masking, Readout};
 use engine::runahead::Runahead;
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::container::{
     ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
@@ -18,56 +16,13 @@ use eta_ir::container::{
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Port, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
+use poem::Request;
 use poem_compiler::Budget;
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const SM_SCALE: f32 = 0.125;
-const KV_ROW: &str = "kv";
-const PAGE: u32 = 16;
 const PROMPT: u32 = 20;
 /// The pool every beam's mask spans: the prompt, then a slot a beam.
 const KEYS: u32 = 32;
 const MAX_BEAMS: u32 = 5;
-
-/// One attention layer whose masked lanes read by their masks.
-struct Micro;
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, SM_SCALE, None, None, None, true, None,
-            None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
 
 fn shell(trace: poem::Trace, path: &Path, runahead: Runahead) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
@@ -177,18 +132,11 @@ fn bind(shell: &mut Shell, beams: u32, device: PortMask) -> engine::InstanceId {
 /// land.
 fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> engine::InstanceId {
     let bound = crate::bound::logits(beam_step(beams), VOCAB).expect("the beam step binds");
-    let stages = compile_bound(&bound);
-    let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
-        .register_program(&ProgramRegistration {
-            program_hash: 0xbea0 + u64::from(beams),
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch,
-            ..Default::default()
-        })
+        .register_program(&crate::guest::registration(
+            &bound,
+            0xbea0 + u64::from(beams),
+        ))
         .expect("the program registers");
     let tokens: Vec<u8> = (0..beams)
         .flat_map(|beam| (token(beam) as i32).to_le_bytes())
@@ -203,12 +151,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
     let positions: Vec<u8> = (0..beams).flat_map(|_| 999u32.to_le_bytes()).collect();
     let count = bound.container.channels.len();
     let ids: Vec<engine::ChannelId> = (1..=count as u64).map(engine::ChannelId).collect();
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
+    let mut guest = crate::guest::Guest::in_shell(shell);
     let adopted: Vec<Option<std::sync::Arc<backend_cuda::program::Endpoint>>> = if shared {
         bound
             .container
@@ -242,10 +185,6 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
     } else {
         vec![None; count]
     };
-    let slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| shared,
-    );
     let extents = Extents {
         row_count: beams,
         token_count: beams,
@@ -253,12 +192,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
         query_len: beams,
         ..Extents::default()
     };
-    let (scratch, pair) = guest.places(
-        (program, extents),
-        &shell
-            .guest_state(program, extents)
-            .expect("the program's guest state"),
-    );
+    let seat = guest.seat(shell, program, extents, |_| shared);
     shell
         .bind_program(
             program,
@@ -268,14 +202,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
             device,
             &adopted,
             &ids,
-            backend_cuda::program::Slots {
-                instance_chunks: None,
-                instance: slots.0,
-                rings: slots.1,
-                scratch,
-                pair,
-                pair_generation: 0,
-            },
+            seat,
         )
         .expect("the instance binds")
 }
@@ -354,7 +281,7 @@ fn a_decode_envelope_packs_its_device_mask_into_each_lane() {
     if !crate::common::require_device() {
         return;
     }
-    let trace = poem::trace_hybrid("envelope-micro", &Micro, Platform::Cuda);
+    let trace = micro::masked_trace("envelope-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 3307).write(dir.path());
     let device = PortMask::of(&[Port::EmbedTokens, Port::AttnMask]);

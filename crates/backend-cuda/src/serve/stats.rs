@@ -66,20 +66,6 @@ impl Shell {
         &self.specs
     }
 
-    /// Number of registered C-ABI `PieKernelVtable` plugins on this shard
-    /// (including consolidated `pie-kernels-cuda` entries and drop-in `.so` packs).
-    #[must_use]
-    pub fn plugin_count(&self) -> usize {
-        self.packs.plugin_count()
-    }
-
-    /// Number of `attn.paged` dispatches executed via Tier-1 `.poem`
-    /// `PoemConfigure` (`paged.cu`) on this shard since load.
-    #[must_use]
-    pub fn attn_paged_dispatches(&self) -> u64 {
-        self.packs.attn_paged_dispatches()
-    }
-
     /// Post-`CoverSelect` consensus digest of the active kernel realization plan.
     #[must_use]
     pub fn plan_digest(&self) -> poem_ir::PlanDigest {
@@ -564,11 +550,6 @@ impl Shell {
         self.pools.row_blocks()
     }
 
-    /// See `WeightCache::uses`.
-    pub fn weight_uses(&mut self) -> crate::Result<engine::chunk::WeightUses> {
-        self.pools.weight_uses(self.device.stream())
-    }
-
     /// From here on lanes name their slots by slot ref.
     pub fn take_refs(&mut self) {
         self.pools.take_refs();
@@ -674,6 +655,11 @@ impl Shell {
         let swap = (!super::diag::on().tier_inline).then(|| self.device.swap_stream());
         self.pools
             .copy_tier_slots(self.device.stream(), swap, shape, from, to, pairs)
+    }
+
+    /// Waits until everything enqueued so far has run, on every stream.
+    pub fn synchronize(&self) -> crate::Result<()> {
+        self.device.synchronize()
     }
 
     /// Waits, on the host, until every move between the device and the host

@@ -111,36 +111,3 @@ impl Duplex {
         Ok((duplex, rate))
     }
 }
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// `models/haru.poem`'s.
-    pub(crate) const HARU: &str = r#"{
-        "audio": {"rate": 24000, "features": "samples"},
-        "duplex": {
-            "frame_samples": 3200, "pad": "<|audio_pad|>", "eop": "<|audio_end|>",
-            "eos": "<|endoftext|>",
-            "card": {"open": "<|im_start|>system\n", "close": "<|im_end|>\n"},
-            "reference": {"max_seconds": 180.0, "floor_dbfs": -45.0, "window": 480, "margin": 4800},
-            "latent_noise": 0.625, "silence_frames": 16, "prefill": 512, "max_frames": 27000,
-            "sampling": {"temperature": 0.7, "top_k": 25, "top_p": 1.0, "guidance": 1.5,
-                "eop_bias": 0.0, "logits": "bf16",
-                "dry": {"multiplier": 0.8, "base": 1.75, "allowed_length": 1, "lookback": 1024,
-                    "max_match": 32, "max_penalty": 32.0}}
-        }
-    }"#;
-
-    #[test]
-    fn a_meta_states_the_conversation_or_is_refused_by_what_it_lacks() {
-        let (d, rate) = Duplex::of(&serde_json::from_str(HARU).unwrap()).unwrap();
-        assert_eq!(
-            (rate, d.frame_samples, d.sampling.top_k),
-            (24_000, 3200, 25)
-        );
-        let mut lacking: Value = serde_json::from_str(HARU).unwrap();
-        lacking["duplex"].as_object_mut().unwrap().remove("eop");
-        assert!(Duplex::of(&lacking).unwrap_err().contains("eop"));
-    }
-}

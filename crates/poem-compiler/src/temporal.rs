@@ -168,7 +168,6 @@ pub fn plan_with_order(
         &arena::voxel_growth(trace, &classes),
         budgets.voxels.as_ref(),
     );
-    let report = crate::compiled::CompileReport::analyze(trace);
     Ok(CompiledModel {
         voxel_growth,
         max_voxels: budgets
@@ -189,7 +188,6 @@ pub fn plan_with_order(
         units_of,
         patches,
         voxels,
-        report,
     })
 }
 

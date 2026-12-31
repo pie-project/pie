@@ -1,6 +1,5 @@
-//! The workers a process's passes may run on: the worker policy's
-//! executors for it, else those the cluster's placement named
-//! (`placement/helpers`). Workers named by id are reached through the
+//! The workers a process's passes may run on: those the cluster's placement
+//! named (`placement/helpers`). Workers named by id are reached through the
 //! [`Dialer`] the worker's link layer installs.
 
 use std::collections::HashMap;
@@ -31,11 +30,6 @@ pub fn set_dialer(dialer: Option<Arc<dyn Dialer>>) {
     *DIALER.write().unwrap() = dialer;
 }
 
-/// Whether passes can go anywhere but home.
-pub fn reachable() -> bool {
-    DIALER.read().unwrap().is_some()
-}
-
 pub(crate) fn set(pid: ProcessId, workers: Vec<String>) {
     if !workers.is_empty() {
         NAMED.lock().unwrap().insert(pid, workers);
@@ -57,17 +51,10 @@ pub(crate) fn forget(pid: ProcessId) {
     NAMED.lock().unwrap().remove(&pid);
 }
 
-/// Where `pid`'s pass may go, best first, each by the worker's id; `policy`
-/// is the worker policy's executors for it. A worker that cannot be reached
-/// (this one among them) is passed over.
-pub(crate) async fn candidates(
-    pid: ProcessId,
-    policy: &[String],
-) -> Vec<(String, Arc<dyn PrefillPeer>)> {
-    let named = match policy {
-        [] => NAMED.lock().unwrap().get(&pid).cloned().unwrap_or_default(),
-        some => some.to_vec(),
-    };
+/// Where `pid`'s pass may go, best first, each by the worker's id. A worker
+/// that cannot be reached (this one among them) is passed over.
+pub(crate) async fn candidates(pid: ProcessId) -> Vec<(String, Arc<dyn PrefillPeer>)> {
+    let named = NAMED.lock().unwrap().get(&pid).cloned().unwrap_or_default();
     if named.is_empty() {
         return Vec::new();
     }

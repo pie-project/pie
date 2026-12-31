@@ -2,9 +2,8 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::elemwise::hc::MAX_HC_MULT;
-use crate::kernels_cuda::elemwise::hc::rmsnorm_f32;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -84,10 +83,8 @@ pub fn project(
     mixes: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.hc_project";
-    debug_assert!(
-        normed.dtype == Dtype::F32 && hc_fn.dtype == Dtype::F32 && mixes.dtype == Dtype::F32,
-        "`{OP}` projects an f32 row through an f32 plane into an f32 row"
-    );
+    reads(OP, "the stream row", normed.dtype, Dtype::F32)?;
+    reads(OP, "the dynamic plane", hc_fn.dtype, Dtype::F32)?;
     debug_assert_eq!(
         mixes.rows, normed.rows,
         "the projection lands one mix row per stream row"
@@ -178,99 +175,5 @@ pub fn project(
         ))
         .apply(Launch::flat(rows * mix_hc, 64)),
         &[part, mixes.arg(), stated(OP, rows)?.arg(), ctx.stage()],
-    )
-}
-
-/// `project` of `rmsnorm_f32` of the streams, the f32 normed row never
-/// landed: the norm has no weight, so it scales the projection's sums.
-pub fn norm_project(
-    ctx: &Ctx,
-    streams: Tensor,
-    hc_fn: Tensor,
-    eps: f32,
-    stream_count: u32,
-    mixes: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "fused.hc_norm_project";
-    let t = dtype_dispatch!(OP, streams.dtype, { Bf16 => "::pie::bf16" });
-    debug_assert!(
-        hc_fn.dtype == Dtype::F32 && mixes.dtype == Dtype::F32,
-        "`{OP}` projects through an f32 plane into an f32 row"
-    );
-    let rows = nonzero(OP, "rows", mixes.rows)?;
-    let fan = nonzero(
-        OP,
-        "the stream row this projection contracts",
-        streams.width,
-    )?;
-    let tiled = fan.is_multiple_of(64)
-        && streams.ptr.is_multiple_of(16)
-        && hc_fn.ptr.is_multiple_of(16)
-        && hc_fn.width == fan
-        && hc_fn.rows == mixes.width;
-    if !tiled {
-        // The primitives, over a normed row of scratch.
-        let bytes = rows as usize * fan as usize * 4;
-        let normed = ctx.scratch(OP, "elemwise.hc_norm_project_normed", bytes)? as usize as u64;
-        let mut normed = Tensor::new(normed, streams.rows, fan, Dtype::F32);
-        rmsnorm_f32(ctx, streams, eps, &mut normed)?;
-        return project(ctx, normed, hc_fn, stream_count, mixes);
-    }
-    let mix_hc = hc_fn.rows;
-    let layer_row = 2 * stream_count + stream_count * stream_count;
-    let independent_row = 2 * stream_count;
-    if stream_count == 0
-        || stream_count > MAX_HC_MULT
-        || (mix_hc != layer_row && mix_hc != independent_row && mix_hc != stream_count)
-    {
-        return Err(refuse(
-            OP,
-            format!(
-                "a {stream_count}-stream mix row is {layer_row} wide ({independent_row} without \
-                 its combine) and a trunk collapse row is {stream_count}; the plane lands \
-                 {mix_hc} rows"
-            ),
-        ));
-    }
-    let plan = Slicing::of(rows, fan, ctx.multiprocessors(OP)?);
-    let part = plan.part(ctx, OP, rows, mix_hc + 1, true)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            FILE,
-            &format!(
-                "::pie::elemwise::hc_norm_project_tiled<{t}, {mix_hc}, {}, {PROJECT_WAVES}>",
-                plan.nt
-            ),
-        ))
-        .apply(plan.launch()),
-        &[
-            streams.arg(),
-            hc_fn.arg(),
-            part,
-            stated(OP, rows)?.arg(),
-            stated(OP, fan)?.arg(),
-            stated(OP, plan.per)?.arg(),
-            ctx.stage(),
-        ],
-    )?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            FILE,
-            &format!(
-                "::pie::elemwise::hc_norm_project_sum<{mix_hc}, {}>",
-                plan.slices
-            ),
-        ))
-        .apply(Launch::per_row(rows, (mix_hc + 64) / 64 * 64)),
-        &[
-            part,
-            mixes.arg(),
-            stated(OP, rows)?.arg(),
-            stated(OP, fan)?.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
     )
 }

@@ -1,8 +1,9 @@
-use std::path::{Path, PathBuf};
+use crate::common::Lcg;
+use std::path::Path;
 
 use crate::common::bf16_bits;
 use checkpoint::contract::ModelContract;
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Weight, ops};
 use poem_compiler::testing;
 use poem_ir::Trace;
 
@@ -51,11 +52,7 @@ impl Micro {
     }
 }
 
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Micro {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let h = ops::linear::matmul(&x, &self.proj);
@@ -66,31 +63,11 @@ impl ForwardHybrid for Micro {
 
 fn trace(arm: Arm) -> (Micro, Trace) {
     let m = Micro::new(arm);
-    let trace = trace_hybrid("tiled-micro", &m, Platform::Cuda);
+    let trace = crate::common::recorded("tiled-micro", |inputs| m.forward(inputs));
     (m, trace)
 }
 
 const GROUP: usize = 64;
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0
-    }
-
-    fn code(&mut self) -> u8 {
-        ((self.next() >> 33) & 0xF) as u8
-    }
-
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 33) as f32 / (1u64 << 31) as f32) - 0.5
-    }
-}
 
 struct Planes {
     codes: Vec<u8>,
@@ -161,18 +138,11 @@ fn affine_tensor(writer: &mut ztensor::Writer, name: &str, rows: usize, seed: u6
         .unwrap_or_else(|why| panic!("`{name}`: {why}"));
 }
 
-fn scratch(what: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pie-j4b-{what}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
-    dir
-}
-
 /// The micro's logits, its projections stored as `arm` lays them.
 fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
     let (micro, trace) = trace(arm);
-    let dir = scratch(&format!("serve-{arm:?}"));
-    let container = dir.join("micro.zt");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let container = dir.path().join("micro.zt");
     write_checkpoint(&container);
     let src = ztensor::Source::open(&container).expect("the fixture opens");
     let contract = micro.load(&src);
@@ -198,8 +168,6 @@ fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
             tokens: prompt,
         }])
         .unwrap();
-    drop(shell);
-    let _ = std::fs::remove_dir_all(&dir);
     out.remove(0)
 }
 

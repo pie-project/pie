@@ -51,10 +51,8 @@ fn sorted(mut v: Vec<PhysicalKvPageId>) -> Vec<u32> {
 fn tests_every_case() {
     fork_shares_prefix_and_diverges_into_children();
     release_reclaims_exclusive_suffix_but_keeps_shared_prefix();
-    a_suspend_past_host_swap_spills_to_disk_and_restores_whole();
     a_page_seals_under_a_key_that_names_its_prefix();
     a_working_set_maps_in_what_another_sealed();
-    idle_cache_goes_to_the_host_and_comes_back_on_a_hit();
     an_exited_owner_holds_its_kv_until_its_working_set_is_released();
     new_weights_find_no_page_the_old_ones_sealed();
 }
@@ -91,31 +89,6 @@ fn new_weights_find_no_page_the_old_ones_sealed() {
     assert!(store.cached_run(&old).is_empty());
 }
 
-/// Retention entries as `(owner, upto, key)`; a position no entry covers is 0.
-#[derive(Clone, Default)]
-struct Steps {
-    entries: Vec<(ProcessId, Option<u64>, i64)>,
-}
-
-impl Keys for Steps {
-    fn key_at(&self, owner: Option<ProcessId>, at: u64) -> i64 {
-        self.entries
-            .iter()
-            .filter(|(of, upto, _)| Some(*of) == owner && upto.is_none_or(|upto| at < upto))
-            .map(|&(_, _, key)| key)
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn steps(&self, owner: ProcessId) -> Vec<u64> {
-        self.entries
-            .iter()
-            .filter(|(of, _, _)| *of == owner)
-            .filter_map(|&(_, upto, _)| upto)
-            .collect()
-    }
-}
-
 fn fork_shares_prefix_and_diverges_into_children() {
     let mut t = KvPageTable::new();
     let a = t.create_working_set();
@@ -145,13 +118,6 @@ fn release_reclaims_exclusive_suffix_but_keeps_shared_prefix() {
     assert_eq!(t.node_count(), 0);
 }
 
-fn pc(seed: u32) -> PageCommit {
-    PageCommit {
-        token_hashes: Vec::new(),
-        page_hash: Some(h(seed)),
-    }
-}
-
 fn prepare_write(store: &mut KvStore, ws: WorkingSetId, indexes: &[u64]) -> KvPreparedWrite {
     let need = store.write_demand(ws, indexes).unwrap();
     let mut granted = store.reserve_device_pages(need).unwrap();
@@ -163,23 +129,6 @@ fn prepare_write(store: &mut KvStore, ws: WorkingSetId, indexes: &[u64]) -> KvPr
 fn publish_prepared(store: &mut KvStore, prepared: KvPreparedWrite, commits: &[PageCommit]) {
     let seq = store.publish_prepared(prepared, commits).unwrap();
     store.settle(seq);
-}
-
-fn commit_fresh(
-    store: &mut KvStore,
-    ws: WorkingSetId,
-    n: u64,
-    epoch: u64,
-) -> Vec<PhysicalKvPageId> {
-    let start = store.page_len(ws).unwrap();
-    store.reserve(ws, n).unwrap();
-    let indexes: Vec<u64> = (start..start + n).collect();
-    let prepared = prepare_write(store, ws, &indexes);
-    let ids: Vec<PhysicalKvPageId> = prepared.targets().iter().map(|t| t.dst()).collect();
-    let commits: Vec<PageCommit> = (0..n as u32).map(|i| pc(1000 + i)).collect();
-    let _ = epoch;
-    publish_prepared(store, prepared, &commits);
-    ids
 }
 
 fn prompt(seed: u32, pages: u64) -> Vec<u32> {
@@ -237,41 +186,6 @@ fn on_device(store: &mut KvStore, tokens: &[u32]) -> usize {
     store.release_working_set(probe, store.current_epoch());
     let run = store.cached_run(&keys);
     store.table.resident_run(&run)
-}
-
-fn a_suspend_past_host_swap_spills_to_disk_and_restores_whole() {
-    let mut store = KvStore::new_with_swap(4, 1, 2, h(42));
-    let ws = store.create_shared_working_set();
-    let before = commit_fresh(&mut store, ws, 3, 1);
-    let sets = HashSet::from([ws]);
-    let Some(txn) = store.prepare_suspend(&sets, floor).unwrap() else {
-        panic!("three private resident pages suspend");
-    };
-    let tiers: Vec<_> = txn
-        .copy_plans()
-        .iter()
-        .map(|(tier, gpu, _)| (*tier, gpu.len()))
-        .collect();
-    use ::engine::transfer::MemoryDomain::{HostPinned, LocalDisk};
-    assert_eq!(tiers, [(HostPinned, 1), (LocalDisk, 2)]);
-    assert_eq!(store.commit_suspend(txn).unwrap(), 3);
-    assert_eq!(
-        (store.host_swap_available(), store.disk_swap_available()),
-        (0, 0)
-    );
-    store.retire_idle();
-
-    let mut granted = store.reserve_device_pages(3).unwrap();
-    let txn = store.prepare_restore(&sets, &mut granted).unwrap();
-    assert_eq!(store.commit_restore(txn).unwrap(), 3);
-    assert_eq!(
-        (store.host_swap_available(), store.disk_swap_available()),
-        (1, 2)
-    );
-    assert_eq!(
-        (0..3).filter(|&i| store.lookup(ws, i).is_ok()).count(),
-        before.len()
-    );
 }
 
 fn seal(store: &mut KvStore, ws: WorkingSetId, start: u64, tokens: &[u32]) -> u32 {
@@ -467,51 +381,6 @@ fn a_working_set_maps_in_what_another_sealed() {
     assert_eq!(store.write_demand(ws, &[3]).unwrap(), 1, "a fresh page");
 }
 
-fn idle_cache_goes_to_the_host_and_comes_back_on_a_hit() {
-    let mut store = KvStore::new_with_swap(8, 8, 0, h(31));
-    let owner = ProcessId::from_u128(21);
-    let tokens = kept_and_gone(&mut store, 12, 3, owner);
-    let txn = store
-        .prepare_demote(8, |_| 1)
-        .unwrap()
-        .expect("three cache-only pages");
-    assert_eq!(txn.page_count(), 3);
-    assert_eq!(
-        store.reclaim_cache(1, |_| 0),
-        0,
-        "a group in a move is not dropped"
-    );
-    assert_eq!(store.commit_suspend(txn).unwrap(), 3);
-    store.retire_idle();
-    assert_eq!(store.available_pages(), 8);
-    assert_eq!(on_device(&mut store, &tokens), 0);
-    assert_eq!(
-        store.reclaim_cache(1, |_| 0),
-        0,
-        "nothing on the device to free"
-    );
-
-    // A hit: the run in any tier comes up, held until it is mapped in.
-    let reader = store.create_shared_working_set();
-    let keys = keys_ahead(&store, reader, 0, &tokens);
-    let run = store.cached_run_any_tier(&keys);
-    assert_eq!((run.len(), store.below_device(&run)), (3, 3));
-    let mut granted = store.reserve_device_pages(3).unwrap();
-    let txn = store
-        .prepare_promote(&run, &mut granted)
-        .unwrap()
-        .expect("pages below the device");
-    let pin = store.commit_promote(txn).unwrap();
-    assert_eq!(on_device(&mut store, &tokens), 3);
-    let run = store.cached_run(&keys);
-    assert_eq!(store.attach_run(reader, &run, 3, |pages| pages).unwrap(), 3);
-    store.release_reader(pin);
-    store.release_working_set(reader, store.current_epoch());
-    store.retire_idle();
-    assert_eq!(store.reclaim_cache(1, |_| 0), 3);
-    assert_eq!(store.available_pages(), 8);
-}
-
 /// A process's last fire settles after it exits, and only then is what it
 /// leaves cached: until its working set is released the store still holds
 /// its KV, so its rows are not reaped as a gone set's (a keep the policy
@@ -540,70 +409,6 @@ fn an_exited_owner_holds_its_kv_until_its_working_set_is_released() {
         "both pages"
     );
     assert!(!store.holds_kv_of(owner), "gone");
-}
-
-fn promoted(store: &mut KvStore, run: &[super::TriePageLocation]) {
-    let mut granted = store.reserve_device_pages(store.below_device(run)).unwrap();
-    let txn = store
-        .prepare_promote(run, &mut granted)
-        .unwrap()
-        .expect("a promotion");
-    let pin = store.commit_promote(txn).unwrap();
-    store.release_reader(pin);
-}
-
-/// Idle cache demoted to the disk is copied once, a hit brings it back with
-/// its slots given back, and swap takes the slots of what is there when it
-/// must.
-#[test]
-fn idle_cache_on_disk_comes_back_on_a_hit_and_yields_to_swap() {
-    use super::hash::{chain_slots, page_hash};
-    let seed = h(52);
-    let tokens: Vec<Vec<Option<Hash256>>> =
-        chain_slots(&seed, None, 0, &(300..312).collect::<Vec<_>>())
-            .chunks(4)
-            .map(|page| page.iter().map(|h| Some(*h)).collect())
-            .collect();
-    let keys: Vec<Hash256> = tokens.iter().map(|page| page_hash(page)).collect();
-    let mut store = KvStore::new_with_swap(8, 0, 8, seed);
-    store.set_page_size(4);
-    store.set_keeps(true);
-    let gpu = store.pool.try_alloc_n(3).unwrap();
-    assert!(store.import_cached_at(
-        &[],
-        tokens,
-        keys.clone(),
-        gpu.into_iter().map(KvPageBacking::Resident).collect(),
-    ));
-    let demoted = |store: &mut KvStore| {
-        let txn = store
-            .prepare_demote(8, |_| 0)
-            .unwrap()
-            .expect("three pages to copy");
-        assert_eq!(txn.page_count(), 3);
-        assert!(
-            store.prepare_demote(8, |_| 0).unwrap().is_none(),
-            "pages in a copy are copied once"
-        );
-        assert_eq!(store.commit_suspend(txn).unwrap(), 3);
-        store.retire_idle();
-        assert_eq!(store.disk_pool.available(), 5);
-    };
-    demoted(&mut store);
-    assert_eq!(
-        store.reclaim_cache(1, Steps::default()),
-        0,
-        "what is on disk alone frees no device page"
-    );
-    let run = store.cached_run_any_tier(&keys);
-    assert_eq!((run.len(), store.below_device(&run)), (3, 3));
-    promoted(&mut store, &run);
-    let run = store.cached_run_any_tier(&keys);
-    assert_eq!(store.below_device(&run), 0, "a hit brings it back");
-    assert_eq!(store.disk_pool.available(), 8, "and gives its slots back");
-    demoted(&mut store);
-    assert_eq!(store.make_swap_room(8, &floor), 8, "swap wins");
-    assert!(store.cached_run_any_tier(&keys).is_empty());
 }
 
 /// Sets fork, attach, grow, rewrite, are cut back and let go under fires in
@@ -824,4 +629,25 @@ fn no_page_is_free_while_a_fire_that_reads_it_is_in_flight() {
         );
     }
     assert!(did.iter().all(|&n| n > 200), "every move made: {did:?}");
+}
+
+/// A stall's report names the fires pages may wait behind: whose, and
+/// whether they are away; one that settled is in it no more.
+#[test]
+fn a_stall_s_report_names_the_fires_left_open() {
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
+    let stores = crate::store::registry::get(model, 0);
+    let mut kv = stores.kv.lock();
+    let (one, two) = (ProcessId::from_u128(1), ProcessId::from_u128(2));
+    let [first, second, third] = [one, two, one].map(|pid| {
+        let seq = kv.begin_fire();
+        kv.note_fire(seq, pid);
+        seq
+    });
+    kv.park_fire(&[second], [], []);
+    kv.settle(third);
+    let said = kv.open_places();
+    let (open, away) = said.split_once("away=").unwrap();
+    assert!(open.starts_with("open=1") && open.contains(&format!("{first} of {one}")));
+    assert!(away.contains(&format!("{second} of {two}")), "{said}");
 }

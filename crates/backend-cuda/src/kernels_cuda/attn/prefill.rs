@@ -325,50 +325,9 @@ pub(crate) fn try_prefill(
     Ok(true)
 }
 
-/// A prefill whose key and value heads are rows of planes of their own
-/// (an expanded latent attention's: keys `dqk` wide, values `dv`, each at
-/// its own head and token stride, the value rows perhaps inside a wider
-/// plane), its pages named as a pool's are.
-#[derive(Clone, Copy, Debug)]
-pub struct Planes {
-    /// Queries `[rows][heads * dqk]` at row stride `q_stride`.
-    pub q: u64,
-    pub q_stride: u32,
-    /// Output `[rows][heads * dv]` at row stride `o_stride`.
-    pub o: u64,
-    pub o_stride: u32,
-    /// Key rows: cell `c`, head `h` at `k + (c * k_cell + h * k_head) * 2`.
-    pub k: u64,
-    pub k_head: u32,
-    pub k_cell: u32,
-    /// Value rows likewise.
-    pub v: u64,
-    pub v_head: u32,
-    pub v_cell: u32,
-    /// Cells (tokens) the planes hold.
-    pub cells: u32,
-    pub heads: u32,
-    pub dqk: u32,
-    pub dv: u32,
-    /// The ragged rows and the pages each request reads, as a pool's.
-    pub qo_indptr: u64,
-    pub kv_indptr: u64,
-    pub kv_indices: u64,
-    pub last_page_len: u64,
-    pub page: u32,
-    /// Device `[first lane, requests]`.
-    pub live: u64,
-    pub requests: u32,
-    pub rows: u32,
-    pub causal: bool,
-    pub sm_scale: f32,
-}
-
-/// The widths [`prefill_planes`] runs: a 192-wide key over a 128-wide
-/// value (DeepSeek-V3's and Kimi-K3's expanded latent heads), 256 over 256
-/// (GLM-5.3's), or 128 or 64 for both.
-#[must_use]
-pub fn planes_take(dqk: u32, dv: u32) -> bool {
+/// The live widths a zero-padded head's prefill reads alone: a 192-wide
+/// key over a 128-wide value (MiMo's), or 256, 128 or 64 for both.
+fn planes_take(dqk: u32, dv: u32) -> bool {
     supported() && matches!((dqk, dv), (192, 128) | (256, 256) | (128, 128) | (64, 64))
 }
 
@@ -381,83 +340,4 @@ const fn planes_tiling(dqk: u32, dv: u32) -> (u32, u32) {
         (192, 128) => (128, 2),
         _ => (128, 3),
     }
-}
-
-/// One query head a key head, every head's rows in [`Planes`]: the tcgen05
-/// prefill at a key width and a value width of their own.
-pub fn prefill_planes(ctx: &Ctx, op: &'static str, at: &Planes) -> Result<(), Error> {
-    use crate::kernels_cuda::jit::refuse;
-    if !planes_take(at.dqk, at.dv) {
-        return Err(refuse(
-            op,
-            format!("no tcgen05 prefill reads {} x {} heads", at.dqk, at.dv),
-        ));
-    }
-    let (bkv, stages) = planes_tiling(at.dqk, at.dv);
-    if at.page < 16 || !at.page.is_multiple_of(16) || !bkv.is_multiple_of(at.page) {
-        return Err(refuse(
-            op,
-            format!(
-                "a {}-token page is not whole 16-token slices of a {bkv}-key tile",
-                at.page
-            ),
-        ));
-    }
-    if ![at.q, at.o, at.k, at.v].iter().all(|&p| aligned16(p)) {
-        return Err(refuse(op, "a plane is not 16-byte aligned"));
-    }
-    let map = |ptr: u64, d: u32, head: u32, cell: u32, rows: u32| {
-        crate::kernels_cuda::attn::bf16_map(
-            ptr,
-            [d, at.heads, at.cells.max(1)],
-            [u64::from(head) * 2, u64::from(cell) * 2],
-            [64, 1, rows],
-        )
-    };
-    let map_k = map(at.k, at.dqk, at.k_head, at.k_cell, 16)?;
-    let map_v = map(at.v, at.dv, at.v_head, at.v_cell, 16)?;
-    let map_k_run = map(at.k, at.dqk, at.k_head, at.k_cell, bkv)?;
-    let map_v_run = map(at.v, at.dv, at.v_head, at.v_cell, bkv)?;
-    let int = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
-    let params = Params {
-        q: at.q,
-        o: at.o,
-        qo_indptr: at.qo_indptr,
-        kv_indptr: at.kv_indptr,
-        kv_indices: at.kv_indices,
-        last_page_len: at.last_page_len,
-        live: at.live,
-        q_stride: int(at.q_stride),
-        o_stride: int(at.o_stride),
-        kv_heads: int(at.heads),
-        group: 1,
-        page: int(at.page),
-        scale_log2: sm_scale_or_default(at.sm_scale, at.dqk) * core::f32::consts::LOG2_E,
-        causal: i32::from(at.causal),
-        window_left: -1,
-        lse: 0,
-        sinks: 0,
-        head: 0,
-    };
-    let bound = at.rows.div_ceil(128) + at.requests;
-    let sms = ctx.multiprocessors().unwrap_or(148);
-    let (dqk, dv) = (at.dqk, at.dv);
-    let smem = smem_bytes(dqk, dv, bkv, stages);
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            PREFILL_SM100,
-            &format!("::pie::attn::fmha::tc5_fmha_prefill<{dqk}, {bkv}, {stages}, {dv}>"),
-        ))
-        // A block walks items, an SM a block.
-        .apply(Launch::grid([sms.min(bound * at.heads).max(1), 1, 1], [192, 1, 1]).smem(smem)),
-        &[
-            ArgValue::of(&map_k),
-            ArgValue::of(&map_v),
-            ArgValue::of(&map_k_run),
-            ArgValue::of(&map_v_run),
-            ArgValue::of(&params),
-            ArgValue::I32(int(bound)),
-        ],
-    )
 }

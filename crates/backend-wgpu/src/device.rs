@@ -21,7 +21,7 @@ pub use ctx::{
     reservations, wanted_features,
 };
 #[cfg(feature = "wgpu")]
-pub use pipelines::{Pipeline, Pipelines, bind_traffic};
+pub use pipelines::{Pipeline, Pipelines};
 
 #[cfg(not(feature = "wgpu"))]
 mod stub;
@@ -38,13 +38,13 @@ pub mod alloc {
 }
 #[cfg(not(feature = "wgpu"))]
 pub mod pipelines {
-    pub use super::stub::{Pipeline, Pipelines, bind_traffic};
+    pub use super::stub::{Pipeline, Pipelines};
 }
 
 #[cfg(not(feature = "wgpu"))]
 pub use stub::{
     Buffer, Context, Enabled, FileWriter, Frame, Handed, Memory, OnDone, Pending, Pipeline,
-    Pipelines, Stamps, bind_traffic, present, reservations,
+    Pipelines, Stamps, present, reservations,
 };
 
 /// The shared engine's view of this API.

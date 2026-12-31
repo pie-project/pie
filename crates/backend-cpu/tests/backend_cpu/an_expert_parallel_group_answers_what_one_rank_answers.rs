@@ -5,29 +5,18 @@
 //! other ranks bring prompts of their own or idle through the step serving
 //! the first's routes, through a prefill and the decode after it.
 
-use backend_cpu::forward::{Output, Values};
-use backend_cpu::{Exchange, Forward, Group};
+use backend_cpu::Forward;
 use poem_compiler::testing;
-use poem_ir::{Request, Trace};
+use poem_ir::Trace;
 
-fn fnv(name: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in name.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+use crate::ranks::{drawn, logits, word};
 
 /// A plane's values by its name, as backend-cuda's EP micro writes its
 /// checkpoint: the same for one rank's whole bank and a rank's slots.
 fn plane(name: &str, count: usize) -> Vec<f32> {
     let norm = crate::norm_plane::is_norm_plane(name);
-    let mut seed = fnv(name);
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
+    drawn(name, count)
+        .map(|unit| {
             let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
             f32::from_bits(value.to_bits() & 0xffff_0000)
         })
@@ -53,20 +42,6 @@ impl Steps {
     }
 }
 
-fn word(trace: &Trace, tokens: usize) -> u64 {
-    trace.facts.word(&Request::new(tokens as u32, false))
-}
-
-fn logits(outs: Vec<Output>) -> Vec<f32> {
-    match outs.into_iter().find(|out| out.name == "logits") {
-        Some(Output {
-            values: Values::F32(v),
-            ..
-        }) => v,
-        _ => Vec::new(),
-    }
-}
-
 /// The two steps' logits on one rank holding every expert.
 fn alone(whole: &Trace, steps: &Steps) -> [Vec<f32>; 2] {
     let mut one = Forward::new(whole.clone(), None, &plane).expect("the micro loads");
@@ -83,32 +58,17 @@ fn alone(whole: &Trace, steps: &Steps) -> [Vec<f32>; 2] {
 /// Each rank's two steps' logits, rank `r` bringing `steps[r]` (none
 /// where it idles: an empty step each time, serving its peers).
 fn group(lowered: &Trace, steps: &[Option<Steps>]) -> Vec<[Vec<f32>; 2]> {
-    let exchange = Exchange::new(steps.len());
-    std::thread::scope(|scope| {
-        let ranks: Vec<_> = (steps.iter().enumerate())
-            .map(|(rank, steps)| {
-                let exchange = exchange.clone();
-                scope.spawn(move || {
-                    let group = Group { rank, exchange };
-                    let mut me = (Forward::new(lowered.clone(), Some(group), &plane))
-                        .expect("the rank loads");
-                    let (p, next): (&[u32], &[u32]) = match steps {
-                        Some(s) => (&s.prompt, std::slice::from_ref(&s.next)),
-                        None => (&[], &[]),
-                    };
-                    let first = me
-                        .step(p, 0, word(lowered, p.len()))
-                        .expect("the prefill runs");
-                    let second =
-                        (me.step(next, p.len() as u32, word(lowered, 1))).expect("the decode runs");
-                    [logits(first), logits(second)]
-                })
-            })
-            .collect();
-        ranks
-            .into_iter()
-            .map(|h| h.join().expect("a rank ran"))
-            .collect()
+    crate::ranks::group(steps.len(), |group| {
+        let (p, next): (&[u32], &[u32]) = match &steps[group.rank] {
+            Some(s) => (&s.prompt, std::slice::from_ref(&s.next)),
+            None => (&[], &[]),
+        };
+        let mut me = Forward::new(lowered.clone(), Some(group), &plane).expect("the rank loads");
+        let first = me
+            .step(p, 0, word(lowered, p.len()))
+            .expect("the prefill runs");
+        let second = (me.step(next, p.len() as u32, word(lowered, 1))).expect("the decode runs");
+        [logits(first), logits(second)]
     })
 }
 

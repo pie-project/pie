@@ -476,120 +476,6 @@ impl GpuComm {
             })?;
         self.broadcast(comm_id, root, ptr, bytes, stream)
     }
-
-    /// Runs local D2D copies directly on `stream` outside any NCCL/RCCL group.
-    pub fn copy_d2d_batch(
-        &self,
-        copies: &[(DevicePtr, DevicePtr, usize)],
-        stream: StreamHandle,
-    ) -> CommResult<()> {
-        let is_rocm = matches!(
-            self.transport_kind(),
-            CommTransportKind::HipIpc | CommTransportKind::Rccl
-        );
-        #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
-        if is_rocm {
-            for &(src_ptr, dst_ptr, bytes) in copies {
-                if bytes > 0 && src_ptr != dst_ptr {
-                    rocm_impl::memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream)?;
-                }
-            }
-            return Ok(());
-        }
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
-        if !is_rocm {
-            for &(src_ptr, dst_ptr, bytes) in copies {
-                if bytes > 0 && src_ptr != dst_ptr {
-                    cuda_impl::memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream)?;
-                }
-            }
-            return Ok(());
-        }
-        let _ = (stream, is_rocm);
-        if copies.iter().any(|&(s, d, b)| b > 0 && s != d) {
-            return Err(CommError::Unsupported(
-                "local GPU D2D copy requires feature `cuda` or `rocm`".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Executes GPU expert slot moves on `comm` and `stream`.
-    /// `batched == true`: conflict-free simultaneous P2P (local copies outside NCCL/RCCL group,
-    /// cross-rank moves batched in one `ncclGroupStart`/`End`).
-    /// `batched == false`: sequential `SPARE_SLOT`-ordered moves (each move strictly ordered).
-    pub fn exchange_expert_slots(
-        &self,
-        comm: CommId,
-        moves: &[(u32, u32, DevicePtr, DevicePtr, usize)],
-        batched: bool,
-        stream: StreamHandle,
-    ) -> CommResult<()> {
-        let (ch, _) = self.get(comm)?;
-        let my_rank = ch.local_rank;
-        let transport = ch.transport;
-
-        let with_comm_group = |f: &mut dyn FnMut() -> CommResult<()>| -> CommResult<()> {
-            #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
-            if transport == CommTransportKind::Nccl {
-                cuda_impl::nccl_group_start()?;
-                let r = f();
-                let end = cuda_impl::nccl_group_end();
-                r?;
-                return end;
-            }
-            #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
-            if transport == CommTransportKind::Rccl {
-                rocm_impl::rccl_group_start()?;
-                let r = f();
-                let end = rocm_impl::rccl_group_end();
-                r?;
-                return end;
-            }
-            let _ = transport;
-            f()
-        };
-
-        let issue_p2p =
-            |idx: usize, src: u32, dst: u32, sptr: DevicePtr, dptr: DevicePtr, bytes: usize| {
-                let tag = u32::try_from(idx).unwrap_or(u32::MAX);
-                if src == my_rank {
-                    self.send(comm, dst, tag, sptr, bytes, stream)
-                } else if dst == my_rank {
-                    self.recv(comm, src, tag, dptr, bytes, stream)
-                } else {
-                    Ok(())
-                }
-            };
-
-        if !batched {
-            for (idx, &(src, dst, sptr, dptr, bytes)) in moves.iter().enumerate() {
-                if bytes == 0 {
-                    continue;
-                }
-                if src == my_rank && dst == my_rank {
-                    self.copy_d2d_batch(&[(sptr, dptr, bytes)], stream)?;
-                } else if src == my_rank || dst == my_rank {
-                    with_comm_group(&mut || issue_p2p(idx, src, dst, sptr, dptr, bytes))?;
-                }
-            }
-            return Ok(());
-        }
-
-        for &(src, dst, sptr, dptr, bytes) in moves {
-            if bytes > 0 && src == my_rank && dst == my_rank {
-                self.copy_d2d_batch(&[(sptr, dptr, bytes)], stream)?;
-            }
-        }
-        with_comm_group(&mut || {
-            for (idx, &(src, dst, sptr, dptr, bytes)) in moves.iter().enumerate() {
-                if bytes > 0 && !(src == my_rank && dst == my_rank) {
-                    issue_p2p(idx, src, dst, sptr, dptr, bytes)?;
-                }
-            }
-            Ok(())
-        })
-    }
 }
 
 #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
@@ -798,16 +684,6 @@ DONE:
                 }
             }
         }
-    }
-
-    pub(super) fn nccl_group_start() -> CommResult<()> {
-        // SAFETY: standard NCCL group batching call.
-        nccl_ok("ncclGroupStart", unsafe { nccl::ncclGroupStart() })
-    }
-
-    pub(super) fn nccl_group_end() -> CommResult<()> {
-        // SAFETY: pairs with `nccl_group_start`.
-        nccl_ok("ncclGroupEnd", unsafe { nccl::ncclGroupEnd() })
     }
 
     pub(super) fn memcpy_d2d_async(

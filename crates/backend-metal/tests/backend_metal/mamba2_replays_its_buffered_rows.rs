@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Mamba-2 over a buffering fire's extended rows against a host reference: a
 //! lane's carried rows re-stepped ahead of its own, each lane committing a
 //! prefix and one landing a snapshot, the own rows' `x | B` landed; and a
@@ -84,11 +82,10 @@ fn step(
 
 #[test]
 fn mamba2_replays_its_buffered_rows() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
-        eprintln!("not asked: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     replays(&device, 64);
     replays(&device, 80);
 }

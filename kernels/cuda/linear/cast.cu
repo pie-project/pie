@@ -31,14 +31,4 @@ __global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, 
     windowed<&cast_f32_to_rows<T>>(win, by_rows(src, width), by_rows(dst, width), n, width);
 }
 
-template <class T>
-__global__ void scale_rows(T* buf, const T* l, int width) {
-    const int row = blockIdx.x;
-    T* row_buf = buf + static_cast<usize>(row) * width;
-    for (int c = threadIdx.x; c < width; c += blockDim.x) {
-        row_buf[c] =
-            Cast<T>::from_f32(Cast<T>::to_f32(row_buf[c]) * Cast<T>::to_f32(l[c]));
-    }
-}
-
 }

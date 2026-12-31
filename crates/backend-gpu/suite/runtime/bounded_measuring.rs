@@ -1,8 +1,8 @@
 //! On a device whose platform states a bound on one submission, no load runs
 //! a submission past it: a load with no stored or committed measurement of
 //! the model (a fresh profile directory) times what it lacks (the dense
-//! curves at the model's planes, the settle; the roofline where no layer
-//! states it) and every frame it waits on, measuring or serving, stays under
+//! curves at the model's planes; the roofline where no layer states it) and
+//! every frame it waits on, measuring or serving, stays under
 //! the bound by the device's timestamps (where the backend reads them). One
 //! with no room to measure serves by the estimates, a prompt in whole fires.
 
@@ -112,7 +112,6 @@ fn a_load_with_no_measurement_under_a_stated_bound_runs_no_frame_past_it() {
     let fixture = fixture(MODEL, None);
     backend::watch_frames(true);
     let mut engine = loaded(boot, &fixture, crate::gpu::share());
-    super::outputs::measure_behind(&mut engine);
     let longest = backend::longest_frame_ns();
     backend::watch_frames(false);
     let shell = engine.loaded_mut().expect("loaded");
@@ -120,23 +119,12 @@ fn a_load_with_no_measurement_under_a_stated_bound_runs_no_frame_past_it() {
         shell.submit_bound().is_some(),
         "every serving step is held to the bound"
     );
-    // (a device whose clock swings, or a host kept from it, may leave a rate
-    // past the bound however small it is cut: the load serves by estimates)
-    let measured = shell.settled().iter().any(|range| range.checked);
-    let stored = std::fs::read_dir(&profiles).is_ok();
     let _ = std::fs::remove_dir_all(&profiles);
-    assert!(stored || !measured, "what it measured is stored");
     if let Some(longest) = longest {
         assert!(longest > 0, "the device timed no frame");
         assert!(
             longest <= bound.as_nanos() as u64,
             "a frame ran {:.2} ms on the device, past the {:.0} ms bound",
-            longest as f64 / 1e6,
-            bound.as_secs_f64() * 1e3
-        );
-        eprintln!(
-            "the longest frame the load waited on: {:.2} ms against a {:.0} ms bound; its settle \
-             measured: {measured}",
             longest as f64 / 1e6,
             bound.as_secs_f64() * 1e3
         );

@@ -604,8 +604,7 @@ pub enum InputCell<B: GpuApi> {
     /// The lane's guest refused its cell: its lanes fault, and its seat
     /// holds zeros, which nothing reads.
     Refused,
-    /// A stand-in fire's cell (the dense settle's): the seat holds zeros of
-    /// its declared shape.
+    /// A walk's cell: the seat holds zeros of its declared shape.
     Zeros,
 }
 
@@ -845,28 +844,6 @@ pub struct Lane<'a> {
     pub tokens: &'a [u32],
 }
 
-/// What the dense settle did over a range of rows ([`Shell::settle_dense`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Settled {
-    pub bottom: u32,
-    pub top: u32,
-    /// Under a stated submit bound, the estimate each option it fired was
-    /// admitted at, ns; empty where none is stated or nothing fired.
-    pub estimates: Vec<f64>,
-    /// The bound stated on one submission, ns.
-    pub bound_ns: Option<f64>,
-    /// Whether the range was checked on the served step (else its kernel
-    /// is the curves').
-    pub checked: bool,
-    /// Whether the check replaced the range's kernel.
-    pub replaced: bool,
-    /// The kernel it took over the range where it replaced it.
-    pub kernel: Option<crate::kernels_slang::linear::gemm::Tactic>,
-    /// Whether the kernel taken (kept or replacing) ran apart from every
-    /// other option: what a later load takes again without firing.
-    pub decided: bool,
-}
-
 /// The version of the dense settle's method ([`Shell::settle_dense`]: how
 /// it weighs each range in whole served steps, or on its widest plane
 /// alone), its stored settle's key beside what it weighed and the kernels'
@@ -902,18 +879,7 @@ fn no_voxel_ceiling(
     }
 }
 
-/// `tier` as the number a stored settle names it by.
-fn tier_number(tier: crate::kernels_slang::Tier) -> u32 {
-    match tier {
-        crate::kernels_slang::Tier::Baseline => 0,
-        crate::kernels_slang::Tier::Subgroup => 1,
-        crate::kernels_slang::Tier::Fp16 => 2,
-        crate::kernels_slang::Tier::Coopmat => 3,
-        crate::kernels_slang::Tier::Bf16Matrix => 4,
-    }
-}
-
-/// The tier a stored settle's number names ([`tier_number`]).
+/// The tier a stored settle's number names.
 fn tier_of(number: u32) -> crate::kernels_slang::Tier {
     match number {
         1 => crate::kernels_slang::Tier::Subgroup,
@@ -925,7 +891,8 @@ fn tier_of(number: u32) -> crate::kernels_slang::Tier {
 }
 
 /// A row of a stored settle (`profile::curves::DenseSettled::ranges`) as the
-/// kernel it takes over its range where it replaced the curves' one.
+/// kernel it takes over its range: none where its planes took different ones
+/// (a third field of 0), and the curves' pick serves it.
 fn row_tactic(row: [u32; 6]) -> Option<crate::kernels_slang::linear::gemm::Tactic> {
     let [_, _, replaced, vector, wide, tier] = row;
     (replaced == ROW_REPLACED || replaced == ROW_KEPT).then(|| {
@@ -1017,128 +984,11 @@ fn layered(
         .collect()
 }
 
-/// A stored settle row's third field: the range kept the curves' kernel,
-/// not named (a row written before the kept kernel was recorded, or a range
-/// whose planes took different kernels): the curves' pick serves it.
-const ROW_KEPT_UNNAMED: u32 = 0;
 /// The range replaced the curves' kernel with the one the row names.
 const ROW_REPLACED: u32 = 1;
 /// The range kept the curves' kernel, which the row names (every plane
 /// took the same one): what a load whose curves moved serves it by.
 const ROW_KEPT: u32 = 2;
-
-/// The row of a range `bottom..=top` that kept `standing`'s kernel: named
-/// where every plane takes one kernel over the range, else unnamed.
-fn kept_row(standing: &crate::dense::Dense, bottom: u32, top: u32) -> [u32; 6] {
-    let mut kernels: Vec<crate::kernels_slang::linear::gemm::Tactic> = Vec::new();
-    for t in (bottom..=top).flat_map(|r| standing.tactics_at(r)) {
-        if !kernels.contains(&t) {
-            kernels.push(t);
-        }
-    }
-    match kernels.as_slice() {
-        [t] => [
-            bottom,
-            top,
-            ROW_KEPT,
-            t.vector,
-            u32::from(t.wide),
-            tier_number(t.tier),
-        ],
-        _ => [bottom, top, ROW_KEPT_UNNAMED, 0, 0, 0],
-    }
-}
-
-/// The dense settle left to weigh behind serving ([`Shell::measure_behind`]):
-/// what a boot found no stored or committed settle of its key deciding.
-/// Nothing of it changes what this load serves; each range it decides is
-/// stored for the next load of the same key.
-struct Behind {
-    lanes: u32,
-    of: u32,
-    code: u32,
-    /// The rows stored under this key before, and every range weighed
-    /// since whose clock held: what the next load takes.
-    rows: Vec<[u32; 6]>,
-    /// The choice the options stand on: this load's, each range weighed so
-    /// far taking its pick.
-    standing: crate::dense::Dense,
-    /// The ranges left, fewest rows first: decode's rows, which serving
-    /// fires most, settle before the large prompt rows, so a settle cut
-    /// short still stores what helps most.
-    left: std::collections::VecDeque<(u32, u32)>,
-    /// The range being weighed.
-    trial: Option<Trial>,
-    /// The ranges left at the boot.
-    pending: usize,
-    /// The ranges weighed and stored since.
-    stored: usize,
-    /// The points discarded and fired again, by cause ([`Discard`]).
-    discarded: [u64; 4],
-    /// The slices run, and the longest one: what an arrival can wait
-    /// behind.
-    slices: u64,
-    longest: std::time::Duration,
-    /// One decode step at one lane on this load as the settle met it: its
-    /// 1-row point, ns. No point behind serving runs longer than the
-    /// larger of it and the lane's served step.
-    decode_ns: Option<f64>,
-    /// The longest fire the last range closed saw, and its top rows: what
-    /// the next range's first point is expected from (scaled by its rows).
-    last_range: Option<(u32, f64)>,
-}
-
-/// Why a point behind serving was discarded, as its count is kept.
-#[derive(Clone, Copy, Debug)]
-enum Discard {
-    /// The device had other work as it started.
-    Busy = 0,
-    /// Another lane submitted while it ran.
-    Overlap = 1,
-    /// The device's clock moved under it.
-    Clock = 2,
-    /// A request arrived: the slice gave the device back before it.
-    Yielded = 3,
-}
-
-/// One range's weighing behind serving: its options, fired one a slice in
-/// interleaved rounds, the first round untimed.
-struct Trial {
-    bottom: u32,
-    top: u32,
-    options: Vec<crate::dense::Dense>,
-    taking: Vec<Option<crate::kernels_slang::linear::gemm::Tactic>>,
-    estimates: Vec<f64>,
-    samples: Vec<Vec<f64>>,
-    fire_lanes: u32,
-    per_lane: u32,
-    round: usize,
-    limit: usize,
-    last_spread: f64,
-    next: usize,
-    /// The GPU's clock at the range's first fire, where the platform reads
-    /// it.
-    clock: Option<u64>,
-    /// Whether a fire was timed by the host's clock (the device stated no
-    /// span of it).
-    host_clock: bool,
-    built_before: u64,
-    idle_before: bool,
-    /// The longest fire of the range so far, ns (the warm round's too).
-    seen_ns: Option<f64>,
-    /// One decode step of the load timed, nothing weighed: what bounds the
-    /// other points where the 1-row range was decided by an earlier load.
-    reference: bool,
-}
-
-/// What a range's weighing found to open ([`Shell::open_trial`]).
-enum Opened {
-    /// Weighed in whole served steps, a fire a slice.
-    Steps(Trial),
-    /// Not weighed: the curves' kernel kept, said by name; its row (the
-    /// kernel as served) stored where it is the choice's decision.
-    Kept(Option<[u32; 6]>),
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Seated<'a, B: Serve> {
@@ -1274,6 +1124,7 @@ impl<'a, B: Serve> Seated<'a, B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn adapted(lane: Lane<'a>, id: u32) -> Seated<'a, B> {
         Seated {
             adapter: Some(id),
@@ -1488,22 +1339,6 @@ pub struct Shell<B: Serve> {
     /// Whether the load times what no stored or committed profile states
     /// (`[engine] measure`): skipped, the settle fires nothing.
     measuring: engine::rates::Measuring,
-    /// What the dense settle did at each range ([`Shell::settled`]).
-    settled: Vec<Settled>,
-    /// The settle this load ran, for the engine to keep in the profile.
-    to_store: Option<profile::curves::DenseSettled>,
-    /// The dense settle left to weigh behind serving, where no stored or
-    /// committed settle of the load's key decided every range.
-    behind: Option<Behind>,
-    /// The reference kernel the work behind serving reads the device's
-    /// clock by, laid at load where any is left (nothing is laid or
-    /// compiled after ready).
-    behind_probe: Option<crate::submit::Probe<B>>,
-    /// The arms' timestamps the settle behind serving times its fires by,
-    /// laid at load where the load lays none of its own.
-    behind_stamps: Vec<B::Stamps>,
-    /// One served step as the runtime last told it ([`Shell::set_served_step`]).
-    served_step_ns: Option<f64>,
 
     pipelines: B::Pipelines,
 
@@ -1628,12 +1463,6 @@ pub struct Shell<B: Serve> {
     /// The landed fires whose device time is not yet read, each with its
     /// estimate ([`Shell::timed`]).
     timing: Vec<(crate::submit::Estimated, crate::submit::DeviceTime)>,
-    /// While the dense settle times its fires: the device time of each step
-    /// that landed, read from its arm's timestamps ([`Shell::timed`]).
-    spans: Option<Vec<crate::submit::DeviceTime>>,
-    /// The device time, ns, of the last fire whose time was read
-    /// ([`Shell::track`]).
-    last_landed: Option<u64>,
     /// The kernels the last walked step picked, by class.
     last_picks: Vec<String>,
     /// Under a stated submit bound, each arm's timestamps, laid at load
@@ -1753,12 +1582,6 @@ pub struct Shell<B: Serve> {
     rs_layout: Option<std::sync::Arc<crate::rs::Layout>>,
     /// The snapshot table a fire whose lanes snapshot binds (CONTRACT-BC 16).
     snaps: Option<B::Buffer>,
-    /// The last staged fire's capturing lanes' rows ([`Shell::score_rows`]):
-    /// the segment buffer of the score room they lie in, and each one's
-    /// source lane and the bytes its key row, and its page row where it has
-    /// one, start at there.
-    #[allow(clippy::type_complexity)]
-    last_capture: Option<(B::Buffer, Vec<(u32, u64, Option<u64>)>)>,
 
     rs_buffers: Option<crate::rs::Buffers>,
 
@@ -2314,22 +2137,6 @@ impl<B: Serve> Shell<B> {
             });
         *fell = Some(short);
         named
-    }
-
-    /// What a load of `boot` names from its fires at `rung` alone, or where
-    /// [`Shell::load`] names them where `None`: a fire of
-    /// each class and of every mix that cuts a region, staged and walked
-    /// into a sink that fires nothing. Nothing is reserved.
-    pub fn named_at(boot: Boot<'_, B>, rung: Option<u32>) -> Result<Asks> {
-        let (mut boot, mut fitted) = Shell::fit(boot)?;
-        let asks = Shell::name_held(&mut boot, &mut fitted)?;
-        let asks = Shell::lengthen(&mut boot, &mut fitted, asks)?;
-        match rung {
-            None => Ok(asks),
-            Some(_) => {
-                Shell::name(&boot, &fitted, rung)?.map_err(|(_, what)| Fault::Unbound { what })
-            }
-        }
     }
 
     /// [`Shell::name_all`], or where no load that reads every class's smallest
@@ -5716,12 +5523,6 @@ impl<B: Serve> Shell<B> {
                 Vec::new()
             },
             measuring: B::measuring(boot.device),
-            settled: Vec::new(),
-            to_store: None,
-            behind: None,
-            behind_probe: None,
-            behind_stamps: Vec::new(),
-            served_step_ns: None,
             built: B::compiled(&pipelines),
             built_owed: Vec::new(),
             recorded: 0,
@@ -5767,8 +5568,6 @@ impl<B: Serve> Shell<B> {
             split_layers: 1,
             estimate_next: None,
             timing: Vec::new(),
-            spans: None,
-            last_landed: None,
             last_picks: Vec::new(),
             stamps,
             pipelines,
@@ -5823,7 +5622,6 @@ impl<B: Serve> Shell<B> {
             bound: 0,
             rs_layout,
             snaps,
-            last_capture: None,
             rs_buffers,
             rs_held,
             out,
@@ -5872,26 +5670,12 @@ impl<B: Serve> Shell<B> {
         Ok(Raised::Laid(Box::new(shell)))
     }
 
-    /// The dense matmul's kernel at each rung checked on the served step
-    /// itself: a kernel timed alone at a plane (the shape step's curves, which
-    /// only name the candidates) need not be the faster one in the step,
-    /// among the other work around each matmul. Over each power of two of
-    /// rows to the load's chunk (a recording backend's rungs; an eager one's
-    /// row counts, taken by the same ranges), a fire of those rows (as many
-    /// decode lanes where the load's lanes reach, else one lane's prompt of
-    /// them) is fired under the choice as it stands and under each kernel
-    /// the choice takes there or a vector kernel it takes anywhere, taken by
-    /// every plane over the range. Rounds are interleaved, each fire on
-    /// fresh seats and timed to its landing, walked so no option replays
-    /// another's recording; an option replaces the choice over a range only
-    /// where its median beats the choice's by more than their spreads.
-    ///
-    /// A load never weighs before ready. A stored or committed settle whose
-    /// key matches is taken; where none does, the nearest one's picks serve
-    /// ([`Shell::nearest_settles`]), else the curves'. Every range no
-    /// matching settle decided is left to weigh behind serving
-    /// ([`Shell::measure_behind`]): this load serves its picks as they stand,
-    /// and each range weighed is stored for the next load of the key.
+    /// The dense matmul's kernel at each range of rows as a settle weighed it in
+    /// whole served steps, where the profiles hold one: a kernel timed alone at
+    /// a plane (the curves', which name the candidates) need not be the faster
+    /// one in the step. The stored or committed settle whose key matches is
+    /// taken; a range none decided takes the nearest one's pick
+    /// ([`Shell::nearest_settles`]), else the curves'. Nothing fires.
     pub fn settle_dense(&mut self) -> Result<()> {
         let lanes = self
             .budgets
@@ -5901,12 +5685,10 @@ impl<B: Serve> Shell<B> {
         if lanes == 0 {
             return Ok(());
         }
-        self.settled.clear();
-        self.behind = None;
         // The ranges a settle stored as decided under the same key (its
         // method, what it weighed, the code of the kernels its steps fire;
         // the device is the user's file's, `crate::stored`) are taken again
-        // without firing; the rest are weighed behind serving.
+        // without firing.
         let (of, code) = self.settle_key(lanes)?;
         self.settle_keyed = Some((of, code));
         // The user's stored settle first, then a committed profile's: the
@@ -5966,20 +5748,15 @@ impl<B: Serve> Shell<B> {
             }
         }
         let whence = taken.first().map_or("none", |(whence, _)| whence);
-        // Range by range: the user's stored, then a committed profile's. Its
-        // own alone are stored again (`Behind::rows`).
-        let mut own: Vec<[u32; 6]> = Vec::new();
+        // Range by range: the user's stored, then a committed profile's.
         let mut stored: Vec<[u32; 6]> = Vec::new();
-        for (from, settled) in &taken {
+        for (_, settled) in &taken {
             for &row in &settled.ranges {
                 if stored
                     .iter()
                     .all(|have| (have[0], have[1]) != (row[0], row[1]))
                 {
                     stored.push(row);
-                    if *from == "stored" {
-                        own.push(row);
-                    }
                 }
             }
         }
@@ -5989,14 +5766,12 @@ impl<B: Serve> Shell<B> {
             }
         }
         let replaced = stored.iter().filter(|r| r[2] == ROW_REPLACED).count();
-        // Skipped: nothing fires, now or behind serving; each range the
-        // settle would weigh keeps the kernel the curves (or the profile
+        // Skipped: each range no settle decided keeps the kernel the curves (or the profile
         // path) chose, said by name.
         if self.measuring == engine::rates::Measuring::Skip {
             tracing::info!(
                 "skipped: the dense settle (`[engine] measure = false`){}, served by the estimate: \
-                 each range it would weigh on the served step keeps the kernel the curves (or the \
-                 profile path) chose; nothing stored",
+                 each other range keeps the kernel the curves (or the profile path) chose",
                 if stored.is_empty() {
                     String::new()
                 } else {
@@ -6011,24 +5786,12 @@ impl<B: Serve> Shell<B> {
         }
         let decided: Vec<(u32, u32)> = stored.iter().map(|r| (r[0], r[1])).collect();
         let ranges = self.settle_ranges();
-        for &(bottom, top) in ranges.iter().filter(|range| decided.contains(range)) {
-            self.settled.push(Settled {
-                bottom,
-                top,
-                estimates: Vec::new(),
-                bound_ns: self.submit_bound.as_ref().map(|held| held.bound_ns),
-                checked: false,
-                replaced: false,
-                kernel: None,
-                decided: false,
-            });
-        }
         let left: std::collections::VecDeque<(u32, u32)> = ranges
             .into_iter()
             .filter(|range| !decided.contains(range))
             .collect();
         // The ranges no settle of this key decided: the nearest ones' picks
-        // serve meanwhile, range by range, each where its kernel is built for
+        // serve, range by range, each where its kernel is built for
         // every plane of this load (a pick is served only by a kernel built
         // before ready).
         let mut served_by = if stored.is_empty() {
@@ -6077,43 +5840,12 @@ impl<B: Serve> Shell<B> {
             );
             return Ok(());
         }
-        // A settle point fires a whole model step: on a load whose weights
-        // stream, it would route experts and stage them from the host, so
-        // it is never fired; the dense kernels stand as the curves weighed
-        // them, each timed alone on its plane (`crate::rates::measure_shapes`).
-        if self.weights_stream() {
-            tracing::info!(
-                pending = left.len(),
-                "dense settle: not weighed (a settle point fires a whole model step, which on a \
-                 load whose weights stream would stage experts from the host); this load serves \
-                 {served_by}, the dense kernels as the curves weighed them alone"
-            );
-            self.say_served("settle not weighed: the weights stream", replaced);
-            return Ok(());
-        }
         tracing::info!(
-            pending = left.len(),
+            undecided = left.len(),
             ranges = %left.iter().map(|(b, t)| format!("{b}-{t}")).collect::<Vec<_>>().join(", "),
             "dense settle: {} ranges no settle of this key decided; this load serves {served_by}",
             left.len()
         );
-        self.say_unnamed(&left);
-        self.behind = Some(Behind {
-            lanes,
-            of,
-            code,
-            rows: own,
-            standing: self.dense.clone(),
-            pending: left.len(),
-            left,
-            trial: None,
-            stored: 0,
-            discarded: [0; 4],
-            slices: 0,
-            longest: std::time::Duration::ZERO,
-            decode_ns: None,
-            last_range: None,
-        });
         self.say_served("no settle of this key", replaced);
         Ok(())
     }
@@ -6180,125 +5912,6 @@ impl<B: Serve> Shell<B> {
         out
     }
 
-    /// Every kernel the settle weighs over `bottom..=top` on `standing`:
-    /// each vector kernel and the path's tiles at the range (the one a load
-    /// picked a whole step by before planes picked their own among them),
-    /// and every kernel the choice takes there or a vector one it takes
-    /// anywhere. Every kernel the plane supports is offered at every range:
-    /// what a neighbouring range took removes none. Each is built at load.
-    fn range_kernels(
-        &self,
-        standing: &crate::dense::Dense,
-        bottom: u32,
-        top: u32,
-    ) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
-        use crate::backend::Tactics as _;
-        use crate::kernels_slang::linear::gemm::Tactic;
-        let base = self.tuning.gemm(self.tier, top);
-        let paths = crate::dense::tiled_kernels(B::TARGET, base);
-        let weighed = crate::kernels_slang::linear::gemm::VECTOR_ROWS
-            .iter()
-            .map(|&vector| Tactic { vector, ..base })
-            .chain(paths.iter().copied());
-        let mut kernels: Vec<Tactic> = Vec::new();
-        for t in (bottom..=top)
-            .flat_map(|r| standing.tactics_at(r))
-            .chain(standing.vector_kernels())
-            .chain(weighed)
-        {
-            if !kernels.contains(&t) {
-                kernels.push(t);
-            }
-        }
-        kernels
-    }
-
-    /// Says each kernel the settle weighs behind serving at a tier the
-    /// naming walk did not reach: it is not built at load, so weighing it
-    /// would build it.
-    fn say_unnamed(&self, left: &std::collections::VecDeque<(u32, u32)>) {
-        use crate::backend::Tactics as _;
-        let widest = self.span.rungs().iter().map(|rung| rung.tokens).max();
-        let named = self.tuning.gemm_tactics(self.tier, widest.unwrap_or(1));
-        for &(bottom, top) in left {
-            for tactic in self.range_kernels(&self.dense, bottom, top) {
-                if !named.iter().any(|t| t.tier == tactic.tier) {
-                    tracing::warn!(
-                        "dense settle: {bottom}-{top} rows weighs {} at {:?}, a tier no rung of \
-                         this load names: it is not built at load",
-                        crate::dense::name(&tactic),
-                        tactic.tier
-                    );
-                }
-            }
-        }
-    }
-
-    /// The settle left behind serving ends here: its next point runs longer
-    /// than one decode step, which behind serving never runs. What it
-    /// decided stays stored; its other ranges serve the fallback picks
-    /// until the export round or `pie-tune` weighs them.
-    pub fn end_behind_settle(&mut self) {
-        if let Some(behind) = self.behind.take() {
-            tracing::info!(
-                pending = behind.pending,
-                stored = behind.stored,
-                "dense settle behind serving: ends with {} of {} ranges weighed; the rest's points \
-                 run longer than one decode step of this load, which behind serving never runs, \
-                 and serve the fallback picks until the export round or `pie-tune` weighs them",
-                behind.stored,
-                behind.pending
-            );
-        }
-    }
-
-    /// Lays the reference the work behind serving reads the device's clock
-    /// by, and the timestamps its fires are timed by, where a settle is
-    /// left: at load, before ready (nothing is laid or compiled after).
-    pub fn lay_behind_probe(&mut self) -> Result<()> {
-        use crate::backend::Tactics as _;
-        if self.behind_probe.is_none() && self.behind.is_some() {
-            let reference = self.tuning.gemm(self.tier, crate::submit::PROBE.0);
-            self.behind_probe = Some(crate::submit::Probe::<B>::new(&self.device, reference)?);
-            if self.stamps.is_empty() {
-                self.behind_stamps = (0..self.inputs.len())
-                    .map(|_| B::lay_stamps(&self.device, 1))
-                    .collect::<Result<Vec<_>>>()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The reference laid for the work behind serving
-    /// ([`Shell::lay_behind_probe`]).
-    #[must_use]
-    pub fn behind_probe(&self) -> Option<&crate::submit::Probe<B>> {
-        self.behind_probe.as_ref()
-    }
-
-    /// One decode step of this load, ns: the settle's first point (at its
-    /// fewest rows) where it ran, else the device time of the last served
-    /// step read back (under a platform's bound, every step's is). `None`
-    /// where neither is known yet.
-    #[must_use]
-    pub fn decode_step_ns(&self) -> Option<f64> {
-        // The larger of the lane's served step and the settle's own 1-row
-        // point (one decode step at one lane on this load: never longer
-        // than what a lone request already costs).
-        let own = self.behind.as_ref().and_then(|b| b.decode_ns);
-        match (self.served_step_ns, own) {
-            (Some(served), Some(own)) => Some(served.max(own)),
-            (served, own) => served.or(own).or(self.last_landed.map(|ns| ns as f64)),
-        }
-    }
-
-    /// One served step as the runtime saw it lately
-    /// (`engine::BehindServing::step`): what no fire behind serving may
-    /// outlast.
-    pub fn set_served_step(&mut self, step: Option<std::time::Duration>) {
-        self.served_step_ns = step.map(|s| s.as_nanos() as f64);
-    }
-
     /// Whether `tactic` has an entry at every dense plane of this load: a
     /// pick the load may serve. One not built yet is built by the load's
     /// second bind walk, before ready (`Gpu::load`, `walk_binds`).
@@ -6314,753 +5927,6 @@ impl<B: Serve> Shell<B> {
         &self.dense
     }
 
-    /// Whether a dense settle is left to weigh behind serving
-    /// ([`Shell::measure_behind`]).
-    #[must_use]
-    pub fn measures_behind(&self) -> bool {
-        self.behind.is_some()
-    }
-
-    /// One slice of the dense settle left behind serving: one point of
-    /// one option of the range being weighed, or a range opened. The caller
-    /// runs it only where no serving fire waits. Its fire names the slots
-    /// the runtime took for it (`seats`, one a lane, [`Shell::behind_need`])
-    /// by ref, as a serving lane does; with no runtime (`None`), the
-    /// engine's own seats. Nothing it does changes what this load serves,
-    /// records or builds (every kernel weighed was built at load; a slice
-    /// that built one stops the settle, said). Whether it fired: `false`
-    /// where nothing is left, or (on the engine's seats) their segments
-    /// are not backed now (backing them would drop the recorded bodies).
-    pub fn measure_behind(
-        &mut self,
-        others: &dyn Fn() -> u64,
-        arrived: &dyn Fn() -> bool,
-        seats: Option<&[engine::BehindSeat]>,
-    ) -> Result<bool> {
-        let Some(mut behind) = self.behind.take() else {
-            return Ok(false);
-        };
-        // On the engine's own seats (no runtime), only where their segments
-        // are backed: backing them would drop the recorded bodies.
-        if seats.is_none()
-            && self.pools.has_state()
-            && self.pools.seat_segments() > self.pools.chunk_facts().segments.committed
-        {
-            self.behind = Some(behind);
-            return Ok(false);
-        }
-        let began = crate::Instant::now();
-        // What serving counts of its fires is serving's alone.
-        let counts = (
-            self.recorded,
-            self.unkept,
-            self.walked,
-            self.drained,
-            self.probed,
-        );
-        let bound_before = B::bound(&self.pipelines);
-        let built_before = B::compiled(&self.pipelines);
-        let serving = self.dense.clone();
-        let split = (self.split_next, self.split_layers);
-        let walk_only = std::mem::replace(&mut self.walk_only, true);
-        // Each fire timed by the arms' timestamps: the load's own where a
-        // bound laid them, else those laid at load for the work behind
-        // serving (nothing is laid after ready).
-        let laid = self.stamps.is_empty();
-        if laid {
-            std::mem::swap(&mut self.stamps, &mut self.behind_stamps);
-        }
-        let slice = self.behind_slice(&mut behind, others, arrived, seats);
-        if laid {
-            std::mem::swap(&mut self.stamps, &mut self.behind_stamps);
-        }
-        self.spans = None;
-        self.walk_only = walk_only;
-        (self.split_next, self.split_layers) = split;
-        self.dense = serving;
-        (
-            self.recorded,
-            self.unkept,
-            self.walked,
-            self.drained,
-            self.probed,
-        ) = counts;
-        self.bound += B::bound(&self.pipelines) - bound_before;
-        behind.slices += 1;
-        behind.longest = behind.longest.max(began.elapsed());
-        let built = B::compiled(&self.pipelines).saturating_sub(built_before);
-        debug_assert_eq!(built, 0, "a settle slice behind serving built pipelines");
-        let more = match slice {
-            Ok(more) => more,
-            // A settle fire the shell refuses as a program's (a class
-            // needing what no settle lane carries, a voxel clip say) is no
-            // fault of the device: the settle stops, said; what it stored
-            // stands.
-            Err(why @ Fault::Program { .. }) => {
-                tracing::warn!(
-                    %why,
-                    "dense settle behind serving: a fire refused; the ranges left keep this \
-                     load's picks and are weighed again by the next load"
-                );
-                false
-            }
-            Err(why) => return Err(why),
-        };
-        if built > 0 {
-            tracing::warn!(
-                built,
-                "dense settle behind serving: a slice built pipelines (every kernel it weighs \
-                 should be built at load); the settle stops here"
-            );
-            return Ok(true);
-        }
-        if more {
-            self.behind = Some(behind);
-        } else {
-            let [busy, overlap, clock, yielded] = behind.discarded;
-            tracing::info!(
-                pending = behind.pending,
-                stored = behind.stored,
-                busy,
-                overlap,
-                clock,
-                yielded,
-                slices = behind.slices,
-                longest_ms = behind.longest.as_secs_f64() * 1e3,
-                "dense settle behind serving done: {} of {} ranges stored for the next load \
-                 (points fired again: {busy} busy, {overlap} overlapped, {clock} clock, {yielded} \
-                 yielded); the longest \
-                 slice, what an arrival waited behind at most, {:.1} ms",
-                behind.stored,
-                behind.pending,
-                behind.longest.as_secs_f64() * 1e3
-            );
-        }
-        Ok(true)
-    }
-
-    /// What the settle behind serving stands at, for a status line:
-    /// `(ranges pending at the boot, stored since, points discarded)`;
-    /// `None` where none is left.
-    #[must_use]
-    pub fn behind_status(&self) -> Option<(usize, usize, u64)> {
-        self.behind
-            .as_ref()
-            .map(|b| (b.pending, b.stored, b.discarded.iter().sum()))
-    }
-
-    /// What the next slice behind serving fires on the pool: the trial's
-    /// next point's lanes and rows (`engine::Engine::behind_need`); `None`
-    /// where the next slice opens a range, or nothing is left.
-    #[must_use]
-    pub fn behind_need(&self) -> Option<engine::BehindNeed> {
-        let behind = self.behind.as_ref()?;
-        let trial = behind.trial.as_ref()?;
-        // Its expected time: the longest fire its range has seen, else the
-        // last range's scaled by the rows; longer than one decode step of
-        // the load (the settle's first point, at its fewest rows) is long.
-        let expected = trial.seen_ns.or_else(|| {
-            behind
-                .last_range
-                .map(|(top, ns)| ns * f64::from(trial.top) / f64::from(top.max(1)))
-        });
-        // The settle's own 1-row point is the reference itself, never long.
-        let long = trial.top > 1
-            && matches!(
-                (expected, self.decode_step_ns()),
-                (Some(expected), Some(decode)) if expected > decode
-            );
-        Some(engine::BehindNeed {
-            lanes: trial.fire_lanes,
-            tokens: trial.per_lane,
-            long,
-        })
-    }
-
-    fn behind_slice(
-        &mut self,
-        behind: &mut Behind,
-        others: &dyn Fn() -> u64,
-        arrived: &dyn Fn() -> bool,
-        seats: Option<&[engine::BehindSeat]>,
-    ) -> Result<bool> {
-        let Some(mut trial) = behind.trial.take() else {
-            // No point past one row fires before one decode step of this
-            // load is known: where the 1-row range needs no weighing (an
-            // earlier load decided it), that step is timed alone.
-            if behind.decode_ns.is_none() && behind.left.front().is_some_and(|&(_, top)| top > 1) {
-                behind.trial = Some(self.reference_trial(&behind.standing));
-                return Ok(true);
-            }
-            let Some((bottom, top)) = behind.left.pop_front() else {
-                return Ok(false);
-            };
-            match self.open_trial(&behind.standing, bottom, top, behind.lanes)? {
-                Opened::Steps(trial) => behind.trial = Some(trial),
-                Opened::Kept(row) => {
-                    if let Some(row) = row {
-                        behind.rows.push(row);
-                        behind.stored += 1;
-                        self.to_store = Some(self.behind_entry(behind));
-                    }
-                }
-            }
-            return Ok(behind.trial.is_some() || !behind.left.is_empty());
-        };
-        if let Some((cause, why)) = self.trial_fire(&mut trial, others, arrived, seats)? {
-            behind.discarded[cause as usize] += 1;
-            tracing::debug!(
-                bottom = trial.bottom,
-                top = trial.top,
-                discarded = ?behind.discarded,
-                "dense settle behind serving: a point discarded ({why}); fired again later"
-            );
-        }
-        if trial.reference
-            && let Some(&ns) = trial.samples[0].last()
-        {
-            behind.decode_ns = Some(ns);
-            behind.last_range = Some((1, ns));
-            return Ok(!behind.left.is_empty());
-        }
-        if trial.round <= trial.limit {
-            behind.trial = Some(trial);
-            return Ok(true);
-        }
-        if let Some(seen) = trial.seen_ns {
-            if trial.top == 1 {
-                behind.decode_ns.get_or_insert(seen);
-            }
-            behind.last_range = Some((trial.top, seen));
-        }
-        let (row, taken) = self.close_trial(trial);
-        if let Some(tactic) = taken {
-            behind.standing = behind.standing.with_rows(row[0], row[1], tactic);
-        }
-        behind.rows.push(row);
-        behind.stored += 1;
-        self.to_store = Some(self.behind_entry(behind));
-        let [busy, overlap, clock, yielded] = behind.discarded;
-        tracing::info!(
-            pending = behind.pending,
-            stored = behind.stored,
-            busy,
-            overlap,
-            clock,
-            yielded,
-            "dense settle behind serving: {} of {} ranges weighed and stored (points fired \
-             again: {busy} the device busy as they started, {overlap} overlapped by another \
-             lane, {clock} under a clock that moved, {yielded} yielded to an arrival)",
-            behind.stored,
-            behind.pending,
-        );
-        Ok(!behind.left.is_empty())
-    }
-
-    /// The settle entry for the profile as `behind` stands: the rows stored
-    /// before and every range weighed since whose clock held.
-    fn behind_entry(&self, behind: &Behind) -> profile::curves::DenseSettled {
-        let mut planes: Vec<(u32, u32)> =
-            self.dense_planes.iter().map(|&(n, k, ..)| (n, k)).collect();
-        planes.sort_unstable();
-        planes.dedup();
-        profile::curves::DenseSettled {
-            method: SETTLE_METHOD,
-            of: behind.of,
-            code: behind.code,
-            ranges: behind.rows.clone(),
-            planes,
-        }
-    }
-
-    /// The options of range `bottom..=top` on `standing`, under a stated
-    /// submit bound each only where serving submits its step whole and the
-    /// option's step (the standing's estimate, lengthened by the option's
-    /// matmul over the standing's by the curves) fits the bound too.
-    fn open_trial(
-        &mut self,
-        standing: &crate::dense::Dense,
-        bottom: u32,
-        top: u32,
-        lanes: u32,
-    ) -> Result<Opened> {
-        let candidates = self.range_kernels(standing, bottom, top);
-        let mut options = vec![standing.clone()];
-        let mut taking: Vec<Option<crate::kernels_slang::linear::gemm::Tactic>> = vec![None];
-        for &t in &candidates {
-            let option = standing.with_rows(bottom, top, t);
-            if !options.contains(&option) {
-                options.push(option);
-                taking.push(Some(t));
-            }
-        }
-        // As many decode lanes, else one lane's prompt.
-        let (fire_lanes, per_lane) = if top <= lanes { (top, 1) } else { (1, top) };
-        let bound_ns = self.submit_bound.as_ref().map(|held| held.bound_ns);
-        let mut estimates: Vec<f64> = Vec::new();
-        let offered = options.len();
-        if self.submit_bound.is_some() && options.len() > 1 {
-            self.retime(engine::FrameId(0))?;
-            self.track();
-        }
-        let mut said = false;
-        if let Some(held) = self.submit_bound.clone().filter(|_| options.len() > 1) {
-            let step = crate::submit::StepRows {
-                rows: fire_lanes * per_lane,
-                lanes: fire_lanes,
-                keys: per_lane,
-                prompt: per_lane > 1,
-            };
-            match held.admit(step) {
-                crate::submit::Admitted::Whole { ns } => {
-                    let mut kept = Vec::new();
-                    let mut kept_taking = Vec::new();
-                    for (i, option) in options.into_iter().enumerate() {
-                        let lengthened = if i == 0 {
-                            Some(1.0)
-                        } else {
-                            crate::dense::slower_by(
-                                B::TARGET,
-                                &self.dense_rates,
-                                &self.dense_planes,
-                                standing,
-                                &option,
-                                top,
-                            )
-                        };
-                        match lengthened.map(|by| ns * by.max(1.0)) {
-                            Some(estimate) if estimate <= held.bound_ns => {
-                                estimates.push(estimate);
-                                kept.push(option);
-                                kept_taking.push(taking[i]);
-                            }
-                            _ => {}
-                        }
-                    }
-                    options = kept;
-                    taking = kept_taking;
-                }
-                admitted => {
-                    tracing::info!(
-                        "dense matmul in the served step, {bottom}-{top} rows: from the curves, \
-                         unchecked (served {} under the submit bound of {:.0} ms)",
-                        if admitted.split() {
-                            "split by layers"
-                        } else {
-                            "cut by rows"
-                        },
-                        held.bound_ns / 1e6
-                    );
-                    said = true;
-                    options.truncate(1);
-                }
-            }
-        }
-        if options.len() <= 1 {
-            if !said {
-                tracing::info!(
-                    "dense matmul in the served step, {bottom}-{top} rows: from the curves, \
-                     unchecked ({})",
-                    if offered > 1 {
-                        "no other kernel's step fits the submit bound"
-                    } else {
-                        "no other kernel to weigh"
-                    }
-                );
-            }
-            self.settled.push(Settled {
-                bottom,
-                top,
-                estimates: Vec::new(),
-                bound_ns,
-                checked: false,
-                replaced: false,
-                kernel: None,
-                decided: false,
-            });
-            // A range no whole served step weighs keeps the curves' kernel,
-            // stored so the next load does not open it again.
-            return Ok(Opened::Kept(Some(kept_row(standing, bottom, top))));
-        }
-        Ok(Opened::Steps(Trial {
-            bottom,
-            top,
-            samples: vec![Vec::new(); options.len()],
-            options,
-            taking,
-            estimates,
-            fire_lanes,
-            per_lane,
-            round: 0,
-            limit: crate::rates::REPEATS,
-            last_spread: f64::INFINITY,
-            next: 0,
-            clock: None,
-            host_clock: false,
-            built_before: B::compiled(&self.pipelines),
-            idle_before: crate::backend::Context::idle(&self.device),
-            seen_ns: None,
-            reference: false,
-        }))
-    }
-
-    /// One decode step of the load as it serves, timed once
-    /// ([`Trial::reference`]).
-    fn reference_trial(&self, standing: &crate::dense::Dense) -> Trial {
-        Trial {
-            bottom: 1,
-            top: 1,
-            samples: vec![Vec::new()],
-            options: vec![standing.clone()],
-            taking: vec![None],
-            estimates: Vec::new(),
-            fire_lanes: 1,
-            per_lane: 1,
-            round: 0,
-            limit: crate::rates::REPEATS,
-            last_spread: f64::INFINITY,
-            next: 0,
-            clock: None,
-            host_clock: false,
-            built_before: B::compiled(&self.pipelines),
-            idle_before: crate::backend::Context::idle(&self.device),
-            seen_ns: None,
-            reference: true,
-        }
-    }
-
-    /// One fire of `trial`'s next option, on fresh seats and timed to its
-    /// landing (the first round warms each option, untimed); the round
-    /// closes after its last option, rounds going on, as many again at
-    /// most twice, while no option's times separate from every other's by
-    /// their spreads and each further set still narrows the widest spread
-    /// (`crate::dense::settle_pick`). A timed point is taken only where it
-    /// had the device alone at a steady clock: the device idle as it
-    /// starts, no other lane submitting while it runs (`others`, the
-    /// runtime's count of every lane's submissions), and the device's
-    /// clock, read warmed before it and again after, not moved either way
-    /// by more than the reads' spread (`crate::rates::clock_moved`: a boost
-    /// ending, a ramp, a sag). Else it is discarded and fired again in
-    /// a later slice, so contention or a DVFS step is never stored as a
-    /// kernel's figure: `Some(why)`.
-    fn trial_fire(
-        &mut self,
-        trial: &mut Trial,
-        others: &dyn Fn() -> u64,
-        arrived: &dyn Fn() -> bool,
-        seats: Option<&[engine::BehindSeat]>,
-    ) -> Result<Option<(Discard, String)>> {
-        let timed = trial.round > 0;
-        if timed && !crate::backend::Context::idle(&self.device) {
-            return Ok(Some((
-                Discard::Busy,
-                "the device had other work as it started".to_string(),
-            )));
-        }
-        let decode = self.trace.facts.word(&poem_ir::Request::new(1, false));
-        let word = if trial.per_lane == 1 {
-            decode
-        } else {
-            self.trace
-                .facts
-                .word(&poem_ir::Request::new(trial.per_lane, false))
-        };
-        let tokens: Vec<u32> = (0..trial.per_lane)
-            .map(|i| 100 + (i * 7919) % 5000)
-            .collect();
-        // Zeros for every guest input a class reads: a settle lane feeds no
-        // channel, and a class reading one serves the same kernels whatever
-        // the input holds.
-        let zeros: Vec<(engine::fire::InputFeed, InputCell<B>)> = self
-            .feeds
-            .inputs
-            .iter()
-            .filter(|(seat, _)| !seat.voxel())
-            .map(|(seat, _)| {
-                let feed = engine::fire::InputFeed {
-                    id: seat.id,
-                    channel: engine::channel::ChannelId(0),
-                };
-                (feed, InputCell::Zeros)
-            })
-            .collect();
-        // Each fire in one submission, as a step admitted whole goes out.
-        self.split_next(None);
-        self.dense = trial.options[trial.next].clone();
-        let fire_lanes = trial.fire_lanes;
-        // Behind a runtime, each lane names the slots it took for the
-        // point by ref, as a serving lane does (a fresh record, its kv
-        // pages); with no runtime, the engine's own seats, opened fresh.
-        if let Some(seats) = seats
-            && seats.len() < fire_lanes as usize
-        {
-            return Err(Fault::Device {
-                call: "settle behind serving",
-                why: format!(
-                    "the runtime took {} lanes' slots for a point of {fire_lanes} lanes",
-                    seats.len()
-                ),
-            });
-        }
-        let records: Vec<Option<&[u32]>> = (0..fire_lanes as usize)
-            .map(|at| {
-                seats.and_then(|seats| {
-                    seats[at]
-                        .record
-                        .iter()
-                        .find(|(shape, _)| *shape == crate::store::layout::FIXED)
-                        .map(|(_, refs)| refs.as_slice())
-                })
-            })
-            .collect();
-        let fresh_seats = |shell: &mut Self| -> Result<()> {
-            if seats.is_none() {
-                for slot in 0..fire_lanes {
-                    shell.open(slot)?;
-                }
-            }
-            Ok(())
-        };
-        fresh_seats(self)?;
-        let seated: Vec<Seated<'_, B>> = (0..fire_lanes)
-            .map(|slot| {
-                let lane = Seated {
-                    hosts: false,
-                    inputs: &zeros,
-                    ..Seated::of(Lane {
-                        slot,
-                        word,
-                        tokens: &tokens,
-                    })
-                };
-                match seats {
-                    Some(seats) => Seated {
-                        refs: true,
-                        pages: &seats[slot as usize].pages,
-                        held: Some(0),
-                        record: records[slot as usize],
-                        rs_reset: engine::fire::RsReset::Fresh,
-                        ..lane
-                    },
-                    None => lane,
-                }
-            })
-            .collect();
-        // A slice follows an idle gap, its clock fallen: the point's own
-        // fire first, untimed (the clock raised by the load it times, not
-        // by the small reference alone), then the reference read until the
-        // clock settles ([`crate::rates::warmed`]).
-        // Each fire of the slice reads whether a request arrived first: one
-        // that did stops it, the point fired again on a later idle turn, so
-        // an arrival waits at most the fire in flight.
-        let yielded = || {
-            Ok(Some((
-                Discard::Yielded,
-                "a request arrived; the slice gave the device back".to_string(),
-            )))
-        };
-        let clock_before = if timed {
-            if arrived() {
-                return yielded();
-            }
-            self.drain()?;
-            self.fire_seated(&seated)?;
-            self.drain()?;
-            fresh_seats(self)?;
-            let Some(probe) = self.behind_probe.as_ref() else {
-                return Err(Fault::Unbound {
-                    what: "the clock's reference behind serving, laid at load".into(),
-                });
-            };
-            match crate::rates::clock_warmed_on::<B>(&self.device, probe, arrived)? {
-                Some(read) => Some(read),
-                None => return yielded(),
-            }
-        } else {
-            None
-        };
-        if arrived() {
-            return yielded();
-        }
-        let submitted = others();
-        self.drain()?;
-        self.spans = Some(Vec::new());
-        let began = crate::Instant::now();
-        self.fire_seated(&seated)?;
-        let host = began.elapsed().as_secs_f64() * 1e9;
-        let spans = self.spans.take().unwrap_or_default();
-        // The device's times, filled once its steps landed (a backend may
-        // fill one a moment after it saw the landing).
-        let read = crate::Instant::now();
-        while spans.iter().any(|time| time.get().is_none())
-            && read.elapsed() < std::time::Duration::from_secs(1)
-        {
-            self.reap()?;
-            std::thread::yield_now();
-        }
-        let device: Option<u64> = (!spans.is_empty())
-            .then(|| {
-                spans
-                    .iter()
-                    .map(|time| time.get().flatten())
-                    .sum::<Option<u64>>()
-            })
-            .flatten();
-        // The seats as the runtime finds them: opened fresh.
-        fresh_seats(self)?;
-        if others() != submitted {
-            return Ok(Some((
-                Discard::Overlap,
-                "another lane submitted while it ran".to_string(),
-            )));
-        }
-        if let Some(before) = clock_before {
-            let probe = self.behind_probe.as_ref().expect("read before the point");
-            let Some(after) = crate::rates::read_clock_until::<B>(&self.device, probe, &|| false)?
-            else {
-                unreachable!("never stopped");
-            };
-            if let Some(ratio) = crate::rates::clock_moved(before, after) {
-                return Ok(Some((
-                    Discard::Clock,
-                    format!(
-                        "the device's clock moved under it: its reference {ratio:.2}x the time \
-                         after it that it took before"
-                    ),
-                )));
-            }
-        }
-        // The device's span of the fire's frames: a walk's host encode is
-        // not the served step's, which replays its recording. The host's
-        // clock only where the device times nothing.
-        let ns = device.map_or_else(
-            || {
-                trial.host_clock = true;
-                host
-            },
-            |ns| ns as f64,
-        );
-        // At the clock the GPU ran at the range's first fire, where the
-        // platform reads it: a clock that fell between fires slows every
-        // later one alike, not the option it fell on.
-        let ns = match self.submit_bound.as_ref().and_then(|held| held.clock_now()) {
-            Some(hz) => {
-                let first = *trial.clock.get_or_insert(hz);
-                ns * hz as f64 / first as f64
-            }
-            None => ns,
-        };
-        trial.seen_ns = Some(trial.seen_ns.map_or(ns, |seen| seen.max(ns)));
-        if timed {
-            trial.samples[trial.next].push(ns);
-        }
-        trial.next += 1;
-        if trial.next == trial.options.len() {
-            trial.next = 0;
-            trial.round += 1;
-            // Tied: rounds go on while each further set of them still
-            // narrows the widest spread (the noise is averaging out),
-            // stopping once one does not.
-            if trial.round > trial.limit && crate::dense::settle_pick(&trial.samples).is_none() {
-                let spread = trial
-                    .samples
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| crate::rates::median_spread(s).1)
-                    .fold(0.0, f64::max);
-                if spread < trial.last_spread {
-                    trial.last_spread = spread;
-                    trial.limit += crate::rates::REPEATS;
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// What `trial` decided: the option whose times, widened by their
-    /// spread, lie under every other's widened by theirs replaces the
-    /// choice; where none separates (a tie inside the spreads, after the
-    /// further rounds) the choice stands, recorded as tied. Its stored row
-    /// (an undecided range with the kernel as served), and the kernel it
-    /// took where it replaced the standing one.
-    fn close_trial(
-        &mut self,
-        trial: Trial,
-    ) -> ([u32; 6], Option<crate::kernels_slang::linear::gemm::Tactic>) {
-        let Trial {
-            bottom,
-            top,
-            options,
-            taking,
-            estimates,
-            samples,
-            round,
-            host_clock,
-            built_before,
-            idle_before,
-            ..
-        } = trial;
-        let pick = crate::dense::settle_pick(&samples);
-        let taken = pick.unwrap_or(0);
-        let weighed: Vec<String> = options
-            .iter()
-            .zip(&samples)
-            .map(|(o, s)| {
-                let (ns, spread) = crate::rates::median_spread(s);
-                format!(
-                    "{} {:.1} µs ({:.0}%)",
-                    o.runs_at(top).join(" / "),
-                    ns / 1e3,
-                    spread * 100.0
-                )
-            })
-            .collect();
-        tracing::info!(
-            rounds = round.saturating_sub(1),
-            built_during = B::compiled(&self.pipelines).saturating_sub(built_before),
-            idle_at_start = idle_before,
-            "dense matmul in the served step, {bottom}-{top} rows (weighed behind serving): {} \
-             ({}; timed by the {})",
-            match pick {
-                None => "tied inside the spreads, kept",
-                Some(0) => "kept",
-                Some(_) => "replaced",
-            },
-            weighed.join(" vs "),
-            if host_clock {
-                "host's clock (the device stated no span)"
-            } else {
-                "device's spans"
-            }
-        );
-        // Decided where the choice stands (no option ran apart from it, so
-        // the options tie with it or lose), or where the kernel taken ran
-        // apart from every other option too; undecided where it beat the
-        // choice but ties another.
-        let kernel = taking.get(taken).copied().flatten();
-        self.settled.push(Settled {
-            bottom,
-            top,
-            estimates,
-            bound_ns: self.submit_bound.as_ref().map(|held| held.bound_ns),
-            checked: true,
-            replaced: taken != 0,
-            kernel,
-            decided: pick.is_some(),
-        });
-        let row = match kernel.filter(|_| taken != 0) {
-            Some(t) => [
-                bottom,
-                top,
-                ROW_REPLACED,
-                t.vector,
-                u32::from(t.wide),
-                tier_number(t.tier),
-            ],
-            None => kept_row(&options[0], bottom, top),
-        };
-        (row, kernel)
-    }
     /// The settle's key beside its method ([`SETTLE_METHOD`]): `of`, which
     /// model's settle it is (`crate::dense::settle_of`: its planes, the
     /// load's lanes and rows, the backend), one entry a model; and `code`,
@@ -7141,29 +6007,9 @@ impl<B: Serve> Shell<B> {
     /// The dense kernel each plane takes at `rows`, as the load serves it
     /// (after the settle, stored, committed or weighed now).
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn dense_tactics_at(&self, rows: u32) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
         self.dense.tactics_at(rows)
-    }
-
-    /// The entry points the dense matmul fires at `rows` over each of the
-    /// model's planes: what the load must have built before ready.
-    pub fn dense_entries_at(&self, rows: u32) -> Result<Vec<&'static str>> {
-        self.dense_planes
-            .iter()
-            .map(|&(n, k, ..)| {
-                crate::kernels_slang::linear::gemm::entry(
-                    B::TARGET,
-                    self.dense.at(rows, n, k),
-                    n,
-                    k,
-                )
-                .map(|fire| fire.entrypoint)
-                .map_err(|why| Fault::Device {
-                    call: "dense entry",
-                    why: why.to_string(),
-                })
-            })
-            .collect()
     }
 
     /// What this load timed, each by name: its profile's (`rates`, the
@@ -7174,8 +6020,6 @@ impl<B: Serve> Shell<B> {
         use crate::backend::Tactics as _;
         let mut all = self.tuning.profile().tuned().timed.clone();
         all.extend(self.timed.iter().cloned());
-        // The dense settle never weighs at load: what it leaves is weighed
-        // behind serving ([`Shell::measure_behind`]).
         all
     }
 
@@ -7189,54 +6033,12 @@ impl<B: Serve> Shell<B> {
     /// Every kernel a fire of this load can ask for, by key, sorted: what
     /// the settle's code is keyed by.
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn asked_kernels(&self) -> Vec<&'static str> {
         let mut keys: Vec<&'static str> = self.asks.kernels.iter().map(|k| k.key).collect();
         keys.sort_unstable();
         keys.dedup();
         keys
-    }
-
-    /// Every kernel whose pipeline is built, in the order built.
-    #[must_use]
-    pub fn built_kernels(&self) -> Vec<&'static str> {
-        B::built_since(&self.pipelines, 0)
-    }
-
-    /// The stored settle's row of a range `bottom..=top` that replaced the
-    /// curves' kernel with `tactic` (`profile::curves::DenseSettled::ranges`).
-    #[must_use]
-    pub fn settled_row(
-        bottom: u32,
-        top: u32,
-        tactic: crate::kernels_slang::linear::gemm::Tactic,
-    ) -> [u32; 6] {
-        [
-            bottom,
-            top,
-            1,
-            tactic.vector,
-            u32::from(tactic.wide),
-            tier_number(tactic.tier),
-        ]
-    }
-
-    /// The settle the load ran and the profile should keep, taken once.
-    pub fn take_settled(&mut self) -> Option<profile::curves::DenseSettled> {
-        self.to_store.take()
-    }
-
-    /// Whether the dense settle reads the device time of each step that
-    /// lands ([`Shell::timed`]): a backend reads it then, a bound stated or
-    /// not.
-    #[must_use]
-    pub fn spans_wanted(&self) -> bool {
-        self.spans.is_some()
-    }
-
-    /// What the dense settle did at each range, in order.
-    #[must_use]
-    pub fn settled(&self) -> &[Settled] {
-        &self.settled
     }
 
     /// The engine placed the load's programs: the shell fires from here.
@@ -7460,25 +6262,6 @@ impl<B: Serve> Shell<B> {
     pub fn settle_copies(&mut self) -> Result<()> {
         self.drain()?;
         self.pools.settle_spill()
-    }
-
-    /// See `Tiers::read`: every frame and copy lands first.
-    pub fn read_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-    ) -> Result<Vec<u8>> {
-        self.drain_for_host()?;
-        self.pools.read_tier_slots(slots)
-    }
-
-    /// See `Tiers::write`: every frame and copy lands first.
-    pub fn write_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> Result<()> {
-        self.drain_for_host()?;
-        self.pools.write_tier_slots(slots, bytes)
     }
 
     /// The pool as the runtime counts it.
@@ -7750,16 +6533,6 @@ impl<B: Serve> Shell<B> {
         Ok(())
     }
 
-    /// See `WeightCache::uses`.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        self.drain()?;
-        let (mut uses, mut held) = self.row_caches.uses()?;
-        let (more, also) = self.expert_caches.uses()?;
-        uses.extend(more);
-        held.extend(also);
-        Ok(engine::chunk::WeightUses { uses, held })
-    }
-
     #[must_use]
     pub fn pool_layout(&self) -> crate::store::layout::Layout {
         *self.pools.layout()
@@ -7976,6 +6749,7 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn compiled_model(&self) -> &CompiledModel {
         &self.compiled
     }
@@ -8288,6 +7062,7 @@ impl<B: Serve> Shell<B> {
     /// launches one walked fire made of its regions, since the last count.
     /// The load named a fire's dispatches at most ([`Asks::dispatches`]),
     /// which the first holds within.
+    #[cfg(feature = "test-limits")]
     pub fn walked_serving(&mut self) -> (u64, u32) {
         std::mem::take(&mut self.walked)
     }
@@ -8655,6 +7430,7 @@ impl<B: Serve> Shell<B> {
     /// Lays every arm's readout seat anew at `bytes`: a suite's, whose next
     /// fire then reads out past it.
     #[doc(hidden)]
+    #[cfg(feature = "test-limits")]
     pub fn lay_readouts(&mut self, bytes: u64) -> Result<()> {
         for arm in 0..self.readout.len() {
             self.readout[arm] =
@@ -8672,6 +7448,7 @@ impl<B: Serve> Shell<B> {
 
     /// The bytes of each arm's readout seat.
     #[doc(hidden)]
+    #[cfg(feature = "test-limits")]
     pub fn laid_readouts(&self) -> Vec<u64> {
         self.readout.iter().map(B::Buffer::bytes).collect()
     }
@@ -8695,11 +7472,6 @@ impl<B: Serve> Shell<B> {
     #[must_use]
     pub fn frames_in_flight(&self) -> usize {
         self.arms.depth()
-    }
-
-    #[must_use]
-    pub fn airborne_steps(&self) -> usize {
-        self.inflight.len()
     }
 
     #[must_use]
@@ -8905,6 +7677,7 @@ impl<B: Serve> Shell<B> {
     /// Fires `lanes` and reads back every output their programs read, the
     /// host's rows and those a reader on the device takes alike: each read's
     /// lane, output name and values (widened to f32), in the step's order.
+    #[cfg(feature = "test-limits")]
     pub fn fire_outputs(
         &mut self,
         lanes: &[Seated<'_, B>],
@@ -8971,6 +7744,7 @@ impl<B: Serve> Shell<B> {
     /// plane the fire wrote, as f32 (widened where it lands bf16): the fire's
     /// output voxel rows, each [`Shell::pixels_width`] wide, in clip order.
     /// Empty where it wrote none.
+    #[cfg(feature = "test-limits")]
     pub fn fire_voxels(
         &mut self,
         lanes: &[Seated<'_, B>],
@@ -9050,87 +7824,6 @@ impl<B: Serve> Shell<B> {
                     values,
                     lanes,
                 })
-            })
-            .collect()
-    }
-
-    #[must_use]
-    pub fn kv_page_bytes(&self) -> u64 {
-        self.pools.page_bytes()
-    }
-
-    /// Where `slots` lays each capturing lane's rows: the segment buffer
-    /// of the score room they lie in, and each one's source lane and the
-    /// bytes of that buffer its key row and page row start at.
-    #[allow(clippy::type_complexity)]
-    fn capture_rows(
-        &self,
-        composition: &Composition,
-        slots: &SlotTable,
-    ) -> Option<(B::Buffer, Vec<(u32, u64, Option<u64>)>)> {
-        let rows = self.span.capture().filter(|_| slots.1.rows() > 0)?;
-        let start = |grain: crate::arena::Grain| {
-            slots.0.iter().enumerate().find_map(|(at, slot)| {
-                let slot = (*slot)?;
-                (crate::arena::grain(&self.compiled.arena, ValueId(at as u32)) == Some(grain))
-                    .then(|| {
-                        self.handles
-                            .get(slot.buf)
-                            .map(|row| (row.buffer().clone(), row.offset()))
-                    })
-                    .flatten()
-            })
-        };
-        let (room, keys) = start(crate::arena::Grain::Keys)?;
-        let pages = start(crate::arena::Grain::Pages).map(|(_, at)| at);
-        let scored = &slots.1;
-        let laid = composition
-            .lanes()
-            .iter()
-            .enumerate()
-            .filter_map(|(lane, row)| {
-                let lane = u32::try_from(lane).unwrap_or(u32::MAX);
-                let key = scored.row(lane)?;
-                let page = scored
-                    .page_row(lane)
-                    .zip(pages)
-                    .map(|(page, at)| at + u64::from(page) * rows.page_bytes());
-                Some((row.source, keys + u64::from(key) * rows.key_bytes(), page))
-            })
-            .collect();
-        Some((room, laid))
-    }
-
-    /// The last fire's capturing lanes' rows, read back where it laid them
-    /// once every fire has landed: each one's source lane, key row and page
-    /// row (empty where its program reads no pages). None where no lane of
-    /// it captured; a later fire lays its own over them.
-    #[allow(clippy::type_complexity)]
-    pub fn score_rows(&mut self) -> Result<Vec<(u32, Vec<f32>, Vec<f32>)>> {
-        self.drain()?;
-        let (Some(rows), Some((buffer, laid))) = (self.span.capture(), &self.last_capture) else {
-            return Ok(Vec::new());
-        };
-        let read = |at: u64, bytes: u64| -> Result<Vec<f32>> {
-            let mut raw = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX)];
-            buffer.read(at, &mut raw)?;
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| f32::from_le_bytes(*w))
-                .collect())
-        };
-        laid.iter()
-            .map(|&(source, keys, pages)| {
-                Ok((
-                    source,
-                    read(keys, rows.key_bytes())?,
-                    match pages {
-                        Some(at) => read(at, rows.page_bytes())?,
-                        None => Vec::new(),
-                    },
-                ))
             })
             .collect()
     }
@@ -9336,6 +8029,7 @@ impl<B: Serve> Shell<B> {
     /// The frames [`Self::feed`] has submitted: a serving fire's feed each,
     /// a bind walk's none.
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn feeds_submitted(&self) -> u64 {
         self.fed.get()
     }
@@ -9855,6 +8549,7 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
+    #[cfg(feature = "test-limits")]
     pub fn pixels_width(&self) -> Option<u32> {
         self.pixels.iter().map(|pixels| pixels.width).min()
     }
@@ -10047,21 +8742,6 @@ impl<B: Serve> Shell<B> {
         self.submit_bound.as_ref()
     }
 
-    /// For a test: the stated bound restated at `bound_ns`, every estimate
-    /// read at the ratio the rates step measured alone from here (no probe
-    /// re-times the clock, nothing measured kept), so a test admits a step
-    /// at a ratio it knows. A load whose boot states no bound is left as it
-    /// is.
-    #[doc(hidden)]
-    pub fn hold_to(&mut self, bound_ns: f64) {
-        if let Some(held) = self.submit_bound.as_mut() {
-            held.bound_ns = bound_ns;
-            held.scale = 1.0;
-            held.measured = crate::submit::Measured::default();
-            self.probe = None;
-        }
-    }
-
     /// Under a stated submit bound, re-times the device's clock where frame
     /// `frame` follows an idle device: where the device's queue is empty as
     /// its first step goes out (every submission made on it so far landed,
@@ -10145,9 +8825,6 @@ impl<B: Serve> Shell<B> {
         estimate: Option<crate::submit::Estimated>,
         time: crate::submit::DeviceTime,
     ) {
-        if let Some(spans) = self.spans.as_mut() {
-            spans.push(time.clone());
-        }
         let (Some(estimate), Some(held)) = (estimate, self.submit_bound.as_ref()) else {
             return;
         };
@@ -10166,13 +8843,6 @@ impl<B: Serve> Shell<B> {
         &self.last_picks
     }
 
-    /// The device time, ns, of the last fire whose time [`Shell::track`]
-    /// read, under a stated bound.
-    #[must_use]
-    pub fn last_landed_ns(&self) -> Option<u64> {
-        self.last_landed
-    }
-
     /// Under a stated submit bound, every landed fire's device time filled
     /// so far is read against its estimate into the bound's measured ratios
     /// (`crate::submit::Measured`), and what landed more than a bound ago
@@ -10183,12 +8853,10 @@ impl<B: Serve> Shell<B> {
             return;
         };
         let now = crate::Instant::now();
-        let last = &mut self.last_landed;
         self.timing.retain(|(estimate, time)| match time.get() {
             None => true,
             Some(None) => false,
             Some(Some(ns)) => {
-                *last = Some(ns);
                 // A step that went out a layer at a time spans the host's
                 // encoding between its submissions too (a desktop GPU's
                 // 0.5 ms layers ran ~10x their estimate so): its time is
@@ -11899,7 +10567,6 @@ impl<B: Serve> Shell<B> {
             .check()
             .map_err(|why| program("fire::cells", why))?;
         }
-        self.last_capture = self.capture_rows(&composition, &slots);
         let below = self.carve_below(rung)?;
         let caches = self.pools.table(
             &self.handles,
@@ -16863,7 +15530,7 @@ mod tests {
 
 #[cfg(test)]
 mod settle_row_tests {
-    use super::{ROW_KEPT, ROW_KEPT_UNNAMED, ROW_REPLACED, kept_row, layered, nearest, row_tactic};
+    use super::{ROW_KEPT, layered, nearest};
     use crate::kernels_slang::linear::gemm::Tactic;
 
     /// A load whose stored settle decided one range serves a committed one's
@@ -16908,7 +15575,7 @@ mod settle_row_tests {
             got(&layered(&ranges, &[&stored, &committed], |t| t.vector != 8)),
             [((2, 2), 4, 1)]
         );
-        let unnamed = [[1, 1, ROW_KEPT_UNNAMED, 0, 0, 0]];
+        let unnamed = [[1, 1, 0, 0, 0, 0]];
         assert_eq!(
             got(&layered(&ranges, &[&unnamed, &committed], |_| true)),
             [((2, 2), 4, 1)]
@@ -16957,34 +15624,5 @@ mod settle_row_tests {
             .map(|&(r, t, _)| (r, t.vector))
             .collect();
         assert_eq!(got, [((1, 1), 8), ((2, 2), 4), ((3, 4), 16)]);
-    }
-
-    /// A settle row names the kernel it kept where every plane took one, and
-    /// a load reads it back as that kernel; a row that names none (an old
-    /// row's 0) serves the curves' pick, never a guess.
-    #[test]
-    fn a_kept_row_names_its_kernel_and_an_unnamed_one_serves_the_curves() {
-        let gemv = Tactic {
-            tier: crate::kernels_slang::Tier::Baseline,
-            vector: 8,
-            wide: false,
-        };
-        let standing = crate::dense::Dense::path(&[1, 2, 4, 8], |_| gemv);
-        let row = kept_row(&standing, 5, 8);
-        assert_eq!(row[2], ROW_KEPT);
-        assert_eq!(row_tactic(row), Some(gemv), "the kept kernel read back");
-        assert_eq!(
-            row_tactic([5, 8, ROW_KEPT_UNNAMED, 0, 0, 0]),
-            None,
-            "the curves' pick"
-        );
-        assert_eq!(
-            row_tactic([5, 8, ROW_REPLACED, 4, 1, 0]),
-            Some(Tactic {
-                tier: crate::kernels_slang::Tier::Baseline,
-                vector: 4,
-                wide: true
-            })
-        );
     }
 }

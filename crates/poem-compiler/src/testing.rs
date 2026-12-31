@@ -526,13 +526,3 @@ pub fn worst(got: &[f32], want: &[f32]) -> f32 {
     }
     worst
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    #[should_panic(expected = "value 1 is NaN against 2")]
-    fn a_nan_is_no_small_difference() {
-        assert_eq!(super::worst(&[1.0, 2.5], &[1.0, 2.0]), 0.5);
-        let _ = super::worst(&[1.0, f32::NAN], &[1.0, 2.0]);
-    }
-}

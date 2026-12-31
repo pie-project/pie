@@ -8,6 +8,8 @@
 //! lane carries, an extended run replaying them ahead of its own, and a
 //! beam group's fold of its buffered rows.
 
+use crate::common::card::{read_f32, tensor, upload};
+use crate::common::{Lcg, bf16_bits, bf16_value, f32_bytes, f32s, i32_bytes};
 use backend_cuda::device::Buffer;
 use backend_cuda::kernels_cuda::ssm::Carry;
 use backend_cuda::kernels_cuda::{RecurrentPool, Segments, Snapshots, Tensor};
@@ -37,30 +39,6 @@ fn plane_bytes(rows: Dtype) -> [usize; 3] {
 }
 /// The rows an rs page holds.
 const PAGE_TOKENS: usize = 16;
-
-/// A deterministic stream in `[-1, 1)`.
-pub(super) struct Lcg(pub(super) u64);
-
-impl Lcg {
-    pub(super) fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        #[allow(clippy::cast_precision_loss)]
-        let unit = (self.0 >> 40) as f32 / (1u64 << 24) as f32;
-        2.0 * unit - 1.0
-    }
-}
-
-pub(super) fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
-pub(super) fn bf16_value(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
 
 pub(super) fn l2normed(x: &[f32], scale: f32) -> Vec<f32> {
     let inv = (x.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt().recip() * scale;
@@ -108,31 +86,6 @@ fn host_step(state: &mut [f32], qkv: &[f32], gates: &[f32]) -> (Vec<f32>, Vec<f3
     (out, u)
 }
 
-pub(super) fn upload(bytes: &[u8]) -> Buffer {
-    let mut buffer = Buffer::zeroed(bytes.len().max(16)).expect("a device buffer");
-    buffer.write(0, bytes).expect("the bytes land");
-    buffer
-}
-
-pub(super) fn f32_bytes(xs: &[f32]) -> Vec<u8> {
-    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-pub(super) fn i32_bytes(xs: &[i32]) -> Vec<u8> {
-    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-pub(super) fn read_f32(buffer: &Buffer, n: usize) -> Vec<f32> {
-    let mut bytes = vec![0u8; 4 * n];
-    buffer.read(0, &mut bytes).expect("the buffer reads");
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect()
-}
-
 /// bf16 values as rows of `rows` hold them.
 fn held(bits: &[u16], rows: Dtype) -> Vec<u8> {
     match rows {
@@ -160,11 +113,11 @@ fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64, held_in: Dtype) {
     let mut rng = Lcg(seed);
     let lane_rows: Vec<usize> = lens.map_or_else(|| vec![1; slots.len()], <[usize]>::to_vec);
     let rows: usize = lane_rows.iter().sum();
-    let qkv_bits: Vec<u16> = (0..rows * QKV).map(|_| bf16_bits(rng.next())).collect();
+    let qkv_bits: Vec<u16> = (0..rows * QKV).map(|_| bf16_bits(rng.wide())).collect();
     let qkv: Vec<f32> = qkv_bits.iter().map(|&b| bf16_value(b)).collect();
     let gates: Vec<f32> = (0..rows * GATES)
         .map(|at| {
-            let x = rng.next();
+            let x = rng.wide();
             if at % GATES < V_HEADS {
                 -0.05 - 0.2 * x.abs()
             } else {
@@ -172,7 +125,7 @@ fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64, held_in: Dtype) {
             }
         })
         .collect();
-    let mut states: Vec<f32> = (0..3 * STATE).map(|_| 0.1 * rng.next()).collect();
+    let mut states: Vec<f32> = (0..3 * STATE).map(|_| 0.1 * rng.wide()).collect();
 
     let qkv_buf = upload(&held(&qkv_bits, held_in));
     let gates_buf = upload(&f32_bytes(&gates));
@@ -259,11 +212,11 @@ struct Row {
 
 impl Row {
     fn draw(rng: &mut Lcg) -> Row {
-        let bits: Vec<u16> = (0..QKV).map(|_| bf16_bits(rng.next())).collect();
+        let bits: Vec<u16> = (0..QKV).map(|_| bf16_bits(rng.wide())).collect();
         let qkv = bits.iter().map(|&b| bf16_value(b)).collect();
         let gates = (0..GATES)
             .map(|at| {
-                let x = rng.next();
+                let x = rng.wide();
                 if at < V_HEADS {
                     -0.05 - 0.2 * x.abs()
                 } else {
@@ -295,15 +248,6 @@ fn lay(rows: &[&Row], held_in: Dtype) -> Laid {
         y: Buffer::zeroed(4 * rows.len() * V_HEADS * V_DIM).expect("an output"),
         rows: rows.len(),
     }
-}
-
-pub(super) fn tensor(buf: &Buffer, rows: usize, width: usize, dtype: Dtype) -> Tensor {
-    Tensor::new(
-        buf.ptr(),
-        u32::try_from(rows).unwrap(),
-        u32::try_from(width).unwrap(),
-        dtype,
-    )
 }
 
 /// The rs buffer: a page a lane, each plane `PAGE_TOKENS` rows of `planes`
@@ -425,15 +369,6 @@ fn raw_keys(row: &Row, held_in: Dtype) -> Vec<u8> {
     held(&row.bits[at..at + KEYS], held_in)
 }
 
-pub(super) fn f32s(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect()
-}
-
 /// A speculative walk of one lane beside another, then a beam group's
 /// fold, every regime against the host stepping the same rows.
 #[test]
@@ -451,7 +386,7 @@ fn buffered(rows: Dtype) {
     let ctx = device.ctx();
     let mut rng = Lcg(0x5eed_f00d_d00d_b17e);
     // Slots 0 and 1 the lanes' states, 2 and 3 their snapshots.
-    let mut states: Vec<f32> = (0..4 * STATE).map(|_| 0.1 * rng.next()).collect();
+    let mut states: Vec<f32> = (0..4 * STATE).map(|_| 0.1 * rng.wide()).collect();
     let state_buf = upload(&f32_bytes(&states));
     let mut pages = Pages::of(2, plane_bytes(rows));
     let mut held = Vec::new();

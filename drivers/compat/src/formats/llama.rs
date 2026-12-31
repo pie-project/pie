@@ -9,6 +9,7 @@
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
+use crate::tools::schema::{retojson, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Message, Role};
 use inferlet::date::ymd;
@@ -450,30 +451,6 @@ fn indented(text: &str) -> String {
         })
         .collect();
     lines.join("\n")
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
-/// JSON text as `tojson` writes it; text that is not JSON stays.
-fn retojson(text: &str) -> String {
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
 }
 
 #[cfg(test)]

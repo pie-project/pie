@@ -48,7 +48,7 @@ impl BatchScheduler {
                         // than on theirs.
                         if away {
                             if let Some(back) = &launch.give_back {
-                                back.give();
+                                back.give(&launch.request.request);
                             }
                             launch.request.room_held = None;
                             launch.request.held_since = None;
@@ -144,7 +144,7 @@ impl BatchScheduler {
             if let QueuedItem::Launch(launch) = item {
                 taken += 1;
                 if let Some(back) = &launch.give_back {
-                    back.give();
+                    back.give(&launch.request.request);
                 }
                 if launch.behind_held.is_none()
                     && let (Some(planner), Some(of)) = (&planner, launch.process_id)
@@ -169,15 +169,13 @@ impl BatchScheduler {
             request.room_held = None;
             request.held_since = None;
             if let Some(back) = &request.give_back {
-                back.give();
+                back.give(&request.request);
             }
         }
         held.push(HeldForPlacement {
-            chunks: Vec::new(),
             requests,
             solo,
             // Its room is its process's restore's to find.
-            funding: true,
             later,
             room_after: None,
             held_at: Some(Instant::now()),
@@ -206,19 +204,20 @@ impl BatchScheduler {
 
     /// Every lease of a batch given back taken again, or none.
     fn retake_batch(batch: &mut HeldForPlacement) -> bool {
-        let backs: Vec<&Arc<crate::scheduler::FireGiveBack>> = batch
+        let backs: Vec<(&Arc<crate::scheduler::FireGiveBack>, _)> = batch
             .requests
             .iter()
-            .filter_map(|request| request.give_back.as_ref())
+            .map(|request| &**request)
             .chain(batch.later.iter().filter_map(|item| match item {
-                QueuedItem::Launch(launch) => launch.give_back.as_ref(),
+                QueuedItem::Launch(launch) => Some(&*launch.request),
                 _ => None,
             }))
+            .filter_map(|request| Some((request.give_back.as_ref()?, &request.request)))
             .collect();
-        for (at, back) in backs.iter().enumerate() {
+        for (at, (back, _)) in backs.iter().enumerate() {
             if back.retake().is_err() {
-                for taken in &backs[..at] {
-                    taken.give();
+                for (taken, fire) in &backs[..at] {
+                    taken.give(fire);
                 }
                 batch.held_at = Some(Instant::now());
                 return false;
@@ -226,7 +225,6 @@ impl BatchScheduler {
         }
         // Its tokens go as its fires are posted.
         batch.away = false;
-        batch.funding = false;
         batch.room_after = None;
         batch.held_at = None;
         true
@@ -327,10 +325,8 @@ impl BatchScheduler {
         for requests in [go, wait] {
             if !requests.is_empty() {
                 held.push(HeldForPlacement {
-                    chunks: Vec::new(),
                     requests,
                     solo: false,
-                    funding: true,
                     later: Vec::new(),
                     room_after: None,
                     held_at: None,
@@ -395,44 +391,11 @@ impl BatchScheduler {
                         .held_at
                         .is_none_or(|held| held.elapsed() < super::ROOM_RETRY)
             });
-            if behind
-                || short_of_room
-                || crate::store::shared::refusals_pending(engine_id, &batch.chunks)
-            {
+            if behind || short_of_room {
                 waiting.push(batch);
             } else {
                 ready.push(batch);
             }
-        }
-        // A move that found no free chunk below for some of its chunks is a
-        // need like any other: the planner is asked for that many free
-        // chunks, funded as a bind's room (idle cache, parked state down,
-        // residents moved), never a silent wait.
-        for batch in waiting.iter_mut().filter(|batch| !batch.funding) {
-            let stuck = crate::store::shared::refusals_stuck(engine_id, &batch.chunks);
-            let owner = batch.requests.iter().find_map(|request| request.process_id);
-            if stuck == 0 {
-                continue;
-            }
-            let Some(owner) = owner else {
-                continue;
-            };
-            let Some(planner) = crate::planner::planner_for(0, engine_id) else {
-                continue;
-            };
-            batch.funding = true;
-            tracing::debug!(
-                engine_id,
-                %owner,
-                stuck,
-                "scheduler: a refused chunk's move lacks free chunks below: the planner makes them"
-            );
-            crate::rt::spawn(async move {
-                if let Err(error) = planner.wait_bind_room(owner, 1, stuck, 0).await {
-                    tracing::warn!(%owner, %error, "scheduler: the room for a refused chunk's move was refused");
-                }
-                crate::store::shared::ask_walk(engine_id);
-            });
         }
         if ready.is_empty() {
             *held = waiting;
@@ -488,7 +451,7 @@ impl BatchScheduler {
                 }
                 if away {
                     if let Some(back) = &launch.give_back {
-                        back.give();
+                        back.give(&launch.request.request);
                     }
                     launch.request.room_held = None;
                     launch.request.held_since = None;
@@ -576,7 +539,6 @@ impl BatchScheduler {
         stats: &Arc<SchedulerStats>,
         frame_policy: &mut CohortScheduler,
         held: &mut Vec<HeldForPlacement>,
-        refused_once: &mut HashSet<u32>,
         engine_id: EngineId,
     ) -> bool {
         let mut progress = false;
@@ -651,10 +613,9 @@ impl BatchScheduler {
                     continue;
                 }
                 // Refused for where state lies: nothing was read or
-                // written. Its state moves down and its fires go again;
-                // none fails. Refused again for chunks already moved once,
-                // a runtime bug: said loudly, its fires go again one by
-                // one, and only one the engine still refuses alone fails.
+                // written. Its fires go again once as they were; refused
+                // again they go one by one, and one the engine still
+                // refuses alone fails.
                 if !retired.placement.is_empty() {
                     // Its fires go again by the lanes the refused steps hand
                     // back: the build moved them out of the requests, and a
@@ -694,10 +655,7 @@ impl BatchScheduler {
                         progress = true;
                         continue;
                     }
-                    let repeat = retired
-                        .placement
-                        .iter()
-                        .all(|chunk| refused_once.contains(chunk));
+                    let repeat = retired.requests.iter().all(|r| r.placement_refused);
                     if !repeat || retired.requests.len() > 1 {
                         if repeat {
                             tracing::error!(
@@ -705,17 +663,16 @@ impl BatchScheduler {
                                 chunks = ?retired.placement,
                                 %message,
                                 lanes = retired.requests.len(),
-                                "scheduler: the engine refused chunks moved down for it already \
-                                 (a runtime bug): its fires go again one by one"
+                                "scheduler: the engine refused these fires for where state lies \
+                                 twice: they go again one by one"
                             );
                         }
-                        refused_once.extend(retired.placement.iter().copied());
-                        crate::store::shared::evacuate_refused(engine_id, &retired.placement);
+                        for request in &mut retired.requests {
+                            request.placement_refused = true;
+                        }
                         held.push(HeldForPlacement {
-                            chunks: retired.placement,
                             requests: retired.requests,
                             solo: repeat,
-                            funding: false,
                             later: Vec::new(),
                             room_after: None,
                             held_at: None,
@@ -729,8 +686,7 @@ impl BatchScheduler {
                         engine_id,
                         chunks = ?retired.placement,
                         %message,
-                        "scheduler: a fire refused alone for chunks moved down for it already \
-                         fails (a runtime bug)"
+                        "scheduler: a fire refused again for where state lies fails"
                     );
                 }
                 // Refused for want of device room with no placement to
@@ -797,11 +753,9 @@ impl BatchScheduler {
                             }
                         }
                         held.push(HeldForPlacement {
-                            chunks: Vec::new(),
                             for_room: !cut && refused_the_pool(fired, &message),
                             requests: again,
                             solo: cut || alone_for_room,
-                            funding: true,
                             later: Vec::new(),
                             room_after: (!cut)
                                 .then(|| super::LANDED.load(std::sync::atomic::Ordering::Acquire)),
@@ -922,15 +876,21 @@ impl BatchScheduler {
         in_flight_control: &mut InFlightControls,
         frame_policy: &mut CohortScheduler,
         rollback_tx: &SchedTx,
-        engine_id: EngineId,
     ) {
         match reply {
-            LaneReply::Launch(result) => {
-                let batch = in_flight_launches
-                    .iter_mut()
-                    .find(|batch| matches!(batch.state, LaunchState::Posted))
-                    .expect("a launch answer arrives only while its batch is posted");
-                Self::accept_launch_reply(batch, instances, result);
+            LaneReply::Launch { id, result } => {
+                let posted = |batch: &&mut PendingLaunchBatch| {
+                    batch.id == id && matches!(batch.state, LaunchState::Posted)
+                };
+                match in_flight_launches.iter_mut().find(posted) {
+                    Some(batch) => Self::accept_launch_reply(batch, instances, result),
+                    None => tracing::error!(
+                        id,
+                        accepted = result.is_ok(),
+                        "scheduler: the engine lane answered a launch no batch waits for (a \
+                         runtime bug): it is taken for no other's"
+                    ),
+                }
             }
             LaneReply::Control { id, commit } => Self::apply_control_commit(
                 id,
@@ -939,7 +899,6 @@ impl BatchScheduler {
                 instances,
                 frame_policy,
                 rollback_tx,
-                engine_id,
             ),
         }
     }
@@ -951,18 +910,11 @@ impl BatchScheduler {
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
         frame_policy: &mut CohortScheduler,
         rollback_tx: &SchedTx,
-        engine_id: EngineId,
     ) {
         match commit {
             LaneCommit::None => {}
-            LaneCommit::BindFinished { pipeline_id, waits } => {
+            LaneCommit::BindFinished { pipeline_id } => {
                 frame_policy.on_bind_completed(pipeline_id);
-                // Waiting for room, its process submits nothing until the
-                // bind lands: its lanes go out of the frame, as a
-                // suspension's do, and come back with its next submit.
-                if waits && let Some(pid) = pipeline_id {
-                    frame_policy.on_owner_waits(pid);
-                }
             }
             LaneCommit::BindInstance {
                 pipeline_id,
@@ -1033,13 +985,6 @@ impl BatchScheduler {
             LaneCommit::CloseInstance { id } => {
                 if let Some(instance) = instances.remove(&id) {
                     instance.close_wait_slots();
-                }
-                // The lane dropped the instance's count; the guest term is
-                // built here, off the lane and outside the pool's lock.
-                if let Some(shared) =
-                    crate::store::registry::try_get(0, engine_id).and_then(|stores| stores.shared)
-                {
-                    crate::store::shared::programs::fit_fire(&shared);
                 }
             }
             LaneCommit::AsyncControl { result } => {

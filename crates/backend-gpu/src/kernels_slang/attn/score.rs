@@ -57,6 +57,15 @@ const MASS: [MassForm; 2] = [
     },
 ];
 
+/// The form of a kv row too wide for [`MASS`]: a dispatch stages of a key's
+/// rows those of the kv heads its query heads read (`PIE_MASS_PART`).
+const MASS_PART: MassForm = MassForm {
+    entry: "attn_score_mass_s16_part",
+    rows: 2080,
+    q: 1088,
+    bytes: 16 << 10,
+};
+
 /// The query heads the mass kernel stages a normaliser of (`PIE_MASS_HEADS`).
 const MASS_HEADS: u32 = 64;
 
@@ -72,23 +81,48 @@ struct MassForm {
     bytes: u32,
 }
 
+/// How a capture's mass is laid: the form, its keys a tile, the query heads
+/// it sums a dispatch, and whether each stages those heads' kv heads alone.
+#[derive(Clone, Copy, Debug)]
+struct Mass {
+    form: MassForm,
+    tile: u32,
+    summed: u32,
+    part: bool,
+}
+
 /// The mass kernel's form on a device of `workgroup_bytes` of workgroup
-/// memory, its keys a tile and the query heads it sums a dispatch: the widest
-/// that fits the device and `kv_heads` of `head_dim`, every kv head's row of
-/// a tile's keys staged at once, and of the `heads` query heads' rows as many
-/// as fit.
-fn mass_form(
-    workgroup_bytes: u32,
-    heads: u32,
-    kv_heads: u32,
-    head_dim: u32,
-) -> Option<(MassForm, u32, u32)> {
+/// memory: the widest that fits the device and `kv_heads` of `head_dim`,
+/// every kv head's row of a tile's keys staged at once, and of the `heads`
+/// query heads' rows as many as fit; where none fits, [`MASS_PART`].
+fn mass_form(workgroup_bytes: u32, heads: u32, kv_heads: u32, head_dim: u32) -> Option<Mass> {
     let run = head_dim / 2 + 1;
-    MASS.into_iter().find_map(|form| {
+    let laid = |form: MassForm, part: bool| {
         let summed = heads.min(MASS_HEADS).min(form.q / run);
-        let tile = (form.rows / kv_heads.saturating_mul(run).max(1)).min(THREADS / summed.max(1));
-        (workgroup_bytes >= form.bytes && summed > 0 && tile > 0).then_some((form, tile, summed))
-    })
+        let staged = if part {
+            kv_heads_read(summed, heads / kv_heads.max(1)).min(kv_heads)
+        } else {
+            kv_heads
+        };
+        let tile = (form.rows / staged.saturating_mul(run).max(1)).min(THREADS / summed.max(1));
+        (workgroup_bytes >= form.bytes && summed > 0 && tile > 0).then_some(Mass {
+            form,
+            tile,
+            summed,
+            part,
+        })
+    };
+    (MASS.into_iter().find_map(|form| laid(form, false))).or_else(|| laid(MASS_PART, true))
+}
+
+/// The most kv heads `summed` query heads in a row read, `group` of them a kv
+/// head, from any whole number of `summed` on.
+const fn kv_heads_read(summed: u32, group: u32) -> u32 {
+    if summed.is_multiple_of(group) {
+        summed / group
+    } else {
+        summed.saturating_sub(1) / group + 2
+    }
 }
 
 const PAGES: &str = "attn_score_pages";
@@ -240,7 +274,7 @@ pub fn capture(
             format!("{heads} query heads do not group over {kv_heads} kv heads"),
         ));
     }
-    let Some((mass, tile, summed)) = mass_form(workgroup_bytes, heads, kv_heads, head_dim) else {
+    let Some(mass) = mass_form(workgroup_bytes, heads, kv_heads, head_dim) else {
         return Err(refuse(
             OP,
             format!(
@@ -250,6 +284,7 @@ pub fn capture(
             ),
         ));
     };
+    let (tile, summed) = (mass.tile, mass.summed);
     if q_heads < heads {
         return Err(refuse(
             OP,
@@ -348,14 +383,27 @@ pub fn capture(
         ]
         .concat(),
     )?;
+    let group = heads / kv_heads;
     for first in (0..heads).step_by(summed as usize) {
+        let read = if mass.part {
+            let last = (first + summed).min(heads) - 1;
+            let key_first = first / group;
+            vec![
+                stated(OP, key_first)?.arg(),
+                stated(OP, last / group + 1 - key_first)?.arg(),
+            ]
+        } else {
+            Vec::new()
+        };
         ctx.fire(
-            Fire::at(SCORE, mass.entry).apply(Grid::of([mass_x, at.capturing, 1], [THREADS, 1, 1])),
+            Fire::at(SCORE, mass.form.entry)
+                .apply(Grid::of([mass_x, at.capturing, 1], [THREADS, 1, 1])),
             &[
                 &reads[..],
                 &[at.stats.arg(), at.scores.arg_mut()],
                 &pool.pool.args(false),
                 &scalars(into || first > 0, first)?,
+                &read,
             ]
             .concat(),
         )?;

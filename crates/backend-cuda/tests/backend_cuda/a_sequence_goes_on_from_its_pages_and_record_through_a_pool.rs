@@ -4,66 +4,39 @@
 //! (`read_slots`) and written into another's (`write_slots`). Its pages alone
 //! are refused.
 
+use crate::common::{Weights, contract_for};
 use std::sync::{Arc, mpsc};
 
-use crate::common_encoder::{Weights, contract_for};
+use crate::common::micro::{self, HEAD_DIM, HEADS, PAGE, VOCAB, WIDTH, w};
 use backend_cuda::Graphs;
 use engine::chunk::{ShapeId, SlotKind, SlotRole};
 use engine::fire::{FrameSubmission, KvDelta, Lane, LaneRecord, Readout, Step, TOP_RUNG};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::PageKind;
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
+use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, ops};
 use shard::{Shard, ShardCore};
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const KV_ROW: &str = "kv";
 const STATE_ROW: &str = "state";
 const TAPS: u32 = 4;
-const PAGE: u32 = 16;
 
 /// One attention layer, and a convolution over the rows a lane's state holds.
-struct Micro;
+pub struct Micro;
 
 impl ForwardHybrid for Micro {
     fn states(&self) -> StateRows {
         let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
+        micro::kv(&mut spec, HEADS, HEAD_DIM);
         spec.state(STATE_ROW, [u64::from(TAPS), WIDTH], Dtype::Bf16);
         spec
     }
 
     fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
         let table = w("embed", u64::from(VOCAB), WIDTH);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let mixed = ops::ssm::causal_conv1d(
-            &x,
-            &w("conv", WIDTH, u64::from(TAPS)),
-            None,
-            inputs.state(STATE_ROW),
-            TAPS,
-        );
+        let taps = w("conv", WIDTH, u64::from(TAPS));
+        let mixed = ops::ssm::causal_conv1d(&x, &taps, None, inputs.state(STATE_ROW), TAPS);
         let x = ops::elemwise::add(&x, &mixed);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, 0.125, None, None, None, true, None, None,
-            false, false,
-        );
-        let h = ops::elemwise::add(&x, &ops::linear::matmul(&a, &w("o", WIDTH, plane)));
+        let h = ops::elemwise::add(&x, &micro::attended(&inputs, &x, true));
         let h = ops::gather::gather_rows(&h, &inputs.readout_rows());
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }

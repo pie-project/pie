@@ -140,18 +140,4 @@ impl GlobalAnalysis {
     pub fn port(&self, id: PortId) -> Option<&PortRoute> {
         self.ports.iter().find(|p| p.id == id)
     }
-
-    /// Looks up a [`PortRoute`] by port name.
-    #[must_use]
-    pub fn port_by_name(&self, name: &str) -> Option<&PortRoute> {
-        self.ports.iter().find(|p| p.name == name)
-    }
-}
-
-/// A rank-projected [`Trace`] bundled with its frozen whole-model
-/// [`GlobalAnalysis`] (convenience envelope for compiler -> shard handoff).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectedTrace {
-    pub trace: Trace,
-    pub global: GlobalAnalysis,
 }

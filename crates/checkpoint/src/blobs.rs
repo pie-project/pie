@@ -1,9 +1,7 @@
 //! LRU-bounded on-disk blob cache (`<cache root>/blobs/<xxh3>`).
 //!
-//! Stores layout-transformed weight slices produced by [`crate::recipe::TensorRecipe`]
-//! when a checkpoint's on-disk block layout does not directly satisfy a consumer's
-//! `(Split, LayoutReq)` (for example, an unaligned TP cut of a tiled tensor or a
-//! `ColMajor` transpose).
+//! Stores the weight planes a load laid otherwise than its checkpoint does
+//! ([`crate::recipe`], a plan's repacks), so that the next load reads them.
 //!
 //! Each entry is written whole under a name of its own, then renamed, and
 //! verified on read with an embedded 128-bit XXH3 checksum. It is not synced: a

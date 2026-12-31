@@ -112,16 +112,6 @@ impl Arena {
         self.reserved
     }
 
-    /// Replaces the activation rung maps after a step-boundary `.piepack` reload
-    /// (keeping only rungs that fit within the existing reservation), returning
-    /// the previous rung table for transactional rollback on re-arm failure.
-    pub fn replace_rungs(&mut self, mut rungs: Vec<(u32, ArenaMap)>) -> Vec<(u32, ArenaMap)> {
-        rungs.retain(|(_, map)| map.bytes + self.top <= self.reserved);
-        rungs.sort_by_key(|&(tokens, _)| tokens);
-        self.forget_carves();
-        std::mem::replace(&mut self.rungs, rungs)
-    }
-
     /// The bytes of the widest carve a fire of at most `tokens` rows lays,
     /// every kind of fire counted: carved for the lanes every fire carves
     /// for ([`Arena::reach_lanes`]) at the first

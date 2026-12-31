@@ -326,6 +326,12 @@ impl Context {
         &self.name
     }
 
+    /// Tells whoever waits for the start that it compiles, no earlier one's
+    /// pipelines or timings standing.
+    pub(crate) fn says_compiling(&self) {
+        engine::starting::compiling_over(&self.name, "some seconds to a minute");
+    }
+
     /// What this process may place on the GPU now: the GPU's wired-memory
     /// limit where the operator set one (`iogpu.wired_limit_mb`), else the
     /// working set Metal recommends less what the process holds on the host
@@ -396,31 +402,6 @@ impl Context {
         #[cfg(not(target_vendor = "apple"))]
         {
             Err("no Metal device off Apple platforms".to_string())
-        }
-    }
-
-    #[must_use]
-    pub fn physical_memory() -> u64 {
-        #[cfg(target_vendor = "apple")]
-        {
-            let mut size: u64 = 0;
-            let mut len = std::mem::size_of::<u64>();
-            // SAFETY: `hw.memsize` is a u64 sysctl; `len` states the out
-            // buffer's size and the call writes at most that many bytes.
-            let rc = unsafe {
-                libc::sysctlbyname(
-                    c"hw.memsize".as_ptr(),
-                    (&raw mut size).cast(),
-                    &raw mut len,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if rc == 0 { size } else { 0 }
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            0
         }
     }
 
@@ -1477,51 +1458,6 @@ impl Context {
 }
 
 impl Frame {
-    /// `len` bytes of `slab` from `at` set to `value`, in a blit pass
-    /// (test builds: the guest scratch's poison).
-    #[cfg(feature = "test-slot-fill")]
-    #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    pub(crate) fn fill_with(
-        &mut self,
-        slab: &super::alloc::Slab,
-        at: u64,
-        len: u64,
-        value: u8,
-    ) -> Result<()> {
-        #[cfg(target_vendor = "apple")]
-        {
-            if len == 0 {
-                return Ok(());
-            }
-            if self.blit.is_none() {
-                if let Some(encoder) = self.encoder.get_mut().take() {
-                    encoder.endEncoding();
-                }
-                self.blit = Some(self.buffer.get_mut().blitCommandEncoder().ok_or(
-                    Fault::Device {
-                        call: "blitCommandEncoder",
-                        why: "the command buffer would not open a blit pass".to_string(),
-                    },
-                )?);
-            }
-            let blit = self.blit.as_deref().expect("just opened");
-            blit.fillBuffer_range_value(
-                slab,
-                objc2_foundation::NSRange {
-                    location: at as usize,
-                    length: len as usize,
-                },
-                value,
-            );
-            Ok(())
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            Err(Fault::Deviceless)
-        }
-    }
-
     #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
     pub(crate) fn fill_zero(
         &mut self,

@@ -35,7 +35,6 @@ impl<'a> Fires<'a> {
         let contract = checkpoint::contract::ModelContract {
             alignment: 1,
             tensors: Vec::new(),
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let mut shell = Shell::load_dry(

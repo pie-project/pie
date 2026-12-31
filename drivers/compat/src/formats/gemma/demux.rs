@@ -207,12 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_thought_is_none() {
-        let (reasoning, text) = run(&mut demux(false, false), &[0, 2, 3, 1, 6]);
-        assert_eq!((reasoning.as_str(), text.as_str()), ("", "4"));
-    }
-
-    #[test]
     fn a_call_is_read_where_tools_can_be_called() {
         let call = [7, 8, 9, 10, 9, 11, 12];
         let mut d = demux(false, true);

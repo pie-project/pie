@@ -104,18 +104,9 @@ pub enum Error {
     )]
     HeterogeneousCover { cover: u32, node: u32 },
     #[error(
-        "unfused view op `{op}` at node {node} materializes {bytes_per_row} bytes/row \
-         outside any fused Cover (denied by --deny-unfused-views)"
-    )]
-    MaterializedView {
-        node: u32,
-        op: &'static str,
-        bytes_per_row: u64,
-    },
-    #[error(
         "zero-cliff weight materialization rejected at node {node}: weight-only subgraph over \
          {weights:?} ({estimated_bytes} B) is neither claimed by a kernel Cover nor \
-         load-time constant-evaluated (pass `--allow-weight-expand` if HBM permits)"
+         an embedding's table or a norm's weight"
     )]
     UncoveredWeightMaterialization {
         node: u32,

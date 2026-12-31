@@ -1,8 +1,8 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Lane, Seated, Shell};
 use engine::fire::Readout;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, ops};

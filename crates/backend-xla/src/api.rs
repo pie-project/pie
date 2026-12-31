@@ -34,7 +34,7 @@ use engine::load::{Budgets as LoadBudgets, Checkpoint, LoadFacts, LoadRequest, L
 use engine::program::{BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
 use engine::transfer::{DeviceReach, KvCopy, MemoryDomain};
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
-use poem_compiler::{Budget, PATCH_LATTICE_FLOOR, PatchLadder};
+use poem_compiler::{Budget, PatchLadder};
 use poem_ir::Trace;
 
 use crate::error::Fault;
@@ -216,19 +216,6 @@ impl Xla {
         self.programs.tally()
     }
 
-    /// Guest stages compiled inside a fire, past their program's
-    /// registration: zero where every registration compiled every shape a
-    /// fire takes.
-    #[must_use]
-    pub fn guest_fire_compiles(&self) -> u64 {
-        self.programs.fire_compiles()
-    }
-
-    #[must_use]
-    pub fn capabilities(&self) -> Option<&Capabilities> {
-        self.caps.as_ref()
-    }
-
     pub fn open(&mut self, slot: u32) -> EngineResult<()> {
         self.loaded_mut()?.open(slot).map_err(fault)
     }
@@ -313,39 +300,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
     }
 }
 
-#[must_use]
-pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder> {
-    const DERIVED_PATCH_CEILING: u32 = 4096;
-
-    let declares_patches = trace.values.iter().any(|decl| {
-        matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
-            if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Patches))
-    });
-    if !declares_patches {
-        return None;
-    }
-
-    let max_patches = budgets
-        .max_patches
-        .unwrap_or_else(|| budgets.max_tokens.min(DERIVED_PATCH_CEILING))
-        .max(PATCH_LATTICE_FLOOR);
-    let mut buckets = Vec::new();
-    let mut rung = PATCH_LATTICE_FLOOR;
-    while rung < max_patches {
-        buckets.push(rung);
-        rung = rung.saturating_mul(2);
-    }
-    buckets.push(max_patches);
-    Some(PatchLadder {
-        max_images: budgets
-            .max_images
-            .unwrap_or(max_patches / PATCH_LATTICE_FLOOR)
-            .max(1),
-        max_patches,
-        buckets,
-    })
-}
-
 fn patch_bytes(
     patches: &[u8],
     element: poem_ir::Dtype,
@@ -371,7 +325,7 @@ fn adapter_of(
         return Ok(None);
     };
     let seats = shell.bank_seats();
-    let site = sink.site().map_err(fault)?;
+    let site = sink.site().map_err(|err| fault(err.into()))?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
     for (role, channel) in &sink.planes {
         let wire = seeds
@@ -494,7 +448,10 @@ impl Xla {
                     refused = Some(error);
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.latches = latches;
+                    return Err(error);
+                }
             };
             // The submitter's hold: the step is done once its passes land.
             latch.release(Ok(()));
@@ -644,7 +601,12 @@ impl Engine for Xla {
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
-        let patches = patch_ladder(&trace, &budgets);
+        let patches = PatchLadder::of(
+            &trace,
+            budgets.max_patches,
+            budgets.max_images,
+            budgets.max_tokens,
+        );
         let voxels = poem_compiler::VoxelLadder::of(
             &trace,
             budgets.max_voxels,
@@ -781,7 +743,6 @@ impl Engine for Xla {
                 .with(eta_ir::registry::Port::Parents)
                 .with(eta_ir::registry::Port::Fold),
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle: None,
             media_encode: false,
             rs_verbs: shell.serves_rs_verbs(),
             windowed_state: shell.serves_windowed_state(),
@@ -863,6 +824,15 @@ impl Engine for Xla {
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
         self.submit_with_frame_id(None, frame)
+    }
+
+    fn await_device(&mut self) -> EngineResult<()> {
+        self.programs.settle();
+        for latch in self.latches.drain(..) {
+            // (a fault it ends by is told with it)
+            let _ = latch.wait();
+        }
+        Ok(())
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -969,9 +939,6 @@ impl engine::Programs for Xla {
         self.refused(registered)
     }
 
-    /// The program checked and its stage shapes named here; its stages
-    /// compile in the returned compile, off the engine's thread, while
-    /// fires go on (`Plane::prepare`).
     /// The runtime's standard samplers' guest stages, compiled before ready
     /// at every batch rung exactly as their registrations compile them, so a
     /// request that registers one finds every stage compiled (the device's
@@ -1038,6 +1005,9 @@ impl engine::Programs for Xla {
         Ok(())
     }
 
+    /// The program checked and its stage shapes named here; its stages
+    /// compile in the returned compile, off the engine's thread, while
+    /// fires go on (`Plane::prepare`).
     fn prepare(
         &mut self,
         registration: &ProgramRegistration,
@@ -1077,8 +1047,8 @@ impl engine::Programs for Xla {
     /// the host. No `Instance` slots: the bind-time tables stay host-side.
     fn facts(&self, program: ProgramId) -> EngineResult<engine::program::ProgramFacts> {
         // The adapter its `lora` sink lands: one plane a bank row, an
-        // `Adapter` slot each, taken once a content key and shared by
-        // every holder.
+        // `Adapter` slot each, taken once for the instances bound to the
+        // same adapter channels.
         let sink = match self.programs.package(program) {
             Some(package) => crate::adapter::sink_of(package).map_err(fault)?,
             None => None,
@@ -1105,49 +1075,9 @@ impl engine::Programs for Xla {
         })
     }
 
-    /// The adapter a binding lands, keyed by its content
-    /// ([`crate::adapter::adapter_digest`]): its sink's site word and, in
-    /// the sink's plane order, each plane's bank role and seed.
-    fn adapter_key(&self, binding: &InstanceBinding) -> EngineResult<Option<u128>> {
-        let Some(package) = self.programs.package(binding.program) else {
-            return Ok(None);
-        };
-        let Some(sink) = crate::adapter::sink_of(package).map_err(fault)? else {
-            return Ok(None);
-        };
-        Ok(Some(crate::adapter::adapter_digest(
-            sink.sites,
-            sink.planes.iter().map(|(role, channel)| {
-                let wire = binding
-                    .seeds
-                    .iter()
-                    .find(|seed| seed.channel == *channel)
-                    .map_or(&[][..], |seed| seed.bytes.as_slice());
-                (role.bank(), wire)
-            }),
-        )))
-    }
-
-    /// What a fire holding lanes of `program` takes beside the model's own:
-    /// its stages' temp past the load's largest (they share the runtime's
-    /// one reservation) and their outputs, as registration compiled them.
-    /// The same at any extents: every stage was compiled for every rung.
-    fn fire_facts(
-        &self,
-        program: ProgramId,
-        extents: &engine::program::BindExtents,
-    ) -> EngineResult<engine::program::FireFacts> {
-        let _ = extents;
-        let load_temp = self
-            .shell
-            .as_ref()
-            .map_or(0, |shell| shell.device().load_temp());
-        Ok(self.programs.fire_facts(program, load_temp))
-    }
-
     /// A beam group's state (BEAM-PAGE-LISTS §4) is the instance's resident
     /// state: one run of `Instance` slots the runtime takes at the bind,
-    /// live to the close, moved whole by a park (`Rebind::Instance::resident`),
+    /// live to the close,
     /// laid from the load's paging and frames in flight.
     fn guest_state(
         &self,
@@ -1175,59 +1105,6 @@ impl engine::Programs for Xla {
             resident,
             ..engine::program::GuestState::default()
         })
-    }
-
-    /// An instance's carried rings, or a registered channel's ring, moved to
-    /// fresh `Channel` slots (a park and its return): the cells are read and
-    /// written there from now on, by every instance bound to them.
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        match rebind {
-            engine::program::Rebind::Instance {
-                id,
-                rings,
-                adapter,
-                scratch: resident,
-                ..
-            } => {
-                // a beam group's state: the runtime copied the resident run
-                // to the slots `resident` names
-                if let (Some(_), engine::ScratchPlace::Run { first, .. }, Some(shell)) =
-                    (self.programs.beam_seat(id), resident, self.shell.as_ref())
-                {
-                    let row = shell.pools().instance_row(first).ok_or_else(|| {
-                        Error::Program(format!(
-                            "instance {id:?}'s beam state moved to Instance slot {first}, past \
-                             the pool"
-                        ))
-                    })?;
-                    self.programs.rebind_beam(id, row);
-                }
-                if let (Some(held), Some(shell)) = (self.adapters.get_mut(&id), self.shell.as_mut())
-                    && !adapter.is_empty()
-                {
-                    *held = shell.rebind_adapter(*held, &adapter).ok_or_else(|| {
-                        Error::Program(format!(
-                            "instance {id:?}'s adapter moved to slots {adapter:?}, which \
-                             hold no adapter it landed"
-                        ))
-                    })?;
-                }
-                let shell = self.shell.as_ref();
-                let cell_row = |slot: u32| shell.and_then(|shell| shell.channel_row(slot));
-                self.programs.rebind(id, &rings, &cell_row).map_err(refusal)
-            }
-            // This engine claims nothing at an instance's slots and an
-            // evacuation repoints none of a guest's: its next rebind names
-            // where it lies, before any fire of it.
-            engine::program::Rebind::Parked { .. } => Ok(()),
-            engine::program::Rebind::Channel { id, slots } => {
-                let shell = self.shell.as_ref();
-                let cell_row = |slot: u32| shell.and_then(|shell| shell.channel_row(slot));
-                (self.programs)
-                    .rebind_channel(id, &slots, &cell_row)
-                    .map_err(refusal)
-            }
-        }
     }
 
     fn bind(&mut self, binding: &InstanceBinding) -> EngineResult<BoundInstance> {
@@ -1328,7 +1205,7 @@ impl engine::Programs for Xla {
         Ok(bound)
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         if let (Some(held), Some(shell)) = (self.adapters.remove(&id), self.shell.as_mut()) {
             shell.release_adapter(id, held);
         }
@@ -1338,8 +1215,7 @@ impl engine::Programs for Xla {
                 .flush_for_close(id, pool.as_ref())
                 .map_err(refusal)?;
         }
-        self.programs.close_instance(id).map_err(refusal)?;
-        Ok(0)
+        self.programs.close_instance(id).map_err(refusal)
     }
 
     /// Refused: an adapter is an instance's, landed at its bind in the
@@ -1481,10 +1357,6 @@ impl engine::WeightCache for Xla {
             .map(|()| 0)
             .map_err(fault)
     }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        Ok(self.loaded_mut()?.weight_uses())
-    }
 }
 
 impl engine::Tiers for Xla {
@@ -1516,20 +1388,6 @@ impl engine::Tiers for Xla {
             shell.copy_slots(&pairs).map_err(fault)?;
         }
         Ok(())
-    }
-
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_tier_slots(slots).map_err(fault)
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault)
     }
 
     /// Its copies land inside the call (see [`Engine::copy_slots_landing`]):
@@ -1916,7 +1774,7 @@ impl Xla {
             .device_and_pool();
         let (_, faults) = self
             .programs
-            .fire_guests_with(device, &prologues, None, pool, None, Stage::Prologue)
+            .fire_guests(device, &prologues, None, pool, None, Stage::Prologue)
             .map_err(refusal)?;
         for (instance, why) in faults {
             self.prologues.faulted(instance);
@@ -2695,7 +2553,7 @@ impl Xla {
                 .device_and_pool();
             let (ran, faults) = self
                 .programs
-                .fire_guests_with(
+                .fire_guests(
                     device,
                     &attached,
                     kept.as_deref(),

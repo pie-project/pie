@@ -1,42 +1,7 @@
 use crate::common::grammar_accepts;
-use ::grammar::grammar::Grammar;
-use ::grammar::json_schema::{JsonSchemaOptions, json_schema_to_ebnf, json_schema_to_grammar};
+use ::grammar::json_schema::{JsonSchemaOptions, json_schema_to_grammar};
 
 #[test]
-fn json_schema_every_case() {
-    typed_ebnf_rendering_roundtrips();
-    root_ref_resolves_local_defs();
-    bounded_number_handles_cross_zero_and_one_sided_ranges();
-    integer_bounds_combine_without_overflow();
-    any_schema_rejects_raw_control_characters();
-}
-
-fn typed_ebnf_rendering_roundtrips() {
-    let schema = r#"{
-        "type":"object",
-        "properties":{
-            "name":{"type":"string"},
-            "score":{"type":"number","minimum":0,"maximum":10}
-        },
-        "required":["name"],
-        "additionalProperties":false
-    }"#;
-    let options = JsonSchemaOptions::default();
-    let direct = json_schema_to_grammar(schema, &options).unwrap();
-    let value = serde_json::from_str(schema).unwrap();
-    let rendered = json_schema_to_ebnf(&value, &options).unwrap();
-    let reparsed = Grammar::from_ebnf(&rendered, "root").unwrap();
-
-    for accepted in [r#"{"name":"a"}"#, r#"{"name":"a","score":9.5}"#] {
-        assert!(grammar_accepts(direct.clone(), accepted));
-        assert!(grammar_accepts(reparsed.clone(), accepted));
-    }
-    for rejected in [r#"{}"#, r#"{"name":"a","score":11}"#] {
-        assert!(!grammar_accepts(direct.clone(), rejected));
-        assert!(!grammar_accepts(reparsed.clone(), rejected));
-    }
-}
-
 fn root_ref_resolves_local_defs() {
     let schema = r##"{
         "$ref": "#/$defs/name",
@@ -46,6 +11,7 @@ fn root_ref_resolves_local_defs() {
     assert!(grammar_accepts(grammar, r#""alice""#));
 }
 
+#[test]
 fn bounded_number_handles_cross_zero_and_one_sided_ranges() {
     let cross_zero = json_schema_to_grammar(
         r#"{"type":"number","minimum":-1,"maximum":2}"#,
@@ -82,6 +48,7 @@ fn bounded_number_handles_cross_zero_and_one_sided_ranges() {
     );
 }
 
+#[test]
 fn integer_bounds_combine_without_overflow() {
     let schema = r#"{
         "type":"integer",
@@ -102,6 +69,7 @@ fn integer_bounds_combine_without_overflow() {
     assert!(json_schema_to_grammar(no_upper_value, &JsonSchemaOptions::default()).is_err());
 }
 
+#[test]
 fn any_schema_rejects_raw_control_characters() {
     let grammar = json_schema_to_grammar("{}", &JsonSchemaOptions::default()).unwrap();
     assert!(!grammar_accepts(grammar, "\"\n\""));

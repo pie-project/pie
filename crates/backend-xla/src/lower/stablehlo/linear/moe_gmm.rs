@@ -130,14 +130,6 @@ pub struct Pooled {
     pub offset: i64,
 }
 
-impl Pooled {
-    /// Pool rows an expert's `[n, k]` panels take.
-    #[must_use]
-    pub const fn expert_rows(n: i64, k: i64) -> i64 {
-        k / 128 * (n / 2)
-    }
-}
-
 /// How the weights are cut into blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {

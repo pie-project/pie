@@ -376,11 +376,6 @@ impl HostTier {
         self.chunks
     }
 
-    #[must_use]
-    pub fn chunk_bytes(&self) -> u64 {
-        self.chunk_bytes
-    }
-
     /// The ring's host and device addresses.
     fn ring(&self) -> (usize, u64) {
         (self.ring.0.host() as usize, self.ring.0.device())
@@ -515,6 +510,7 @@ impl HostTier {
     }
 
     /// Waits until every job writing into `chunks` is done.
+    #[cfg(all(test, feature = "device"))]
     fn wait_for(&self, chunks: impl IntoIterator<Item = u32>) -> Result<()> {
         let need = chunks
             .into_iter()
@@ -663,7 +659,8 @@ impl HostTier {
     }
 
     /// The tier's bytes at `offset`, once every job writing them is done.
-    pub fn slice(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
+    #[cfg(all(test, feature = "device"))]
+    fn slice(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
         let at = self.check(offset, len)?;
         let chunk_bytes = self.chunk_bytes.max(1);
         self.wait_for(

@@ -1,15 +1,12 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
 use crate::common::bf16_bits;
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Trace, Weight, fact,
-    ops, trace_hybrid,
-};
+use poem::{Dtype, Input, RaggedMask, Request, Trace, Weight, fact, ops};
 use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
@@ -32,11 +29,7 @@ struct Micro {
     made: bool,
 }
 
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Micro {
     fn forward(&self, inputs: Input) {
         inputs
             .recorder()
@@ -152,8 +145,12 @@ fn a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes() {
     if !crate::common::require_device() {
         return;
     }
-    let stood = trace_hybrid("bounds-micro", &Micro { made: false }, Platform::Cuda);
-    let made = trace_hybrid("bounds-micro", &Micro { made: true }, Platform::Cuda);
+    let stood = crate::common::recorded("bounds-micro", |inputs| {
+        (Micro { made: false }).forward(inputs)
+    });
+    let made = crate::common::recorded("bounds-micro", |inputs| {
+        (Micro { made: true }).forward(inputs)
+    });
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&stood, 1109).write(dir.path());
 

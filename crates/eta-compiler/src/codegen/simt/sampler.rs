@@ -17,7 +17,7 @@ use crate::plan::{CompiledStage, LANE_TABLE_ABI_VERSION, LibraryOp, Region, Regi
 
 use super::fused::{PREAMBLE, PROLOGUE, SIGNATURE};
 use super::runtime::{Dialect, runtime_source};
-use super::singleton::valid_identifier;
+use super::valid_identifier;
 
 const SAMPLE_LANE: &str = include_str!("../../../runtime/cuda/sample_lane.cuh");
 /// The lane arenas' geometry, which a sampler and a split select share.

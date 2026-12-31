@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Dense (vision) attention, tiled over query rows, answers a host
 //! reference at every tile width: across image boundaries, and rows outside
 //! every image left as they were.
@@ -69,8 +67,10 @@ fn reference(
 
 #[test]
 fn the_dense_attention_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let device = Context::bind().expect("a Metal device for the attention launches");
+    let Some(_device) = crate::device_alone() else {
+        return;
+    };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let plane = |bytes: &[u8]| {

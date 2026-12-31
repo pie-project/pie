@@ -69,7 +69,7 @@ fn server<'a>(handle: jlong) -> anyhow::Result<&'a Server> {
 
 fn boot(artifact: &Path, settings: Option<&str>) -> anyhow::Result<Server> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(server::EMBEDDED_LOG));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

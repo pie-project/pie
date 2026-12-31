@@ -34,8 +34,6 @@ sdpa.compressed_decode_until = 64
 # FA2's ~275 at 32k keys, outputs exact.
 sdpa.prefill.fa3 = true
 sdpa.prefill.sm90 = true
-# Bf16 products of 2 to 8 rows may time the few-rows kernel.
-gemm.rows_m = 8
 # cuBLAS, not the skinny skeleton (Gemma 4 26B-A4B +4% at one request, +2%
 # at 64).
 gemm.skinny_rows = 0

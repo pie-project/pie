@@ -151,7 +151,6 @@ impl FramePolicy {
             let mut wave_readouts = vec![0usize; k];
             let mut members: HashSet<ProcessId> = HashSet::new();
             let mut prompts: BTreeSet<ProcessId> = BTreeSet::new();
-            let mut sealed_widest = 0usize;
             let mut dropped_empty = false;
             let mut skipped = SealSkips::default();
             // The lanes of each program the frame carries (the trace's).
@@ -163,16 +162,6 @@ impl FramePolicy {
                 let Some(front) = lane.frames.front() else {
                     continue;
                 };
-                // Cut under a cap since lowered: kept whole, out of this
-                // frame, until the cap is back (the queued rows ask it).
-                if front
-                    .fires
-                    .iter()
-                    .any(|fire| fire.rung_rows > self.fire_cap)
-                {
-                    skipped.capped += 1;
-                    continue;
-                }
                 if keep_open && prompting_in_flight.contains(lane_id) {
                     skipped.behind_prompt += 1;
                     continue;
@@ -237,12 +226,6 @@ impl FramePolicy {
                 }
                 members.insert(*lane_id);
                 let lane = self.lanes.get_mut(lane_id).expect("measured lane exists");
-                sealed_widest = lane
-                    .frames
-                    .front()
-                    .into_iter()
-                    .flat_map(|front| front.fires.iter().map(|fire| fire.rung_rows))
-                    .fold(sealed_widest, usize::max);
                 let frame_complete_at = lane.frames.front().and_then(|front| front.complete_at);
                 if let (Some(done), Some(from)) = (frame_complete_at, lane.retired_at) {
                     let us = done.saturating_duration_since(from).as_micros() as u64;
@@ -342,7 +325,6 @@ impl FramePolicy {
             self.sealed.push_back(SealedFrame {
                 waves,
                 members: members.iter().copied().collect(),
-                widest: sealed_widest,
                 prompts,
             });
             self.lanes.retain(|_, lane| {
@@ -423,12 +405,6 @@ impl FramePolicy {
                         .frames
                         .front()
                         .is_some_and(|front| !front.is_complete())
-                    || lane.frames.front().is_some_and(|front| {
-                        front
-                            .fires
-                            .iter()
-                            .any(|fire| fire.rung_rows > self.fire_cap)
-                    })
             })
     }
 
@@ -676,7 +652,6 @@ impl FramePolicy {
                         self.unsealed_said = Some(now);
                         tracing::warn!(
                             skips = ?self.seal_skips,
-                            fire_cap = self.fire_cap,
                             summary = %self.debug_summary(),
                             "every expected lane is in and a complete frame went unsealed"
                         );

@@ -209,20 +209,6 @@ pub fn artifact_identity(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(identity))
 }
 
-pub fn read_attributes(path: &Path) -> Result<std::collections::BTreeMap<String, String>, Error> {
-    let source = Source::open(path).map_err(Error::from)?;
-    let Some(Value::Map(entries)) = source.attributes() else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    Ok(entries
-        .iter()
-        .filter_map(|(key, value)| match (key, value) {
-            (Value::Text(key), Value::Text(value)) => Some((key.clone(), value.clone())),
-            _ => None,
-        })
-        .collect())
-}
-
 pub fn describe(source: &Source) -> Result<Metadata, Error> {
     let mut files = Vec::with_capacity(source.stores().len());
     for (index, store) in source.stores().iter().enumerate() {

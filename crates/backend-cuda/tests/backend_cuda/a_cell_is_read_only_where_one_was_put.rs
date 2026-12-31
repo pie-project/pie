@@ -9,9 +9,7 @@ use std::sync::Arc;
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::program::Endpoint;
 use backend_cuda::program::session::{Fired, Launched};
-use engine::{ChannelId, InstanceId, ProgramRegistration};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
+use engine::{ChannelId, InstanceId};
 use eta_exec::Extents;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -57,16 +55,7 @@ impl Rig {
 
     fn bind(&mut self, program: TraceContainer, rings: [&Arc<Endpoint>; 2]) -> InstanceId {
         let bound = crate::bound::logits(program, 16).expect("the program binds");
-        let stages = compile_bound(&bound);
-        let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen");
-        let registration = ProgramRegistration {
-            program_hash: bound.hash,
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch: eta_compiler::codegen::launch::build(&bound, &stages),
-            ..Default::default()
-        };
+        let registration = crate::guest::registration(&bound, bound.hash);
         let program = (self.plane.register(&self.context, &registration)).expect("registers");
         self.ids += 2;
         let slots = crate::guest::alone_slots(&self.plane, program);

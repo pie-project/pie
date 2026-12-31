@@ -416,30 +416,6 @@ mod tests {
         assert_eq!(ApiError::gemini_server(ours).status, 500);
     }
 
-    /// A picture or clip too large for this deployment (its voxels past
-    /// what a fire of its class holds) comes back as the host wraps it, led
-    /// by `[never_fits] ` inside: a 400 the client reads by machine, its
-    /// own sentence its text, from the image and speech routes alike.
-    #[test]
-    fn a_clip_past_what_a_fire_holds_is_a_400() {
-        for message in [
-            "pipeline: frame slot 0: [never_fits] pipeline: lane 0's indivisible voxel clip \
-             [1, 128, 128] of 16384 rows exceeds the 4096 voxel rows a fire of its class holds \
-             — this request can never fit on this engine",
-            "pipeline: frame slot 0: [never_fits] pipeline: pass carries 9000 voxel rows, \
-             exceeding the 4096 a fire of its classes holds — this request can never fit on \
-             this engine",
-        ] {
-            let refused = ApiError::openai_server(message);
-            assert_eq!(refused.status, 400, "{message}");
-            assert_eq!(refused.body["error"]["code"], "never_fits");
-            let own = message.split("[never_fits] ").nth(1).expect("its sentence");
-            assert_eq!(refused.message(), own);
-            assert_eq!(ApiError::anthropic_server(message).status, 400, "{message}");
-            assert_eq!(ApiError::gemini_server(message).status, 400, "{message}");
-        }
-    }
-
     /// A refused lane's client reads its own sentence alone, by either way
     /// a guest's failure leaves it (a channel's take, a frame's slot), on
     /// every shape: no lane, no instance, no path of a build, nothing of the

@@ -115,11 +115,6 @@ impl Sdk {
         Self::open_at(&Self::default_lib_dir())
     }
 
-    /// Whether the SDK libraries are on this box, without loading them.
-    pub fn available() -> bool {
-        Self::default_lib_dir().join("libsdkruntime.so").is_file()
-    }
-
     pub fn open_at(lib_dir: &Path) -> Result<Arc<Self>> {
         let load = |name: &str| {
             let path = lib_dir.join(name);
@@ -235,14 +230,6 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub fn single() -> Self {
-        Rect {
-            x: 0,
-            y: 0,
-            w: 1,
-            h: 1,
-        }
-    }
     fn pes(&self) -> usize {
         (self.w.max(0) as usize) * (self.h.max(0) as usize)
     }

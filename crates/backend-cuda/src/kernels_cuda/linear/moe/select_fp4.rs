@@ -4,7 +4,7 @@
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, reads, refuse, stated,
 };
 use crate::kernels_cuda::linear::affine::OffsetKind;
 use crate::kernels_cuda::linear::dequant::{Planes, planes};
@@ -270,7 +270,7 @@ pub(super) fn select_mxfp4_mma(
         experts,
         8 * nb,
         true,
-        if glu.is_some() || KEEP_NEXT.with(core::cell::Cell::get) {
+        if glu.is_some() {
             Share::Keep
         } else {
             Share::Take
@@ -527,11 +527,7 @@ pub fn select_mxfp4_w4a8(
         experts,
         64 * W4A8_GROUPS,
         true,
-        if glu || KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
+        if glu { Share::Keep } else { Share::Take },
     )?;
     let table = stage_misses(
         ctx,
@@ -661,11 +657,7 @@ pub fn select_nvfp4_w4a4(
         experts,
         64 * W4A4_GROUPS,
         true,
-        if KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
+        Share::Take,
     )?;
     let table = stage_misses(
         ctx,
@@ -746,20 +738,7 @@ fn select_mxfp4_w4a8_tma(
         offsets,
         work,
         work_cap,
-    } = route_order_sliced(
-        ctx,
-        OP,
-        routes,
-        fan,
-        experts,
-        128,
-        true,
-        if KEEP_NEXT.with(core::cell::Cell::get) {
-            Share::Keep
-        } else {
-            Share::Take
-        },
-    )?;
+    } = route_order_sliced(ctx, OP, routes, fan, experts, 128, true, Share::Take)?;
     let table = stage_misses(ctx, OP, offsets, experts, 128, fan.route_count, table)?;
     let (count, kw) = (fan.route_count as usize, x.width as usize);
     let ws = ctx.tuning().mxfp4_w4a8_ws()
@@ -922,10 +901,9 @@ pub(super) fn matmul_select_mxfp4(
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(codes.dtype, Dtype::U8, "an mxfp4 bank's codes are u8");
     debug_assert_eq!(scales.dtype, Dtype::U8, "an mxfp4 bank's scales are u8");
-    debug_assert!(
-        bias.is_none_or(|bias| bias.dtype == x.dtype),
-        "the expert bias rides the activation's dtype"
-    );
+    if let Some(bias) = bias {
+        reads(op, "the experts' bias", bias.dtype, x.dtype)?;
+    }
     let fan = selected(op, x, routes, y)?;
     #[cfg(feature = "cuda")]
     if mxfp4_mma_worth(ctx, x, y, seat, &fan, codes.rows, table) {

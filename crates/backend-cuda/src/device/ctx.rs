@@ -72,8 +72,6 @@ pub struct Context {
     ordinal: i32,
     stream: *mut c_void,
     notify: *mut c_void,
-    /// Where taps read pages out, behind the layers that wrote them.
-    tap: *mut c_void,
     /// Where kv pages move between the device and the host tier, beside
     /// the fires: a move waits on the fires that wrote its pages, and a fire
     /// on the moves that hold its own.
@@ -151,22 +149,9 @@ impl Context {
                     });
                 }
 
-                let mut tap: rt::cudaStream_t = core::ptr::null_mut();
-                let status = rt::cudaStreamCreateWithFlags(&raw mut tap, 1);
-                if status != rt::cudaError::cudaSuccess {
-                    let _ = rt::cudaStreamDestroy(notify);
-                    give_blas(ordinal, handle.cast());
-                    destroy_stream(ordinal, stream.cast());
-                    return Err(Fault::Device {
-                        call: "cudaStreamCreateWithFlags",
-                        code: status as i32,
-                    });
-                }
-
                 let mut swap: rt::cudaStream_t = core::ptr::null_mut();
                 let status = rt::cudaStreamCreateWithFlags(&raw mut swap, 1);
                 if status != rt::cudaError::cudaSuccess {
-                    let _ = rt::cudaStreamDestroy(tap);
                     let _ = rt::cudaStreamDestroy(notify);
                     give_blas(ordinal, handle.cast());
                     destroy_stream(ordinal, stream.cast());
@@ -178,7 +163,6 @@ impl Context {
 
                 let stream: *mut c_void = stream.cast();
                 let notify: *mut c_void = notify.cast();
-                let tap: *mut c_void = tap.cast();
                 let swap: *mut c_void = swap.cast();
                 let cublas: *mut c_void = handle.cast();
                 let slabs = Slabs::open();
@@ -226,7 +210,6 @@ impl Context {
                     ordinal,
                     stream,
                     notify,
-                    tap,
                     swap,
                     cublas,
                     ctx,
@@ -272,11 +255,6 @@ impl Context {
     #[must_use]
     pub fn notify_stream(&self) -> *mut c_void {
         self.notify
-    }
-
-    #[must_use]
-    pub fn tap_stream(&self) -> *mut c_void {
-        self.tap
     }
 
     #[must_use]
@@ -460,7 +438,7 @@ impl Context {
 
     /// Waits until what each of its streams holds now has landed.
     pub fn synchronize(&self) -> Result<()> {
-        [self.stream, self.swap, self.tap, self.notify]
+        [self.stream, self.swap, self.notify]
             .into_iter()
             .try_for_each(sync)
     }
@@ -494,7 +472,6 @@ impl Drop for Context {
                     destroy_stream(self.ordinal, self.stream);
                 }
                 crate::device::held::destroy_unadopted_stream(self.notify);
-                crate::device::held::destroy_unadopted_stream(self.tap);
                 crate::device::held::destroy_unadopted_stream(self.swap);
             }
         }

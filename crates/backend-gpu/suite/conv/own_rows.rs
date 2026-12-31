@@ -574,30 +574,10 @@ fn a_clip_of_more_rows_than_its_shape_is_walked() {
     }
 }
 
-/// A pass that takes no seat is walked as long as its rung is, though every
-/// seat of the load together holds fewer rows: the walk reads no page of it.
-#[test]
-fn a_pass_longer_than_every_seat_lays_its_rung() {
-    let Some(device) = device() else {
-        return;
-    };
-    // (four seats of 64 rows)
-    let rung = 1024;
-    let mut trace = trace_hybrid("longer-pass", &TextAndPass { side: 1 }, backend::PLATFORM);
-    trace.facts.fire_rows = Some(rung);
-    let mut ladder = VoxelLadder::new(1, 4);
-    (ladder.max_voxels, ladder.max_clips) = (0, 4);
-    let (shell, dir) = load_checked(&trace, ladder, &device, 4, None);
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut shell = shell.expect("the load comes up");
-    shell.walk_binds().expect("every fire shape binds");
-    assert!(shell.taken_back.is_empty(), "{:?}", shell.taken_back);
-    assert_eq!(shell.budget().max_tokens, rung);
-}
-
-/// [`a_pass_longer_than_every_seat_lays_its_rung`] of loads no device is
-/// opened for, at any count of seats, one of a longer context among them: a
-/// fire's page tables hold the longest pass the load serves.
+/// A pass that takes no seat is laid a rung as long as it is, though every
+/// seat of the load together holds fewer rows, at any count of seats and one
+/// of a longer context among them: a fire's page tables hold the longest pass
+/// the load serves. No device is opened.
 #[test]
 fn a_pass_longer_than_every_seat_is_named_at_its_rung() {
     let stored = crate::runtime::declared_context::Stored::new(&[]);

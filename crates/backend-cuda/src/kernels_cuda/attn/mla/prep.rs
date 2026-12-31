@@ -6,7 +6,6 @@
 
 use crate::kernels_cuda::error::Error;
 
-use super::rms;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, flat_wide, kernel, refuse, stated,
 };
@@ -15,49 +14,6 @@ use crate::kernels_cuda::tensor::Tensor;
 const PREP: &str = "attn/mla/prep.cu";
 
 pub(crate) const BLOCK: u32 = 256;
-
-pub(crate) fn split_kv_a_norm(
-    ctx: &Ctx,
-    op: &'static str,
-    kv_a: Tensor,
-    weight: Tensor,
-    eps: f32,
-    kv_c: &mut Tensor,
-    k_pe: &mut Tensor,
-) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, kv_a.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let kv_lora = count(op, "the latent width this cut states", kv_c.width)?;
-    let rope = stated(op, k_pe.width)?;
-    let src_row_stride = stated(op, kv_a.width)?;
-    if src_row_stride < kv_lora + rope {
-        return Err(refuse(
-            op,
-            format!(
-                "the {src_row_stride}-wide source row does not hold the {kv_lora}-wide \
-                 latent beside the {rope}-wide rope plane"
-            ),
-        ));
-    }
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            PREP,
-            &format!("::pie::attn::mla::mla_latents<{t}, 256>"),
-        ))
-        .apply(rms(kv_a.rows).programmatic(ctx.tuning().pdl())),
-        &[
-            kv_a.arg(),
-            weight.arg(),
-            kv_c.arg(),
-            k_pe.arg(),
-            kv_lora.arg(),
-            rope.arg(),
-            src_row_stride.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
 
 pub fn split_q_b(
     ctx: &Ctx,

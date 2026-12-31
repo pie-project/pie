@@ -1,7 +1,7 @@
 mod argmax;
-pub mod markov_walk;
-pub mod selector_walk;
-pub mod topk;
+mod markov_walk;
+mod selector_walk;
+mod topk;
 
 use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;

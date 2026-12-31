@@ -1,8 +1,9 @@
 #![cfg(feature = "device")]
 
+use crate::common::Weights;
 use crate::common_dit;
 
-use common_dit::{Rig, WIDTH, Weights, attach, frame, lane};
+use common_dit::{Rig, WIDTH, attach, frame, lane};
 use engine::Engine;
 use engine::fire::InputFeed;
 

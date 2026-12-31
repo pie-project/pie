@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A projection whose weight a release stores in block codes (FP8 under each
 //! block it scales, MXFP8, NVFP4, MXFP4) answers its rows with the weight's
 //! decoded values: on the vector kernel, the tensor-op tile, and the
@@ -30,10 +28,10 @@ const FORMATS: [(BankFormat, u32, u32, Dtype); 7] = [
 
 #[test]
 fn a_weight_in_block_codes_multiplies_as_stored() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: Vec<u8>| {

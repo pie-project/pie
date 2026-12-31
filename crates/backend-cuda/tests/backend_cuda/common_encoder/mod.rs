@@ -1,26 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use crate::common::{Weights, bf16, contract_for, matmul_bf16};
+use std::collections::BTreeMap;
 
 use backend_cuda::Graphs;
-use checkpoint::contract::ModelContract;
-use checkpoint::file::emit::{self, Object};
-use checkpoint::layout::Records;
 use engine::channel::ChannelRegistration;
-use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
+use engine::fire::{Attachment, InputFeed, Lane, Readout};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
-use engine::program::{InstanceBinding, ProgramRegistration};
+use engine::program::InstanceBinding;
 use engine::{ChannelId, InstanceId, ProgramId};
 use engine::{Channels, Engine, Programs};
-use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Trace, Weight, ops,
-    trace_hybrid,
-};
+use poem::{Dtype, Input, RaggedMask, Request, Trace, Weight, ops};
 use poem_ir::InputAxis;
 
 pub const WIDTH: u32 = 32;
@@ -42,10 +34,7 @@ pub struct EncoderLayer {
     pub stated: bool,
 }
 
-impl ForwardHybrid for EncoderLayer {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
+impl EncoderLayer {
     fn forward(&self, inputs: Input) {
         let w = |name: &str, out: u32, inner: u32| {
             Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
@@ -102,175 +91,36 @@ impl ForwardHybrid for EncoderLayer {
 }
 
 pub fn trace() -> Trace {
-    trace_hybrid(
-        NAME,
-        &EncoderLayer {
+    crate::common::recorded(NAME, |inputs| {
+        (EncoderLayer {
             biased: true,
             stated: false,
-        },
-        Platform::Cuda,
-    )
+        })
+        .forward(inputs)
+    })
 }
 
 /// The layer with no bias: its lanes may state group masks.
 pub fn unbiased_trace() -> Trace {
-    trace_hybrid(
-        NAME,
-        &EncoderLayer {
+    crate::common::recorded(NAME, |inputs| {
+        (EncoderLayer {
             biased: false,
             stated: true,
-        },
-        Platform::Cuda,
-    )
+        })
+        .forward(inputs)
+    })
 }
 
 /// The layer with no bias whose attention states no lane's mask: a lane
 /// stating one is refused.
 pub fn unstated_trace() -> Trace {
-    trace_hybrid(
-        NAME,
-        &EncoderLayer {
+    crate::common::recorded(NAME, |inputs| {
+        (EncoderLayer {
             biased: false,
             stated: false,
-        },
-        Platform::Cuda,
-    )
-}
-
-pub fn to_bf16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let round = 0x7fff + ((bits >> 16) & 1);
-    ((bits.wrapping_add(round)) >> 16) as u16
-}
-
-pub fn from_bf16(v: u16) -> f32 {
-    f32::from_bits(u32::from(v) << 16)
-}
-
-pub fn bf(x: f32) -> f32 {
-    from_bf16(to_bf16(x))
-}
-
-/// `x` rounded to f16 (nearest, ties to even) and back.
-pub fn to_f16(x: f32) -> f32 {
-    half::f16::from_f32(x).to_f32()
-}
-
-pub struct Lcg(u64);
-
-impl Lcg {
-    pub fn seeded(seed: u64) -> Lcg {
-        Lcg(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    pub fn unit(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let bits = (self.0 >> 40) as u32;
-        (bits as f32 / 8_388_608.0) - 1.0
-    }
-}
-
-pub struct Weights {
-    pub planes: BTreeMap<String, (Vec<u64>, Vec<f32>)>,
-    /// The planes the trace states f16, held at f16; the rest are bf16.
-    pub f16: BTreeSet<String>,
-}
-
-impl Weights {
-    pub fn random(trace: &Trace, seed: u64) -> Weights {
-        let mut rng = Lcg::seeded(seed);
-        let mut planes = BTreeMap::new();
-        let mut f16 = BTreeSet::new();
-        for param in &trace.params {
-            let shape: Vec<u64> = param.shape.clone();
-            let count: u64 = shape.iter().product();
-            let fan_in = shape.last().copied().unwrap_or(1) as f32;
-            let scale = 1.0 / fan_in.sqrt();
-            let half = param.dtype == Dtype::F16;
-            let held = |v: f32| if half { to_f16(v) } else { bf(v) };
-            let values: Vec<f32> = (0..count).map(|_| held(rng.unit() * scale)).collect();
-            if half {
-                f16.insert(param.name.clone());
-            }
-            planes.insert(param.name.clone(), (shape, values));
-        }
-        Weights { planes, f16 }
-    }
-
-    pub fn get(&self, name: &str) -> &[f32] {
-        &self
-            .planes
-            .get(name)
-            .unwrap_or_else(|| panic!("no plane {name}"))
-            .1
-    }
-
-    pub fn write(&self, dir: &Path) -> PathBuf {
-        let path = dir.join(format!("cuda-{NAME}.zt"));
-        let bytes: Vec<(String, Vec<u64>, Vec<u8>, ztensor::Leaf)> = self
-            .planes
-            .iter()
-            .map(|(name, (shape, values))| {
-                let half = self.f16.contains(name);
-                (
-                    name.clone(),
-                    shape.clone(),
-                    values
-                        .iter()
-                        .flat_map(|v| {
-                            if half {
-                                half::f16::from_f32(*v).to_bits().to_le_bytes()
-                            } else {
-                                to_bf16(*v).to_le_bytes()
-                            }
-                        })
-                        .collect(),
-                    if half {
-                        ztensor::Leaf::F16
-                    } else {
-                        ztensor::Leaf::BF16
-                    },
-                )
-            })
-            .collect();
-        let objects: Vec<Object<'_>> = bytes
-            .iter()
-            .map(|(name, shape, raw, leaf)| Object::leaf(name, shape.clone(), *leaf, raw))
-            .collect();
-        emit::write(
-            &path,
-            &Records::canonical(),
-            &Default::default(),
-            4096,
-            &objects,
-            |o, p, _| panic!("{o}/{p} is not streamed here"),
-        )
-        .expect("the artifact writes");
-        path
-    }
-}
-
-pub fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
-    let source = ztensor_compat::index(path).map_err(|why| why.to_string())?;
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .map_err(|why| why.to_string())
-}
-
-fn matmul_bf16(x: &[f32], rows: usize, k: usize, w: &[f32], n: usize) -> Vec<f32> {
-    let mut y = vec![0f32; rows * n];
-    for r in 0..rows {
-        for c in 0..n {
-            let mut acc = 0f32;
-            for i in 0..k {
-                acc = x[r * k + i].mul_add(w[c * k + i], acc);
-            }
-            y[r * n + c] = bf(acc);
-        }
-    }
-    y
+        })
+        .forward(inputs)
+    })
 }
 
 pub fn bucket(d: i64, bidirectional: bool, mut num_buckets: i64, max_distance: f32) -> i64 {
@@ -330,9 +180,9 @@ fn attention(
             for d in 0..hd {
                 let mut acc = 0f32;
                 for j in 0..rows {
-                    acc += bf(weights[j] / mass) * v[j * width + h * hd + d];
+                    acc += bf16(weights[j] / mass) * v[j * width + h * hd + d];
                 }
-                o[i * width + h * hd + d] = bf(acc);
+                o[i * width + h * hd + d] = bf16(acc);
             }
         }
     }
@@ -355,7 +205,7 @@ pub fn reference_with(
     let v = matmul_bf16(x, rows, w, weights.get("v"), width);
     let o = attention(&q, &k, &v, rows, bias.map(|name| weights.get(name)), admits);
     let y = matmul_bf16(&o, rows, width, weights.get("o"), w);
-    y.iter().zip(x).map(|(a, b)| bf(a + b)).collect()
+    y.iter().zip(x).map(|(a, b)| bf16(a + b)).collect()
 }
 
 pub fn epilogue(rows: u32) -> TraceContainer {
@@ -462,18 +312,7 @@ impl Rig {
         }
         let bound =
             crate::bound::loaded(epilogue(rows), &self.loaded.caps).expect("the epilogue binds");
-        let stages = compile_bound(&bound);
-        let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-        let backend =
-            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
-        let registration = ProgramRegistration {
-            program_hash: 0xe4c ^ u64::from(rows),
-            emitted_kernels: emit_program(backend, &stages, &bound),
-            emitter_version: backend.emitter_version(),
-            region_analysis: eta_compiler::codegen::cuda::region_analysis::analyze_program(&stages),
-            launch,
-            ..Default::default()
-        };
+        let registration = crate::guest::registration(&bound, 0xe4c ^ u64::from(rows));
         let id = self
             .engine
             .register(&registration)
@@ -571,28 +410,5 @@ pub fn attach(lane: u32, handles: &LaneHandles) -> Attachment {
         instance: handles.instance,
         adapter_only: false,
         scratch: ::engine::ScratchPlace::None,
-    }
-}
-
-pub fn frame(lanes: Vec<Lane>, attachments: Vec<Attachment>) -> FrameSubmission {
-    FrameSubmission::of(
-        engine::fire::TOP_RUNG,
-        Step {
-            lanes,
-            attachments,
-            media: Vec::new(),
-            voxels: Vec::new(),
-            shape: None,
-        },
-    )
-}
-
-pub fn assert_close(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}: length");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert!(
-            (g - w).abs() <= 4.0e-2 * w.abs().max(1.0),
-            "{what} at {i}: device {g} against host {w}"
-        );
     }
 }

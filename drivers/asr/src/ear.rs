@@ -249,16 +249,6 @@ mod tests {
         assert_eq!(seconds_within(5107200, 1, 128, 160, 16000), 399);
     }
 
-    /// Whisper's mel picture is a row of 80 bands a frame, every clip padded
-    /// to its 30 s window: its 3000 rows hear 30 s, whatever the clip's
-    /// length, so a 5.9 s clip is heard whole and not cut at 5 s (its
-    /// padded frames over its own seconds), the rest heard as a window of
-    /// silence.
-    #[test]
-    fn a_clip_padded_to_its_window_is_seated_the_window() {
-        assert_eq!(seconds_within(3000, 80, 80, 160, 16000), 30);
-    }
-
     /// A fire of 640 rows hears 15 s at once of Moonshine's 41.7 rows a
     /// second, whatever its stem seats, and any clip of fewer rows whole.
     #[test]

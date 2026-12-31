@@ -127,11 +127,6 @@ impl CohortScheduler {
     }
 
     #[must_use]
-    pub fn cohort_of(&self, lane: ProcessId) -> Option<CohortId> {
-        self.lane_cohort.get(&lane).copied().map(CohortId)
-    }
-
-    #[must_use]
     pub fn cohort_sizes(&self) -> Vec<usize> {
         let mut counts = vec![0usize; self.wave_depth as usize];
         for &c in self.lane_cohort.values() {
@@ -182,42 +177,6 @@ impl CohortScheduler {
             StepKind::PrefillChunk => {
                 let in_flight = self.prefill_in_flight.get(&lane).copied().unwrap_or(0);
                 in_flight < self.wave_depth
-            }
-        }
-    }
-
-    /// Allocates a [`WaveSlot`] for one step of `lane` (returning `None` if runahead
-    /// ceiling or wave-slot occupancy prevents dispatch right now).
-    pub fn start_step(&mut self, lane: ProcessId, kind: StepKind) -> Option<(CohortId, WaveSlot)> {
-        if !self.can_admit_step(lane, kind) {
-            return None;
-        }
-        let assigned = self.admit_lane(lane);
-        if self.pp_size <= 1 {
-            return Some((CohortId(0), WaveSlot(0)));
-        }
-        match kind {
-            StepKind::Decode => {
-                let c = assigned.0 as usize;
-                if self.cohort_in_flight[c] {
-                    return None;
-                }
-                self.decode_in_flight.insert(lane);
-                self.cohort_in_flight[c] = true;
-                Some((assigned, WaveSlot(assigned.0)))
-            }
-            StepKind::PrefillChunk => {
-                // Chunked prefill may claim any free wave slot across 0..W!
-                for offset in 0..self.wave_depth {
-                    let slot = (self.prefill_cursor + offset) % self.wave_depth;
-                    if !self.cohort_in_flight[slot as usize] {
-                        self.cohort_in_flight[slot as usize] = true;
-                        self.prefill_cursor = (slot + 1) % self.wave_depth;
-                        *self.prefill_in_flight.entry(lane).or_insert(0) += 1;
-                        return Some((CohortId(slot), WaveSlot(slot)));
-                    }
-                }
-                None
             }
         }
     }
@@ -356,46 +315,6 @@ impl CohortScheduler {
     }
 
     #[must_use]
-    pub(crate) fn queued_widest(&self) -> usize {
-        self.cohorts
-            .iter()
-            .map(FramePolicy::queued_widest)
-            .max()
-            .unwrap_or(0)
-    }
-
-    #[must_use]
-    pub(crate) fn sealed_widest(&self) -> usize {
-        self.cohorts
-            .iter()
-            .map(FramePolicy::sealed_widest)
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn refuse_held(&mut self, owner: ProcessId) -> Vec<u64> {
-        if self.wave_depth <= 1 {
-            return self.cohorts[0].refuse_held(owner);
-        }
-        self.cohorts
-            .iter_mut()
-            .flat_map(|c| c.refuse_held(owner))
-            .collect()
-    }
-
-    #[must_use]
-    pub(crate) fn cut_owed_by(&self) -> (usize, Option<ProcessId>) {
-        if self.wave_depth <= 1 {
-            return self.cohorts[0].cut_owed_by();
-        }
-        self.cohorts
-            .iter()
-            .map(FramePolicy::cut_owed_by)
-            .max_by_key(|&(rows, _)| rows)
-            .unwrap_or((0, None))
-    }
-
-    #[must_use]
     pub(crate) fn debug_summary(&self) -> String {
         if self.wave_depth <= 1 {
             return self.cohorts[0].debug_summary();
@@ -457,7 +376,6 @@ impl CohortScheduler {
         tokens: usize,
         rows: usize,
         readouts: usize,
-        rung_rows: usize,
         program: u64,
         kv_less: bool,
     ) {
@@ -470,7 +388,7 @@ impl CohortScheduler {
             self.admit_lane(stamp.lane).0 as usize
         };
         self.cohorts[idx].on_fire_reading(
-            stamp, owner, fire_id, tokens, rows, readouts, rung_rows, program, kv_less,
+            stamp, owner, fire_id, tokens, rows, readouts, program, kv_less,
         );
     }
 
@@ -528,7 +446,6 @@ macro_rules! forward_all {
 
 forward_all!(
     preload_free_slots(slots: usize),
-    cap_fires(rows: usize),
     on_execution_slot_released(pid: ProcessId),
     on_execution_slot_consumed(pid: ProcessId),
     on_process_arrived(pid: ProcessId),
@@ -687,7 +604,7 @@ mod tests {
         let c0_lanes: Vec<ProcessId> = lanes
             .iter()
             .copied()
-            .filter(|&l| sched.cohort_of(l) == Some(CohortId(0)))
+            .filter(|&l| sched.lane_cohort.get(&l) == Some(&0))
             .collect();
         for l in c0_lanes {
             sched.remove_lane(l);
@@ -703,22 +620,24 @@ mod tests {
         // Fault on WaveSlot 1 isolates only WaveSlot 1; WaveSlot 2 remains active.
         let active_lanes: Vec<ProcessId> = lanes
             .into_iter()
-            .filter(|l| sched.cohort_of(*l).is_some())
+            .filter(|l| sched.lane_cohort.contains_key(l))
             .collect();
         let l_c1 = active_lanes
             .iter()
             .copied()
-            .find(|&l| sched.cohort_of(l) == Some(CohortId(1)))
+            .find(|&l| sched.lane_cohort.get(&l) == Some(&1))
             .unwrap();
         let l_c2 = active_lanes
             .iter()
             .copied()
-            .find(|&l| sched.cohort_of(l) == Some(CohortId(2)))
+            .find(|&l| sched.lane_cohort.get(&l) == Some(&2))
             .unwrap();
-        assert!(sched.start_step(l_c1, StepKind::Decode).is_some());
-        assert!(sched.start_step(l_c2, StepKind::Decode).is_some());
+        for (slot, lane) in [(1, l_c1), (2, l_c2)] {
+            let decode = [(lane, StepKind::Decode)];
+            sched.on_frame_posted_wave(WaveSlot(slot), [lane], &decode, Instant::now());
+        }
 
-        sched.on_wave_fault(WaveSlot(1), &[l_c1]);
+        sched.on_frame_retired_wave(WaveSlot(1), &[(l_c1, StepKind::Decode)], true);
         assert!(sched.can_admit_step(l_c1, StepKind::Decode));
         assert!(!sched.can_admit_step(l_c2, StepKind::Decode));
     }

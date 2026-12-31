@@ -246,14 +246,6 @@ impl WorkerControl for DriverWorker {
     }
     async fn end_session(self, _: tarpc::context::Context, _: SessionId) {}
     async fn drain(self, _: tarpc::context::Context) {}
-    async fn replicate(
-        self,
-        _: tarpc::context::Context,
-        _: Vec<[u8; 32]>,
-        _: String,
-    ) -> Result<u32, String> {
-        Ok(0)
-    }
     async fn plex_session(self, _: tarpc::context::Context, _: String, _: Option<String>) {}
     async fn share_groups(self, _: tarpc::context::Context, _: fabric::control::ShareGrants) {}
     async fn memory_budgets(

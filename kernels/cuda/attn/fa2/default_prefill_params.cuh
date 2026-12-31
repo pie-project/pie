@@ -136,7 +136,7 @@ struct BatchPrefillPagedParams {
   uint16_t* maybe_token_pos_in_items_ptr;
   uint32_t token_pos_in_items_len;
   uint16_t* maybe_max_item_len_ptr;
-  // PIE: each head's sink logit, applied as `sink_rescale` applies it where the
+  // PIE: each head's sink logit, applied as sigmoid(lse - sink) where the
   // fire's rows are not split over kv chunks (null: none).
   DTypeO* maybe_sinks;
   // PIE: per request, the committed boundary its mask speaks of the keys past

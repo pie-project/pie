@@ -42,14 +42,13 @@
 //! so it is laid within a bound (`[engine.memory] pinned_experts`); past it,
 //! and on wgpu, which binds no mapped memory to a kernel, a miss is staged.
 //!
-//! Each route counts a use of its expert (at the layer's first bank), which
-//! [`ExpertCaches::uses`] reports.
+//! Each route counts a use of its expert (at the layer's first bank).
 
 use std::collections::BTreeMap;
 
 use crate::kernels_slang::Tensor;
 use crate::kernels_slang::linear::moe::select::ExpertTable;
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
+use engine::chunk::{ShapeId, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Dtype, Trace};
 
@@ -58,7 +57,7 @@ use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::{Binding, Handles};
 use crate::store::Pools;
-use crate::store::rows::{NOT_HELD, Uses, upload};
+use crate::store::rows::{NOT_HELD, upload};
 
 /// Bytes one fill moves through its host-visible upload at most.
 const UPLOAD: u64 = 64 << 20;
@@ -295,10 +294,6 @@ struct Cache<B: GpuApi> {
 }
 
 impl<B: GpuApi> Cache<B> {
-    fn resident(&self) -> u32 {
-        u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
-    }
-
     fn stage_bytes(&self) -> u64 {
         self.shape.stage_bytes()
     }
@@ -1032,38 +1027,6 @@ impl<B: GpuApi> ExpertCaches<B> {
             cache.units.write(0, units)?;
         }
         Ok(())
-    }
-
-    /// The uses counted since the last call, and where each shape's atoms
-    /// lie; the counts start over. The caller has drained every fire.
-    pub fn uses(&mut self) -> Result<Uses> {
-        let mut uses = Vec::new();
-        let mut held = Vec::with_capacity(self.caches.len());
-        for cache in &mut self.caches {
-            let atoms = cache.shape.count as usize;
-            let mut raw = vec![0u8; atoms * 4];
-            cache.hits.read(0, &mut raw)?;
-            for (atom, word) in raw.as_chunks::<4>().0.iter().enumerate() {
-                let n = u32::from_le_bytes(*word);
-                if n > 0 && atom < cache.pooled as usize {
-                    uses.push((
-                        WeightAtom {
-                            shape: cache.shape.id,
-                            atom: u32::try_from(atom).unwrap_or(u32::MAX),
-                        },
-                        n,
-                    ));
-                }
-            }
-            cache.hits.zero_span(0, raw.len() as u64)?;
-            let resident = cache.resident() + (cache.shape.count - cache.pooled);
-            held.push(WeightHeld {
-                shape: cache.shape.id,
-                resident,
-                host: cache.shape.count - resident,
-            });
-        }
-        Ok((uses, held))
     }
 
     /// How an op reading `planes` stages for a fire of `pairs` routes, where

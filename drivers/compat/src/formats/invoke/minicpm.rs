@@ -5,7 +5,8 @@
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
 
-use super::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
+use super::calls::{CDATA, CDATA_END, Shape, definition, spelled};
+use crate::tools::schema::arguments;
 
 /// What a user writes to turn thinking on or off, tokens of their own.
 const SWITCHES: [&str; 2] = ["/think", "/no_think"];

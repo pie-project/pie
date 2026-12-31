@@ -125,7 +125,7 @@ __device__ __forceinline__ bool work_of(const Params& p, int bound, int block, W
 }
 
 // `DV` the value head's width where it differs from the query and key
-// head's `D` (an expanded latent attention's: 192 against 128), its rows
+// head's `D` (heads zero-padded past their widths: 192 against 128), its rows
 // read at the V map's own head stride.
 //
 // With PAIR a block's item is two tiles of 128 rows that read one K and V

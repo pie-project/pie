@@ -3,7 +3,8 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Kernel, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Kernel, Launch, dtype_dispatch, kernel, nonzero, reads, refuse,
+    stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -26,8 +27,6 @@ mod route;
 mod select;
 
 pub use grouped::*;
-#[cfg(all(feature = "rocm", feature = "test-support"))]
-pub use lt::lt_grouped_fires;
 #[cfg(feature = "rocm")]
 use lt::*;
 pub use mlp::*;
@@ -93,39 +92,6 @@ fn selected(op: &'static str, x: Tensor, routes: Tensor, y: &Tensor) -> Result<S
         top_k: stated(op, top_k)?,
         by_token,
     })
-}
-
-/// The planes of a routed bank's kind, in the order an expert's table
-/// entries list them (`linear/table.hip`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Planes {
-    /// One plane: bf16 / f16 weights, `[experts, n, k]`.
-    Dense,
-    /// `[codes, scales, bias]`: MXFP4 (bias 0 where the bank has none).
-    Mxfp4,
-    /// `[codes, scales, tensor_scales]`: NVFP4 (no ROCm select reads one).
-    Nvfp4,
-    /// `[codes, scales, zeros]`: affine (mlx: `[codes, scales, biases]`).
-    Affine,
-    /// `[codes, scales]`: a block-scaled bank whose scales are their own
-    /// plane (`e4m3tile128`'s f32 factors, an MXFP4 bank in lane order).
-    Scaled,
-    /// `[codes, atoms, tensor_scales, input_scales]`: NVFP4 against NVFP4
-    /// activations (no ROCm select reads one).
-    Nvfp4A4,
-}
-
-impl Planes {
-    /// Entries an expert.
-    #[must_use]
-    pub const fn count(self) -> u32 {
-        match self {
-            Planes::Dense => 1,
-            Planes::Scaled => 2,
-            Planes::Mxfp4 | Planes::Nvfp4 | Planes::Affine => 3,
-            Planes::Nvfp4A4 => 4,
-        }
-    }
 }
 
 /// Where a routed bank's experts lie: the weight cache's expert table.

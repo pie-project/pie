@@ -11,7 +11,6 @@ gemm.fp8_gemv_until = 2
 gemm.skinny_rows = 0
 gemv.bf16 = "narrow"
 gemv.splitk_max_n = 1048576
-gemm.narrow_n = 8
 gemm.fp8_shadow = true
 gemm.grouped_gemv = true
 gemm.affine_mma = true
@@ -31,10 +30,7 @@ sdpa.pool_mma = true
 sdpa.selected_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.compressed_decode_until = 64
-gemm.rows_m = 8
-mla.expanded_from = 256
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
 moe.mxfp4_mma_per_from = 0
@@ -77,7 +73,6 @@ measured = [
   "kernel.gemm.fp8_o_down",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
-  "kernel.gemm.heuristics",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.split_rows_from",
   "kernel.gemm.workspace_mb",
@@ -91,7 +86,6 @@ measured = [
   "kernel.moe.mxfp4_mma_until",
   "kernel.moe.mxfp4_select_lean",
   "kernel.moe.mxfp4_wmma",
-  "kernel.moe.w4a8_fused_from",
   "kernel.pdl",
   "kernel.qmm.gemm_from",
   "kernel.qmm.gemv_mma_from",

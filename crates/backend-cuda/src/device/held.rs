@@ -94,7 +94,7 @@ fn forget_stream(stream: *mut core::ffi::c_void) {
     }
 }
 
-/// Destroys a stream no context adopted (a side, notify, tap, swap, fan or
+/// Destroys a stream no context adopted (a side, notify, swap, fan or
 /// staging lane stream): drained, every mark of it forgotten
 /// ([`forget_stream`]), then destroyed, so no later query reaches an event
 /// it recorded.
@@ -534,7 +534,7 @@ pub fn dead_marks() -> usize {
 }
 
 /// Small memory carved from chunks made ahead and kept: pinned (a channel's
-/// control words and ring mirror, a commit slot, a tap's rows) and on each
+/// control words and ring mirror, a commit slot, a settle's rows) and on each
 /// device (a program batch's tables, a lane table, staging). Making memory
 /// takes the driver's lock, which a dying process's teardown holds for
 /// seconds, so a program bound with a shape no earlier one had, or a fire

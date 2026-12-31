@@ -4,10 +4,6 @@ use crate::Op;
 use crate::ops::reads::{Along, Reads, list};
 use crate::value::ValueId;
 
-fn undilated() -> [u32; 3] {
-    [1, 1, 1]
-}
-
 /// What a conv reads past an axis's edge: zeros, the edge voxel, or the
 /// voxels inside it mirrored about it, the edge itself not repeated
 /// (torch's `reflect`: index -1 reads 1, index `n` reads `n - 2`).
@@ -494,10 +490,8 @@ pub enum Conv {
         pad_mode: [PadMode; 3],
         /// The taps' spacing along each axis: its `k` taps span
         /// `(k - 1) · dilation + 1`.
-        #[serde(default = "undilated")]
         dilation: [u32; 3],
         /// Each channel convolved alone: the weight is `[C, taps]`.
-        #[serde(default)]
         depthwise: bool,
         /// The frames a causal conv carries over from the last fire: it reads
         /// them before its first frame, and leaves its own last `pad[0]`, of

@@ -25,10 +25,6 @@ pub fn json_schema_to_grammar(schema: &str, options: &JsonSchemaOptions) -> Resu
     typed::convert(&schema, options)?.to_grammar()
 }
 
-pub fn json_schema_to_ebnf(schema: &Value, options: &JsonSchemaOptions) -> Result<String> {
-    Ok(typed::convert(schema, options)?.to_ebnf())
-}
-
 pub fn builtin_json_grammar() -> Result<Grammar> {
     Grammar::from_ebnf(BUILTIN_JSON_EBNF, "root")
 }

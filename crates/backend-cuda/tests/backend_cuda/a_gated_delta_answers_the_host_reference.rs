@@ -5,10 +5,9 @@
 //! landed, a step that folds part of the rows its lane carries, a beam
 //! group's fold).
 
-use super::a_gated_delta_product_answers_the_host_reference::{
-    Lcg, Pages, bf16_bits, bf16_value, f32_bytes, f32s, i32_bytes, i32_tensor, l2normed, read_f32,
-    tensor, upload,
-};
+use super::a_gated_delta_product_answers_the_host_reference::{Pages, i32_tensor, l2normed};
+use crate::common::card::{read_f32, tensor, upload};
+use crate::common::{Lcg, bf16_bits, bf16_bytes, bf16_value, f32_bytes, f32s, i32_bytes};
 use backend_cuda::device::Buffer;
 use backend_cuda::device::ctx::Context;
 use backend_cuda::kernels_cuda::ssm::{self, Carry, GdnGated};
@@ -54,13 +53,7 @@ struct Row {
 }
 
 pub(super) fn halves(rng: &mut Lcg, n: usize) -> Vec<f32> {
-    (0..n).map(|_| bf16_value(bf16_bits(rng.next()))).collect()
-}
-
-pub(super) fn bf16_bytes(xs: &[f32]) -> Vec<u8> {
-    xs.iter()
-        .flat_map(|&x| bf16_bits(x).to_le_bytes())
-        .collect()
+    (0..n).map(|_| bf16_value(bf16_bits(rng.wide()))).collect()
 }
 
 impl Row {
@@ -163,9 +156,9 @@ impl Bench {
         let device = Context::bind(0, None).expect("the device binds");
         let banks = Banks {
             dt_bias: halves(rng, V_HEADS),
-            a_log: (0..V_HEADS).map(|_| 0.5 * rng.next()).collect(),
+            a_log: (0..V_HEADS).map(|_| 0.5 * rng.wide()).collect(),
         };
-        let states: Vec<f32> = (0..SLOTS * d.state()).map(|_| 0.1 * rng.next()).collect();
+        let states: Vec<f32> = (0..SLOTS * d.state()).map(|_| 0.1 * rng.wide()).collect();
         Bench {
             state: upload(&f32_bytes(&states)),
             dt_bias: upload(&bf16_bytes(&banks.dt_bias)),

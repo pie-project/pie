@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A routed layer whose experts are all seated does not wait for the host to
 //! land its fill, so the GPU stages the next layer's routes before the host
 //! has read this one's. The host still reads each layer's own: a fire of
@@ -69,11 +67,9 @@ impl ForwardHybrid for Routed {
 
 #[test]
 fn a_held_fill_reads_its_own_routes() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-fills-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");

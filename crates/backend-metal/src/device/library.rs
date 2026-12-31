@@ -36,6 +36,24 @@ type PipelineKey = (
 
 type InternalPipelineKey = PipelineKey;
 
+/// The indices of the function constants `kernels/metal/prim/kv_page.h`
+/// declares (`pie_fc_*`).
+#[cfg(target_vendor = "apple")]
+mod constant {
+    pub const K_PAGE: usize = 0;
+    pub const V_PAGE: usize = 1;
+    pub const POOL_SPLIT: usize = 2;
+    pub const PART_SHIFT: usize = 3;
+    pub const PART_TABLE: usize = 4;
+    pub const PART_BASE: usize = 5;
+    pub const SLOT_SPLIT: usize = 6;
+    pub const SLOT_SHIFT: usize = 7;
+    pub const CHUNK_BYTES: usize = 8;
+    pub const PART_1: usize = 9;
+    pub const PART_2: usize = 10;
+    pub const PART_3: usize = 11;
+}
+
 #[derive(Default)]
 pub struct Pipelines {
     libraries: RefCell<HashMap<(&'static str, &'static str), Library>>,
@@ -230,7 +248,10 @@ impl Pipelines {
         // where the fire states them, else left undefined.
         let constants = objc2_metal::MTLFunctionConstantValues::new();
         if let Some(strides) = fire.page_strides {
-            for (index, stride) in strides.iter().enumerate() {
+            for (index, stride) in [constant::K_PAGE, constant::V_PAGE]
+                .into_iter()
+                .zip(&strides)
+            {
                 // SAFETY: a ulong constant at this index, read from a live u64.
                 unsafe {
                     constants.setConstantValue_type_atIndex(
@@ -248,39 +269,37 @@ impl Pipelines {
             Some(parts) => (true, parts.table, parts.shift, parts.first, parts.next),
             None => (false, 0u64, 31u32, 0u64, [0u64; 3]),
         };
-        // SAFETY: a bool at index 2, a uint at 3 and ulongs at 4, 5 and 9
-        // to 11, each read from a live value of its type.
+        // SAFETY: each constant read from a live value of its type.
         unsafe {
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&first).cast(),
                 objc2_metal::MTLDataType::ULong,
-                crate::layout_abi::PIE_METAL_FC_PART_BASE as usize,
+                constant::PART_BASE,
             );
-            for (address, index) in next.iter().zip([
-                crate::layout_abi::PIE_METAL_FC_PART_1,
-                crate::layout_abi::PIE_METAL_FC_PART_2,
-                crate::layout_abi::PIE_METAL_FC_PART_3,
-            ]) {
+            for (address, index) in
+                next.iter()
+                    .zip([constant::PART_1, constant::PART_2, constant::PART_3])
+            {
                 constants.setConstantValue_type_atIndex(
                     std::ptr::NonNull::from(address).cast(),
                     objc2_metal::MTLDataType::ULong,
-                    index as usize,
+                    index,
                 );
             }
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&split).cast(),
                 objc2_metal::MTLDataType::Bool,
-                2,
+                constant::POOL_SPLIT,
             );
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&part_shift).cast(),
                 objc2_metal::MTLDataType::UInt,
-                3,
+                constant::PART_SHIFT,
             );
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&table).cast(),
                 objc2_metal::MTLDataType::ULong,
-                4,
+                constant::PART_TABLE,
             );
         }
         // How a page id splits its slot (`kv_page.h`): by chunk and index
@@ -289,23 +308,22 @@ impl Pipelines {
             Some((shift, chunk)) => (true, shift, chunk),
             None => (false, 0u32, 0u64),
         };
-        // SAFETY: a bool at index 6, a uint at 7 and a ulong at 8, each read
-        // from a live value of its type.
+        // SAFETY: each constant read from a live value of its type.
         unsafe {
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&split).cast(),
                 objc2_metal::MTLDataType::Bool,
-                6,
+                constant::SLOT_SPLIT,
             );
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&shift).cast(),
                 objc2_metal::MTLDataType::UInt,
-                7,
+                constant::SLOT_SHIFT,
             );
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&chunk).cast(),
                 objc2_metal::MTLDataType::ULong,
-                8,
+                constant::CHUNK_BYTES,
             );
         }
         // Apply `.poem` `configure(call, dev)` `[[function_constant(n)]]` overrides.

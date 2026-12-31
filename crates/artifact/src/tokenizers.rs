@@ -442,22 +442,15 @@ fn carried(
     field: &str,
     objects: &[(String, Vec<u8>)],
 ) -> Option<CanonicalTokenizer> {
-    let under = |prefix| {
-        CanonicalTokenizer::from_objects_under(prefix, |name| {
-            let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
-            Some(bytes.clone())
-        })
-        .ok()
+    let prefix = match program.tokenizers().len() {
+        1 => ONLY,
+        _ => field,
     };
-    let stated = program.tokenizers();
-    // An artifact written when only one was carried has the first there.
-    let first = stated.keys().next().is_some_and(|first| first == field);
-    let named = (stated.len() > 1).then(|| under(field)).flatten();
-    named.or_else(|| {
-        (stated.len() == 1 || (first && !stated.contains_key(ONLY)))
-            .then(|| under(ONLY))
-            .flatten()
+    CanonicalTokenizer::from_objects_under(prefix, |name| {
+        let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
+        Some(bytes.clone())
     })
+    .ok()
 }
 
 /// The tokenizer of a model that states none, as [`unstated`] finds it.
@@ -903,6 +896,27 @@ mod tests {
         assert!(why.contains("tokenizer_2/tokenizer.json"), "{why}");
         assert!(why.contains("import"), "{why}");
 
+        // One written when only the first was carried has it under
+        // `tokenizer`: no field takes it, and each says to import again.
+        let entry = (entry
+            .replace("s.tokenizer", "s.text")
+            .replace("s.text_2", "s.audio"))
+        .replace("struct(tokenizer = ", "struct(text = ")
+        .replace("tokenizer_2 = tok", "audio = tok");
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        let renamed = poem_compiler::catalog::open_spelled(&source, "entry.poem")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let old = stated(&renamed, Some(&partial), &artifact.path().join("model.zt"))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(old.named.is_empty());
+        for field in ["text", "audio"] {
+            let why = &old.missing[field];
+            assert!(
+                why.contains(&format!("no tokenizer `{field}`: import it again")),
+                "{why}"
+            );
+        }
+
         // A release without its file starts too, and what reads text is
         // refused with the file's name; an import is refused at once.
         let bare = tempfile::tempdir().unwrap();
@@ -912,7 +926,7 @@ mod tests {
         let why = why.expect("a missing one").to_string();
         assert!(why.contains("it is read from tokenizer.json"), "{why}");
         assert!(compiled(&one, bare.path(), &BTreeMap::new()).is_err());
-        // Its only tokenizer goes under the names every artifact had, and
+        // Its only tokenizer goes under one name, whatever its field's, and
         // its release is told apart by the file's bytes.
         std::fs::write(bare.path().join("tokenizer.json"), tokenizer_json()).unwrap();
         assert_eq!(

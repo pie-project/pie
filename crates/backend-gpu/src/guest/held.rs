@@ -9,8 +9,7 @@
 //!
 //! A [`Held`] is a span of one slot ref (or one run), addressed through the
 //! segment buffer its chunk sits in. Evacuation moves the chunk under a ref
-//! and leaves the ref, so a span is [`Held::rebind`]-ed after it; a park
-//! and unpark moves it to other refs ([`Held::retarget`]).
+//! and leaves the ref, so a span is [`Held::rebind`]-ed after it.
 
 use engine::chunk::ShapeId;
 
@@ -98,29 +97,6 @@ impl<B: GpuApi> Held<B> {
         self.buffer = buffer.clone();
         self.offset = offset + self.at;
         Ok(())
-    }
-
-    /// Moves the span to slot ref `to` (the first of as long a run), whose
-    /// bytes the runtime already copied there.
-    pub fn retarget(&mut self, pools: &Pools<B>, to: u32) -> Result<()> {
-        let per_chunk = pools.slots_per_chunk(self.shape)?.max(1);
-        if to
-            .checked_add(self.run - 1)
-            .is_none_or(|last| last / per_chunk != to / per_chunk)
-        {
-            return Err(refused(format!(
-                "a run of {} slot(s) rebound to {to}, past its chunk",
-                self.run
-            )));
-        }
-        self.slot = to;
-        self.rebind(pools)
-    }
-
-    /// The slot ref the span lies in (the first of its run).
-    #[must_use]
-    pub fn slot(&self) -> u32 {
-        self.slot
     }
 
     #[must_use]

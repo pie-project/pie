@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use poem_ir::{KernelSpec, PatternSpec};
+use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
 use crate::fuse::select::CompiledCatalog;
 
@@ -19,67 +19,27 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/builtin_kernels.rs"));
 }
 
-static PATTERNS_CUDA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CUDA_BYTES).expect("cuda patterns")
-});
-static PATTERNS_ROCM: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_ROCM_BYTES).expect("rocm patterns")
-});
-static PATTERNS_METAL: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_METAL_BYTES).expect("metal patterns")
-});
-static PATTERNS_VULKAN: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_VULKAN_BYTES).expect("vulkan patterns")
-});
-static PATTERNS_WGPU: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_WGPU_BYTES).expect("wgpu patterns")
-});
-static PATTERNS_CEREBRAS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_CEREBRAS_BYTES).expect("cerebras patterns")
-});
-static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
-});
-/// The retired fusion patterns the compiler's tests still fold by
-/// (`fixtures/retired_patterns.poem`), read and evaluated against the
-/// checkout's `models/lib` on first use. No backend ships them.
-#[cfg(all(feature = "star", any(test, feature = "test-support")))]
-static PATTERNS_RETIRED: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/retired_patterns.poem"
-    );
-    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    let library = crate::catalog::read_library(crate::catalog::models_dir())
-        .unwrap_or_else(|e| panic!("{e}"));
-    let libs: Vec<(&str, &str)> = library
-        .iter()
-        .map(|(name, text)| (name.as_str(), text.as_str()))
-        .collect();
-    poem::star::pattern::eval_pattern_source("fixtures/retired_patterns.poem", &src, &libs)
-        .unwrap_or_else(|e| panic!("evaluate {path}: {e:#}"))
-});
+/// What a build embeds of one target, read the first time it is asked for.
+struct Builtin {
+    target: &'static str,
+    patterns: LazyLock<Vec<PatternSpec>>,
+    specs: LazyLock<Vec<KernelSpec>>,
+}
 
-static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_CUDA_BYTES).expect("cuda specs")
-});
-static SPECS_ROCM: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_ROCM_BYTES).expect("rocm specs")
-});
-static SPECS_METAL: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_METAL_BYTES).expect("metal specs")
-});
-static SPECS_VULKAN: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_VULKAN_BYTES).expect("vulkan specs")
-});
-static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_WGPU_BYTES).expect("wgpu specs")
-});
-static SPECS_CEREBRAS: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_CEREBRAS_BYTES).expect("cerebras specs")
-});
-static SPECS_XLA: LazyLock<Vec<KernelSpec>> =
-    LazyLock::new(|| rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs"));
+fn builtin(target: &str) -> Option<&'static Builtin> {
+    static BUILTIN: LazyLock<Vec<Builtin>> = LazyLock::new(generated::builtin);
+    let target = if target == "gpu" { "vulkan" } else { target };
+    BUILTIN.iter().find(|held| held.target == target)
+}
+
+fn patterns(table: &[u8]) -> Vec<PatternSpec> {
+    rmp_serde::from_slice(table).expect("a table build.rs wrote")
+}
+
+fn specs(table: &[u8]) -> Vec<KernelSpec> {
+    let table: SpecTable = rmp_serde::from_slice(table).expect("a table build.rs wrote");
+    table.into_specs()
+}
 
 /// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm_k1.cu"`).
 #[must_use]
@@ -145,51 +105,17 @@ pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
 }
 
 /// All built-in algebraic [`PatternSpec`]s for `target` (`"cuda"`, `"rocm"`,
-/// `"metal"`, `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
+/// `"metal"`, `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
-    match target {
-        "cuda" => &PATTERNS_CUDA,
-        "rocm" => &PATTERNS_ROCM,
-        "metal" => &PATTERNS_METAL,
-        "vulkan" | "gpu" => &PATTERNS_VULKAN,
-        "wgpu" => &PATTERNS_WGPU,
-        "cerebras" => &PATTERNS_CEREBRAS,
-        "xla" => &PATTERNS_XLA,
-        _ => &[],
-    }
-}
-
-/// Union of every backend's [`builtin_patterns`], deduplicated by
-/// `(symbol, form)`.
-#[must_use]
-pub fn all_builtin_patterns() -> Vec<PatternSpec> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
-        for p in builtin_patterns(target) {
-            if seen.insert((p.symbol.clone(), p.form.clone())) {
-                out.push(p.clone());
-            }
-        }
-    }
-    out
+    builtin(target).map_or(&[], |held| &held.patterns)
 }
 
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
-/// `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
+/// `"vulkan"`, `"wgpu"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
-    match target {
-        "cuda" => &SPECS_CUDA,
-        "rocm" => &SPECS_ROCM,
-        "metal" => &SPECS_METAL,
-        "vulkan" | "gpu" => &SPECS_VULKAN,
-        "wgpu" => &SPECS_WGPU,
-        "cerebras" => &SPECS_CEREBRAS,
-        "xla" => &SPECS_XLA,
-        _ => &[],
-    }
+    builtin(target).map_or(&[], |held| &held.specs)
 }
 
 /// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
@@ -262,25 +188,26 @@ pub fn load_catalog_with_overlay(
     }
 }
 
-/// Builds a [`CompiledCatalog`] covering every built-in pattern and the
-/// retired ones the compiler's tests fold by.
+/// Builds a [`CompiledCatalog`] covering every built-in pattern.
 #[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn all_catalog() -> CompiledCatalog {
-    let mut all_pats = all_builtin_patterns();
-    for p in PATTERNS_RETIRED.iter() {
-        if !all_pats
-            .iter()
-            .any(|q| q.symbol == p.symbol && q.form == p.form)
-        {
-            all_pats.push(p.clone());
-        }
-    }
+    const TARGETS: [&str; 6] = ["cuda", "rocm", "metal", "vulkan", "wgpu", "xla"];
+    let mut seen = std::collections::BTreeSet::new();
+    let all_pats: Vec<PatternSpec> = (TARGETS.iter().flat_map(|target| builtin_patterns(target)))
+        .filter(|p| seen.insert((p.symbol.clone(), p.form.clone())))
+        .cloned()
+        .collect();
+    let unconditional: std::collections::BTreeSet<&str> =
+        (TARGETS.iter().flat_map(|target| builtin_specs(target)))
+            .filter(|spec| spec.unconditional)
+            .map(|spec| spec.symbol.as_str())
+            .collect();
     let mut specs = Vec::with_capacity(all_pats.len());
     for pat in &all_pats {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
         spec.priority = pat.priority;
-        spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
+        spec.unconditional = unconditional.contains(pat.symbol.as_str());
         spec.may_decline = !spec.unconditional;
         spec.forbids_aliasing = matches!(
             pat.symbol.as_str(),
@@ -291,7 +218,7 @@ pub fn all_catalog() -> CompiledCatalog {
         );
         if matches!(
             pat.symbol.as_str(),
-            "fused.residual_add" | "fused.residual_add_rmsnorm" | "fused.rmsnorm_residual_add"
+            "fused.residual_add" | "fused.residual_add_rmsnorm"
         ) {
             spec.inplace.push(("y_out".into(), "y".into()));
         }
@@ -414,7 +341,7 @@ pub fn undeclared_attrs(patterns: &[PatternSpec], specs: &[KernelSpec]) -> Vec<S
         if !spec.symbol.starts_with("fused.") {
             continue;
         }
-        let source = launch.manifest_source.as_str();
+        let source = &*launch.manifest_source;
         let body_of = |name: &str| {
             let (_, body) = source.split_once(format!("\ndef {name}(").as_str())?;
             let ends = ["\nkernel(", "\ndef ", "\npattern_def("];
@@ -587,7 +514,7 @@ pub fn try_overlay_user_dir(
             if s.target != canonical_target && s.target != target && s.target != "any" {
                 continue;
             }
-            resolve_and_hash_impl(base_dir, &mut s)?;
+            resolve_and_hash_impl(base_dir, &mut s);
             let key = (s.symbol.clone(), s.form.clone());
             if let Some(&idx) = spec_idx.get(&key) {
                 specs[idx] = s;
@@ -627,16 +554,8 @@ fn hash_overlaid_sources(
     read: &mut BTreeMap<String, Option<[u8; 32]>>,
     hasher: &mut blake3::Hasher,
 ) -> Result<bool, String> {
-    let cfg = match kimpl {
-        poem_ir::KernelImpl::PoemConfigure(cfg) => cfg,
-        poem_ir::KernelImpl::ByBucketRows(arms) => {
-            let mut found = false;
-            for arm in arms {
-                found |= hash_overlaid_sources(dir, target, &arm.impl_, read, hasher)?;
-            }
-            return Ok(found);
-        }
-        _ => return Ok(false),
+    let poem_ir::KernelImpl::PoemConfigure(cfg) = kimpl else {
+        return Ok(false);
     };
     if !read.contains_key(&cfg.manifest_path) {
         let quoted: std::collections::BTreeSet<&str> = (cfg.manifest_source.split('"'))
@@ -674,49 +593,17 @@ fn hash_overlaid_sources(
     Ok(read[&cfg.manifest_path].is_some())
 }
 
-/// Resolves relative file paths in `spec.impl_` against `base_dir`, loads
-/// Layer-1 binary/MLIR payloads, and updates `spec.impl_hash` with the BLAKE3
-/// digest of the resolved binary/library bytes for TP/EP consensus.
+/// Points `spec`'s manifest at `base_dir`, where its sources lie, and hashes
+/// what the spec is by its texts, for TP/EP consensus.
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) -> Result<(), String> {
+fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) {
     let mut hasher = blake3::Hasher::new();
     hasher.update(spec.target.as_bytes());
     hasher.update(b":");
     hasher.update(spec.symbol.as_bytes());
     hasher.update(b":");
     hasher.update(spec.form.as_bytes());
-    resolve_impl_rec(base_dir, &mut spec.impl_, &mut hasher)?;
-    spec.impl_hash = *hasher.finalize().as_bytes();
-    Ok(())
-}
-
-#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-fn resolve_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
-    let p = std::path::Path::new(rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        let direct = base_dir.join(p);
-        if direct.is_file() {
-            return direct;
-        }
-        if let Some(parent) = base_dir.parent() {
-            let sibling = parent.join(p);
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-        direct
-    }
-}
-
-#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-fn resolve_impl_rec(
-    base_dir: &std::path::Path,
-    kimpl: &mut poem_ir::KernelImpl,
-    hasher: &mut blake3::Hasher,
-) -> Result<(), String> {
-    match kimpl {
+    match &mut spec.impl_ {
         poem_ir::KernelImpl::Builtin => {
             hasher.update(b":builtin");
         }
@@ -724,62 +611,13 @@ fn resolve_impl_rec(
             cfg.base_dir = base_dir.to_string_lossy().into_owned();
             hasher.update(b":poem_configure:");
             hasher.update(cfg.manifest_source.as_bytes());
-            for (name, text) in &cfg.libraries {
+            for (name, text) in cfg.libraries.iter() {
                 hasher.update(name.as_bytes());
                 hasher.update(text.as_bytes());
             }
         }
-        poem_ir::KernelImpl::Launch(plan) => {
-            hasher.update(b":launch_plan:");
-            hasher.update(&(plan.passes.len() as u32).to_le_bytes());
-        }
-        poem_ir::KernelImpl::CudaLaunch(g)
-        | poem_ir::KernelImpl::RocmLaunch(g)
-        | poem_ir::KernelImpl::MetalLaunch(g)
-        | poem_ir::KernelImpl::GpuLaunch(g) => {
-            let resolved = resolve_path(base_dir, &g.binary);
-            let bytes = std::fs::read(&resolved).map_err(|e| {
-                format!(
-                    "failed to read Layer-1 kernel binary `{}`: {e}",
-                    resolved.display()
-                )
-            })?;
-            hasher.update(b":launch:");
-            hasher.update(&bytes);
-            g.binary = resolved.to_string_lossy().into_owned();
-            g.binary_bytes = bytes;
-        }
-        poem_ir::KernelImpl::MosaicCall(m) => {
-            let resolved = resolve_path(base_dir, &m.mlir_path);
-            let body = std::fs::read_to_string(&resolved)
-                .map_err(|e| format!("failed to read Mosaic MLIR `{}`: {e}", resolved.display()))?;
-            hasher.update(b":mosaic:");
-            hasher.update(body.as_bytes());
-            m.mlir_path = resolved.to_string_lossy().into_owned();
-            m.mlir_body = body;
-        }
-        poem_ir::KernelImpl::SoPlugin { library, entry, .. } => {
-            let resolved = resolve_path(base_dir, library);
-            let bytes = std::fs::read(&resolved).map_err(|e| {
-                format!(
-                    "failed to read Layer-2 plugin library `{}`: {e}",
-                    resolved.display()
-                )
-            })?;
-            hasher.update(b":so:");
-            hasher.update(entry.as_bytes());
-            hasher.update(&bytes);
-            *library = resolved.to_string_lossy().into_owned();
-        }
-        poem_ir::KernelImpl::ByBucketRows(arms) => {
-            hasher.update(b":buckets:");
-            for arm in arms {
-                hasher.update(&arm.max_rows.unwrap_or(u32::MAX).to_le_bytes());
-                resolve_impl_rec(base_dir, &mut arm.impl_, hasher)?;
-            }
-        }
     }
-    Ok(())
+    spec.impl_hash = *hasher.finalize().as_bytes();
 }
 
 #[cfg(test)]
@@ -837,9 +675,8 @@ mod tests {
                 row.name
             );
             assert_eq!(
-                poem_ir::cover::covers_digest(&fused_a),
-                poem_ir::cover::covers_digest(&fused_b),
-                "{}: BoundCall digest must be deterministic",
+                fused_a.covers, fused_b.covers,
+                "{}: the covers must be deterministic",
                 row.name
             );
             for cover in &fused_a.covers {
@@ -863,64 +700,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_packages_compile_under_no_kernels_reference_floor() {
-        use std::collections::BTreeMap;
-
-        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
-            let name = row.origin_name();
-            smallest_by_pkg
-                .entry(name)
-                .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers {
-                        *cur = row;
-                    }
-                })
-                .or_insert(row);
-        }
-        assert!(smallest_by_pkg.len() >= 25);
-
-        let empty = empty_catalog();
-        assert!(empty.specs.is_empty());
-        let profile = crate::DeviceProfile::default();
-        let mut compiled_count = 0usize;
-        for row in smallest_by_pkg.into_values() {
-            let mut trace = row.trace(poem_ir::Platform::Cuda);
-            let _ = crate::regime::desugar_with_defaults(&mut trace, &[]).expect("desugar");
-            let trace = crate::fuse::select::annotate_specs(trace, &empty, &BTreeMap::new());
-            assert!(
-                trace.covers.is_empty(),
-                "{}: --no-kernels Reference Floor must attach 0 custom covers",
-                row.name
-            );
-            let mut budgets = crate::Budgets::of(crate::Budget::new(4, 64));
-            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Patches) {
-                budgets.patches = Some(crate::PatchLadder::new(64, 2));
-            }
-            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Voxels) {
-                budgets.voxels = Some(crate::VoxelLadder::new(64, 1));
-            }
-            let compiled = crate::compile_axes(&trace, &budgets, &profile)
-                .unwrap_or_else(|e| panic!("{}: failed Reference Floor compile: {e}", row.name));
-            assert!(compiled.arena.bytes > 0, "{}: non-empty arena", row.name);
-            compiled_count += 1;
-        }
-        assert!(
-            compiled_count >= 25,
-            "expected >=25 packages compiled on --no-kernels Reference Floor, got {compiled_count}"
-        );
-    }
-
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     #[test]
-    fn every_poem_configure_variant_across_all_6_backends_matches_at_least_once() {
-        // Kernels in a catalog for their pattern alone: each declines every
-        // call, and its engine's dispatch fires the op.
-        const HOST_FIRED: &[(&str, &str)] = &[
-            ("vulkan", "fused.moe_bias_sum"),
-            ("wgpu", "fused.moe_bias_sum"),
-        ];
+    fn every_kernel_manifest_launches_what_its_source_takes() {
         // The ops whose CUDA and ROCm kernels take f32 rows too, asked with
         // their sample's bf16 slots widened.
         const WIDE: &[&str] = &[
@@ -962,7 +744,7 @@ mod tests {
 
         let mut total_checked = 0usize;
         let mut declined: Vec<String> = Vec::new();
-        for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras"] {
+        for target in ["cuda", "rocm", "metal"] {
             let specs = builtin_specs(target);
             let dev = DevSnapshot {
                 target: target.to_owned(),
@@ -1016,9 +798,7 @@ mod tests {
                 call.dtypes.insert("beta".into(), Dtype::F32);
                 call.dtypes.insert("a_log".into(), Dtype::F32);
                 call.dtypes.insert("gates".into(), Dtype::F32);
-                if spec.symbol == "fused.rmsnorm_gated"
-                    && matches!(target, "vulkan" | "wgpu" | "metal")
-                {
+                if spec.symbol == "fused.rmsnorm_gated" && target == "metal" {
                     call.dtypes.insert("x".into(), Dtype::F32);
                     call.dtypes.insert("weight".into(), Dtype::F32);
                 }
@@ -2591,10 +2371,6 @@ mod tests {
                             panic!("[{target}] `{}` configure(sm100) errored: {e}", spec.symbol)
                         })
                     });
-                if HOST_FIRED.contains(&(target, spec.symbol.as_str())) {
-                    assert!(plan.is_none(), "[{target}] `{}` launches", spec.symbol);
-                    continue;
-                }
                 let Some(plan) = plan else {
                     declined.push(format!("[{target}] `{}`", spec.symbol));
                     continue;
@@ -2605,11 +2381,7 @@ mod tests {
                     spec.symbol
                 );
                 let resolve_rel = |base: &str, rel: &str| -> String {
-                    if rel.starts_with("cuda/")
-                        || rel.starts_with("rocm/")
-                        || rel.starts_with("vulkan/")
-                        || rel.starts_with("wgpu/")
-                    {
+                    if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
                         return rel.to_owned();
                     }
                     let target_rel = format!("{target}/{rel}");
@@ -2681,12 +2453,6 @@ mod tests {
                                 );
                             }
                         }
-                        "cerebras" => assert!(
-                            src.contains(&format!("fn {}", pass.entry)),
-                            "[{target}] `{}` CSL fn `{}` missing from `{full}`",
-                            spec.symbol,
-                            pass.entry
-                        ),
                         "metal" => {
                             let stem = pass
                                 .entry
@@ -2733,10 +2499,6 @@ mod tests {
                                 );
                             }
                         }
-                        "vulkan" | "wgpu" => {
-                            assert!(!src.is_empty(), "[{target}] empty source `{full}`");
-                            abi_check::verify_slang_pass_abi(target, &spec.symbol, &full, pass);
-                        }
                         _ => assert!(!src.is_empty(), "[{target}] empty source `{full}`"),
                     }
                 };
@@ -2746,27 +2508,6 @@ mod tests {
                 for op in &plan.passes {
                     if let poem_ir::PassOp::Launch(pass) = op {
                         check_pass(pass);
-                    }
-                }
-                // Exercise additional multi-branch variants on Vulkan/wgpu (unscaled, grouped,
-                // learned clamp, split/situ GLU, gated residual_add) so every shader entry's
-                // uniform/storage ABI is verified.
-                if matches!(target, "vulkan" | "wgpu") {
-                    for extra_call in abi_check::extra_gpu_snapshots(&spec.symbol, &call) {
-                        if let Some(extra_plan) = eval_configure_variants(cfg, &extra_call, &dev)
-                            .unwrap_or_else(|e| {
-                                panic!(
-                                    "[{target}] `{}` extra configure() errored: {e}",
-                                    spec.symbol
-                                )
-                            })
-                        {
-                            for op in &extra_plan.passes {
-                                if let poem_ir::PassOp::Launch(pass) = op {
-                                    check_pass(pass);
-                                }
-                            }
-                        }
                     }
                 }
                 if matches!(target, "cuda" | "rocm") && WIDE.contains(&spec.symbol.as_str()) {
@@ -2801,7 +2542,7 @@ mod tests {
         );
         assert!(
             total_checked >= 44,
-            "expected >= 44 Tier-1 PoemConfigure kernels across 6 backends, got {total_checked}"
+            "expected at least 44 kernels, got {total_checked}"
         );
 
         // Verify Phase K3 P2P topology guard: `collective.all_reduce` declines when `ipc_p2p == false`.
@@ -2842,50 +2583,11 @@ mod tests {
                 .is_some(),
             "collective.all_reduce must match when dev.ipc_p2p == true"
         );
-
-        // Verify WebGPU vs Vulkan capability split: `wgpu` declines `fused.layernorm`
-        // (4 storage buffers) when `max_storage_buffers < 4`.
-        let wgpu_ln = builtin_specs("wgpu")
-            .iter()
-            .find(|s| s.symbol == "fused.layernorm")
-            .expect("wgpu fused.layernorm");
-        let KernelImpl::PoemConfigure(cfg) = &wgpu_ln.impl_ else {
-            panic!("expected PoemConfigure on wgpu");
-        };
-        let mut call = CallSnapshot {
-            symbol: "fused.layernorm".into(),
-            bucket_rows: 8,
-            ..Default::default()
-        };
-        call.dtypes.insert("x".into(), Dtype::Bf16);
-        call.dtypes.insert("weight".into(), Dtype::Bf16);
-        call.dtypes.insert("bias".into(), Dtype::Bf16);
-        call.cols.insert("x".into(), 128);
-        let constrained_wgpu = DevSnapshot {
-            target: "wgpu".into(),
-            max_storage_buffers: 3,
-            launch_ns: None,
-            cached_gbps: None,
-            rows_vec: false,
-            max_smem: 16384,
-            ..Default::default()
-        };
-        assert!(
-            eval_configure_variants(cfg, &call, &constrained_wgpu)
-                .expect("eval constrained wgpu")
-                .is_none(),
-            "wgpu must decline scaled fused.layernorm when max_storage_buffers < 4"
-        );
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     mod abi_check {
         use std::collections::BTreeSet;
-        use std::path::PathBuf;
-        use std::process::Command;
-
-        use poem::star::pattern::CallSnapshot;
-        use poem_ir::{BoundAttr, LaunchArg, LaunchPass};
 
         fn strip_c_comments(src: &str) -> String {
             let bytes = src.as_bytes();
@@ -2908,59 +2610,6 @@ mod tests {
                 }
             }
             out
-        }
-
-        /// The value of a preprocessed unsigned constant expression of
-        /// literals, `+ - * /` and parentheses (`(4 * 32)`), or `None`.
-        fn const_u32(expr: &str) -> Option<u32> {
-            fn sum(t: &[u8], i: &mut usize) -> Option<u32> {
-                let mut v = product(t, i)?;
-                while let Some(&op @ (b'+' | b'-')) = t.get(*i) {
-                    *i += 1;
-                    let r = product(t, i)?;
-                    v = if op == b'+' {
-                        v.checked_add(r)?
-                    } else {
-                        v.checked_sub(r)?
-                    };
-                }
-                Some(v)
-            }
-            fn product(t: &[u8], i: &mut usize) -> Option<u32> {
-                let mut v = atom(t, i)?;
-                while let Some(&op @ (b'*' | b'/')) = t.get(*i) {
-                    *i += 1;
-                    let r = atom(t, i)?;
-                    v = if op == b'*' {
-                        v.checked_mul(r)?
-                    } else {
-                        v.checked_div(r)?
-                    };
-                }
-                Some(v)
-            }
-            fn atom(t: &[u8], i: &mut usize) -> Option<u32> {
-                if t.get(*i) == Some(&b'(') {
-                    *i += 1;
-                    let v = sum(t, i)?;
-                    (t.get(*i) == Some(&b')')).then(|| *i += 1)?;
-                    return Some(v);
-                }
-                let start = *i;
-                while t.get(*i).is_some_and(u8::is_ascii_digit) {
-                    *i += 1;
-                }
-                let v: u32 = std::str::from_utf8(&t[start..*i]).ok()?.parse().ok()?;
-                // An unsigned literal's `u`/`U` suffix.
-                if matches!(t.get(*i), Some(b'u' | b'U')) {
-                    *i += 1;
-                }
-                Some(v)
-            }
-            let t: Vec<u8> = expr.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-            let mut i = 0;
-            let v = sum(&t, &mut i)?;
-            (i == t.len()).then_some(v)
         }
 
         fn extract_paren_body(s: &str, open_paren: usize) -> Option<&str> {
@@ -3111,654 +2760,6 @@ mod tests {
             }
             None
         }
-
-        fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
-            let mut storage = 0usize;
-            let mut scalar_bytes = 0usize;
-            for arg in &pass.args {
-                match arg {
-                    LaunchArg::PoolSegments { .. } => storage += 4,
-                    LaunchArg::InPtr { .. }
-                    | LaunchArg::InWidePtr { .. }
-                    | LaunchArg::InAuxPtr { .. }
-                    | LaunchArg::OutPtr { .. }
-                    | LaunchArg::OutWidePtr { .. }
-                    | LaunchArg::KvPages { .. }
-                    | LaunchArg::SeqKvMeta
-                    | LaunchArg::StepPlan
-                    | LaunchArg::RaggedIndptr { .. }
-                    | LaunchArg::ExpertTable { .. }
-                    | LaunchArg::ExpertWindowBase { .. }
-                    | LaunchArg::TmaMap { .. }
-                    | LaunchArg::TmaNull
-                    | LaunchArg::ScratchPtr
-                    | LaunchArg::ScratchPtrOffset(_)
-                    | LaunchArg::ExtraPtr
-                    | LaunchArg::ZeroedScratchPtr
-                    | LaunchArg::NullPtr => storage += 1,
-                    LaunchArg::StateRows { .. } => scalar_bytes += 56,
-                    LaunchArg::RsWrite { .. } => {
-                        scalar_bytes += 4;
-                        storage += 1;
-                    }
-                    LaunchArg::Tickets { .. } => storage += 1,
-                    LaunchArg::DeviceWindowPtr
-                    | LaunchArg::GridBase { .. }
-                    | LaunchArg::LiveRows
-                    | LaunchArg::BucketRows
-                    | LaunchArg::Cols { .. }
-                    | LaunchArg::FirstElement { .. }
-                    | LaunchArg::Stride { .. }
-                    | LaunchArg::ConstU32(_)
-                    | LaunchArg::ConstI32(_)
-                    | LaunchArg::ConstF32(_)
-                    | LaunchArg::ConstU64(_)
-                    | LaunchArg::Attr { .. } => scalar_bytes += 4,
-                }
-            }
-            (storage, scalar_bytes)
-        }
-
-        #[derive(Debug, PartialEq, Eq)]
-        pub struct SlangLayout {
-            pub storage_bindings: usize,
-            pub params_bytes: usize,
-            pub threads: [u32; 3],
-        }
-
-        fn slang_defines_for_entry(
-            slang_src: &str,
-            entry: &str,
-            target: &str,
-            tier: u8,
-        ) -> Option<Vec<(String, String)>> {
-            let want_tier: Option<&str> = match tier {
-                0 => None,
-                1 => Some("subgroup"),
-                2 => Some("fp16"),
-                3 => Some("coopmat"),
-                4 => Some("bf16matrix"),
-                _ => return None,
-            };
-            let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
-            for line in slang_src.lines() {
-                let Some(rest) = line.trim().strip_prefix("// pie:instantiate ") else {
-                    continue;
-                };
-                let mut words = rest.split_whitespace();
-                let name = words.next()?;
-                if name != entry {
-                    continue;
-                }
-                let mut defines = Vec::new();
-                let mut line_tier: Option<String> = None;
-                let mut line_target: Option<String> = None;
-                for w in words {
-                    let (k, v) = w.split_once('=')?;
-                    if k == "PIE_TIER" {
-                        line_tier = Some(v.to_owned());
-                    } else if k == "PIE_TARGET" {
-                        line_target = Some(v.to_owned());
-                    } else {
-                        defines.push((k.to_owned(), v.to_owned()));
-                    }
-                }
-                if line_tier.as_deref() != want_tier {
-                    continue;
-                }
-                if let Some(ref lt) = line_target
-                    && lt != want_target
-                {
-                    continue;
-                }
-                match want_tier {
-                    Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
-                    Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
-                    Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
-                    Some("bf16matrix") => {
-                        defines.push(("PIE_BF16_MATRIX".to_owned(), "1".to_owned()))
-                    }
-                    _ => {}
-                }
-                return Some(defines);
-            }
-            None
-        }
-
-        fn try_slangc_reflection(
-            slang_root: &std::path::Path,
-            slang_file: &std::path::Path,
-            target: &str,
-            defines: &[(String, String)],
-        ) -> Option<SlangLayout> {
-            let slangc = std::env::var_os("PIE_SLANGC")
-                .map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
-            let tmp_dir =
-                std::env::temp_dir().join(format!("pie-slang-refl-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&tmp_dir);
-            let out_bin = tmp_dir.join(format!(
-                "{}.{}",
-                slang_file.file_stem()?.to_string_lossy(),
-                if target == "wgpu" { "wgsl" } else { "spv" }
-            ));
-            let refl_json = tmp_dir.join("refl.json");
-            let mut cmd = Command::new(&slangc);
-            cmd.arg("-target")
-                .arg(if target == "wgpu" { "wgsl" } else { "spirv" })
-                .arg("-stage")
-                .arg("compute")
-                .arg("-entry")
-                .arg("main")
-                .arg("-I")
-                .arg(slang_root);
-            if target == "wgpu" {
-                cmd.arg("-DPIE_WGSL=1");
-            } else {
-                cmd.arg("-emit-spirv-directly").arg("-allow-glsl");
-            }
-            for (k, v) in defines {
-                cmd.arg(format!("-D{k}={v}"));
-            }
-            cmd.arg("-reflection-json")
-                .arg(&refl_json)
-                .arg("-o")
-                .arg(&out_bin)
-                .arg(slang_file);
-            let output = cmd.output().ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let text = std::fs::read_to_string(&refl_json).ok()?;
-            let _ = std::fs::remove_file(&refl_json);
-            let _ = std::fs::remove_file(&out_bin);
-            Some(parse_slangc_reflection_json(&text))
-        }
-
-        /// Parses `slangc -reflection-json` using `serde_json`:
-        /// - Counts top-level entries in `"parameters"` whose `"type.kind"` is
-        ///   `"resource"` (ignoring repeated `"kind": "resource"` inside nested
-        ///   `"typeLayout"` or `"entryPoints"`).
-        /// - Extracts the `Params` struct byte size from the `constantBuffer` /
-        ///   `parameterBlock` entry's `elementVarLayout.binding.size` /
-        ///   `elementType.layout.size` / `elementType.size`, or by summing
-        ///   `max(field.binding.offset + field.binding.size)` over its struct
-        ///   fields — never matching an individual nested field's `"size": 4`.
-        /// - Extracts `"threadGroupSize": [X, Y, Z]` from `"entryPoints"`.
-        pub fn parse_slangc_reflection_json(text: &str) -> SlangLayout {
-            fn u64_size(v: Option<&serde_json::Value>) -> Option<usize> {
-                v.and_then(serde_json::Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|&n| n > 0)
-            }
-
-            fn fields_span(fields: Option<&serde_json::Value>) -> usize {
-                let Some(arr) = fields.and_then(serde_json::Value::as_array) else {
-                    return 0;
-                };
-                let mut end = 0usize;
-                for f in arr {
-                    if let Some(b) = f.get("binding") {
-                        let off = b
-                            .get("offset")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        let sz = b
-                            .get("size")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        end = end.max(off + sz);
-                    }
-                    if let Some(bs) = f.get("bindings").and_then(serde_json::Value::as_array) {
-                        for b in bs {
-                            if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
-                            {
-                                let off =
-                                    b.get("offset")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0) as usize;
-                                let sz = b
-                                    .get("size")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(0) as usize;
-                                end = end.max(off + sz);
-                            }
-                        }
-                    }
-                }
-                end
-            }
-
-            fn cb_struct_size(param: &serde_json::Value) -> usize {
-                let ty = param.get("type");
-                let evl = ty.and_then(|t| t.get("elementVarLayout"));
-                let elem_ty = ty
-                    .and_then(|t| t.get("elementType"))
-                    .or_else(|| evl.and_then(|e| e.get("type")));
-
-                // 1. Prefer the unpadded struct field extent `max(offset + size)`.
-                //    For WGSL/std140 uniform buffers, slangc rounds the outer
-                //    `elementVarLayout.binding.size` up to a 16-byte multiple
-                //    (e.g., a 6x4 = 24 B Params struct reports uniform size 32),
-                //    whereas manifests pack the unpadded scalar fields.
-                let span = fields_span(elem_ty.and_then(|t| t.get("fields"))).max(fields_span(
-                    evl.and_then(|e| e.get("type"))
-                        .and_then(|t| t.get("fields")),
-                ));
-                if span > 0 {
-                    return span;
-                }
-                // 2. Direct outer elementVarLayout uniform binding size (when
-                //    reflection omits individual struct `fields`).
-                if let Some(sz) = u64_size(
-                    evl.and_then(|e| e.get("binding"))
-                        .and_then(|b| b.get("size")),
-                ) {
-                    return sz;
-                }
-                if let Some(bs) = evl
-                    .and_then(|e| e.get("bindings"))
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for b in bs {
-                        if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
-                            && let Some(sz) = u64_size(b.get("size"))
-                        {
-                            return sz;
-                        }
-                    }
-                }
-                // 3. Direct elementType / layout / type-level binding size
-                //    (never descending into `fields`).
-                if let Some(sz) = u64_size(
-                    elem_ty
-                        .and_then(|t| t.get("layout"))
-                        .and_then(|l| l.get("size")),
-                )
-                .or_else(|| {
-                    u64_size(
-                        elem_ty
-                            .and_then(|t| t.get("binding"))
-                            .and_then(|b| b.get("size")),
-                    )
-                })
-                .or_else(|| u64_size(elem_ty.and_then(|t| t.get("size"))))
-                .or_else(|| u64_size(evl.and_then(|e| e.get("size"))))
-                {
-                    return sz;
-                }
-                // 4. Fallback: top-level uniform binding size on the parameter itself.
-                if param
-                    .get("binding")
-                    .and_then(|b| b.get("kind"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("uniform")
-                    && let Some(sz) = u64_size(param.get("binding").and_then(|b| b.get("size")))
-                {
-                    return sz;
-                }
-                0
-            }
-
-            let root: serde_json::Value = match serde_json::from_str(text) {
-                Ok(v) => v,
-                Err(_) => {
-                    return SlangLayout {
-                        storage_bindings: 0,
-                        params_bytes: 0,
-                        threads: [256, 1, 1],
-                    };
-                }
-            };
-
-            let mut storage_bindings = 0usize;
-            let mut params_bytes = 0usize;
-            if let Some(params) = root.get("parameters").and_then(serde_json::Value::as_array) {
-                for param in params {
-                    let kind = param
-                        .get("type")
-                        .and_then(|t| t.get("kind"))
-                        .and_then(serde_json::Value::as_str);
-                    match kind {
-                        Some("constantBuffer" | "parameterBlock") => {
-                            if params_bytes == 0 {
-                                params_bytes = cb_struct_size(param);
-                            }
-                        }
-                        Some("resource") => {
-                            storage_bindings += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let mut threads = [256u32, 1, 1];
-            if let Some(eps) = root
-                .get("entryPoints")
-                .and_then(serde_json::Value::as_array)
-            {
-                for ep in eps {
-                    if let Some(arr) = ep
-                        .get("threadGroupSize")
-                        .and_then(serde_json::Value::as_array)
-                        && arr.len() == 3
-                        && let (Some(x), Some(y), Some(z)) =
-                            (arr[0].as_u64(), arr[1].as_u64(), arr[2].as_u64())
-                    {
-                        threads = [x as u32, y as u32, z as u32];
-                        break;
-                    }
-                }
-            }
-
-            SlangLayout {
-                storage_bindings,
-                params_bytes,
-                threads,
-            }
-        }
-
-        fn try_cpp_slang_layout(
-            slang_root: &std::path::Path,
-            slang_file: &std::path::Path,
-            target: &str,
-            defines: &[(String, String)],
-        ) -> Option<SlangLayout> {
-            let mut pp_out = None;
-            for cc in ["gcc", "clang", "cc"] {
-                let mut cmd = Command::new(cc);
-                cmd.arg("-E")
-                    .arg("-P")
-                    .arg("-x")
-                    .arg("c")
-                    .arg(format!("-I{}", slang_root.display()));
-                if target == "wgpu" {
-                    cmd.arg("-DPIE_WGSL=1");
-                }
-                for (k, v) in defines {
-                    cmd.arg(format!("-D{k}={v}"));
-                }
-                cmd.arg(slang_file);
-                if let Ok(out) = cmd.output()
-                    && out.status.success()
-                {
-                    pp_out = Some(String::from_utf8_lossy(&out.stdout).into_owned());
-                    break;
-                }
-            }
-            let pp = strip_c_comments(&pp_out?);
-
-            // 1. Storage bindings: `[[vk::binding(N)]] StructuredBuffer/RWStructuredBuffer ...;`
-            let mut storage_slots = BTreeSet::new();
-            let mut rem = pp.as_str();
-            while let Some(pos) = rem.find("[[vk::binding(") {
-                rem = &rem[pos + "[[vk::binding(".len()..];
-                let Some(close) = rem.find(")]]") else {
-                    break;
-                };
-                let binding_spec = &rem[..close];
-                let binding_idx = binding_spec.split(',').next().and_then(const_u32);
-                let after = &rem[close + ")]]".len()..];
-                let decl = after.split(';').next().unwrap_or("");
-                if let Some(idx) = binding_idx
-                    && !decl.contains("ConstantBuffer")
-                {
-                    storage_slots.insert(idx);
-                }
-                rem = after;
-            }
-
-            // 2. Uniform `struct Params { ... }` byte size.
-            let mut params_bytes = 0usize;
-            if let Some(ppos) = pp.find("struct Params") {
-                let after = &pp[ppos + "struct Params".len()..];
-                if let Some(ob) = after.find('{')
-                    && let Some(cb) = after[ob + 1..].find('}')
-                {
-                    let body = &after[ob + 1..ob + 1 + cb];
-                    for stmt in body.split(';') {
-                        let s = stmt.trim();
-                        if s.is_empty() {
-                            continue;
-                        }
-                        let ty = s.split_whitespace().next().unwrap_or("");
-                        let elem = match ty {
-                            "uint4" | "int4" | "float4" => 16,
-                            "uint2" | "int2" | "float2" | "uint64_t" | "int64_t" | "double" => 8,
-                            _ => 4,
-                        };
-                        let arr_mul = if let Some(lb) = s.find('[')
-                            && let Some(rb) = s[lb + 1..].find(']')
-                        {
-                            s[lb + 1..lb + 1 + rb].trim().parse::<usize>().unwrap_or(1)
-                        } else {
-                            1
-                        };
-                        params_bytes += elem * arr_mul;
-                    }
-                }
-            }
-
-            // 3. `[numthreads(X, Y, Z)]`, each a constant expression once
-            // preprocessed (`PIE_STRIPS * PIE_LANES` reads `(4 * 32)`).
-            let mut threads = [256u32, 1, 1];
-            if let Some(npos) = pp.find("[numthreads(")
-                && let Some(body) = extract_paren_body(&pp, npos + "[numthreads".len())
-            {
-                let dims: Vec<u32> = body.split(',').filter_map(const_u32).collect();
-                assert!(
-                    dims.len() == 3,
-                    "{}: `[numthreads({body})]` is not three constant expressions",
-                    slang_file.display()
-                );
-                threads = [dims[0], dims[1], dims[2]];
-            }
-
-            Some(SlangLayout {
-                storage_bindings: storage_slots.len(),
-                params_bytes,
-                threads,
-            })
-        }
-
-        pub fn verify_slang_pass_abi(
-            target: &str,
-            symbol: &str,
-            full_rel: &str,
-            pass: &LaunchPass,
-        ) {
-            let kernels_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
-            let slang_root = kernels_root.join(target);
-            let slang_file = kernels_root.join(full_rel);
-            let slang_src = std::fs::read_to_string(&slang_file).unwrap_or_else(|e| {
-                panic!(
-                    "[{target}] `{symbol}` cannot read {}: {e}",
-                    slang_file.display()
-                )
-            });
-            let defines = slang_defines_for_entry(&slang_src, &pass.entry, target, pass.tier)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "[{target}] `{symbol}` entry `{}` (tier={}) has no matching `// pie:instantiate` in `{full_rel}`",
-                        pass.entry, pass.tier
-                    )
-                });
-
-            let layout = try_slangc_reflection(&slang_root, &slang_file, target, &defines)
-                .or_else(|| try_cpp_slang_layout(&slang_root, &slang_file, target, &defines))
-                .expect("either `slangc` or a C preprocessor (`gcc`/`clang`/`cc`) must be available for Slang ABI reflection");
-
-            let (pass_storage, pass_scalar_bytes) = pass_gpu_abi(pass);
-            assert_eq!(
-                pass_storage, layout.storage_bindings,
-                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest binds {pass_storage} storage buffers, shader declares {}",
-                pass.entry, layout.storage_bindings
-            );
-            assert_eq!(
-                pass_scalar_bytes, layout.params_bytes,
-                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest packs {pass_scalar_bytes} B scalars, shader Params uniform is {} B",
-                pass.entry, layout.params_bytes
-            );
-            assert_eq!(
-                pass.block, layout.threads,
-                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest block {:?} != shader [numthreads({:?})]",
-                pass.entry, pass.block, layout.threads
-            );
-        }
-
-        pub fn extra_gpu_snapshots(symbol: &str, base: &CallSnapshot) -> Vec<CallSnapshot> {
-            let mut out = Vec::new();
-            match symbol {
-                "fused.rmsnorm" => {
-                    let mut unscaled = base.clone();
-                    unscaled.dtypes.remove("weight");
-                    unscaled.cols.remove("weight");
-                    out.push(unscaled);
-
-                    let mut grouped = base.clone();
-                    grouped
-                        .attrs
-                        .insert("axis".into(), BoundAttr::Str("grouped".into()));
-                    grouped.attrs.insert("group_dim".into(), BoundAttr::U32(64));
-                    out.push(grouped);
-                }
-                "fused.layernorm" => {
-                    let mut unscaled = base.clone();
-                    unscaled.dtypes.remove("weight");
-                    unscaled.cols.remove("weight");
-                    unscaled.dtypes.remove("bias");
-                    unscaled.cols.remove("bias");
-                    out.push(unscaled);
-                }
-                "fused.clamp" => {
-                    let mut learned = base.clone();
-                    learned.attrs.remove("lo");
-                    learned.attrs.remove("hi");
-                    learned.dtypes.insert("lo".into(), poem_ir::Dtype::Bf16);
-                    learned.dtypes.insert("hi".into(), poem_ir::Dtype::Bf16);
-                    out.push(learned);
-                }
-                "fused.glu" => {
-                    let mut situ = base.clone();
-                    situ.attrs
-                        .insert("act".into(), BoundAttr::Str("situ".into()));
-                    situ.attrs.insert("param".into(), BoundAttr::F32(2.0));
-                    situ.attrs.insert("up_cap".into(), BoundAttr::F32(10.0));
-                    out.push(situ);
-
-                    let mut geglu = base.clone();
-                    geglu.dtypes.remove("packed");
-                    geglu.cols.remove("packed");
-                    geglu
-                        .attrs
-                        .insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
-                    out.push(geglu);
-                }
-                "fused.residual_add" => {
-                    let mut gated = base.clone();
-                    gated.attrs.insert("gated".into(), BoundAttr::Bool(true));
-                    gated.dtypes.insert("g".into(), poem_ir::Dtype::Bf16);
-                    gated.cols.insert("g".into(), 128);
-                    out.push(gated);
-                }
-                _ => {}
-            }
-            out
-        }
-    }
-
-    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-    #[test]
-    fn parse_slangc_reflection_json_handles_duplicate_resource_kinds() {
-        // Slang 2026.17 emits `"kind": "resource"` twice per StructuredBuffer
-        // (once in parameter `"type"` and again in `"typeLayout"`/`"entryPoints"`),
-        // and emits nested field `"binding": {"kind": "uniform", "offset": 0, "size": 4}`
-        // BEFORE the outer `elementVarLayout.binding.size: 16` inside `constantBuffer`.
-        // Verify our checked-in slangc JSON fixture reports 4 storage bindings,
-        // 16-byte Params (NOT the first nested field's 4), and [256, 1, 1] threads.
-        let slang_2026_fixture = include_str!("../tests/fixtures/slangc_mla_reflection.json");
-        let layout = abi_check::parse_slangc_reflection_json(slang_2026_fixture);
-        assert_eq!(layout.storage_bindings, 4);
-        assert_eq!(layout.params_bytes, 16);
-        assert_eq!(layout.threads, [256, 1, 1]);
-
-        // Also verify fallback when `elementVarLayout` omits top-level `size`
-        // and only struct `fields` carry `offset` + `size`, AND when size sits
-        // on `elementVarLayout.type.binding.size`.
-        let fields_only_json = r#"{
-  "parameters": [
-    {"name": "buf0", "type": {"kind": "resource"}},
-    {"name": "params", "type": {
-      "kind": "constantBuffer",
-      "elementType": {
-        "kind": "struct",
-        "fields": [
-          {"name": "a", "binding": {"kind": "uniform", "offset": 0, "size": 4}},
-          {"name": "b", "binding": {"kind": "uniform", "offset": 4, "size": 4}},
-          {"name": "c", "binding": {"kind": "uniform", "offset": 8, "size": 4}},
-          {"name": "d", "binding": {"kind": "uniform", "offset": 12, "size": 4}}
-        ]
-      }
-    }}
-  ],
-  "entryPoints": [{"name": "ep", "threadGroupSize": [128, 1, 1]}]
-}"#;
-        let layout2 = abi_check::parse_slangc_reflection_json(fields_only_json);
-        assert_eq!(layout2.storage_bindings, 1);
-        assert_eq!(layout2.params_bytes, 16);
-        assert_eq!(layout2.threads, [128, 1, 1]);
-
-        let type_binding_json = r#"{
-  "parameters": [
-    {"name": "params", "binding": {"kind": "pushConstantBuffer", "index": 0}, "type": {
-      "kind": "constantBuffer",
-      "elementVarLayout": {
-        "type": {
-          "kind": "struct",
-          "binding": {"kind": "uniform", "size": 16}
-        }
-      }
-    }}
-  ],
-  "entryPoints": [{"name": "main", "threadGroupSize": [256, 1, 1]}]
-}"#;
-        let layout3 = abi_check::parse_slangc_reflection_json(type_binding_json);
-        assert_eq!(layout3.storage_bindings, 0);
-        assert_eq!(layout3.params_bytes, 16);
-        assert_eq!(layout3.threads, [256, 1, 1]);
-
-        // WGSL/std140 uniform buffer rounds a 6x4 = 24 B Params struct up to
-        // 32 B in `elementVarLayout.binding.size`. Reflection must return the
-        // unpadded field extent (24 B), not the 16-byte-rounded uniform size.
-        let wgsl_padded_uniform_json = r#"{
-  "parameters": [
-    {"name": "x", "type": {"kind": "resource"}},
-    {"name": "w", "type": {"kind": "resource"}},
-    {"name": "y", "type": {"kind": "resource"}},
-    {"name": "params", "type": {
-      "kind": "constantBuffer",
-      "elementVarLayout": {
-        "binding": {"kind": "uniform", "offset": 0, "size": 32},
-        "type": {
-          "kind": "struct",
-          "fields": [
-            {"name": "eps", "binding": {"kind": "uniform", "offset": 0, "size": 4}},
-            {"name": "axis_size", "binding": {"kind": "uniform", "offset": 4, "size": 4}},
-            {"name": "w_stride", "binding": {"kind": "uniform", "offset": 8, "size": 4}},
-            {"name": "plus_one", "binding": {"kind": "uniform", "offset": 12, "size": 4}},
-            {"name": "gain", "binding": {"kind": "uniform", "offset": 16, "size": 4}},
-            {"name": "first", "binding": {"kind": "uniform", "offset": 20, "size": 4}}
-          ]
-        }
-      }
-    }}
-  ],
-  "entryPoints": [{"name": "main", "threadGroupSize": [256, 1, 1]}]
-}"#;
-        let layout4 = abi_check::parse_slangc_reflection_json(wgsl_padded_uniform_json);
-        assert_eq!(layout4.storage_bindings, 3);
-        assert_eq!(layout4.params_bytes, 24);
-        assert_eq!(layout4.threads, [256, 1, 1]);
     }
 
     /// Its manifest names the file by a variable and from the kernels' root;
@@ -4001,24 +3002,6 @@ kernel(
                     max_smem_optin: 16384,
                     ipc_p2p: false,
                     max_storage_buffers: 8,
-                    launch_ns: None,
-                    cached_gbps: None,
-                    rows_vec: false,
-                    ..Default::default()
-                },
-            ),
-            (
-                "cerebras",
-                Platform::Cuda,
-                poem::star::pattern::DevSnapshot {
-                    target: "cerebras".into(),
-                    sm_major: 3,
-                    sm_minor: 0,
-                    sm_count: 900_000,
-                    max_smem: 49152,
-                    max_smem_optin: 49152,
-                    ipc_p2p: false,
-                    max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
                     rows_vec: false,

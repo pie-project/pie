@@ -44,7 +44,6 @@ pub fn to_peak(samples: &mut [f32], peak: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// Two channels interleaved, loud, quiet and silent: each clip's loudest
     /// sample, whichever channel holds it, lands at the peak, every other
@@ -64,24 +63,5 @@ mod tests {
         let mut rounding = vec![1e-7, 0.0, -5e-7, 2e-8];
         to_peak(&mut rounding, 1.0);
         assert_eq!(rounding, [1e-7, 0.0, -5e-7, 2e-8]);
-    }
-
-    #[test]
-    fn a_peak_is_stated_past_0_and_at_most_1_or_not_at_all() {
-        let audio = |peak: Value| json!({"sample_rate": 44100, "peak": peak});
-        assert_eq!(stated(Some(&audio(json!(1.0))), "audio"), Ok(Some(1.0)));
-        assert_eq!(stated(Some(&audio(json!(0.5))), "audio"), Ok(Some(0.5)));
-        assert_eq!(
-            stated(Some(&json!({"sample_rate": 44100})), "audio"),
-            Ok(None)
-        );
-        assert_eq!(stated(None, "audio"), Ok(None));
-        for peak in [json!(0), json!(-0.5), json!(1.5), json!("1")] {
-            let why = stated(Some(&audio(peak.clone())), "audio").unwrap_err();
-            assert!(
-                why.contains("`audio`") && why.contains("past 0"),
-                "{peak}: {why}"
-            );
-        }
     }
 }

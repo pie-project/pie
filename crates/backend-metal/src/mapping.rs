@@ -132,11 +132,6 @@ impl Mapping {
     }
 
     #[must_use]
-    pub fn backing(&self) -> Option<u64> {
-        self.file.metadata().ok().map(|it| it.len())
-    }
-
-    #[must_use]
     pub fn links(&self) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         self.file.metadata().ok().map(|it| it.nlink())

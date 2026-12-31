@@ -76,54 +76,6 @@ __global__ void mla_split_q_b_vec8(
         by_rows(q_pe, 1ull * heads * rope), runs, heads, nope, rope);
 }
 
-template <class T, int BLOCK_DIM>
-__device__ __forceinline__ void mla_latents_rows(
-    Live live, const T* __restrict__ kv_a, const T* __restrict__ norm_weight, T* __restrict__ kv_c,
-    T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps) {
-    // A programmatic dependent (`kernel.pdl`) touches nothing until its
-    // producer is done; its own dependents may launch from here.
-    pdl_wait();
-    pdl_launch();
-    const int n = blockIdx.x;
-
-    if (live.past(n)) return;
-
-    const int tid = threadIdx.x;
-    const T* row = kv_a + static_cast<long long>(n) * src_row_stride;
-
-    for (int d = tid; d < rope; d += BLOCK_DIM) {
-        k_pe[static_cast<long long>(n) * rope + d] = row[kv_lora + d];
-    }
-
-    float local = 0.f;
-    for (int d = tid; d < kv_lora; d += BLOCK_DIM) {
-        const float v = Elem<T>::to_f32(row[d]);
-        local += v * v;
-    }
-    __shared__ float buf[BLOCK_DIM];
-    buf[tid] = local;
-    __syncthreads();
-    for (int off = BLOCK_DIM / 2; off > 0; off >>= 1) {
-        if (tid < off) buf[tid] += buf[tid + off];
-        __syncthreads();
-    }
-    const float inv_rms = rsqrtf(buf[0] / static_cast<float>(kv_lora) + eps);
-    for (int d = tid; d < kv_lora; d += BLOCK_DIM) {
-        const float v = Elem<T>::to_f32(row[d]);
-        const float w = Elem<T>::to_f32(norm_weight[d]);
-        kv_c[static_cast<long long>(n) * kv_lora + d] = Elem<T>::from_f32(v * inv_rms * w);
-    }
-}
-
-template <class T, int BLOCK_DIM = 256>
-__global__ void mla_latents(
-        const T* __restrict__ kv_a, const T* __restrict__ norm_weight, T* __restrict__ kv_c,
-        T* __restrict__ k_pe, int kv_lora, int rope, int src_row_stride, float eps, FireWindow win) {
-    windowed<&mla_latents_rows<T, BLOCK_DIM>>(
-        win, by_rows(kv_a, src_row_stride), norm_weight, by_rows(kv_c, kv_lora),
-        by_rows(k_pe, rope), kv_lora, rope, src_row_stride, eps);
-}
-
 __device__ __forceinline__ int mla_find_request(const u32* qo_indptr,
                                                 int R,
                                                 int token_idx) {

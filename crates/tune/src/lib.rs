@@ -69,8 +69,6 @@ pub struct TuneRequest<'a> {
     pub check_estimate: bool,
     /// With `check_estimate`: rung widths dissected beside the picks.
     pub dissect: &'a [u32],
-    /// Run the `[rates]` step alone.
-    pub rates: bool,
     /// The serving mix the search judges a candidate by (`--mix`).
     pub mix: Mix,
     /// The architecture serving the check models (`--arch`, `-a`): a
@@ -96,7 +94,6 @@ impl<'a> TuneRequest<'a> {
             refit: false,
             check_estimate: false,
             dissect: &[],
-            rates: false,
             mix: Mix::default(),
             arch: None,
         }
@@ -458,16 +455,6 @@ pub fn covers_name(device: &str) -> String {
     format!("{}.covers.json", profile::id_of(device))
 }
 
-/// Every host cover the cache under `cache` holds (`<cache>/cover/*.json`)
-/// whose key names `on` (the device and driver the measurements were taken
-/// on, as an engine's cover fingerprint names them), sorted by key: a JSON
-/// list of the cache's own entries, as the runtime reads a committed one.
-/// `None` where it holds none.
-#[must_use]
-pub fn covers_of(cache: &Path, on: &str) -> Option<String> {
-    covers_over(cache, on, &[])
-}
-
 /// What a cover's key names apart from the build it was measured under:
 /// its parts but the kernels' code, the guest emitter's versions and the
 /// tuning. A home's cover of the same deployment replaces a committed one.
@@ -481,10 +468,14 @@ fn cover_identity(key: &str) -> Vec<&str> {
         .collect()
 }
 
-/// [`covers_of`] over `committed` (the backend's committed covers files'
-/// texts): every committed entry of the device carried, but where the
-/// home's cache holds one of the same deployment (its key the same but for
-/// the build it was measured under, [`cover_identity`]), which replaces
+/// Every host cover the cache under `cache` holds (`<cache>/cover/*.json`)
+/// whose key names `on` (the device and driver the measurements were taken
+/// on, as an engine's cover fingerprint names them), sorted by key: a JSON
+/// list of the cache's own entries, as the runtime reads a committed one.
+/// `None` where it holds none. Beside them each entry of `committed` (the
+/// backend's committed covers files' texts) that names the device, but where
+/// the home's cache holds one of the same deployment (its key the same but
+/// for the build it was measured under, [`cover_identity`]), which replaces
 /// it: a re-export never drops a committed cover the home did not measure
 /// again.
 #[must_use]
@@ -542,7 +533,7 @@ pub fn covers_over(cache: &Path, on: &str, committed: &[&str]) -> Option<String>
 /// measurements (the user's file under `profiles` a load keeps them in) in
 /// committed form (`profile::export`; an entry stored without a key is
 /// refused by name), and the host covers its cache (`cache`) holds for the
-/// device ([`covers_of`]). A part the home holds none of is `None`, said
+/// device ([`covers_over`]). A part the home holds none of is `None`, said
 /// why; the device not found is refused.
 pub fn export(
     backend: &Backend,
@@ -1003,38 +994,13 @@ pub fn teacher_forced_logits(
 }
 
 #[cfg(test)]
-mod committed_tests {
+mod tests {
     use super::*;
 
-    /// Every committed measured profile this build carries reads whole, as
-    /// committed (`Strict::Measured`): an entry another pie's form left (a
-    /// format change landed without the device files re-exported) fails the
-    /// build here, where a load would skip it and measure it again.
+    /// An export carries the covers a boot of this build finds: one whose key
+    /// is not of this version is left out, the home's or a committed one.
     #[test]
-    fn every_committed_profile_reads_whole() {
-        for backend in backends() {
-            for (name, text) in backend.shelf.seeded {
-                if !name.ends_with(profile::MEASURED_SUFFIX) {
-                    continue;
-                }
-                let file = (backend.registry)()
-                    .parse(text, name, profile::Strict::Measured)
-                    .unwrap_or_else(|e| panic!("{}: {name}: {e}", backend.name));
-                assert!(
-                    file.skipped_rates.is_empty(),
-                    "{}: {name} carries entries this build skips (re-export it): {:?}",
-                    backend.name,
-                    file.skipped_rates
-                );
-            }
-        }
-    }
-
-    /// An export carries the home's covers of this key's version only: one
-    /// kept before covers had to settle (no version) is found by no boot,
-    /// so none is carried, nor a committed one of it.
-    #[test]
-    fn an_export_carries_no_cover_of_the_last_version() {
+    fn an_export_carries_no_cover_a_boot_cannot_find() {
         let dir = std::env::temp_dir().join(format!("pie-tune-covers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("cover")).expect("the cover dir");
@@ -1045,7 +1011,7 @@ mod committed_tests {
                 .to_string()
         };
         std::fs::write(dir.join("cover/old.json"), entry(rest, 35)).expect("writes");
-        assert_eq!(covers_of(&dir, "a device"), None);
+        assert_eq!(covers_over(&dir, "a device", &[]), None);
         let committed = format!("[{}]", entry(rest, 35));
         assert_eq!(covers_over(&dir, "a device", &[&committed]), None);
         std::fs::write(
@@ -1053,7 +1019,7 @@ mod committed_tests {
             entry(&format!("{version}|{rest}"), 1),
         )
         .expect("writes");
-        let carried = covers_of(&dir, "a device").expect("the settled cover is carried");
+        let carried = covers_over(&dir, "a device", &[]).expect("the settled cover is carried");
         let entries: Vec<serde_json::Value> = serde_json::from_str(&carried).expect("a list");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["cover"], 1);

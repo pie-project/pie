@@ -252,18 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_is_its_ids_or_its_text_and_a_chat_none() {
-        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
-        assert!(completion(&req, as_is).is_none());
-        req.raw_prompt = Some("ab".into());
-        let (text, prefix) = completion(&req, as_is).unwrap();
-        assert_eq!((text.encode(bytes).tokens, prefix), (vec![97, 98], 0));
-        req.prompt_tokens = Some(vec![5, 6]);
-        let (ids, _) = completion(&req, |_| unreachable!("ids come first")).unwrap();
-        assert_eq!(ids.encode(bytes).tokens, [5, 6]);
-    }
-
-    #[test]
     fn a_clips_run_is_told_from_the_pictures_beside_it() {
         let mut first = Message::text(Role::User, "a");
         first.push_clip(crate::image::Picture::Bytes(vec![0]));

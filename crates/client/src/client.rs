@@ -813,42 +813,8 @@ impl Client {
         if !ok {
             return Err(Error::request("List processes", result));
         }
-        if let Ok(infos) = serde_json::from_str::<Vec<crate::message::ProcessInfo>>(&result) {
-            return Ok(infos);
-        }
-        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&result) {
-            return Ok(ids
-                .into_iter()
-                .map(|id| crate::message::ProcessInfo {
-                    id,
-                    tenant: String::new(),
-                    username: String::new(),
-                    program: String::new(),
-                    input: String::new(),
-                    elapsed_secs: 0,
-                })
-                .collect());
-        }
-        let ids: Vec<crate::message::ProcessInfo> = result
-            .split(',')
-            .map(|s| {
-                s.trim()
-                    .trim_matches('"')
-                    .trim_matches('[')
-                    .trim_matches(']')
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .map(|id| crate::message::ProcessInfo {
-                id,
-                tenant: String::new(),
-                username: String::new(),
-                program: String::new(),
-                input: String::new(),
-                elapsed_secs: 0,
-            })
-            .collect();
-        Ok(ids)
+        serde_json::from_str(&result)
+            .map_err(|error| Error::request("List processes", format!("{error}: {result}")))
     }
 
     pub async fn list_processes(&self) -> Result<Vec<String>> {

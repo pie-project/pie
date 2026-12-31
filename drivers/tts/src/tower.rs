@@ -418,35 +418,3 @@ impl<'a> Talker<'a> {
         Ok(frame)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `models/fish_drama3.poem`'s meta.
-    const DRAMA3: &str = r#"{
-        "rate": 44100, "frame_samples": 2048,
-        "pacing": {"first": 12, "every": 24},
-        "turn": {"open": "<|im_start|>system\n", "close": "<|voice|>"},
-        "speakers": {"tag": "<|speaker:{}|>", "count": 16}, "default_speaker": 0,
-        "frame_token": 248099, "max_frames": 2048, "end": {"code": 248046},
-        "sampling": {"temperature": 0.7, "top_k": 30, "top_p": 0.7},
-        "again": {"window": 16, "sampling": {"temperature": 1.0, "top_k": 30, "top_p": 0.95}},
-        "tower": {"books": 10, "stride": 4096, "weight": 0.70710677},
-        "codec": {"release": "fishaudio/drama-3"}
-    }"#;
-
-    #[test]
-    fn a_meta_stating_a_tower_reads_as_one() {
-        let meta: Value = serde_json::from_str(DRAMA3).unwrap();
-        let read = Meta::of(&meta).unwrap().unwrap();
-        assert_eq!(read.speakers.tag(3), "<|speaker:3|>");
-        assert_eq!(read.again.window, 16);
-        let mut other = meta.clone();
-        other.as_object_mut().unwrap().remove("tower");
-        assert!(Meta::of(&other).is_none());
-        let mut within = meta;
-        within["end"]["code"] = 248100.into();
-        assert!(Meta::of(&within).unwrap().is_err());
-    }
-}

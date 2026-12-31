@@ -1051,12 +1051,11 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
 }
 
 /// What the import of `contract` reads of the source: its planes'
-/// expressions', its banks' too, the block factors a cast of a release's
+/// expressions', the block factors a cast of a release's
 /// FP8 plane is scaled by, which only the contract's `factors` name, and
 /// the tensors it `consulted` the values of to decide how it reads others.
 fn read_of<'a>(contract: &'a ModelContract, consulted: &'a BTreeSet<String>) -> BTreeSet<&'a str> {
     (contract.tensors.iter())
-        .chain(contract.groups.iter().flat_map(|group| &group.tensors))
         .flat_map(|tensor| tensor.expr.sources())
         .chain(contract.factors.values().map(String::as_str))
         .chain(consulted.iter().map(String::as_str))
@@ -1403,7 +1402,6 @@ fn split_contract<'a>(
         decode: ModelContract {
             alignment: contract.alignment,
             tensors: decode,
-            groups: contract.groups.clone(),
             factors: contract.factors.clone(),
         },
     })
@@ -2538,14 +2536,12 @@ fn yields<'a>(
         | Expr::Gather { src, .. }
         | Expr::Shard { src, .. }
         | Expr::Experts { src, .. }
-        | Expr::Select { src, .. }
         | Expr::Scale { src, .. }
         | Expr::Unary { src, .. }
         | Expr::Bias { src, .. } => yields(src, checkpoint, contract),
         Expr::Concat { parts, .. } => parts
             .first()
             .and_then(|leg| yields(leg, checkpoint, contract)),
-        Expr::SrcIndexed(_) => None,
     }
 }
 
@@ -3146,7 +3142,6 @@ mod tests {
                 vec![8, 8],
                 bf16,
             )],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         contract.factors.insert(
@@ -3177,7 +3172,6 @@ mod tests {
                 shapeless,
                 lost,
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let mut landing = LoadPlan::empty(decode_target());
@@ -3309,7 +3303,6 @@ mod tests {
                     bf16.clone(),
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         assert_eq!(Widened::over(&contract, &[], &metadata), []);
@@ -3448,7 +3441,6 @@ mod tests {
             schedule: vec![InstrId(0), InstrId(1), InstrId(2)],
             memory: checkpoint::plan::MemoryPlan::default(),
             attachments: Vec::new(),
-            groups: Vec::new(),
             float8: Vec::new(),
         };
 

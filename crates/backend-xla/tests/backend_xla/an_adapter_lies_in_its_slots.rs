@@ -7,10 +7,8 @@
 use backend_xla::store::layout::ADAPTER;
 use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
-use engine::chunk::SlotCopy;
 use engine::fire::{Attachment, FrameSubmission, Lane, Step};
 use engine::program::{InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
-use engine::transfer::MemoryDomain;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::Stage;
@@ -314,31 +312,20 @@ fn an_adapter_lies_in_its_slots() {
         )
         .expect("B resolves"),
     );
-    let device = rig.model.loaded.caps.device.domain;
-    let host: Vec<u32> = (0..want.len() as u32).collect();
-    engine::Tiers::copy(
-        &mut rig.model.engine,
-        &SlotCopy {
-            shape: ADAPTER,
-            src: device,
-            dst: MemoryDomain::HostPinned,
-            slots: one_slots
-                .iter()
-                .copied()
-                .zip(host.iter().copied())
-                .collect(),
-            runs: Vec::new(),
-        },
-    )
-    .expect("the slots park");
-    let back = engine::Tiers::read(&mut rig.model.engine, &[(ADAPTER, host)])
-        .expect("the host slots read");
-    let slot = back.len() / want.len();
-    for (at, (bank, bytes)) in want.iter().enumerate() {
+    let shell = rig.model.engine.shell_mut().expect("loaded");
+    let slot_bytes = shell.pools().adapter_slot() as i64;
+    let rows: Vec<u32> = (one_slots.iter())
+        .map(|&slot| shell.pools().adapter_row(slot).expect("a slot of the pool"))
+        .collect();
+    let pool = shell.device_and_pool().1.as_ref().expect("no fire is left");
+    for (row, (bank, bytes)) in rows.iter().zip(&want) {
+        let held = pool
+            .read_raw(i64::from(*row) * 512, slot_bytes)
+            .expect("the slot reads");
         assert_eq!(
-            &back[at * slot..at * slot + bytes.len()],
+            &held[..bytes.len()],
             &bytes[..],
-            "slot {at} holds bank `{bank}`'s plane"
+            "the slot at pool row {row} holds bank `{bank}`'s plane"
         );
     }
 

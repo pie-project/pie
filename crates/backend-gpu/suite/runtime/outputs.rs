@@ -270,28 +270,6 @@ pub(super) fn loaded_with(
 
 const LANES: u32 = 4;
 
-/// What `engine`'s load left to measure behind serving (the dense settle's
-/// ranges, a stale rate), run to its end as the runtime's idle lane runs
-/// it: one slice a call, no other lane submitting, on a served step no point
-/// outlasts (else a range whose point runs longer ends the settle, undecided).
-/// The slices it ran.
-pub(super) fn measure_behind(engine: &mut impl ::engine::Engine) -> usize {
-    let mut slices = 0;
-    let behind = ::engine::BehindServing {
-        others: &|| 0,
-        arrived: &|| false,
-        seats: None,
-        step: Some(std::time::Duration::from_secs(60)),
-    };
-    while engine
-        .measure_behind(&behind)
-        .expect("measuring behind serving")
-    {
-        slices += 1;
-    }
-    slices
-}
-
 /// [`loaded`] for `lanes` lanes on `boot`.
 pub(super) fn loaded_boot(
     tag: &str,
@@ -437,6 +415,15 @@ impl Bound {
     /// (`ids` and `stack` the host reads, `t` it writes) from id `first`,
     /// and publishes `t`.
     pub(super) fn bind(&mut self, first: u64) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
+        self.bind_at(first, None)
+    }
+
+    /// [`Self::bind`], its state at `scratch` where one is given.
+    pub(super) fn bind_at(
+        &mut self,
+        first: u64,
+        scratch: Option<::engine::ScratchPlace>,
+    ) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
         let engine = &mut self.loaded.engine;
         let channels: Vec<ChannelId> = [
             (vec![1, 1], EtaDtype::I32, HostRole::Reader),
@@ -459,7 +446,10 @@ impl Bound {
             extents: EXTENTS,
             ..InstanceBinding::default()
         };
-        let binding = self.slots.binding(engine, binding, &channels);
+        let mut binding = self.slots.binding(engine, binding, &channels);
+        if let Some(scratch) = scratch {
+            binding.scratch = scratch;
+        }
         let instance = engine::Programs::bind(engine, &binding)
             .expect("the instance binds")
             .id;

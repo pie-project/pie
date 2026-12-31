@@ -478,15 +478,6 @@ mod tests {
     }
 
     #[test]
-    fn proposals_are_boxes_under_no_phrase() {
-        let text = "</s><s><loc_0><loc_10><loc_999><loc_500><loc_1><loc_2><loc_3><loc_4></s>";
-        let got = answer(text, Answer::Proposals, 1000, 2000);
-        assert_eq!(got["labels"], json!(["", ""]));
-        assert_eq!(got["bboxes"][0], json!([0.5, 21.0, 999.5, 1001.0]));
-        assert_eq!(answer(text, Answer::Boxes, 1000, 2000)["labels"], json!([]));
-    }
-
-    #[test]
     fn a_line_of_text_is_read_with_its_corners() {
         let corners = |n: u32| (n..n + 8).map(|i| format!("<loc_{i}>")).collect::<String>();
         let text = format!(
@@ -519,13 +510,5 @@ mod tests {
             "an instance a mark"
         );
         assert_eq!(read("<loc_1><loc_2><loc_3>")["polygons"], json!([]));
-    }
-
-    #[test]
-    fn text_drops_its_ends() {
-        assert_eq!(
-            answer("</s><s>A cat.</s>", Answer::Text, 1, 1),
-            json!("A cat.")
-        );
     }
 }

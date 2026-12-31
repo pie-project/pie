@@ -8,13 +8,6 @@
 /// runtime states.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
-    /// The weight cache states no weight shape: every table and bank is
-    /// read whole, as before the cache (a diagnostic, for comparing).
-    whole_weights: bool,
-    /// The weights the cache would stream are kept apart as for it, and no
-    /// cache shape takes them: each is read whole, in place, out of its own
-    /// window (a diagnostic: the fallback a refused shape takes).
-    unclaimed: bool,
     /// No cache shape takes the token-id tables: each is read whole, in
     /// place, out of its own window, as an unclaimed weight is. A held load
     /// whose pool seating them would take past one buffer, where its kv
@@ -41,11 +34,6 @@ pub struct Plan {
     /// Whether programs bring adapters of their own, whose planes lie in
     /// the pool's `Adapter` slots (`engine::Adapters::brought`).
     brought: bool,
-    /// Tests only (`test-limits`): the bytes a window a weight is read in
-    /// place through spans at most, below what the device binds in one
-    /// buffer, so a miniature's weight is cut into several.
-    #[cfg(feature = "test-limits")]
-    window_ceiling: Option<u64>,
 }
 
 impl Plan {
@@ -84,32 +72,6 @@ impl Plan {
     #[must_use]
     pub fn brings_adapters(&self) -> bool {
         self.brought
-    }
-
-    /// This plan stating no weight shape to the runtime (see
-    /// `whole_weights`).
-    #[must_use]
-    pub fn with_whole_weights(mut self) -> Plan {
-        self.whole_weights = true;
-        self
-    }
-
-    #[must_use]
-    pub fn whole_weights(&self) -> bool {
-        self.whole_weights
-    }
-
-    /// This plan keeping the cache's weights apart with no cache shape
-    /// taking any of them (see `unclaimed`).
-    #[must_use]
-    pub fn with_unclaimed_weights(mut self) -> Plan {
-        self.unclaimed = true;
-        self
-    }
-
-    #[must_use]
-    pub fn unclaimed_weights(&self) -> bool {
-        self.unclaimed
     }
 
     /// This plan reading the token-id tables in place (see
@@ -160,24 +122,5 @@ impl Plan {
     #[must_use]
     pub fn chunk_bytes(&self) -> Option<u64> {
         self.chunk_bytes
-    }
-
-    /// This plan reading a weight in place through windows of at most
-    /// `bytes` (see `window_ceiling`).
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn with_window_ceiling(mut self, bytes: u64) -> Plan {
-        self.window_ceiling = Some(bytes);
-        self
-    }
-
-    /// The bytes a window a weight is read in place through spans at most,
-    /// where a test states fewer than the device binds.
-    #[must_use]
-    pub fn window_ceiling(&self) -> Option<u64> {
-        #[cfg(feature = "test-limits")]
-        return self.window_ceiling;
-        #[cfg(not(feature = "test-limits"))]
-        None
     }
 }

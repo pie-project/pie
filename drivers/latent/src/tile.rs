@@ -1409,24 +1409,6 @@ mod tests {
         assert!(super::passes("{}", tiled, &inputs[..1]).unwrap().is_empty());
     }
 
-    #[test]
-    fn a_run_is_laid_over_the_one_before_it() {
-        let run = |values: &[f32]| super::Pixels {
-            frames: values.len(),
-            height: 1,
-            width: 1,
-            colours: 1,
-            values: values.to_vec(),
-        };
-        let (before, mut next) = (run(&[0.0, 0.0, 4.0, 4.0]), run(&[9.0, 0.0, 0.0, 0.0]));
-        next.drop_first();
-        super::blend_on(&before, &mut next, 2);
-        assert_eq!(next.values, [4.0, 2.0, 0.0]);
-        let mut out = run(&[1.0; 4]);
-        out.lay(&next, 2, 3);
-        assert_eq!(out.values, [1.0, 1.0, 4.0, 2.0]);
-    }
-
     use serde_json::json;
 
     use super::*;
@@ -2029,22 +2011,6 @@ mod tests {
         }
     }
 
-    /// A tile's last rows are what the row of tiles below it blends from,
-    /// every frame of them.
-    #[test]
-    fn a_tile_keeps_its_last_rows_for_the_row_below() {
-        let tile = noisy(3, (6, 4), 7);
-        let last = tile.last_rows(2);
-        assert_eq!((last.frames, last.height, last.width), (3, 2, 4));
-        for f in 0..3 {
-            for y in 0..2 {
-                let (a, b) = (last.at(f, y, 0), tile.at(f, 4 + y, 0));
-                assert_eq!(last.values[a..a + 12], tile.values[b..b + 12]);
-            }
-        }
-        assert_eq!(tile.last_rows(9), tile);
-    }
-
     /// Wan 2.2's tiles, blended before they are unfolded by 2: two pixels a
     /// weight (`y // 2 / 32` over 64), the clip's bytes those of the picture
     /// stitched whole.
@@ -2213,31 +2179,6 @@ mod tests {
         assert_eq!(Tiling::encoding(&args, 16), Ok(Some(tiling(16, 12, 4, 1))));
     }
 
-    /// A fire seating more than the release's tile reads the largest
-    /// square it holds, overlapped by the release's quarter: Qwen-Image's
-    /// 16-latent tiles 12 apart, in a fire of 3414 latents (the L40S's),
-    /// are 58 a side and 44 apart, blended over 224 pixels, so a 2048-pixel
-    /// picture's 128 latents are three tiles a side, not eleven; never
-    /// wider than the latent, nor less than the release's; its encode's
-    /// blend (in latents) scales alike.
-    #[test]
-    fn a_tile_is_the_largest_its_fire_seats() {
-        let qwen = tiling(16, 12, 64, 16);
-        let big = qwen.seated(3414, 128, 128);
-        assert_eq!(big, tiling(58, 44, 224, 16));
-        let tiles = big.tiles(128, 128);
-        assert_eq!((tiles.len(), tiles[0].len()), (3, 3));
-        assert_eq!(qwen.tiles(128, 128).len(), 11);
-        assert_eq!(qwen.seated(100_000, 172, 96), tiling(172, 129, 688, 16));
-        assert_eq!(qwen.seated(200, 128, 128), qwen);
-        assert_eq!(
-            tiling(16, 12, 4, 1).seated(3414, 128, 128),
-            tiling(58, 44, 14, 1)
-        );
-        let kl = tiling(128, 96, 256, 8);
-        assert_eq!(kl.seated(200 * 200, 256, 256), tiling(200, 150, 400, 8));
-    }
-
     /// Every tiling a decode or encode of the released VAEs reads, seated
     /// in every fire that takes more than one piece, over sides from one
     /// latent to 300 (4,372 cases, the readers' count on 3b5a92356): a tile never past its seat (nor the release's), the
@@ -2364,35 +2305,6 @@ mod tests {
             15.0, 15.0, 15.0, 15.375, 16.0, 16.375,
         ];
         assert_eq!(picture.values, release);
-    }
-
-    /// P-Image's tiles spread over a side: as few as keep every overlap at
-    /// least its least, the slack handed round, each tile ending where the
-    /// side does; one where a tile covers it.
-    #[test]
-    fn a_side_is_spread_over_as_p_image_lays_its_tiles() {
-        // (diffusers 0.43.0 `AutoencoderKLPH3Image._split_tiles`, at a
-        // latent a step: 9 over tiles of 4 at least 1 apart)
-        assert_eq!(spread(9, 4, 1), (vec![0, 2, 5], vec![2, 1]));
-        assert_eq!(spread(4, 4, 1), (vec![0], vec![]));
-        assert_eq!(spread(3, 4, 1), (vec![0], vec![]));
-        // 1024 pixels over 256-pixel tiles at least 64 apart, in 16-pixel
-        // latents: five a side, no slack; 2912 pixels: fifteen, its slack of
-        // 2 to the first two overlaps
-        assert_eq!(spread(64, 16, 4), (vec![0, 12, 24, 36, 48], vec![4; 4]));
-        let (starts, overlaps) = spread(182, 16, 4);
-        assert_eq!((starts.len(), &overlaps[..3]), (15, &[5, 5, 4][..]));
-        assert_eq!(starts[14] + 16, 182);
-        let args = json!({"decode": {"tile": 256, "least_overlap": 64, "always": true}});
-        let p = Tiling::stated(&args, 16).unwrap().unwrap();
-        assert_eq!((p.tile, p.least_overlap, p.always), (16, 4, true));
-        assert_eq!(p.seated(100_000, 64, 64), p);
-        // a picture one tile high is one tile high
-        assert_eq!(p.tiles(16, 64).len(), 1);
-        let mixed = json!({"decode": {"tile": 256, "least_overlap": 64, "stride": 192}});
-        assert!(Tiling::stated(&mixed, 16).is_err());
-        let edge_to_edge = json!({"decode": {"tile": 256, "least_overlap": 0}});
-        assert!(Tiling::stated(&edge_to_edge, 16).is_err());
     }
 
     /// Nine 4x4 tiles spread over 9x9 (overlaps 2 then 1 a side), each

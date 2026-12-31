@@ -3,12 +3,11 @@
 //! routes) runs as its legs: the same logits, to the bit, as the model with
 //! the fusion off.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
-use poem::{Dtype, Platform, Request};
+use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, Trace};
 
@@ -16,58 +15,6 @@ use poem_ir::{Binding, Trace};
 /// weighted sum.
 const ROWS: [&str; 1] = ["glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16"];
 const CEILING: u32 = 256;
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A plane's bf16 values, by its name.
-fn values(name: &str, count: usize) -> Vec<u16> {
-    let norm = crate::common::is_norm_plane(name);
-    let mut seed = fnv(name);
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
-            (value.to_bits() >> 16) as u16
-        })
-        .collect()
-}
-
-fn write_checkpoint(path: &Path, trace: &Trace) {
-    let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    let mut planes: Vec<_> = trace.params.iter().collect();
-    planes.sort_by(|a, b| a.name.cmp(&b.name));
-    for param in planes {
-        let plane = values(&param.name, param.shape.iter().product::<u64>() as usize);
-        let (leaf, bytes): (ztensor::Leaf, Vec<u8>) = match param.dtype {
-            Dtype::Bf16 => (
-                ztensor::Leaf::BF16,
-                plane.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            ),
-            Dtype::F32 => (
-                ztensor::Leaf::F32,
-                plane
-                    .iter()
-                    .flat_map(|v| f32::from_bits(u32::from(*v) << 16).to_le_bytes())
-                    .collect(),
-            ),
-            other => panic!(
-                "`{}` is {other:?}, which this fixture does not write",
-                param.name
-            ),
-        };
-        writer
-            .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
-            .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
-    }
-    writer.finish().expect("the checkpoint closes");
-}
-
 /// The logits of `prompt` under `trace`, the mega-MoE's fusion on or off.
 fn logits(trace: &Trace, container: &Path, mega: bool, prompt: &[u32]) -> Vec<f32> {
     let source = ztensor::Source::open(container).expect("the fixture opens");
@@ -136,16 +83,10 @@ fn a_declined_mega_moe_answers_what_its_legs_answer() {
             })),
             "{name}: the mega-MoE cover forms"
         );
-        let dir = std::env::temp_dir().join(format!(
-            "pie-mega-{}-{}",
-            name.replace('.', "_"),
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("the scratch directory");
-        let _scratch = Scratch(dir.clone());
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         let container = dir.join("model.zt");
-        write_checkpoint(&container, &trace);
+        crate::common::write_planes(&container, &trace);
 
         let vocab = row.model.vocab.max(1);
         let prompt: Vec<u32> = (0..41).map(|t| (t * 7 + 11) % vocab.min(4096)).collect();

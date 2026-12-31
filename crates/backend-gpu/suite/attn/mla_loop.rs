@@ -9,6 +9,8 @@ use std::path::Path;
 use crate::backend::{Lane, Seated, Shell};
 use crate::model_logits::{CONTEXT, Fixture, fixture_in, folds_all, load, near, word};
 
+// (every expert taken: a choice near a tie may fall either way as a prompt is
+// cut into fires)
 const ENTRY: &str = r#"
 load("./glm5.poem", glm5 = "model")
 
@@ -31,7 +33,7 @@ def model():
         index_head_dim = 64,
         index_top_k = 32,
         index_offset = 1,
-        top_k = 2,
+        top_k = 4,
         moe_inter = 128,
         shared_inter = 128,
         loop_start = 1,

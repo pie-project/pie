@@ -18,7 +18,7 @@
 //!   outlives it into another's. A pass is
 //!   one instance's dispatches over its own heap (these backends launch no
 //!   grouped kernel across instances), bound at the bind and rebound at an
-//!   unpark or an evacuation, never per fire; no value lives there between
+//!   evacuation, never per fire; no value lives there between
 //!   fires (a kept put lies in its channel's cell).
 //! - where the program reads captured attention scores, the pair's score
 //!   room (`per_pair`, lane-indexed, sized by the lane budget) ([`crate::arena::CaptureRows`]): a key row and a page row for each
@@ -31,15 +31,10 @@
 //!   (`resident`, [`BeamLayout`]), laid first in the instance's place, its
 //!   heaps past it: the one part a later fire reads.
 //!
-//! The heaps' and score rows' contents are dead between fires, so a park
-//! copies nothing and an unpark takes fresh room, the engine told where
-//! (`Rebind::Instance`). The beam state is live: where an instance states
-//! it (`GuestState::resident`), the runtime copies its whole place wherever
-//! a park moves it and back into the fresh room it names at the unpark, so
-//! the state is cleared only at the bind.
+//! The heaps' and score rows' contents are dead between fires. The beam
+//! state is live (`GuestState::resident`), cleared only at the bind.
 //! Room that changes owner is zeroed before the guest's first fire there
-//! ([`Placed::clear`]): an instance's at its bind and, past its resident
-//! state, at its unpark ([`Placed::clear_dead`]), a pair's at each new
+//! ([`Placed::clear`]): an instance's at its bind, a pair's at each new
 //! taking of its slots ([`Takings`]); never per fire.
 //! Each side lies whole in one place: a run of adjacent `Instance` slots in
 //! one chunk where two of its size share a chunk (the runtime's rule,
@@ -92,8 +87,7 @@ pub struct GuestLayout {
     /// included.
     pub instance: u64,
     /// The bytes at the head of the instance's side a later fire reads (a
-    /// beam group's state, aligned): copied with the place at a park, never
-    /// cleared past the bind. Its heaps lie past them.
+    /// beam group's state, aligned), never cleared past the bind. Its heaps lie past them.
     pub resident: u64,
     /// The bytes the pair's side takes.
     pub pair: u64,
@@ -291,7 +285,7 @@ impl GuestLayout {
         }
         Ok(GuestState {
             // One place an instance: a beam group's state first, what a later
-            // fire reads, copied with the place at a park; the stage heaps
+            // fire reads; the stage heaps
             // past it are dead between fires (one arm: a pass runs whole
             // before the next stages anything).
             resident: self.resident,
@@ -339,14 +333,11 @@ impl Facts {
 
 /// Where a pair's state lies now: the place the runtime named and the
 /// segment buffer span it resolves to, which [`Placed::rebind`] follows
-/// after an evacuation and [`Placed::retarget`] after an unpark.
+/// after an evacuation.
 #[derive(Debug, Clone)]
 pub struct Placed<B: GpuApi> {
     place: ScratchPlace,
     bytes: u64,
-    /// Its first bytes a later fire reads ([`GuestLayout::resident`]),
-    /// moved with the place: [`Self::clear_dead`] leaves them.
-    kept: u64,
     span: Option<(B::Buffer, u64)>,
 }
 
@@ -357,7 +348,6 @@ impl<B: GpuApi> Placed<B> {
         let mut placed = Placed {
             place: place.clone(),
             bytes,
-            kept: 0,
             span: None,
         };
         placed.rebind(pools)?;
@@ -416,53 +406,19 @@ impl<B: GpuApi> Placed<B> {
         Ok(())
     }
 
-    /// This state with its first `kept` bytes live across a move
-    /// ([`GuestLayout::resident`]).
-    #[must_use]
-    pub fn keeping(mut self, kept: u64) -> Placed<B> {
-        self.kept = kept.min(self.bytes);
-        self
-    }
-
-    /// Moves the state to `place`, the room the runtime named after an
-    /// unpark: its first [`Self::keeping`] bytes copied there by the
-    /// runtime, the rest dead between fires.
-    pub fn retarget(&mut self, pools: &Pools<B>, place: &ScratchPlace) -> Result<()> {
-        let was = std::mem::replace(&mut self.place, place.clone());
-        if let Err(fault) = self.rebind(pools) {
-            self.place = was;
-            return Err(fault);
-        }
-        Ok(())
-    }
-
     /// Zeroes the state's bytes where it lies now. The room is another
     /// owner's until then: the pool hands back slots and chunks as their
     /// last owner left them, and a guest's stages may read heap bytes no
     /// launch of its own wrote. Called when the room changes owner (a bind,
-    /// an unpark's fresh room, a pair's new taking), never per fire; ordered
-    /// as the tables the bind writes are, after the work of the room's last
-    /// owner, which the runtime retired before it handed the room on.
+    /// a pair's new taking), never per fire; ordered as the tables the bind
+    /// writes are, behind every frame on the queue, so no late write of the
+    /// room's last owner lands over it.
     pub fn clear(&self) -> Result<()> {
         let Some((buffer, at)) = &self.span else {
             return Ok(());
         };
         let mut buffer = buffer.clone();
         buffer.zero_span(*at, self.bytes)
-    }
-
-    /// Zeroes its bytes past the ones a later fire reads
-    /// ([`Self::keeping`]): an unpark's room, whose head the runtime copied
-    /// in and whose rest is another owner's until then.
-    pub fn clear_dead(&self) -> Result<()> {
-        let Some((buffer, at)) = &self.span else {
-            return Ok(());
-        };
-        if self.bytes == self.kept {
-            return Ok(());
-        }
-        let mut buffer = buffer.clone();
-        buffer.zero_span(*at + self.kept, self.bytes - self.kept)
     }
 
     /// The segment buffer the state lies in and its first byte there;

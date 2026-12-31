@@ -1008,20 +1008,8 @@ fn scatter_into(
     Ok(f.put_rows(old, ids, s, crate::lower::stablehlo::hlo::Combine::Set)?)
 }
 
-/// `wide[index[i]] = tight[i]`; `wide` keeps every row not named. An index
-/// outside `wide` is dropped.
-pub fn scatter_rows(
-    f: &mut Func,
-    tight: Operand,
-    index: Operand,
-    wide: Operand,
-) -> Result<Val, Error> {
-    const OP: &str = "gather.scatter_rows";
-    move_shape(OP, wide, tight, index)?;
-    scatter_into(f, OP, tight, index, wide, false)
-}
-
-/// [`scatter_rows`] where a negative route skips its row.
+/// `y[routes[i]] = src[i]`; `y` keeps every row not named. A negative route
+/// skips its row, and one outside `y` is dropped.
 pub fn scatter_live_rows(
     f: &mut Func,
     src: Operand,

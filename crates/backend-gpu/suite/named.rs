@@ -171,24 +171,13 @@ fn hollow(path: &Path, trace: &Trace) {
     writer.finish().expect("the file closes");
 }
 
-/// Every program the repository ships, asked of the check and of the load:
-/// the load names a kernel for every op of what the check passes, and none
-/// for something of what it refuses. Before a release (`--ignored`).
-#[test]
-#[ignore = "it names every program: before a release"]
-fn every_program_the_check_passes_names_its_kernels() {
-    each_program_is_named(false);
-}
-
-/// [`every_program_the_check_passes_names_its_kernels`] at each size a
-/// program has, before a release (`--ignored`).
+/// Every program the repository ships, at each size it has, asked of the check
+/// and of the load: the load names a kernel for every op of what the check
+/// passes, and none for something of what it refuses. Before a release
+/// (`--ignored`).
 #[test]
 #[ignore = "it names every size of every program: before a release"]
 fn every_size_the_check_passes_names_its_kernels() {
-    each_program_is_named(true);
-}
-
-fn each_program_is_named(every_size: bool) {
     let dir = std::env::temp_dir().join(format!(
         "pie-{}-programs-{}",
         backend::NAME,
@@ -196,7 +185,7 @@ fn each_program_is_named(every_size: bool) {
     ));
     std::fs::create_dir_all(&dir).expect("a directory");
     let count = std::sync::atomic::AtomicUsize::new(0);
-    let apart = poem_compiler::testing::refused(backend::PLATFORM, every_size, |trace| {
+    let apart = poem_compiler::testing::refused(backend::PLATFORM, true, |trace| {
         let at = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("{at}.zt"));
         let trace = poem_exec::leaving_out(trace.clone(), |_| ());

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 use crate::common::{bf16, noise};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
@@ -11,10 +9,10 @@ use poem_ir::Dtype;
 /// each route's dot with its expert's rows, at every tile the sort takes.
 #[test]
 fn every_routed_row_answers_its_experts_dense_dots() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let plain = backend_metal::chip::tuning(
@@ -149,10 +147,10 @@ moe.tile_rows = [
 /// a time.
 #[test]
 fn a_cut_banks_routed_rows_read_each_piece_where_its_table_says() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     // 16-row tiles take 32-wide tensor-op tiles, 64-row ones up to 128-wide.
@@ -312,10 +310,10 @@ fn a_cut_banks_routed_rows_read_each_piece_where_its_table_says() {
 /// a token and over one a route.
 #[test]
 fn every_route_of_a_decode_answers_its_experts_dense_dots() {
-    let _device = crate::device_alone();
-    let Ok(device) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     // (experts, tokens, fan-out, K, N, a row a route)

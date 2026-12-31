@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The Cerebras engine: PIE's engine over a wafer program. A load plans the model's trace, builds and links the program (kernels-cerebras) and cuts the checkpoint for it, both cached, then drives it through a pure-Rust binding of the Cerebras SDK runtime (libsdkruntime, dlopened at runtime) on a CS system or the fabric simulator; guest programs run in the host interpreter."
+description = "The Cerebras engine: PIE's engine over a wafer program. A load plans the model's trace, builds and links the program and cuts the checkpoint for it, both cached, then drives it through a pure-Rust binding of the Cerebras SDK runtime (libsdkruntime, dlopened at runtime) on a CS system or the fabric simulator; guest programs run in the host interpreter."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -23,7 +23,6 @@ serde_json = "1"
 tempfile = "3"
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-poem = { package = "pie-poem", path = "../poem" }
 comm = { path = "../comm" }
 engine = { path = "../engine" }
 backend-cpu = { path = "../backend-cpu" }
@@ -38,10 +37,8 @@ tracing = "0.1"
 blake3 = "1"
 
 [dev-dependencies]
-# Tests read releases as `ztensor import` does.
-checkpoint = { path = "../checkpoint", features = ["import"] }
+poem = { package = "pie-poem", path = "../poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
-sha2 = "0.11"
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 
 [lints]

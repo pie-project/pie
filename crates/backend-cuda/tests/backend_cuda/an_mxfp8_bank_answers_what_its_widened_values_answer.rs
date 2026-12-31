@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::common::{contract_of, fnv};
 use backend_cuda::{Graphs, Knobs, Lane, Shell};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
+use poem::{Dtype, Input, Platform, Request, Weight, ops};
 use poem_compiler::Budget;
 use poem_ir::{ActQuant, RouteScore, Trace};
 
@@ -59,11 +59,7 @@ impl Moe {
     }
 }
 
-impl ForwardHybrid for Moe {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Moe {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let r_logits = ops::linear::matmul(&x, &self.router);
@@ -228,7 +224,7 @@ fn loaded(
     prompts: &[u32],
 ) -> Vec<Vec<f32>> {
     let model = Moe::new(bank, act, sizes);
-    let trace = trace_hybrid(&format!("moe-{bank:?}"), &model, Platform::Cuda);
+    let trace = crate::common::recorded(&format!("moe-{bank:?}"), |inputs| model.forward(inputs));
     let dir = tempfile::tempdir().expect("scratch dir");
     let container = dir.path().join("model.zt");
     write(&container, &trace, block);

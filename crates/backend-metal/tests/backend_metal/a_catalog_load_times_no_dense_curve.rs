@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 use crate::a_scattered_pool_serves_the_same_logits::{Load, fixture_from};
 use poem::{Dtype, Platform};
 
@@ -16,10 +14,10 @@ use poem::{Dtype, Platform};
 /// model.
 #[test]
 fn a_catalog_load_times_no_dense_curve() {
-    let _device = crate::device_alone();
-    let Ok(device) = backend_metal::device::Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let device = backend_metal::device::Context::bind().expect("the device binds");
     if device.name() != "Apple M5 Max" {
         eprintln!("skipping: the committed curves are Apple M5 Max's");
         return;

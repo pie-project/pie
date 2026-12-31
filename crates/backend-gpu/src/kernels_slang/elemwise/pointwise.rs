@@ -35,16 +35,6 @@ pub enum BinaryOp {
     Mod,
 }
 
-/// `z = x + y`.
-pub fn add(
-    ctx: &Ctx<'_>,
-    x: impl Into<Placed>,
-    y: impl Into<Placed>,
-    z: impl Into<Placed>,
-) -> Result<(), Error> {
-    binary(ctx, BinaryOp::Add, x, y, z)
-}
-
 /// `z = x op y`, the planes the same shape and element.
 pub fn binary(
     ctx: &Ctx<'_>,
@@ -157,6 +147,44 @@ pub fn mul_scalar(ctx: &Ctx<'_>, s: f32, x: impl Into<Placed>) -> Result<(), Err
     )
 }
 
+/// `y = x * s`, or where `silu` `y = silu(x * s)`, `s` as stated.
+pub fn stated(
+    ctx: &Ctx<'_>,
+    s: f32,
+    silu: bool,
+    x: impl Into<Placed>,
+    y: impl Into<Placed>,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    let (x, y): (Placed, Placed) = (x.into(), y.into());
+    if x.dtype != y.dtype {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, y.dtype)));
+    }
+    let entry = if silu {
+        dtype_dispatch!(OP, x.dtype, {
+            Bf16 => "elemwise_pointwise_silu_scaled_stated_bf16",
+            F32 => "elemwise_pointwise_silu_scaled_stated_f32",
+        })
+    } else {
+        dtype_dispatch!(OP, x.dtype, {
+            Bf16 => "elemwise_pointwise_mul_scalar_stated_bf16",
+            F32 => "elemwise_pointwise_mul_scalar_stated_f32",
+        })
+    };
+    let (n, grid) = flat(OP, y.of)?;
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            s.arg(),
+            n.arg(),
+            x.at.arg(),
+            y.at.arg(),
+        ],
+    )
+}
+
 /// `x *= s[0]`.
 pub fn scale(ctx: &Ctx<'_>, s: impl Into<Placed>, x: impl Into<Placed>) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
@@ -169,26 +197,18 @@ pub fn scale(ctx: &Ctx<'_>, s: impl Into<Placed>, x: impl Into<Placed>) -> Resul
     )
 }
 
-/// `x = silu(x * s)`.
-pub fn silu_scaled(ctx: &Ctx<'_>, s: f32, x: impl Into<Placed>) -> Result<(), Error> {
-    silu_at(ctx, "elemwise.unary", s, x)
-}
-
 /// `x = silu(x)`.
 pub fn silu(ctx: &Ctx<'_>, x: impl Into<Placed>) -> Result<(), Error> {
-    silu_at(ctx, "elemwise.unary", 1.0, x)
-}
-
-fn silu_at(ctx: &Ctx<'_>, op: &'static str, s: f32, x: impl Into<Placed>) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
     let x: Placed = x.into();
-    let entry = dtype_dispatch!(op, x.dtype, {
+    let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "elemwise_pointwise_silu_scaled_bf16",
         F32 => "elemwise_pointwise_silu_scaled_f32",
     });
-    let (n, grid) = flat(op, x.of)?;
+    let (n, grid) = flat(OP, x.of)?;
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(grid),
-        &[x.arg_mut(), s.arg(), n.arg(), x.at.arg()],
+        &[x.arg_mut(), 1.0f32.arg(), n.arg(), x.at.arg()],
     )
 }
 

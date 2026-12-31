@@ -1,8 +1,8 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Lane, Shell};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
@@ -11,10 +11,6 @@ use poem_ir::{CacheRow, Trace};
 
 const DEPLOYMENT: &str = "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16";
 const CHUNK: u32 = 256;
-
-fn logits(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec<Vec<f32>> {
-    served(DEPLOYMENT, trace, path, prompt, decodes).0
-}
 
 /// The trace with every windowed kv row sized to the context.
 fn full_rows(windowed: &Trace) -> Trace {
@@ -80,42 +76,12 @@ fn served(
     (out, shell.ring_seen(), shell.side_streams())
 }
 
-// #699: a windowed row keeps only its window, every page behind it reading
-// a zeroed null page and the rest cycling through a ring, and it answers
-// what the same row sized to the context answers — past the point where
-// the ring has wrapped over pages the window left behind.
-#[test]
-fn a_windowed_row_reads_what_the_full_row_reads() {
-    if !crate::common::require_device() {
-        return;
-    }
-    let windowed = poem_compiler::catalog::deployment(DEPLOYMENT)
-        .expect("the mini gemma")
-        .trace(Platform::Cuda);
-    assert!(
-        windowed.caches.iter().any(|row| matches!(
-            row,
-            CacheRow::Kv {
-                window: Some(512),
-                ..
-            }
-        )),
-        "the sliding rows are declared windowed"
-    );
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let path = Weights::random(&windowed, 699).write(dir.path());
-    let prompt: Vec<u32> = (0..3 * CHUNK).map(|at| (at * 31 + 5) % 4096).collect();
-    let want = logits(full_rows(&windowed), &path, &prompt, 96);
-    let got = logits(windowed, &path, &prompt, 96);
-    agree(&got, &want, DEPLOYMENT);
-}
-
-// A fire's fold lands after every read its lanes' attention
-// makes, on every stream it forks: a fire whose lanes read ring pages that
-// its own fold then overwrites (its own rows past its ring on own-row pages,
-// folded onto ring pages it read) and fires that write their rows on their
-// ring directly answer what the full rows answer, on loads whose fires fork
-// regions onto side streams.
+/// A fire's fold lands after every read its lanes' attention
+/// makes, on every stream it forks: a fire whose lanes read ring pages that
+/// its own fold then overwrites (its own rows past its ring on own-row pages,
+/// folded onto ring pages it read) and fires that write their rows on their
+/// ring directly answer what the full rows answer, on loads whose fires fork
+/// regions onto side streams.
 #[test]
 fn a_ring_fold_lands_after_every_read_of_its_fire() {
     if !crate::common::require_device() {

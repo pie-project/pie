@@ -6,9 +6,9 @@
 //! miniature states sixteen of each; here its drafter keeps eight, so trunk
 //! and drafter differ as the release's do.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::{contract_of, counts, write_planes};
+use crate::common::{contract_of, counts};
 use poem::star::{Deploy, Program, Source};
 use poem::{Dtype, Platform};
 use poem_compiler::catalog::Deployment;
@@ -30,14 +30,6 @@ const RESTATED: [(&str, &str); 3] = [
 ];
 /// The drafter, a part the miniature's checkpoint ships.
 const DRAFTER: &str = "dspark";
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The V4.1 miniature's program as [`RESTATED`] restates it: every other
 /// statement as the miniature makes it.
@@ -102,20 +94,7 @@ fn a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s() {
             && banks.iter().any(|at| experts(at) == Some(16)),
         "the routed banks hold eight experts and sixteen"
     );
-    let dir = std::env::temp_dir().join(format!("pie-draft-experts-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_planes(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{} imports: {why}", row.name));
-    drop(std::fs::remove_file(&floats));
+    let (_scratch, artifact, _) = crate::common::imported(&trace, crate::common::write_planes);
 
     // The plan a load of it ranks, as a serve's prospect ranks it.
     let target =

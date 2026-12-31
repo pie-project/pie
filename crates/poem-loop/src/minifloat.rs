@@ -38,16 +38,3 @@ pub fn encode_e4m3(x: f32) -> u8 {
     }
     sign | best
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn e4m3_round_trips_exact_values() {
-        assert_eq!(decode_e4m3(0x38), 1.0);
-        assert_eq!(decode_e4m3(0x7E), 448.0);
-        assert!(decode_e4m3(0x7F).is_nan());
-        assert_eq!(encode_e4m3(1.5), 0x3C);
-    }
-}

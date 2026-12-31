@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A causal row reads on to its ceiling (`attn.paged`'s `ceiling`): a
 //! picture's rows read one another, its window still behind each row, and a
 //! second fire reads its own ceilings, not the first's.
@@ -164,10 +162,9 @@ pub(crate) fn apart(a: &[f32], b: &[f32]) -> f32 {
 // pictured lanes' bounds hold where a fire carries masks; and without one.
 #[test]
 fn a_picture_reads_on_to_its_last_row_within_its_window() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let pictured = [
         (tokens(96, &[(20, 48), (70, 96)]), [48usize, 48]),
         (tokens(80, &[(3, 20), (28, 40), (44, 80)]), [40, 40]),

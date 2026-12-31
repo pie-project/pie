@@ -16,21 +16,27 @@ wasm_components() {
   done
 }
 
+# `$1` as rustc spells it: Git Bash names `C:\a\pie` `/c/a/pie`.
+native_path() {
+  if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
 build_workspace() {
   local workspace="$1" target="$2" staged="$3"
   local root target_dir cargo_home name
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   target_dir="${PIE_WASM_TARGET_DIR:-$workspace/target}"
   cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-  local flags=$'--remap-path-prefix='"$root"$'=/pie\x1f--remap-path-prefix='"$cargo_home"'=/cargo'
+  local flags=$'--remap-path-prefix='"$(native_path "$root")"$'=/pie\x1f--remap-path-prefix='"$(native_path "$cargo_home")"'=/cargo'
   if [ -n "${PIE_WASM_TARGET_DIR:-}" ]; then
-    flags+=$'\x1f--remap-path-prefix='"$PIE_WASM_TARGET_DIR"'=/target'
+    flags+=$'\x1f--remap-path-prefix='"$(native_path "$PIE_WASM_TARGET_DIR")"'=/target'
   fi
   (
     cd "$workspace"
     env -u RUSTUP_TOOLCHAIN -u RUSTC -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
       -u CARGO_BUILD_TARGET -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
-      CARGO_ENCODED_RUSTFLAGS="$flags" CARGO_TARGET_DIR="$target_dir" \
+      MSYS2_ENV_CONV_EXCL=CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS="$flags" \
+      CARGO_TARGET_DIR="$target_dir" \
       cargo build --quiet --release --workspace --target "$target"
   )
   mkdir -p "$staged"

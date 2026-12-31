@@ -6,6 +6,8 @@
 //! class's cut answers its clip's rows and leaves that row as the next class
 //! wrote it; a frame-cache gather leaves a row of no clip so too.
 
+use crate::common::bf16_bits;
+use crate::common::card::upload;
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::kernels_cuda::conv::{Conv3d, ConvPath, cache_gather, conv3d_on};
 use backend_cuda::kernels_cuda::{RecurrentPool, Segments, Snapshots, Tensor};
@@ -20,11 +22,6 @@ const C: usize = 16;
 /// What the next class wrote in its first row, byte for byte.
 const HELD: u8 = 0xa5;
 
-fn bf16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
 fn f32_of(b: u16) -> f32 {
     f32::from_bits(u32::from(b) << 16)
 }
@@ -33,15 +30,9 @@ fn values(n: usize, seed: u32) -> Vec<u16> {
     (0..n)
         .map(|i| {
             let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8;
-            bf16((h % 2001) as f32 / 1000.0 - 1.0)
+            bf16_bits((h % 2001) as f32 / 1000.0 - 1.0)
         })
         .collect()
-}
-
-fn upload(data: &[u8]) -> Buffer {
-    let mut buf = Buffer::zeroed(data.len().max(16)).expect("a buffer");
-    buf.write(0, data).expect("it lands");
-    buf
 }
 
 fn bytes(v: &[u16]) -> Vec<u8> {

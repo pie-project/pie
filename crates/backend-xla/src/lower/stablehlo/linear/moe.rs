@@ -3007,33 +3007,6 @@ pub fn matmul_select(
     .0)
 }
 
-pub fn matmul_select_bias(
-    f: &mut Func,
-    x: Operand,
-    bank: Bank<Operand>,
-    bias: Operand,
-    routes: Operand,
-    y: Operand,
-    tuning: Tuning,
-) -> Result<Val, Error> {
-    const OP: &str = "linear.indexed_matmul";
-    let form = form_of(OP, bank)?;
-    Ok(select_entry(f, OP, x, form, Some(bias), routes, y, tuning, None)?.0)
-}
-
-pub fn matmul_select_quant(
-    f: &mut Func,
-    x: Operand,
-    bank: Bank<Operand>,
-    routes: Operand,
-    y: Operand,
-    tuning: Tuning,
-) -> Result<Val, Error> {
-    const OP: &str = "linear.indexed_matmul";
-    let form = form_of(OP, bank)?;
-    Ok(select_entry(f, OP, x, form, None, routes, y, tuning, None)?.0)
-}
-
 /// A quantized-bank select (with its bias or none) that also answers its
 /// result in tile order where the grouped-matmul kernel ran, and reads `x`
 /// in tile order where `x_tiled` (a select on the same routes) gives it.

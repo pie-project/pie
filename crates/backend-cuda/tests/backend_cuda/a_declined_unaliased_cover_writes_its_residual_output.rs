@@ -1,6 +1,5 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
 
-//! Regression test for Finding 1 (Fallback Alias Law):
 //! When a laminar `Cover` has a `Dynamic` realization that forbids aliasing
 //! (`aliases: []`, e.g. ROCm's `fused.residual_add_rmsnorm_matmul`), the arena
 //! assigns `y_out` a separate slot distinct from `y`. If that realization
@@ -8,9 +7,8 @@
 //! primitive dispatcher MUST copy `y -> y_out` (via `inplace_target`) so
 //! `y_out` receives the residual sum rather than remaining unwritten.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -19,54 +17,6 @@ use poem_ir::{Binding, BindingId, Cover, ExecCapability, Realization, RealizeGua
 
 const CEILING: u32 = 256;
 const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n[fuse]\nresidual_add_rmsnorm = false\n";
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn write_checkpoint(path: &Path, trace: &Trace) {
-    let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace.params.iter().collect();
-    planes.sort_by(|a, b| a.name.cmp(&b.name));
-    for param in planes {
-        let wide = match param.dtype {
-            Dtype::Bf16 => false,
-            Dtype::F32 => true,
-            other => panic!("unexpected param dtype {other:?}"),
-        };
-        let count: usize = param.shape.iter().product::<u64>() as usize;
-        let norm = crate::common::is_norm_plane(&param.name);
-        let mut seed = fnv(&param.name);
-        let mut bytes = Vec::with_capacity(count * if wide { 4 } else { 2 });
-        for _ in 0..count {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
-            if wide {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            } else {
-                bytes.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
-            }
-        }
-        writer
-            .add(
-                param.name.as_str(),
-                param.shape.clone(),
-                if wide {
-                    ztensor::Leaf::F32
-                } else {
-                    ztensor::Leaf::BF16
-                },
-                &bytes,
-            )
-            .expect("write param");
-    }
-    writer.finish().expect("finish checkpoint");
-}
 
 fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
     let source = ztensor::Source::open(container).expect("open checkpoint");
@@ -115,12 +65,10 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
         Dtype::Bf16,
         Platform::Cuda,
     );
-    let dir = std::env::temp_dir().join(format!("pie-unaliased-fallback-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _scratch = Scratch(dir.clone());
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     let container = dir.join("model.zt");
-    write_checkpoint(&container, &base_trace);
+    crate::common::write_planes(&container, &base_trace);
 
     // Attach a Dynamic cover with `aliases: []` (forbids aliasing) and an
     // unbound `Binding::Pack` (which always declines to primitive fallback)

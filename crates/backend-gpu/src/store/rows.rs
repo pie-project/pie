@@ -16,13 +16,12 @@
 //! a ring of stages an arm each, so the fire binds only buffers that stand
 //! across fires and records like any other; or (a backend with no ring)
 //! the rows go into the stage in the frame's order and nothing waits; else
-//! the ids are read back after the frame so far lands. Each read counts a use of its block, which
-//! [`RowCaches::uses`] reports.
+//! the ids are read back after the frame so far lands. Each read counts a use of its block.
 
 use std::collections::BTreeMap;
 
 use crate::kernels_slang::Tensor;
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
+use engine::chunk::{ShapeId, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Gather, Operands, Operation, Trace};
 
@@ -31,9 +30,6 @@ use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::Handles;
 use crate::store::Pools;
-
-/// The uses a weight shape's atoms took, and where each shape's lie.
-pub type Uses = (Vec<(WeightAtom, u32)>, Vec<WeightHeld>);
 
 /// A block no slot holds.
 pub const NOT_HELD: u32 = u32::MAX;
@@ -79,10 +75,14 @@ fn fill_threads() -> usize {
 /// The tables a plain token-id gather alone reads: bf16, two axes, from
 /// the checkpoint, every reader a `Gather::Embed` with no weights, scales or
 /// concat over the table's own rows. A table of one row is none: every gather
-/// reads it whole.
+/// reads it whole. In a browser none is, for it maps no file to read rows of:
+/// the device holds each table whole.
 #[must_use]
 pub fn streamed(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};
+    if cfg!(target_arch = "wasm32") {
+        return Vec::new();
+    }
     let classes = residency(trace);
     let mut out = Vec::new();
     let mut inputs = Vec::new();
@@ -133,9 +133,14 @@ pub struct Table {
 }
 
 impl Table {
+    /// The bytes a row takes in a stage, where each starts on a word.
+    fn stride(&self) -> u64 {
+        self.row_bytes.next_multiple_of(4)
+    }
+
     /// The bytes of a stage of `rows` rows.
     fn stage(&self, rows: u32) -> u64 {
-        u64::from(rows.max(1)) * self.row_bytes
+        u64::from(rows.max(1)) * self.stride()
     }
 
     /// The bytes that say where in its stage each of `rows` rows lies.
@@ -207,15 +212,6 @@ impl RowsShape {
             for &p in &bank.params {
                 let param = &trace.params[p as usize];
                 let row_bytes = param.shape[1] * 2;
-                if !origin.is_multiple_of(4) || !row_bytes.is_multiple_of(4) {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "row table `{}`, whose {row_bytes}-byte rows at byte {origin} of an \
-                             atom are no whole words",
-                            param.name
-                        ),
-                    });
-                }
                 tables.push(Table {
                     param: p as usize,
                     origin,
@@ -293,12 +289,6 @@ struct Cache<B: GpuApi> {
     held: bool,
     /// The bytes a pool unit of this shape counts: `gcd(chunk, slot)`.
     unit: u64,
-}
-
-impl<B: GpuApi> Cache<B> {
-    fn resident(&self) -> u32 {
-        u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
-    }
 }
 
 /// The load's row tables.
@@ -459,13 +449,14 @@ impl<B: GpuApi> RowCaches<B> {
                 }
                 host.map().missed(&pieces)?;
                 let row_bytes = usize::try_from(table.row_bytes).unwrap_or(0);
-                let mut image = vec![0u8; last * row_bytes];
+                let stride = usize::try_from(table.stride()).unwrap_or(0);
+                let mut image = vec![0u8; last * stride];
                 for (n, &id) in ids[..last].iter().enumerate() {
                     if rows[n] != NOT_HELD {
                         plane.row_into(
                             host.map(),
                             id,
-                            &mut image[n * row_bytes..(n + 1) * row_bytes],
+                            &mut image[n * stride..n * stride + row_bytes],
                         )?;
                     }
                 }
@@ -831,38 +822,6 @@ impl<B: GpuApi> RowCaches<B> {
         Ok(())
     }
 
-    /// The uses counted since the last call, and where each shape's blocks
-    /// lie; the counts start over. The caller has drained every fire.
-    pub fn uses(&mut self) -> Result<Uses> {
-        let mut uses = Vec::new();
-        let mut held = Vec::with_capacity(self.caches.len());
-        for cache in &mut self.caches {
-            let blocks = cache.shape.blocks as usize;
-            let mut raw = vec![0u8; blocks * 4];
-            cache.hits.read(0, &mut raw)?;
-            for (block, word) in raw.as_chunks::<4>().0.iter().enumerate() {
-                let n = u32::from_le_bytes(*word);
-                if n > 0 {
-                    uses.push((
-                        WeightAtom {
-                            shape: cache.shape.id,
-                            atom: u32::try_from(block).unwrap_or(u32::MAX),
-                        },
-                        n,
-                    ));
-                }
-            }
-            cache.hits.zero_span(0, raw.len() as u64)?;
-            let resident = cache.resident();
-            held.push(WeightHeld {
-                shape: cache.shape.id,
-                resident,
-                host: cache.shape.blocks - resident,
-            });
-        }
-        Ok((uses, held))
-    }
-
     /// Table `param`'s row table for a fire gathering `ids`, the pool as
     /// `pool` binds it: rows of blocks not resident staged from the host
     /// (`host`, the table's plane `plane`) for this fire. `ids` are the
@@ -929,8 +888,9 @@ impl<B: GpuApi> RowCaches<B> {
                 }
             };
             let row_bytes = usize::try_from(table.row_bytes).unwrap_or(0);
+            let stride = usize::try_from(table.stride()).unwrap_or(0);
             let mut stage_rows = vec![NOT_HELD; rows as usize];
-            let mut image = vec![0u8; ids_host.len() * row_bytes];
+            let mut image = vec![0u8; ids_host.len() * stride];
             let mut last = 0usize;
             let (mut absent, mut pieces) = (Vec::new(), Vec::new());
             // The window's row `n` is the fire's row `first + n`, staged there.
@@ -951,13 +911,13 @@ impl<B: GpuApi> RowCaches<B> {
             }
             host.map().missed(&pieces)?;
             for (n, id) in absent {
-                let row = &mut image[n * row_bytes..(n + 1) * row_bytes];
+                let row = &mut image[n * stride..n * stride + row_bytes];
                 plane.row_into(host.map(), id, row)?;
             }
             let bytes: Vec<u8> = stage_rows.iter().flat_map(|r| r.to_le_bytes()).collect();
             let (stage, staged) = (&cache.stage[k], &cache.staged[k]);
-            let image = &image[..last * row_bytes];
-            let (stage_at, staged_at) = (u64::from(first) * table.row_bytes, u64::from(first) * 4);
+            let image = &image[..last * stride];
+            let (stage_at, staged_at) = (u64::from(first) * table.stride(), u64::from(first) * 4);
             if known.is_some() {
                 // In the frame's order: no fire in flight reads it changed.
                 B::with_frame(|frame| {
@@ -990,7 +950,7 @@ impl<B: GpuApi> RowCaches<B> {
                 dtype,
             ))
         };
-        let words = u32::try_from(table.row_bytes / 4).unwrap_or(u32::MAX);
+        let words = u32::try_from(table.stride() / 4).unwrap_or(u32::MAX);
         Ok(Some(crate::kernels_slang::gather::embed::RowTable {
             blocks: bind(
                 &cache.blocks,
@@ -1001,7 +961,7 @@ impl<B: GpuApi> RowCaches<B> {
             staged: bind(staged, u64::from(self.rows) * 4, 1, Dtype::U32)?,
             stage: bind(
                 stage,
-                u64::from(self.rows) * table.row_bytes,
+                u64::from(self.rows) * table.stride(),
                 words,
                 Dtype::U32,
             )?,
@@ -1018,8 +978,8 @@ impl<B: GpuApi> RowCaches<B> {
             pool,
             block_rows: cache.shape.block_rows,
             unit_words: u32::try_from(cache.unit / 4).unwrap_or(u32::MAX),
-            origin: u32::try_from(table.origin / 4).unwrap_or(u32::MAX),
-            atom_words: u32::try_from(cache.shape.atom_bytes / 4).unwrap_or(u32::MAX),
+            origin: u32::try_from(table.origin / 2).unwrap_or(u32::MAX),
+            atom: u32::try_from(cache.shape.atom_bytes / 2).unwrap_or(u32::MAX),
             first,
         }))
     }

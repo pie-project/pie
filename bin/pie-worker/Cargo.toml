@@ -22,8 +22,6 @@ vulkan = ["server/vulkan"]
 wgpu = ["server/wgpu"]
 xla = ["server/xla"]
 cerebras = ["server/cerebras"]
-profile-fire = ["server/profile-fire"]
-test-slot-fill = ["server/test-slot-fill"]
 fault-injection = ["server/fault-injection"]
 nixl = ["server/nixl"]
 
@@ -61,9 +59,6 @@ tempfile = "3"
 tokenizer = { path = "../../crates/tokenizer" }
 transport = { path = "../../crates/transport", features = ["tcp"] }
 ztensor = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true

@@ -51,9 +51,6 @@ struct Instance {
     beam: Option<crate::beam::Seat>,
 
     channels: Vec<ChannelId>,
-    /// The `Channel` slots of the rings the instance holds itself, as its
-    /// binding (or the last rebind) names them.
-    own_rings: Vec<engine::program::RingSlots>,
 
     poisoned: Arc<AtomicBool>,
 
@@ -660,16 +657,9 @@ impl Plane {
         self.stages.planes = planes;
     }
 
-    /// Guest stages a fire compiled: a shape its program's registration
-    /// did not, which is a defect (a registration is its program's ready).
-    #[must_use]
-    pub fn fire_compiles(&self) -> u64 {
-        self.stages.fire_compiles
-    }
-
     /// Registers a program; where every stage lowers (its device form),
     /// compiles every stage for every shape a pass can take on `device`
-    /// (`Stages::compile_all`), so no pass compiles: a stage that does not
+    /// (`Stages::wanted`), so no pass compiles: a stage that does not
     /// compile refuses the registration.
     pub fn register(
         &mut self,
@@ -828,77 +818,12 @@ impl Plane {
         Some(at)
     }
 
-    /// Instance `id`'s beam state moved to the `Instance` run at `row`
-    /// (`Engine::rebind_slots`: the runtime copied it there).
-    pub fn rebind_beam(&mut self, id: InstanceId, row: u32) {
-        if let Some(seat) = self
-            .instances
-            .get_mut(&id)
-            .and_then(|seat| seat.beam.as_mut())
-        {
-            seat.row = row;
-        }
-    }
-
     #[must_use]
     pub fn package(
         &self,
         program: ProgramId,
     ) -> Option<&eta_compiler::codegen::launch::LaunchPackage> {
         self.programs.get(&program).map(|plan| &plan.package)
-    }
-
-    /// An instance's carried rings moved (`Engine::rebind_slots`): the
-    /// runtime copied their cells into the fresh `Channel` slots `rings`
-    /// names, so the instance reads and writes them there from now on.
-    pub fn rebind(
-        &mut self,
-        id: InstanceId,
-        rings: &[engine::program::RingSlots],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let held = self.instances.get(&id).ok_or(Refusal::Closed {
-            what: "instance",
-            id: id.0,
-        })?;
-        let (cells, fed) = self.rows_of(held.program, &held.channels, rings, cell_row)?;
-        if let Some(held) = self.instances.get_mut(&id) {
-            held.cells = cells;
-            held.fed = fed;
-            held.own_rings = rings.to_vec();
-        }
-        Ok(())
-    }
-
-    /// A registered channel's ring moved to fresh `Channel` slots (a park
-    /// and its return): every instance bound to it reads and writes its
-    /// cells there from now on.
-    pub fn rebind_channel(
-        &mut self,
-        id: ChannelId,
-        slots: &[u32],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let Some(held) = self.channel_slots.get_mut(&id) else {
-            return Err(Refusal::Closed {
-                what: "channel",
-                id: id.0,
-            });
-        };
-        *held = slots.to_vec();
-        let bound: Vec<InstanceId> = (self.instances.iter())
-            .filter(|(_, seat)| seat.channels.contains(&id))
-            .map(|(&at, _)| at)
-            .collect();
-        for at in bound {
-            let seat = &self.instances[&at];
-            let (cells, fed) =
-                self.rows_of(seat.program, &seat.channels, &seat.own_rings, cell_row)?;
-            let seat = self.instances.get_mut(&at).expect("listed above");
-            seat.cells = cells;
-            seat.fed = fed;
-        }
-        Ok(())
     }
 
     /// The `Channel` slots a registered channel's ring takes in the pool:
@@ -1068,17 +993,6 @@ impl Plane {
         Ok(())
     }
 
-    /// What a pass of `program` takes on the device beyond the load's own,
-    /// from its stages as registration compiled them; none for a program
-    /// the host interprets.
-    #[must_use]
-    pub fn fire_facts(&self, program: ProgramId, load_temp: u64) -> engine::program::FireFacts {
-        self.forms
-            .get(program)
-            .map(|form| self.stages.fire_facts(form.key, &form.pooled(), load_temp))
-            .unwrap_or_default()
-    }
-
     /// Program `program`'s device form, where its every stage lowers.
     #[must_use]
     pub fn compiled_form(&self, program: ProgramId) -> Option<&Arc<crate::guest::Compiled>> {
@@ -1206,7 +1120,6 @@ impl Plane {
                 geometry: binding.geometry,
                 beam,
                 channels: binding.channels.clone(),
-                own_rings: binding.ring_slots.clone(),
                 poisoned,
                 cells,
                 on_device: false,
@@ -1217,16 +1130,7 @@ impl Plane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
-    }
-
-    #[must_use]
-    pub fn device_form(&self, program: ProgramId) -> (bool, Option<String>) {
-        (
-            self.forms.get(program).is_some(),
-            self.forms.refusal(program).map(ToString::to_string),
-        )
     }
 
     pub fn close_instance(&mut self, id: InstanceId) -> Result<(), Refusal> {
@@ -1552,37 +1456,18 @@ impl Plane {
     }
 
     /// Runs the guest passes of a fire's `attachments` (instance, first
-    /// lane, lanes): on the device, reading `kept` where it lies, for every
-    /// instance whose program lowered and whose outputs bind there —
-    /// instances of one program as one batched executable per stage — and
-    /// in the interpreter, over the rows downloaded from `kept`, for the
-    /// rest. Returns, per attachment, whether it ran on the device.
-    pub fn fire_guests(
-        &mut self,
-        device: &crate::device::Device,
-        attachments: &[(InstanceId, u32, u32)],
-        kept: Option<&crate::readout::Kept>,
-        pool: &mut Option<crate::pjrt::Buffer>,
-        at: Stage,
-    ) -> Result<Vec<bool>, Refusal> {
-        let (ran, faults) = self.fire_guests_with(device, attachments, kept, pool, None, at)?;
-        match faults.into_iter().next() {
-            Some((_, why)) => Err(Refusal::Program(why)),
-            None => Ok(ran),
-        }
-    }
-
-    /// `fire_guests`, with each device group's last stage left in flight
-    /// when `latch` is given: its puts land when their download does (and
-    /// release a hold on `latch` then), and the next fire's `embed_tokens`
-    /// can read them where they are. Every pass still in flight lands
-    /// before this one binds its roots. Answers which attachments ran on
-    /// the device and each instance whose pass faulted, with why: its
-    /// lanes fault, the others' passes stand. A pass that lands later
+    /// lane, lanes) on the device, reading `kept` where it lies, instances
+    /// of one program as one batched executable a stage. Each device group's
+    /// last stage is left in flight when `latch` is given: its puts land
+    /// when their download does (and release a hold on `latch` then), and
+    /// the next fire's `embed_tokens` can read them where they are. Every
+    /// pass still in flight lands before this one binds its roots. Answers
+    /// which attachments ran and each instance whose pass faulted, with why:
+    /// its lanes fault, the others' passes stand. A pass that lands later
     /// places its fault on `latch`.
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn fire_guests_with(
+    pub(crate) fn fire_guests(
         &mut self,
         device: &crate::device::Device,
         attachments: &[(InstanceId, u32, u32)],
@@ -1796,7 +1681,7 @@ impl Plane {
             tracing::info!(passes = on_device, "a guest pass ran on the device");
         }
         // Registration refused every program whose outputs a fire does not
-        // return on the device (`Stages::compile_all`), and every program
+        // return on the device (`Stages::wanted`), and every program
         // with a stage that does not lower: an attachment that did not run
         // is a fault, not a pass for another path.
         for (at, &(instance, lane, _)) in attachments.iter().enumerate() {

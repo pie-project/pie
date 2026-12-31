@@ -446,31 +446,21 @@ pub(crate) mod fa2 {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Arm {
-        #[allow(dead_code)]
-        pub stages: u32,
         pub cta_tile_kv: u32,
-        #[allow(dead_code)]
-        pub qk_shard: bool,
         pub smem: u32,
     }
 
     pub const ARMS: [Arm; 3] = [
         Arm {
-            stages: 2,
             cta_tile_kv: 64,
-            qk_shard: true,
             smem: 221_696,
         },
         Arm {
-            stages: 2,
             cta_tile_kv: 32,
-            qk_shard: true,
             smem: 147_968,
         },
         Arm {
-            stages: 1,
             cta_tile_kv: 16,
-            qk_shard: false,
             smem: 92_672,
         },
     ];

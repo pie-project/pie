@@ -65,7 +65,6 @@ impl WorkerRegistry {
             watch::channel(fabric::control::RoutingTable {
                 epoch: 0,
                 workers: Vec::new(),
-                author: None,
             })
             .1,
         )

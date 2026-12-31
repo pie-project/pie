@@ -11,6 +11,6 @@ def read_merger(b, w, name, channels, merge):
     turned = lambda value: value.gather(1, [d * patches + p for p in range(patches) for d in range(channels)])
     if has(scales_name(name[:-len(".weight")])):
         # No group of its codes holds its columns in that order.
-        read_from(b, [(w, name)], lambda: land(b, w, turned(affine_values(b, name))), part = "vision")
+        read_from(b, [(w, name)], lambda: land(b, w, turned(affine_values(b, w, name))), part = "vision")
     else:
         read_expr(b, w, name, lambda: turned(src(name)), part = "vision")

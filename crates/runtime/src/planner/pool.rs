@@ -1,7 +1,6 @@
 use super::ProcessId;
 use std::collections::HashSet;
 
-use crate::store::kv::KvCensus;
 use crate::store::rs::{RsStore, RsUnits};
 
 /// The device's chunks by slot shape, each free and in all. In the
@@ -106,21 +105,6 @@ impl RunNeed {
         self.0.first().copied()
     }
 
-    /// The runs of `run` chunks it asks.
-    #[must_use]
-    pub fn pieces_at(&self, run: u32) -> u32 {
-        self.0
-            .iter()
-            .find(|(at, _)| *at == run.max(1))
-            .map_or(0, |&(_, pieces)| pieces)
-    }
-
-    /// Itself where it asks any chunk, else none.
-    #[must_use]
-    pub fn filter_chunks(self) -> Option<Self> {
-        (self.chunks() > 0).then_some(self)
-    }
-
     /// The chunks it asks in all.
     #[must_use]
     pub fn chunks(&self) -> u64 {
@@ -157,18 +141,11 @@ impl RunNeed {
 /// ([`PoolPort::restore_placement`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestorePlacement {
-    /// The free physical chunks its own takes open: no room for what is
+    /// The free physical chunks its serve's state opens: no room for what is
     /// still to lay ([`Self::short`]).
     pub opened: Vec<u32>,
-    /// The budget's headroom its own takes leave; `None`: the map's own.
-    pub room: Option<u32>,
-    /// What does not stand once its own takes are placed: the pieces of
-    /// its own the takes refused (runs of whole chunks as they are, the
-    /// rest as the single chunks they open placed alone), then its pending
-    /// bind's runs where fewer stand free than it asks. Empty: it stands.
+    /// What does not stand once that state is placed. Empty: it stands.
     pub short: RunNeed,
-    /// The free runs of the pending bind's length its own takes leave.
-    pub bind_free_runs: Option<u32>,
 }
 
 impl RestorePlacement {
@@ -178,67 +155,11 @@ impl RestorePlacement {
         self.short.is_empty()
     }
 
-    /// Read from `own` placed as `placement` went, `bind` laid in what it
-    /// left; `alone` the chunks pieces open placed alone
-    /// ([`crate::store::slots::SlotPool::opens_alone`]).
-    #[must_use]
-    pub fn of(
-        own: &[crate::store::slots::OwnPiece],
-        placement: &crate::store::slots::Placement,
-        bind: &[(u32, u32)],
-        alone: impl Fn(&[crate::store::slots::OwnPiece]) -> u32,
-    ) -> Self {
-        use crate::store::slots::OwnPiece;
-        let rest = &own[placement.placed.min(own.len())..];
-        let mut short = RunNeed::default();
-        for piece in rest {
-            if let OwnPiece::Chunks { run, pieces } = *piece {
-                short.add(run, pieces);
-            }
-        }
-        let singles: Vec<OwnPiece> = rest
-            .iter()
-            .filter(|piece| !matches!(piece, OwnPiece::Chunks { .. }))
-            .copied()
-            .collect();
-        short.add(1, alone(&singles));
-        // Its longest runs, and every chunk it asks among the free single
-        // chunks: the runs of each length stand where both do.
-        let bind_free_runs = bind.first().map(|&(run, _)| placement.free_runs(run));
-        let bind_chunks: u32 = bind
-            .iter()
-            .map(|&(run, pieces)| run.saturating_mul(pieces))
-            .sum();
-        // Laid by the takes themselves in what its own left, within the
-        // budget's headroom, as its reservation lays them: counts of free
-        // runs beside it read room past the headroom, and a restore went
-        // whose reservation then failed (field seed 934: a restore served
-        // in the same pass took its runs, its bind came back short).
-        let bind_short = bind
-            .first()
-            .is_some_and(|&(run, pieces)| placement.free_runs(run) < pieces)
-            || (!bind.is_empty() && placement.free_runs(1) < bind_chunks)
-            || (!bind.is_empty() && !placement.places_runs(bind));
-        if !bind.is_empty() && (!rest.is_empty() || bind_short) {
-            for &(run, pieces) in bind {
-                short.add(run, pieces);
-            }
-        }
-        Self {
-            opened: placement.opened.iter().copied().collect(),
-            room: Some(placement.room),
-            short,
-            bind_free_runs,
-        }
-    }
-
-    /// `map` with the chunks its own takes open taken out and the headroom
-    /// they leave: the room what is short is laid in.
+    /// `map` with the chunks its state opens taken out, and out of the
+    /// budget's headroom: the room what is short is laid in.
     pub fn lay(&self, map: &mut ChunkMap) {
         map.free.retain(|chunk| !self.opened.contains(chunk));
-        if let Some(room) = self.room {
-            map.headroom = Some(map.headroom.map_or(room, |had| had.min(room)));
-        }
+        map.headroom = (map.headroom).map(|room| room.saturating_sub(self.opened.len() as u32));
     }
 }
 
@@ -255,9 +176,6 @@ pub struct ChunkMap {
     /// ([`crate::store::slots::SlotPool::headroom`]); `None`: no bound.
     /// A free chunk opened takes one; a chunk emptied gives one back.
     pub headroom: Option<u32>,
-    /// The chunks a run lies inside: a segment's, or those of the segments
-    /// the engine binds together. `0`: no bound.
-    pub segment_chunks: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -357,7 +275,6 @@ impl ChunkMap {
                 .collect(),
             free: self.free.clone(),
             headroom: self.headroom,
-            segment_chunks: self.segment_chunks,
         }
     }
 
@@ -386,13 +303,12 @@ impl ChunkMap {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.segment_chunks = self.segment_chunks.max(other.segment_chunks);
     }
 
     /// Why runs of `run` adjacent chunks do or do not stand in this map,
     /// in one line: free chunks, held ones emptiable by the candidates and
-    /// not, the headroom, the segment's length, the longest stretch of
-    /// free-or-emptiable chunks inside one segment, and the cheapest
+    /// not, the headroom, the longest stretch of free-or-emptiable chunks,
+    /// and the cheapest
     /// window's cost.
     #[must_use]
     pub fn explain(&self, run: u32) -> String {
@@ -412,10 +328,7 @@ impl ChunkMap {
             .collect();
         let (mut longest, mut stretch, mut last) = (0u32, 0u32, None::<u32>);
         for &chunk in free.union(&emptiable) {
-            let same = self.segment_chunks == 0
-                || last
-                    .is_some_and(|last| last / self.segment_chunks == chunk / self.segment_chunks);
-            stretch = if last == Some(chunk.wrapping_sub(1)) && same {
+            stretch = if last == Some(chunk.wrapping_sub(1)) {
                 stretch + 1
             } else {
                 1
@@ -423,20 +336,12 @@ impl ChunkMap {
             longest = longest.max(stretch);
             last = Some(chunk);
         }
-        // Free chunks alone: the longest stretch inside one segment, the
-        // disjoint runs of `run` they hold, and how many of those a stretch
-        // crossing a segment's edge breaks (free chunks enough, no run).
-        let (mut longest_free, mut free_runs, mut cut_at_edge) = (0u32, 0u32, 0u32);
+        // Free chunks alone: the longest stretch and the disjoint runs of
+        // `run` they hold.
+        let (mut longest_free, mut free_runs) = (0u32, 0u32);
         let (mut stretch, mut last) = (0u32, None::<u32>);
         for &chunk in &free {
-            let adjacent = last == Some(chunk.wrapping_sub(1));
-            let same = self.segment_chunks == 0
-                || last
-                    .is_some_and(|last| last / self.segment_chunks == chunk / self.segment_chunks);
-            if adjacent && !same {
-                cut_at_edge += 1;
-            }
-            if adjacent && same {
+            if last == Some(chunk.wrapping_sub(1)) {
                 stretch += 1;
             } else {
                 free_runs += stretch / run;
@@ -458,10 +363,9 @@ impl ChunkMap {
             "map (scope: chunks a state shape may open, and chunks holding eviction \
              candidates or parked state): run={run} open_for_state={} \
              candidate_or_parked_held={} emptiable={} stuck={stuck} candidates={} \
-             headroom={:?} segment_chunks={} longest_usable_stretch={longest} \
+             headroom={:?} longest_usable_stretch={longest} \
              longest_free_stretch={longest_free} free_runs={free_runs} \
              runs_within_headroom={usable_runs} \
-             free_stretches_cut_at_segment_edges={cut_at_edge} \
              headroom_short_for_one_run={headroom_short} \
              cheapest_one_run_moves={:?}",
             free.len(),
@@ -469,14 +373,13 @@ impl ChunkMap {
             emptiable.len(),
             candidates.len(),
             self.headroom,
-            self.segment_chunks,
             self.cheapest_runs(run, 1).map(|pids| pids.len()),
         )
     }
 
-    /// The disjoint free runs of `run` adjacent chunks it holds, each inside
-    /// one segment, no more than its headroom opens: the map's figure for
-    /// the room a refusal read at that run ([`super::ResidencyPlanner::dump_stall`]).
+    /// The disjoint free runs of `run` adjacent chunks it holds, no more
+    /// than its headroom opens: the map's figure for the room a refusal read
+    /// at that run ([`super::ResidencyPlanner::dump_stall`]).
     #[must_use]
     pub fn free_runs(&self, run: u32) -> u32 {
         let run = run.max(1);
@@ -484,10 +387,7 @@ impl ChunkMap {
         free.sort_unstable();
         let (mut runs, mut stretch, mut last) = (0u32, 0u32, None::<u32>);
         for chunk in free {
-            let same = self.segment_chunks == 0
-                || last
-                    .is_some_and(|last| last / self.segment_chunks == chunk / self.segment_chunks);
-            stretch = if last == Some(chunk.wrapping_sub(1)) && same {
+            stretch = if last == Some(chunk.wrapping_sub(1)) {
                 stretch + 1
             } else {
                 1
@@ -590,16 +490,11 @@ impl ChunkMap {
         let mut in_runs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for &(run, pieces) in need.entries() {
             let run = run.max(1);
-            let one_segment = |first: u32| {
-                self.segment_chunks == 0
-                    || first / self.segment_chunks == (first + run - 1) / self.segment_chunks
-            };
             // Every window of `run` adjacent chunks each free or emptiable
             // and not laid for a longer run, by its cost; then the cheapest
             // disjoint ones.
             let windows: Vec<(u32, u32)> = starts
                 .iter()
-                .filter(|&&first| one_segment(first))
                 .filter_map(|&first| {
                     (first..first + run)
                         .map(|chunk| {
@@ -651,108 +546,6 @@ impl ChunkMap {
     }
 }
 
-/// Where an activation raise to a rung stands against the pool's room
-/// ([`PoolPort::rise_room`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RiseRoom {
-    /// It fits now (or nothing is left to raise): the raise is taken.
-    Fits,
-    /// Short of room: `pieces` free chunks are what it takes, those free
-    /// now and those to empty, as a bind's runs of one chunk.
-    Short { pieces: u32 },
-    /// The rung's span, the reserved chunks and the `own` chunks its
-    /// owner's state takes at that rung, `need` chunks, past the pool's
-    /// `total`: with every other process moved off it, no move of state
-    /// ever makes the room.
-    Past { need: u32, own: u32, total: u32 },
-}
-
-/// Every tier's room and what is held in it, in one unit, kv pages
-/// ([`PoolPort::capacity_census`]). Each item of state counts one figure
-/// wherever it lies: a kv page one (the free slots of partly used list
-/// chunks are room: a list compaction frees them whole,
-/// [`crate::store::kv::KvStore::plan_list_compaction`]), guest state and
-/// tables their bytes as pages ([`crate::store::roles::Roles::footprint`]),
-/// recurrent state its units as pages. So a move between tiers changes no
-/// count of state; only new state raises `held`, and only state given back
-/// lowers it. Beside it, `slack`: the room the guest shapes hold open that
-/// no state fills (their chunks' unused slots, the disk chunks parked parts
-/// take past their bytes), room no other shape takes until it empties, so
-/// not free.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CapacityCensus {
-    /// Every tier's chunks for state, as pages: the device's under its
-    /// current rung, the host tier's and the disk tier's.
-    pub whole: u64,
-    /// What every tier holds, each item once.
-    pub held: u64,
-    /// Room held open that no state fills: not free, and no state.
-    pub slack: u64,
-    /// Of `held`, what only idle cache holds: free to the gate (the
-    /// policy lets it go under pressure).
-    pub idle: u64,
-    /// Of `held`, the second slots moves under way hold: room taken until
-    /// they land, though no state was added.
-    pub moving: u64,
-}
-
-/// What [`census_of`] counts: every tier's chunks and what they hold, in
-/// kv pages of `per_chunk` a chunk (1 where the kv list holds no bytes: a
-/// chunk is then the unit and `kv` is empty).
-pub(crate) struct CensusParts {
-    pub state_chunks: u32,
-    pub host_chunks: u32,
-    pub per_chunk: u64,
-    pub chunk_bytes: u64,
-    pub kv: KvCensus,
-    /// Guest state and tables, their bytes; of them, what lies on disk;
-    /// and the room their shapes hold open past them.
-    pub footprint: u64,
-    pub on_disk: u64,
-    pub slack: u64,
-    /// Recurrent state, in the census's unit.
-    pub rs: u64,
-    pub vm_swap_pages: u32,
-}
-
-/// The capacity census of `parts` ([`PoolPort::capacity_census`]): bytes
-/// become its unit through the chunk they fill, counted wide so a large
-/// footprint at many pages a chunk does not wrap.
-pub(crate) fn census_of(parts: &CensusParts) -> Option<CapacityCensus> {
-    let per_chunk = parts.per_chunk;
-    if per_chunk == 0 {
-        return None;
-    }
-    let chunk_bytes = parts.chunk_bytes.max(1);
-    let kv = &parts.kv;
-    let disk_chunks = u64::from(kv.disk_slots) / per_chunk;
-    let as_units = |bytes: u64| -> u64 {
-        let units = u128::from(bytes) * u128::from(per_chunk);
-        u64::try_from(units.div_ceil(u128::from(chunk_bytes))).unwrap_or(u64::MAX)
-    };
-    // The disk chunks parked parts take, past their bytes.
-    let disk_slack =
-        u64::try_from(u128::from(kv.guest_disk) * u128::from(chunk_bytes) / u128::from(per_chunk))
-            .unwrap_or(u64::MAX)
-            .saturating_sub(parts.on_disk);
-    Some(CapacityCensus {
-        whole: (u64::from(parts.state_chunks) + u64::from(parts.host_chunks) + disk_chunks)
-            .saturating_mul(per_chunk)
-            .saturating_add(u64::from(parts.vm_swap_pages)),
-        held: kv
-            .held
-            .saturating_add(as_units(parts.footprint))
-            .saturating_add(parts.rs),
-        slack: u64::try_from(
-            u128::from(parts.slack.saturating_add(disk_slack)) * u128::from(per_chunk)
-                / u128::from(chunk_bytes),
-        )
-        .unwrap_or(u64::MAX),
-        idle: kv.idle,
-        moving: kv.moving,
-    })
-}
-
 pub trait PoolPort: Send + Sync + 'static {
     /// The device's chunks by shape.
     fn chunk_stats(&self) -> ChunkStats;
@@ -766,7 +559,6 @@ pub trait PoolPort: Send + Sync + 'static {
         total.saturating_sub(free)
     }
     fn host_stats(&self) -> (u32, u32);
-    fn disk_stats(&self) -> (u32, u32);
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.chunk_stats().rs
     }
@@ -808,65 +600,24 @@ pub trait PoolPort: Send + Sync + 'static {
     fn holds_idle(&self) -> bool {
         self.reclaimable_idle() > 0
     }
-    /// No demand waits for room any more: what waited behind every demand
-    /// (a rung raised for throughput) is looked at now.
-    fn demand_over(&self) {}
-    /// Whether kv slots below the device are in use: cache may lie there.
-    fn holds_below_device(&self) -> bool {
-        true
-    }
     /// A reader outside the fleet (a peer's read, an export, a snapshot)
     /// holds pages of the kv store: its end gives them back, and is told
     /// ([`Self::set_room_signal`]).
     fn readers_hold(&self) -> bool {
         false
     }
-    /// Idle cache gives a waiter no more: what comes after it (the rung
-    /// lowered) is looked at now.
-    fn idle_out(&self) {}
     /// The device room a reclaim could make now as kv pages, counted now:
     /// what the kv cache alone holds, and on a shared pool the chunks
     /// checkpoints alone hold (their slots' whole chunks).
     fn idle_room(&self) -> u32 {
         self.reclaimable_idle()
     }
-    /// The kv pages the pool can still open for a waiter past those
-    /// `device_stats` counts free ([`Self::grow`] opens them). 0 where the
-    /// pool never grows.
-    fn commit_room(&self) -> u32 {
-        0
-    }
-    /// The host and disk slots only idle cache holds, `(host, disk)`: below
-    /// the device what the next demand may take by dropping them (keys only
-    /// order what goes), so the pressure report counts them as room, as [`Self::reclaimable_idle`]
-    /// is on the device. Every port states it; a pool with no tier below
-    /// the device states `(0, 0)`.
-    fn idle_below_device(&self) -> (u32, u32);
     fn suspend_capable(&self) -> bool;
     fn locus(&self) -> (usize, usize);
-    /// The rs units a seated lane may still claim as it decodes: a window
-    /// ring's page boundary takes a buffer page before the page behind the
-    /// window is let go. Fixed state slots never grow.
-    fn rs_growth(&self) -> RsUnits {
-        RsUnits::default()
-    }
     /// Room was freed or a fire retired: what waits on it beside the
     /// planner's own waiters (the rung, the segment walk) looks
     /// again.
     fn freed(&self) {}
-    /// Asks for `need` more of each shape than stands free now; true when
-    /// memory is on its way: `pages_freed` follows it, or, where the walk
-    /// maps nothing after all, the planner's `no_grow`.
-    fn grow(&self, need: super::Demand) -> bool {
-        let _ = need;
-        false
-    }
-    fn grow_rs(&self, need: RsUnits) -> bool {
-        self.grow(super::Demand {
-            kv_pages: 0,
-            rs: need,
-        })
-    }
     /// The device pages that, parked whole, make room for `rs` of the state
     /// shapes: a shared pool opens any chunk for any shape, so a state
     /// shortfall is met by moving kv out. 0 where state has pools of its
@@ -874,16 +625,6 @@ pub trait PoolPort: Send + Sync + 'static {
     fn rs_as_pages(&self, rs: RsUnits) -> u32 {
         let _ = rs;
         0
-    }
-    /// Whether `pid` holds device room the registry's page and state counts
-    /// do not see: guest state (its instances' scratch, parked role slots
-    /// lying on the device). Moving it frees chunks, so a process holding
-    /// only that is still a holder: the starvation endgame's "alone holds
-    /// what the pool holds" ([`super::ResidencyPlanner::sole_holder`]) is
-    /// false while one does. None where the pool keeps no guest state.
-    fn holds_device_room(&self, pid: ProcessId) -> bool {
-        let _ = pid;
-        false
     }
     /// Whether `pieces` free runs of `run` adjacent chunks stand for a
     /// guest's state now: what a bind short of room waits on
@@ -913,89 +654,17 @@ pub trait PoolPort: Send + Sync + 'static {
             .iter()
             .all(|&(run, pieces)| self.guest_room_free(run, pieces))
     }
-    /// `pid`'s whole restore placed by the store's takes themselves: its
-    /// `kv_pages` still to gather and `state` its serve takes, every piece
-    /// its unpark takes, in that order, then `bind` (a pending bind's runs)
-    /// in what they leave ([`crate::store::slots::SlotPool::place`]). The
-    /// one placement a restore is sent on ([`Self::restore_stands`]), its
-    /// moves are planned by (the map lays [`RestorePlacement::short`] in
-    /// the room its own takes leave) and the stall line reads: a check
-    /// that mirrored the takes would stand runs the restore's own takes
-    /// then break. Where the pool keeps no roles, `need`
-    /// (the runs the planner reads its step as) is placed beside `state`.
-    fn restore_placement(
-        &self,
-        pid: ProcessId,
-        need: &RunNeed,
-        state: RsUnits,
-        kv_pages: u32,
-        bind: &[(u32, u32)],
-    ) -> RestorePlacement {
-        let _ = (pid, kv_pages);
-        let stands = if bind.is_empty() {
-            self.guest_need_free(need, state)
-        } else {
-            bind.iter()
-                .all(|&(run, pieces)| self.room_beside_own(pid, run, pieces))
-        };
+    /// A restore placed by the store's takes: its serve's `state`, then
+    /// `need`'s runs in what that leaves.
+    fn restore_placement(&self, need: &RunNeed, state: RsUnits) -> RestorePlacement {
         RestorePlacement {
             opened: self.serve_opens(state),
-            room: None,
-            short: if stands {
+            short: if self.guest_need_free(need, state) {
                 RunNeed::default()
-            } else if bind.is_empty() {
-                need.clone()
             } else {
-                RunNeed::of(bind.iter().copied())
+                need.clone()
             },
-            bind_free_runs: None,
         }
-    }
-    /// Whether `pid`'s whole restore stands now ([`Self::restore_placement`]).
-    fn restore_stands(
-        &self,
-        pid: ProcessId,
-        need: &RunNeed,
-        state: RsUnits,
-        kv_pages: u32,
-        bind: &[(u32, u32)],
-    ) -> bool {
-        self.restore_placement(pid, need, state, kv_pages, bind)
-            .stands()
-    }
-    /// Holds for `pid`'s served restore what its placement chose: the free
-    /// chunks its unpark's pieces and then `bind`'s runs open
-    /// ([`crate::store::roles::Roles::reserve_restore`]), closed to every
-    /// other take until its unpark and bind take them or
-    /// [`Self::release_restore`]. Whether it was held (its placement
-    /// stands); `None` where the pool keeps no roles and holds nothing.
-    fn reserve_restore(&self, pid: ProcessId, bind: &[(u32, u32)]) -> Option<bool> {
-        let _ = (pid, bind);
-        None
-    }
-    /// `pid`'s reservation goes back: its restore failed, was queued again,
-    /// was withdrawn, landed with no bind pending, or its process is gone.
-    fn release_restore(&self, pid: ProcessId) {
-        let _ = pid;
-    }
-    /// The physical device chunks slot refs `refs` of engine shape `shape`
-    /// lie in: what a residency copy of them reads or writes, fenced
-    /// ([`Self::moving_out`]) until it lands. Empty where the pool keeps
-    /// no chunks.
-    fn copy_chunks(&self, shape: ::engine::chunk::ShapeId, refs: &[u32]) -> Vec<u32> {
-        let _ = (shape, refs);
-        Vec::new()
-    }
-    /// A residency move's copy reads `chunks` (physical) until
-    /// [`Self::moved_out`]: no raise takes them back for its activation
-    /// meanwhile ([`crate::store::slots::SlotPool::moving_out`]).
-    fn moving_out(&self, chunks: &[u32]) {
-        let _ = chunks;
-    }
-    /// The copy [`Self::moving_out`] named has landed, or will not; the
-    /// walk looks again (a raise that waited on it).
-    fn moved_out(&self, chunks: &[u32]) {
-        let _ = chunks;
     }
     /// The free physical chunks a restore's `state` would open as its serve
     /// takes it, lowest first after the shapes' partly filled chunks
@@ -1005,54 +674,11 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = state;
         Vec::new()
     }
-    /// Where `pid`'s raise of the activation to `rung` (tokens) stands now:
-    /// what a rung raise short of room waits on
-    /// ([`super::ResidencyPlanner::fund_rise`]), past the pool where the
-    /// rung beside `pid`'s own state never fits. `Fits` where the pool has
-    /// no rungs.
-    fn rise_room(&self, pid: ProcessId, rung: u32) -> RiseRoom {
-        let _ = (pid, rung);
-        RiseRoom::Fits
-    }
-    /// Whether `pieces` free runs of `run` adjacent chunks stand beside
-    /// the guest state `pid`'s restore retakes first (its parked dead
-    /// parts, [`crate::store::roles::Roles::fits_beside_unpark`]): room for
-    /// the bind that suspended it, past its own (else it is restored
-    /// straight back into the room its park gave, short again). Where the
-    /// pool keeps no guest state, the runs alone.
-    fn room_beside_own(&self, pid: ProcessId, run: u32, pieces: u32) -> bool {
-        let _ = pid;
-        self.guest_room_free(run, pieces)
-    }
-    /// Whether moving chunks will stand `pieces` free runs of `run`
-    /// adjacent chunks where free chunks are enough but scattered: a
-    /// compaction planned, the pool's walk asked to carry it out, or one on
-    /// its way. Where it is, no resident is moved for the bind; where no
-    /// moves could stand the runs, `false`. None where the pool keeps no
-    /// guest state.
-    fn compaction_comes(&self, run: u32, pieces: u32) -> bool {
-        let _ = (run, pieces);
-        false
-    }
-    /// Whether a compaction asked for a head is on its way: its moves
-    /// fenced, or planned and still plannable for runs that do not stand
-    /// yet ([`crate::store::shared::SharedPool::compaction_under_way`]).
-    /// It moves the head's room as an eviction in flight does.
-    fn compaction_under_way(&self) -> bool {
-        false
-    }
     /// The pool's census for a head short of runs of `run` chunks
     /// ([`crate::store::slots::SlotPool::census`]); empty where the pool
     /// keeps no guest state.
     fn chunk_census(&self, run: u32) -> String {
         let _ = run;
-        String::new()
-    }
-    /// What `pid`'s restore would take back and where the pool would put
-    /// it ([`crate::store::roles::Roles::unpark_census`]), for `need`;
-    /// empty where the pool keeps no roles.
-    fn unpark_census(&self, pid: ProcessId, need: Option<(u32, u32)>) -> String {
-        let _ = (pid, need);
         String::new()
     }
     /// Where the occupancy map's attribution of `pid` comes from, by
@@ -1084,35 +710,6 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = pids;
         ChunkMap::default()
     }
-    /// Which processes' parked state lies on the device in which physical
-    /// chunk of a shared pool (role slots a park found no room below for,
-    /// [`crate::store::roles::Roles::parked_chunk_slots`]), `except`'s left
-    /// out, and the chunks free now: what moving that state down a tier
-    /// ([`Self::move_parked_down`]) empties. Empty where the pool keeps no
-    /// chunks or nothing parked lies on the device.
-    fn parked_occupants(&self, except: ProcessId) -> ChunkMap {
-        let _ = except;
-        ChunkMap::default()
-    }
-    /// Moves the parked state `pids` left on the device down a tier, as the
-    /// load's tiers lie: to the host where it has room, and where it has
-    /// none kv on the host goes on down to disk first to make it (idle
-    /// cache, then the parked sets of `order`, the victim order), the disk
-    /// taking it only once no kv makes host room; to the disk at once
-    /// where the load states no host tier (unified memory). True when a move is on its way, whose landing tells
-    /// `planner` ([`ResidencyPlanner::parked_down_done`]); false when
-    /// nothing can move.
-    ///
-    /// [`ResidencyPlanner::parked_down_done`]: super::ResidencyPlanner::parked_down_done
-    fn move_parked_down(
-        &self,
-        planner: &std::sync::Arc<super::ResidencyPlanner>,
-        pids: &[ProcessId],
-        order: &[ProcessId],
-    ) -> bool {
-        let _ = (planner, pids, order);
-        false
-    }
     /// Has `signal` called each time device slots come free, whatever path
     /// gives them back (`SlotPool::set_room_signal`): how the planner hears
     /// of room it did not free itself. None where the pool keeps no slots.
@@ -1123,25 +720,6 @@ pub trait PoolPort: Send + Sync + 'static {
     /// head's runs are weighed against before the planner is woken.
     fn free_chunks(&self) -> u32 {
         self.chunk_stats().pages.0
-    }
-    /// The runs of adjacent chunks `pid`'s restore lays for its own parked
-    /// guest state before a bind's room, one entry per run length
-    /// ([`crate::store::roles::Roles::unpark_need`]): what the chunk map
-    /// must stand beside the runs of the bind that suspended it. Empty
-    /// where the pool keeps no guest state.
-    fn unpark_need(&self, pid: ProcessId) -> RunNeed {
-        let _ = pid;
-        RunNeed::default()
-    }
-    /// The physical chunks the kv `pages` lie in: each chunk, the slots it
-    /// holds in all, and how many of `pages` lie there. Empty where the
-    /// pool keeps no chunks.
-    fn kv_pages_by_chunk(
-        &self,
-        pages: &[crate::store::kv::page_table::PhysicalKvPageId],
-    ) -> Vec<(u32, u32, u32)> {
-        let _ = pages;
-        Vec::new()
     }
     /// The chunks the device pool holds for kv and state at most (its
     /// chunks past the reserved and the activation's): the most runs of
@@ -1168,30 +746,16 @@ pub trait PoolPort: Send + Sync + 'static {
     fn pack_kv(&self) -> u32 {
         0
     }
+    /// Whether [`Self::pack_kv`] may lay the pages held together now, so that
+    /// room freed among them comes to whole chunks.
+    fn packs_kv(&self) -> bool {
+        true
+    }
     /// The longest run of adjacent chunks any arrangement of the pool lays
     /// for state ([`crate::store::slots::SlotPool::longest_run_most`]);
     /// `u32::MAX` where the pool keeps no chunks.
     fn longest_run_most(&self) -> u32 {
         u32::MAX
-    }
-    /// Every tier's room and what is held in it, in one unit, kv pages,
-    /// read now ([`CapacityCensus`]): what the capacity gate is read from
-    /// ([`super::inner::CapacityGate`]). `None` where the pool keeps no
-    /// chunks (the tests' own pools).
-    fn capacity_census(&self) -> Option<CapacityCensus> {
-        None
-    }
-    /// The device's list chunks a list compaction would empty for
-    /// `wanted` whole chunks, the processes `may_fence` names fenced for it
-    /// ([`crate::store::kv::KvStore::plan_list_compaction`]); `None` where
-    /// none empties, or the pool keeps no chunks.
-    fn plan_list_compaction(
-        &self,
-        wanted: u32,
-        may_move: crate::store::kv::MayMove<'_>,
-    ) -> Option<crate::store::kv::ListCompaction> {
-        let _ = (wanted, may_move);
-        None
     }
     /// The guest state and tables `pid`'s binds took, as pages counted as
     /// [`CapacityCensus::held`] counts them; 0 where the pool keeps none.
@@ -1218,6 +782,11 @@ pub trait PoolPort: Send + Sync + 'static {
     fn asking(&self) -> bool {
         false
     }
+    /// Whether the pool ends short of what it was stated because this
+    /// engine's device refused it a segment.
+    fn device_refuses(&self) -> bool {
+        false
+    }
     /// Asks it for the room of a need short of `room` whole chunks, `kv`
     /// pages and `rs`, and calls `then` once it answered.
     fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
@@ -1236,12 +805,6 @@ pub trait PoolPort: Send + Sync + 'static {
     fn guest_state_all_of(&self, pid: ProcessId) -> bool {
         let _ = pid;
         false
-    }
-    /// The chunks the governor's target holds back from state
-    /// ([`crate::store::shared::SharedPool::held_back_chunks`]): room only
-    /// the target's rise gives. 0 where none is held back.
-    fn held_back(&self) -> u32 {
-        0
     }
     /// The device pool's count of room given back (a chunk opened for
     /// state, [`crate::store::slots::SlotPool::room_gives`]): moved since
@@ -1290,47 +853,11 @@ pub trait PoolPort: Send + Sync + 'static {
     /// retention keys let go unasked, so the sets' next write lands in
     /// place; returns how many were dropped.
     fn reclaim_sharing(&self, working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize;
-    fn prepare_sweep(
-        &self,
-        keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        room: usize,
-        order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn>;
-    fn prepare_demote(&self, room: usize) -> Option<crate::store::kv::KvResidencyTxn>;
-    /// [`Self::prepare_demote`] of what opens whole chunks, the pages of
-    /// `chunks` of them
-    /// ([`crate::store::kv::KvStore::prepare_demote_chunks`]).
-    fn prepare_demote_chunks(&self, chunks: u32) -> Option<crate::store::kv::KvResidencyTxn> {
-        let _ = chunks;
-        None
-    }
     /// States which idle cache its rows let on the host, to an engine that
     /// moves it there itself; nothing where the stores move it.
     fn restate_movable(&self) {}
-    /// Idle cache a `retention/tiers` row keeps off the device, to move
-    /// down now.
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn>;
     /// Idle cache a `retention/tiers` row allows nowhere it is, dropped now.
     fn drop_disallowed(&self) -> usize;
-    /// [`Self::prepare_sweep`] of the tails past the heads `order` names
-    /// alone: those heads stay however few pages move.
-    fn prepare_tail_sweep(
-        &self,
-        keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        room: usize,
-        order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        let _ = (keep, room, order, wanted);
-        None
-    }
-    /// Idle cache parked on the host, up to `room` pages, going on down to
-    /// disk, lowest key first. `None` where nothing goes.
-    fn prepare_spill(&self, room: usize) -> Option<crate::store::kv::KvSpillTxn> {
-        let _ = room;
-        None
-    }
 }
 
 pub struct RegistryPool {
@@ -1339,31 +866,12 @@ pub struct RegistryPool {
     suspend_capable: bool,
     /// Shard-autonomous VM swap capacity (pages), when `VmPool` manages swap tiers.
     vm_swap_pages: u32,
-    /// A shared pool's segment walker: what waiters are short reaches its
-    /// demand, so it commits segments ahead of them.
-    shared: Option<crate::store::shared::SharedGrow>,
 }
 
 impl RegistryPool {
-    /// Guest bytes `of` reads from the roles, as pages counted as
-    /// [`CapacityCensus::held`] counts them; 0 where the pool keeps none.
-    fn guest_bytes_as_pages(&self, of: impl FnOnce(&crate::store::roles::Roles) -> u64) -> u64 {
-        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
-            return 0;
-        };
-        let Some(roles) = stores.roles.as_ref() else {
-            return 0;
-        };
-        let bytes = of(&roles.lock().unwrap());
-        let chunk_bytes = stores.shared.as_ref().map_or(1, |shared| {
-            shared.lock().unwrap().pool().chunk_bytes().max(1)
-        });
-        (bytes * u64::from(self.chunks_as_pages(1))).div_ceil(chunk_bytes)
-    }
-
     /// The fewest chunks `pid`'s own state takes on the device, wherever
     /// it lies: per shape, the slots of its kv pages that leave with it,
-    /// its state's (records, lists, windows) and its guest state's, packed
+    /// its state's (records, lists, windows), packed
     /// whole, with the slots `beside` them. No arrangement of the pool lays
     /// them in fewer, so a need counted beside them is one no move under it
     /// ever meets.
@@ -1379,13 +887,8 @@ impl RegistryPool {
             self.model,
             self.engine,
         );
-        // Read before the pools' locks, as `chunk_occupants` does: the
-        // roles and the state store take the shared pool's lock themselves.
-        let guest = stores
-            .roles
-            .as_ref()
-            .map(|roles| roles.lock().unwrap().guest_chunk_slots(&[pid]))
-            .unwrap_or_default();
+        // Read before the pools' locks: the state store takes the shared
+        // pool's lock itself.
         let state_sets =
             crate::inferlet::process::residency::rs_working_set_ids(pid, self.model, self.engine);
         let state = if state_sets.is_empty() {
@@ -1411,11 +914,6 @@ impl RegistryPool {
                     *slots.entry(shape).or_default() += refs.len() as u64;
                 }
             }
-            for (logical, _, count) in guest {
-                if let Some(shape) = pool.pool().chunk_shape(logical) {
-                    *slots.entry(shape).or_default() += u64::from(count);
-                }
-            }
             for &(shape, asked) in beside {
                 *slots.entry(shape).or_default() += asked;
             }
@@ -1439,18 +937,11 @@ impl RegistryPool {
             engine,
             suspend_capable,
             vm_swap_pages: 0,
-            shared: None,
         }
     }
 
     pub fn with_vm_swap_pages(mut self, vm_swap_pages: u32) -> Self {
         self.vm_swap_pages = vm_swap_pages;
-        self
-    }
-
-    /// Grows a shared pool's segments for the pages waiters are short.
-    pub fn with_shared_grow(mut self, grow: crate::store::shared::SharedGrow) -> Self {
-        self.shared = Some(grow);
         self
     }
 
@@ -1501,18 +992,13 @@ impl RegistryPool {
 }
 
 impl PoolPort for RegistryPool {
-    /// Where the pool's pages keep their ids across a move (the shard
-    /// swaps them, [`super::exec::vm_backed`]) a fire held out of the
-    /// engine finds its pages and records where it left them once its
-    /// process is back; elsewhere none is given back.
+    /// The pool's pages keep their ids across a move (the shard swaps them):
+    /// a fire held out of the engine finds its pages and records where it left
+    /// them once its process is back.
     fn give_back_held(
         &self,
         pid: ProcessId,
     ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
-        let stores = crate::store::registry::get(self.model, self.engine);
-        if !super::exec::vm_backed(self.engine, &stores) {
-            return Box::pin(std::future::ready(0));
-        }
         Box::pin(crate::scheduler::give_back_held(self.engine, pid))
     }
 
@@ -1554,18 +1040,7 @@ impl PoolPort for RegistryPool {
             });
             return (self.vm_swap_pages.saturating_sub(used), self.vm_swap_pages);
         }
-        self.count_kv("planner-host-stats", |kv| {
-            (kv.host_swap_available() as u32, kv.host_swap_capacity())
-        })
-    }
-
-    fn disk_stats(&self) -> (u32, u32) {
-        if self.vm_swap_pages > 0 {
-            return (0, 0);
-        }
-        self.count_kv("planner-disk-stats", |kv| {
-            (kv.disk_swap_available() as u32, kv.disk_swap_capacity())
-        })
+        (0, 0)
     }
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
@@ -1585,20 +1060,7 @@ impl PoolPort for RegistryPool {
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
-        if self.vm_swap_pages > 0 {
-            return self.count_rs(|rs| rs.vm_swap_units(self.vm_swap_pages));
-        }
-        let (free, total, disk) =
-            self.count_rs(|rs| (rs.host_available(), rs.host_capacity(), rs.disk_slots()));
-        // Where state parks on disk too (no host row free, no host tier on
-        // unified memory), the disk's room is room below: read outside the
-        // rs store's lock (the slot file is the kv store's).
-        let Some(disk) = disk else {
-            return (free, total);
-        };
-        let chunks = u32::try_from(disk.free_chunks()).unwrap_or(u32::MAX);
-        let below = self.with_rs(|rs| rs.disk_units(chunks));
-        (free.add(below), total.add(below))
+        self.count_rs(|rs| rs.vm_swap_units(self.vm_swap_pages))
     }
 
     fn guest_room_free(&self, run: u32, pieces: u32) -> bool {
@@ -1627,98 +1089,6 @@ impl PoolPort for RegistryPool {
             })
     }
 
-    fn restore_placement(
-        &self,
-        pid: ProcessId,
-        need: &RunNeed,
-        state: RsUnits,
-        kv_pages: u32,
-        bind: &[(u32, u32)],
-    ) -> RestorePlacement {
-        use crate::store::slots::OwnPiece;
-        let roles_and_shared = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| Some((stores.shared.clone()?, stores.roles.clone()?)));
-        let Some((shared, roles)) = roles_and_shared else {
-            let stands = self.guest_need_free(need, state);
-            return RestorePlacement {
-                opened: self.serve_opens(state),
-                room: None,
-                short: if stands {
-                    RunNeed::default()
-                } else {
-                    need.clone()
-                },
-                bind_free_runs: None,
-            };
-        };
-        // Its kv pages first, as its grant takes them before its serve's
-        // state and its unpark: the takes read under the pool's lock and
-        // let go, the roles taking it themselves.
-        let takes = {
-            let shared = shared.lock().unwrap();
-            let mut takes: Vec<_> = shared.kv_takes(kv_pages).into_iter().collect();
-            takes.extend(shared.state_takes(state));
-            takes
-        };
-        let (own, placement) = roles.lock().unwrap().restore_placement(pid, &takes);
-        let pool_alone = |rest: &[OwnPiece]| shared.lock().unwrap().pool().opens_alone(rest);
-        RestorePlacement::of(&own, &placement, bind, pool_alone)
-    }
-
-    fn reserve_restore(&self, pid: ProcessId, bind: &[(u32, u32)]) -> Option<bool> {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.roles)
-            .map(|roles| roles.lock().unwrap().reserve_restore(pid, bind))
-    }
-
-    fn release_restore(&self, pid: ProcessId) {
-        if let Some(roles) =
-            crate::store::registry::try_get(self.model, self.engine).and_then(|stores| stores.roles)
-        {
-            roles.lock().unwrap().release_claim(pid);
-        }
-    }
-
-    fn copy_chunks(&self, shape: ::engine::chunk::ShapeId, refs: &[u32]) -> Vec<u32> {
-        let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-        else {
-            return Vec::new();
-        };
-        let shared = shared.lock().unwrap();
-        let Some(pool_shape) = shared.pool_shape(shape) else {
-            return Vec::new();
-        };
-        let mut chunks: Vec<u32> = refs
-            .iter()
-            .filter_map(|&slot_ref| {
-                shared
-                    .pool()
-                    .physical(shared.slot(pool_shape, slot_ref).chunk)
-            })
-            .collect();
-        chunks.sort_unstable();
-        chunks.dedup();
-        chunks
-    }
-
-    fn moving_out(&self, chunks: &[u32]) {
-        if let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-        {
-            shared.lock().unwrap().pool_mut().moving_out(chunks);
-        }
-    }
-
-    fn moved_out(&self, chunks: &[u32]) {
-        if let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-        {
-            shared.lock().unwrap().pool_mut().moved_out(chunks);
-        }
-        crate::store::shared::ask_walk(self.engine);
-    }
-
     fn serve_opens(&self, state: RsUnits) -> Vec<u32> {
         if state.is_zero() {
             return Vec::new();
@@ -1732,43 +1102,12 @@ impl PoolPort for RegistryPool {
             .unwrap_or_default()
     }
 
-    fn rise_room(&self, pid: ProcessId, rung: u32) -> RiseRoom {
-        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
-            return RiseRoom::Fits;
-        };
-        let Some(shared) = stores.shared.clone() else {
-            return RiseRoom::Fits;
-        };
-        let own = self.own_chunks(&stores, &shared, pid, &[]);
-        shared.lock().unwrap().rise_room(rung, own)
-    }
-
     fn guest_free_runs(&self, run: u32) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
             .map_or(0, |shared| {
                 shared.lock().unwrap().pool().free_chunk_runs(run)
             })
-    }
-
-    fn holds_device_room(&self, pid: ProcessId) -> bool {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.roles)
-            .is_some_and(|roles| {
-                let roles = roles.lock().unwrap();
-                roles.holds_guest_state(pid)
-                    || roles
-                        .parked_chunk_slots(ProcessId::nil())
-                        .iter()
-                        .any(|&(_, holder, _)| holder == pid)
-            })
-    }
-
-    fn room_beside_own(&self, pid: ProcessId, run: u32, pieces: u32) -> bool {
-        match crate::store::registry::try_get(self.model, self.engine).and_then(|s| s.roles) {
-            Some(roles) => roles.lock().unwrap().fits_beside_unpark(pid, run, pieces),
-            None => self.guest_room_free(run, pieces),
-        }
     }
 
     fn occupancy_sources(&self, pid: ProcessId) -> String {
@@ -1783,11 +1122,6 @@ impl PoolPort for RegistryPool {
             self.model,
             self.engine,
         );
-        let guest = stores
-            .roles
-            .as_ref()
-            .map(|roles| roles.lock().unwrap().guest_items_census(pid))
-            .unwrap_or_default();
         let rs_sets =
             crate::inferlet::process::residency::rs_working_set_ids(pid, self.model, self.engine);
         let rs = if rs_sets.is_empty() {
@@ -1811,7 +1145,7 @@ impl PoolPort for RegistryPool {
                 refs.iter().filter_map(move |&slot_ref| {
                     let shape = shape?;
                     let slot = pool.slot(shape, slot_ref);
-                    let physical = pool.pool().physical(slot.chunk)?;
+                    let physical = slot.chunk;
                     Some(format!(
                         "shape {engine:?} chunk {physical} (used {})",
                         pool.pool().chunk_used(slot.chunk)
@@ -1819,17 +1153,7 @@ impl PoolPort for RegistryPool {
                 })
             })
             .collect();
-        format!(
-            "kv_movable_pages={kv} rs_private=[{}] guest=[{guest}]",
-            rs.join(", ")
-        )
-    }
-
-    fn unpark_census(&self, pid: ProcessId, need: Option<(u32, u32)>) -> String {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.roles)
-            .map(|roles| roles.lock().unwrap().unpark_census(pid, need))
-            .unwrap_or_default()
+        format!("kv_movable_pages={kv} rs_private=[{}]", rs.join(", "))
     }
 
     fn chunk_census(&self, run: u32) -> String {
@@ -1846,22 +1170,6 @@ impl PoolPort for RegistryPool {
             .unwrap_or_default()
     }
 
-    fn compaction_under_way(&self) -> bool {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-            .is_some_and(|shared| shared.lock().unwrap().compaction_under_way())
-    }
-
-    fn compaction_comes(&self, run: u32, pieces: u32) -> bool {
-        let comes = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-            .is_some_and(|shared| shared.lock().unwrap().compaction_comes(run, pieces));
-        if comes {
-            crate::store::shared::ask_walk(self.engine);
-        }
-        comes
-    }
-
     fn free_chunks(&self) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
@@ -1875,39 +1183,26 @@ impl PoolPort for RegistryPool {
         let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
             return;
         };
-        // The device's slots, the host tier's, and the kv store's host and
-        // disk slots: every tier room comes back on.
-        use crate::store::slots::RoomTier;
         if let Some(shared) = &stores.shared {
             let shared = shared.lock().unwrap();
             let list = shared.list().map(|list| list.pool);
-            shared
-                .pool()
-                .set_room_signal(signal.clone(), RoomTier::Device, list);
-        }
-        if let Some(host) = &stores.host {
-            let host = host.lock().unwrap();
-            let list = host.list().map(|list| list.pool);
-            host.pool()
-                .set_room_signal(signal.clone(), RoomTier::Swap, list);
+            shared.pool().set_room_signal(
+                signal.clone(),
+                crate::store::slots::RoomTier::Device,
+                list,
+            );
         }
         crate::store::registry::with_kv_lock(&stores.kv, "planner-room-signal", |kv| {
             kv.set_room_signal(signal);
         });
     }
 
-    fn unpark_need(&self, pid: ProcessId) -> RunNeed {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.roles)
-            .map_or_else(RunNeed::default, |roles| {
-                RunNeed::of(roles.lock().unwrap().unpark_need(pid))
-            })
-    }
-
     fn state_chunks(&self) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
-            .map_or(u32::MAX, |shared| shared.lock().unwrap().state_chunks_now())
+            .map_or(u32::MAX, |shared| {
+                shared.lock().unwrap().state_chunks_most()
+            })
     }
 
     fn others_chunks_most(&self, pid: ProcessId) -> u32 {
@@ -1958,6 +1253,12 @@ impl PoolPort for RegistryPool {
         self.with_kv_take("planner-pack", |kv| kv.pack_room())
     }
 
+    fn packs_kv(&self) -> bool {
+        crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .is_none_or(|shared| shared.lock().unwrap().packs_now())
+    }
+
     fn longest_run_most(&self) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
@@ -1966,84 +1267,12 @@ impl PoolPort for RegistryPool {
             })
     }
 
-    fn capacity_census(&self) -> Option<CapacityCensus> {
-        let stores = crate::store::registry::try_get(self.model, self.engine)?;
-        let (state_chunks, list, chunk_bytes) = {
-            let shared = stores.shared.as_ref()?.lock().unwrap();
-            (
-                shared.state_chunks_now(),
-                shared.list()?,
-                shared.pool().chunk_bytes(),
-            )
-        };
-        let host_chunks = stores.host.as_ref().map_or(0, |host| {
-            let host = host.lock().unwrap();
-            host.pool()
-                .total_chunks()
-                .saturating_sub(host.pool().reserved_chunks())
-        });
-        let (footprint, on_disk, slack) = stores.roles.as_ref().map_or((0, 0, 0), |roles| {
-            let roles = roles.lock().unwrap();
-            (roles.footprint(), roles.footprint_on_disk(), roles.slack())
-        });
-        let units = self.with_rs(|rs| rs.census_units());
-        // A kv list of no bytes holds nothing: the census counts chunks and
-        // leaves its pages out.
-        let (kv, per_chunk, rs) = if list.slot_bytes == 0 {
-            let chunks = stores
-                .shared
-                .as_ref()
-                .map_or(0, |shared| shared.lock().unwrap().chunks_for(units));
-            (KvCensus::default(), 1, chunks)
-        } else {
-            (
-                self.with_kv_tagged("planner-capacity-census", |kv| kv.census()),
-                u64::from(list.slots_per_chunk),
-                u64::from(self.rs_as_pages(units)),
-            )
-        };
-        census_of(&CensusParts {
-            state_chunks,
-            host_chunks,
-            per_chunk,
-            chunk_bytes,
-            kv,
-            footprint,
-            on_disk,
-            slack,
-            rs,
-            vm_swap_pages: if list.slot_bytes == 0 {
-                0
-            } else {
-                self.vm_swap_pages
-            },
-        })
-    }
-
-    fn plan_list_compaction(
-        &self,
-        wanted: u32,
-        may_move: crate::store::kv::MayMove<'_>,
-    ) -> Option<crate::store::kv::ListCompaction> {
-        if self.vm_swap_pages > 0 || crate::store::vm::tracker(self.engine).is_some() {
-            return None;
-        }
-        crate::store::registry::try_get(self.model, self.engine)?
-            .shared
-            .as_ref()?;
-        self.with_kv_tagged("planner-list-compaction", |kv| {
-            kv.plan_list_compaction(wanted, may_move)
-        })
-    }
-
     fn guest_pages_of(&self, pid: ProcessId) -> u64 {
-        self.guest_bytes_as_pages(|roles| roles.footprint_of(pid))
-            + self.guest_fixed_pages_of(pid).unwrap_or(0)
+        self.guest_fixed_pages_of(pid).unwrap_or(0)
     }
 
     fn guest_device_pages_of(&self, pid: ProcessId) -> u64 {
-        self.guest_bytes_as_pages(|roles| roles.device_footprint_of(pid))
-            + self.guest_fixed_pages_of(pid).unwrap_or(0)
+        self.guest_fixed_pages_of(pid).unwrap_or(0)
     }
 
     fn guest_closes(&self) -> u64 {
@@ -2063,6 +1292,10 @@ impl PoolPort for RegistryPool {
 
     fn asking(&self) -> bool {
         crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.asking())
+    }
+
+    fn device_refuses(&self) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.device_refuses())
     }
 
     fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
@@ -2087,12 +1320,6 @@ impl PoolPort for RegistryPool {
     fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
         let chunks = crate::store::vm::tracker(self.engine)?.guest_chunks_of(pid)?;
         Some(u64::from(self.chunks_as_pages(chunks)))
-    }
-
-    fn held_back(&self) -> u32 {
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-            .map_or(0, |shared| shared.lock().unwrap().held_back_chunks())
     }
 
     fn room_gives(&self) -> u64 {
@@ -2127,14 +1354,6 @@ impl PoolPort for RegistryPool {
         };
         let sets =
             crate::inferlet::process::residency::kv_working_sets_for(pids, self.model, self.engine);
-        // The guest state they hold in Instance chunks (dead between fires,
-        // given back at their park), read before the pools' locks: the
-        // roles take the device pool's lock themselves.
-        let guest = stores
-            .roles
-            .as_ref()
-            .map(|roles| roles.lock().unwrap().guest_chunk_slots(pids))
-            .unwrap_or_default();
         // Their state's slots (records, its lists and windows): every slot of
         // every shape a candidate holds empties with it. Read before the
         // pools' locks, as the state store takes the shared pool's itself.
@@ -2183,14 +1402,13 @@ impl PoolPort for RegistryPool {
                         continue;
                     };
                     let slot = pool.slot(list.pool, credit);
-                    if let Some(physical) = pool.pool().physical(slot.chunk) {
-                        let at = physical as usize;
-                        if counts[at] == 0 {
-                            touched.push(physical);
-                            used[at] = pool.pool().chunk_used(slot.chunk);
-                        }
-                        counts[at] += 1;
+                    let physical = slot.chunk;
+                    let at = physical as usize;
+                    if counts[at] == 0 {
+                        touched.push(physical);
+                        used[at] = pool.pool().chunk_used(slot.chunk);
                     }
+                    counts[at] += 1;
                 }
                 for physical in touched.drain(..) {
                     let at = physical as usize;
@@ -2209,12 +1427,10 @@ impl PoolPort for RegistryPool {
                     };
                     for &slot_ref in refs {
                         let slot = pool.slot(shape, slot_ref);
-                        if let Some(physical) = pool.pool().physical(slot.chunk) {
-                            *counts.entry(physical).or_default() += 1;
-                            by.entry(physical).or_insert_with(|| {
-                                (pool.pool().chunk_used(slot.chunk), Vec::new())
-                            });
-                        }
+                        let physical = slot.chunk;
+                        *counts.entry(physical).or_default() += 1;
+                        by.entry(physical)
+                            .or_insert_with(|| (pool.pool().chunk_used(slot.chunk), Vec::new()));
                     }
                 }
                 for (physical, slots) in counts {
@@ -2225,17 +1441,6 @@ impl PoolPort for RegistryPool {
                     }
                 }
             }
-            for (logical, pid, slots) in guest {
-                if let Some(physical) = pool.pool().physical(logical) {
-                    let entry = by
-                        .entry(physical)
-                        .or_insert_with(|| (pool.pool().chunk_used(logical), Vec::new()));
-                    match entry.1.iter_mut().find(|(held, _)| *held == pid) {
-                        Some((_, count)) => *count += slots,
-                        None => entry.1.push((pid, slots)),
-                    }
-                }
-            }
             ChunkMap {
                 held: by
                     .into_iter()
@@ -2243,200 +1448,8 @@ impl PoolPort for RegistryPool {
                     .collect(),
                 free: pool.pool().state_open_chunks(),
                 headroom: Some(pool.pool().headroom()),
-                segment_chunks: pool.pool().segments().run_chunks(),
             }
         })
-    }
-
-    fn parked_occupants(&self, except: ProcessId) -> ChunkMap {
-        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
-            return ChunkMap::default();
-        };
-        let (Some(shared), Some(roles)) = (stores.shared.clone(), stores.roles.clone()) else {
-            return ChunkMap::default();
-        };
-        // Read before the pool's lock: the roles take it themselves.
-        let parked = roles.lock().unwrap().parked_chunk_slots(except);
-        let pool = shared.lock().unwrap();
-        let mut by: std::collections::BTreeMap<u32, (u32, Vec<(ProcessId, u32)>)> =
-            std::collections::BTreeMap::new();
-        for (logical, pid, slots) in parked {
-            if let Some(physical) = pool.pool().physical(logical) {
-                let entry = by
-                    .entry(physical)
-                    .or_insert_with(|| (pool.pool().chunk_used(logical), Vec::new()));
-                match entry.1.iter_mut().find(|(held, _)| *held == pid) {
-                    Some((_, count)) => *count += slots,
-                    None => entry.1.push((pid, slots)),
-                }
-            }
-        }
-        ChunkMap {
-            held: by
-                .into_iter()
-                .map(|(chunk, (used, by))| ChunkHeld { chunk, used, by })
-                .collect(),
-            free: pool.pool().state_open_chunks(),
-            headroom: Some(pool.pool().headroom()),
-            segment_chunks: pool.pool().segments().run_chunks(),
-        }
-    }
-
-    fn move_parked_down(
-        &self,
-        planner: &std::sync::Arc<super::ResidencyPlanner>,
-        pids: &[ProcessId],
-        order: &[ProcessId],
-    ) -> bool {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return false;
-        }
-        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
-            return false;
-        };
-        // Their kv left on the device first: a page every reader of which
-        // is evicted (a prompt prefix several forks share, held at each
-        // eviction by another reader or a key) is theirs together, counted
-        // in the map as theirs (`chunk_occupants` of the evicted), and goes
-        // down a tier once with their sets, every reader's refs pointing
-        // there. Passed over, it would hold its chunk for good, no process
-        // its holder, a head short of it unserved.
-        let kv_sets: Vec<(crate::store::kv::page_table::WorkingSetId, u64)> = pids
-            .iter()
-            .flat_map(|&pid| {
-                crate::inferlet::process::residency::kv_working_set_ids_in_order(
-                    pid,
-                    self.model,
-                    self.engine,
-                )
-            })
-            .map(|ws| (ws, 0))
-            .collect();
-        if !kv_sets.is_empty() {
-            // What a restore under way reads stays: it would bring it back.
-            let keep: HashSet<crate::store::kv::page_table::WorkingSetId> = planner
-                .restoring_pids()
-                .into_iter()
-                .flat_map(|pid| {
-                    crate::inferlet::process::residency::kv_working_set_ids(
-                        pid,
-                        self.model,
-                        self.engine,
-                    )
-                })
-                .collect();
-            let sweep = self.with_kv_tagged("planner-park-down", |kv| {
-                kv.prepare_sweep(
-                    &keep,
-                    usize::MAX,
-                    &kv_sets,
-                    usize::MAX,
-                    crate::policy::retention::Installed,
-                )
-            });
-            match sweep {
-                Ok(Some(txn)) => {
-                    super::exec::spawn_move_out(
-                        planner.clone(),
-                        txn,
-                        "parked kv move down",
-                        super::ResidencyPlanner::parked_down_done,
-                    );
-                    return true;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "planner: parked kv's move down refused");
-                }
-            }
-        }
-        // An evicted process's state left on the device at its eviction
-        // (records and rs list slots its suspend found no row for, or still
-        // settling then) goes down with its parked role slots: left there,
-        // queued processes waiting to be restored would hold chunks no move
-        // frees.
-        let sets: HashSet<crate::store::rs::RsWorkingSetId> = pids
-            .iter()
-            .flat_map(|&pid| {
-                crate::inferlet::process::residency::rs_working_set_ids(
-                    pid,
-                    self.model,
-                    self.engine,
-                )
-            })
-            .collect();
-        let rs = if sets.is_empty() {
-            None
-        } else {
-            stores.rs.lock().unwrap().prepare_suspend(&sets)
-        };
-        let Some(roles) = stores.roles.clone() else {
-            if rs.is_some() {
-                super::exec::spawn_park_down(planner.clone(), pids.to_vec(), None, rs);
-                return true;
-            }
-            return false;
-        };
-        let holders: Vec<crate::store::roles::Holder> = pids.to_vec();
-        // The host first where the load states one; with none (unified
-        // memory) the disk at once.
-        let down = roles
-            .lock()
-            .unwrap()
-            .prepare_park_down(&holders, stores.host.is_none());
-        if down.txn.is_some() || rs.is_some() {
-            super::exec::spawn_park_down(planner.clone(), pids.to_vec(), down.txn, rs);
-            return true;
-        }
-        if let Some(host) = stores.host.as_ref().filter(|_| down.host_chunks > 0) {
-            // The host is short: what it holds of kv goes on down to disk
-            // to make the room, the cache's first, then the parked sets',
-            // lowest first, so the tiers keep the newer above the older.
-            let chunks = u32::try_from(down.host_chunks).unwrap_or(u32::MAX);
-            let wanted = usize::try_from(host.lock().unwrap().list_slots_for_chunks(chunks))
-                .unwrap_or(usize::MAX)
-                .max(1);
-            let sets: Vec<crate::store::kv::page_table::WorkingSetId> = order
-                .iter()
-                .flat_map(|&pid| {
-                    crate::inferlet::process::residency::kv_working_set_ids_in_order(
-                        pid,
-                        self.model,
-                        self.engine,
-                    )
-                })
-                .collect();
-            let spill = self.with_kv_tagged("planner-park-down", |kv| {
-                kv.prepare_spill(wanted, crate::policy::retention::Installed)
-                    .or_else(|| kv.prepare_parked_spill(wanted, &sets))
-            });
-            if let Some(txn) = spill {
-                // The state goes down once the spill has made the room:
-                // the next move down takes it.
-                if let Some(rs) = rs {
-                    stores.rs.lock().unwrap().abort_suspend(rs);
-                }
-                super::exec::spawn_spill(
-                    planner.clone(),
-                    txn,
-                    super::ResidencyPlanner::parked_down_done,
-                );
-                return true;
-            }
-        }
-        // No kv on the host to make room (or pages settled on their disk
-        // copies made it with nothing to copy): the host where it has room
-        // now, else the disk.
-        match roles.lock().unwrap().prepare_park_down(&holders, true).txn {
-            Some(txn) => {
-                super::exec::spawn_park_down(planner.clone(), pids.to_vec(), Some(txn), None);
-                true
-            }
-            None => false,
-        }
     }
 
     fn chunks_as_pages(&self, chunks: u32) -> u32 {
@@ -2516,49 +1529,14 @@ impl PoolPort for RegistryPool {
             || self.with_rs(|rs| rs.holds_checkpoints())
     }
 
-    fn holds_below_device(&self) -> bool {
-        self.with_kv_tagged("planner-below", |kv| kv.holds_below_device())
-    }
-
     fn readers_hold(&self) -> bool {
         self.with_kv_tagged("planner-readers", |kv| kv.readers_hold())
-    }
-
-    fn demand_over(&self) {
-        if let Some(shared) = &self.shared {
-            shared.wake();
-        }
-    }
-
-    fn idle_out(&self) {
-        if let Some(shared) = &self.shared {
-            shared.wake();
-        }
     }
 
     fn idle_room(&self) -> u32 {
         let pages = self.with_kv_tagged("planner-idle-room", |kv| kv.reclaimable_cache_pages_now());
         let state = self.with_rs(|rs| rs.cache_only());
         pages.saturating_add(self.rs_as_pages(state))
-    }
-
-    fn commit_room(&self) -> u32 {
-        // No walk, no commit.
-        if self.shared.is_none() {
-            return 0;
-        }
-        crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-            .map_or(0, |shared| {
-                let slots = shared.lock().unwrap().commit_room_slots();
-                u32::try_from(slots).unwrap_or(u32::MAX)
-            })
-    }
-
-    fn idle_below_device(&self) -> (u32, u32) {
-        self.with_kv_tagged("planner-idle-below-device", |kv| {
-            kv.droppable_below_device(crate::policy::retention::Installed)
-        })
     }
 
     fn suspend_capable(&self) -> bool {
@@ -2574,38 +1552,12 @@ impl PoolPort for RegistryPool {
         count: u32,
     ) -> Option<Vec<crate::store::kv::page_table::PhysicalKvPageId>> {
         self.with_kv_take("planner-reserve", |kv| {
-            let pages = kv.reserve_device_pages(count as usize);
-            // Short is marked once the asker is queued ([`Self::grow`]): the
-            // rung comes down for a mark no one is queued for.
-            if self.shared.is_some() && pages.is_some() {
-                kv.clear_short();
-            }
-            pages
+            kv.reserve_device_pages(count as usize)
         })
     }
 
     fn freed(&self) {
-        crate::store::shared::rung_changed(self.engine);
-        if let Some(shared) = &self.shared {
-            shared.room_freed();
-        }
-    }
-
-    fn grow(&self, need: super::Demand) -> bool {
-        if let Some(shared) = &self.shared {
-            if need.kv_pages > 0 {
-                self.with_kv_tagged("planner-grow", |kv| kv.note_short(need.kv_pages));
-            }
-            // State, window and rs-list slots come from the same pool: the
-            // walker commits for what their waiters are short too.
-            if !need.rs.is_zero() {
-                self.with_rs(|rs| rs.note_short_shared(need.rs));
-            }
-            // Promised only where the walk's next step maps a segment;
-            // a walk that ends without one tells the planner no grow.
-            return shared.promise_grow();
-        }
-        false
+        crate::store::shared::room_changed(self.engine);
     }
 
     fn reserve_device_up_to(
@@ -2640,15 +1592,7 @@ impl PoolPort for RegistryPool {
     }
 
     fn reserve_rs(&self, need: RsUnits) -> Option<crate::store::rs::RsGrant> {
-        self.with_rs_take(|rs| {
-            let grant = rs.reserve(need);
-            // A shared pool's waiter got what it was short: its shortfall
-            // no longer asks the segment walker for more.
-            if grant.is_some() && self.shared.is_some() {
-                rs.note_short_shared(RsUnits::default());
-            }
-            grant
-        })
+        self.with_rs_take(|rs| rs.reserve(need))
     }
 
     fn release_rs(&self, grant: crate::store::rs::RsGrant) {
@@ -2657,105 +1601,6 @@ impl PoolPort for RegistryPool {
 
     fn reclaim_sharing(&self, working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize {
         self.with_rs(|rs| rs.reclaim_sharing(working_sets))
-    }
-
-    fn prepare_sweep(
-        &self,
-        keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        room: usize,
-        order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-sweep", |kv| {
-            kv.prepare_sweep(
-                keep,
-                room,
-                order,
-                wanted,
-                crate::policy::retention::Installed,
-            )
-        })
-        .inspect_err(|error| tracing::warn!(%error, "planner: sweep prepare failed"))
-        .ok()
-        .flatten()
-    }
-
-    fn prepare_tail_sweep(
-        &self,
-        keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        room: usize,
-        order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-sweep", |kv| {
-            kv.prepare_tail_sweep(
-                keep,
-                room,
-                order,
-                wanted,
-                crate::policy::retention::Installed,
-            )
-        })
-        .inspect_err(|error| tracing::warn!(%error, "planner: sweep prepare failed"))
-        .ok()
-        .flatten()
-    }
-
-    fn prepare_demote(&self, room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-demote", |kv| {
-            kv.prepare_demote(room, crate::policy::retention::Installed)
-        })
-        .inspect_err(|error| tracing::warn!(%error, "planner: demote prepare failed"))
-        .ok()
-        .flatten()
-    }
-
-    fn prepare_demote_chunks(&self, chunks: u32) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-demote", |kv| {
-            kv.prepare_demote_chunks(chunks, crate::policy::retention::Installed)
-        })
-        .inspect_err(|error| tracing::warn!(%error, "planner: demote prepare failed"))
-        .ok()
-        .flatten()
-    }
-
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-demote", |kv| {
-            kv.prepare_demote_now(crate::policy::retention::Installed)
-        })
-        .inspect_err(|error| tracing::warn!(%error, "planner: demote prepare failed"))
-        .ok()
-        .flatten()
     }
 
     fn restate_movable(&self) {
@@ -2774,17 +1619,5 @@ impl PoolPort for RegistryPool {
             )
         })
         .unwrap_or(0)
-    }
-
-    fn prepare_spill(&self, room: usize) -> Option<crate::store::kv::KvSpillTxn> {
-        if !self.suspend_capable
-            || self.vm_swap_pages > 0
-            || crate::store::vm::tracker(self.engine).is_some()
-        {
-            return None;
-        }
-        self.with_kv_tagged("planner-spill", |kv| {
-            kv.prepare_spill(room, crate::policy::retention::Installed)
-        })
     }
 }

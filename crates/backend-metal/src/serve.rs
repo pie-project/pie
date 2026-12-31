@@ -338,7 +338,7 @@ pub struct Shell {
     /// the device's rates and the model's kernel.dense curves where it
     /// measured them; nothing where a stored or committed entry served each.
     measured_at_load: Vec<String>,
-    /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
+    /// The load's pipeline walk is running ([`Shell::warm_pipelines_over`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
     /// Per record (its first fixed slot ref), the slot its last fold froze it
@@ -1151,11 +1151,7 @@ fn place_weights(
     // chunk, the list slot (its tokens are the kv page size), where
     // every fixed row's pieces lie in a record, and the weight slots.
     let recipe = recipe_of(boot, budgets)?;
-    let weight_caches = if boot.residency.whole_weights() || boot.residency.unclaimed_weights() {
-        Vec::new()
-    } else {
-        Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?
-    };
+    let weight_caches = Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?;
     // A weight kept apart that no cache takes is read whole, in place.
     let claimed: std::collections::BTreeSet<usize> = weight_caches
         .iter()
@@ -2420,7 +2416,7 @@ impl PreparedLoad<'_> {
         // evicted: the runtime refuses to stream a held set
         // (`Pools::weight_residency`), so no slot of theirs ever changes
         // hands. Each such bank is read whole, in place, out of its own
-        // window, as before the weight cache: the routed kernels then read
+        // window: the routed kernels then read
         // it with no slot table between them and its bytes and keep no
         // use record. Its window counts with the model's bytes, which the
         // seats it leaves the pool make room for; the load is laid again
@@ -2889,12 +2885,6 @@ impl Shell {
         self.overlay_root = root;
     }
 
-    /// True when this shell has a live host-bridged `comm` channel attached.
-    #[must_use]
-    pub fn has_host_comm(&self) -> bool {
-        self.host_comm.is_some()
-    }
-
     /// Resolves guest-driven tokens for `StepControl` broadcast across PP stages
     /// (Stage `P-1` runs guest prologues once and reads the resolved token cells
     /// from unified shared memory before forwarding `StepControl` to Stages `0..P-2`).
@@ -3031,18 +3021,6 @@ impl Shell {
         &self.measured_at_load
     }
 
-    /// Tests only (`test-limits`): each weight read out of the serving file
-    /// in place, by name, with its bytes and the windows it is read through.
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn read_in_place(&self) -> Vec<(String, u64, usize)> {
-        self.weights
-            .read_in_place()
-            .into_iter()
-            .map(|(param, bytes, windows)| (self.trace.params[param].name.clone(), bytes, windows))
-            .collect()
-    }
-
     /// The chunk pool as the runtime counts it.
     #[must_use]
     pub fn pool_chunk_facts(&self) -> engine::chunk::ChunkFacts {
@@ -3106,22 +3084,6 @@ impl Shell {
     #[must_use]
     pub fn pool_layout(&self) -> Layout {
         *self.pools.layout()
-    }
-
-    /// Each ring-filled weight cache's ring: its floor's slots and the
-    /// slots of pool chunks lent to it now.
-    #[must_use]
-    pub fn weight_rings(&self) -> Vec<(u32, u32)> {
-        self.pools
-            .weight_caches()
-            .iter()
-            .filter_map(crate::store::streamed::Cache::ring_size)
-            .collect()
-    }
-
-    /// The page ids kernels address kv list slot refs `refs` by.
-    pub fn kv_page_ids(&self, refs: &[u32]) -> Result<Vec<u32>> {
-        self.pools.kv_pages(refs, None)
     }
 
     /// How the pool's page ids name their slots, and the buffers it spans.
@@ -3249,33 +3211,6 @@ impl Shell {
         Ok(())
     }
 
-    /// See `WeightCache::uses`: each atom's reads since the last call.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        // No drain: the counters only grow, and a read takes what landed so
-        // far (a fire still in flight counts toward the next read). The
-        // runtime asks every governor tick; draining here stalled the frame
-        // pipeline four times a second.
-        self.pools.weight_uses()
-    }
-
-    /// Whether every streamed weight's own copy was given back (a held set
-    /// naming every atom).
-    #[must_use]
-    pub fn weights_given_back(&self) -> bool {
-        let caches = self.pools.weight_caches();
-        !caches.is_empty() && caches.iter().all(crate::store::streamed::Cache::released)
-    }
-
-    /// The streamed weights' atoms named a slot, and all of them.
-    #[must_use]
-    pub fn weight_atoms(&self) -> (u64, u64) {
-        self.pools
-            .weight_caches()
-            .iter()
-            .map(crate::store::streamed::Cache::atoms)
-            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
-    }
-
     /// See `Engine::commit_span`: the top `segments` span segments are
     /// backed before the runtime opens state in them.
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
@@ -3362,16 +3297,6 @@ impl Shell {
             }
         };
         self.pools.seat_disk(dir, budget)
-    }
-
-    /// No rs buffer pages: the buffer's rows live in the records.
-    #[must_use]
-    pub fn buffer_pages(&self) -> u32 {
-        0
-    }
-
-    pub fn copy_state(&mut self, moves: &[(u32, u32)]) -> Result<()> {
-        self.copy_records(moves, &[])
     }
 
     /// A fire's record forks before it (`cow != run`): the state pieces'
@@ -3511,11 +3436,6 @@ impl Shell {
     #[must_use]
     pub fn sized_for(&self) -> u32 {
         self.sized_for
-    }
-
-    #[must_use]
-    pub fn device_name(&self) -> &str {
-        self.device.name()
     }
 
     #[must_use]
@@ -3891,12 +3811,6 @@ impl Shell {
     #[must_use]
     pub fn serves_rs_verbs(&self) -> bool {
         self.rs_layout.is_some()
-    }
-
-    /// An rs-list slot's bytes; none where nothing buffers.
-    #[must_use]
-    pub fn buffer_bytes(&self) -> u64 {
-        self.pools.layout().rs.map_or(0, |rs| rs.slot_bytes)
     }
 
     /// Seat `slot`'s state rows, one after another.
@@ -4898,15 +4812,14 @@ fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::p
     pools.mapped_runs(pools.span().0 + (at - span_at), bytes)
 }
 
-/// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
-/// planes copy (for reloadable re-upload on unpark), and the instances holding it.
+/// An adapter landed in `Adapter` slots: its id, its slot refs, the
+/// bank each lies in, and the instances holding it.
 #[derive(Debug, Clone)]
 struct Landing {
     id: u32,
     refs: Vec<u32>,
-    planes: Vec<(String, Vec<u8>)>,
+    banks: Vec<String>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
-    active_holders: std::collections::BTreeSet<engine::InstanceId>,
 }
 
 fn host_rung(

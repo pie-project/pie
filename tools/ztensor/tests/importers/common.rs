@@ -1,6 +1,5 @@
 //! A release written from names and shapes, and the check that an importer
 //! reads one whole onto its program. Each family's tests use some of it.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -336,10 +335,7 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
         left.is_empty(),
         "{arch} {args:?} leaves layers unread: {left:?}"
     );
-    let tensors = contract
-        .tensors
-        .iter()
-        .chain(contract.groups.iter().flat_map(|g| g.tensors.iter()));
+    let tensors = contract.tensors.iter();
     let mut landed = BTreeSet::new();
     let mut read = BTreeSet::new();
     for tensor in tensors {

@@ -15,7 +15,6 @@ pub mod mla;
 pub mod native;
 
 pub mod plan;
-pub mod qkv_append;
 pub mod ragged;
 
 pub mod selected;
@@ -33,50 +32,11 @@ use dtype::Dtype;
 use crate::kernels_cuda::attn::fa2::abi::{
     Buffers, DecodeRelParams, PrefillRelParams, make_decode_params, make_prefill_params,
 };
-use crate::kernels_cuda::attn::merge::sink;
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{Ctx, Launch, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, reads, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
-const BLOCK: u32 = 256;
-
 const NO_SOFT_CAP: f32 = 0.0;
-
-#[must_use]
-pub(crate) const fn elementwise(n: u32) -> Launch {
-    Launch::flat(n, BLOCK)
-}
-
-#[must_use]
-const fn per_head_elementwise(rows: u32, heads: u32, head_dim: u32) -> Launch {
-    #[must_use]
-    const fn head_dim_block(head_dim: u32) -> u32 {
-        const SINK_BLOCK_MAX: u32 = 128;
-
-        const SINK_BLOCK_MIN: u32 = 32;
-
-        if head_dim < SINK_BLOCK_MIN {
-            SINK_BLOCK_MIN
-        } else if head_dim > SINK_BLOCK_MAX {
-            SINK_BLOCK_MAX
-        } else {
-            head_dim
-        }
-    }
-
-    Launch::grid([rows, heads, 1], [head_dim_block(head_dim), 1, 1])
-}
-
-fn row_heads(op: &'static str, width: u32, head_dim: u32) -> Result<u32, Error> {
-    nonzero(op, "the head width this attention states", head_dim)?;
-    if width == 0 || !width.is_multiple_of(head_dim) {
-        return Err(refuse(
-            op,
-            format!("the {width}-wide row does not divide by the stated head width {head_dim}"),
-        ));
-    }
-    Ok(width / head_dim)
-}
 
 fn attention_lands(op: &'static str, q: Tensor, o: &Tensor) {
     debug_assert!(
@@ -234,7 +194,7 @@ fn fa2_decode_with(
     let (mut params, split) =
         make_decode_params(plan, &bufs, window_left, NO_SOFT_CAP, sm_scale, false);
     if let Some(bits) = mask {
-        debug_assert_eq!(bits.dtype, Dtype::U8, "`{op}` reads packed u8 mask bits");
+        reads(op, "the mask", bits.dtype, Dtype::U8)?;
         let (Some(indptr), Some(origin)) = (plan.mask_indptr, plan.mask_origin) else {
             return Err(refuse(
                 op,
@@ -575,88 +535,6 @@ pub fn prefill(
     )
 }
 
-/// [`decode_lse`], then the sinks over its output: in the split's fold
-/// where the profile's warp fold takes them, else by [`sink`].
-#[allow(clippy::too_many_arguments)]
-pub fn decode_lse_sink(
-    ctx: &Ctx,
-    q: RaggedTensor,
-    plan: &DecodePlan,
-    pool: &KvPool,
-    window: Option<u32>,
-    head_dim: u32,
-    sm_scale: f32,
-    o: &mut Tensor,
-    lse: &mut Tensor,
-    sinks: Tensor,
-    mask: Option<Tensor>,
-) -> Result<(), Error> {
-    const OP: &str = "fused.lse_sink";
-    plan.accepts(OP, head_dim, window)?;
-    let landed = fa2_decode_with(
-        ctx,
-        OP,
-        q,
-        plan,
-        pool,
-        window,
-        head_dim,
-        sm_scale,
-        o,
-        Some(&mut *lse),
-        None,
-        Some(sinks),
-        mask,
-    )?;
-    if landed {
-        return Ok(());
-    }
-    sink(ctx, o, *lse, sinks, head_dim)
-}
-
-/// [`prefill_lse`], then the sinks, as [`decode_lse_sink`] lands them.
-#[allow(clippy::too_many_arguments)]
-pub fn prefill_lse_sink(
-    ctx: &Ctx,
-    q: RaggedTensor,
-    plan: &PrefillPlan,
-    pool: &KvPool,
-    window: Option<u32>,
-    head_dim: u32,
-    kv_heads: u32,
-    sm_scale: f32,
-    o: &mut Tensor,
-    lse: &mut Tensor,
-    sinks: Tensor,
-    mask: Option<Tensor>,
-) -> Result<(), Error> {
-    const OP: &str = "fused.lse_sink";
-    plan.accepts(OP, head_dim, Some(kv_heads), window)?;
-    let mask = match mask {
-        Some(bits) => Some((bits, mask_offsets(OP, plan)?)),
-        None => None,
-    };
-    let landed = fa2_prefill_with(
-        ctx,
-        OP,
-        q,
-        plan,
-        pool,
-        window,
-        head_dim,
-        sm_scale,
-        o,
-        Some(&mut *lse),
-        mask,
-        None,
-        Some(sinks),
-    )?;
-    if landed {
-        return Ok(());
-    }
-    sink(ctx, o, *lse, sinks, head_dim)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_lse(
     ctx: &Ctx,
@@ -711,7 +589,7 @@ pub fn masked(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let mask_indptr = mask_offsets(OP, plan)?;
     fa2_prefill(
@@ -744,7 +622,7 @@ pub fn masked_lse(
     lse: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let mask_indptr = mask_offsets(OP, plan)?;
     fa2_prefill(
@@ -937,10 +815,9 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.kv_append";
     dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
-    debug_assert!(
-        v.rows == k.data.rows && v.width == k.data.width && v.dtype == k.data.dtype,
-        "the value plane is appended beside the key plane, one rectangle"
-    );
+    reads(OP, "the values' element", v.dtype, k.data.dtype)?;
+    reads(OP, "the values' width", v.width, k.data.width)?;
+    debug_assert_eq!(v.rows, k.data.rows, "one value row a key row");
     kv_append::write_kv_to_pages(ctx, OP, k.data, v, k.indptr, pool, write_page, write_offset)
 }
 

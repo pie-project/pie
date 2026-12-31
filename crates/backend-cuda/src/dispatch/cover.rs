@@ -1,11 +1,11 @@
-//! Non-destructive Laminar `Cover` Dispatcher for CUDA and ROCm (v6).
+//! Dispatches a laminar `Cover` on CUDA and ROCm.
 //!
 //! Dispatches `Cover` realizations directly from their match-time [`Binding`]:
 //! - `Binding::SynthRegion(key)` -> synthesized row kernel (`Run::region`)
 //! - `Binding::SynthAnchored(key)` -> contraction + epilogue (`Run::anchored`)
 //! - `Binding::SynthEpilogue(key)` -> landed-product epilogue (`Run::epilogue`)
-//! - `Binding::Pack(_)` -> Tier-1 `.poem` `configure(call, dev)` + NVRTC/HIPRTC
-//!   JIT plan or Tier-2 `.so` escape hatch via [`crate::plugins::LoadedPacks`].
+//! - `Binding::Pack(_)` -> its `.poem` manifest's `configure(call, dev)` plan,
+//!   compiled by NVRTC or hiprtc ([`crate::plugins::LoadedPacks`]).
 //!
 //! Returning `Ok(false)` lets
 //! `poem_exec::fire::walk` automatically descend the laminar `Cover` tree to
@@ -42,7 +42,7 @@ impl Run<'_> {
         let capturing = crate::device::alloc::is_capturing(self.ctx().stream());
 
         for cand in &cover.candidates {
-            // Axiom 4.1: never execute an EagerOnly (HostLiveRows) realization
+            // Never execute an EagerOnly (HostLiveRows) realization
             // inside a captured CUDA/HIP Graph; fall back to the next CaptureSafe
             // candidate or descend the laminar tree.
             if capturing && cand.mode == poem_ir::ExecCapability::EagerOnly {

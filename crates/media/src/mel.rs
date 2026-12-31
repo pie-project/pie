@@ -437,15 +437,6 @@ mod tests {
         trim: 0,
     };
 
-    #[test]
-    fn mel_every_case() {
-        the_powers_are_the_transforms();
-        a_tone_is_loudest_in_the_band_holding_its_pitch();
-        a_normalized_band_has_zero_mean_and_unit_deviation();
-        a_nemo_log_mel_is_the_parakeet_extractors();
-        a_clip_of_samples_is_normalized_as_wav2vec2s_extractor();
-    }
-
     /// A stream's frames, each within the samples at hand and floored at one
     /// value, are the whole clip's wherever the stream is cut.
     #[test]
@@ -468,6 +459,7 @@ mod tests {
 
     /// Two frames' powers, by the sum that defines them, over a power of
     /// two, a mixed size and an odd one.
+    #[test]
     fn the_powers_are_the_transforms() {
         for n in [512usize, 400, 45] {
             let frame = |f: f64| (0..n).map(move |i| (i as f64 * f).sin() + 0.3 * f);

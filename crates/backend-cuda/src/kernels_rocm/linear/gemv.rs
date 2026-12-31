@@ -97,20 +97,6 @@ pub(crate) fn skinny_f32(
     skinny(ctx, weight, act, out, m, n, k, SkinnyEpilogue::F32)
 }
 
-/// [`skinny_bf16`] over a packed `[gate | up]` bank of 2n rows, landing
-/// `silu(gate)·up` (n columns): the decode MLP's first half in one fire.
-pub(crate) fn skinny_swiglu_bf16(
-    ctx: &Ctx,
-    weight: u64,
-    act: u64,
-    out: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-) -> Result<(), Error> {
-    skinny(ctx, weight, act, out, m, n, k, SkinnyEpilogue::Swiglu)
-}
-
 /// `pie::linear::SkinnyNorm`, field for field: the rows a skinny kernel
 /// multiplies normed where it stages them (`x + y` landed in `y_out`, then
 /// the RMS norm by `w`), all null for a plain activation.
@@ -126,43 +112,6 @@ pub(crate) struct SkinnyNorm {
     pub plus_one: i32,
 }
 
-/// `out[m, n] = rmsnorm(x + y) · w[n, k]ᵀ` on the skinny kernel, the norm
-/// computed by every block where it stages the rows (`x + y` landed in
-/// `norm.y_out`, the normed rows in `norm.out`, by the first): one launch
-/// where the norm and the product were two. Under a gated `epilogue` the
-/// bank is a packed `[gate | up]` of 2n rows and `out` the n gated columns. `Ok(false)`, launching nothing, where that does not pay: the
-/// blocks' redundant reads (`grid · m · k` rows of x, y and the norm's
-/// weight) take longer at the device's copy rate than the launch they save
-/// (the profile's measured `[rates]`), or the plan stages no rows in LDS.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn skinny_norm_bf16(
-    ctx: &Ctx,
-    weight: u64,
-    out: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-    norm: SkinnyNorm,
-    epilogue: SkinnyEpilogue,
-) -> Result<bool, Error> {
-    const OP: &str = "linear.skinny";
-    let gated = matches!(epilogue, SkinnyEpilogue::Swiglu | SkinnyEpilogue::Geglu);
-    let Some(plan) = skinny_norm_plan(ctx, m, n, k, gated)? else {
-        return Ok(false);
-    };
-    norm_aligned(OP, weight, &norm)?;
-    match skinny_launch(ctx, weight, 0, out, m, n, k, epilogue, plan, Some(norm)) {
-        Ok(()) => Ok(true),
-        Err(err) if is_scratch_refusal(&err) => {
-            tracing::warn!(
-                "linear.skinny norm fold declined on HIP scratch ({err}); falling back to unfused"
-            );
-            Ok(false)
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// Whether `err` is a ROCm code-object late-buffer / scratch-spill refusal.
 pub(crate) fn is_scratch_refusal(err: &Error) -> bool {
     matches!(
@@ -172,142 +121,13 @@ pub(crate) fn is_scratch_refusal(err: &Error) -> bool {
     )
 }
 
-/// The skinny kernel's walk of a normed product, where it stages the rows
-/// and the fold pays ([`fold_pays`]); `None` where it does not.
-pub(crate) fn skinny_norm_plan(
-    ctx: &Ctx,
-    m: i32,
-    n: i32,
-    k: i32,
-    gated: bool,
-) -> Result<Option<SkinnyPlan>, Error> {
-    if !super::skinny::fits(m, n, k) {
-        return Ok(None);
-    }
-    let plan = skinny_plan(
-        m.unsigned_abs(),
-        n.unsigned_abs() * if gated { 2 } else { 1 },
-        k.unsigned_abs(),
-        gated,
-        ctx.tuning().gemm_skinny_quad_from(),
-        ctx.multiprocessors("linear.skinny")?,
-    );
-    // The staged rows and, beside them in the same LDS, the prologue's
-    // per-row partial sums (`gemv.hip`'s `sums[ROWS * kNormGroups]` floats):
-    // a fold whose rows fill the LDS on their own has no room for those, and
-    // its launch asks the device for more than a block holds.
-    let staged = m.unsigned_abs() * k.unsigned_abs() * 2 + m.unsigned_abs() * NORM_GROUPS * 4;
-    // The prologue sums a row as `residual_add_rmsnorm`'s packed path does,
-    // a row of at most NORM_ROW_PACKS packs (`gemv.hip`'s kNormBlock x
-    // kNormPpt); a wider one stays apart.
-    if plan.quad || plan.act_global || staged > SKINNY_LDS || k / 8 > NORM_ROW_PACKS {
-        return Ok(None);
-    }
-    Ok(fold_pays(ctx, "skinny", m, n, k, gated, plan.grid).then_some(plan))
-}
-
-/// Whether a norm folded into a product of `grid` blocks pays: every block
-/// reads the rows' addends and residuals and the norm's weight again, the
-/// same few kilobytes each, which the last-level caches serve after the
-/// first block (priced at device memory's rate where the profile states no
-/// cached one), against the norm's own launch.
-#[allow(clippy::too_many_arguments)]
-fn fold_pays(
-    ctx: &Ctx,
-    kernel: &'static str,
-    m: i32,
-    n: i32,
-    k: i32,
-    gated: bool,
-    grid: u32,
-) -> bool {
-    let t = ctx.tuning();
-    let redundant = f64::from(grid) * f64::from(2 * m + 1) * f64::from(k) * 2.0;
-    let gbps = if t.cached_gbps > 0 {
-        t.cached_gbps
-    } else {
-        t.hbm_gbps
-    };
-    // GB/s is bytes a nanosecond.
-    let folds = t.launch_ns > 0 && gbps > 0 && redundant / f64::from(gbps) < f64::from(t.launch_ns);
-    told_fold(
-        kernel,
-        m,
-        n,
-        k,
-        gated,
-        grid,
-        redundant,
-        t.launch_ns,
-        gbps,
-        folds,
-    );
-    folds
-}
-
-/// Refuses a fold whose operands are null or not 16-byte aligned.
-fn norm_aligned(op: &'static str, weight: u64, norm: &SkinnyNorm) -> Result<(), Error> {
-    for (address, what) in [
-        (norm.x, "the residual's addend"),
-        (norm.y, "the residual"),
-        (norm.w, "the norm's weight"),
-        (norm.y_out, "the residual's sum"),
-        (norm.out, "the normed rows"),
-        (weight, "the weight"),
-    ] {
-        if address == 0 || !aligned16(address) {
-            return Err(refuse(op, format!("{what} is null or not 16-byte aligned")));
-        }
-    }
-    Ok(())
-}
-
-/// The fold's choice for a shape, said once.
-#[allow(clippy::too_many_arguments)]
-fn told_fold(
-    kernel: &'static str,
-    m: i32,
-    n: i32,
-    k: i32,
-    gated: bool,
-    grid: u32,
-    bytes: f64,
-    launch_ns: u32,
-    gbps: u32,
-    folds: bool,
-) {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    /// The shapes said: (kernel, m, n, k, gated, grid).
-    type Shape = (&'static str, i32, i32, i32, bool, u32);
-    static TOLD: Mutex<Option<HashSet<Shape>>> = Mutex::new(None);
-    let mut told = TOLD.lock().expect("told lock poisoned");
-    if told
-        .get_or_insert_with(HashSet::new)
-        .insert((kernel, m, n, k, gated, grid))
-    {
-        tracing::debug!(
-            "the norm {} the {m}x{n}x{k} {kernel}{} product: {grid} blocks' redundant {:.2} MB at {gbps} GB/s against a {launch_ns} ns launch",
-            if folds {
-                "folds into"
-            } else {
-                "stays apart from"
-            },
-            if gated { " gated" } else { "" },
-            bytes / 1e6
-        );
-    }
-}
-
 /// What the skinny kernel lands of each product: it as is, the gated
 /// activation of a packed `[gate | up]` bank of 2n rows (`n` columns),
-/// `cap · tanh(v / cap)`, or the f32 product unrounded into an f32 plane.
+/// or the f32 product unrounded into an f32 plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SkinnyEpilogue {
     Store,
     Swiglu,
-    Geglu,
-    Softcap(f32),
     F32,
 }
 
@@ -316,8 +136,6 @@ impl SkinnyEpilogue {
         match self {
             Self::Store => 0,
             Self::Swiglu => 1,
-            Self::Geglu => 2,
-            Self::Softcap(_) => 3,
             Self::F32 => 4,
         }
     }
@@ -356,15 +174,6 @@ const fn skinny_registers(m: u32, wr: u32, unrl: u32) -> u32 {
 
 /// The LDS the skinny kernel stages its activation rows in.
 pub(crate) const SKINNY_LDS: u32 = 64 << 10;
-
-/// The most packs (eight bf16) a row a normed skinny kernel's prologue sums:
-/// `gemv.hip`'s kNormBlock virtual threads of kNormPpt packs, the unfused
-/// `residual_add_rmsnorm`'s packed path, whose sums it reproduces.
-const NORM_ROW_PACKS: i32 = 256 * 4;
-
-/// The partial sums a row the normed prologue keeps in LDS beside the staged
-/// rows: `gemv.hip`'s kNormGroups, kNormBlock (256) over the wavefront (64).
-const NORM_GROUPS: u32 = 256 / 64;
 
 /// The whole-product kernel's banks: at least this many weight rows (a
 /// short bank leaves its four-row tiles too few to fill the card, where the
@@ -506,7 +315,7 @@ pub(crate) fn skinny(
     k: i32,
     epilogue: SkinnyEpilogue,
 ) -> Result<(), Error> {
-    let swiglu = matches!(epilogue, SkinnyEpilogue::Swiglu | SkinnyEpilogue::Geglu);
+    let swiglu = epilogue == SkinnyEpilogue::Swiglu;
     let rows = n.unsigned_abs() * if swiglu { 2 } else { 1 };
     let plan = skinny_plan(
         m.unsigned_abs(),
@@ -571,10 +380,6 @@ fn skinny_launch(
     loop {
         let (kernel, block_waves, smem) = skinny_kernel(m, k, epilogue, cur, norm.is_some())?;
         let SkinnyPlan { waves, grid, .. } = cur;
-        let cap = match epilogue {
-            SkinnyEpilogue::Softcap(cap) => cap,
-            _ => 0.0,
-        };
         let mut args = vec![
             ArgValue::Ptr(weight),
             ArgValue::Ptr(act),
@@ -582,7 +387,7 @@ fn skinny_launch(
             ArgValue::I32(n),
             ArgValue::I32(k),
             ArgValue::I32(waves.min(block_waves) as i32),
-            ArgValue::F32(cap),
+            ArgValue::F32(0.0),
         ];
         // The whole-product kernel takes no norm.
         if !cur.quad {
@@ -639,7 +444,7 @@ pub(crate) fn skinny_kernel_symbol(
         ks,
         ..
     } = plan;
-    let swiglu = matches!(epilogue, SkinnyEpilogue::Swiglu | SkinnyEpilogue::Geglu);
+    let swiglu = epilogue == SkinnyEpilogue::Swiglu;
     // The whole-product kernel pads each LDS row a chunk, and its K slices
     // meet in LDS past the activation.
     let (block_waves, staged, red) = if quad {
@@ -757,66 +562,6 @@ pub(crate) fn skinnyt(
     turn_launch(ctx, weight, act, out, m, n, k, epilogue, None)
 }
 
-/// [`skinnyt`] over rows normed where the turned kernel stages them (in its
-/// turn's LDS with their partial sums, within its wavefronts' 8 KB each: 15
-/// rows at K 1024 under four), the rows' sums and
-/// normed rows landed as `norm` says; `Ok(false)` where it does not cover
-/// the shape or the fold does not pay ([`fold_pays`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn skinnyt_norm(
-    ctx: &Ctx,
-    weight: u64,
-    out: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-    norm: SkinnyNorm,
-    epilogue: SkinnyEpilogue,
-) -> Result<bool, Error> {
-    const OP: &str = "linear.skinnyt";
-    let gated = matches!(epilogue, SkinnyEpilogue::Swiglu | SkinnyEpilogue::Geglu);
-    if !skinnyt_norm_covers(ctx, m, n, k, gated)? {
-        return Ok(false);
-    }
-    norm_aligned(OP, weight, &norm)?;
-    match turn_launch(ctx, weight, 0, out, m, n, k, epilogue, Some(norm)) {
-        Ok(()) => Ok(true),
-        Err(err) if is_scratch_refusal(&err) => {
-            tracing::warn!("linear.skinnyt_norm declined on HIP scratch ({err}); falling back");
-            Ok(false)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Whether the turned kernel stages a normed product's rows (they and their
-/// sums within its turn) and the fold pays ([`fold_pays`]).
-pub(crate) fn skinnyt_norm_covers(
-    ctx: &Ctx,
-    m: i32,
-    n: i32,
-    k: i32,
-    gated: bool,
-) -> Result<bool, Error> {
-    if m <= 0 || n <= 0 || k <= 0 || k / 8 > NORM_ROW_PACKS {
-        return Ok(false);
-    }
-    let Some((ks, _, grid)) = turn_plan(
-        m.unsigned_abs(),
-        n.unsigned_abs() * if gated { 2 } else { 1 },
-        k.unsigned_abs(),
-        ctx.multiprocessors("linear.skinnyt")?,
-    ) else {
-        return Ok(false);
-    };
-    // The normed rows (each padded a 16-byte pack, spread over the LDS
-    // banks) and their partial sums (four floats a row) in the turn.
-    Ok(
-        m.unsigned_abs() * (k.unsigned_abs() * 2 + 32) <= ks * TURN_WAVE_LDS
-            && fold_pays(ctx, "turned", m, n, k, gated, grid),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn turn_launch(
     ctx: &Ctx,
@@ -830,7 +575,7 @@ fn turn_launch(
     norm: Option<SkinnyNorm>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.skinnyt";
-    let glu = matches!(epilogue, SkinnyEpilogue::Swiglu | SkinnyEpilogue::Geglu);
+    let glu = epilogue == SkinnyEpilogue::Swiglu;
     let plan = turn_plan(
         m.unsigned_abs(),
         n.unsigned_abs() * if glu { 2 } else { 1 },
@@ -852,10 +597,6 @@ fn turn_launch(
             return Err(refuse(OP, format!("{what} is null or not 16-byte aligned")));
         }
     }
-    let cap = match epilogue {
-        SkinnyEpilogue::Softcap(cap) => cap,
-        _ => 0.0,
-    };
     let symbol = format!(
         "::pie::linear::skinnyt_bf16<{m}, {r}, {ks}, {}, {}>",
         epilogue.code(),
@@ -870,7 +611,7 @@ fn turn_launch(
             ArgValue::Ptr(out),
             ArgValue::I32(n),
             ArgValue::I32(k),
-            ArgValue::F32(cap),
+            ArgValue::F32(0.0),
             ArgValue::of(&norm.unwrap_or_default()),
         ],
     )

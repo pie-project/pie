@@ -3,88 +3,19 @@
 //! decode lanes share one fire and one body, and each answers what it answers
 //! alone (contract A: a token parts only on a near-tie).
 
-use std::path::Path;
-
-use crate::common_encoder::{Weights, contract_for};
-use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
+use crate::common::Weights;
+use crate::common::micro::{self, PAGE, VOCAB};
+use backend_cuda::{Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
 use eta_compiler::contract::{Drift, near_tie};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
-use poem_compiler::Budget;
+use poem::{Platform, Request};
 use poem_compiler::testing;
 
-const VOCAB: u32 = 64;
-const WIDTH: u64 = 128;
-const HEAD_DIM: u32 = 64;
-const HEADS: u32 = 2;
-const SM_SCALE: f32 = 0.125;
-const KV_ROW: &str = "kv";
-const PAGE: u32 = 16;
 const PROMPT: u32 = 40;
 /// Plain lanes beside the beam.
 const PLAIN: u32 = 3;
 const LANES: u32 = PLAIN + 1;
 const STEPS: u32 = 6;
-
-/// One attention layer, its mask open or not.
-struct Micro {
-    mask: bool,
-}
-
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        let mut spec = StateRows::new();
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
-        spec
-    }
-
-    fn forward(&self, inputs: Input) {
-        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
-        let table = w("embed", u64::from(VOCAB), WIDTH);
-        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
-        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
-        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
-        ops::attn::kv_append(
-            &k,
-            Some(&v),
-            inputs.kv(KV_ROW),
-            &inputs.write_page(KV_ROW),
-            &inputs.write_offset(KV_ROW),
-        );
-        let a = ops::attn::attend(
-            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, SM_SCALE, None, None, None, self.mask,
-            None, None, false, false,
-        );
-        let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let logits = ops::linear::lm_head(&h, &table);
-        poem::output("logits", &logits, None);
-    }
-}
-
-/// The shell over `lanes` lanes a fire, each with a slot pair and one
-/// slot more.
-fn shell(trace: poem::Trace, path: &Path, graphs: Graphs, lanes: u32) -> Shell {
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-
-    Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((graphs, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(
-            trace,
-            &contract,
-            path,
-            Budget::new(lanes, 64),
-            256,
-            2 * lanes + 1,
-        )
-    })
-    .expect("the shell loads")
-}
 
 fn argmax(row: &[f32]) -> usize {
     row.iter()
@@ -101,10 +32,17 @@ fn beam_mask(columns: u32) -> Masking {
 
 /// Each lane's slot pair: batched in slot `l`, alone in slot `LANES + l`.
 fn serve(graphs: Graphs) {
-    let trace = trace_hybrid("mask-data-micro", &Micro { mask: true }, Platform::Cuda);
+    let trace = micro::masked_trace("mask-data-micro");
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&trace, 2207).write(dir.path());
-    let mut shell = shell(trace.clone(), &path, graphs, LANES);
+    let mut shell = micro::load(
+        &trace,
+        &path,
+        (LANES, 64),
+        micro::CONTEXT,
+        2 * LANES + 1,
+        micro::pinned(graphs),
+    );
     let pages: Vec<Vec<u32>> = (0..2 * LANES + 1)
         .map(|slot| {
             let per = 256 / PAGE;
@@ -261,10 +199,21 @@ fn maskless_through_masked_arms(lanes: u32) {
         return;
     }
     let serve = |mask: bool| -> Vec<Vec<f32>> {
-        let trace = trace_hybrid("mask-data-micro", &Micro { mask }, Platform::Cuda);
+        let trace = poem::trace_hybrid(
+            "mask-data-micro",
+            &micro::Layer { masks: mask },
+            Platform::Cuda,
+        );
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = Weights::random(&trace, 2207).write(dir.path());
-        let mut shell = shell(trace.clone(), &path, Graphs::On, lanes);
+        let mut shell = micro::load(
+            &trace,
+            &path,
+            (lanes, 64),
+            micro::CONTEXT,
+            1,
+            micro::pinned(Graphs::On),
+        );
         let pages: Vec<u32> = (0..256 / PAGE).collect();
         let word = |rows: u32| trace.facts.word(&Request::new(rows, false));
         shell.open(0).expect("a slot opens");

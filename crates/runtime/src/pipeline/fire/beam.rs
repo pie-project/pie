@@ -109,8 +109,7 @@ pub(crate) async fn relist_beam<C: FireContext>(
     order: &[u32],
 ) -> Result<(), String> {
     let stores = crate::store::registry::get(model, engine);
-    // Every fire the process submitted lands first, a frame the scheduler
-    // holds out under the rung's cap among them: built before the finish,
+    // Every fire the process submitted lands first: built before the finish,
     // its lanes name the set's tail as it stood (each lane's reserve is the
     // set's whole table at its submit), and fired after it, it read the
     // pages the finish let go (a freed page of the old tail, which a swap
@@ -171,37 +170,15 @@ pub(crate) async fn relist_beam<C: FireContext>(
             let pages: Vec<crate::store::kv::page_table::PhysicalKvPageId> =
                 granted.lend_kv().drain(..shared.len()).collect();
             grant = Some(granted);
-            let copied = if crate::store::vm::tracker(engine).is_some() {
-                let pairs: Vec<(u32, u32)> = shared
-                    .iter()
-                    .zip(&pages)
-                    .map(|(src, dst)| (src.0, dst.0))
-                    .collect();
-                match crate::scheduler::clone_pages_tracked(
-                    engine,
-                    ::engine::wire::PageKind::Kv,
-                    pairs,
-                ) {
-                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                }
-            } else {
-                let shape =
-                    crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {
-                        kv.list_shape()
-                    });
-                let copy = crate::scheduler::TierMove {
-                    kind: crate::scheduler::TierKind::kv(shape),
-                    tier: crate::scheduler::device_domain(engine),
-                    out: true,
-                    device: shared.iter().map(|page| page.0).collect(),
-                    slots: pages.iter().map(|page| page.0).collect(),
-                    source: None,
-                };
-                match crate::scheduler::copy_tier_tracked(engine, &copy) {
-                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                }
+            let pairs: Vec<(u32, u32)> = shared
+                .iter()
+                .zip(&pages)
+                .map(|(src, dst)| (src.0, dst.0))
+                .collect();
+            let kind = ::engine::wire::PageKind::Kv;
+            let copied = match crate::scheduler::clone_pages_tracked(engine, kind, pairs) {
+                Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
             };
             if let Err(error) = copied {
                 crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {

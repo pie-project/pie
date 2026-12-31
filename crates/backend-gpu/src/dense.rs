@@ -133,22 +133,6 @@ impl Dense {
         out
     }
 
-    /// Every vector kernel this choice takes at any rows, over every plane.
-    #[must_use]
-    pub fn vector_kernels(&self) -> Vec<Tactic> {
-        let mut all: Vec<Tactic> = Vec::new();
-        let every = self
-            .by_rows
-            .iter()
-            .chain(self.planes.iter().flat_map(|(_, by)| by.iter()));
-        for &(_, t) in every {
-            if t.vector > 0 && !all.contains(&t) {
-                all.push(t);
-            }
-        }
-        all
-    }
-
     /// The rows the choice has an entry at: a recording backend's rung tops,
     /// an eager one's row counts.
     #[must_use]
@@ -270,33 +254,6 @@ pub fn settle_code(kernels: u32, dense: &Dense) -> u32 {
     profile::rates::fingerprint(
         format!("kernels {kernels:#010x}|picks {}", dense.canonical()).as_bytes(),
     )
-}
-
-/// Which of a settle's candidates' timings (`samples`, each candidate's
-/// fires, the incumbent first) decides its range: the one whose median
-/// widened by its spread (`median · (1 + spread)`) lies under every other's
-/// median narrowed by its own (`median · (1 − spread)`), so no repeat's noise
-/// could turn the two around; `None` where no candidate separates so (a tie
-/// inside the spreads: the incumbent stands). A candidate with no timing
-/// takes no part. Derived from the measured spreads alone, no margin chosen.
-#[must_use]
-pub fn settle_pick(samples: &[Vec<f64>]) -> Option<usize> {
-    let timed: Vec<(usize, f64, f64)> = samples
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.is_empty())
-        .map(|(i, s)| {
-            let (median, spread) = crate::rates::median_spread(s);
-            (i, median, spread)
-        })
-        .collect();
-    let &(winner, median, spread) = timed.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let high = median * (1.0 + spread);
-    timed
-        .iter()
-        .filter(|&&(i, ..)| i != winner)
-        .all(|&(_, m, sp)| high < m * (1.0 - sp))
-        .then_some(winner)
 }
 
 /// The name a kernel is said by.
@@ -463,60 +420,6 @@ pub fn planes(counts: &Counts, multiplied: Option<&[(u32, u32)]>) -> Vec<(u32, u
         planes.push((vocab, depth, 1, counts.head_bytes as f64));
     }
     planes
-}
-
-/// `tactic`'s time, ns, at `rows` of one `n x k` plane by its curve there
-/// (`rates`): past the curve's last point at that point's rate, never
-/// below it. `None` where no point was timed at the plane.
-#[must_use]
-pub fn plane_ns(
-    target: Target,
-    rates: &profile::rates::Rates,
-    tactic: Tactic,
-    (n, k): (u32, u32),
-    rows: u32,
-) -> Option<f64> {
-    let curves = rates.kernel_curves.as_deref()?;
-    let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
-    let (&(first, _), &(most, last)) = (found.curve.first()?, found.curve.last()?);
-    let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
-    if rows > most {
-        return (last > 0.0).then(|| flops(rows) / (last * 1e3));
-    }
-    let at = rows.max(first);
-    profile::curves::interpolate(&found.curve, f64::from(at)).map(|t| flops(at) / (t * 1e3))
-}
-
-/// How many times `standing`'s dense matmul time at `rows` over `planes`
-/// `option`'s takes, by the kernels' curves (`rates`): the most it could
-/// lengthen a step `standing` is estimated at. `None` where a curve does
-/// not price a kernel either takes at a plane.
-#[must_use]
-pub fn slower_by(
-    target: Target,
-    rates: &profile::rates::Rates,
-    planes: &[(u32, u32, u32, f64)],
-    standing: &Dense,
-    option: &Dense,
-    rows: u32,
-) -> Option<f64> {
-    let curves = rates.kernel_curves.as_deref()?;
-    let time = |tactic: Tactic, n: u32, k: u32| -> Option<f64> {
-        let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
-        let (&(first, _), &(most, _)) = (found.curve.first()?, found.curve.last()?);
-        if rows > most {
-            return None;
-        }
-        let at = rows.max(first);
-        let flops = 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
-        profile::curves::interpolate(&found.curve, f64::from(at)).map(|t| flops / (t * 1e3))
-    };
-    let (mut was, mut is) = (0.0, 0.0);
-    for &(n, k, count, _) in planes {
-        was += f64::from(count) * time(standing.at(rows, n, k), n, k)?;
-        is += f64::from(count) * time(option.at(rows, n, k), n, k)?;
-    }
-    (was > 0.0).then_some(is / was)
 }
 
 /// The dense tactic over `rungs` (ascending rows) on `target`, the model's

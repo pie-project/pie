@@ -131,8 +131,7 @@ impl Actor {
         }
     }
 
-    /// The gateways changed: workers hear the roster, and gateways the
-    /// routing table, which names the author.
+    /// The gateways changed: workers hear the roster.
     fn register_gateway(&mut self, addr: String, prior: Option<GatewayId>) -> GatewayId {
         let id = self.cluster.insert_gateway_as(prior, addr, Instant::now());
         self.cluster.worker_epoch += 1;
@@ -228,29 +227,6 @@ mod tests {
         drop(cmd);
         actor.run().await;
         assert_eq!(ack.await.unwrap(), Ack::Ok);
-    }
-
-    #[test]
-    fn the_lowest_live_gateway_authors_and_the_next_takes_over_when_it_is_evicted() {
-        let (_cmd, cmd_rx) = mpsc::channel(1);
-        let (mut actor, routing) = actor(cmd_rx);
-        assert_eq!(routing.borrow().author, None);
-        let b = actor.register_gateway("b".into(), Some(GatewayId(4)));
-        assert_eq!(routing.borrow().author, Some(b), "the only one");
-        let a = actor.register_gateway("a".into(), Some(GatewayId(1)));
-        assert_eq!(routing.borrow().author, Some(a), "a lower id takes it");
-        let c = actor.register_gateway("c".into(), None);
-        assert_eq!(routing.borrow().author, Some(a), "a higher one does not");
-
-        // The author's heartbeats lapse: on the tick that evicts it, the next
-        // lowest is named.
-        let epoch = routing.borrow().epoch;
-        actor.cluster.gateways.get_mut(&a).unwrap().last_hb =
-            Instant::now() - 2 * actor.config.heartbeat_timeout;
-        actor.tick();
-        assert_eq!(routing.borrow().author, Some(b));
-        assert!(routing.borrow().epoch > epoch, "gateways hear it");
-        assert!(actor.cluster.gateways.contains_key(&c));
     }
 
     #[tokio::test]

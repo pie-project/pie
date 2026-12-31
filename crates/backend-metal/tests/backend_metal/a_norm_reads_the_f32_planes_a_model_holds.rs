@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The fused norms of bf16 rows read weight planes held in F32 at that
 //! element: a model that holds its norms so answers as the host does.
 
@@ -39,10 +37,9 @@ def model():
 
 #[test]
 fn a_norm_reads_the_f32_planes_a_model_holds() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let trace = Program::open(
         &Source::files([
             ("norms.poem", PROGRAM),

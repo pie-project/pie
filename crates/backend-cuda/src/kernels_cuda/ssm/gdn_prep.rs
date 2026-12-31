@@ -2,7 +2,7 @@
 //! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 
 pub fn gdn_gates(
     ctx: &Ctx,
@@ -13,8 +13,8 @@ pub fn gdn_gates(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
     let elem = conv1d::element(OP, ba.dtype)?;
-    debug_assert_eq!(dt_bias.dtype, ba.dtype, "`{OP}` reads one element");
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    reads(OP, "`dt_bias`", dt_bias.dtype, ba.dtype)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
         return Err(refuse(
@@ -77,15 +77,19 @@ impl Delta {
                 ),
             ));
         }
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(qkv.width),
             2 * u64::from(k_heads) * u64::from(k_dim) + u64::from(v_heads) * u64::from(v_dim),
-            "the post-convolution qkv's row is the four stated head numbers"
-        );
-        debug_assert!(
-            gates.rows == qkv.rows && gates.width == 2 * v_heads,
-            "the fused `[g_log | beta]` row is two entries per value head"
-        );
+        )?;
+        reads(
+            op,
+            "the `[g_log | beta]` row's width",
+            gates.width,
+            2 * v_heads,
+        )?;
+        debug_assert_eq!(gates.rows, qkv.rows, "one gate row a row");
         debug_assert!(
             y.rows == qkv.rows && u64::from(y.width) == u64::from(v_heads) * u64::from(v_dim),
             "the recurrence lands one value plane per row"

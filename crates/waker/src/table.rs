@@ -273,17 +273,6 @@ impl WakerTable {
         drop(removed);
     }
 
-    pub fn wake(&self, id: WakerSlotId) -> WakeOutcome {
-        self.wake_impl(id, None)
-    }
-
-    pub fn wake_past(&self, id: WakerSlotId, ring_index: u64) -> WakeOutcome {
-        if ring_index == EPOCH_NONE {
-            return self.invalid_epoch();
-        }
-        self.wake_impl(id, Some(ring_index))
-    }
-
     pub fn publish(&self, id: WakerSlotId, epoch: u64) -> WakeOutcome {
         if !(FIRST_COMPLETION_EPOCH..EPOCH_NONE).contains(&epoch) {
             return self.invalid_epoch();
@@ -334,7 +323,7 @@ impl WakerTable {
         Self::is_live(&state, generation).then_some(state.published_epoch)
     }
 
-    fn wake_impl(&self, id: WakerSlotId, ring_index: Option<u64>) -> WakeOutcome {
+    pub fn wake(&self, id: WakerSlotId) -> WakeOutcome {
         let (generation, index) = split_id(id);
         let Some(slot) = self.slot(index) else {
             let outcome = WakeOutcome::Stale;
@@ -349,9 +338,6 @@ impl WakerTable {
             } else {
                 match state.waiter_epoch {
                     None => (WakeOutcome::Empty, None),
-                    Some(observed) if ring_index.is_some_and(|committed| committed <= observed) => {
-                        (WakeOutcome::Filtered, None)
-                    }
                     Some(_) => {
                         state.waiter_epoch = None;
                         let wakers = std::mem::take(&mut state.wakers);

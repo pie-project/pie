@@ -7,13 +7,11 @@ pub mod index;
 pub mod kv;
 pub mod kv_window;
 
-pub mod merge;
 pub mod mla;
 
 pub mod paged;
 
 pub mod plan;
-pub mod qkv_append;
 pub mod ragged;
 
 pub mod rel;
@@ -33,36 +31,8 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{
-    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated,
-};
+use crate::kernels_cuda::jit::{Ctx, dtype_dispatch, reads, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
-
-const BLOCK: u32 = 256;
-
-/// A per-head elementwise pass over `rows` rows of `heads` heads: the
-/// elements a thread (eight where the head width allows) and its launch,
-/// a row's threads over grid y.
-#[must_use]
-const fn per_head_elementwise(rows: u32, heads: u32, head_dim: u32) -> (u32, Launch) {
-    let vec = if head_dim.is_multiple_of(8) { 8 } else { 1 };
-    let threads = heads * head_dim / vec;
-    (
-        vec,
-        Launch::grid([rows, threads.div_ceil(BLOCK), 1], [BLOCK, 1, 1]),
-    )
-}
-
-fn row_heads(op: &'static str, width: u32, head_dim: u32) -> Result<u32, Error> {
-    nonzero(op, "the head width this attention states", head_dim)?;
-    if width == 0 || !width.is_multiple_of(head_dim) {
-        return Err(refuse(
-            op,
-            format!("the {width}-wide row does not divide by the stated head width {head_dim}"),
-        ));
-    }
-    Ok(width / head_dim)
-}
 
 fn attention_lands(op: &'static str, q: Tensor, o: &Tensor) {
     debug_assert!(
@@ -491,7 +461,7 @@ pub fn masked(
     o: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let Some(mask_indptr) = plan.mask_indptr else {
         return Err(refuse(
@@ -529,7 +499,7 @@ pub fn masked_lse(
     lse: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.prefill";
-    debug_assert_eq!(mask.dtype, Dtype::U8, "`{OP}` reads packed u8 mask bits");
+    reads(OP, "the mask", mask.dtype, Dtype::U8)?;
     plan.accepts(OP, head_dim, None, window)?;
     let Some(mask_indptr) = plan.mask_indptr else {
         return Err(refuse(
@@ -725,10 +695,9 @@ pub fn kv_append(
 ) -> Result<(), Error> {
     const OP: &str = "attn.kv_append";
     dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
-    debug_assert!(
-        v.rows == k.data.rows && v.width == k.data.width && v.dtype == k.data.dtype,
-        "the value plane is appended beside the key plane, one rectangle"
-    );
+    reads(OP, "the values' element", v.dtype, k.data.dtype)?;
+    reads(OP, "the values' width", v.width, k.data.width)?;
+    debug_assert_eq!(v.rows, k.data.rows, "one value row a key row");
     kv::write_kv_to_pages(ctx, OP, k.data, v, k.indptr, pool, write_page, write_offset)
 }
 
@@ -751,106 +720,4 @@ pub fn kv_append_shared(
         write_page,
         write_offset,
     )
-}
-
-pub fn res_blend(
-    ctx: &Ctx,
-    prefix: Tensor,
-    blocks: &[Tensor],
-    weight: Tensor,
-    eps: f32,
-    proj: Tensor,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "elemwise.res_blend";
-
-    const MAX_BLOCKS: usize = 32;
-
-    let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let rows = count(OP, "rows", y.rows)?;
-    let hidden = count(OP, "the blended row's width", y.width)?;
-    if blocks.len() > MAX_BLOCKS {
-        return Err(refuse(
-            OP,
-            format!(
-                "{} candidate blocks exceed the kernel's softmax scratch bound of {MAX_BLOCKS}",
-                blocks.len()
-            ),
-        ));
-    }
-    let plane_bytes = u64::from(y.rows) * u64::from(y.width) * 2;
-    let stacked = blocks
-        .windows(2)
-        .all(|pair| pair[1].ptr == pair[0].ptr.wrapping_add(plane_bytes));
-    // The kernel walks `blocks + (j * rows + t) * hidden`. The planner does not
-    // place the closed blocks side by side (they are residual snapshots taken
-    // layers apart), so scattered ones are staged into one stacked scratch.
-    let first = if stacked {
-        blocks.first().map_or(prefix.ptr, |b| b.ptr)
-    } else {
-        let span = usize::try_from(plane_bytes)
-            .ok()
-            .and_then(|p| p.checked_mul(blocks.len()))
-            .ok_or_else(|| refuse(OP, "the stacked blocks do not fit a usize"))?;
-        let stack = ctx.scratch(OP, "elemwise.res_blend_blocks", span)? as usize as u64;
-        for (j, block) in blocks.iter().enumerate() {
-            stage_plane(
-                ctx,
-                OP,
-                stack + j as u64 * plane_bytes,
-                block.ptr,
-                plane_bytes,
-            )?;
-        }
-        stack
-    };
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            "elemwise/norm.hip",
-            &format!("::pie::elemwise::res_blend<{t}>"),
-        ))
-        .apply(Launch::per_row(y.rows, BLOCK)),
-        &[
-            prefix.arg(),
-            crate::kernels_cuda::jit::ArgValue::Ptr(first),
-            weight.arg(),
-            proj.arg(),
-            y.arg(),
-            stated(OP, u32::try_from(blocks.len()).unwrap_or(u32::MAX))?.arg(),
-            hidden.arg(),
-            rows.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-/// One device-to-device plane copy on the context's stream.
-fn stage_plane(ctx: &Ctx, op: &'static str, dst: u64, src: u64, bytes: u64) -> Result<(), Error> {
-    #[cfg(feature = "rocm")]
-    {
-        let bytes = usize::try_from(bytes).map_err(|_| refuse(op, "a plane wider than usize"))?;
-        // SAFETY: both planes are device ranges the caller sized at `bytes`.
-        unsafe {
-            crate::kernels_cuda::hip::memcpy_async(
-                dst as usize as *mut core::ffi::c_void,
-                src as usize as *const core::ffi::c_void,
-                bytes,
-                crate::kernels_cuda::hip::Direction::DeviceToDevice,
-                ctx.stream(),
-            )
-        }
-        .map_err(|code| {
-            refuse(
-                op,
-                format!("`hipMemcpyAsync` answered {code} stacking a block"),
-            )
-        })
-    }
-    #[cfg(not(feature = "rocm"))]
-    {
-        let _ = (ctx, dst, src, bytes);
-        Err(crate::kernels_cuda::jit::runtimeless(op))
-    }
 }

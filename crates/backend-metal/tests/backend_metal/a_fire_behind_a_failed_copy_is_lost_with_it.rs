@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A copy of kv pages answers for itself: its caller or its sink is told how it
 //! ended, whatever is copied after it, and a fire committed behind one that did
 //! not land is lost with it. The fires after read the pages copied from, bit for
@@ -34,11 +32,9 @@ fn copy(slots: &[u32], to: &[u32]) -> SlotCopy {
 
 #[test]
 fn a_fire_behind_a_failed_copy_is_lost_with_it() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let mut shell = load_with(&fixture, CONTEXT);
     let facts = shell.pool_chunk_facts();

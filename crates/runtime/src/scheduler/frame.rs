@@ -74,9 +74,6 @@ struct ArrivedFire {
     tokens: usize,
     rows: usize,
     readouts: usize,
-    /// What the fire takes of its activation rung
-    /// ([`crate::engine::FireRequest::rung_rows`]).
-    rung_rows: usize,
     /// The program its instance runs, as the seal trace names it; 0 where
     /// the trace is off ([`seal_trace`]).
     program: u64,
@@ -209,9 +206,6 @@ impl LaneState {
 struct SealedFrame {
     waves: Vec<Vec<u64>>,
     members: BTreeSet<ProcessId>,
-    /// The widest of its fires' rung rows: a frame sealed under the cap
-    /// goes as sealed, and the rung is not lowered under it until it has.
-    widest: usize,
     /// Its members whose fires in it are a prompt's.
     prompts: BTreeSet<ProcessId>,
 }
@@ -261,8 +255,6 @@ impl FromIterator<u64> for QueuedFireIds {
 /// Ready lanes a seal passed over, by why ([`FramePolicy::seal`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct SealSkips {
-    /// A fire cut under a cap since lowered.
-    capped: usize,
     /// Past the wave's rows, tokens or readouts.
     unfit: usize,
     /// A prompt behind another in flight.
@@ -361,9 +353,6 @@ pub(crate) struct FramePolicy {
     /// ([`FramePlan::Dispatch`]): executing once posted.
     dispatched_prompts: BTreeSet<ProcessId>,
     in_flight_since: BTreeMap<ProcessId, Instant>,
-    /// The rung rows a fire sealed now may take: the activation rung's cap
-    /// ([`Self::cap_fires`]).
-    fire_cap: usize,
     stats: Option<Arc<SchedulerStats>>,
     /// Each pipeline's last fire posted, by its submit order (the logical
     /// fire id its pass took at submit): a fire posted behind a later one of
@@ -455,96 +444,6 @@ impl FramePolicy {
 
     /// The worker policy's bound on a batch of passes, as it stands now;
     /// none leaves a wave the engine's one fire's tokens.
-    /// Fires are cut to `rows` of the activation rung now: a lane whose
-    /// next frame holds a wider fire (cut under a cap since lowered) is
-    /// left out of the frames sealed from here, its frame kept whole until
-    /// the cap is back; every fire of a frame sealed goes.
-    pub fn cap_fires(&mut self, rows: usize) {
-        self.fire_cap = rows;
-    }
-
-    /// The widest rung rows of a ready frame held out under the cap: fires
-    /// cut under a wider cap before it came down, kept whole, which only a
-    /// raise lets go. What the cap's owner is told
-    /// ([`crate::store::shared::owe_cut_rows`]) so a hold is never on a
-    /// raise nothing asks for. 0 where none is held.
-    #[cfg(test)]
-    #[must_use]
-    pub fn cut_owed(&self) -> usize {
-        self.cut_owed_by().0
-    }
-
-    /// [`Self::cut_owed`], and the process whose frame holds that widest
-    /// fire: the lane's owner, whom a raise to it is funded for (the lane
-    /// where it names none). Named by its lane, the raise would ask the
-    /// planner for a process it does not know, be told "planner request
-    /// cancelled" every pass, and the capped frames would sit for good.
-    #[must_use]
-    pub fn cut_owed_by(&self) -> (usize, Option<ProcessId>) {
-        self.lanes
-            .iter()
-            .filter_map(|(&lane_id, lane)| {
-                let front = lane.frames.front().filter(|front| front.is_complete())?;
-                let widest = front
-                    .fires
-                    .iter()
-                    .map(|fire| fire.rung_rows)
-                    .filter(|&rows| rows > self.fire_cap)
-                    .max()?;
-                Some((widest, lane.owner.unwrap_or(lane_id)))
-            })
-            .max_by_key(|&(rows, _)| rows)
-            .map_or((0, None), |(rows, pid)| (rows, Some(pid)))
-    }
-
-    /// A raise to the frames held out under the cap for `owner` refused by
-    /// name (it never fits beside the owner's own state,
-    /// [`crate::store::shared::refuse_owed`]): its lanes' next frames that
-    /// hold a fire wider than the cap leave, and their fires are returned,
-    /// for the scheduler to fail by that name rather than hold for good.
-    pub fn refuse_held(&mut self, owner: ProcessId) -> Vec<u64> {
-        let cap = self.fire_cap;
-        let mut fires = Vec::new();
-        for (&lane_id, lane) in &mut self.lanes {
-            if lane.owner.unwrap_or(lane_id) != owner {
-                continue;
-            }
-            let held = lane.frames.front().is_some_and(|front| {
-                front.is_complete() && front.fires.iter().any(|fire| fire.rung_rows > cap)
-            });
-            if held && let Some(frame) = lane.frames.pop_front() {
-                fires.extend(frame.fires.iter().filter_map(|fire| fire.fire_id));
-            }
-        }
-        fires
-    }
-
-    /// The widest rung rows any fire queued in a lane's frames takes,
-    /// complete or still gathering: the rung is not lowered under them
-    /// (a frame still gathering when the lower is granted can complete
-    /// wider than the cap, capped, and wait on a raise).
-    #[must_use]
-    pub fn queued_widest(&self) -> usize {
-        self.lanes
-            .values()
-            .flat_map(|lane| lane.frames.iter())
-            .flat_map(|frame| frame.fires.iter())
-            .map(|fire| fire.rung_rows)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The widest rung rows a sealed frame still to go takes; 0 where none
-    /// waits. The rung is not lowered under it until it has gone.
-    #[must_use]
-    pub fn sealed_widest(&self) -> usize {
-        self.sealed
-            .iter()
-            .map(|frame| frame.widest)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// A frame was posted to the engine with fires of `lanes`: they owe its
     /// output until it retires ([`Self::on_frame_retired`]).
     pub fn on_frame_posted(&mut self, lanes: impl IntoIterator<Item = ProcessId>, now: Instant) {
@@ -609,7 +508,6 @@ impl FramePolicy {
             in_flight_lanes: BTreeSet::new(),
             prompts_executing: BTreeSet::new(),
             dispatched_prompts: BTreeSet::new(),
-            fire_cap: usize::MAX,
             in_flight_since: BTreeMap::new(),
             stats,
             posted_through: HashMap::new(),
@@ -631,7 +529,7 @@ impl FramePolicy {
         tokens: usize,
         rows: usize,
     ) {
-        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, tokens, 0, false);
+        self.on_fire_reading(stamp, owner, fire_id, tokens, rows, rows, 0, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -643,7 +541,6 @@ impl FramePolicy {
         tokens: usize,
         rows: usize,
         readouts: usize,
-        rung_rows: usize,
         program: u64,
         kv_less: bool,
     ) {
@@ -657,7 +554,6 @@ impl FramePolicy {
                 tokens,
                 rows,
                 readouts,
-                rung_rows,
                 program,
                 kv_less,
                 step: kv_less
@@ -686,7 +582,6 @@ impl FramePolicy {
                 tokens: 0,
                 rows: 0,
                 readouts: 0,
-                rung_rows: 0,
                 program: 0,
                 kv_less: false,
                 step: false,

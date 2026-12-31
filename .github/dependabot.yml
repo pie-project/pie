@@ -20,7 +20,7 @@ updates:
       pip:
         patterns: ["*"]
 
-  # The npm workspace: one lockfile for client, inferlet, browser and server.
+  # The npm workspace: one lockfile for client, inferlet, server-web and server.
   - package-ecosystem: "npm"
     directory: "/packages/javascript"
     schedule:

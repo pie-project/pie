@@ -16,7 +16,7 @@
 // one column tile and the output sits in HEAD_DIM / 4 registers a lane. The
 // keys stream through shared memory on `cp.async`, STAGES tiles deep a warp.
 // A sliding window starts the walk at the window, and where the plan does
-// not split the sinks scale the output as `sink_rescale` does.
+// not split the sinks scale the output by 1 / (1 + exp(sink - lse)).
 //
 // With the fire's masks (`mask_origin` not null), a request's keys from its
 // word's boundary on are read where its bits admit them: a request stating no

@@ -6,8 +6,8 @@ use smallvec::{SmallVec, smallvec};
 
 use super::hash::{Hash256, Rows};
 use crate::inferlet::process::ProcessId;
+use crate::store::chunks::PoolId;
 use crate::store::genmap::{GenKey, GenMap};
-use crate::store::pool::PoolId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WsMarker {}
@@ -29,35 +29,9 @@ impl PoolId for PhysicalKvPageId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct HostKvSlotId(pub u32);
-
-impl PoolId for HostKvSlotId {
-    fn from_index(index: u32) -> Self {
-        Self(index)
-    }
-    fn index(self) -> u32 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DiskKvSlotId(pub u32);
-
-impl PoolId for DiskKvSlotId {
-    fn from_index(index: u32) -> Self {
-        Self(index)
-    }
-    fn index(self) -> u32 {
-        self.0
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KvPageBacking {
     Resident(PhysicalKvPageId),
-    Swapped(HostKvSlotId),
-    OnDisk(DiskKvSlotId),
     /// Idle cache a shard that keeps its own tiers holds under this id,
     /// wherever it has it, with no device room of the runtime's: a hit takes
     /// room for it again before it maps it.
@@ -958,7 +932,7 @@ impl KvPageTable {
             .into_iter()
             .filter_map(|backing| match backing {
                 KvPageBacking::Resident(id) => Some(id),
-                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => {
+                KvPageBacking::Aside(_) => {
                     debug_assert!(false, "swapped backing must be released through KvStore");
                     None
                 }
@@ -1224,8 +1198,7 @@ impl KvPageTable {
                 for (key, backing) in page_hashes.iter().zip(backings) {
                     let on_disk = match backing {
                         KvPageBacking::Resident(_) => continue,
-                        KvPageBacking::Swapped(_) | KvPageBacking::Aside(_) => false,
-                        KvPageBacking::OnDisk(_) => true,
+                        KvPageBacking::Aside(_) => false,
                     };
                     if let Some(key) = key {
                         keys.push((*key, on_disk));
@@ -1653,7 +1626,7 @@ impl KvPageTable {
     fn resolve_id(&self, node: NodeId, local: u64) -> Option<PhysicalKvPageId> {
         match self.resolve_backing(node, local) {
             KvPageBacking::Resident(id) => Some(id),
-            KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => None,
+            KvPageBacking::Aside(_) => None,
         }
     }
 
@@ -1813,9 +1786,8 @@ impl KvPageTable {
             };
             if let Pages::Owned { backings, .. } = &node.pages {
                 for b in backings {
-                    if let KvPageBacking::Resident(pid) | KvPageBacking::Aside(pid) = b {
-                        out.push(pid.0);
-                    }
+                    let (KvPageBacking::Resident(pid) | KvPageBacking::Aside(pid)) = b;
+                    out.push(pid.0);
                 }
             }
             cursor = node.parent;
@@ -1940,9 +1912,7 @@ impl KvPageTable {
             .filter(|location| !staying.contains(location))
             .filter_map(|location| match self.backing_at(&location).ok()? {
                 KvPageBacking::Resident(id) => Some((location, id)),
-                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => {
-                    None
-                }
+                KvPageBacking::Aside(_) => None,
             })
             .collect())
     }
@@ -2056,79 +2026,6 @@ impl KvPageTable {
         Ok(staying)
     }
 
-    /// A running reader kept them on the device and has gone since: readers
-    /// in `order`, then the rest, until `wanted` pages are found. The pages
-    /// `order` keeps, the first of a reader's, go only once nothing else will
-    /// do.
-    pub fn stranded_pages(
-        &self,
-        keep: &HashSet<WorkingSetId>,
-        order: &[(WorkingSetId, u64)],
-        wanted: usize,
-        spare_heads: bool,
-    ) -> Vec<(TriePageLocation, PhysicalKvPageId)> {
-        let mut running = FxHashSet::default();
-        for (ws, entry) in self.working_sets.iter() {
-            if !entry.suspended || keep.contains(&ws) {
-                let _ = self.visit_working_set_locations(ws, |location| {
-                    running.insert(location);
-                });
-            }
-        }
-        for &terminal in self.pins.keys() {
-            self.visit_anchor_locations(terminal, |location| {
-                running.insert(location);
-            });
-        }
-        let mut kept = FxHashSet::default();
-        for &(ws, pages) in order {
-            let mut at = 0;
-            let _ = self.visit_working_set_locations(ws, |location| {
-                if at < pages {
-                    kept.insert(location);
-                }
-                at += 1;
-            });
-        }
-        // Reader by reader, so a sweep short of room moves whole readers.
-        let (mut seen, mut pages) = (FxHashSet::default(), Vec::new());
-        let ordered: FxHashSet<_> = order.iter().map(|&(ws, _)| ws).collect();
-        let rest = self.working_sets.iter().map(|(ws, _)| ws);
-        let readers: Vec<_> = order
-            .iter()
-            .map(|&(ws, _)| ws)
-            .chain(rest.filter(|ws| !ordered.contains(ws)))
-            .filter(|&ws| {
-                self.working_sets
-                    .get(ws)
-                    .is_some_and(|entry| entry.suspended)
-            })
-            .collect();
-        for spare_kept in [false, true] {
-            // Tails only: what a head's key keeps stays, short or not.
-            if spare_kept && !spare_heads {
-                break;
-            }
-            for &ws in &readers {
-                if pages.len() >= wanted {
-                    return pages;
-                }
-                let _ = self.visit_working_set_locations(ws, |location| {
-                    if running.contains(&location)
-                        || (!spare_kept && kept.contains(&location))
-                        || !seen.insert(location)
-                    {
-                        return;
-                    }
-                    if let Ok(KvPageBacking::Resident(id)) = self.backing_at(&location) {
-                        pages.push((location, id));
-                    }
-                });
-            }
-        }
-        pages
-    }
-
     /// What the cache would drop, it can keep below the device instead.
     pub fn cache_only_pages(
         &self,
@@ -2139,32 +2036,6 @@ impl KvPageTable {
             KvPageBacking::Resident(id) => Some(id),
             _ => None,
         })
-    }
-
-    /// What only the cache reads of `roots` and is parked on the host: it
-    /// can go on down to disk.
-    pub fn cache_only_host_slots(
-        &self,
-        roots: &[NodeId],
-        above: &[NodeId],
-    ) -> Vec<(TriePageLocation, HostKvSlotId)> {
-        self.cache_only(roots, above, |backing| match backing {
-            KvPageBacking::Swapped(slot) => Some(slot),
-            _ => None,
-        })
-    }
-
-    /// How many pages only the cache reads of `roots` sit below the device,
-    /// `(on the host, on disk)`, none a root of `above` reads: room a demand
-    /// can take by dropping them.
-    pub fn cache_only_below_device(&self, roots: &[NodeId], above: &[NodeId]) -> (u32, u32) {
-        let pages = self.cache_only(roots, above, |backing| match backing {
-            KvPageBacking::Swapped(_) => Some(true),
-            KvPageBacking::OnDisk(_) => Some(false),
-            KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => None,
-        });
-        let host = pages.iter().filter(|&&(_, on_host)| on_host).count() as u32;
-        (host, pages.len() as u32 - host)
     }
 
     /// The pages of `roots` no working set, pin, move or root of `above`
@@ -2228,16 +2099,6 @@ impl KvPageTable {
     /// Whether any page on `root`'s path is set aside.
     pub fn holds_aside(&self, root: NodeId) -> bool {
         self.holds(root, |backing| matches!(backing, KvPageBacking::Aside(_)))
-    }
-
-    /// Whether any page on `root`'s path is parked on the host.
-    pub fn holds_on_host(&self, root: NodeId) -> bool {
-        self.holds(root, |backing| matches!(backing, KvPageBacking::Swapped(_)))
-    }
-
-    /// Whether any page on `root`'s path is held on disk.
-    pub fn holds_on_disk(&self, root: NodeId) -> bool {
-        self.holds(root, |backing| matches!(backing, KvPageBacking::OnDisk(_)))
     }
 
     fn holds(&self, root: NodeId, backed: impl Fn(&KvPageBacking) -> bool) -> bool {
@@ -2329,11 +2190,6 @@ impl KvPageTable {
             .count() as u32
     }
 
-    /// The pages a move between tiers holds a slot of on both sides.
-    pub fn moving_pages(&self) -> usize {
-        self.swap_locations.len()
-    }
-
     /// Dropping what holds it would change pages under the move.
     pub fn in_move_at(&self, root: NodeId) -> bool {
         if self.swap_locations.is_empty() {
@@ -2343,27 +2199,6 @@ impl KvPageTable {
         self.swap_locations
             .iter()
             .any(|location| path.contains(&location.node))
-    }
-
-    pub fn suspended_readers(
-        &self,
-        pages: &[(TriePageLocation, PhysicalKvPageId)],
-    ) -> HashSet<WorkingSetId> {
-        let pages: FxHashSet<TriePageLocation> = pages.iter().map(|(at, _)| *at).collect();
-        let mut readers = HashSet::new();
-        for (ws, entry) in self.working_sets.iter() {
-            if !entry.suspended {
-                continue;
-            }
-            let mut reads = false;
-            let _ = self.visit_working_set_locations(ws, |location| {
-                reads |= pages.contains(&location);
-            });
-            if reads {
-                readers.insert(ws);
-            }
-        }
-        readers
     }
 
     pub fn set_suspended(&mut self, working_sets: &HashSet<WorkingSetId>, suspended: bool) {
@@ -2379,14 +2214,6 @@ impl KvPageTable {
             .locations(working_sets)?
             .iter()
             .any(|location| self.swap_locations.contains(location)))
-    }
-
-    pub(super) fn settled_on_device(&self, terminal: NodeId) -> bool {
-        let mut settled = true;
-        self.visit_anchor_locations(terminal, |location| {
-            settled &= self.settled_at(&location);
-        });
-        settled
     }
 
     fn locations_read_by_running(
@@ -2433,20 +2260,6 @@ impl KvPageTable {
             });
         }
         held
-    }
-
-    pub fn swapped_pages(
-        &self,
-        working_sets: &HashSet<WorkingSetId>,
-    ) -> Result<Vec<(TriePageLocation, KvPageBacking)>, KvTableError> {
-        Ok(self
-            .locations(working_sets)?
-            .into_iter()
-            .filter_map(|location| match self.backing_at(&location).ok()? {
-                KvPageBacking::Resident(_) => None,
-                swapped => Some((location, swapped)),
-            })
-            .collect())
     }
 
     /// How many of the pages `working_sets` map are where `counts` says.
@@ -2583,6 +2396,7 @@ impl KvPageTable {
     }
 
     /// The tokens' hashes of the page at `location`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn token_hashes_at(&self, location: &TriePageLocation) -> Option<&[Option<Hash256>]> {
         match &self.nodes.get(location.node)?.pages {
             Pages::Owned { token_hashes, .. } => {
@@ -2612,60 +2426,6 @@ impl KvPageTable {
                 .ok_or(KvTableError::BackingChanged),
             Pages::ParentSelection { .. } => Err(KvTableError::BackingChanged),
         }
-    }
-
-    /// Every page resident on the device, where it lies and its id, with
-    /// the working sets whose pages it is, each with whether it is
-    /// suspended (none: idle cache, read by no set): what a list
-    /// compaction reads its movable pages from
-    /// ([`super::KvStore::plan_list_compaction`]). `None` for a page that
-    /// stays where it lies: one a move holds, or one a pin keeps (an
-    /// export, a promote, a persist).
-    #[allow(clippy::type_complexity)]
-    pub fn device_pages_by_reader(
-        &self,
-    ) -> Vec<(
-        TriePageLocation,
-        PhysicalKvPageId,
-        Option<Vec<(WorkingSetId, bool)>>,
-    )> {
-        let mut readers: FxHashMap<TriePageLocation, Option<Vec<(WorkingSetId, bool)>>> =
-            FxHashMap::default();
-        for (ws, entry) in self.working_sets.iter() {
-            let suspended = entry.suspended;
-            let _ = self.visit_working_set_locations(ws, |location| {
-                if let Some(list) = readers.entry(location).or_insert_with(|| Some(Vec::new())) {
-                    list.push((ws, suspended));
-                }
-            });
-        }
-        for &terminal in self.pins.keys() {
-            self.visit_anchor_locations(terminal, |location| {
-                readers.insert(location, None);
-            });
-        }
-        let mut pages = Vec::new();
-        for (node, trie_node) in self.nodes.iter() {
-            let Pages::Owned { backings, .. } = &trie_node.pages else {
-                continue;
-            };
-            for (local, backing) in backings.iter().enumerate() {
-                let KvPageBacking::Resident(id) = *backing else {
-                    continue;
-                };
-                let location = TriePageLocation {
-                    node,
-                    local: local as u64,
-                };
-                let by = if self.swap_locations.contains(&location) {
-                    None
-                } else {
-                    readers.get(&location).cloned().unwrap_or(Some(Vec::new()))
-                };
-                pages.push((location, id, by));
-            }
-        }
-        pages
     }
 
     pub fn page_location_pinned(&self, location: TriePageLocation) -> bool {
@@ -2734,23 +2494,6 @@ impl KvPageTable {
                 ))
             })
             .collect()
-    }
-
-    /// The device page ids `working_sets` reach that are resident, for a
-    /// debug line.
-    pub fn resident_ids(&self, working_sets: &HashSet<WorkingSetId>) -> Vec<u32> {
-        let Ok(locations) = self.locations(working_sets) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<u32> = locations
-            .into_iter()
-            .filter_map(|location| match self.backing_at(&location).ok()? {
-                KvPageBacking::Resident(id) => Some(id.0),
-                _ => None,
-            })
-            .collect();
-        ids.sort_unstable();
-        ids
     }
 
     fn locations(

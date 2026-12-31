@@ -5,7 +5,6 @@ device = "NVIDIA H100 PCIe"
 
 # pie tune (quick) on a RunPod NVIDIA H100 PCIe, each line's win end to end on gpt-oss-20b.
 [kernel]
-gemm.heuristics = 4  # 1.7% faster end to end
 gemm.workspace_mb = 64  # 1.4% faster end to end
 sdpa.prefill.ctas_per_sm = 3  # 1.2% faster end to end
 # as on the H100 SXM: DSA index scores on tensor cores, the radix top-k, FP8 dense shadows
@@ -31,8 +30,6 @@ measured = [
   "kernel.gemm.fp8_o_down",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
-  "kernel.gemm.heuristics",
-  "kernel.gemm.rows_m",
   "kernel.gemm.split_rows_from",
   "kernel.gemm.workspace_mb",
   "kernel.gemv.bf16",
@@ -46,7 +43,6 @@ measured = [
   "kernel.moe.mxfp4_w4a8_tma",
   "kernel.moe.mxfp4_w4a8_ws",
   "kernel.moe.mxfp4_wmma",
-  "kernel.moe.w4a8_fused_from",
   "kernel.pdl",
   "kernel.qmm.gemm_from",
   "kernel.qmm.gemv_mma_from",

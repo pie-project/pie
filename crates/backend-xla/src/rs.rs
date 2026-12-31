@@ -312,16 +312,15 @@ impl WindowMap {
     /// slot's grain index `q` (each plane maps `q` to its own block before
     /// it reads or writes, `dispatch/rs.rs`).
     ///
-    /// `rung`: the fire's rung where it replays carried rows: the window's
-    /// scratch holds the rung's own rows and its carried room
-    /// ([`carried_room`]), one size at every such fire of the rung. `None`:
-    /// the fire replays nothing, the scratch holds the window's own rows.
+    /// `rung`: the fire's rung: the window's scratch holds the rung's own
+    /// rows and its carried room ([`carried_room`]), one size at every such
+    /// fire of the rung, whether it carries any this time or not.
     pub fn of(
         plans: &[LanePlan],
         indptr: &[i32],
         lane0: u32,
         page_tokens: u32,
-        rung: Option<u32>,
+        rung: u32,
     ) -> Result<WindowMap> {
         let mut map = WindowMap::default();
         let rows_own = indptr.last().copied().unwrap_or(0).max(0) as usize;
@@ -372,21 +371,15 @@ impl WindowMap {
             }
         }
         let laid = map.from_buffer.len();
-        let ext = match rung {
-            Some(rung) => {
-                let room = rung as usize + carried_room(rung) as usize;
-                if laid > room {
-                    return Err(Fault::Ceiling {
-                        what: "carried rows a fire's lanes replay (the tokens of the rung it runs at)",
-                        need: laid as u64,
-                        have: room as u64,
-                    });
-                }
-                room
-            }
-            None => laid,
-        };
-        let ext = ext.max(16).next_power_of_two();
+        let room = rung as usize + carried_room(rung) as usize;
+        if laid > room {
+            return Err(Fault::Ceiling {
+                what: "carried rows a fire's lanes replay (the tokens of the rung it runs at)",
+                need: laid as u64,
+                have: room as u64,
+            });
+        }
+        let ext = room.max(16).next_power_of_two();
         map.from_buffer.resize(ext, 0);
         map.buffer_row.resize(ext, 0);
         map.own_row.resize(ext, 0);

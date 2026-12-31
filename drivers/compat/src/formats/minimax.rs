@@ -6,6 +6,7 @@
 //! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
+use crate::tools::schema::{admits, arguments, followed, parameters, read, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
@@ -410,19 +411,6 @@ fn function(tool: &str) -> String {
     )
 }
 
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A value as M2 writes it: a string as it is, else JSON.
 fn spelled(value: &Value) -> String {
     match value {
@@ -521,34 +509,30 @@ fn elements(mut text: &str) -> Option<(Vec<(String, Value)>, &str)> {
 }
 
 /// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
+/// schema says it is ([`read`]), in an object's or a list's parts too.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
     let Ok(mut arguments) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_string();
     };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"].clone())
-    });
-    read(&mut arguments, &schema.unwrap_or_default());
+    let schema = parameters(name, tools);
+    typed_in(&mut arguments, &schema, &schema);
     arguments.to_string()
 }
 
-fn read(value: &mut Value, schema: &Value) {
+fn typed_in(value: &mut Value, schema: &Value, root: &Value) {
+    let schema = &followed(schema, root);
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                read(value, &schema["properties"][key]);
+                typed_in(value, &schema["properties"][key], root);
             }
         }
         Value::Array(items) => {
             for item in items {
-                read(item, &schema["items"]);
+                typed_in(item, &schema["items"], root);
             }
         }
-        Value::String(text) if is_string(text, schema) => {}
+        Value::String(text) if text.is_empty() && admits(schema, "string") => {}
         // An empty element is how M3 writes one that holds nothing.
         Value::String(text) if text.is_empty() && admits(schema, "object") => {
             *value = Value::Object(Map::new());
@@ -557,50 +541,11 @@ fn read(value: &mut Value, schema: &Value) {
             *value = Value::Array(Vec::new());
         }
         Value::String(text) => {
-            if let Ok(json) = serde_json::from_str(text) {
+            if let Some(json) = read(text, schema) {
                 *value = json;
             }
         }
         _ => {}
-    }
-}
-
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
-/// Whether `text` is a string to its schema: one that allows strings, and
-/// not the `null` of one that allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
     }
 }
 

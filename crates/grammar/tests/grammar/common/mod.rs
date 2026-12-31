@@ -16,18 +16,9 @@ pub fn grammar_accepts(grammar: impl Borrow<Grammar>, input: &str) -> bool {
     (input.is_empty() || matcher.accept_string(input)) && matcher.can_terminate()
 }
 
-pub fn matcher_from_ebnf(ebnf: &str, root: &str, vocab: &[&str]) -> GrammarMatcher {
-    matcher_with_stop(ebnf, root, vocab, Vec::new())
-}
-
-pub fn matcher_with_stop(
-    ebnf: &str,
-    root: &str,
-    vocab: &[&str],
-    stop_ids: Vec<u32>,
-) -> GrammarMatcher {
-    let grammar = Arc::new(Grammar::from_ebnf(ebnf, root).unwrap());
+/// A matcher of `grammar` over the tokens `vocab`, none of which ends it.
+pub fn matcher_over(grammar: Grammar, vocab: &[&str]) -> GrammarMatcher {
     let vocab: Vec<String> = vocab.iter().map(|token| (*token).to_string()).collect();
     let tokenizer = Arc::new(Tokenizer::from_vocab(&vocab));
-    GrammarMatcher::new(grammar, tokenizer, stop_ids, 10)
+    GrammarMatcher::new(Arc::new(grammar), tokenizer, Vec::new(), 10)
 }

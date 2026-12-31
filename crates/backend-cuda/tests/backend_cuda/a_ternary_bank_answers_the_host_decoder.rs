@@ -3,6 +3,7 @@
 //! few, and to a dense tile and one gemm for a prompt's many rows, over a row
 //! count no whole tile of either kernel's.
 
+use crate::common::card::upload;
 use backend_cuda::device::Buffer;
 use backend_cuda::kernels_cuda::Tensor;
 use checkpoint::codec::ptq1_0::{BLOCK_BYTES, QK_PTQ1_0, decode_block};
@@ -10,12 +11,6 @@ use poem_ir::Dtype;
 
 const N: usize = 21;
 const K: usize = 3 * QK_PTQ1_0;
-
-fn upload(bytes: &[u8]) -> Buffer {
-    let mut buffer = Buffer::zeroed(bytes.len()).expect("a device buffer");
-    buffer.write(0, bytes).expect("the bytes land");
-    buffer
-}
 
 fn check(rows: usize, seed: u64, dense: bool) {
     let device = backend_cuda::device::ctx::Context::bind(0, None).expect("the device binds");

@@ -7,19 +7,17 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use backend_gpu::kernels_slang::{CENSUS, WGSL};
+use backend_gpu::kernels_slang::{CENSUS, WGSL, wgsl};
 
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("an output directory"));
     std::fs::create_dir_all(&out).expect("create the output directory");
     let mut index = String::from("[\n");
-    for (i, (key, file, wgsl)) in WGSL.iter().enumerate() {
+    for (i, (key, ..)) in WGSL.iter().enumerate() {
         let base = key.strip_suffix(".s1").unwrap_or(key);
-        let tier = CENSUS
-            .iter()
-            .find(|(k, ..)| *k == base)
-            .map_or("baseline", |(_, _, tier, _)| *tier);
-        std::fs::write(out.join(format!("{key}.wgsl")), promote_storage(wgsl))
+        let (_, _, tier, file) = (CENSUS.iter().find(|(k, ..)| *k == base)).expect("in the census");
+        let module = wgsl(key).expect("a key of the table");
+        std::fs::write(out.join(format!("{key}.wgsl")), promote_storage(module))
             .expect("write a shader");
         let comma = if i + 1 == WGSL.len() { "" } else { "," };
         let _ = writeln!(

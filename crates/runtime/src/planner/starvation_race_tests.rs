@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 
 use crate::store::rs::RsUnits;
 
-use super::proc::{PendingBind, Proc, Residency};
+use super::proc::{Proc, Residency};
 use super::reclaim::Reclaim;
 use super::wait::{EntryKey, WaitKind};
 
@@ -23,7 +23,6 @@ fn allocation(demand: Demand) -> WaitKind {
         notify: Arc::new(Notify::new()),
         outcome: None,
         yielded: false,
-        rise: false,
         snapshot: false,
     }
 }
@@ -37,10 +36,6 @@ struct RacePool {
     host_total: u32,
     // A registered model whose RS store backs the slot calls.
     rs_model: Option<usize>,
-    /// A shared pool's segment walk the planner's grow asks, as
-    /// `RegistryPool`'s does: the waiter registered short, then promised a
-    /// grow only where the walk's next step maps a segment.
-    grow: Option<crate::store::shared::SharedGrow>,
     /// The room signal the planner set (`PoolPort::set_room_signal`).
     signal: parking_lot::Mutex<Option<crate::store::slots::RoomSignal>>,
     /// The scheduler's fires held for room, each with its set's lease.
@@ -64,7 +59,6 @@ impl RacePool {
             pulls: parking_lot::Mutex::new(Vec::new()),
             host_total: 0,
             rs_model: None,
-            grow: None,
             signal: parking_lot::Mutex::new(None),
             held_fires: HeldFires::default(),
             others: parking_lot::Mutex::default(),
@@ -112,18 +106,6 @@ impl PoolPort for RacePool {
     fn set_room_signal(&self, signal: crate::store::slots::RoomSignal) {
         *self.signal.lock() = Some(signal);
     }
-    fn grow(&self, need: Demand) -> bool {
-        let Some(grow) = &self.grow else {
-            return false;
-        };
-        let short = if need.kv_pages > 0 {
-            crate::store::shared::tests::Short::Kv
-        } else {
-            crate::store::shared::tests::Short::State
-        };
-        crate::store::shared::tests::wait_short(&mut grow.shared().lock().unwrap(), short);
-        grow.promise_grow()
-    }
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
             pages: (self.free.lock().len() as u32, self.total),
@@ -135,9 +117,6 @@ impl PoolPort for RacePool {
     fn host_stats(&self) -> (u32, u32) {
         (self.host, self.host_total)
     }
-    fn disk_stats(&self) -> (u32, u32) {
-        (0, 0)
-    }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         Default::default()
     }
@@ -146,9 +125,6 @@ impl PoolPort for RacePool {
     }
     fn reclaimable_idle(&self) -> u32 {
         0
-    }
-    fn idle_below_device(&self) -> (u32, u32) {
-        (0, 0)
     }
     fn suspend_capable(&self) -> bool {
         self.host_total > 0
@@ -192,23 +168,8 @@ impl PoolPort for RacePool {
         self.with_rs(|rs| rs.reclaim_sharing(working_sets))
             .unwrap_or(0)
     }
-    fn prepare_sweep(
-        &self,
-        _keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        _room: usize,
-        _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        _wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
     fn drop_disallowed(&self) -> usize {
         0
-    }
-    fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
     }
 }
 
@@ -540,7 +501,7 @@ fn a_burst_serves_exactly_the_fundable_prefix_in_one_pass() {
          passed over rather than funded, and the ask past the supply waits"
     );
     assert_eq!(
-        planner.diagnostics().serves_total,
+        planner.stats.serves.load(Ordering::Relaxed),
         4,
         "one grant per served waiter"
     );
@@ -556,81 +517,15 @@ fn a_burst_serves_exactly_the_fundable_prefix_in_one_pass() {
          is the serialization this removes"
     );
     assert_eq!(
-        planner.diagnostics().device_pages_free,
+        pool.device_stats().0,
         0,
         "the burst consumed what it pulled"
     );
     assert_eq!(
-        planner.diagnostics().accumulation,
+        planner.with_inner(|inner| inner.accum.len()),
         0,
         "and stranded nothing in the accumulation"
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_host_swap_full_victim_is_parked_until_host_room_returns() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let pool = Arc::new(RacePool::new(4));
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone()));
-
-    let head = ProcessId::new_v4();
-    let victim = ProcessId::new_v4();
-    for pid in [head, victim] {
-        planner.register(pid);
-        planner.note_admitted(pid);
-    }
-
-    // A newcomer whose first ask does not fit now is refused at
-    // admission; asked again as an admitted lane's growth, it waits.
-    refused_at_admission_then_seated(&planner, head, 1);
-    let p = planner.clone();
-    let head_task = crate::rt::spawn(async move {
-        p.acquire(
-            head,
-            head,
-            Demand {
-                kv_pages: 1,
-                rs: RsUnits::default(),
-            },
-        )
-        .await
-    });
-    for _ in 0..200 {
-        crate::rt::yield_now().await;
-        if planner.diagnostics().queue.len() == 1 {
-            break;
-        }
-    }
-    assert_eq!(planner.diagnostics().queue.len(), 1, "the head must park");
-
-    let members = |planner: &Arc<ResidencyPlanner>| {
-        planner
-            .victim_set()
-            .map(|set| set.members.iter().map(|v| v.pid).collect::<Vec<_>>())
-            .unwrap_or_default()
-    };
-    assert_eq!(
-        members(&planner),
-        vec![victim],
-        "the younger resident is the head's victim"
-    );
-
-    planner.eviction_failed_host_swap_full(victim);
-    assert!(
-        members(&planner).is_empty(),
-        "a host-swap-blocked victim must not be re-picked"
-    );
-    assert_eq!(planner.diagnostics().host_swap_exhaustions_total, 1);
-
-    planner.clear_host_swap_blocks();
-    assert_eq!(
-        members(&planner),
-        vec![victim],
-        "returned host room must re-arm the parked victim"
-    );
-    assert_eq!(planner.diagnostics().host_swap_unblocks_total, 1);
-
-    head_task.abort();
 }
 
 /// An eviction moves its victim's recurrent state off the device, where
@@ -650,8 +545,6 @@ async fn an_eviction_waits_for_a_fold_the_device_counts() {
         (true, None),
         (true, Some("pipeline: forward failed: device lost")),
     ] {
-        // No host rows: an eviction that gets as far as asking the store
-        // finds the host short and ends there, with no engine to copy.
         let model = crate::store::registry::register_model(16, &[4], &[2]);
         let stores = crate::store::registry::get(model, 0);
         let ws = {
@@ -684,6 +577,9 @@ async fn an_eviction_waits_for_a_fold_the_device_counts() {
         let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool)));
         planner.register(pid);
         planner.note_admitted(pid);
+        planner.with_inner(|inner| {
+            let _ = inner.begin_eviction(pid, Reclaim::default());
+        });
 
         let mut evicting = std::pin::pin!(super::exec::evict(planner.clone(), pid));
         let asked = evicting.as_mut().now_or_never().is_some();
@@ -758,16 +654,13 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             matches!(
                 error,
                 PlannerError::Starved {
-                    cause: StarveCause::CannotFreeRoom,
+                    cause: StarveCause::AloneNoRoom,
                     ..
                 }
             ),
             "{error}"
         );
-        assert!(
-            error.to_string().contains("There wasn't enough memory"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("no other chat"), "{error}");
         assert_eq!(error.code(), Some(super::STARVED));
     });
     assert_eq!(
@@ -776,166 +669,6 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
         "no replay into the same wall"
     );
     drop(terminate(&planner, process));
-}
-
-/// An eviction whose copy to the host fails is never tried again: the
-/// process is failed by name (a kill in flight, counted as an eviction
-/// fault, not a rollback) and leaves the victims, so the next round moves
-/// another. An eviction that found nothing to move faults nobody.
-#[test]
-fn an_eviction_whose_copy_fails_faults_its_process_and_the_next_is_moved() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
-    // A full pool: the head's page is a deficit only an eviction funds.
-    let pool = Arc::new(RacePool::new(64));
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    let (head, first, second) = (
-        ProcessId::new_v4(),
-        ProcessId::new_v4(),
-        ProcessId::new_v4(),
-    );
-    for pid in [head, first, second] {
-        planner.register(pid);
-        planner.note_admitted(pid);
-    }
-    planner.with_inner(|inner| {
-        inner.enqueue(
-            head,
-            allocation(Demand {
-                kv_pages: 1,
-                rs: RsUnits::default(),
-            }),
-        );
-    });
-    let members = |planner: &Arc<ResidencyPlanner>| -> HashSet<ProcessId> {
-        planner
-            .victim_set()
-            .expect("the head is short")
-            .members
-            .iter()
-            .map(|victim| victim.pid)
-            .collect()
-    };
-    assert_eq!(members(&planner), HashSet::from([first, second]));
-
-    // Negative control: an eviction that found nothing to move keeps its
-    // process out of this round but fails nobody.
-    planner.eviction_found_nothing(second);
-    assert_eq!(planner.stats.eviction_faults.load(Ordering::Relaxed), 0);
-    assert!(!planner.with_inner(|inner| inner.killing.contains(&second)));
-    planner.clear_host_swap_blocks();
-    assert_eq!(members(&planner), HashSet::from([first, second]));
-
-    // The copy fails: the process is failed once, by name, and never
-    // picked again; the other is the round's victim.
-    let rollbacks = planner.stats.eviction_rollbacks.load(Ordering::Relaxed);
-    planner.eviction_copy_failed(
-        first,
-        "role-slots to HostPinned copy: a slot copy names shape 131072",
-    );
-    assert_eq!(planner.stats.eviction_faults.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        planner.stats.eviction_rollbacks.load(Ordering::Relaxed),
-        rollbacks,
-        "a fault is no rollback"
-    );
-    assert!(planner.with_inner(|inner| inner.killing.contains(&first)));
-    for _ in 0..3 {
-        assert_eq!(
-            members(&planner),
-            HashSet::from([second]),
-            "the failed process is not tried again"
-        );
-    }
-    assert_eq!(planner.stats.eviction_faults.load(Ordering::Relaxed), 1);
-}
-
-/// A pool whose segment walk is `grow` over `pool`, the planner's grow
-/// asking it; the device dry, a host to evict to, and a head short one page
-/// with younger residents behind it. The head's entry key.
-fn short_of_a_grow(
-    pool: crate::store::shared::SharedPool,
-    target: u32,
-) -> (
-    Arc<ResidencyPlanner>,
-    crate::store::shared::SharedGrow,
-    EntryKey,
-) {
-    use crate::governor::PoolTarget;
-    let shared: crate::store::shared::Shared = Arc::new(std::sync::Mutex::new(pool));
-    let planner_cell: Arc<std::sync::OnceLock<std::sync::Weak<ResidencyPlanner>>> = Arc::default();
-    let told = planner_cell.clone();
-    let mut grow = crate::store::shared::SharedGrow::new(0, 44, shared).with_no_grow(move || {
-        if let Some(planner) = told.get().and_then(std::sync::Weak::upgrade) {
-            planner.no_grow();
-        }
-    });
-    let _ = grow.retarget(u64::from(target));
-    let port = RacePool {
-        grow: Some(grow.clone()),
-        ..RacePool::with_swap(4, 64)
-    };
-    let planner = Arc::new(ResidencyPlanner::new(Arc::new(port)));
-    planner_cell.set(Arc::downgrade(&planner)).unwrap();
-    let key = planner.with_inner(|inner| {
-        let mut keys = Vec::new();
-        for _ in 0..3 {
-            let pid = ProcessId::new_v4();
-            let seq = inner.next_seq;
-            inner.next_seq += 1;
-            let mut proc = Proc::new(seq);
-            proc.admitted = true;
-            inner.procs.insert(pid, proc);
-            keys.push(pid);
-        }
-        inner.enqueue(
-            keys[0],
-            allocation(Demand {
-                kv_pages: 1,
-                rs: RsUnits::default(),
-            }),
-        )
-    });
-    (planner, grow, key)
-}
-
-/// Whether the plan went on to `plan_eviction` for the head `key`: the
-/// eviction rung deferred, a move started, or the head noted short for the
-/// policy (nothing the planner may move covers it).
-fn reached_eviction(planner: &ResidencyPlanner, key: EntryKey) -> bool {
-    planner.stats.eviction_deferrals.load(Ordering::Relaxed) > 0
-        || planner.stats.evictions_started.load(Ordering::Relaxed) > 0
-        || planner.short.lock().is_short(key.1)
-}
-
-/// A grow the plan waits on that the walk does not make (the governor
-/// lowered its target since the promise) wakes the planner with no grow,
-/// and that plan goes on past the grow to eviction, on the event alone.
-#[tokio::test(flavor = "current_thread")]
-async fn a_grow_the_walk_does_not_make_wakes_the_plan_into_eviction() {
-    use crate::governor::PoolTarget;
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let pool = crate::store::shared::tests::grow_pool(false, false);
-    let mapped = pool.mapped_segments();
-    let (planner, mut grow, key) = short_of_a_grow(pool, u32::MAX);
-    planner.plan();
-    assert_eq!(planner.stats.grow_waits.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        planner.diagnostics().grow_parked,
-        1,
-        "the head parks behind the grow"
-    );
-    assert!(grow.grow_promised());
-    assert!(!reached_eviction(&planner, key), "waiting on the grow");
-    let _ = grow.retarget(u64::from(mapped));
-    grow.walk().await;
-    let d = planner.diagnostics();
-    assert_eq!(d.no_grows_total, 1, "the walk told no grow");
-    assert_eq!(
-        d.grow_waits_total, 1,
-        "and the plan it woke did not wait again"
-    );
-    assert_eq!(d.grow_parked, 0);
-    assert!(reached_eviction(&planner, key), "it went on to eviction");
 }
 
 /// A shared pool's chunks for a bind short of room: free, held by idle
@@ -953,22 +686,6 @@ struct BindRoomPool {
     occupant: parking_lot::Mutex<Option<ProcessId>>,
     /// The pool's count of room given back (`room_gives`).
     gives: std::sync::atomic::AtomicU64,
-    /// The free chunks a restore's own parked guest state retakes first
-    /// ([`PoolPort::room_beside_own`]).
-    own: parking_lot::Mutex<Vec<u32>>,
-    /// Parked state lying on the device: each chunk it holds whole, and
-    /// the process it parked with ([`PoolPort::parked_occupants`]).
-    parked: parking_lot::Mutex<Vec<(u32, ProcessId)>>,
-    /// Host slots held (of `host`), and disk slots free.
-    host_used: AtomicU32,
-    disk_free: AtomicU32,
-    /// The moves of parked state down a tier, in order: `"spill"` (host kv
-    /// on down to disk) or `"park"` (role slots to the host).
-    moved: parking_lot::Mutex<Vec<&'static str>>,
-    /// Scattered free ids a compaction would join into the runs asked
-    /// ([`PoolPort::compaction_comes`]), and how often it was asked.
-    compactable: std::sync::atomic::AtomicBool,
-    compactions: AtomicU32,
     /// Chunks residents' kv pages hold, one resident's whole: a shape the
     /// head's runs are not, emptied (free for any shape) once their
     /// resident moves off the device.
@@ -976,12 +693,6 @@ struct BindRoomPool {
     /// Its free chunks are handed out as device pages (a chunk a page), as
     /// an activation rise's grant takes them; else it hands out none.
     pages: std::sync::atomic::AtomicBool,
-    /// Moves of parked state down a tier that begin and then fail (the
-    /// engine refused the copy), counted down.
-    park_down_fails: AtomicU32,
-    /// Disk slots only idle cache holds (`PoolPort::idle_below_device`):
-    /// room a suspend makes by dropping it.
-    disk_idle: AtomicU32,
     /// The state budget's headroom: the chunks that may be opened, free
     /// ones beyond it standing open but unusable (`None`: no budget).
     headroom: parking_lot::Mutex<Option<u32>>,
@@ -989,17 +700,10 @@ struct BindRoomPool {
     rs_pages: AtomicU32,
     /// The state slots free (`rs_stats`).
     rs_free: AtomicU32,
-    /// The store's placement refuses a restore its map stands
-    /// (`PoolPort::restore_stands`).
-    store_refuses: std::sync::atomic::AtomicBool,
     /// Chunks several processes' slots share (a forked prompt's prefix
     /// pages, a shared guest item): each chunk, the slots it holds, and
     /// each holder's share ([`PoolPort::chunk_occupants`]).
     shared: parking_lot::Mutex<Vec<super::pool::ChunkHeld>>,
-    /// Whether a move down of parked state takes the shared slots every
-    /// holder of which it moves (the store's sweep of evicted processes'
-    /// kv left on the device), or leaves them on the device.
-    sweeps_shared: std::sync::atomic::AtomicBool,
     /// Where set, what a reclaim frees waits on a fire's retirement
     /// here (`returning`), as the kv store's pages read by a fire in
     /// flight do: a reclaim frees only what is short past them.
@@ -1018,23 +722,12 @@ impl BindRoomPool {
             model: 0,
             occupant: parking_lot::Mutex::new(None),
             gives: std::sync::atomic::AtomicU64::new(0),
-            own: parking_lot::Mutex::new(Vec::new()),
-            parked: parking_lot::Mutex::new(Vec::new()),
-            host_used: AtomicU32::new(0),
-            disk_free: AtomicU32::new(0),
-            moved: parking_lot::Mutex::new(Vec::new()),
-            compactable: std::sync::atomic::AtomicBool::new(false),
-            compactions: AtomicU32::new(0),
             kv: parking_lot::Mutex::new(Vec::new()),
             pages: std::sync::atomic::AtomicBool::new(false),
-            park_down_fails: AtomicU32::new(0),
-            disk_idle: AtomicU32::new(0),
             headroom: parking_lot::Mutex::new(None),
             rs_pages: AtomicU32::new(0),
             rs_free: AtomicU32::new(0),
-            store_refuses: std::sync::atomic::AtomicBool::new(false),
             shared: parking_lot::Mutex::new(Vec::new()),
-            sweeps_shared: std::sync::atomic::AtomicBool::new(true),
             retiring: parking_lot::Mutex::new(None),
             reclaimed: AtomicU32::new(0),
         }
@@ -1051,33 +744,6 @@ impl BindRoomPool {
             .unwrap_or_default();
         self.free.lock().extend(back);
         planner.pages_freed();
-    }
-
-    /// The kv chunks of residents no longer on the device go back free,
-    /// each a room given back: their moves landed.
-    fn land_moves(&self, planner: &ResidencyPlanner) -> u32 {
-        let gone: Vec<u32> = self
-            .kv
-            .lock()
-            .iter()
-            .filter(|&&(_, pid)| {
-                // Here a move finds no working set to copy (none is
-                // registered): one tried (blocked as found nothing) lands
-                // as one that copied would.
-                planner.with_inner(|inner| {
-                    inner.prepare_blocked.contains(&pid)
-                        || inner
-                            .procs
-                            .get(&pid)
-                            .is_none_or(|proc| proc.state != Residency::Resident)
-                })
-            })
-            .map(|&(chunk, _)| chunk)
-            .collect();
-        self.kv.lock().retain(|(chunk, _)| !gone.contains(chunk));
-        self.free.lock().extend(&gone);
-        self.gives.fetch_add(gone.len() as u64, Ordering::Relaxed);
-        gone.len() as u32
     }
 
     /// Whether `pieces` disjoint runs of `run` adjacent free ids stand.
@@ -1105,67 +771,27 @@ impl BindRoomPool {
 }
 
 impl PoolPort for BindRoomPool {
-    fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
     fn drop_disallowed(&self) -> usize {
         0
     }
-    /// Its own retake (`own`, single chunks) takes its chunks first; what
-    /// is short is the rest of `need` (the head's need as the planner reads
-    /// it, its own retake's single chunks among them), laid in what that
-    /// leaves.
     fn restore_placement(
         &self,
-        pid: ProcessId,
         need: &super::pool::RunNeed,
-        state: RsUnits,
-        _kv_pages: u32,
-        bind: &[(u32, u32)],
+        _state: RsUnits,
     ) -> super::pool::RestorePlacement {
-        let _ = (pid, state, bind);
-        let refuses = self.store_refuses.load(Ordering::Relaxed);
-        let free = self.free.lock().clone();
-        let opened: Vec<u32> = self
-            .own
-            .lock()
-            .iter()
-            .copied()
-            .filter(|c| free.contains(c))
-            .collect();
-        let own = opened.len() as u32;
-        let rest = super::pool::RunNeed::of(need.entries().iter().map(|&(run, pieces)| {
-            (
-                run,
-                if run == 1 {
-                    pieces.saturating_sub(own)
-                } else {
-                    pieces
-                },
-            )
-        }));
-        let beside = super::pool::ChunkMap {
-            free: free
-                .iter()
-                .copied()
-                .filter(|c| !opened.contains(c))
-                .collect(),
-            headroom: self.headroom.lock().map(|room| room.saturating_sub(own)),
+        let room = super::pool::ChunkMap {
+            free: self.free.lock().clone(),
+            headroom: *self.headroom.lock(),
             ..super::pool::ChunkMap::default()
         };
-        let stands = !refuses
-            && beside
-                .cheapest_need(&rest)
-                .is_some_and(|moves| moves.is_empty());
+        let stands = (room.cheapest_need(need)).is_some_and(|moves| moves.is_empty());
         super::pool::RestorePlacement {
-            opened,
-            room: None,
+            opened: Vec::new(),
             short: if stands {
                 super::pool::RunNeed::default()
             } else {
-                rest
+                need.clone()
             },
-            bind_free_runs: None,
         }
     }
     fn chunk_stats(&self) -> ChunkStats {
@@ -1185,134 +811,10 @@ impl PoolPort for BindRoomPool {
         }
     }
     fn host_stats(&self) -> (u32, u32) {
-        (
-            self.host - self.host_used.load(Ordering::Relaxed),
-            self.host,
-        )
-    }
-    fn disk_stats(&self) -> (u32, u32) {
-        let free = self.disk_free.load(Ordering::Relaxed);
-        (free, free + self.disk_idle.load(Ordering::Relaxed))
+        (self.host, self.host)
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
         Default::default()
-    }
-    fn parked_occupants(&self, except: ProcessId) -> super::pool::ChunkMap {
-        super::pool::ChunkMap {
-            held: self
-                .parked
-                .lock()
-                .iter()
-                .filter(|&&(_, pid)| pid != except)
-                .map(|&(chunk, pid)| super::pool::ChunkHeld {
-                    chunk,
-                    used: 1,
-                    by: vec![(pid, 1)],
-                })
-                .chain(self.shared.lock().iter().filter_map(|held| {
-                    let by: Vec<_> = held
-                        .by
-                        .iter()
-                        .copied()
-                        .filter(|&(pid, _)| pid != except)
-                        .collect();
-                    (!by.is_empty()).then(|| super::pool::ChunkHeld { by, ..held.clone() })
-                }))
-                .collect(),
-            free: self.free.lock().clone(),
-            ..Default::default()
-        }
-    }
-    /// One host slot a chunk of parked state: the host full, host kv goes
-    /// to disk for it first, a slot a chunk; with no host tier, the parked
-    /// state goes to disk itself.
-    fn move_parked_down(
-        &self,
-        planner: &Arc<ResidencyPlanner>,
-        pids: &[ProcessId],
-        _order: &[ProcessId],
-    ) -> bool {
-        // Shared slots every holder of which moves down go with them, as
-        // the store's sweep takes evicted processes' kv left on the device.
-        if self.sweeps_shared.load(Ordering::Relaxed) {
-            let swept: Vec<u32> = self
-                .shared
-                .lock()
-                .iter()
-                .filter(|held| held.by.iter().all(|(pid, _)| pids.contains(pid)))
-                .map(|held| held.chunk)
-                .collect();
-            if !swept.is_empty() {
-                self.shared
-                    .lock()
-                    .retain(|held| !swept.contains(&held.chunk));
-                self.free.lock().extend(&swept);
-                self.gives.fetch_add(swept.len() as u64, Ordering::Relaxed);
-                self.moved.lock().push("sweep");
-                let planner = planner.clone();
-                crate::rt::spawn(async move { planner.parked_down_done(true) });
-                return true;
-            }
-        }
-        let chunks: Vec<u32> = self
-            .parked
-            .lock()
-            .iter()
-            .filter(|(_, pid)| pids.contains(pid))
-            .map(|&(chunk, _)| chunk)
-            .collect();
-        // An evicted process's state left on the device (kept with the
-        // residents' here, `kv`): it goes down to disk at once.
-        let state: Vec<u32> = self
-            .kv
-            .lock()
-            .iter()
-            .filter(|(_, pid)| pids.contains(pid))
-            .map(|&(chunk, _)| chunk)
-            .collect();
-        if !state.is_empty() && chunks.is_empty() {
-            self.kv.lock().retain(|(_, pid)| !pids.contains(pid));
-            self.free.lock().extend(state);
-            self.moved.lock().push("state");
-            let planner = planner.clone();
-            crate::rt::spawn(async move { planner.parked_down_done(true) });
-            return true;
-        }
-        if chunks.is_empty() {
-            return false;
-        }
-        if self
-            .park_down_fails
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            let planner = planner.clone();
-            crate::rt::spawn(async move { planner.parked_down_done(false) });
-            return true;
-        }
-        let want = chunks.len() as u32;
-        let host_free = self.host - self.host_used.load(Ordering::Relaxed);
-        if self.host == 0 && self.disk_free.load(Ordering::Relaxed) >= want {
-            // No host tier (unified memory): to disk at once.
-            self.disk_free.fetch_sub(want, Ordering::Relaxed);
-            self.parked.lock().retain(|(_, pid)| !pids.contains(pid));
-            self.free.lock().extend(chunks);
-            self.moved.lock().push("disk");
-        } else if self.host > 0 && host_free >= want {
-            self.host_used.fetch_add(want, Ordering::Relaxed);
-            self.parked.lock().retain(|(_, pid)| !pids.contains(pid));
-            self.free.lock().extend(chunks);
-            self.moved.lock().push("park");
-        } else if self.disk_free.load(Ordering::Relaxed) >= want {
-            self.disk_free.fetch_sub(want, Ordering::Relaxed);
-            self.host_used.fetch_sub(want, Ordering::Relaxed);
-            self.moved.lock().push("spill");
-        } else {
-            return false;
-        }
-        let planner = planner.clone();
-        crate::rt::spawn(async move { planner.parked_down_done(true) });
-        true
     }
     fn reclaim_idle(&self, short: super::pool::IdleShort) -> super::pool::IdleReclaim {
         if let Some(returning) = self.retiring.lock().as_mut() {
@@ -1341,13 +843,8 @@ impl PoolPort for BindRoomPool {
     fn reclaimable_idle(&self) -> u32 {
         self.cache.lock().len() as u32
     }
-    fn idle_below_device(&self) -> (u32, u32) {
-        (0, self.disk_idle.load(Ordering::Relaxed))
-    }
     fn suspend_capable(&self) -> bool {
         self.host > 0
-            || self.disk_free.load(Ordering::Relaxed) > 0
-            || self.disk_idle.load(Ordering::Relaxed) > 0
     }
     fn locus(&self) -> (usize, usize) {
         (self.model, 0)
@@ -1358,37 +855,11 @@ impl PoolPort for BindRoomPool {
     fn guest_free_runs(&self, run: u32) -> u32 {
         (0..).take_while(|&k| self.runs_free(run, k + 1)).count() as u32
     }
-    /// A rung here is the free chunks its raise takes, anywhere.
-    fn rise_room(&self, _pid: ProcessId, rung: u32) -> super::pool::RiseRoom {
-        if rung > self.total {
-            return super::pool::RiseRoom::Past {
-                need: rung,
-                own: 0,
-                total: self.total,
-            };
-        }
-        if self.free.lock().len() as u32 >= rung {
-            super::pool::RiseRoom::Fits
-        } else {
-            super::pool::RiseRoom::Short { pieces: rung }
-        }
-    }
-    fn compaction_comes(&self, run: u32, pieces: u32) -> bool {
-        let comes = !self.runs_free(run, pieces) && self.compactable.load(Ordering::Acquire);
-        if comes {
-            self.compactions.fetch_add(1, Ordering::Relaxed);
-        }
-        comes
-    }
     fn rs_as_pages(&self, rs: RsUnits) -> u32 {
         rs.slots * self.rs_pages.load(Ordering::Relaxed)
     }
     fn chunks_as_pages(&self, chunks: u32) -> u32 {
         chunks
-    }
-    /// The chunks its own restore retakes first, single chunks.
-    fn unpark_need(&self, _pid: ProcessId) -> super::pool::RunNeed {
-        super::pool::RunNeed::one(1, self.own.lock().len() as u32)
     }
     fn state_chunks(&self) -> u32 {
         self.total
@@ -1398,32 +869,6 @@ impl PoolPort for BindRoomPool {
     }
     fn room_gives(&self) -> u64 {
         self.gives.load(Ordering::Relaxed)
-    }
-    /// A resident's kv chunks and parked state lying on the device are
-    /// room it holds, as the registry would count them for a real one.
-    fn holds_device_room(&self, pid: ProcessId) -> bool {
-        self.kv.lock().iter().any(|&(_, holder)| holder == pid)
-            || self.parked.lock().iter().any(|&(_, holder)| holder == pid)
-            || *self.occupant.lock() == Some(pid)
-            || self
-                .shared
-                .lock()
-                .iter()
-                .any(|held| held.by.iter().any(|&(holder, _)| holder == pid))
-    }
-    fn room_beside_own(&self, _pid: ProcessId, run: u32, pieces: u32) -> bool {
-        let own = self.own.lock().clone();
-        let kept: Vec<u32> = self
-            .free
-            .lock()
-            .iter()
-            .copied()
-            .filter(|c| !own.contains(c))
-            .collect();
-        let saved = std::mem::replace(&mut *self.free.lock(), kept);
-        let fits = self.runs_free(run, pieces);
-        *self.free.lock() = saved;
-        fits
     }
     fn chunk_occupants(&self, pids: &[ProcessId]) -> super::pool::ChunkMap {
         let kv: Vec<super::pool::ChunkHeld> = self
@@ -1451,7 +896,6 @@ impl PoolPort for BindRoomPool {
                 held: kv,
                 free: self.free.lock().clone(),
                 headroom: *self.headroom.lock(),
-                ..Default::default()
             };
         }
         let Some(occupant) = *self.occupant.lock() else {
@@ -1470,7 +914,6 @@ impl PoolPort for BindRoomPool {
                 .collect(),
             free: Vec::new(),
             headroom: None,
-            segment_chunks: 0,
         }
     }
     fn reserve_device(&self, count: u32) -> Option<Vec<PhysicalKvPageId>> {
@@ -1516,18 +959,6 @@ impl PoolPort for BindRoomPool {
     fn reclaim_sharing(&self, _working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize {
         0
     }
-    fn prepare_sweep(
-        &self,
-        _keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
-        _room: usize,
-        _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
-        _wanted: usize,
-    ) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
-    fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
-        None
-    }
 }
 
 /// Idle cache fills the pool and what a reclaim lets go waits on a fire's
@@ -1572,9 +1003,8 @@ async fn a_bind_waits_for_what_its_reclaim_freed_to_retire_and_reclaims_no_more(
 }
 
 /// Only a need that could never fit alone is refused, by name and at once:
-/// a first frame past the whole pool, a bind whose runs are past it, and a
-/// restore whose kv and runs together are past it. A need of the whole
-/// pool is no refusal.
+/// a first frame past the whole pool, and a bind whose runs are past it. A
+/// need of the whole pool is no refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
     use futures::FutureExt;
@@ -1643,35 +1073,6 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
             .is_none(),
         "two runs of four fit eight chunks: it waits"
     );
-    let other = ProcessId::new_v4();
-    planner.register(other);
-    planner.note_admitted(other);
-    planner.with_inner(|inner| {
-        let proc = inner.procs.get_mut(&other).unwrap();
-        proc.state = Residency::Evicted;
-        proc.roles_short = Some(super::proc::PendingBind {
-            singles: 0,
-            run: 3,
-            pieces: 2,
-            pages: 6,
-        });
-        inner.enqueue(other, WaitKind::Restore { demand: demand(3) });
-    });
-    let refused = planner
-        .wait_resident(other)
-        .now_or_never()
-        .expect("refused at once, no wait");
-    assert!(
-        matches!(
-            refused,
-            Err(PlannerError::PastDevice {
-                need: 9,
-                total: 8,
-                ..
-            })
-        ),
-        "its kv beside its runs is past the pool: {refused:?}"
-    );
 }
 
 /// A bind refused though the chunks free count for it, in pieces no move
@@ -1680,16 +1081,17 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
 #[test]
 fn a_bind_waits_for_what_the_free_chunks_lack_in_pieces() {
     let short = |free, lacks| {
-        let short = crate::store::roles::RolesError::EngineShort {
+        let short = ::engine::Error::GuestShort {
             runs: vec![(11, 3)],
             singles: 3,
             free,
             lacks,
         };
-        crate::store::roles::RolesError::BindShort(Box::new(short)).room_runs()
+        let short = crate::store::bind::BindShort::of(&anyhow::Error::new(short));
+        short.expect("a guest short of room").room()
     };
-    assert_eq!(short(20, 16), Some((11, 3, 3)), "short by count");
-    assert_eq!(short(43, 11), Some((11, 3, 21)), "54 chunks in all");
+    assert_eq!(short(20, 16), (11, 3, 3), "short by count");
+    assert_eq!(short(43, 11), (11, 3, 21), "54 chunks in all");
 }
 
 /// A bind whose room can never fit the device is refused by its code, and
@@ -1706,24 +1108,17 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
     planner.register(pid);
     planner.note_admitted(pid);
     let short = || {
-        anyhow::Error::new(crate::store::roles::RolesError::BindShort(Box::new(
-            crate::store::roles::RolesError::EngineShort {
-                runs: vec![(3, 3)],
-                singles: 0,
-                free: 2,
-                lacks: 7,
-            },
-        )))
+        anyhow::Error::new(::engine::Error::GuestShort {
+            runs: vec![(3, 3)],
+            singles: 0,
+            free: 2,
+            lacks: 7,
+        })
     };
-    let failed = crate::store::roles::bind_when_resident::<(), String, _, _, _, _, _, _>(
+    let failed = crate::store::bind::bind_when_resident::<(), String, _, _, _, _>(
         pid,
         || async { Err(short()) },
         || async { Ok(()) },
-        |_, _| async { Err("every segment is committed".to_string()) },
-        || None,
-        |_, _, _| false,
-        |_, _, _| async { Ok(BindRoomWait::IdleOut) },
-        |_, _, _| false,
         |run, pieces, singles| {
             let planner = planner.clone();
             async move {
@@ -1733,7 +1128,6 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
                     .map_err(|error| error.coded())
             }
         },
-        || {},
         |_| {},
         || async {},
     )
@@ -1756,7 +1150,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
     // A step past what the device gives one is no wait either: the engine's
     // refusal of the served bind, whatever it is said under, at the first try.
     let tries = std::cell::Cell::new(0);
-    let never = crate::store::roles::bind_when_resident::<(), String, _, _, _, _, _, _>(
+    let never = crate::store::bind::bind_when_resident::<(), String, _, _, _, _>(
         pid,
         || {
             tries.set(tries.get() + 1);
@@ -1764,13 +1158,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
             async { Err(anyhow::Error::new(past).context("register+bind")) }
         },
         || async { Ok(()) },
-        |_, _| async { Err("every segment is committed".to_string()) },
-        || None,
-        |_, _, _| false,
-        |_, _, _| async { Ok(BindRoomWait::IdleOut) },
-        |_, _, _| false,
         |_, _, _| async { Ok(BindRoomWait::Served) },
-        || {},
         |_| {},
         || async {},
     )
@@ -1943,11 +1331,15 @@ async fn head_behind_a_held_grant(
     });
     for _ in 0..200 {
         crate::rt::yield_now().await;
-        if planner.diagnostics().queue.len() == 1 {
+        if planner.with_inner(|inner| inner.queue.len()) == 1 {
             break;
         }
     }
-    assert_eq!(planner.diagnostics().queue.len(), 1, "the head parks");
+    assert_eq!(
+        planner.with_inner(|inner| inner.queue.len()),
+        1,
+        "the head parks"
+    );
     // Quiet: the head stays parked with nothing else happening.
     for _ in 0..50 {
         crate::rt::yield_now().await;
@@ -2020,39 +1412,6 @@ async fn a_grant_dropped_under_the_planner_lock_does_not_deadlock() {
     }
 }
 
-/// A disk tier with no slot free but idle cache in it is room for a
-/// suspend (it drops the cache to make its room, `make_swap_room`): the
-/// head short of a run its occupant holds is funded, the occupant moved.
-/// Counted as full, the planner returned with nothing issued (no swap room)
-/// while the head fit the pool alone.
-#[tokio::test(flavor = "current_thread")]
-async fn a_disk_tier_full_of_idle_cache_is_room_for_a_victim() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let pool = Arc::new(BindRoomPool::new(8, 0..0, 0));
-    pool.free.lock().extend([0, 2, 4, 6]);
-    pool.disk_idle.store(64, Ordering::Relaxed);
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    let (binder, resident) = (ProcessId::new_v4(), ProcessId::new_v4());
-    for pid in [binder, resident] {
-        planner.register(pid);
-        planner.note_admitted(pid);
-    }
-    *pool.occupant.lock() = Some(resident);
-    let p = planner.clone();
-    let bind = crate::rt::spawn(async move { p.wait_bind_room(binder, 2, 1, 0).await });
-    for _ in 0..200 {
-        crate::rt::yield_now().await;
-        if planner.stats.evictions_started.load(Ordering::Relaxed) > 0 {
-            break;
-        }
-    }
-    assert!(
-        planner.stats.evictions_started.load(Ordering::Relaxed) > 0,
-        "the occupant is moved, the disk's idle cache its room"
-    );
-    bind.abort();
-}
-
 /// A swap tier nearly full (a tight disk budget) defers the eviction rung only
 /// while something in flight can bring the head its pages. With no fire, move
 /// or kill under way, and residents neither firing nor parked in the queue
@@ -2085,11 +1444,15 @@ async fn a_nearly_full_swap_defers_eviction_only_while_something_is_in_flight() 
     let parked = crate::rt::spawn(async move { p.acquire(head, head, demand).await });
     for _ in 0..200 {
         crate::rt::yield_now().await;
-        if planner.diagnostics().queue.len() == 1 {
+        if planner.with_inner(|inner| inner.queue.len()) == 1 {
             break;
         }
     }
-    assert_eq!(planner.diagnostics().queue.len(), 1, "the ask parks");
+    assert_eq!(
+        planner.with_inner(|inner| inner.queue.len()),
+        1,
+        "the ask parks"
+    );
     assert!(!planner.is_wedged(), "its waiters' kinds read no stall");
     assert!(
         planner.with_inner(|inner| inner.nothing_in_flight()),
@@ -2102,46 +1465,6 @@ async fn a_nearly_full_swap_defers_eviction_only_while_something_is_in_flight() 
         "nothing in flight brings supply: the rung goes on"
     );
     parked.abort();
-}
-
-/// Where no eviction can form the head's runs (scattered free chunks, their
-/// gaps held by what no candidate moves) and nothing is in flight, moving
-/// chunks is the only way: a compaction is asked and the head waits on it.
-/// Out of every head's path, such a head waited for good with the pool able
-/// to stand its runs.
-#[tokio::test(flavor = "current_thread")]
-async fn a_head_no_eviction_can_fund_asks_a_compaction() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let pool = Arc::new(BindRoomPool::new(8, 0..0, 64));
-    pool.free.lock().extend([0, 2, 4, 6]);
-    pool.compactable.store(true, Ordering::Release);
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    let binder = ProcessId::new_v4();
-    planner.register(binder);
-    planner.note_admitted(binder);
-    // The gaps are held by no candidate (no occupant the planner may move).
-    let p = planner.clone();
-    let bind = crate::rt::spawn(async move { p.wait_bind_room(binder, 2, 1, 0).await });
-    for _ in 0..200 {
-        crate::rt::yield_now().await;
-        if pool.compactions.load(Ordering::Relaxed) > 0 {
-            break;
-        }
-    }
-    assert!(
-        pool.compactions.load(Ordering::Relaxed) > 0,
-        "a compaction is asked"
-    );
-    assert!(
-        planner.stats.compaction_waits.load(Ordering::Relaxed) > 0,
-        "and waited on"
-    );
-    assert_eq!(
-        planner.stats.evictions_started.load(Ordering::Relaxed),
-        0,
-        "no one to evict"
-    );
-    bind.abort();
 }
 
 /// The anti-thrash rule. A victim evicted for head H is not restored while H
@@ -2304,72 +1627,6 @@ async fn a_bind_never_picks_its_own_process() {
     bind.abort();
 }
 
-/// A restore's step gathers its kv pages, then lays its runs, both from the
-/// same free chunks. Its need is both: here one run of two and two kv pages,
-/// one run and one more chunk standing. Asked the run alone, it stood, no one
-/// moved, and gathering the pages broke it; asked both, the resident holding a
-/// chunk beside them is moved.
-#[tokio::test(flavor = "current_thread")]
-async fn a_restore_is_funded_for_its_runs_and_its_kv_pages_together() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let pool = Arc::new(BindRoomPool::new(8, 0..0, 64));
-    pool.free.lock().extend([0, 1, 4]);
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    let (head, resident) = (ProcessId::new_v4(), ProcessId::new_v4());
-    for pid in [head, resident] {
-        planner.register(pid);
-        planner.note_admitted(pid);
-    }
-    pool.kv.lock().extend([
-        (2, resident),
-        (3, resident),
-        (5, resident),
-        (6, resident),
-        (7, resident),
-    ]);
-    let key = planner.with_inner(|inner| {
-        inner.procs.get_mut(&resident).unwrap().idle = true;
-        let proc = inner.procs.get_mut(&head).unwrap();
-        proc.state = Residency::Evicted;
-        proc.roles_short = Some(super::proc::PendingBind {
-            singles: 0,
-            run: 2,
-            pieces: 1,
-            pages: 2,
-        });
-        inner.enqueue(
-            head,
-            WaitKind::Restore {
-                demand: Demand {
-                    kv_pages: 2,
-                    rs: RsUnits::default(),
-                },
-            },
-        )
-    });
-    // Its run, and its two pages' chunks beside it as single chunks (not
-    // a run of their own): four chunks against three free.
-    let mut need = super::pool::RunNeed::one(2, 1);
-    need.add(1, 2);
-    assert_eq!(
-        planner.head_room(key),
-        Some(need),
-        "its run and its pages' chunks"
-    );
-    assert!(pool.guest_room_free(2, 1), "the run alone stands");
-    planner.poke();
-    for _ in 0..200 {
-        crate::rt::yield_now().await;
-        if planner.stats.evictions_started.load(Ordering::Relaxed) > 0 {
-            break;
-        }
-    }
-    assert!(
-        planner.stats.evictions_started.load(Ordering::Relaxed) > 0,
-        "the resident is moved for the run and the pages together"
-    );
-}
-
 /// Passes are edge-triggered: a stuck state is said once and costs no pass
 /// until an event moves the generation; its wakes are counted, and the next
 /// event plans again.
@@ -2393,8 +1650,6 @@ async fn a_stuck_state_is_said_once_and_costs_no_pass_until_an_event() {
                 notify: Arc::new(Notify::new()),
                 served: false,
                 withdrawn: false,
-                rise: None,
-                idle: None,
             },
         );
     });
@@ -2434,73 +1689,6 @@ async fn a_stuck_state_is_said_once_and_costs_no_pass_until_an_event() {
         planner.stats.plan_passes.load(Ordering::Relaxed),
         passes + 1,
         "planned on the event"
-    );
-}
-
-/// A restore refused in an earlier unpark and short of its state slots now:
-/// its step is the state slots (read ahead of its runs), while its refusal's
-/// want is more free chunks than stood, which state given back inside open
-/// chunks never moves. Any room given back wakes it, as for one never refused;
-/// its wait says what it lacked.
-#[tokio::test(flavor = "current_thread")]
-async fn a_refused_restore_short_of_state_is_served_by_the_room_signal() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let model = crate::store::registry::register_model(16, &[8], &[4]);
-    let pool = Arc::new(BindRoomPool {
-        model,
-        ..BindRoomPool::new(8, 0..0, 64)
-    });
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    planner.arm_drain_task();
-    let head = ProcessId::new_v4();
-    planner.register(head);
-    planner.note_admitted(head);
-    let key = planner.with_inner(|inner| {
-        let proc = inner.procs.get_mut(&head).unwrap();
-        proc.state = Residency::Evicted;
-        proc.roles_short = Some(PendingBind {
-            singles: 0,
-            run: 1,
-            pieces: 1,
-            pages: 1,
-        });
-        inner.enqueue(
-            head,
-            WaitKind::Restore {
-                demand: Demand {
-                    kv_pages: 0,
-                    rs: RsUnits {
-                        slots: 1,
-                        ..RsUnits::default()
-                    },
-                },
-            },
-        )
-    });
-    planner.poke();
-    for _ in 0..50 {
-        crate::rt::yield_now().await;
-    }
-    let state = |planner: &ResidencyPlanner| planner.with_inner(|inner| inner.procs[&head].state);
-    assert_eq!(state(&planner), Residency::Evicted, "no state slot free");
-    assert_eq!(
-        planner.with_inner(|inner| inner.queue.get(&key).map(|waiter| waiter.lacked)),
-        Some("state slots, refused in its unpark before"),
-        "its lack is recorded for its long wait"
-    );
-    let passes = planner.stats.plan_passes.load(Ordering::Relaxed);
-    pool.rs_free.store(1, Ordering::Relaxed);
-    planner.returns.slots_freed(crate::store::slots::RoomCount {
-        tier: crate::store::slots::RoomTier::Device,
-        chunks: 0,
-        slots: 0,
-    });
-    for _ in 0..50 {
-        crate::rt::yield_now().await;
-    }
-    assert!(
-        planner.stats.plan_passes.load(Ordering::Relaxed) > passes,
-        "the room signal plans it, no fire landing"
     );
 }
 
@@ -2568,345 +1756,6 @@ async fn a_process_held_below_the_floor_stays_parked_until_the_policy_lifts_it()
     waiting.abort();
 }
 
-/// ENOSPC on an eviction's write (the disk tier's slot file full): nothing
-/// on the device changed. The eviction is taken back, the process kept
-/// resident and said by name, and it is no victim until the pool moves;
-/// once it has, it is a candidate again.
-#[test]
-fn an_eviction_to_a_full_tier_is_taken_back_and_its_process_kept() {
-    let planner = Arc::new(ResidencyPlanner::new(Arc::new(RacePool::with_swap(8, 64))));
-    let pid = ProcessId::new_v4();
-    planner.register(pid);
-    planner.note_admitted(pid);
-    planner.with_inner(|inner| {
-        let _ = inner.begin_eviction(pid, Reclaim::default());
-    });
-    planner.eviction_tier_full(pid, "kv to LocalDisk copy: the tier below is full: ...");
-    assert_eq!(
-        planner.stats.eviction_tier_full.load(Ordering::Relaxed),
-        1,
-        "said by name"
-    );
-    planner.with_inner(|inner| {
-        assert_eq!(
-            inner.procs[&pid].state,
-            Residency::Resident,
-            "kept, resident"
-        );
-        assert!(!inner.killing.contains(&pid), "not failed");
-        assert!(
-            inner.host_swap_blocked.contains(&pid),
-            "no victim until the pool moves"
-        );
-        assert!(inner.evicting.is_empty(), "its eviction is settled");
-    });
-    // The pool moves (a fire lands): the block lapses.
-    planner.stats.fires_landed.fetch_add(1, Ordering::Relaxed);
-    planner.lapse_blocks();
-    planner.with_inner(|inner| {
-        assert!(
-            !inner.host_swap_blocked.contains(&pid),
-            "a candidate again once the pool moved"
-        );
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Replays of field stalls.
-//
-// A stall's state as its stall line records it (the head and its need, its
-// refusal, the free chunks, which processes' slots hold which chunks, who is
-// resident and who evicted, the queue) is rebuilt here as a pool and a
-// planner, and the planner's passes are run to a fixpoint. The progress
-// invariant: once the passes settle, the head is served or something is in
-// flight (an eviction, a move, a restore) that will change the generation. A
-// settled state with the head waiting and nothing in flight fails, naming
-// the head and its need. A new field stall is added as one more snapshot.
-// ---------------------------------------------------------------------------
-
-/// What a process was doing in the stall's state.
-#[derive(Clone, Copy)]
-enum SnapWait {
-    /// Queued as a restore.
-    Restore,
-}
-
-/// A process of the stall's state, by its place in [`StallSnapshot::procs`].
-#[derive(Clone)]
-struct SnapProc {
-    state: Residency,
-    queued: Option<SnapWait>,
-    /// Its last refusal (`roles_short` / `bind_room`): run and pieces.
-    refused: Option<(u32, u32)>,
-    /// The free runs of the refusal's length its refusal left
-    /// (`roles_short_free`), and whether it was refused with nothing else
-    /// in flight (`roles_short_quiet`).
-    refused_free: Option<u32>,
-    quiet: bool,
-}
-
-impl SnapProc {
-    fn resident() -> Self {
-        Self {
-            state: Residency::Resident,
-            queued: None,
-            refused: None,
-            refused_free: None,
-            quiet: false,
-        }
-    }
-
-    fn evicted_restore() -> Self {
-        Self {
-            state: Residency::Evicted,
-            queued: Some(SnapWait::Restore),
-            ..Self::resident()
-        }
-    }
-}
-
-/// A stall's state, as its stall line records it.
-struct StallSnapshot {
-    /// The run that stalled, for the failure message.
-    name: &'static str,
-    /// The state chunks the pool holds (`state_limit`).
-    chunks: u32,
-    /// The chunks free now, and the budget's headroom.
-    free: Vec<u32>,
-    headroom: Option<u32>,
-    /// Host slots (0: no host tier) and disk slots free.
-    host: u32,
-    disk_free: u32,
-    procs: Vec<SnapProc>,
-    /// Chunks held: the chunk, the slots it holds, and each holder's share
-    /// (by its place in `procs`). One resident holding a chunk whole is its
-    /// kv; anything else is shared slots.
-    #[allow(clippy::type_complexity)]
-    held: Vec<(u32, u32, Vec<(usize, u32)>)>,
-    /// The queue's head, by its place in `procs`.
-    head: usize,
-    /// Whether a move down of evicted processes' state takes the kv they
-    /// left on the device (the store's sweep).
-    sweeps_shared: bool,
-    /// The chunks the head's own restore retakes, single chunks (its
-    /// unpark need, `RunNeed([(1, own.len())])`): those free it takes first.
-    own: Vec<u32>,
-}
-
-/// Rebuilds `snap` as a pool and a planner and runs the planner's passes to
-/// a fixpoint; `Err` names the head and its need where the state settles
-/// with the head waiting and nothing in flight.
-async fn replay(snap: &StallSnapshot) -> Result<(), String> {
-    let model = crate::store::registry::register_model(16, &[8], &[4]);
-    let pool = Arc::new(BindRoomPool {
-        model,
-        ..BindRoomPool::new(snap.chunks, 0..0, snap.host)
-    });
-    pool.free.lock().extend(snap.free.iter().copied());
-    *pool.headroom.lock() = snap.headroom;
-    pool.disk_free.store(snap.disk_free, Ordering::Relaxed);
-    pool.sweeps_shared
-        .store(snap.sweeps_shared, Ordering::Relaxed);
-    pool.own.lock().extend(snap.own.iter().copied());
-    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
-    let pids: Vec<ProcessId> = snap.procs.iter().map(|_| ProcessId::new_v4()).collect();
-    for &pid in &pids {
-        planner.register(pid);
-        planner.note_admitted(pid);
-    }
-    for (chunk, used, holders) in &snap.held {
-        let whole_resident = matches!(holders.as_slice(), [(at, slots)]
-            if *slots >= *used && snap.procs[*at].state == Residency::Resident);
-        let by: Vec<(ProcessId, u32)> = holders
-            .iter()
-            .map(|&(at, slots)| (pids[at], slots))
-            .collect();
-        if whole_resident {
-            pool.kv.lock().push((*chunk, by[0].0));
-        } else {
-            pool.shared.lock().push(super::pool::ChunkHeld {
-                chunk: *chunk,
-                used: *used,
-                by,
-            });
-        }
-    }
-    let keys: Vec<Option<EntryKey>> = planner.with_inner(|inner| {
-        snap.procs
-            .iter()
-            .zip(&pids)
-            .map(|(snap_proc, &pid)| {
-                let proc = inner.procs.get_mut(&pid).unwrap();
-                proc.state = snap_proc.state;
-                proc.roles_short = snap_proc.refused.map(|(run, pieces)| PendingBind {
-                    singles: 0,
-                    run,
-                    pieces,
-                    pages: run * pieces,
-                });
-                proc.bind_room = proc.roles_short;
-                proc.roles_short_free = snap_proc.refused_free;
-                proc.roles_short_quiet = snap_proc.quiet;
-                snap_proc.queued.map(|wait| {
-                    inner.enqueue(
-                        pid,
-                        match wait {
-                            SnapWait::Restore => WaitKind::Restore {
-                                demand: Demand::default(),
-                            },
-                        },
-                    )
-                })
-            })
-            .collect()
-    });
-    let head = pids[snap.head];
-    let head_key = keys[snap.head];
-    // The passes, to a fixpoint: an unmoved generation for a while, with
-    // whatever moves the pool's moves land landed.
-    let (mut last, mut steady) = (0u64, 0u32);
-    for _ in 0..5000 {
-        planner.plan();
-        crate::rt::yield_now().await;
-        pool.land_moves(&planner);
-        let generation = planner.generation();
-        if generation == last {
-            steady += 1;
-            if steady >= 200 {
-                break;
-            }
-        } else {
-            (last, steady) = (generation, 0);
-        }
-    }
-    planner.with_inner(|inner| {
-        let served = inner
-            .procs
-            .get(&head)
-            .is_none_or(|proc| proc.state == Residency::Resident)
-            || head_key.is_some_and(|key| !inner.queue.contains_key(&key));
-        if served || !inner.nothing_in_flight() {
-            return Ok(());
-        }
-        let proc = &inner.procs[&head];
-        let (plan, _) = head_key.map_or_else(
-            || (String::new(), String::new()),
-            |key| inner.plan_fields(key),
-        );
-        Err(format!(
-            "{}: the head {head} waits with nothing in flight: state {:?}, refused {:?} \
-             (free runs it left {:?}), plan {plan}; free chunks {:?}, moved {:?}",
-            snap.name,
-            proc.state,
-            proc.roles_short.map(|need| (need.run, need.pieces)),
-            proc.roles_short_free,
-            pool.free.lock(),
-            pool.moved.lock(),
-        ))
-    })
-}
-
-/// A prompt-prefix page seven evicted forks share stays on the device (chunk
-/// 4, one slot, two refs each), the restore head among them short of a
-/// thirteenth single chunk with twelve free, the forks no candidates and
-/// nothing in flight.
-fn stall_shared_prefix_page_left() -> StallSnapshot {
-    let mut procs = vec![SnapProc::evicted_restore(); 7];
-    procs[0].refused = Some((1, 1));
-    procs[0].refused_free = Some(12);
-    StallSnapshot {
-        name: "a shared prefix page left by evicted forks",
-        chunks: 22,
-        free: (5..17).collect(),
-        headroom: Some(12),
-        host: 0,
-        disk_free: 4014,
-        held: vec![(4, 1, (0..7).map(|at| (at, 2)).collect())],
-        procs,
-        head: 0,
-        sweeps_shared: true,
-        own: (5..17).chain([4]).collect(),
-    }
-}
-
-/// The restore head refused PendingBindShort (run 1) while others' takes raced
-/// it, one free run left and its placement standing in that room, nothing in
-/// flight and no event coming. Beside it a resident candidate holding slots
-/// across fifteen chunks, ten processes' prompt prefix sharing chunk 1.
-fn stall_head_beside_a_resident_candidate() -> StallSnapshot {
-    // 0: resident, the candidate; 1: the head; 2: an evicted process
-    // holding slots beside them; 3..=9: the prefix's other sharers.
-    let mut procs = vec![SnapProc::resident()];
-    procs.push(SnapProc {
-        refused: Some((1, 1)),
-        refused_free: Some(1),
-        ..SnapProc::evicted_restore()
-    });
-    procs.extend(std::iter::repeat_n(SnapProc::evicted_restore(), 8));
-    let all: Vec<(usize, u32)> = (0..10).map(|at| (at, 168)).collect();
-    let mut chunk3: Vec<(usize, u32)> = (0..10).map(|at| (at, 1)).collect();
-    chunk3[1].1 = 2;
-    StallSnapshot {
-        name: "a head beside a resident candidate",
-        chunks: 22,
-        free: vec![19],
-        headroom: Some(1),
-        host: 0,
-        disk_free: 4014,
-        held: vec![
-            (1, 1680, all),
-            (3, 11, chunk3),
-            (6, 9, vec![(0, 1), (2, 8)]),
-            (7, 599, vec![(0, 96), (1, 262), (2, 241)]),
-            (8, 6, vec![(0, 2), (1, 2), (2, 2)]),
-            (10, 9, vec![(0, 2), (1, 4)]),
-            (11, 8, vec![(0, 3)]),
-            (12, 9, vec![(0, 5), (2, 4)]),
-            (13, 9, vec![(0, 2), (2, 4)]),
-            (15, 3, vec![(0, 3)]),
-            (16, 9, vec![(0, 1), (1, 4), (2, 1)]),
-            (17, 9, vec![(0, 1), (2, 8)]),
-            (18, 9, vec![(0, 1), (2, 8)]),
-            (20, 9, vec![(0, 9)]),
-            (21, 9, vec![(0, 5), (2, 4)]),
-        ],
-        procs,
-        head: 1,
-        sweeps_shared: true,
-        own: Vec::new(),
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn replay_a_shared_prefix_page_left_by_evicted_forks_leaves_no_head_waiting() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    replay(&stall_shared_prefix_page_left()).await.unwrap();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn replay_a_refused_head_beside_a_resident_candidate_is_not_left_waiting() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    replay(&stall_head_beside_a_resident_candidate())
-        .await
-        .unwrap();
-}
-
-/// A store whose move down of evicted processes' state leaves their kv on the
-/// device: the same state settles with the head waiting and nothing in flight,
-/// which the invariant names.
-#[tokio::test(flavor = "current_thread")]
-async fn replay_names_a_head_left_waiting_when_shared_kv_is_not_swept() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let snap = StallSnapshot {
-        sweeps_shared: false,
-        ..stall_shared_prefix_page_left()
-    };
-    let err = replay(&snap)
-        .await
-        .expect_err("the head waits with nothing in flight");
-    assert!(err.contains("waits with nothing in flight"), "{err}");
-}
-
 /// A process the policy holds below its floor is never restored, nor any
 /// room held for it, on any path: a forced pass (the progress invariant's)
 /// plans moves only, through the victim set in the policy's order.
@@ -2942,57 +1791,6 @@ async fn a_forced_pass_never_restores_or_reserves_for_a_held_process() {
         Residency::Evicted,
         "still held, evicted"
     );
-}
-
-/// A restore head, need [(7, 2), (2, 2)], its own takes opening four chunks
-/// (its two runs of two), the placement standing two runs of seven after them
-/// while its refusal found one (PendingBindShort { run: 7, pieces: 2,
-/// free_runs_after_own_unpark: 1 }), nothing in flight, eighteen residents'
-/// chunks emptiable around: three free runs of seven, the head's own four in
-/// the first, the rest held whole by residents. `quiet`: refused with nothing
-/// else in flight (the placement's own mismatch) or raced (another head's take
-/// between its serve and its unpark, which the reservation prevents).
-fn stall_two_long_runs_refused(quiet: bool) -> StallSnapshot {
-    let residents = 18usize;
-    let mut procs = vec![SnapProc {
-        refused: Some((7, 2)),
-        refused_free: Some(21),
-        quiet,
-        ..SnapProc::evicted_restore()
-    }];
-    procs.extend(std::iter::repeat_n(SnapProc::resident(), residents));
-    let free: Vec<u32> = (0..7).chain(10..17).chain(20..27).collect();
-    #[allow(clippy::type_complexity)]
-    let held: Vec<(u32, u32, Vec<(usize, u32)>)> = (0..54u32)
-        .filter(|chunk| !free.contains(chunk))
-        .enumerate()
-        .map(|(at, chunk)| (chunk, 9, vec![(1 + at % residents, 9)]))
-        .collect();
-    StallSnapshot {
-        name: "two long runs refused",
-        chunks: 54,
-        free,
-        headroom: Some(21),
-        host: 0,
-        disk_free: 4000,
-        held,
-        procs,
-        head: 0,
-        sweeps_shared: true,
-        own: vec![0, 1, 2, 3],
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn replay_a_raced_refusal_of_two_long_runs_leaves_no_head_waiting() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    replay(&stall_two_long_runs_refused(false)).await.unwrap();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn replay_a_quiet_refusal_of_two_long_runs_leaves_no_head_waiting() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    replay(&stall_two_long_runs_refused(true)).await.unwrap();
 }
 
 /// A fire held at a bind the store has not served is no fire in flight:
@@ -3068,7 +1866,6 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
         need: 9,
         device: (0, 8),
         host: (0, 0),
-        disk: (0, 0),
     };
     assert_eq!(refused.code(), Some(super::ADMISSION_REFUSED));
     assert!(
@@ -3178,8 +1975,9 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
     });
     planner.with_inner(|inner| inner.queue.remove(&restore));
     let tried = |of: &[ProcessId]| of.iter().copied().collect::<HashSet<_>>();
-    let next =
-        |of: &[ProcessId]| planner.with_inner(|inner| inner.held_fire_to_take_back(&tried(of)));
+    let next = |of: &[ProcessId]| {
+        planner.with_inner(|inner| inner.held_fire_to_take_back(None, &tried(of)))
+    };
     assert_eq!(next(&pids[9..]), Some((pids[8], pids[0])));
     assert_eq!(next(&pids[1..]), None, "never the first");
     // One that could fire: what it frees comes.

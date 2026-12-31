@@ -10,9 +10,8 @@
 //! and one whose room would hold the experts beside the fires only by
 //! leaving no rung room for one sequence, which streams them.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::common::contract_of;
 use backend_cuda::Lane;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -32,14 +31,6 @@ const WIDEST: u32 = 160;
 /// server boot on a 16 GB budget, scaled down. Before its walk sized the
 /// streamed fires, this load refused every prompt past four rows.
 const SHORT_ROOM: u64 = 4_000_000_000;
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The trace's planes seeded by name, as floats: a packed plane as the bf16
 /// it is encoded from (its scales made with it), for the import to encode.
 fn write_floats(path: &Path, trace: &Trace) {
@@ -118,27 +109,19 @@ fn load(trace: &Trace, artifact: &Path, held: bool, budget: Option<u64>) -> back
     let prospect = backend_cuda::weights::prospect(trace, &contract, artifact, target)
         .unwrap_or_else(|why| panic!("{ROW}: {why}"));
     backend_cuda::Shell::load(backend_cuda::Boot {
-        voxels: None,
-        trace: trace.clone(),
-        contract: &contract,
-        checkpoint: artifact,
-        budget: Budget::new(4, CEILING),
         patches: backend_cuda::tune::patches(trace, 4),
-        page_size: 16,
-        context: CONTEXT,
-        slots: 4,
         kv_budget: None,
         allowance: engine::Allowance { budget },
-        context_declared: false,
-        ordinal: 0,
         knobs,
-        cache_dir: None,
-        runahead: engine::runahead::Runahead::F1,
         residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
-        world: backend_cuda::World::default(),
-        expert: backend_cuda::World::default(),
-        comm: core::ptr::null_mut(),
-        steps: engine::StepRules::runtime(),
+        ..crate::common::boot(
+            trace.clone(),
+            &contract,
+            artifact,
+            Budget::new(4, CEILING),
+            CONTEXT,
+            4,
+        )
     })
     .unwrap_or_else(|why| panic!("{ROW} loads: {why}"))
 }
@@ -182,19 +165,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
         trace.params.iter().any(|param| param.dtype == Dtype::Mxfp4),
         "{ROW} holds MXFP4 banks"
     );
-    let dir = std::env::temp_dir().join(format!("pie-walked-streamed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_floats(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
+    let (_scratch, artifact, _) = crate::common::imported(&trace, write_floats);
     a_prompt_s_misses_are_staged_with_its_bits_unmoved(&trace, &artifact);
     for held in [false, true] {
         let refused = refused(&trace, &artifact, held, None);
@@ -241,19 +212,7 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
         return;
     }
     let trace = traced();
-    let dir = std::env::temp_dir().join(format!("pie-walked-short-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_floats(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::canonical(),
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
+    let (_scratch, artifact, _) = crate::common::imported(&trace, write_floats);
     // Its budget counts all the process holds on the card, which is the
     // card's and the driver's to say, not this test's.
     let _alone = crate::common::card_alone();

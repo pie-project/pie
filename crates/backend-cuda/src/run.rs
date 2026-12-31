@@ -751,9 +751,6 @@ pub struct Run<'c> {
 
     stood: Cell<Option<(u32, u32, Standing)>>,
 
-    /// The fire's taps, told of each node's layer as it is enqueued.
-    tapping: Option<&'c crate::tap::Tapping>,
-
     /// The values an expert region makes, by id (`CompiledModel::expert`).
     expert: &'c [bool],
 
@@ -776,7 +773,7 @@ pub struct Run<'c> {
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
-    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins for this Shell.
+    /// The kernel packs this Shell loaded.
     packs: Option<&'c crate::plugins::LoadedPacks>,
     /// Sizing-only mode: bypass Tier-1 `.poem` primitives (and covers whose
     /// interior nodes all hold arena slots) so built-in fallback arms resolve
@@ -813,11 +810,6 @@ pub struct Run<'c> {
     /// beside its bf16 row), for the projection that reads that row next.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     held: Option<HeldAct>,
-
-    /// The routed GLU rows that land read back through e4m3 already
-    /// ([`Run::lands_read_back`]).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    read_back: Cell<Option<ValueId>>,
 }
 
 /// A producer's own fp8 1x128 copy of value `value` (at `ptr`, on the
@@ -869,7 +861,6 @@ impl<'c> Run<'c> {
             copy: CopyPlan::default(),
             ceilings: Ceilings::default(),
             stood: Cell::new(None),
-            tapping: None,
             expert: &[],
             readout_rowed: (&[], None),
             packing_rowed: &[],
@@ -888,7 +879,6 @@ impl<'c> Run<'c> {
             #[cfg(feature = "rocm")]
             fp8_holds: Vec::new(),
             held: None,
-            read_back: Cell::new(None),
         }
     }
 
@@ -919,25 +909,9 @@ impl<'c> Run<'c> {
         self.packs
     }
 
+    #[cfg(feature = "device")]
     pub(crate) fn cover_scratch(&self, id: poem_ir::CoverId) -> (u64, u64) {
         self.arena.cover_scratch(id)
-    }
-
-    /// Whether `y`, a routed GLU's rows, lands as its e4m3 1x128 read-back: its one
-    /// reader, the routed down select, reads it back ([`Run::reading_back`]).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn lands_read_back(&self, y: ValueId) -> bool {
-        self.read_back.get() == Some(y)
-    }
-
-    /// `f` with `rows` landing as their read-back ([`Run::lands_read_back`]).
-    #[cfg(feature = "cuda")]
-    #[allow(dead_code)]
-    pub(crate) fn reading_back<R>(&mut self, rows: ValueId, f: impl FnOnce(&mut Self) -> R) -> R {
-        let was = self.read_back.replace(Some(rows));
-        let r = f(self);
-        self.read_back.set(was);
-        r
     }
 
     /// The planes [`Run::hold_e4m3`] gave `act`'s producer, when `act` (at
@@ -956,12 +930,6 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn ceilings(mut self, ceilings: Ceilings<'c>) -> Self {
         self.ceilings = ceilings;
-        self
-    }
-
-    #[must_use]
-    pub fn tapping(mut self, tapping: Option<&'c crate::tap::Tapping>) -> Self {
-        self.tapping = tapping;
         self
     }
 
@@ -1128,13 +1096,6 @@ impl<'c> Run<'c> {
     /// The step's token bucket, every rank's under expert parallelism.
     pub(crate) fn bucket(&self) -> u32 {
         self.ceilings.pad_on(poem_ir::RowAxis::Tokens).bucket
-    }
-
-    /// The walk has completed all nodes strictly before `node_end`.
-    pub(crate) fn reached(&self, node_end: u32) {
-        if let Some(tapping) = self.tapping {
-            tapping.reached(node_end);
-        }
     }
 
     fn standing(&self) -> Standing {

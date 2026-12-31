@@ -256,5 +256,6 @@ mod tests {
                 "{importer:?} loads {id:?}"
             );
         }
+        assert!(super::Source::files([("../m.poem", "")]).is_err());
     }
 }

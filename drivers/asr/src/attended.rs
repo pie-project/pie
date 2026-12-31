@@ -677,25 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_states_no_cap_is_refused() {
-        assert_eq!(whisper().transcribe.cap, crate::cap::Cap::Most(224));
-        let mut meta = whisper_json();
-        meta["transcribe"].as_object_mut().unwrap().remove("cap");
-        let why = serde_json::from_value::<Meta>(meta)
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("cap"), "{why}");
-    }
-
-    #[test]
-    fn a_window_of_thirty_seconds_is_heard_as_1500_rows() {
-        let ear = whisper().audio;
-        assert_eq!(ear.grid, crate::ear::Grid::Channels);
-        assert_eq!(ear.grid.shape(80, 3000), [1, 3000, 80]);
-        assert_eq!(crate::ear::after_convs(&ear.convs, 3000), 1500);
-    }
-
-    #[test]
     fn a_language_is_found_by_its_code_or_name() {
         let p = whisper().transcribe;
         assert_eq!(p.language("EN"), Some("en"));

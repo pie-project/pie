@@ -12,9 +12,7 @@ use crate::kernels_cuda::hip::{lt, sys};
 use crate::kernels_cuda::jit::{Ctx, aligned16, kernel, refuse};
 
 use super::dense_batch::dense_batch_bf16;
-use super::gemv::{
-    SkinnyEpilogue, gemv_bf16, skinny_bf16, skinny_f32, skinny_swiglu_bf16, skinnyt, turn_fits,
-};
+use super::gemv::{SkinnyEpilogue, gemv_bf16, skinny_bf16, skinny_f32, skinnyt, turn_fits};
 use super::skinny;
 
 /// Up to eight rows the skinny kernels always take a small weight.
@@ -40,61 +38,6 @@ enum Route {
     Batch,
     /// What follows: the gemv, hipBLASLt, rocBLAS.
     Other,
-}
-
-/// Whether the diagonal kernels' vector reads take these planes: each one
-/// there, and the weight and the activation 16-byte aligned.
-/// [`act_x_wt`] over rows normed where the skinny or turned kernel stages
-/// them (`super::gemv::skinny_norm_bf16`, `skinnyt_norm`), where the product
-/// takes either; `Ok(false)` otherwise or where the fold does not pay.
-pub(crate) fn act_x_wt_normed(
-    ctx: &Ctx,
-    w: u64,
-    y: u64,
-    m: i32,
-    n: i32,
-    k: i32,
-    norm: super::gemv::SkinnyNorm,
-) -> Result<bool, Error> {
-    if m <= 0 || n <= 0 || k <= 0 {
-        return Ok(false);
-    }
-    match route(ctx, m, n, k, vector_operands(w, norm.x, y)) {
-        Route::Skinny => {
-            super::gemv::skinny_norm_bf16(ctx, w, y, m, n, k, norm, SkinnyEpilogue::Store)
-        }
-        Route::Turn => super::gemv::skinnyt_norm(ctx, w, y, m, n, k, norm, SkinnyEpilogue::Store),
-        _ => Ok(false),
-    }
-}
-
-/// [`act_x_wt_swiglu`] over rows normed where the skinny or turned kernel
-/// stages them, where the gated product takes either; `Ok(false)` otherwise or
-/// where the fold does not pay.
-pub(crate) fn act_x_wt_swiglu_normed(
-    ctx: &Ctx,
-    gate_up: u64,
-    h: u64,
-    m: i32,
-    intermediate: i32,
-    k: i32,
-    norm: super::gemv::SkinnyNorm,
-) -> Result<bool, Error> {
-    if m <= 0 || intermediate <= 0 || k <= 0 {
-        return Ok(false);
-    }
-    let (i, e) = (intermediate, SkinnyEpilogue::Swiglu);
-    match route(
-        ctx,
-        m,
-        2 * intermediate,
-        k,
-        vector_operands(gate_up, norm.x, h),
-    ) {
-        Route::Skinny => super::gemv::skinny_norm_bf16(ctx, gate_up, h, m, i, k, norm, e),
-        Route::Turn => super::gemv::skinnyt_norm(ctx, gate_up, h, m, i, k, norm, e),
-        _ => Ok(false),
-    }
 }
 
 fn vector_operands(w: u64, act: u64, y: u64) -> bool {
@@ -168,8 +111,7 @@ fn route_apart_with(
 }
 
 /// Pure host-side dispatch selector returning the exact instantiation or
-/// hipBLASLt plan key chosen by [`act_x_wt`] / [`act_x_wt_f32`] /
-/// [`act_x_wt_swiglu`] / [`act_x_wt_normed`] / [`act_x_wt_swiglu_normed`].
+/// hipBLASLt plan key chosen for a product of `kind`.
 #[cfg(test)]
 pub(crate) fn select_instantiation_key(
     t: &crate::kernels_cuda::tuning::Tuning,
@@ -396,64 +338,6 @@ pub(crate) fn act_x_wt_f32(
         )
     }
     .map_err(|why| refuse(op, format!("{why} at M={m} N={n} K={k}")))
-}
-
-/// `h = silu(act · gateᵀ) · (act · upᵀ)` from a packed `[gate | up]` bank,
-/// in one fire where the skinny kernel covers the rows; `Ok(false)` leaves
-/// the projection and the activation to the caller.
-pub(crate) fn act_x_wt_swiglu(
-    ctx: &Ctx,
-    act: u64,
-    gate_up: u64,
-    h: u64,
-    m: i32,
-    intermediate: i32,
-    k: i32,
-) -> Result<bool, Error> {
-    if m <= 0 || intermediate <= 0 || k <= 0 {
-        return Ok(false);
-    }
-    let way = route(
-        ctx,
-        m,
-        2 * intermediate,
-        k,
-        vector_operands(gate_up, act, h),
-    );
-    if way == Route::Turn {
-        match skinnyt(
-            ctx,
-            gate_up,
-            act,
-            h,
-            m,
-            intermediate,
-            k,
-            SkinnyEpilogue::Swiglu,
-        ) {
-            Ok(()) => return Ok(true),
-            Err(err) if super::gemv::is_scratch_refusal(&err) => {
-                tracing::warn!(
-                    "linear.skinnyt (swiglu) declined on HIP scratch ({err}); falling back"
-                );
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    if way == Route::Skinny {
-        match skinny_swiglu_bf16(ctx, gate_up, act, h, m, intermediate, k) {
-            Ok(()) => return Ok(true),
-            Err(err) if super::gemv::is_scratch_refusal(&err) => {
-                tracing::warn!(
-                    "linear.skinny (swiglu) declined on HIP scratch ({err}); falling back"
-                );
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(way == Route::Batch && dense_batch_bf16(ctx, gate_up, act, h, m, intermediate, k, true)?)
 }
 
 /// Whether the batch engine takes `m` rows over an n x k weight

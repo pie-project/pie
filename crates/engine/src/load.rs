@@ -150,8 +150,8 @@ impl Default for Budgets {
 pub enum Checkpoint {
     Path(PathBuf),
     /// Remote shard weight resolution: uses `local_path` zero-copy when present
-    /// locally, otherwise streams only this rank's projected `TensorRecipe` slices
-    /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/blobs/`.
+    /// locally, otherwise streams only this rank's projected weight slices
+    /// from Head's `SliceStreamServer` at `stream_addr` into `<cache_dir>/shards/`.
     Remote {
         local_path: PathBuf,
         stream_addr: String,
@@ -226,16 +226,11 @@ pub struct Residency {
     /// into below host memory, shared by the ranks; zero: no disk tier.
     /// `None`: the engine derives it from what can be parked, within the
     /// free disk under `disk_kv_dir` less the platform's reserve
-    /// ([`crate::disk::derived_budget`], [`crate::disk::room`]).
+    /// ([`crate::disk::derived_need`], [`crate::disk::room`]).
     #[serde(default)]
     pub disk_kv_budget: Option<u64>,
     #[serde(default)]
     pub disk_kv_dir: Option<PathBuf>,
-    /// Hands the kv planes to other workers to read in place
-    /// ([`crate::Peers::export`]): the engine commits them whole
-    /// at load and keeps them mapped for its life.
-    #[serde(default)]
-    pub kv_export: bool,
     /// Whether the weights an engine states as weight shapes start held:
     /// the first weight residency names every atom before any fire
     /// (`WeightResidency::held`) where the runtime's pool seats them all.
@@ -289,7 +284,6 @@ impl Residency {
             kv_seats: None,
             disk_kv_budget: Some(0),
             disk_kv_dir: None,
-            kv_export: false,
             weights_held: false,
             weights_stay: false,
             pinned_experts: None,

@@ -1,9 +1,8 @@
 //! Layer 0: Engine-owned pure non-optimized Reference Floor (`--no-kernels`).
 //!
-//! Separated from `synth/` (`poem-loop` fusion synthesizer) and `blas/`
-//! (`cuBLAS`/`cuBLASLt`). Provides simple, self-contained CUDA C++ reference
-//! kernels compiled directly by `crate::jit::compile_nvrtc` (zero dependency
-//! on `crates/kernels-cuda`):
+//! Separated from `synth.rs` (the `poem-loop` fusion synthesizer). Provides
+//! simple, self-contained CUDA C++ reference kernels compiled directly by
+//! `crate::jit::compile_nvrtc`:
 //! - `linear`: scalar dequant (`u4g64`, `e4m3`) + simple dot-product matmul
 //! - `attn`: single-pass online-softmax paged attention + paged KV append
 //! - `elemwise`: single-op reference `rope`, `rmsnorm`, `act`, `binary`, `cast`
@@ -13,7 +12,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
 use std::collections::HashMap;
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
 use std::sync::{Mutex, OnceLock};
 
 /// Unified pure-reference CUDA C++ source for Layer 0 Reference Floor.
@@ -1764,12 +1765,6 @@ pub fn dispatch_reduce(
             op: "elemwise.reduce",
         })
     }
-}
-
-#[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
-#[allow(dead_code)]
-fn _keep_imports_used() {
-    let _ = (HashMap::<String, ()>::new(), OnceLock::<Mutex<()>>::new());
 }
 
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]

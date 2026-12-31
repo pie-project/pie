@@ -2,10 +2,8 @@
 //! projects it, and its first picture was refused: "this backend has no
 //! `fused.rmsnorm`". Over a dry device.
 
-use std::path::Path;
-
 use backend_xla::serve::Media;
-use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Lane, Seated};
 use poem::star::Deploy;
 use poem::{Dtype, Platform, Request};
 
@@ -25,31 +23,12 @@ fn fire_a_picture(name: &str, side: u32, patch: usize, last: i32) -> Result<(), 
     let word = trace
         .facts
         .word(&Request::new(rows, false).with_media(true));
-    let contract = checkpoint::contract::ModelContract {
-        alignment: 1,
-        tensors: Vec::new(),
-        groups: Vec::new(),
-        factors: Default::default(),
-    };
     let ladder = poem_compiler::PatchLadder::new(1024, 4);
-    let mut shell = Shell::load_dry(
-        Boot {
-            trace,
-            contract: &contract,
-            checkpoint: Path::new("/dev/null"),
-            budget: poem_compiler::Budget::new(64, 512),
-            patches: Some(ladder),
-            page_size: 16,
-            context: 2048,
-            slots: 4,
-            kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
-            device: &DeviceBoot::default(),
-            steps: Some(&engine::StepRules::runtime()),
-        },
-        None,
-        false,
-    )
+    let mut shell = crate::common::dry(trace, poem_compiler::Budget::new(64, 512), None, |boot| {
+        boot.patches = Some(ladder);
+        boot.context = 2048;
+        boot.steps = Some(crate::common::rules());
+    })
     .unwrap();
     let tokens = vec![0; rows as usize];
     let scratch = shell.pools().scratch(0, rows.div_ceil(16) as usize);

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use engine::chunk::{WeightResidency, WeightUses};
+use engine::chunk::WeightResidency;
 
 use super::Shell;
 use crate::error::{Fault, Result};
@@ -27,7 +27,6 @@ pub(super) fn stream_fire(
     tokens: &[i32],
     feeds: &[super::TokenFeed],
     feed_rows: &[(u32, usize)],
-    real: &[bool],
     run: bool,
     stage: bool,
 ) -> Result<Staged> {
@@ -72,8 +71,7 @@ pub(super) fn stream_fire(
                 let row = plane.row_bytes();
                 let mut staged: BTreeMap<u32, u32> = BTreeMap::new();
                 let mut idx = Vec::with_capacity(ids.len());
-                let mut used = Vec::new();
-                for (r, &id) in ids.iter().enumerate() {
+                for &id in &ids {
                     let id = if id >= 0 && (id as u32) < vocab {
                         id as u32
                     } else {
@@ -96,9 +94,6 @@ pub(super) fn stream_fire(
                             )));
                         }
                     }
-                    if real.get(r).copied().unwrap_or(false) {
-                        used.push(b);
-                    }
                     let off = pools.weight_offset(shape, slot)?;
                     idx.push(
                         i32::try_from(off / row + u64::from(id % block)).map_err(|_| {
@@ -117,9 +112,6 @@ pub(super) fn stream_fire(
                         .collect::<Result<_>>()?;
                     let shape = &streamed.shapes[at];
                     pools.write_weights(device, handles, shape, &fills)?;
-                }
-                if run {
-                    streamed.count(at, used);
                 }
                 let view = pools
                     .weight_view(plane.width)
@@ -194,7 +186,7 @@ pub(super) fn stream_fire(
 
 impl Shell {
     /// The streamed weights' residency from the next fire on
-    /// (`Engine::weight_residency`): fills the slots newly named.
+    /// (`WeightCache::set_residency`): fills the slots newly named.
     pub fn weight_residency(&mut self, residency: &WeightResidency) -> Result<()> {
         if self.streamed.is_empty() {
             return Ok(());
@@ -216,19 +208,6 @@ impl Shell {
         }
         self.streamed.settle_held();
         Ok(())
-    }
-
-    /// The reads of each streamed atom since the last call
-    /// (`Engine::weight_uses`), and where each shape's atoms lie.
-    pub fn weight_uses(&mut self) -> WeightUses {
-        let (uses, held) = self.streamed.uses();
-        WeightUses { uses, held }
-    }
-
-    /// The streamed weights' shapes, for the load's facts.
-    #[must_use]
-    pub fn weight_shapes(&self) -> Vec<engine::chunk::WeightShape> {
-        self.streamed.facts()
     }
 }
 

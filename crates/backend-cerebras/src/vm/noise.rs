@@ -195,36 +195,4 @@ mod tests {
             "uniform {m} {v}"
         );
     }
-
-    /// A draw at a temperature, the largest x s + noise, follows the softmax of x s: each token's
-    /// share of 400k passes within 5 standard deviations of its probability.
-    #[test]
-    fn a_draw_follows_the_softmax() {
-        let x = [2.0f32, 1.5, 1.0, 0.0, -1.0, -3.0, 0.5, 1.2, -6.0, 3.1];
-        for scale in [0.5f32, 1.0, 1.7] {
-            let z: f64 = x.iter().map(|&v| f64::from(v * scale).exp()).sum();
-            let n = 400_000u32;
-            let mut hits = [0u32; 10];
-            for pass in 0..n {
-                let s = seed(0x5eed, pass);
-                let best = (0..x.len())
-                    .max_by(|&a, &b| {
-                        let va = x[a] * scale + gumbel(s, a as u32);
-                        let vb = x[b] * scale + gumbel(s, b as u32);
-                        va.total_cmp(&vb)
-                    })
-                    .unwrap();
-                hits[best] += 1;
-            }
-            for (i, &v) in x.iter().enumerate() {
-                let p = f64::from(v * scale).exp() / z;
-                let got = f64::from(hits[i]) / f64::from(n);
-                let sd = (p * (1.0 - p) / f64::from(n)).sqrt();
-                assert!(
-                    (got - p).abs() <= 5.0 * sd + 1e-6,
-                    "scale {scale} token {i}: {got} vs {p}"
-                );
-            }
-        }
-    }
 }

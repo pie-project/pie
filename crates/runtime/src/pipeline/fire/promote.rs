@@ -357,13 +357,14 @@ where
 
 /// Maps in the sealed pages holding a keyed pass's first rows, short of its
 /// last row's page, which is read out so always computed; or, where a media
-/// run ends past them, the rows up to that end. Mapping freezes nothing: what the set has folded is what its passes state. A recurrent
-/// state is folded through the checkpoint it resumes from, so it resumes no
-/// further than the `folds` rows the pass folds.
-/// Async variant of [`supply`] used on the live fire path: when adopting an RS
-/// checkpoint whose droppable unpin was already flushed to a VM shard, runs
-/// `scheduler::pin_vm` synchronously BEFORE mapping KV pages, rolling back cleanly
-/// to a full prefill if the shard evicted the record before the pin landed.
+/// run ends past them, the rows up to that end. Mapping freezes nothing:
+/// what the set has folded is what its passes state. A recurrent state is
+/// folded through the checkpoint it resumes from, so it resumes no further
+/// than the `folds` rows the pass folds. Async variant of [`supply`] used on
+/// the live fire path: when adopting an RS checkpoint whose droppable unpin
+/// was already flushed to a VM shard, runs `scheduler::pin_vm` synchronously
+/// BEFORE mapping KV pages, rolling back cleanly to a full prefill if the
+/// shard evicted the record before the pin landed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn supply_async(
     engine: usize,
@@ -831,160 +832,6 @@ pub(super) async fn take_up<C: FireContext>(
         }
     }
     Ok(Some(promoted))
-}
-
-/// Runs under a fire lease, so its own process is not suspended under it; the
-/// run stays held until mapped in.
-pub(super) async fn promote<C: FireContext>(
-    ctx: &mut C,
-    stores: &crate::store::registry::Stores,
-    ws: &KvWorkingSet,
-    full: &crate::engine::FireRequest,
-    named: &Rows,
-    slots: &[crate::store::kv::hash::Hash256],
-    pipeline_id: uuid::Uuid,
-) -> Result<Option<Promoted>, String> {
-    let (engine, page_size) = (ws.engine, stores.kv_page_size);
-    let held = u64::from(full.lanes[0].kv.held);
-    let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
-    let found = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        let keys = match fresh {
-            Some(keys) => keys,
-            None => {
-                let Some(keys) = kv.page_keys(ws.id, held, slots, page_size)? else {
-                    return Ok::<_, crate::store::kv::KvStoreError>(None);
-                };
-                keys
-            }
-        };
-        let lookup = Lookup {
-            held,
-            named,
-            slots,
-            keys: &keys,
-            page: u64::from(page_size.max(1)),
-            folds: u64::MAX,
-        };
-        let run = lookup.furthest(lookup.cached(kv, false, false), None).run;
-        let below = kv.below_device(&run);
-        Ok((below > 0).then_some((run, below)))
-    })
-    .map_err(|error| error.to_string())?;
-    let Some((run, below)) = found else {
-        return Ok(None);
-    };
-    let demand = crate::planner::Demand {
-        kv_pages: u32::try_from(below).unwrap_or(u32::MAX),
-        rs: Default::default(),
-    };
-    let Some(mut grant) = acquire_grant(ctx, pipeline_id, demand, || Ok(Vec::new())).await? else {
-        return Ok(None);
-    };
-    let Ok(lease) = ws.fire_lease() else {
-        return Ok(None);
-    };
-    let prepared = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        kv.prepare_promote(&run, grant.lend_kv())
-    })
-    .map_err(|error| error.to_string())?;
-    let Some(txn) = prepared else {
-        return Ok(None);
-    };
-    let mut guard = PromoteGuard {
-        stores: stores.clone(),
-        engine,
-        txn: Some(txn),
-        in_flight: Vec::new(),
-        submitted: false,
-    };
-    let (kind, plans) = guard.txn.as_ref().map_or_else(
-        || (crate::scheduler::TierKind::Kv, Vec::new()),
-        |txn| {
-            (
-                crate::scheduler::TierKind::kv(txn.shape()),
-                txn.copy_plans(),
-            )
-        },
-    );
-    for (tier, device, slots) in plans {
-        let copy = crate::scheduler::TierMove {
-            kind,
-            tier,
-            out: false,
-            device,
-            slots,
-            source: None,
-        };
-        let completion = crate::scheduler::copy_tier_tracked(engine, &copy)
-            .map_err(|error| format!("{error:#}"))?;
-        guard.submitted = true;
-        guard.in_flight.push(completion.clone());
-        completion.wait().await.map_err(|error| error.to_string())?;
-    }
-    guard.in_flight.clear();
-    let txn = guard.txn.take().expect("taken once");
-    let pin =
-        crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| kv.commit_promote(txn))
-            .map_err(|error| error.to_string())?;
-    Ok(Some(Promoted {
-        pages: below as u64,
-        stores: stores.clone(),
-        pin: Some(pin),
-        _lease: lease,
-    }))
-}
-
-/// Dropped before it commits, it gives back what it took once any copy it
-/// started has landed: written its destinations, not only settled.
-pub(super) struct PromoteGuard {
-    pub(super) stores: crate::store::registry::Stores,
-    pub(super) engine: usize,
-    pub(super) txn: Option<crate::store::kv::KvResidencyTxn>,
-    pub(super) in_flight: Vec<crate::scheduler::ControlCompletion>,
-    /// A copy of the promote was handed to the engine.
-    pub(super) submitted: bool,
-}
-
-impl Drop for PromoteGuard {
-    fn drop(&mut self) {
-        let Some(txn) = self.txn.take() else {
-            return;
-        };
-        let stores = self.stores.clone();
-        let in_flight = std::mem::take(&mut self.in_flight);
-        let abort = move || {
-            crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-                kv.abort_restore(txn);
-            });
-            for planner in crate::planner::planners() {
-                planner.pages_freed();
-            }
-        };
-        if !self.submitted {
-            abort();
-            return;
-        }
-        if !crate::rt::has_runtime() {
-            tracing::error!(
-                "a promote dropped with a copy handed to the engine and no runtime; \
-                 preserving its pages to avoid reuse under the copy"
-            );
-            return;
-        }
-        let engine = self.engine;
-        crate::rt::spawn(async move {
-            let settled = crate::scheduler::settle_copies(engine);
-            if let Err(error) = crate::scheduler::abort_once_landed(in_flight, settled, abort).await
-            {
-                tracing::error!(
-                    engine,
-                    %error,
-                    "a promote's copies did not settle; preserving its pages to avoid reuse \
-                     under a copy"
-                );
-            }
-        });
-    }
 }
 
 pub(super) struct Promoted {
