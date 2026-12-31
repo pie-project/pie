@@ -2,6 +2,7 @@
 # `models/gemma4.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
+load("./lib/chat.poem", "template_holds")
 load("./lib/codec.poem", "cuts_experts", "read_expr", "read_tensor")
 load("./lib/experts.poem", "read_routed")
 load("./lib/gemma_towers.poem", "read_audio", "read_vision")
@@ -286,5 +287,10 @@ def precisions(target, _c):
         "ear.projection": target,
     }
 
-# The file that answers for it.
-serves = "gemma.wasm"
+def serves(_c):
+    """The file that answers for its release, told where the release's chat
+    template writes what is said with a call ahead of the call: Nemotron 3.5
+    Bolt's, over these weights' shapes, where Gemma 4's writes it behind the
+    results."""
+    ahead = template_holds("if role == 'model' and message.get('tool_calls')")
+    return ("gemma.wasm", {"words_before_calls": True} if ahead else {})
