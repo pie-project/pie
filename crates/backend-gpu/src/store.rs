@@ -62,6 +62,16 @@ impl Streams {
         })
     }
 
+    /// Every param of them the device does not hold for the load's life: a
+    /// tab holds its experts there ([`experts::ExpertCaches::hold`]).
+    #[must_use]
+    pub fn off_device(&self) -> Vec<usize> {
+        let held = |at: &usize| {
+            crate::plugins::tab_road() && self.experts.iter().any(|s| s.params().any(|p| p == *at))
+        };
+        self.params().into_iter().filter(|at| !held(at)).collect()
+    }
+
     /// Every param of them.
     #[must_use]
     pub fn params(&self) -> Vec<usize> {

@@ -2507,7 +2507,7 @@ impl<B: Serve> Shell<B> {
             device.max_buffer(),
         )?;
         let adapters = &boot.residency.adapters;
-        let weights = crate::weights::held_bytes(&boot.trace, &streams.params(), adapters)?;
+        let weights = crate::weights::held_bytes(&boot.trace, &streams.off_device(), adapters)?;
         let left = device.left().saturating_sub(weights);
         let room = left / 2;
         let rows = Shell::<B>::state_rows(&boot, &budgets, &device, boot.context)?;
@@ -3197,7 +3197,7 @@ impl<B: Serve> Shell<B> {
             device.max_buffer().min(asked_load.stage),
             device.max_buffer(),
         )?;
-        let streamed = streams.params();
+        let (streamed, off_device) = (streams.params(), streams.off_device());
         let crate::store::Streams {
             rows: row_shapes,
             experts: expert_shapes,
@@ -3215,7 +3215,7 @@ impl<B: Serve> Shell<B> {
         let gathers = crate::experts::Plan::of(&boot.trace)?;
         let gathered = gathers.gathered_widest(&boot.trace, |at| hashed.contains(&at));
         staged.store(
-            (expert_shapes.iter())
+            (expert_shapes.iter().filter(|_| !crate::plugins::tab_road()))
                 .map(crate::store::experts::ExpertShape::stage_bytes)
                 .max()
                 .unwrap_or(0),
@@ -3380,7 +3380,7 @@ impl<B: Serve> Shell<B> {
         let arms = u32::try_from(boot.runahead.frames().max(1)).unwrap_or(u32::MAX);
         // What the device leaves a pool once the weights it holds are laid.
         let adapters = &boot.residency.adapters;
-        let weights = crate::weights::held_bytes(&boot.trace, &streamed, adapters)?;
+        let weights = crate::weights::held_bytes(&boot.trace, &off_device, adapters)?;
         let pool_left = device.left().saturating_sub(weights);
         // The roofline the device's rates state (`engine::roofline`): where
         // the profile states them all, the top rung is the estimate's pick
@@ -4355,7 +4355,7 @@ impl<B: Serve> Shell<B> {
                         ledger: ledger.clone(),
                         left,
                         rungs: weigh_all(&span),
-                        streamed: streamed.clone(),
+                        streamed: off_device.clone(),
                         kv_budget,
                         chunk_bytes: chunk,
                         least_chunks: needed,
@@ -5188,8 +5188,12 @@ impl<B: Serve> Shell<B> {
             chunk,
             arms,
         )?;
-        let expert_caches =
+        let mut expert_caches =
             crate::store::experts::ExpertCaches::new(&device, expert_shapes, chunk)?;
+        if let Some(host) = weights.host().filter(|_| crate::plugins::tab_road()) {
+            let planes = weights.cached_planes(|at| expert_caches.streams(at));
+            expert_caches.hold(&device, host, &planes)?;
+        }
         let weights_stream = weights.streams() || weights.gathered().is_some();
         let top = span.rungs().last().map_or(1, |rung| rung.tokens);
         let bound = crate::arena::bounded_budget(&boot.budget, top);
@@ -5648,6 +5652,9 @@ impl<B: Serve> Shell<B> {
             pixel_out,
             taken_back,
         };
+        if crate::plugins::tab_road() {
+            shell.expert_caches.restage(&shell.pools)?;
+        }
         // A held load seats its weights in the pool itself: they are read
         // from slots from the first fire on, and the runtime adopts where.
         if weights_held {

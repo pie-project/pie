@@ -22,7 +22,7 @@ const PIECE: usize = 256 << 10;
 /// order by the one that waits for them.
 const SHARED_PIECE: usize = 2 << 20;
 
-pub(super) struct Digests {
+pub struct Digests {
     path: PathBuf,
     artifact: Artifact,
     /// None for a file mounted in memory.
@@ -71,7 +71,8 @@ struct Run<'a, 'b> {
 impl Digests {
     /// The blocks a walk that reads `reads` of the artifact at `path` can
     /// check; none where it is no artifact, or states no digests.
-    pub(super) fn of(path: &Path, reads: Reads) -> Option<Digests> {
+    #[must_use]
+    pub fn of(path: &Path, reads: Reads) -> Option<Digests> {
         let artifact = Artifact::open(path).ok()?;
         let (mut objects, mut blocks) = (Vec::new(), Vec::new());
         // Two objects of the same bytes lie in one span: one is checked.
@@ -140,11 +141,14 @@ impl Digests {
     }
 
     /// Reads `out.len()` bytes at `offset` by up to `workers` threads.
+    ///
+    /// # Errors
+    /// Bytes that do not read, or a block that is not what the file states.
     #[allow(
         clippy::disallowed_methods,
         reason = "more than one worker only off wasm32, whose threads are the host's"
     )]
-    pub(super) fn read(&self, offset: u64, out: &mut [u8], workers: usize) -> Result<(), Error> {
+    pub fn read(&self, offset: u64, out: &mut [u8], workers: usize) -> Result<(), Error> {
         // A mount may fetch what it is asked for: the page serves a run in one
         // request, not in one for each block of it.
         let held = self.file.is_none();
