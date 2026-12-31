@@ -2301,6 +2301,15 @@ where
             // to the bound in turn; a step no row of which fits, or that
             // cannot be cut, has its lanes refused by name. Nothing is
             // estimated where no bound is stated.
+            if let Some(shell) = self.shell.as_mut() {
+                shell.track();
+                let rows = crate::submit::StepRows::of(step);
+                if let Err(why) = shell.restand(rows) {
+                    self.pending = None;
+                    self.count_built();
+                    return Err(fault(why));
+                }
+            }
             let mut rest: Option<Step> = None;
             let mut piece_failed = None;
             // The lanes whose leading pieces ran.

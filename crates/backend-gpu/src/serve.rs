@@ -8769,8 +8769,10 @@ impl<B: Serve> Shell<B> {
     /// `frame` follows an idle device: where the device's queue is empty as
     /// its first step goes out (every submission made on it so far landed,
     /// a forward's, a sampler's, a guest pass's or a copy's alike, read
-    /// without waiting: `backend::Context::idle`), the probe is fired alone and timed, and its time over its
-    /// curve time is the scale every step's estimate is read at from here
+    /// without waiting: `backend::Context::idle`), the probe is fired alone
+    /// and timed, once more where that is slow
+    /// ([`crate::submit::Clock::slow`]), and its time over its curve time is
+    /// the scale every step's estimate is read at from here
     /// ([`crate::submit::SubmitBound::scale`]). A frame queued behind work
     /// still running follows no idle and keeps the scale. Nothing is done
     /// where no bound is stated.
@@ -8802,8 +8804,12 @@ impl<B: Serve> Shell<B> {
                 ),
             });
         }
-        let took = probe.fire(&self.device)?;
+        let mut took = probe.fire(&self.device)?;
         self.probed += 1;
+        if clock.slow(took) {
+            took = probe.fire(&self.device)?;
+            self.probed += 1;
+        }
         clock.probed(took);
         held.probed(clock.ratio, held.clock_now());
         tracing::debug!(
@@ -8812,6 +8818,47 @@ impl<B: Serve> Shell<B> {
             curve_us = clock.curve_ns / 1e3,
             scale = held.scale,
             "submit bound: the device idled; re-timed"
+        );
+        Ok(())
+    }
+
+    /// Before a step of `rows` that is not whole at the clock read last
+    /// ([`crate::submit::SubmitBound::turns_on_clock`]) is split, cut or refused
+    /// by it: on an idle device the probe is fired on until the clock stands
+    /// ([`crate::submit::standing`]), and the step is admitted at that. What
+    /// waits for it is this step, every lane of it; a queue still running is
+    /// not idle and is read no further.
+    pub fn restand(&mut self, rows: crate::submit::StepRows) -> Result<()> {
+        let (Some((probe, clock)), Some(held)) = (self.probe.as_mut(), self.submit_bound.as_mut())
+        else {
+            return Ok(());
+        };
+        if !held.turns_on_clock(rows)
+            || clock.probe_ns() * held.worst.max(1.0) > held.bound_ns
+            || !crate::backend::Context::idle(&self.device)
+        {
+            return Ok(());
+        }
+        let (before, started) = (held.scale, crate::Instant::now());
+        let mut fired = 0;
+        let took = crate::submit::standing(
+            clock.probe_ns(),
+            || {
+                fired += 1;
+                probe.fire(&self.device)
+            },
+            || started.elapsed(),
+        )?;
+        self.probed += fired;
+        clock.probed(took);
+        held.probed(clock.ratio, held.clock_now());
+        tracing::debug!(
+            rows = rows.rows,
+            probes = fired,
+            before,
+            scale = held.scale,
+            us = started.elapsed().as_micros() as u64,
+            "submit bound: a step not whole at the clock read: read until it stands"
         );
         Ok(())
     }
