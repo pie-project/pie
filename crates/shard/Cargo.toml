@@ -30,7 +30,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 transport = { path = "../transport", features = ["tcp"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -38,6 +37,7 @@ libc = "0.2"
 
 [dev-dependencies]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true

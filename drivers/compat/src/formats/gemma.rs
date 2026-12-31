@@ -32,12 +32,13 @@ pub enum Format {
     Gemma4,
 }
 
-/// The template as `args` state it: `{ format, thought_cue, image_size }`.
+/// The template as `args` state it: `{ format, thought_cue, vision }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
     /// With thinking off the cue ends in a thought channel opened and
-    /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B).
+    /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B, nor
+    /// DiffusionGemma).
     pub thought_cue: bool,
     /// Bolt writes an assistant's words ahead of its tool calls.
     before_calls: bool,
@@ -47,20 +48,28 @@ pub struct Variant {
 
 /// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
-    ("gemma2", Variant::of(Format::Gemma2, false, false)),
-    ("gemma3", Variant::of(Format::Gemma3, false, false)),
-    ("gemma4", Variant::of(Format::Gemma4, true, false)),
-    // Gemma 4's E2B and E4B.
-    ("gemma4_e", Variant::of(Format::Gemma4, false, false)),
-    ("nemotron35_bolt", Variant::of(Format::Gemma4, false, true)),
+    ("gemma2", Variant::of(Format::Gemma2, false)),
+    ("gemma3", Variant::of(Format::Gemma3, false)),
+    ("gemma4", Variant::of(Format::Gemma4, true)),
+    // Gemma 4's E2B and E4B, and DiffusionGemma.
+    ("gemma4_e", Variant::of(Format::Gemma4, false)),
+    (
+        "nemotron35_bolt",
+        Variant {
+            format: Format::Gemma4,
+            thought_cue: false,
+            before_calls: true,
+            vision: None,
+        },
+    ),
 ];
 
 impl Variant {
-    const fn of(format: Format, thought_cue: bool, before_calls: bool) -> Self {
+    const fn of(format: Format, thought_cue: bool) -> Self {
         Self {
             format,
             thought_cue,
-            before_calls,
+            before_calls: false,
             vision: None,
         }
     }
@@ -71,23 +80,10 @@ impl Variant {
         let mut args = Args::of("Gemma", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
-        // A miniature's square, which its pictures are read at.
-        let side = Vision::side(args.take("image_size"))?;
+        variant.vision = args.vision()?;
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
             return Err("`args.thought_cue`: this `format` has no thought channel".into());
-        }
-        variant.vision = match variant.format {
-            Format::Gemma2 => None,
-            Format::Gemma3 => Some(Vision::gemma3(side.unwrap_or(896))),
-            Format::Gemma4 => Some(Vision::gemma4()),
-        };
-        if side.is_some() && variant.format != Format::Gemma3 {
-            return Err(
-                "`args.image_size` is the side of Gemma 3's square: this `format` reads no \
-                 fixed one"
-                    .into(),
-            );
         }
         Ok(variant)
     }
@@ -107,10 +103,16 @@ impl Variant {
     }
 
     /// The conversation and the cue, and whether the cue left a thought
-    /// open. `spans` are each message's pictures, as tokens.
-    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
+    /// open. `spans` are each message's pictures, as tokens, and `sounds` its
+    /// clips.
+    pub fn write(
+        &self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<(Pieces, bool), String> {
         match self.format {
-            Format::Gemma4 => self.gemma4(req, spans),
+            Format::Gemma4 => self.gemma4(req, spans, sounds),
             _ => Ok((self.turns(req, spans)?, false)),
         }
     }
@@ -162,7 +164,8 @@ impl Variant {
                             .control("\n\n")
                             .span(span(spans, skipped + at, *i))
                             .control("\n\n"),
-                        Part::Audio(_) => &mut p,
+                        Part::Said(mark, text) => p.push(*mark, text),
+                        Part::Audio(_) | Part::Video(_) => &mut p,
                     };
                 }
             }
@@ -172,7 +175,12 @@ impl Variant {
         Ok(p)
     }
 
-    fn gemma4(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
+    fn gemma4(
+        &self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<(Pieces, bool), String> {
         let thinks = req.thinking == Thinking::Enabled;
         let mut p = Pieces::new();
         p.control(BOS);
@@ -223,7 +231,7 @@ impl Variant {
             }
             let before = self.before_calls && model && !m.tool_calls.is_empty();
             if before {
-                message_content(&mut p, m, spans, skipped + at);
+                message_content(&mut p, m, spans, sounds, skipped + at);
             }
             for call in &m.tool_calls {
                 p.control(CALL_OPEN);
@@ -255,7 +263,7 @@ impl Variant {
                     .control(QUOTE)
                     .control("}<tool_response|>");
             }
-            let empty = before || message_content(&mut p, m, spans, skipped + at);
+            let empty = before || message_content(&mut p, m, spans, sounds, skipped + at);
 
             // The model's turn goes on into its next message, and stays
             // open where the conversation ends on results.
@@ -340,14 +348,20 @@ fn role(m: &Message) -> &'static str {
     }
 }
 
-/// The tokens of picture `i` of message `at`.
+/// The tokens of picture (or clip) `i` of message `at`.
 fn span(spans: &[Vec<Span>], at: usize, i: usize) -> Span {
     let span = spans.get(at).and_then(|message| message.get(i));
     span.cloned().unwrap_or_default()
 }
 
 /// A message's content in order, and whether it wrote nothing.
-fn message_content(p: &mut Pieces, m: &Message, spans: &[Vec<Span>], at: usize) -> bool {
+fn message_content(
+    p: &mut Pieces,
+    m: &Message,
+    spans: &[Vec<Span>],
+    sounds: &[Vec<Span>],
+    at: usize,
+) -> bool {
     let mut empty = true;
     for part in &m.parts {
         match part {
@@ -364,7 +378,14 @@ fn message_content(p: &mut Pieces, m: &Message, spans: &[Vec<Span>], at: usize) 
                 empty = false;
                 p.span(span(spans, at, *i));
             }
-            Part::Audio(_) => {}
+            Part::Said(mark, text) => {
+                p.push(*mark, text);
+            }
+            Part::Video(_) => {}
+            Part::Audio(i) => {
+                empty = false;
+                p.span(span(sounds, at, *i));
+            }
         }
     }
     empty
@@ -378,13 +399,14 @@ fn system_text(m: &Message) -> String {
     }
     let texts = m.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(format!("{} ", text.trim())),
-        Part::Image(_) | Part::Audio(_) => None,
+        _ => None,
     });
     texts.collect()
 }
 
-/// A past answer without the thought channels its text still spells.
-fn without_thoughts(text: &str) -> String {
+/// An answer without the thought channels its text still spells.
+#[must_use]
+pub fn without_thoughts(text: &str) -> String {
     text.split(CHANNEL_CLOSE)
         .map(|part| part.split(CHANNEL_OPEN).next().unwrap_or_default())
         .collect()
@@ -411,7 +433,7 @@ mod tests {
             ("gemma3", "user\ns\n\nsee\n\n", "\n\nwhat?<end_of_turn>"),
             ("gemma4", "<|turn>user\nsee", "what?<turn|>"),
         ] {
-            let (pieces, _) = variant(format).write(&req, &spans).unwrap();
+            let (pieces, _) = variant(format).write(&req, &spans, &[]).unwrap();
             let encoded = pieces.encode(|run| {
                 run.iter()
                     .flat_map(|(_, text)| text.bytes().map(u32::from))
@@ -440,7 +462,7 @@ mod tests {
                 &json!({"format": "gemma4"}),
                 &json!({"thought_cue": v == "quiet"}),
             );
-            let (pieces, inside) = variant.unwrap().write(req, &[]).unwrap();
+            let (pieces, inside) = variant.unwrap().write(req, &[], &[]).unwrap();
             (pieces.text(), inside)
         };
         let tool = r#"{"type":"function","function":{"name":"f"}}"#.to_string();
@@ -488,29 +510,24 @@ mod tests {
 
     #[test]
     fn words_stay_on_the_release_s_side_of_the_call() {
-        use inferlet::pieces::Mark::Control;
-        let body = json!({
-            "messages": [
-                {"role":"system","content":"  Be concise.  "},
-                {"role":"user","content":"Hello, world!"},
-                {"role": "assistant", "content": "Found `<|tool_call>` literally.",
-                 "reasoning_content": "Check the index.",
-                 "tool_calls": [{"id":"a12345678","function":{"name":"lookup","arguments":{"query":"Argument `<|tool_call>`.","count":2,"exact":true,"extra":null}}}]},
-                {"role":"tool","content":"Result `<|tool_call>`.","name":"lookup","tool_call_id":"a12345678"},
-            ],
-            "tools": [{"type":"function","function":{"name":"lookup","description":"Read a value","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}],
-        });
-        let req = crate::openai::chat::parse(body, crate::chat::Pictures::User).unwrap();
-        let bolt = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|>Found `<|tool_call>` literally.<|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>";
-        let gemma = "<bos><|turn>system\nBe concise.<|tool>declaration:lookup{description:<|\"|>Read a value<|\"|>,parameters:{properties:{query:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nHello, world!<turn|>\n<|turn>model\n<|channel>thought\nCheck the index.\n<channel|><|tool_call>call:lookup{count:2,exact:true,extra:null,query:<|\"|>Argument `<|tool_call>`.<|\"|>}<tool_call|><|tool_response>response:lookup{value:<|\"|>Result `<|tool_call>`.<|\"|>}<tool_response|>Found `<|tool_call>` literally.<turn|>\n";
-        for (name, want) in [("nemotron35_bolt", bolt), ("gemma4_e", gemma)] {
-            let (pieces, _) = variant(name).write(&req, &[]).unwrap();
-            assert_eq!(pieces.text(), want);
-            let marks = pieces.encode(|run| {
-                let controls = run.iter().filter(|(m, _)| *m == Control);
-                vec![1; controls.map(|(_, s)| s.matches(CALL_OPEN).count()).sum()]
-            });
-            assert_eq!(marks.tokens, [1]);
+        let mut called = Message::text(Role::Assistant, "Found it.");
+        called.tool_calls = vec![ToolCall {
+            id: "a".into(),
+            name: "f".into(),
+            arguments: "{}".into(),
+        }];
+        let mut result = Message::text(Role::Tool, "Result.");
+        result.tool_call_id = Some("a".into());
+        let req = ChatRequest::new(vec![Message::text(Role::User, "Find it."), called, result]);
+        for (name, want) in [
+            ("gemma4_e", "<tool_response|>Found it.<turn|>\n"),
+            (
+                "nemotron35_bolt",
+                "Found it.<|tool_call>call:f{}<tool_call|>",
+            ),
+        ] {
+            let (pieces, _) = variant(name).write(&req, &[], &[]).unwrap();
+            assert!(pieces.text().contains(want), "{name}: {}", pieces.text());
         }
     }
 

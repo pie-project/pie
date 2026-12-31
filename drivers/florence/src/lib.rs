@@ -4,8 +4,9 @@
 //! A request's last user message carries a picture and a task token
 //! (`<OCR>`, `<CAPTION>`, `<OD>`, ...), or a task token and its input, or a
 //! prompt of its own ([`task::prompt`]). The picture is stretched to the
-//! release's 768 x 768 (bicubic) and read by the `see` reading, the tower:
-//! its mean row and its rows lead the prompt (`<s> prompt </s>`) through the
+//! square the model states (its `meta.picture`) and read by the `see`
+//! reading, the tower: its mean row and its rows lead the prompt
+//! (`<s> prompt </s>`) through the
 //! `encode` reading, one lane. The encoder's rows are then the memory every
 //! `decode` fire reads beside the decoder's own tokens, one attention group
 //! of two lanes. The decoder opens on `</s>` with `<s>` forced after
@@ -15,12 +16,10 @@
 //! detection task `{"bboxes": [[x0, y0, x1, y1], ...], "labels": [...]}`
 //! in the picture's own pixels, as JSON (`quad_boxes` for lines of text with
 //! their corners, `polygons` for outlines: [`task::Answer`]).
-//!
-//! The route's args: `side`, the square a picture is stretched to (768 by
-//! default, the release's).
 
 pub mod task;
 
+use compat::args::Args;
 use compat::seq2seq::{Attending, Pick};
 use compat::vision::{Frame, Vision};
 use compat::{ChatRequest, Finish, Finished, Host, Role};
@@ -29,8 +28,6 @@ use inferlet::{media, model};
 
 /// The tower's stride: a plane of `side / STRIDE` a side.
 const STRIDE: u32 = 32;
-/// The release's processor's square.
-const SIDE: u32 = 768;
 
 #[inferlet::driver]
 async fn serve(
@@ -78,6 +75,9 @@ impl Ask {
             .rev()
             .find(|m| m.role == Role::User)
             .ok_or("Florence-2 answers a user message: this request has none")?;
+        if req.messages.iter().any(|m| !m.videos.is_empty()) {
+            return Err("Florence-2 reads a picture, and no video".into());
+        }
         if last.images.len() > 1 {
             return Err(format!(
                 "Florence-2 reads one picture a task, and this message carries {}",
@@ -86,7 +86,11 @@ impl Ask {
         }
         Ok(Ask {
             text: last.content.clone(),
-            picture: last.images.first().cloned(),
+            picture: last
+                .images
+                .first()
+                .map(|p| p.bytes().map(<[u8]>::to_vec))
+                .transpose()?,
         })
     }
 }
@@ -142,12 +146,14 @@ struct Florence {
     hidden: u32,
     /// The decoder over the encoder's rows.
     attending: Attending,
+    vision: Vision,
     side: u32,
     tokens: Tokens,
 }
 
 impl Florence {
     fn load(args: &serde_json::Value, _time: u64) -> std::result::Result<Florence, String> {
+        Args::of("florence", &serde_json::Value::Null, args)?.finish()?;
         let encode = model::lane_of(&[("reading", "encode")])
             .map_err(|why| format!("this model has no `encode` reading: {why}"))?;
         let hidden = encode
@@ -171,19 +177,14 @@ impl Florence {
                 o.name, o.width
             ));
         }
-        let side = match args.get("side") {
-            None => SIDE,
-            Some(v) => v
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0 && v % STRIDE == 0)
-                .ok_or(format!(
-                    "`side` is a count of pixels, a multiple of {STRIDE}"
-                ))?,
+        let vision = Vision::of_model()?.ok_or("this model's meta states no `picture`")?;
+        let Frame::Fixed { height: side, .. } = vision.frame else {
+            return Err("this model's `meta.picture` states no fixed square".into());
         };
         Ok(Florence {
             hidden,
             attending,
+            vision,
             side,
             tokens: Tokens::of_model()?,
         })
@@ -267,24 +268,10 @@ impl Florence {
         })
     }
 
-    /// The picture of `bytes` stretched to the square (bicubic, as the
-    /// release's processor resamples), and its own size (width, height).
+    /// The picture of `bytes` stretched to the square, and its own size
+    /// (width, height).
     fn picture(&self, bytes: &[u8]) -> std::result::Result<(media::Frames, (u32, u32)), String> {
-        let stretched = Vision {
-            frame: Frame::Fixed {
-                height: self.side,
-                width: self.side,
-            },
-            filter: media::Filter::Bicubic,
-            prefix: "",
-            pad: "",
-            suffix: "",
-            tiles: None,
-            crops: None,
-            class: None,
-            closed: None,
-        };
-        let (frames, (height, width)) = stretched.frames(bytes)?;
+        let (frames, (height, width)) = self.vision.frames(bytes)?;
         Ok((frames, (width, height)))
     }
 

@@ -25,7 +25,6 @@ use spelled::*;
 
 /// The types an op's parameters are spelled in.
 pub(crate) mod spelled {
-    pub(crate) use super::StateName;
     pub(crate) use crate::fact::Predicate;
     pub(crate) use crate::ops::conv::ConvShape;
     pub(crate) use crate::ops::elemwise::{RopeScaling, Yarn};
@@ -153,18 +152,18 @@ impl<'v> Arg<'v> for Row {
     }
 }
 
-/// The name of a state the layout holds, where an op or an input method
-/// finds a row by it.
-pub(crate) struct StateName(pub(crate) String);
-
-impl<'v> Arg<'v> for StateName {
-    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
-        let v = given(v)?;
-        if let Some(s) = v.downcast_ref::<StateValue>() {
-            return Ok(StateName(s.0.name.clone()));
-        }
-        wanted("a state", v)
+/// The rows `v` is on: a value's, or an arm of the forward's.
+pub(crate) fn rows_of(v: Star<'_>, op: &str) -> anyhow::Result<Input> {
+    if let Some(h) = v.downcast_ref::<InputHandle>() {
+        return Ok(input_of(*h));
     }
+    let v = Value::arg(Some(v)).map_err(|why| anyhow::anyhow!("`{op}`: {why}"))?;
+    anyhow::ensure!(
+        v.rows() == poem_ir::Dim::Tokens,
+        "`{op}` lands on the rows of a request, not {:?}",
+        v.rows()
+    );
+    Ok(Input::of(&v))
 }
 
 impl<'v> Arg<'v> for Input {
@@ -319,6 +318,47 @@ pub(crate) fn word<T: Copy>(word: &str, what: &str, words: &[(&str, T)]) -> anyh
         })
 }
 
+/// A weight is its every row; `(table, first, count)` some of a table's; a
+/// value one row.
+impl<'v> Arg<'v> for crate::ops::rows::Learned {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        use crate::ops::rows::Learned;
+        let v = given(v)?;
+        if v.downcast_ref::<crate::star::forward::ValueHandle>()
+            .is_some()
+        {
+            return Value::arg(Some(v)).map(Learned::Row);
+        }
+        let (table, some) = match starlark::values::tuple::TupleRef::from_value(v) {
+            Some(of) => match of.content() {
+                [table, first, count] => (
+                    *table,
+                    Some((u32::arg(Some(*first))?, u32::arg(Some(*count))?)),
+                ),
+                _ => return wanted("a weight, `(table, first, count)` or a value", v),
+            },
+            None => (v, None),
+        };
+        let table = Weight::arg(Some(table))?;
+        let held = match table.shape[..] {
+            [_] => 1,
+            [rows, _] => u32::try_from(rows)?,
+            _ => anyhow::bail!("`{}` is no table of rows: {:?}", table.name, table.shape),
+        };
+        let (first, count) = some.unwrap_or((0, held));
+        anyhow::ensure!(
+            count > 0 && first + count <= held,
+            "`{}` holds {held} rows, not {count} from {first} on",
+            table.name
+        );
+        Ok(Learned::Table {
+            table,
+            first,
+            count,
+        })
+    }
+}
+
 impl<'v> Arg<'v> for poem_ir::InputAxis {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         use poem_ir::InputAxis::*;
@@ -331,9 +371,7 @@ impl<'v> Arg<'v> for poem_ir::InputAxis {
 }
 
 /// A count is exactly that many rows; `multiple_of(n)` the fewest that are a multiple of `n`;
-/// `most(n)` a voxel input's clips of at most `n` voxels;
-/// `patches_plus(k, patches = n)` a voxel input's patches (exactly `n` where stated) and `k`
-/// rows after them; `unbounded()` a voxel input whose release states no most.
+/// `most(n)` a voxel input's clips of at most `n` voxels.
 impl<'v> Arg<'v> for poem_ir::RowCount {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         let v = given(v)?;
@@ -347,12 +385,42 @@ impl<'v> Arg<'v> for poem_ir::RowCount {
                 });
         }
         match v.downcast_ref::<Whole>() {
-            Some(Whole(Held::Rows(rows))) => Ok(*rows),
-            _ => wanted(
-                "a row count, `multiple_of(n)`, `most(n)`, `patches_plus(k)` or `unbounded()`",
-                v,
-            ),
+            Some(Whole(Held::Rows(rows, _))) => Ok(*rows),
+            _ => wanted("a row count, `multiple_of(n)` or `most(n)`", v),
         }
+    }
+}
+
+/// The rows `most` and `made_for` are given: a count, or a clip's voxels and
+/// the clip.
+fn clip_or_count(n: Star<'_>) -> anyhow::Result<(u32, Option<[u32; 3]>)> {
+    if n.unpack_i32().is_some() {
+        return Ok((u32::arg(Some(n))?, None));
+    }
+    let clip = <[u32; 3]>::arg(Some(n))?;
+    let held = (clip.iter())
+        .try_fold(1u32, |held, &n| held.checked_mul(n))
+        .ok_or_else(|| anyhow::anyhow!("a clip of {clip:?} is past every load"))?;
+    Ok((held, Some(clip)))
+}
+
+/// An input's rows as its author states them, and the clip they are where
+/// stated as one.
+pub(crate) struct StatedRows {
+    pub(crate) rows: poem_ir::RowCount,
+    pub(crate) clip: Option<[u32; 3]>,
+}
+
+impl<'v> Arg<'v> for StatedRows {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let clip = v.and_then(|v| match v.downcast_ref::<Whole>() {
+            Some(Whole(Held::Rows(_, clip))) => *clip,
+            _ => None,
+        });
+        Ok(Self {
+            rows: poem_ir::RowCount::arg(v)?,
+            clip,
+        })
     }
 }
 
@@ -429,9 +497,10 @@ impl<'v> Arg<'v> for TapKind {
             v,
             "a tap kind",
             &[
-                ("bilinear", Bilinear),
+                ("corners", Corners),
                 ("axes", Axes),
-                ("centered", Centered),
+                ("centres_zeros", CentresZeros),
+                ("centres_edge", CentresEdge),
             ],
         )
     }
@@ -452,7 +521,8 @@ pub(crate) enum Held {
     Segment(VoxelSegment),
     Turn(Turn),
     Routing(RouteScore),
-    Rows(poem_ir::RowCount),
+    /// Rows, and the clip they are where they were stated as one.
+    Rows(poem_ir::RowCount, Option<[u32; 3]>),
 }
 
 starlark_simple_value!(Whole);
@@ -743,6 +813,10 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         };
         conv = conv.space_pad(pad_mode("space_pad", space_pad)?);
         // Spaced taps along time, the one axis a dilated conv here spreads.
+        anyhow::ensure!(
+            dilation == 1 || k[0] > 1,
+            "a `dilation` spaces a kernel's taps along time, and {k:?} has one there: `dilation = {dilation}` would do nothing"
+        );
         if dilation != 1 {
             conv = conv.dilated([dilation, 1, 1]);
         }
@@ -752,140 +826,41 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         Ok(Whole(Held::ConvShape(conv)))
     }
 
-    /// A ragged attention's mask that lets each row attend only rows of its
-    /// own group.
-    fn group_block_diagonal() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Mask(RaggedMask::GroupBlockDiagonal)))
-    }
-
-    /// A ragged attention's mask that lets each row attend rows of its own
-    /// group, narrowed by the mask its lane states: the one attention a
-    /// lane's stated mask reaches (a lane stating none attends its group).
-    fn stated_group_mask() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Mask(RaggedMask::Stated)))
-    }
-
     fn multiple_of(#[starlark(require = pos)] n: u32) -> anyhow::Result<Whole> {
         anyhow::ensure!(n > 0, "rows are a multiple of a positive count, not 0");
-        Ok(Whole(Held::Rows(poem_ir::RowCount::Multiple(n))))
+        Ok(Whole(Held::Rows(poem_ir::RowCount::Multiple(n), None)))
     }
 
     /// At most `n` a lane, the most the program serves: a voxel input's
-    /// clips' voxels, or a row input's rows; with `tile`, a lane of a voxel
-    /// input past what one fire of it seats is read in tiles of at most
-    /// `tile` voxels, a fire each; with `multiple`, a voxel input's patches
-    /// padded to the fewest that are a multiple of it. `most` is for what
-    /// the release's code refuses past; `made_for(n)` for its makers'
-    /// largest, past which more may be served.
-    fn most(
-        #[starlark(require = pos)] n: u32,
-        #[starlark(require = named)] tile: Option<u32>,
-        #[starlark(require = named)] multiple: Option<u32>,
-    ) -> anyhow::Result<Whole> {
+    /// clips' voxels, or a row input's rows; as a clip, `[frames, height,
+    /// width]`, its voxels, from which the inputs that later readings read of
+    /// it have theirs (`crate::handed`). `most` is for what the release's
+    /// code refuses past; `made_for(n)` for its makers' largest, past which
+    /// more may be served.
+    fn most<'v>(#[starlark(require = pos)] n: Star<'v>) -> anyhow::Result<Whole> {
+        let (n, clip) = clip_or_count(n)?;
         anyhow::ensure!(
             n > 0,
             "a lane carries at most a positive count of voxels or rows, not 0"
         );
-        Ok(Whole(Held::Rows(match (tile, multiple) {
-            (None, None) => poem_ir::RowCount::Most(n),
-            (Some(_), Some(_)) => anyhow::bail!(
-                "a lane read a tile a fire pads no tile to a multiple: `most` takes `tile` or \
-                 `multiple`, not both"
-            ),
-            (None, Some(multiple)) => {
-                anyhow::ensure!(
-                    multiple > 0,
-                    "rows are a multiple of a positive count, not 0"
-                );
-                poem_ir::RowCount::MultipleUpTo {
-                    multiple,
-                    most: n,
-                    sized: false,
-                }
-            }
-            (Some(tile), None) => {
-                anyhow::ensure!(
-                    tile > 0 && tile <= n,
-                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
-                );
-                poem_ir::RowCount::Tiled { most: n, tile }
-            }
-        })))
+        Ok(Whole(Held::Rows(poem_ir::RowCount::Most(n), clip)))
     }
 
     /// A voxel input's clips, a lane's need sized at `n` voxels as `most(n)`
     /// sizes it, where `n` is the largest its makers state and its release's
     /// code refuses none larger (`most` is for what that code refuses past):
-    /// nothing refuses a clip past `n` by it; the deployment's seat does.
-    /// `tile` and `multiple` as `most`'s (a lane past one fire's seat is
-    /// read in tiles, whatever its size). With `of`, `n` is one run of a
-    /// clip of `of` voxels, which a lane reads a run a fire (a VAE's
-    /// decode of a clip in time runs): a deployment seats it what it seats
-    /// the clip, up to the run (a clip under one run, the clip).
-    fn made_for(
-        #[starlark(require = pos)] n: u32,
-        #[starlark(require = named)] tile: Option<u32>,
-        #[starlark(require = named)] multiple: Option<u32>,
-        #[starlark(require = named)] of: Option<u32>,
-    ) -> anyhow::Result<Whole> {
+    /// nothing refuses a clip past `n` by it; the deployment's seat does. A
+    /// clip states its voxels as `most`'s does.
+    fn made_for<'v>(#[starlark(require = pos)] n: Star<'v>) -> anyhow::Result<Whole> {
+        let (n, clip) = clip_or_count(n)?;
         anyhow::ensure!(
             n > 0,
             "a lane's need is sized at a positive count of voxels, not 0"
         );
-        if let Some(of) = of {
-            anyhow::ensure!(of > 0, "a clip is a positive count of voxels, not 0");
-            anyhow::ensure!(
-                tile.is_none() && multiple.is_none(),
-                "a run of a clip (`of`) is read a run a fire: `made_for` takes `of` without \
-                 `tile` or `multiple`"
-            );
-        }
-        Ok(Whole(Held::Rows(match (tile, multiple) {
-            (None, None) => poem_ir::RowCount::Sized { most: n, of },
-            (Some(_), Some(_)) => anyhow::bail!(
-                "a lane read a tile a fire pads no tile to a multiple: `made_for` takes `tile` or \
-                 `multiple`, not both"
-            ),
-            (None, Some(multiple)) => {
-                anyhow::ensure!(
-                    multiple > 0,
-                    "rows are a multiple of a positive count, not 0"
-                );
-                poem_ir::RowCount::MultipleUpTo {
-                    multiple,
-                    most: n,
-                    sized: true,
-                }
-            }
-            (Some(tile), None) => {
-                anyhow::ensure!(
-                    tile > 0 && tile <= n,
-                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
-                );
-                poem_ir::RowCount::Tiled { most: n, tile }
-            }
-        })))
-    }
-
-    /// A voxel input whose release states no most a lane: each deployment
-    /// seats it from the room its stated needs leave.
-    fn unbounded() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Rows(poem_ir::RowCount::Unbounded)))
-    }
-
-    /// A voxel input's rows: its clips' patches, then `k` rows the program
-    /// makes from their index; exactly `patches` patches where a fixed
-    /// position table reads them.
-    fn patches_plus(
-        #[starlark(require = pos)] k: u32,
-        #[starlark(require = named)] patches: Option<u32>,
-    ) -> anyhow::Result<Whole> {
-        anyhow::ensure!(k > 0, "rows past the patches are a positive count, not 0");
-        anyhow::ensure!(patches != Some(0), "a clip of 0 patches reads nothing");
-        Ok(Whole(Held::Rows(poem_ir::RowCount::PatchesPlus {
-            rows: k,
-            patches,
-        })))
+        Ok(Whole(Held::Rows(
+            poem_ir::RowCount::Sized { most: n, of: None },
+            clip,
+        )))
     }
 
     /// A ragged attention's mask that masks nothing.
@@ -919,26 +894,33 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         })))
     }
 
-    /// Yarn's rope scaling.
+    /// Yarn's rope scaling: `truncate` as the release states it, its ramp's
+    /// ends rounded out to whole pairs unless it says False.
     fn yarn(
         #[starlark(require = named)] factor: Star<'_>,
         #[starlark(require = named)] beta_fast: Star<'_>,
         #[starlark(require = named)] beta_slow: Star<'_>,
         #[starlark(require = named)] original_max_position: u32,
+        #[starlark(require = named, default = true)] truncate: bool,
     ) -> anyhow::Result<Whole> {
+        if original_max_position == 0 {
+            anyhow::bail!("a yarn scaling ramps over no positions (original_max_position 0)");
+        }
         Ok(Whole(Held::Yarn(Yarn {
             factor: f32::arg(Some(factor))?,
             beta_fast: f32::arg(Some(beta_fast))?,
             beta_slow: f32::arg(Some(beta_slow))?,
             original_max_position,
+            truncate,
         })))
     }
 
     /// The rope scaling a checkpoint's `rope_scaling` (or
     /// `rope_parameters`) dict states, as `config.json` spells it;
     /// `max_position` is its `max_position_embeddings`, which dynamic NTK and
-    /// LongRoPE also read. None where the dict scales nothing (no type,
-    /// `"default"`, `"proportional"`).
+    /// LongRoPE also read. LongRoPE turns by its short factors where the
+    /// deployment serves no sequence past the original context. None where
+    /// the dict scales nothing (no type, `"default"`, `"proportional"`).
     fn rope_scaling<'v>(
         #[starlark(require = pos)] scaling: Star<'v>,
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
@@ -951,12 +933,15 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
             anyhow::anyhow!("a rope scaling is a dict, as config.json states it, not {scaling}")
         })?;
         let read = Scalings(&dict);
-        Ok(
-            match crate::rope::RopeScaling::of(&read, max_position.into_option())? {
-                Some(s) => starlark::values::none::NoneOr::Other(Whole(Held::Scaling(s))),
-                None => starlark::values::none::NoneOr::None,
-            },
-        )
+        let served = crate::star::layout::SERVED.with(std::cell::Cell::get);
+        let scaling = crate::rope::RopeScaling::of(&read, max_position.into_option(), served)?;
+        if let Some(original) = scaling.as_ref().and_then(|s| s.kept_within()) {
+            crate::star::layout::WITHIN.with(|w| w.set(Some(original)));
+        }
+        Ok(match scaling {
+            Some(s) => starlark::values::none::NoneOr::Other(Whole(Held::Scaling(s))),
+            None => starlark::values::none::NoneOr::None,
+        })
     }
 
     /// The rope scaling a deployment stretches this rope by (`-yarn{f}`): YaRN
@@ -971,7 +956,7 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
             return Ok(starlark::values::none::NoneOr::None);
         };
         crate::star::layout::STRETCHED.with(|s| s.set(true));
-        let scaling = crate::rope::RopeScaling::of(&Stretch { factor, native }, None)?
+        let scaling = crate::rope::RopeScaling::of(&Stretch { factor, native }, None, None)?
             .ok_or_else(|| anyhow::anyhow!("a YaRN stretch states a scaling"))?;
         Ok(starlark::values::none::NoneOr::Other(Whole(Held::Scaling(
             scaling,
@@ -1262,11 +1247,6 @@ pub(crate) fn routing(builder: &mut starlark::environment::GlobalsBuilder) {
             renormalize,
             scaling: Option::<f32>::arg(scaling)?.unwrap_or(1.0),
         })))
-    }
-
-    /// The routes a biased pick predicts; its weights are not read.
-    fn predict() -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Routing(RouteScore::Predict)))
     }
 
     /// Experts looked up by token id in a `vocab`-row table, weighted by

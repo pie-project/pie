@@ -11,7 +11,8 @@ use poem_compiler::{Budget, DeviceProfile, Error};
 use poem_ir::{Def, Elemwise, Operation, Trace, ValueId};
 
 /// `y` the last merge, of `kept` and `zeroed` rows: `kept`'s arm as `arm`
-/// writes it.
+/// writes it, over a value both read out (one only `kept` rows read is
+/// computed over them alone).
 fn trace(arm: &str) -> Trace {
     let entry = format!(
         r#"
@@ -21,10 +22,11 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
     zeroed = ops.elemwise.scale(0.0, x.on(~kept))
     doubled = ops.elemwise.scale(2.0, x)
-    at = inputs.input("at", dtype.f32, "row", 1)
+    output("doubled", ops.linear.lm_head(doubled.read(), s.head))
+    at = inputs.input("at", "row", 1, dtype.f32)
 {arm}
     y = merge([turned, zeroed])
-    output("logits", ops.linear.lm_head(ops.gather.rows(y, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(y.read(), s.head))
 
 def model():
     return program(struct(
@@ -40,6 +42,39 @@ def model():
     .unwrap_or_else(|e| panic!("{e:#}"))
     .trace("merge-arms", Platform::Cuda, &Knobs::default())
     .unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+/// Two classes each land their own rows in place over one value both read,
+/// as two towers do in one embedding, and join their arms apart: the second's
+/// rows are none of the first merge's, so nothing there is overwritten.
+#[test]
+fn a_class_lands_its_rows_in_a_column_another_class_s_merge_holds() {
+    let entry = r#"
+def forward(s, inputs):
+    switch("side", ["one", "two"])
+    x = s.embed(inputs.tokens())
+    arms = []
+    for name in ["one", "two"]:
+        own = x.on(fact.switch("side", name))
+        apart = own.on(~fact.media) + own.on(~fact.media)
+        turned = ops.elemwise.rope_axes(own.on(fact.media), inputs.input("at", "row", 1, dtype.f32).on(fact.switch("side", name)).on(fact.media), [64, 0, 0, 0], [1e4] * 4, "neox", 64, 64)
+        arms.append(merge([turned, apart]))
+    y = merge(arms)
+    output("logits", ops.linear.lm_head(y.read(), s.head))
+
+def model():
+    return program(struct(
+    embed = embed(64, 128),
+    head = linear(128, 64),
+), forward)
+"#;
+    let trace = Program::open(
+        &Source::files([("merge.poem", entry.to_string())]).unwrap(),
+        "merge.poem",
+    )
+    .and_then(|program| program.trace("merge-arms", Platform::Cuda, &Knobs::default()))
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    carve(&trace).unwrap_or_else(|e| panic!("both land in the one column: {e}"));
 }
 
 /// The arm computed over every row, restricted only as it joins.

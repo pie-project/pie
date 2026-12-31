@@ -9,6 +9,7 @@
 #include "prim/device.hip"
 #include "prim/state_rows.hip"
 #include "ssm/carry.hip"
+#include "include/window.h"
 
 namespace pie::attn {
 
@@ -56,26 +57,21 @@ __device__ __forceinline__ void ple_prepare(const PleHash& h, const i64* __restr
 // A predecessor from the state, cell 0 the oldest.
 __device__ __forceinline__ int ple_cell(const PleHash& h, int cell) { return cell == 0 ? h.eos : cell - 1; }
 
-__device__ __forceinline__ void ple_ngram_ids_update_impl(
-    const int* __restrict__ ids, StateRows rows,
-    int* __restrict__ ngram_ids, int n_rows, PleHash h,
-    const i64* __restrict__ map, const u32* __restrict__ win) {
-    const Window window_{win};
+__device__ __forceinline__ void ple_ngram_ids_update_rows(
+    Live live, const int* __restrict__ ids, StateRows rows,
+    int* __restrict__ ngram_ids, int n_rows, const PleHash h,
+    const i64* __restrict__ map) {
     const int per_block = static_cast<int>(blockDim.x) / h.heads;
     const int local = static_cast<int>(threadIdx.x) / h.heads, head = static_cast<int>(threadIdx.x) % h.heads;
     const int r = static_cast<int>(blockIdx.x) * per_block + local;
-    const bool live = local < per_block && r < n_rows && window_.live(r);
-    const long long r_row = live ? window_.plane(r) : 0;
-    // The id window is uncuttable: the row is its first piece.
-    // A staged launch's state rows are the whole fire's.
-    const int lane = live ? window_.lane(r) : 0;
-    const int slot = live ? rows.first(lane) : -1;
-    int* state = slot >= 0 ? rows.piece<int>(rows.row(lane), 0) : nullptr;
+    // The id window is uncuttable: the row is its first piece. A row a lane.
+    const int slot = local < per_block && r < n_rows && !live.past(r) ? rows.first(r) : -1;
+    int* state = slot >= 0 ? rows.piece<int>(rows.row(r), 0) : nullptr;
     const int span = h.ngram - 1;
     int token = 0;
     if (slot >= 0) {
         int window[kPleMaxNgram];
-        token = ids[r_row];
+        token = ids[r];
         window[0] = token;
         for (int p = 1; p <= span; ++p) window[p] = ple_cell(h, state[span - p]);
         ple_prepare(h, map, window);
@@ -84,7 +80,7 @@ __device__ __forceinline__ void ple_ngram_ids_update_impl(
         const int order = 2 + head / h.heads_per_ngram;
         u64 mixed = static_cast<u64>(window[0]) * h.mults[0];
         for (int p = 1; p < order; ++p) mixed ^= static_cast<u64>(window[p]) * h.mults[p];
-        ngram_ids[r_row * h.heads + head] = static_cast<int>(mixed % h.primes[head] + h.offsets[head]);
+        ngram_ids[static_cast<long long>(r) * h.heads + head] = static_cast<int>(mixed % h.primes[head] + h.offsets[head]);
     }
     // Every head of the row has read the state before it moves.
     __syncthreads();
@@ -99,35 +95,33 @@ __device__ __forceinline__ void ple_ngram_ids_update_impl(
 // them, so each row's state moves once its heads have all read it.
 __global__ void ple_ngram_ids_update(const int* __restrict__ ids, StateRows rows,
                                      int* __restrict__ ngram_ids, int n_rows, PleHash h,
-                                     const i64* __restrict__ map, const u32* __restrict__ win) {
-    ple_ngram_ids_update_impl(ids, rows, ngram_ids, n_rows, h, map, win);
+                                     const i64* __restrict__ map, FireWindow win) {
+    windowed<&ple_ngram_ids_update_rows>(win, by_rows(ids, 1), rows, by_rows(ngram_ids, h.heads), n_rows,
+                                         whole(h), map);
 }
 
-__device__ __forceinline__ void ple_ngram_ids_chunked_impl(
-    const int* __restrict__ ids, StateRows rows,
+__device__ __forceinline__ void ple_ngram_ids_chunked_rows(
+    Live live, const int* __restrict__ ids, StateRows rows,
     const u32* __restrict__ qo_indptr, int* __restrict__ ngram_ids,
     bool write_state, const u8* __restrict__ write_state_mask,
     const int* __restrict__ commit_len, const int* __restrict__ begin_at,
-    PleHash h, const i64* __restrict__ map, const int* __restrict__ snap,
-    const int* __restrict__ snap_rows, const int* __restrict__ snap_slots,
-    const u32* __restrict__ win) {
+    const PleHash h, const i64* __restrict__ map, const int* __restrict__ snap,
+    const int* __restrict__ snap_rows, const int* __restrict__ snap_slots) {
+    if (blockIdx.x >= live.lanes(gridDim.x)) return;
     const int r = static_cast<int>(blockIdx.x);
-    if (win != nullptr && r >= static_cast<int>(win[2])) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
 
-    int t0 = static_cast<int>(qo_indptr[r]) + row0;
+    int t0 = static_cast<int>(qo_indptr[r]);
     int n = static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]);
     if (begin_at != nullptr) {
-        const int b = min(begin_at[rl], n);
+        const int b = min(begin_at[r], n);
         if (b > 0) {
             t0 += b;
             n -= b;
         }
     }
-    if (commit_len != nullptr) n = min(n, commit_len[rl]);
+    if (commit_len != nullptr) n = min(n, commit_len[r]);
     if (n <= 0) return;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     int* state = rows.piece<int>(rid, 0);
     const int span = h.ngram - 1;
@@ -142,10 +136,10 @@ __device__ __forceinline__ void ple_ngram_ids_chunked_impl(
 
     // Every thread has read the state it needs before it is overwritten.
     __syncthreads();
-    if (threadIdx.x == 0 && write_state && (write_state_mask == nullptr || write_state_mask[rl] != 0)) {
+    if (threadIdx.x == 0 && write_state && (write_state_mask == nullptr || write_state_mask[r] != 0)) {
         // Each snapshot's window (the state after that many rows) before the
         // lane's own overwrites the cells it reads.
-        for (int e = snap != nullptr ? snap[rl] : 0, end = snap != nullptr ? snap[rl + 1] : 0;
+        for (int e = snap != nullptr ? snap[r] : 0, end = snap != nullptr ? snap[r + 1] : 0;
              e < end && snap_rows[e] < n; ++e) {
             int* at = rows.piece<int>(snap_slots + static_cast<long long>(e) * rows.pieces, 0);
             for (int p = 0; p < span; ++p) {
@@ -171,9 +165,11 @@ __global__ void ple_ngram_ids_chunked(const int* __restrict__ ids, StateRows row
                                       const int* __restrict__ commit_len, const int* __restrict__ begin_at,
                                       PleHash h, const i64* __restrict__ map, const int* __restrict__ snap,
                                       const int* __restrict__ snap_rows, const int* __restrict__ snap_slots,
-                                      const u32* __restrict__ win) {
-    ple_ngram_ids_chunked_impl(ids, rows, qo_indptr, ngram_ids, write_state, write_state_mask,
-                               commit_len, begin_at, h, map, snap, snap_rows, snap_slots, win);
+                                      FireWindow win) {
+    windowed<&ple_ngram_ids_chunked_rows>(
+        win, by_rows(ids, 1), rows, qo_indptr, by_rows(ngram_ids, h.heads), write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), whole(h), map,
+        by_lanes(snap), snap_rows, snap_slots);
 }
 
 // The ids of a fire whose lanes buffer their rows, a block a lane: its run is
@@ -182,7 +178,8 @@ __global__ void ple_ngram_ids_chunked(const int* __restrict__ ids, StateRows row
 // row is hashed from its window and its id lands in the lane's buffer; the
 // state is then stored as it stands after `commit` rows of the run, where the
 // lane folds. `qo_indptr` null: a row a lane.
-__global__ void ple_ngram_ids_carried(
+__device__ __forceinline__ void ple_ngram_ids_carried_rows(
+    Live live,
     const int* __restrict__ ids,
     StateRows rows,
     const u32* __restrict__ qo_indptr,
@@ -191,24 +188,20 @@ __global__ void ple_ngram_ids_carried(
     bool write_state,
     const u8* __restrict__ write_state_mask,
     Carry carry,
-    PleHash h,
-    const i64* __restrict__ map,
-    const u32* __restrict__ win)
+    const PleHash h,
+    const i64* __restrict__ map)
 {
     const int r = blockIdx.x;
-    if (r >= lanes) return;
-    if (win != nullptr && r >= static_cast<int>(win[qo_indptr != nullptr ? 2 : 0])) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const int t0 = (qo_indptr != nullptr ? static_cast<int>(qo_indptr[r]) : r) + row0;
+    if (blockIdx.x >= (qo_indptr != nullptr ? live.lanes(lanes) : live.rows(lanes))) return;
+    const int t0 = qo_indptr != nullptr ? static_cast<int>(qo_indptr[r]) : r;
     const int own = qo_indptr != nullptr ? static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]) : 1;
     if (own <= 0) return;
 
-    const CarryLane lane = carry.lane(rl);
+    const CarryLane lane = carry.lane(r);
     for (int t = threadIdx.x; t < own; t += blockDim.x) {
         if (int* dst = carry.own_row<int>(lane, t, 0)) *dst = ids[t0 + t];
     }
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     int* state = rows.piece<int>(rid, 0);
     const int span = h.ngram - 1;
@@ -231,11 +224,29 @@ __global__ void ple_ngram_ids_carried(
 
     // Every thread has read the state it needs before it is overwritten.
     __syncthreads();
-    const int commit = carry.commit(rl, n + own);
+    const int commit = carry.commit(r, n + own);
     if (threadIdx.x != 0 || commit <= 0 || !write_state) return;
-    if (write_state_mask != nullptr && write_state_mask[rl] == 0) return;
+    if (write_state_mask != nullptr && write_state_mask[r] == 0) return;
     // Ascending, each cell reads one above it or a row.
     for (int s = 0; s < span; ++s) state[s] = stored(commit - span + s);
+}
+
+__global__ void ple_ngram_ids_carried(
+    const int* __restrict__ ids,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    int* __restrict__ ngram_ids,
+    int lanes,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    PleHash h,
+    const i64* __restrict__ map,
+    FireWindow win)
+{
+    windowed<&ple_ngram_ids_carried_rows>(win, by_rows(ids, 1), rows, qo_indptr,
+                                          by_rows(ngram_ids, h.heads), lanes, write_state,
+                                          by_lanes(write_state_mask), carry, whole(h), map);
 }
 
 // The beam groups' folds of the window ahead of the step ([`GroupFold`]): the
@@ -282,7 +293,7 @@ extern "C" __global__ void pie_ngram_ids_update(
     int* __restrict__ ngram_ids,
     int n_rows,
     const ::pie::i64* __restrict__ map,
-    const ::pie::u32* __restrict__ win,
+    ::pie::FireWindow win,
     int ngram, int heads, int heads_per_ngram, int eos,
     ::pie::u32 m0_lo, ::pie::u32 m0_hi, ::pie::u32 m1_lo, ::pie::u32 m1_hi,
     ::pie::u32 m2_lo, ::pie::u32 m2_hi, ::pie::u32 m3_lo, ::pie::u32 m3_hi,
@@ -358,7 +369,8 @@ extern "C" __global__ void pie_ngram_ids_update(
     h.heads = heads;
     h.heads_per_ngram = heads_per_ngram;
     h.eos = eos;
-    ::pie::attn::ple_ngram_ids_update_impl(ids, rows, ngram_ids, n_rows, h, map, win);
+    ::pie::windowed<&::pie::attn::ple_ngram_ids_update_rows>(
+        win, ::pie::by_rows(ids, 1), rows, ::pie::by_rows(ngram_ids, heads), n_rows, ::pie::whole(h), map);
 }
 
 extern "C" __global__ void pie_ngram_ids_chunked(
@@ -371,7 +383,7 @@ extern "C" __global__ void pie_ngram_ids_chunked(
     ::pie::u32 commit_lo, ::pie::u32 commit_hi,
     ::pie::u32 begin_lo, ::pie::u32 begin_hi,
     const ::pie::i64* __restrict__ map,
-    const ::pie::u32* __restrict__ win,
+    ::pie::FireWindow win,
     int ngram, int heads, int heads_per_ngram, int eos,
     ::pie::u32 m0_lo, ::pie::u32 m0_hi, ::pie::u32 m1_lo, ::pie::u32 m1_hi,
     ::pie::u32 m2_lo, ::pie::u32 m2_hi, ::pie::u32 m3_lo, ::pie::u32 m3_hi,
@@ -450,7 +462,9 @@ extern "C" __global__ void pie_ngram_ids_chunked(
     const ::pie::u8* ws_mask = reinterpret_cast<const ::pie::u8*>(pie_u64(ws_mask_lo, ws_mask_hi));
     const int* commit = reinterpret_cast<const int*>(pie_u64(commit_lo, commit_hi));
     const int* begin = reinterpret_cast<const int*>(pie_u64(begin_lo, begin_hi));
-    ::pie::attn::ple_ngram_ids_chunked_impl(
-        ids, rows, qo_indptr, ngram_ids, write_state != 0, ws_mask, commit, begin,
-        h, map, nullptr, nullptr, nullptr, win);
+    const int* none = nullptr;
+    ::pie::windowed<&::pie::attn::ple_ngram_ids_chunked_rows>(
+        win, ::pie::by_rows(ids, 1), rows, qo_indptr, ::pie::by_rows(ngram_ids, heads), write_state != 0,
+        ::pie::by_lanes(ws_mask), ::pie::by_lanes(commit), ::pie::by_lanes(begin), ::pie::whole(h), map,
+        none, none, none);
 }

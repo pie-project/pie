@@ -111,6 +111,7 @@ fn ranked_blocks_answer_the_reference() {
             TOP_K as u32,
             RATIO as u32,
             out,
+            backend_gpu::kernels_slang::attn::kv_append::Rows::whole(out),
         )
     });
     let keys = t(
@@ -136,6 +137,7 @@ fn ranked_blocks_answer_the_reference() {
             RATIO as u32,
             true,
             tokens,
+            backend_gpu::kernels_slang::attn::kv_append::Rows::whole(tokens),
         )
     });
     for (what, at, want) in [("blocks", picked, want), ("tokens", read, want_tokens)] {
@@ -144,4 +146,95 @@ fn ranked_blocks_answer_the_reference() {
             .collect();
         assert_eq!(got, want, "{what}");
     }
+}
+
+/// Keys tied at the cut fill the budget by index, as every engine takes
+/// them: scores 3 0 0 0 0 keep the first two zeros beside the three; scores
+/// all equal keep the first three; 3 1 2 1 0 keep the first of the two ones;
+/// two keys keep both. (`index::topk`, one head, a key a position.)
+#[test]
+fn tied_keys_fill_the_budget_by_index() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    const KEEP: usize = 3;
+    // Request r reads page r; a key is its first feature.
+    let at = [
+        [3.0f32, 0.0, 0.0, 0.0, 0.0],
+        [3.0, 1.0, 2.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 2.0],
+    ];
+    let slots = at.len() * PAGE;
+    let mut keys = vec![0.0f32; slots * HD];
+    for (page, scores) in at.iter().enumerate() {
+        for (j, s) in scores.iter().enumerate() {
+            keys[(page * PAGE + j) * HD] = *s;
+        }
+    }
+    let one = gpu.one_segment();
+    let ((kb, _), (vb, _)) = gpu.up_planes(&keys, &vec![0.0; slots * HD]);
+    let pool = crate::gpu::kv_planes(
+        one,
+        t(kb, slots, HD, Dtype::Bf16),
+        t(vb, slots, HD, Dtype::Bf16),
+        t(gpu.up_u32(&[0, 1, 2]), 3, 1, Dtype::U32),
+        t(gpu.up_u32(&[0, 1, 2, 3]), 4, 1, Dtype::U32),
+        PAGE as i32,
+        HD as u64,
+        HD as u64,
+    );
+    // (each row's query: +1 or -1 on the first feature, the rest 0; -1
+    // scores every key 0 after the relu; and its head's weight: an infinite
+    // one scores a key of 0 NaN (0 · inf) and the others infinite, a NaN
+    // one every key NaN, never taken: none is named past those taken)
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let rows: [(i32, i32, f32, f32, [i32; KEEP]); 8] = [
+        (4, 0, 1.0, 1.0, [0, 1, 2]),
+        (4, 0, -1.0, 1.0, [0, 1, 2]),
+        (4, 1, 1.0, 1.0, [0, 1, 2]),
+        (1, 1, 1.0, 1.0, [0, 1, -1]),
+        (4, 2, 1.0, inf, [1, 4, -1]),
+        (4, 2, 1.0, -inf, [1, 4, -1]),
+        (4, 0, 1.0, nan, [-1, -1, -1]),
+        (4, 0, 1.0, -nan, [-1, -1, -1]),
+    ];
+    let mut q = vec![0.0f32; rows.len() * HD];
+    for (r, row) in rows.iter().enumerate() {
+        q[r * HD] = row.2;
+    }
+    let (q, _) = gpu.up(&q);
+    let weights: Vec<f32> = rows.iter().map(|r| r.3).collect();
+    let (weights, _) = gpu.up(&weights);
+    let n = rows.len();
+    let positions: Vec<i32> = rows.iter().map(|r| r.0).collect();
+    let owners: Vec<i32> = rows.iter().map(|r| r.1).collect();
+    let scores = t(gpu.up_f32(&vec![0.0; n * PAGE]), n, PAGE, Dtype::F32);
+    let picked = gpu.up_i32(&vec![-9; n * KEEP]);
+    let pos = t(gpu.up_i32(&positions), n, 1, Dtype::I32);
+    let own = t(gpu.up_i32(&owners), n, 1, Dtype::I32);
+    gpu.run(|c| {
+        index::topk(
+            c,
+            t(q, n, HD, Dtype::Bf16),
+            Some(t(weights, n, 1, Dtype::Bf16)),
+            &pool,
+            pos,
+            own,
+            scores,
+            1,
+            HD as u32,
+            KEEP as u32,
+            1,
+            false,
+            t(picked, n, KEEP, Dtype::I32),
+            backend_gpu::kernels_slang::attn::kv_append::Rows::whole(pos),
+        )
+    });
+    let got: Vec<i32> = (gpu.down_f32(picked, n * KEEP).iter())
+        .map(|v| v.to_bits() as i32)
+        .collect();
+    let want: Vec<i32> = rows.iter().flat_map(|r| r.4).collect();
+    assert_eq!(got, want);
 }

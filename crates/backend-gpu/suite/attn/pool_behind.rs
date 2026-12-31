@@ -90,6 +90,7 @@ impl ForwardHybrid for Micro {
             text.kv(POOL_ROW),
             &text.write_page(POOL_ROW),
             &text.write_offset(POOL_ROW),
+            ratio,
         );
         let q = ops::linear::matmul(&x, &w("q", PLANE, WIDTH));
         let (pooled, _) = ops::attn::pool_lse(
@@ -182,6 +183,7 @@ fn serve(ratio: u32, trace: &Trace, container: &Path) {
         profile: None,
         page_size: 16,
         context: 256,
+        declared: None,
         slots: SLOTS,
         runahead: engine::runahead::Runahead::F1,
         device: &device,
@@ -276,7 +278,7 @@ fn serve(ratio: u32, trace: &Trace, container: &Path) {
 
 #[test]
 fn a_pooled_lane_behind_another_class_reads_its_own_pool() {
-    if crate::gpu::Gpu::open().is_none() {
+    if crate::gpu::bound(&crate::gpu::device_boot()).is_none() {
         eprintln!("not asked: no device");
         return;
     }

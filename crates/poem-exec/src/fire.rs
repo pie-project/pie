@@ -3,16 +3,24 @@ use std::fmt;
 #[cfg(test)]
 pub(crate) mod fixture;
 
+pub mod cells;
+pub mod clips;
 pub mod compose;
 pub mod descriptor;
 pub mod fallback;
+pub mod operand;
 pub mod packing;
+pub mod pieces;
+pub mod reach;
+pub mod rings;
+pub mod rows;
 pub mod sink;
 pub mod walk;
+pub mod window;
 
 pub use compose::{
-    AxisComposition, ClassWindow, Composition, Lane, LaneRow, MaskSpan, WindowTable, chunk_spans,
-    compose, compose_axes, compose_axes_at, pass_spans, rung_of,
+    AxisComposition, ClassWindow, Composition, Lane, LaneRow, MaskSpan, WindowTable, compose,
+    compose_axes, compose_axes_at, rung_of,
 };
 pub use descriptor::{
     ABI_VERSION, CLASS_BYTES, FireDescriptor, HEADER_BYTES, LANE_BYTES, MAGIC, PATCH_LANE_BYTES,
@@ -21,7 +29,7 @@ pub use descriptor::{
 pub use fallback::{Serve, answers as fallback_answers, fragmentable, max_runs};
 pub use packing::{
     GroupMask, GuestRows, LaneFacts, LaneMask, Packed, PackingKey, group_mask, group_of_lane,
-    groups_of, guest_rows, pack,
+    groups_of, guest_rows, masked_bytes, pack, widest_masked,
 };
 pub use sink::{At, Cursor, EagerSink, EventId, Sink};
 pub use walk::{Filter, Phases, Regions, Units, walk, walk_nodes, walk_phases, walk_regions};
@@ -166,6 +174,11 @@ pub enum Fault {
         stated: usize,
         rows: u64,
     },
+    /// A lane that keeps no state states an attention mask, and no attention
+    /// of the model reads one ([`crate::feeds::Feeds::check_group_masks`]).
+    MaskUnread {
+        lane: u32,
+    },
     MaskPatches {
         lane: u32,
         tokens: u32,
@@ -194,6 +207,7 @@ impl Fault {
             | Self::ClipGeometry { lane, .. }
             | Self::PatchGeometry { lane, .. }
             | Self::MaskRows { lane, .. }
+            | Self::MaskUnread { lane }
             | Self::MaskPatches { lane, .. }
             | Self::IndivisibleClip { lane, .. } => Some(*lane),
             _ => None,
@@ -317,6 +331,12 @@ impl fmt::Display for Fault {
                 "lane {lane} states an attention mask of {stated} rows and its group reads \
                  {rows} of its rows; a mask states one row a row (a voxel lane's are its \
                  voxels)"
+            ),
+            Self::MaskUnread { lane } => write!(
+                f,
+                "lane {lane} keeps no state and states an attention mask over its group, and \
+                 no attention of this model reads one (one whose text gives `mask = True` \
+                 would): state none"
             ),
             Self::MaskPatches {
                 lane,

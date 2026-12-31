@@ -12,8 +12,9 @@ pub struct Device {
 
 /// The page's boot config: the host-neutral `Settings` (`budget_device`
 /// among them, which the WebGPU engine requires, and `measure`, which its
-/// document carries) plus the key only the WebGPU engine reads.
-pub fn parse_config(text: &str) -> Result<(Settings, String)> {
+/// document carries) plus the key only the WebGPU engine reads. `profile` is
+/// where the page keeps what the engine measures of its device.
+pub fn parse_config(text: &str, profile: &str) -> Result<(Settings, String)> {
     let mut document: serde_json::Value = if text.trim_start().starts_with('{') {
         serde_json::from_str(text)?
     } else {
@@ -27,13 +28,17 @@ pub fn parse_config(text: &str) -> Result<(Settings, String)> {
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_else(|| "high-performance".into());
+    // A tab times nothing unless asked: the timing takes minutes, and a visit
+    // waits for its first word.
+    table.entry("measure").or_insert(false.into());
     let config: Settings = serde_json::from_value(document).context("parse the boot config")?;
     // The tab opens its engine itself, so the worker's `[engine] measure`
     // is carried into the engine's own document here.
     let doc = format!(
-        "[wgpu]\nadapter_index = 0\npower_preference = {}\nmeasure = {}\n",
+        "[wgpu]\nadapter_index = 0\npower_preference = {}\nmeasure = {}\nprofiles = {}\n",
         toml::Value::String(power_preference),
         config.measure,
+        toml::Value::String(profile.to_string()),
     );
     Ok((config, doc))
 }

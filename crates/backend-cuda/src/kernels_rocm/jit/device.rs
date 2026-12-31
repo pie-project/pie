@@ -165,7 +165,19 @@ pub(crate) fn take(
     }
 }
 
-fn current() -> Option<i32> {
+/// The device this thread is bound to.
+pub(crate) fn current() -> Option<i32> {
+    bound().or_else(|| cardless().then_some(0))
+}
+
+/// Whether a test walks its ops by size with no device bound: what a launcher
+/// asks of the device is then answered as an MI300X would, and what it hands
+/// the device's libraries is taken.
+pub(crate) fn cardless() -> bool {
+    cfg!(test) && crate::kernels_cuda::sizing::active() && bound().is_none()
+}
+
+fn bound() -> Option<i32> {
     let api = sys::api().ok()?;
     let mut ordinal: i32 = 0;
     // SAFETY: `ordinal` is a live local out-parameter.
@@ -226,6 +238,9 @@ pub(crate) fn max_shared_memory_per_block_optin() -> Option<u32> {
 /// The device's `gcnArchName` with its target features stripped: `gfx942`
 /// for `gfx942:sramecc+:xnack-`.
 pub(crate) fn arch_name(ordinal: i32) -> Option<String> {
+    if cardless() {
+        return Some("gfx942".to_owned());
+    }
     let api = sys::api().ok()?;
     let mut prop = vec![0u8; sys::DEVICE_PROP_BYTES];
     // SAFETY: `prop` is a zeroed buffer the size of `hipDeviceProp_tR0600`.
@@ -243,6 +258,15 @@ pub(crate) fn arch_name(ordinal: i32) -> Option<String> {
 }
 
 fn attribute(which: i32, ordinal: i32) -> Option<u32> {
+    if cardless() {
+        return match which {
+            sys::ATTR_MULTIPROCESSOR_COUNT => Some(304),
+            sys::ATTR_COMPUTE_CAPABILITY_MAJOR => Some(9),
+            sys::ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
+            | sys::ATTR_SHARED_MEM_PER_BLOCK_OPTIN => Some(64 << 10),
+            _ => None,
+        };
+    }
     let api = sys::api().ok()?;
     let mut value: i32 = 0;
 

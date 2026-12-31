@@ -311,13 +311,15 @@ pub(crate) fn landing_requests(
 /// The classes the lattice keys and arms: those a plain request lands in,
 /// and, on a model with a drafter (an output only drafting classes write,
 /// MTP's `mtp.drafts`), those writing it that a request plain but for
-/// reading its pass's drafts lands in (the drafter's verify). A class only
-/// an adapted request lands in is not keyed: its fires are stated eager
-/// ([`adapted_of`]).
+/// reading its pass's drafts lands in (the drafter's verify), and each of
+/// `media` ([`media_classes`]) whatever switch its pictures stand behind. A
+/// class only an adapted request lands in is not keyed: its fires are stated
+/// eager ([`adapted_of`]).
 #[must_use]
 pub(crate) fn plain_of(
     landing: &[Vec<poem_ir::Request>],
     outputs: &[poem_exec::feeds::ClassOutput],
+    media: &poem_ir::ClassSet,
 ) -> poem_ir::ClassSet {
     let plain = |class: usize| landing[class].iter().any(poem_ir::Request::plain);
     // An output's name no plain class writes: the drafter's (a name written
@@ -332,7 +334,7 @@ pub(crate) fn plain_of(
             .iter()
             .any(|out| out.classes.contains(class) && !plain_names.contains(out.decl.name.as_str()))
     };
-    engine::load::armed::lattice_classes(landing, drafter)
+    engine::load::armed::lattice_classes(landing, drafter, |class| media.contains(class))
 }
 
 /// The classes only adapted requests land in: their lanes run the
@@ -359,7 +361,11 @@ pub(crate) fn decoding_of(landing: &[Vec<poem_ir::Request>]) -> poem_ir::ClassSe
 }
 
 #[must_use]
-pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<bool> {
+pub(crate) fn regions_shifting(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    told: &[String],
+) -> Vec<bool> {
     // Nodes unconditionally covered by a `SynthRegion` (row_skeleton /
     // universal_row_skeleton) or an unconditional `Spec` cover (hand-written
     // staged elementwise/norm/glu kernels) always read `ctx.stage()` at
@@ -381,20 +387,65 @@ pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<b
             }
         }
     }
+    // A graph's pointers are fixed, and a clip's rows lie by the shapes of the
+    // clips before it, which no key of a recording holds: token rows that
+    // read voxels are recorded only where no class's lie before them.
+    let voxels = |node: u32| {
+        let mut read = Vec::new();
+        if let Some(node) = trace.nodes.get(node as usize) {
+            node.op.inputs(&mut read);
+        }
+        read.iter().any(|id| {
+            matches!(
+                trace.values.get(id.0 as usize).map(|decl| &decl.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Voxels)
+            )
+        })
+    };
+    // A product of f32 rows by a dense weight, which no table entry can name
+    // by its op: its own kernels, `hc_project`'s and `lane_gemm`, find theirs.
+    let anchored = |at: u32| {
+        trace.covers.iter().any(|cover| {
+            cover.span.contains(&at)
+                && cover.candidates.iter().any(|cand| {
+                    matches!(
+                        cand.binding,
+                        poem_ir::Binding::SynthAnchored(_) | poem_ir::Binding::SynthEpilogue(_)
+                    )
+                })
+        })
+    };
+    let f32_product = |at: u32, node: &poem_ir::Node| {
+        let dtype = |id: ValueId| match trace.values.get(id.0 as usize).map(|decl| &decl.ty) {
+            Some(poem_ir::Ty::Tensor { dtype, .. }) => Some(*dtype),
+            _ => None,
+        };
+        let dense = |id| matches!(dtype(id), Some(poem_ir::Dtype::F32 | poem_ir::Dtype::Bf16));
+        matches!(
+            &node.op,
+            poem_ir::Operation::Linear(poem_ir::Linear::Matmul { act, w, quant: None, .. })
+                if dtype(*act) == Some(poem_ir::Dtype::F32) && dense(*w)
+        ) && !anchored(at)
+    };
     compiled
         .template()
         .iter()
         .map(|region| {
-            region.nodes.clone().all(|node| {
-                covered_shifting
-                    .get(node as usize)
-                    .copied()
-                    .unwrap_or(false)
-                    || trace.nodes.get(node as usize).is_some_and(|node| {
-                        let name = poem_ir::Operands::name(&node.op);
-                        crate::shifted(&node.op) || crate::PLANNED.contains(&name)
-                    })
-            })
+            region.nodes.clone().all(|node| !voxels(node))
+                && region.nodes.clone().all(|node| {
+                    covered_shifting
+                        .get(node as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        || trace.nodes.get(node as usize).is_some_and(|held| {
+                            let name = poem_ir::Operands::name(&held.op);
+                            crate::shifted(&held.op)
+                                || f32_product(node, held)
+                                || crate::PLANNED.contains(&name)
+                                || told.iter().any(|op| op == name)
+                        })
+                })
         })
         .collect()
 }
@@ -494,6 +545,44 @@ pub(crate) fn regions_host_comm(
     } else {
         Vec::new()
     }
+}
+
+/// Whether `trace` holds an attention over the rows a lane reads out (a draft
+/// head's) that no body is laid for yet: one over latents, or of heads a width
+/// no unit is stamped at. A load of one launches its steps one by one, which
+/// every kernel of it is right in.
+#[must_use]
+pub(crate) fn head_unrecorded(trace: &Trace) -> bool {
+    use poem_ir::{Attn, Dim, Operation, Ty};
+    let rowed = poem_ir::readout_rowed(trace);
+    let read_out = |v: ValueId| {
+        let at = v.0 as usize;
+        rowed[at]
+            || matches!(&trace.values[at].ty, Ty::Tensor { shape, .. }
+                if shape.first() == Some(&Dim::Readouts))
+    };
+    trace.nodes.iter().any(|node| match &node.op {
+        Operation::Attn(Attn::MlaPaged { q, .. }) => read_out(*q),
+        Operation::Attn(Attn::Paged { q, head_dim, .. }) => {
+            read_out(*q) && !crate::kernels_cuda::attn::plan::head_dim_instantiated(*head_dim)
+        }
+        _ => false,
+    })
+}
+
+/// The regions that read a clip's voxels or its extent and run on another
+/// axis (a picture's patches laid on token rows). Their kernels take how many
+/// clips there are, and where each one's rows start, as numbers of the fire
+/// they launch for, which a graph would keep.
+#[must_use]
+pub(crate) fn regions_reading_voxels(trace: &Trace, compiled: &CompiledModel) -> Vec<bool> {
+    use poem_ir::RowAxis::Voxels;
+    (compiled.template().iter().enumerate())
+        .map(|(at, region)| {
+            compiled.axis_of(at) != Voxels
+                && poem_exec::fire::fallback::reads_axis(trace, region.nodes.clone(), Voxels)
+        })
+        .collect()
 }
 
 #[must_use]
@@ -677,7 +766,7 @@ mod tests {
             ],
             Vec::new(),
         ];
-        let keyed = plain_of(&landing, &[]);
+        let keyed = plain_of(&landing, &[], &poem_ir::ClassSet::of([4usize]));
         assert!(keyed.contains(0) && keyed.contains(2));
         assert!(keyed.contains(1) && keyed.contains(3));
         assert!(!keyed.contains(4));
@@ -685,6 +774,63 @@ mod tests {
             adapted_of(&landing).iter().collect::<Vec<_>>(),
             vec![1, 3, 4]
         );
+    }
+
+    /// Text on one stream, a picture's rows on another, which only keep keys.
+    const PICTURE_STREAM: &str = r#"
+PICTURE = fact.switch("stream", "picture")
+
+def forward(s, inputs):
+    switch("stream", ["text", "picture"])
+    seen, text = inputs.on(PICTURE), inputs.on(~PICTURE)
+    pixels = ops.gather.pixels(seen.pixels(48), [0.5] * 3, [0.5] * 3, "chw", 1)
+    pictured = PICTURE & fact.media
+    rows = s.embed(seen.tokens()).on(pictured).place(s.patch(pixels).on(pictured)).everywhere()
+    s.kv.append(rows.on(PICTURE), rows.on(PICTURE))
+    x = s.embed(text.tokens())
+    k, v = s.kv.append(x, x)
+    output("logits", ops.linear.lm_head(ops.attention(x, k, v, 16, 0.25).read(), s.head))
+
+def model():
+    s = struct(
+        embed = embed(64, 16),
+        patch = linear(48, 16),
+        kv = state([tokens, 2, 1, 16]),
+        head = linear(16, 64),
+    )
+    image = media.image(patch = 4, block = 1, mrope = False, mean = [0.5] * 3, std = [0.5] * 3)
+    return program(s, forward, parts = {"vision": "patch"}, media = {"vision": image})
+"#;
+
+    /// Its first picture was refused: no target held its class, so no walk
+    /// compiled what it runs.
+    #[test]
+    fn a_class_that_takes_pictures_behind_a_switch_is_keyed() {
+        let source = poem::star::Source::files([("pictures.poem", PICTURE_STREAM)]).unwrap();
+        let trace = poem::star::Program::open(&source, "pictures.poem")
+            .and_then(|p| {
+                p.trace(
+                    "pictures",
+                    poem::Platform::Cuda,
+                    &poem::star::Knobs::default(),
+                )
+            })
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let budgets = poem_compiler::Budgets {
+            tokens: poem_compiler::Budget::new(4, 256),
+            patches: Some(poem_compiler::PatchLadder::new(256, 4)),
+            voxels: None,
+        };
+        let profile = poem_compiler::DeviceProfile::default();
+        let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile).unwrap();
+        let landing = landing_requests(&trace.facts, &compiled.classes);
+        let media = media_classes(&trace, &compiled);
+        assert!(!media.is_empty(), "a picture has a class");
+        let keyed = plain_of(&landing, &[], &media);
+        for class in media.iter() {
+            assert!(!landing[class].iter().any(poem_ir::Request::plain));
+            assert!(keyed.contains(class), "class {class} takes a picture");
+        }
     }
 
     #[test]

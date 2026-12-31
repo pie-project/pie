@@ -6,8 +6,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   v1_flash  ACE-Music/ACE-Music-V1-Flash@24af681c
 
-load("../models/ace_music.poem", "config")
-load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "squeezed", "told")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb", "squeezed")
 load("./lib/vocoder.poem", "transpose_taps")
 
 F32 = raw(dtype.f32)
@@ -102,41 +101,38 @@ def read_conv(b, cv, stem):
     """A convolution stored `[out, time, frequency, in]`, or `[out, in]`
     where it has one tap."""
     name = stem + ".weight"
-    if not b.reads_weights:
-        notes_leaf(b, cv.w, name)
-    elif len(shape(name)) == 2:
+    if len(shape(name, assumed = cv.w.shape)) == 2:
         read_tensor(b, cv.w, name)
     else:
-        _land(b, cv.w, src(name), [int(d) for d in shape(name)])
+        read_from(b, [(cv.w, name)], lambda: _land(b, cv.w, src(name), [int(d) for d in shape(name)]))
     read_tensor(b, cv.bias, stem + ".bias")
 
 def read_up(b, cv, stem, stride):
     """A transposed convolution stored `[out, time, frequency, in]`, as the
     convolution to `stride` phases a channel its program runs."""
     name, bias = stem + ".weight", stem + ".bias"
-    if not b.reads_weights:
-        notes_leaf(b, cv.w, name)
-        notes_leaf(b, cv.bias, bias)
-        return
-    c_out, kt, kf, c_in = [int(d) for d in shape(name)]
-    t_at, t_in, t_taps = transpose_taps(kt, stride[0], (kt - stride[0]) // 2)
-    f_at, f_in, f_taps = transpose_taps(kf, stride[1], (kf - stride[1]) // 2)
-    at, reach = [], []
-    for a in range(stride[0]):
-        for p in range(stride[1]):
-            for m in range(t_taps):
-                for n in range(f_taps):
-                    i, j = a * t_taps + m, p * f_taps + n
-                    at.append(t_at[i] * kf + f_at[j])
-                    reach.append(t_in[i] * f_in[j])
-    dims = [c_out, len(at), c_in]
-    x = src(name).transmute([c_out, kt * kf, c_in], F32).gather(1, at)
-    b.push(tensor(cv.w.name + ".phases", x, F32, shape = dims, internal = True))
-    b.push(tensor(cv.w.name + ".reach", constant(cv.w.name + ".reach", reach, [1, len(at), 1], dtype.f32), F32, shape = [1, len(at), 1], internal = True))
-    b.push(tensor(cv.w.name + ".reached", out(cv.w.name + ".phases").scale_by(out(cv.w.name + ".reach")), F32, shape = dims, internal = True))
-    phases = stride[0] * stride[1]
-    _land(b, cv.w, out(cv.w.name + ".reached"), [c_out * phases, len(at) // phases, c_in])
-    b.read_expr(cv.bias, src(bias).gather(0, [o for o in range(c_out) for _ in range(phases)]) if phases > 1 else src(bias))
+    def lay():
+        c_out, kt, kf, c_in = [int(d) for d in shape(name)]
+        t_at, t_in, t_taps = transpose_taps(kt, stride[0], (kt - stride[0]) // 2)
+        f_at, f_in, f_taps = transpose_taps(kf, stride[1], (kf - stride[1]) // 2)
+        at, reach = [], []
+        for a in range(stride[0]):
+            for p in range(stride[1]):
+                for m in range(t_taps):
+                    for n in range(f_taps):
+                        i, j = a * t_taps + m, p * f_taps + n
+                        at.append(t_at[i] * kf + f_at[j])
+                        reach.append(t_in[i] * f_in[j])
+        dims = [c_out, len(at), c_in]
+        x = src(name).transmute([c_out, kt * kf, c_in], F32).gather(1, at)
+        b.push(tensor(cv.w.name + ".phases", x, F32, shape = dims, internal = True))
+        b.push(tensor(cv.w.name + ".reach", constant(cv.w.name + ".reach", reach, [1, len(at), 1], dtype.f32), F32, shape = [1, len(at), 1], internal = True))
+        b.push(tensor(cv.w.name + ".reached", out(cv.w.name + ".phases").scale_by(out(cv.w.name + ".reach")), F32, shape = dims, internal = True))
+        phases = stride[0] * stride[1]
+        _land(b, cv.w, out(cv.w.name + ".reached"), [c_out * phases, len(at) // phases, c_in])
+        b.read_expr(cv.bias, src(bias).gather(0, [o for o in range(c_out) for _ in range(phases)]) if phases > 1 else src(bias))
+
+    read_from(b, [(cv.w, name), (cv.bias, bias)], lay)
 
 def read_decoder(b, m, c):
     def act(x, stem):
@@ -176,10 +172,9 @@ def read_release(b, s, c):
     read_denoiser(b, s.dit)
     read_decoder(b, s.decoder, c.decoder)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_files([
         "lm/model.safetensors",
         "lm/loop/weights.safetensors",
@@ -187,12 +182,23 @@ def checkpoints(b, s, m):
         "decoder/weights.safetensors",
     ])
     b.read_tokenizer(s.tokenizer, ["lm/tokenizer.json"])
+    b.leaves_out("a second model that drafts its song's next tokens", ["drafter/"])
     b.read_tokenizer(s.text_tokenizer, ["dit/tokenizer/tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("projection.weight") and has("model.embeddings.ace_music_token_embed.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "composer.embed": target,
+        "lyric_encoder.embed": target,
+        "prompt_encoder.embed": target,
+    }
+
+# The file that answers for it.
+serves = "latent.wasm"

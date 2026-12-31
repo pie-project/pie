@@ -332,9 +332,12 @@ inline int index_keys(const device int* positions, int t, int ratio, int score_s
   }
 }
 
-// A score's place in order as an unsigned word: greater scores, greater words.
+// A score's place in order as an unsigned word: greater scores, greater
+// words; both zeros one word (they are equal), and an unordered score (NaN)
+// 0, below every other, never taken.
 inline uint index_rank(float score) {
-  const uint bits = as_type<uint>(score);
+  if (isnan(score)) return 0u;
+  const uint bits = score == 0.0f ? 0u : as_type<uint>(score);
   return bits ^ ((bits >> 31) != 0 ? 0xffffffffu : 0x80000000u);
 }
 
@@ -423,25 +426,34 @@ inline uint index_rank(float score) {
   int2 mine = int2(0);
   for (int j = b0; j < b1; ++j) {
     const uint key = index_rank(frow[j]);
-    mine += int2(key > word, key == word);
+    mine += int2(key > word, key == word && key != 0u);
   }
   int2 before = simd_prefix_exclusive_sum(mine);
   const int2 simd_total = simd_sum(mine);
   if (simd_lane == 0) counts[simd_group] = simd_total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int g = 0; g < int(simd_group); ++g) before += counts[g];
+  int2 all = int2(0);
+  for (int g = 0; g < kIndexSimds; ++g) {
+    if (g < int(simd_group)) before += counts[g];
+    all += counts[g];
+  }
+  // Fewer keys than the budget are ordered where some are NaN.
+  for (int at = tid; at < topk; at += kIndexBlock) {
+    if (at >= all.x + min(all.y, room)) srow[at] = -1;
+  }
   int n = before.x + min(before.y, room);
   int equal = before.y;
   for (int j = b0; j < b1; ++j) {
     const uint key = index_rank(frow[j]);
-    if (key > word || (key == word && equal++ < room)) srow[n++] = j;
+    if (key != 0u && (key > word || (key == word && equal++ < room))) srow[n++] = j;
   }
 }
 
 // A pooled ranking's blocks read back as the tokens each stands for, then the
-// row's own open block's (`topk * ratio + ratio - 1` a row, -1 unused), in
-// place: the row's blocks lead it, and one thread walks it from its end, so
-// each block is read before a token lands over it.
+// row's own open block's (`topk * ratio + ratio - 1` a row), with no gap
+// between: a reader stops at the first -1. In place: the row's blocks lead it,
+// and one thread walks it from its end, so each block is read before a token
+// lands over it.
 [[kernel]] void index_pool_tokens(
     device int* selection           [[buffer(0)]],
     const device int* positions     [[buffer(1)]],
@@ -454,16 +466,11 @@ inline uint index_rank(float score) {
   device int* row = selection + size_t(t) * size_t(width);
   const int q = positions[t];
   const int open_from = (q + 1) / ratio * ratio;
+  int held = topk;
+  while (held > 0 && row[held - 1] < 0) --held;
   for (int n = width - 1; n >= 0; --n) {
-    int j = -1;
-    if (n < topk * ratio) {
-      const int b = row[n / ratio];
-      if (b >= 0) j = b * ratio + n % ratio;
-    } else {
-      const int at = open_from + (n - topk * ratio);
-      if (at <= q) j = at;
-    }
-    row[n] = j;
+    const int at = open_from + (n - held * ratio);
+    row[n] = (n < held * ratio) ? row[n / ratio] * ratio + n % ratio : (at <= q) ? at : -1;
   }
 }
 

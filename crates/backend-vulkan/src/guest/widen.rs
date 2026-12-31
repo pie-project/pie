@@ -6,7 +6,7 @@ use ash::vk;
 use crate::device::Context;
 use crate::device::alloc::{Buffer, Memory};
 use crate::device::ctx::{Core, Frame};
-use backend_gpu::guest::widen::{Cfg, STORAGE_SOURCE, WG, config_bytes, half, word};
+use backend_gpu::guest::widen::{Cfg, STORAGE_SOURCE, config_bytes, groups, half, word};
 
 use backend_gpu::error::Result;
 
@@ -195,7 +195,8 @@ impl Widen {
                 &[set],
                 &[],
             );
-            d.cmd_dispatch(cmd, lanes.div_ceil(WG).max(1), 1, 1);
+            self.core
+                .dispatch(cmd, "widen", [groups(lanes), 1, 1], None)?;
 
             let after = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -247,6 +248,28 @@ fn buffer_info(buffer: &Buffer) -> vk::DescriptorBufferInfo {
 mod tests {
     use super::Widen;
     use crate::device::{Buffer, Context, Memory};
+    use backend_gpu::error::Fault;
+
+    /// More values than an axis' workgroups hold, and not a whole workgroup.
+    const PAST_AN_AXIS: u32 = 65_535 * 256 + 301;
+
+    /// The value a row holds at `i`: no step of the launch repeats it.
+    fn half(i: u32) -> u16 {
+        (i % 65_521) as u16
+    }
+
+    fn halves(lanes: u32) -> Vec<u8> {
+        (0..lanes).flat_map(|i| half(i).to_le_bytes()).collect()
+    }
+
+    /// The first value of `widened` that is not its row's, and what it reads.
+    fn first_unlike(widened: &[u8]) -> Option<(usize, u32)> {
+        let words = widened.as_chunks::<4>().0.iter();
+        words
+            .map(|word| u32::from_le_bytes(*word))
+            .enumerate()
+            .find(|&(i, word)| word != u32::from(half(i as u32)) << 16)
+    }
 
     /// A bf16 row of an odd width starts mid-word, as a logits row past the
     /// first of a fire's lanes does: it widens from its own first value.
@@ -277,5 +300,56 @@ mod tests {
             .map(|w| f32::from_le_bytes(*w))
             .collect();
         assert_eq!(got, [3.0, 4.0, 5.0]);
+    }
+
+    /// A row of more bf16 values than an axis' workgroups hold, of
+    /// a pattern no step of theirs repeats: the row widens whole, value by
+    /// value, the seam and the last among them.
+    #[test]
+    fn a_row_past_an_axis_workgroups_widens_whole() {
+        let bound = Context::bind(&crate::api::DeviceBoot::default(), engine::Allowance::WHOLE);
+        let Ok(ctx) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let owner = backend_gpu::books::owners::GUEST;
+        let lanes = PAST_AN_AXIS;
+        let mut src =
+            Buffer::with(&ctx, u64::from(lanes + 2) * 2, Memory::Host, owner).expect("source");
+        src.write(2, &halves(lanes)).expect("source written");
+        let dst =
+            Buffer::with(&ctx, u64::from(lanes) * 4, Memory::Host, owner).expect("destination");
+        let widen = Widen::new(&ctx).expect("widen");
+        let frame = ctx.frame().expect("frame");
+        widen
+            .encode(&frame, &src, 2, &dst, 0, lanes)
+            .expect("encoded");
+        frame.commit().expect("ran");
+        let mut out = vec![0u8; lanes as usize * 4];
+        dst.read(0, &mut out).expect("read back");
+        assert_eq!(first_unlike(&out), None);
+    }
+
+    /// A dispatch past what the device takes an axis is refused by its
+    /// kernel, the axis and the count, and never recorded.
+    #[test]
+    fn a_dispatch_past_an_axis_is_refused_by_name() {
+        let boot = crate::api::DeviceBoot {
+            max_groups: Some(65_535),
+            ..Default::default()
+        };
+        let bound = Context::bind(&boot, engine::Allowance::WHOLE);
+        let Ok(ctx) = bound else {
+            eprintln!("not asked: {:?}", bound.err());
+            return;
+        };
+        let frame = ctx.frame().expect("frame");
+        // SAFETY: nothing is recorded, the count is refused before.
+        let refused = unsafe { ctx.core().dispatch(frame.cmd(), "k", [1, 65_536, 1], None) }
+            .expect_err("a count past the axis");
+        assert!(
+            matches!(&refused, Fault::Workgroups { kernel, axis: 'y', count: 65_536, .. } if kernel == "k"),
+            "{refused}"
+        );
     }
 }

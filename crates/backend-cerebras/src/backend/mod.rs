@@ -183,6 +183,11 @@ impl Engine for CerebrasEngine {
         &[]
     }
 
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        self.model.as_ref()?;
+        Some(poem_compiler::kernels::loaded_consensus_digest("cerebras"))
+    }
+
     /// Cerebras times nothing at load: none.
     fn measured_at_load(&self) -> Vec<String> {
         Vec::new()
@@ -247,6 +252,7 @@ impl Engine for CerebrasEngine {
             ));
         }
         engine::load::refuse_f16_compute("cerebras", &request.trace)?;
+        request.residency.adapters.refuse("cerebras")?;
         crate::chip::calibrate().map_err(Error::Load)?;
         let LoadRequest {
             trace,

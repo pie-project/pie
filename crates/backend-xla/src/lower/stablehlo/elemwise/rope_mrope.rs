@@ -128,8 +128,8 @@ pub fn sections(
     Ok([v[0], v[1]])
 }
 
-/// Pairs `(i, i + d/2)` for `i < min(r/2, Σs)`, the sections taking pairs
-/// in order `t, h, w`, each at `theta^(-2·within/Σs)`.
+/// Pairs `(i, i + r/2)` for `i < min(r/2, Σs)`, the sections taking pairs
+/// in order `t, h, w`, each at its own ladder, `theta^(-within/s)`.
 pub fn blocked(
     f: &mut Func,
     q: Operand,
@@ -142,8 +142,7 @@ pub fn blocked(
 ) -> Result<[Option<Val>; 2], Error> {
     validate(q, k, positions, sections, rotary_dim, head_dim)?;
     let pairs = blocked_pairs(sections, rotary_dim)? as usize;
-    let total: u32 = sections.iter().sum();
-    let half = (head_dim / 2) as usize;
+    let half = (rotary_dim / 2) as usize;
     let (s0, s1) = (sections[0] as usize, sections[1] as usize);
     let mut t = Turn::new(head_dim as usize, AXES as usize);
     for i in 0..pairs {
@@ -154,7 +153,12 @@ pub fn blocked(
         } else {
             (2, i - s0 - s1)
         };
-        t.pair(i, i + half, axis, inv_freq(theta, within, total));
+        t.pair(
+            i,
+            i + half,
+            axis,
+            inv_freq(theta, within, 2 * sections[axis]),
+        );
     }
     let v = rotate_all(f, OP, &[q, k], positions, AXES, &t)?;
     Ok([v[0], v[1]])

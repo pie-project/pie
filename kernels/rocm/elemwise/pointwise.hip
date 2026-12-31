@@ -7,17 +7,9 @@
 // next index then stays under 2^32), 64-bit past it.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::elemwise {
-
-// Where flat element `i` of a `width`-wide launch lands on the plane, or -1
-// when its row is past the window. No division: the window compares and
-// shifts in whole rows of elements.
-__device__ __forceinline__ long long flat_at(const u32* __restrict__ win, long long i, int width) {
-    if (win == nullptr) return i;
-    if (i >= static_cast<long long>(win[0]) * width) return -1;
-    return i + static_cast<long long>(win[1]) * width;
-}
 
 constexpr int kBinAdd = 0;
 constexpr int kBinMul = 1;
@@ -26,21 +18,30 @@ constexpr int kBinMod = 3;
 
 // o = x + y, x · y, x / y or x mod y (floored), the planes the same shape.
 template <class T, int OP, class I>
-__global__ void binary(const T* __restrict__ x, const T* __restrict__ y, T* __restrict__ o, I n,
-                       i32 width, const u32* __restrict__ win) {
+__device__ __forceinline__ void binary_rows(Live live, const T* __restrict__ x,
+                                            const T* __restrict__ y, T* __restrict__ o, I n,
+                                            i32 width)
+{
     sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width);
-        if (at < 0) return false;
-        const float a = to_f32(x[at]);
-        const float b = to_f32(y[at]);
+        if (live.past<long long>(i, width)) return false;
+        const float a = to_f32(x[i]);
+        const float b = to_f32(y[i]);
         float r;
         if (OP == kBinAdd) r = a + b;
         else if (OP == kBinMul) r = a * b;
         else if (OP == kBinDiv) r = a / b;
         else r = a - b * floorf(a / b);
-        o[at] = from_f32<T>(r);
+        o[i] = from_f32<T>(r);
         return true;
     });
+}
+
+template <class T, int OP, class I>
+__global__ void binary(const T* __restrict__ x, const T* __restrict__ y, T* __restrict__ o, I n,
+                       i32 width, FireWindow win)
+{
+    windowed<&binary_rows<T, OP, I>>(win, by_rows(x, width), by_rows(y, width), by_rows(o, width),
+                                     n, width);
 }
 
 constexpr int kActSilu = 0;
@@ -49,13 +50,13 @@ constexpr int kActSqrt = 2;
 constexpr int kActGelu = 3;
 
 template <class T, int ACT, class I>
-__global__ void activation(const T* __restrict__ x, T* __restrict__ o, I n, i32 width,
-                           const u32* __restrict__ win) {
+__device__ __forceinline__ void activation_rows(Live live, const T* __restrict__ x,
+                                                T* __restrict__ o, I n, i32 width)
+{
     sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width);
-        if (at < 0) return false;
-        const float v = to_f32(x[at]);
-        o[at] = from_f32<T>(ACT == kActSilu   ? v / (1.f + __expf(-v))
+        if (live.past<long long>(i, width)) return false;
+        const float v = to_f32(x[i]);
+        o[i] = from_f32<T>(ACT == kActSilu   ? v / (1.f + __expf(-v))
                             : ACT == kActTanh ? tanhf(v)
                             : ACT == kActSqrt ? sqrtf(v)
                                               : 0.5f * v * (1.f + erff(v * 0.7071067811865475f)));
@@ -63,30 +64,50 @@ __global__ void activation(const T* __restrict__ x, T* __restrict__ o, I n, i32 
     });
 }
 
+template <class T, int ACT, class I>
+__global__ void activation(const T* __restrict__ x, T* __restrict__ o, I n, i32 width,
+                           FireWindow win)
+{
+    windowed<&activation_rows<T, ACT, I>>(win, by_rows(x, width), by_rows(o, width), n, width);
+}
+
 // o[at] = value, over `n` elements in `width`-wide rows.
 template <class T, class I>
-__global__ void fill(T* __restrict__ o, float value, I n, i32 width,
-                     const u32* __restrict__ win, u32 fan) {
+__device__ __forceinline__ void fill_rows(Live live, T* __restrict__ o, float value, I n, i32 width,
+                                          u32 fan)
+{
     const T v = from_f32<T>(value);
     sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width * static_cast<i32>(fan));
-        if (at < 0) return false;
-        o[at] = v;
+        if (live.past<long long>(i, width * static_cast<i32>(fan))) return false;
+        o[i] = v;
         return true;
     });
 }
 
+template <class T, class I>
+__global__ void fill(T* __restrict__ o, float value, I n, i32 width, FireWindow win, u32 fan)
+{
+    windowed<&fill_rows<T, I>>(win, by_rows(o, width * fan), value,
+                               n, width, fan);
+}
+
 // o[at] = column index `i % width` in `0..width`.
 template <class T, class I>
-__global__ void iota(T* __restrict__ o, I n, i32 width,
-                     const u32* __restrict__ win, u32 fan) {
+__device__ __forceinline__ void iota_rows(Live live, T* __restrict__ o, I n, i32 width, u32 fan)
+{
     sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width * static_cast<i32>(fan));
-        if (at < 0) return false;
+        if (live.past<long long>(i, width * static_cast<i32>(fan))) return false;
         const u32 c = static_cast<u32>(i % static_cast<I>(width));
-        o[at] = from_f32<T>(static_cast<float>(c));
+        o[i] = from_f32<T>(static_cast<float>(c));
         return true;
     });
+}
+
+template <class T, class I>
+__global__ void iota(T* __restrict__ o, I n, i32 width, FireWindow win, u32 fan)
+{
+    windowed<&iota_rows<T, I>>(win, by_rows(o, width * fan), n,
+                               width, fan);
 }
 
 // ---------------------------------------------------------------------------
@@ -119,21 +140,22 @@ __device__ __forceinline__ void floor_store_from_f32(void* ptr, u32 dt, long lon
     }
 }
 
-// Parameter `k`'s row for the launch's row `r` under `window`: the
-// window's (`plane`) for a plane laid at its base (`follows` bit `k`), row 0
-// for one row every row reads, else `r`. A recorded body lays a token-rowed
-// value at its plane's base; a one-row arm's plane is no broadcast.
-// The result's row for the launch's row `r` under `window`: the window's
-// when it is laid at its plane's base (`follows` bit 31), else `r` (a
-// scratch the launch lands from its first row).
-__device__ __forceinline__ long long floor_result_row(const Window& window, u32 follows, u32 r, u32 fan) {
-    return ((follows >> 31) & 1u) ? window.plane(r, static_cast<int>(fan)) : static_cast<long long>(r);
+// The bytes of an element stored `dt`.
+__device__ __forceinline__ u32 floor_bytes(u32 dt) { return dt == 5u ? 8u : dt == 1u || dt == 2u ? 2u : 4u; }
+
+// How far apart a plane's rows lie, in bytes, for the window to cut it by: a
+// plane laid at its base (`follows` bit `k`, the result's bit 31), whose rows
+// are the fire's, `fan` a token. 0 for one the launch reads or lands from its
+// first row, which stays.
+__device__ __forceinline__ u32 floor_stride(u32 follows, u32 k, u32 fan, u32 dt, u32 cols) {
+    return ((follows >> k) & 1u) != 0u ? fan * cols * floor_bytes(dt) : 0u;
 }
 
-__device__ __forceinline__ long long floor_param_row(
-    const Window& window, u32 follows, u32 k, u32 r, u32 fan, u32 is_weight, u32 rows
-) {
-    if ((follows >> k) & 1u) return window.plane(r, static_cast<int>(fan));
+// Parameter `k`'s row for the launch's row `r`: row 0 for one row every row
+// reads. A recorded body lays a token-rowed value at its plane's base; a
+// one-row arm's plane is no broadcast.
+__device__ __forceinline__ long long floor_param_row(u32 follows, u32 k, u32 r, u32 is_weight, u32 rows) {
+    if ((follows >> k) & 1u) return r;
     return (is_weight != 0u || rows == 1u) ? 0LL : static_cast<long long>(r);
 }
 
@@ -144,36 +166,22 @@ __device__ __forceinline__ u32 floor_bcast_col(u32 c, u32 out_cols, u32 is_weigh
     return c / (out_cols / in_cols);
 }
 
-__global__ void floor_binary_op(
-    const void* __restrict__ x,
-    const void* __restrict__ y,
-    void* __restrict__ z,
-    u32 x_dt,
-    u32 y_dt,
-    u32 z_dt,
-    u32 x_rows,
-    u32 x_cols,
-    u32 x_is_w,
-    u32 y_rows,
-    u32 y_cols,
-    u32 y_is_w,
-    u32 z_rows,
-    u32 z_cols,
-    u32 op_code,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__device__ __forceinline__ void floor_binary_op_rows(Live live, const void* __restrict__ x,
+                                                     const void* __restrict__ y,
+                                                     void* __restrict__ z, u32 x_dt, u32 y_dt,
+                                                     u32 z_dt, u32 x_rows, u32 x_cols, u32 x_is_w,
+                                                     u32 y_rows, u32 y_cols, u32 y_is_w, u32 z_rows,
+                                                     u32 z_cols, u32 op_code, u32 follows, u32 fan)
+{
     const long long total = static_cast<long long>(z_rows) * z_cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / z_cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 c = static_cast<u32>(tid % z_cols);
-        const long long pr = floor_result_row(window, follows, r, fan);
-        const long long xr = floor_param_row(window, follows, 0u, r, fan, x_is_w, x_rows);
+        const long long pr = static_cast<long long>(r);
+        const long long xr = floor_param_row(follows, 0u, r, x_is_w, x_rows);
         const u32 xc = floor_bcast_col(c, z_cols, x_is_w, x_cols);
-        const long long yr = floor_param_row(window, follows, 1u, r, fan, y_is_w, y_rows);
+        const long long yr = floor_param_row(follows, 1u, r, y_is_w, y_rows);
         const u32 yc = floor_bcast_col(c, z_cols, y_is_w, y_cols);
         const float a = floor_load_as_f32(x, x_dt, xr * x_cols + xc);
         const float b = floor_load_as_f32(y, y_dt, yr * y_cols + yc);
@@ -200,52 +208,59 @@ __global__ void floor_binary_op(
     });
 }
 
-__global__ void floor_cast_op(
-    const void* __restrict__ x,
-    void* __restrict__ y,
-    u32 x_dt,
-    u32 y_dt,
-    u32 rows,
-    u32 cols,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__global__ void floor_binary_op(const void* __restrict__ x, const void* __restrict__ y,
+                                void* __restrict__ z, u32 x_dt, u32 y_dt, u32 z_dt, u32 x_rows,
+                                u32 x_cols, u32 x_is_w, u32 y_rows, u32 y_cols, u32 y_is_w,
+                                u32 z_rows, u32 z_cols, u32 op_code, FireWindow win, u32 follows,
+                                u32 fan)
+{
+    windowed<&floor_binary_op_rows>(win,
+                                    by_rows(static_cast<const unsigned char*>(x), floor_stride(follows, 0, fan, x_dt, x_cols)),
+                                    by_rows(static_cast<const unsigned char*>(y), floor_stride(follows, 1, fan, y_dt, y_cols)),
+                                    by_rows(static_cast<unsigned char*>(z), floor_stride(follows, 31, fan, z_dt, z_cols)),
+                                    x_dt, y_dt, z_dt, x_rows, x_cols, x_is_w, y_rows, y_cols,
+                                    y_is_w, z_rows, z_cols, op_code, follows, fan);
+}
+
+__device__ __forceinline__ void floor_cast_op_rows(Live live, const void* __restrict__ x,
+                                                   void* __restrict__ y, u32 x_dt, u32 y_dt,
+                                                   u32 rows, u32 cols, u32 follows, u32 fan)
+{
     const long long total = static_cast<long long>(rows) * cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 c = static_cast<u32>(tid % cols);
-        const long long at = floor_result_row(window, follows, r, fan) * cols + c;
+        const long long at = static_cast<long long>(r) * cols + c;
         const float v = floor_load_as_f32(
-            x, x_dt, floor_param_row(window, follows, 0u, r, fan, 0u, 0u) * cols + c);
+            x, x_dt, floor_param_row(follows, 0u, r, 0u, 0u) * cols + c);
         floor_store_from_f32(y, y_dt, at, v);
         return true;
     });
 }
 
-__global__ void floor_unary_op(
-    const void* __restrict__ x,
-    void* __restrict__ y,
-    u32 x_dt,
-    u32 y_dt,
-    u32 rows,
-    u32 cols,
-    u32 op_code,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__global__ void floor_cast_op(const void* __restrict__ x, void* __restrict__ y, u32 x_dt, u32 y_dt,
+                              u32 rows, u32 cols, FireWindow win, u32 follows, u32 fan)
+{
+    windowed<&floor_cast_op_rows>(win,
+                                  by_rows(static_cast<const unsigned char*>(x), floor_stride(follows, 0, fan, x_dt, cols)),
+                                  by_rows(static_cast<unsigned char*>(y), floor_stride(follows, 31, fan, y_dt, cols)),
+                                  x_dt, y_dt, rows, cols, follows, fan);
+}
+
+__device__ __forceinline__ void floor_unary_op_rows(Live live, const void* __restrict__ x,
+                                                    void* __restrict__ y, u32 x_dt, u32 y_dt,
+                                                    u32 rows, u32 cols, u32 op_code, u32 follows,
+                                                    u32 fan)
+{
     const long long total = static_cast<long long>(rows) * cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 c = static_cast<u32>(tid % cols);
-        const long long at = floor_result_row(window, follows, r, fan) * cols + c;
+        const long long at = static_cast<long long>(r) * cols + c;
         const float a = floor_load_as_f32(
-            x, x_dt, floor_param_row(window, follows, 0u, r, fan, 0u, 0u) * cols + c);
+            x, x_dt, floor_param_row(follows, 0u, r, 0u, 0u) * cols + c);
         float out = a;
         switch (op_code) {
             case 0u: out = expf(a); break;
@@ -273,40 +288,34 @@ __global__ void floor_unary_op(
     });
 }
 
-__global__ void floor_select_op(
-    const void* __restrict__ cond,
-    const void* __restrict__ a,
-    const void* __restrict__ b,
-    void* __restrict__ y,
-    u32 c_dt,
-    u32 a_dt,
-    u32 b_dt,
-    u32 y_dt,
-    u32 c_rows,
-    u32 c_cols,
-    u32 c_is_w,
-    u32 a_rows,
-    u32 a_cols,
-    u32 a_is_w,
-    u32 b_rows,
-    u32 b_cols,
-    u32 b_is_w,
-    u32 y_rows,
-    u32 y_cols,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__global__ void floor_unary_op(const void* __restrict__ x, void* __restrict__ y, u32 x_dt, u32 y_dt,
+                               u32 rows, u32 cols, u32 op_code, FireWindow win, u32 follows,
+                               u32 fan)
+{
+    windowed<&floor_unary_op_rows>(win,
+                                   by_rows(static_cast<const unsigned char*>(x), floor_stride(follows, 0, fan, x_dt, cols)),
+                                   by_rows(static_cast<unsigned char*>(y), floor_stride(follows, 31, fan, y_dt, cols)),
+                                   x_dt, y_dt, rows, cols, op_code, follows, fan);
+}
+
+__device__ __forceinline__ void floor_select_op_rows(Live live, const void* __restrict__ cond,
+                                                     const void* __restrict__ a,
+                                                     const void* __restrict__ b,
+                                                     void* __restrict__ y, u32 c_dt, u32 a_dt,
+                                                     u32 b_dt, u32 y_dt, u32 c_rows, u32 c_cols,
+                                                     u32 c_is_w, u32 a_rows, u32 a_cols, u32 a_is_w,
+                                                     u32 b_rows, u32 b_cols, u32 b_is_w, u32 y_rows,
+                                                     u32 y_cols, u32 follows, u32 fan)
+{
     const long long total = static_cast<long long>(y_rows) * y_cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / y_cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 c = static_cast<u32>(tid % y_cols);
-        const long long pr = floor_result_row(window, follows, r, fan);
-        const long long cr = floor_param_row(window, follows, 0u, r, fan, c_is_w, c_rows);
-        const long long ar = floor_param_row(window, follows, 1u, r, fan, a_is_w, a_rows);
-        const long long br = floor_param_row(window, follows, 2u, r, fan, b_is_w, b_rows);
+        const long long pr = static_cast<long long>(r);
+        const long long cr = floor_param_row(follows, 0u, r, c_is_w, c_rows);
+        const long long ar = floor_param_row(follows, 1u, r, a_is_w, a_rows);
+        const long long br = floor_param_row(follows, 2u, r, b_is_w, b_rows);
         const float cv = floor_load_as_f32(cond, c_dt, cr * c_cols + floor_bcast_col(c, y_cols, c_is_w, c_cols));
         const float av = floor_load_as_f32(a, a_dt, ar * a_cols + floor_bcast_col(c, y_cols, a_is_w, a_cols));
         const float bv = floor_load_as_f32(b, b_dt, br * b_cols + floor_bcast_col(c, y_cols, b_is_w, b_cols));
@@ -315,64 +324,72 @@ __global__ void floor_select_op(
     });
 }
 
-__global__ void floor_peer_op(
-    const void* __restrict__ x,
-    const void* __restrict__ at,
-    void* __restrict__ y,
-    u32 x_dt,
-    u32 at_dt,
-    u32 y_dt,
-    u32 rows,
-    u32 x_cols,
-    u32 y_cols,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__global__ void floor_select_op(const void* __restrict__ cond, const void* __restrict__ a,
+                                const void* __restrict__ b, void* __restrict__ y, u32 c_dt,
+                                u32 a_dt, u32 b_dt, u32 y_dt, u32 c_rows, u32 c_cols, u32 c_is_w,
+                                u32 a_rows, u32 a_cols, u32 a_is_w, u32 b_rows, u32 b_cols,
+                                u32 b_is_w, u32 y_rows, u32 y_cols, FireWindow win, u32 follows,
+                                u32 fan)
+{
+    windowed<&floor_select_op_rows>(win,
+                                    by_rows(static_cast<const unsigned char*>(cond), floor_stride(follows, 0, fan, c_dt, c_cols)),
+                                    by_rows(static_cast<const unsigned char*>(a), floor_stride(follows, 1, fan, a_dt, a_cols)),
+                                    by_rows(static_cast<const unsigned char*>(b), floor_stride(follows, 2, fan, b_dt, b_cols)),
+                                    by_rows(static_cast<unsigned char*>(y), floor_stride(follows, 31, fan, y_dt, y_cols)),
+                                    c_dt, a_dt, b_dt, y_dt, c_rows, c_cols, c_is_w, a_rows, a_cols,
+                                    a_is_w, b_rows, b_cols, b_is_w, y_rows, y_cols, follows, fan);
+}
+
+__device__ __forceinline__ void floor_peer_op_rows(Live live, const void* __restrict__ x,
+                                                   const void* __restrict__ at,
+                                                   void* __restrict__ y, u32 x_dt, u32 at_dt,
+                                                   u32 y_dt, u32 rows, u32 x_cols, u32 y_cols,
+                                                   u32 follows, u32 fan)
+{
     const long long total = static_cast<long long>(rows) * y_cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / y_cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 c = static_cast<u32>(tid % y_cols);
-        const long long pr = floor_result_row(window, follows, r, fan);
+        const long long pr = static_cast<long long>(r);
         const long long dst_idx = pr * y_cols + c;
         u32 idx = static_cast<u32>(floor_load_as_f32(
-            at, at_dt, floor_param_row(window, follows, 1u, r, fan, 0u, 0u) * y_cols + c));
+            at, at_dt, floor_param_row(follows, 1u, r, 0u, 0u) * y_cols + c));
         if (idx >= x_cols) idx = 0u;
         const float v = floor_load_as_f32(
-            x, x_dt, floor_param_row(window, follows, 0u, r, fan, 0u, 0u) * x_cols + idx);
+            x, x_dt, floor_param_row(follows, 0u, r, 0u, 0u) * x_cols + idx);
         floor_store_from_f32(y, y_dt, dst_idx, v);
         return true;
     });
 }
 
+__global__ void floor_peer_op(const void* __restrict__ x, const void* __restrict__ at,
+                              void* __restrict__ y, u32 x_dt, u32 at_dt, u32 y_dt, u32 rows,
+                              u32 x_cols, u32 y_cols, FireWindow win, u32 follows, u32 fan)
+{
+    windowed<&floor_peer_op_rows>(win,
+                                  by_rows(static_cast<const unsigned char*>(x), floor_stride(follows, 0, fan, x_dt, x_cols)),
+                                  by_rows(static_cast<const unsigned char*>(at), floor_stride(follows, 1, fan, at_dt, y_cols)),
+                                  by_rows(static_cast<unsigned char*>(y), floor_stride(follows, 31, fan, y_dt, y_cols)),
+                                  x_dt, at_dt, y_dt, rows, x_cols, y_cols, follows, fan);
+}
+
 // axis_kind: 0 = Row ([R, W] -> [R, 1]), 1 = Head(param) ([R, W] -> [R, W/param]),
 //            2 = Stride(param) ([R, M*param] -> [R, param])
 // op_code:   0 = Sum, 1 = Max, 2 = Min
-__global__ void floor_reduce_op(
-    const void* __restrict__ x,
-    void* __restrict__ y,
-    u32 x_dt,
-    u32 y_dt,
-    u32 rows,
-    u32 x_cols,
-    u32 y_cols,
-    u32 axis_kind,
-    u32 axis_param,
-    u32 op_code,
-    const u32* __restrict__ win,
-    u32 follows,
-    u32 fan
-) {
+__device__ __forceinline__ void floor_reduce_op_rows(Live live, const void* __restrict__ x,
+                                                     void* __restrict__ y, u32 x_dt, u32 y_dt,
+                                                     u32 rows, u32 x_cols, u32 y_cols,
+                                                     u32 axis_kind, u32 axis_param, u32 op_code,
+                                                     u32 follows, u32 fan)
+{
     const long long total = static_cast<long long>(rows) * y_cols;
-    const Window window{win};
     sweep(static_cast<u64>(total), [&](u64 tid) {
         const u32 r = static_cast<u32>(tid / y_cols);
-        if (!window.live(r, static_cast<int>(fan))) return false;
+        if (live.past(r, fan)) return false;
         const u32 oc = static_cast<u32>(tid % y_cols);
-        const long long pr = floor_result_row(window, follows, r, fan);
-        const long long row_base = floor_param_row(window, follows, 0u, r, fan, 0u, 0u) * x_cols;
+        const long long pr = static_cast<long long>(r);
+        const long long row_base = floor_param_row(follows, 0u, r, 0u, 0u) * x_cols;
         const float inf = __int_as_float(0x7f800000);
         float acc = (op_code == 0u) ? 0.f : ((op_code == 1u) ? -inf : inf);
         if (axis_kind == 0u) {
@@ -402,6 +419,17 @@ __global__ void floor_reduce_op(
         floor_store_from_f32(y, y_dt, pr * y_cols + oc, acc);
         return true;
     });
+}
+
+__global__ void floor_reduce_op(const void* __restrict__ x, void* __restrict__ y, u32 x_dt,
+                                u32 y_dt, u32 rows, u32 x_cols, u32 y_cols, u32 axis_kind,
+                                u32 axis_param, u32 op_code, FireWindow win, u32 follows, u32 fan)
+{
+    windowed<&floor_reduce_op_rows>(win,
+                                    by_rows(static_cast<const unsigned char*>(x), floor_stride(follows, 0, fan, x_dt, x_cols)),
+                                    by_rows(static_cast<unsigned char*>(y), floor_stride(follows, 31, fan, y_dt, y_cols)),
+                                    x_dt, y_dt, rows, x_cols, y_cols, axis_kind, axis_param,
+                                    op_code, follows, fan);
 }
 
 }  // namespace pie::elemwise

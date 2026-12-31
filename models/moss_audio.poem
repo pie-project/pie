@@ -1,0 +1,142 @@
+# The MOSS-Audio family (`OpenMOSS-Team/MOSS-Audio-{4B,8B}-{Instruct,Thinking}`
+# and `MOSS-Music-8B-{Instruct,Thinking}`): `def model(size, ...)` is the
+# program its arguments name (`-a size=4b`), `moss_audio(c)` the model of
+# dimensions `c`, read onto by `importers/moss_audio.poem`. An audio encoder
+# (three strided convolutions over each four seconds of the log-mel, then
+# pre-norm layers over the same four) in front of a dense Qwen3, a chat model
+# that hears: it reads the encoder's rows, through a gated MLP, in place of
+# its audio tokens' embeddings, and those of three of the encoder's layers,
+# each through a gated MLP of its own, added after its first three. Three
+# readings: `audio.conv`, `audio.encode` and `text`.
+
+load("./lib/nn.poem", "layernorm", "swiglu")
+load("./lib/sizes.poem", "amended", "published", "sized")
+load("./lib/speech.poem", "HEARING", "audio_convolver", "spoken", "thinker", "tower_layer")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN3_SPECIALS", "QWEN3_TOKENIZER")
+
+# The 8B releases' names four tokens past Qwen 3's, which their prompts do not
+# write.
+TOKENIZER_8B = tokenizer.byte_bpe(
+    vocab = 151673,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = dict(QWEN3_SPECIALS, **{
+        "<|system|>": 151669,
+        "<|user|>": 151670,
+        "<|assistant|>": 151671,
+        "<|eot|>": 151672,
+    }),
+)
+
+def audio_encoder(c):
+    """Windows of time steps, one a frame of the clip, through the encoder:
+    its last rows, normed, and beside them those past each of `c.taps`."""
+    w = c.audio_width
+    s = struct(
+        layers = [tower_layer(c, k_bias = False) for _ in range(c.audio_layers)],
+        norm_out = layernorm(w, eps = c.audio_eps),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        y = arm.input("rows", "voxel", w, rows = most([c.audio_windows * c.audio_window, 1, 1]))
+        tapped = []
+        for l, layer in enumerate(s.layers):
+            y = layer(y, grid)
+            if l in c.taps:
+                tapped.append(y)
+        output("audio", ops.gather.concat_cols([s.norm_out(y)] + tapped), grid = grid)
+
+    return module(s, forward)
+
+def inlet(c):
+    """The encoder's rows, each layer's through its own MLP."""
+    s = struct(adapters = [swiglu(c.audio_width, c.adapter, out = c.hidden) for _ in range(1 + len(c.taps))])
+
+    def forward(s, x):
+        rows = ops.gather.split_cols(x, [c.audio_width] * len(s.adapters))
+        return [adapter(row) for adapter, row in zip(s.adapters, rows)]
+
+    return module(s, forward)
+
+def moss_audio(c):
+    """The MOSS-Audio model of dimensions `c`."""
+    c = amended(c, audio_out = c.audio_width * (1 + len(c.taps)))
+    s = struct(
+        audio = struct(
+            conv = audio_convolver(c, most(c.audio_conv_chunks * c.audio_mels * c.audio_chunk), stem_bias = True),
+            encoder = audio_encoder(c),
+        ) if c.hears else None,
+        text = thinker(c, inlet(c) if c.hears else None),
+        tokenizer = c.tokenizer,
+    )
+    heard = {"audio": dict(
+        HEARING,
+        mels = c.audio_mels,
+        chunk = c.audio_chunk,
+        chunks_a_pass = c.audio_conv_chunks,
+        window = c.audio_window,
+        # A clip stands between ids its processor writes, which its tokenizer
+        # names nothing by (or, of an 8B, another token), and a line ends
+        # after it.
+        span = [151669, 151654, [151670, "\n"]],
+        # The seconds said between a clip's rows, every second.
+        marks = {"every": 2, "rows_a_second": 12.5},
+    )}
+    # Its hearing a deployment may serve without.
+    parts = {"audio": ["audio", "text.inlet"]} if c.hears else {}
+    return program(s, spoken, parts = parts, meta = published(c, heard if c.hears else {}))
+
+# What every size shares: the encoder, and Qwen 3's.
+_SHARED = dict(
+    vocab = 151936,
+    layers = 36,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    tied = False,
+    theta = 1000000.0,
+    eps = 1e-6,
+    adapter = 8192,
+    audio_mels = 128,
+    # The chunks one convolution pass takes, each convolved alone.
+    audio_conv_chunks = 8,
+    # The windows one pass of the encoder takes, each heard alone.
+    audio_windows = 30,
+    audio_channels = 480,
+    audio_bands = 16,
+    audio_width = 1280,
+    audio_heads = 20,
+    audio_inter = 5120,
+    audio_layers = 32,
+    audio_eps = 1e-5,
+    taps = [8, 16, 24],
+)
+
+# Each size by the name `-a size=...` gives it, of its dimensions, and the
+# log-mel frames it hears together with the rows they make (`audio_chunk`,
+# `audio_window`): what its makers' own code cuts a clip in (`n_window` 200,
+# two of them), its `config.json` stating none: heard whole, a song's words
+# are lost. A request that names no sampling is drawn as that code's
+# `infer.py` draws.
+SIZES = {
+    # MOSS-Audio 4B (`OpenMOSS-Team/MOSS-Audio-4B-Instruct`).
+    "4b": struct(hidden = 2560, inter = 9728, tokenizer = QWEN3_TOKENIZER, model_type = "moss_audio", sampling = {"temperature": 1.0, "top_k": 50}, audio_chunk = 400, audio_window = 50, **_SHARED),
+    # MOSS-Audio 8B (`OpenMOSS-Team/MOSS-Audio-8B-Instruct`).
+    "8b": struct(hidden = 4096, inter = 12288, tokenizer = TOKENIZER_8B, model_type = "moss_audio", sampling = {"temperature": 1.0, "top_k": 50}, audio_chunk = 400, audio_window = 50, **_SHARED),
+    # MOSS-Music 8B (`OpenMOSS-Team/MOSS-Music-8B-Instruct`).
+    "music_8b": struct(hidden = 4096, inter = 12288, tokenizer = TOKENIZER_8B, model_type = "moss_music", sampling = {"temperature": 1.0, "top_p": 0.8, "top_k": 50}, audio_chunk = 400, audio_window = 50, **_SHARED),
+}
+
+def config(size = "4b", layers = None, audio = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MOSS-Audio", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, hears = audio, context = 40960, format = "qwen3")
+
+def model(size = "4b", layers = None, audio = True, kv_dtype = None, **overrides):
+    """MOSS-Audio of the size `size` names (`SIZES`); `layers` layers of its
+    Qwen3 deep where given (a miniature reading its checkpoint's first
+    layers); hearing clips unless `audio` is false; its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return moss_audio(config(size = size, layers = layers, audio = audio, kv_dtype = kv_dtype, **overrides))

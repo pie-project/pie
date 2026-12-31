@@ -104,6 +104,11 @@ impl KvResidencyTxn {
         self.shape
     }
 
+    /// How many pages move.
+    pub fn moved(&self) -> usize {
+        self.pages.len()
+    }
+
     pub fn copy_plans(&self) -> Vec<(MemoryDomain, Vec<u32>, Vec<u32>)> {
         let mut plans: Vec<(MemoryDomain, Vec<u32>, Vec<u32>)> = Vec::new();
         for page in &self.pages {
@@ -244,6 +249,12 @@ pub struct KvCensus {
 }
 
 pub struct KvStore {
+    /// Told as a fire that folds a set by a count placed when it settles is
+    /// done with it.
+    folds_settled: Arc<tokio::sync::Notify>,
+    /// The pages to keep of a set as it goes, for a state kept inside the
+    /// last of them before it sealed ([`Self::keep_checkpoint`]).
+    due: HashMap<WorkingSetId, u64>,
     table: KvPageTable,
     /// The list shape's slots, one a page.
     pool: ShapePool<PhysicalKvPageId>,
@@ -258,8 +269,8 @@ pub struct KvStore {
     shape: Option<::engine::chunk::ShapeId>,
     /// `None` while some are off the device.
     flat: HashMap<WorkingSetId, Option<Vec<PhysicalKvPageId>>>,
-    /// Logical KV pages held in VM-suspended state (`Unpin(Preserve)`) per working set.
-    vm_suspended: HashMap<WorkingSetId, Vec<PhysicalKvPageId>>,
+    /// How many pages are idle cache set aside ([`KvPageBacking::Aside`]).
+    aside: usize,
     /// The model's domain ([`state::identity::ModelIdentity::domain`]):
     /// what every set's own domain is derived under, and what snapshots are
     /// checked against.
@@ -291,6 +302,10 @@ pub struct KvStore {
     log_seq: u64,
     seq: u64,
     outstanding: BTreeSet<u64>,
+    /// The pages fires copy from, each with the epoch of the last such fire:
+    /// the set it copies for no longer names the page, so nothing else says
+    /// it is still to be read. None of a retired epoch.
+    copied: Vec<(PhysicalKvPageId, u64)>,
     moved: Arc<tokio::sync::Notify>,
     /// Told when pages may have joined the cache: a fire's pages settle, or
     /// a working set is released and keeps its sealed prefix.
@@ -498,7 +513,7 @@ impl KvStore {
             disk_pool: Pool::new(disk_capacity),
             shape: None,
             flat: HashMap::new(),
-            vm_suspended: HashMap::new(),
+            aside: 0,
             domain: hash::cache_domain(&seed),
             scopes: HashMap::new(),
             private_seed: seed,
@@ -513,9 +528,12 @@ impl KvStore {
             reader_signal: None,
             kept: 0,
             page_size: 0,
+            folds_settled: Arc::new(tokio::sync::Notify::new()),
+            due: HashMap::new(),
             log_seq: 0,
             seq: 0,
             outstanding: BTreeSet::new(),
+            copied: Vec::new(),
             moved: Arc::new(tokio::sync::Notify::new()),
             cached: Arc::new(tokio::sync::Notify::new()),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -754,13 +772,15 @@ impl KvStore {
     }
 
     /// A page whose every slot is hashed seals, its hash naming it and all its
-    /// prefix.
+    /// prefix. It is found by the last row of each media run that ends inside
+    /// it too, `ends` the rows they end before.
     pub fn seal_rows(
         &mut self,
         ws: WorkingSetId,
         start: u64,
         slots: &[Hash256],
         page_size: u32,
+        ends: &[u64],
     ) -> Result<u32, KvStoreError> {
         let page = u64::from(page_size.max(1));
         if slots.is_empty() {
@@ -783,8 +803,19 @@ impl KvStore {
             sealed += u32::from(page_hash.is_some());
             pages.push((hashes, page_hash));
         }
+        let run_ends: Vec<(Hash256, Hash256)> = ends
+            .iter()
+            .filter(|&&end| !end.is_multiple_of(page))
+            .filter_map(|&end| {
+                let (hashes, key) = pages.get((end / page).checked_sub(first)? as usize)?;
+                Some((hashes[(end % page) as usize - 1]?, (*key)?))
+            })
+            .collect();
         let published = self.shares(ws);
         self.table.commit_hashes(ws, first, pages, published)?;
+        for (row, key) in run_ends {
+            self.table.index_run_end(row, key);
+        }
         if sealed > 0 {
             // Passes waiting on these pages look again.
             self.note_cached();
@@ -803,10 +834,11 @@ impl KvStore {
         start: u64,
         slots: &[Hash256],
         page_size: u32,
+        ends: &[u64],
     ) -> Result<u32, KvStoreError> {
         let frozen = self.table.folded(ws)?.saturating_sub(start);
         let slots = &slots[..slots.len().min(frozen as usize)];
-        let sealed = self.seal_rows(ws, start, slots, page_size)?;
+        let sealed = self.seal_rows(ws, start, slots, page_size, ends)?;
         let end = start + slots.len() as u64;
         self.table
             .reach_prompt(ws, end / u64::from(page_size.max(1)))?;
@@ -888,11 +920,34 @@ impl KvStore {
     }
 
     pub fn cached_run(&self, keys: &[Hash256]) -> Vec<TriePageLocation> {
-        self.table.sealed_run(keys, true)
+        self.table.sealed_run(keys, &|at| {
+            matches!(at, KvPageBacking::Resident(_)) && !self.put_out(at)
+        })
     }
 
     pub fn cached_run_any_tier(&self, keys: &[Hash256]) -> Vec<TriePageLocation> {
-        self.table.sealed_run(keys, false)
+        self.table.sealed_run(keys, &|at| !self.put_out(at))
+    }
+
+    /// Whether a page is put out ([`Self::vm_suspend`]): its id stands in the
+    /// table as if it were on the device, and has no room there until a
+    /// restore of a set that maps it. The page alone says so, whichever set
+    /// it left with, and nothing maps it anew meanwhile.
+    fn put_out(&self, at: &KvPageBacking) -> bool {
+        matches!(at, KvPageBacking::Resident(id) if self.pool.vm_is_suspended(*id))
+    }
+
+    /// The pages from token 0 (`keys`) to the one a media run ends inside,
+    /// the run's last row hashing to `row`; none where no path holds them.
+    pub fn cached_run_end(
+        &self,
+        keys: &[Hash256],
+        row: &Hash256,
+        resident: bool,
+    ) -> Vec<TriePageLocation> {
+        self.table.sealed_run_end(keys, row, &|at| {
+            (!resident || matches!(at, KvPageBacking::Resident(_))) && !self.put_out(at)
+        })
     }
 
     #[cfg(test)]
@@ -949,8 +1004,12 @@ impl KvStore {
 
     pub fn retire_idle(&mut self) {
         let retired = self.retired_through();
+        let (copied, landed) =
+            (std::mem::take(&mut self.copied).into_iter()).partition(|&(_, epoch)| epoch > retired);
+        self.copied = copied;
         self.table.epochs(self.seq, retired);
         self.pool.retire_through(retired);
+        self.state_copied_idle(landed);
     }
 
     /// The last epoch every fire through which has retired.
@@ -1248,13 +1307,16 @@ impl KvStore {
             .table
             .cache_only_pages(&self.roots(ids), &[])
             .into_iter()
-            .filter(|(at, _)| on_host.contains(at))
+            .filter(|&(at, id)| on_host.contains(&at) && self.copied_through(id) == 0)
             .take(most)
             .collect();
         self.set_pages_aside(pages)
     }
 
-    fn set_pages_aside(&mut self, pages: Vec<(TriePageLocation, PhysicalKvPageId)>) -> usize {
+    /// All but those a fire on its way copies: a page aside is given back at
+    /// once when let go, as one no fire reads.
+    fn set_pages_aside(&mut self, mut pages: Vec<(TriePageLocation, PhysicalKvPageId)>) -> usize {
+        pages.retain(|&(_, id)| self.copied_through(id) == 0);
         let replacements: Vec<_> = pages
             .iter()
             .map(|&(at, id)| (at, KvPageBacking::Resident(id), KvPageBacking::Aside(id)))
@@ -1266,6 +1328,7 @@ impl KvStore {
         self.idle_moved.set(true);
         let mode = ::engine::wire::UnpinMode::Movable;
         let freed = self.pool.vm_suspend(&ids, mode).len();
+        self.aside += ids.len();
         tracing::debug!(target: "pie::kv", pages = freed, "idle cache set aside");
         freed
     }
@@ -1288,6 +1351,7 @@ impl KvStore {
                 return Ok(None);
             }
             match self.table.backing_at(&at)? {
+                at if self.put_out(&at) => return Ok(None),
                 KvPageBacking::Resident(_) => {}
                 KvPageBacking::Aside(id) => aside.push((at, id)),
                 KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => return Ok(None),
@@ -1304,6 +1368,7 @@ impl KvStore {
         let room = granted.drain(..aside.len()).collect();
         let saved: Vec<PhysicalKvPageId> = aside.into_iter().map(|(_, id)| id).collect();
         self.pool.vm_resume(&saved, room);
+        self.aside -= saved.len();
         self.table.pin(last.node);
         Ok(Some(ReaderPin {
             nodes: vec![last.node],
@@ -2207,8 +2272,7 @@ impl KvStore {
             *flat = None;
         }
         let count = txn.pages.len();
-        self.pool
-            .release_reserved(txn.pages.into_iter().map(|(_, from, _)| from).collect());
+        self.give_back(txn.pages.into_iter().map(|(_, from, _)| from).collect());
         self.end_move(freed);
         Ok(count)
     }
@@ -2451,6 +2515,7 @@ impl KvStore {
                 return Ok(None);
             }
             match self.table.backing_at(&location)? {
+                at if self.put_out(&at) => return Ok(None),
                 KvPageBacking::Resident(_) => {}
                 swapped => below.push((location, swapped)),
             }
@@ -2649,7 +2714,7 @@ impl KvStore {
         let after = if prefix.is_empty() {
             None
         } else {
-            let run = self.table.sealed_run(prefix, false);
+            let run = self.table.sealed_run(prefix, &|_| true);
             if run.len() != prefix.len() {
                 self.release_backings(backings);
                 return false;
@@ -2753,6 +2818,7 @@ impl KvStore {
         backings: Vec<KvPageBacking>,
         tenant: &str,
         holder: ProcessId,
+        adapter: Option<Hash256>,
     ) -> Result<WorkingSetId, KvStoreError> {
         use crate::policy::share::{Asker, SessionId, ShareAs, ShareScope, TenantId, domain_now};
         let ask = ShareAs::Scope(
@@ -2760,6 +2826,7 @@ impl KvStore {
             Asker {
                 tenant: TenantId(tenant.into()),
                 session: SessionId::Process(holder),
+                adapter,
             },
         );
         let domain = domain_now(&self.domain, &ask);
@@ -2984,21 +3051,37 @@ impl KvStore {
         // whatever stays cached of it.
         let ancestors = if let Ok(Some(terminal)) = self.table.terminal(ws) {
             self.table.stamp_path(terminal, None, epoch);
-            self.table.ancestor_chain(terminal)
+            let mut nodes = self.table.ancestor_chain(terminal);
+            nodes.extend(self.table.lender(ws).filter(|node| !nodes.contains(node)));
+            nodes
         } else {
             Vec::new()
         };
-        let was_suspended = self.vm_suspended.remove(&ws).is_some();
-        // Only a set that shares leaves its prefix for others to find (skip if
-        // VM-suspended, since its pages hold no active device credits).
-        if !was_suspended && self.keeps && self.shares(ws) {
+        // What of it is put out leaves the cache with it: no restore names it
+        // any more, and a hit would map a page with no room.
+        let away: Vec<u32> = (self.away(&HashSet::from([ws])).unwrap_or_default())
+            .into_iter()
+            .map(|(_, id)| id.0)
+            .collect();
+        self.on_vm_evicted_pages(&away);
+        // Only a set that shares leaves its prefix for others to find.
+        if away.is_empty() && self.keeps && self.shares(ws) {
             // What its decodes folded seals as it goes, unless a prompt
             // sealed it already.
             if let Err(error) = self.seal_folded(ws, false) {
                 tracing::debug!(%error, "kv: sealing what a released set's decodes folded");
             }
             self.keep_sealed_prefix(ws);
+        } else if away.is_empty()
+            && self.shares(ws)
+            && let Some(&pages) = self.due.get(&ws)
+        {
+            if let Err(error) = self.seal_folded(ws, false) {
+                tracing::debug!(%error, "kv: sealing the page a kept state stands in");
+            }
+            self.keep_checkpoint(ws, pages, self.owner_of(ws));
         }
+        self.due.remove(&ws);
         let freed = self.table.release_working_set_backings(ws);
         tracing::debug!(target: "runtime::store::kv", ?ws, ?freed, "a set released");
         self.recycle_backings(freed, epoch);
@@ -3006,7 +3089,6 @@ impl KvStore {
         self.retire_idle();
         self.state_idle(&ancestors);
         self.flat.remove(&ws);
-        self.vm_suspended.remove(&ws);
         self.scopes.remove(&ws);
         self.idle_moved.set(true);
         self.note_cached();
@@ -3018,7 +3100,10 @@ impl KvStore {
         let Some(tracker) = self.pool.vm_tracker() else {
             return;
         };
-        let idle = self.table.unused_cache_device_page_ids_along(nodes);
+        let mut idle = self.table.unused_cache_device_page_ids_along(nodes);
+        // One a fire on its way copies is still to be read: dropped, that
+        // fire would find no page.
+        idle.retain(|&page| self.copied_through(PhysicalKvPageId(page)) == 0);
         if idle.is_empty() {
             return;
         }
@@ -3046,7 +3131,7 @@ impl KvStore {
 
     /// Holds `run`, cached pages on the device, for what maps it, with the
     /// pins the shard owes before a fire may read it. `None` where one is in
-    /// a move.
+    /// a move, or put out with a set.
     pub fn hold_run(
         &mut self,
         run: &[TriePageLocation],
@@ -3055,7 +3140,9 @@ impl KvStore {
         let mut ids = Vec::with_capacity(run.len());
         for &at in run {
             match self.table.backing_at(&at) {
-                Ok(KvPageBacking::Resident(id)) if !self.table.page_location_pinned(at) => {
+                Ok(on @ KvPageBacking::Resident(id))
+                    if !self.table.page_location_pinned(at) && !self.put_out(&on) =>
+                {
                     ids.push(id);
                 }
                 _ => return None,
@@ -3139,13 +3226,16 @@ impl KvStore {
             .map(crate::policy::schedule::plex_id)
     }
 
+    /// Keeps the first `pages` of `ws` beside a state kept in them: now, or
+    /// where the last is not sealed yet, as the set goes.
     pub fn keep_checkpoint(&mut self, ws: WorkingSetId, pages: u64, owner: Option<ProcessId>) {
-        if self
-            .table
-            .sealed_resident_prefix(ws)
-            .is_ok_and(|sealed| sealed >= pages)
-        {
-            self.keep(ws, pages, owner);
+        match self.table.sealed_resident_prefix(ws) {
+            Ok(sealed) if sealed >= pages => self.keep(ws, pages, owner),
+            Ok(_) => {
+                let due = self.due.entry(ws).or_default();
+                *due = pages.max(*due);
+            }
+            Err(_) => {}
         }
     }
 
@@ -3197,7 +3287,14 @@ impl KvStore {
     /// That fire settled, `placed` when its count was: a fold never told
     /// leaves the folded length a lower bound.
     pub fn fold_settled(&mut self, ws: WorkingSetId, placed: bool) -> Result<(), KvStoreError> {
-        Ok(self.table.fold_settled(ws, placed)?)
+        self.table.fold_settled(ws, placed)?;
+        self.folds_settled.notify_waiters();
+        Ok(())
+    }
+
+    /// Fires as a set's fold settles: armed before the mark is read.
+    pub fn folds_settled(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.folds_settled)
     }
 
     pub fn unsettled(&self, ws: WorkingSetId) -> Result<u32, KvStoreError> {
@@ -3244,7 +3341,8 @@ impl KvStore {
         };
         let (from, to) = (start as usize, (full * page) as usize);
         let slots = logged.chain(&self.domain_of(ws), prev, 0, from, to);
-        self.seal_rows(ws, start, &slots, self.page_size)?;
+        let ends: Vec<u64> = logged.run_ends().filter(|&end| end > start).collect();
+        self.seal_rows(ws, start, &slots, self.page_size, &ends)?;
         if prompt {
             self.table.reach_prompt(ws, full)?;
         }
@@ -3316,7 +3414,11 @@ impl KvStore {
                     .is_some_and(|key| Some(key) == self.table.page_key_at(at))
             })
             .count();
-        let path = &path[..self.table.resident_run(&path[..keyed])];
+        let here = self.table.resident_run(&path[..keyed]);
+        let here = (path[..here].iter())
+            .take_while(|at| (self.table.backing_at(at)).is_ok_and(|at| !self.put_out(&at)))
+            .count();
+        let path = &path[..here];
         // Why the found pages within the limit were not all mapped, for the
         // pass's log line.
         let short = |why: &'static str| {
@@ -3374,6 +3476,23 @@ impl KvStore {
         }
         changed.into_iter().for_each(|of| self.note_order(of));
         Ok(pages)
+    }
+
+    /// Maps `run` into `ws`, a set that maps nothing, which then ends at row
+    /// `rows` inside the run's last page. All of it is mapped, or nothing.
+    pub fn attach_run_end(
+        &mut self,
+        ws: WorkingSetId,
+        run: &[TriePageLocation],
+        rows: u64,
+    ) -> Result<bool, KvStoreError> {
+        let pages = run.len() as u64;
+        let all = |mapped: u64| if mapped == pages { pages } else { 0 };
+        let mapped = self.attach_run(ws, run, pages, all)? == pages;
+        if mapped {
+            self.table.end_inside(ws, rows, self.page_size)?;
+        }
+        Ok(mapped)
     }
 
     fn list(&mut self, id: u64, terminal: NodeId) {
@@ -3481,22 +3600,65 @@ impl KvStore {
             })
             .collect();
         self.check_given_back(&resident, "backings let go");
-        let (mut resident, mut aside) = (Vec::new(), Vec::new());
+        let (mut resident, mut off) = (Vec::new(), Vec::new());
         let mut swapped = Vec::new();
         for backing in backings {
             match backing {
+                KvPageBacking::Resident(id) if self.put_out(&backing) => off.push(id),
                 KvPageBacking::Resident(id) => resident.push(id),
-                KvPageBacking::Aside(id) => aside.push(id),
+                KvPageBacking::Aside(id) => {
+                    self.aside -= 1;
+                    off.push(id);
+                }
                 swapped_backing => swapped.push(swapped_backing),
             }
         }
         if let Some(reclaiming) = &mut self.reclaiming {
             reclaiming.extend(&resident);
         }
+        // (one a fire on its way copies waits for that fire too)
+        let (copied, resident): (Vec<_>, Vec<_>) = resident
+            .into_iter()
+            .partition(|id| self.copied_through(*id) > epoch);
+        for id in copied {
+            self.pool
+                .recycle_after_epoch(vec![id], self.copied_through(id));
+        }
         self.pool.recycle_after_epoch(resident, epoch);
-        // Read by no fire since it was set aside.
-        self.pool.release_reserved(aside);
+        // Read by no fire since it left the device, unless one copies it.
+        self.give_back(off);
         self.release_swapped(swapped);
+    }
+
+    /// Gives back device pages whose sets' fires have all settled: now, or
+    /// once a fire of another set on its way has copied them.
+    fn give_back(&mut self, pages: Vec<PhysicalKvPageId>) {
+        let (copied, pages): (Vec<_>, Vec<_>) =
+            (pages.into_iter()).partition(|&id| self.copied_through(id) > 0);
+        for id in copied {
+            let epoch = self.copied_through(id);
+            self.pool.recycle_after_epoch(vec![id], epoch);
+        }
+        self.pool.release_reserved(pages);
+    }
+
+    /// Tells the shard of pages whose last copy is made, those only the cache
+    /// holds: [`Self::state_idle`] left them out while a fire was to read them.
+    fn state_copied_idle(&self, landed: Vec<(PhysicalKvPageId, u64)>) {
+        let entries = (landed.iter())
+            .filter_map(|(page, _)| self.cache_page_keys.get(&page.0))
+            .flatten();
+        let nodes: Vec<NodeId> = entries
+            .filter_map(|id| self.cache.get(id))
+            .flat_map(|entry| self.table.ancestor_chain(entry.path.terminal))
+            .collect();
+        self.state_idle(&nodes);
+    }
+
+    /// The epoch of the last fire that copies page `id`, 0 where none does.
+    fn copied_through(&self, id: PhysicalKvPageId) -> u64 {
+        let copied = self.copied.iter().filter(|&&(page, _)| page == id);
+        copied.map(|&(_, epoch)| epoch).max().unwrap_or(0)
     }
 
     fn release_swapped(&mut self, backings: impl IntoIterator<Item = KvPageBacking>) {
@@ -3648,6 +3810,8 @@ impl KvStore {
         let ws = prepared.ws;
         let seq = prepared.seq;
         let mut freed = Vec::new();
+        self.copied
+            .extend(prepared.copy_plan().map(|(src, _)| (src, seq)));
 
         for (target, commit) in prepared.targets.iter().zip(commits) {
             if let PreparedTarget::InPlace { index, .. } = *target {
@@ -3895,6 +4059,11 @@ impl KvStore {
     }
 
     fn refresh_flat(&mut self, ws: WorkingSetId) {
+        // (let go while it was moved)
+        if self.table.mapped_len(ws).is_err() {
+            self.flat.remove(&ws);
+            return;
+        }
         let flat = self.table.flatten(ws).ok();
         tracing::debug!(
             target: "runtime::store::kv",
@@ -3965,6 +4134,11 @@ impl KvStore {
 
     pub fn release_device_reservation(&mut self, pages: Vec<PhysicalKvPageId>) {
         self.pool.release_reserved(pages);
+    }
+
+    /// [`crate::store::chunks::ShapePool::pack`] of the kv pages out.
+    pub fn pack_room(&mut self) -> u32 {
+        self.pool.pack()
     }
 
     /// Reserved device pages no fire has touched, given back and taken
@@ -4327,7 +4501,7 @@ impl KvStore {
         // by as many more (Qwen3-8B c256: 841 suspends where main moves 338).
         let given: Vec<PhysicalKvPageId> = txn.pages.iter().map(|page| page.gpu_id).collect();
         self.check_given_back(&given, "a suspend's commit");
-        self.pool.release_reserved(given);
+        self.give_back(given);
         self.end_move(freed);
         Ok(count)
     }
@@ -4342,90 +4516,90 @@ impl KvStore {
         &self,
         working_sets: &HashSet<WorkingSetId>,
     ) -> Result<usize, KvStoreError> {
-        let vm_count: usize = working_sets
-            .iter()
-            .filter_map(|ws| self.vm_suspended.get(ws))
-            .map(Vec::len)
-            .sum();
-        Ok(self.table.swapped_pages(working_sets)?.len() + vm_count)
+        let any_out = self.vm_suspended_total() > 0;
+        Ok(self.table.count_pages(working_sets, |at| {
+            !matches!(at, KvPageBacking::Resident(_)) || any_out && self.put_out(at)
+        })?)
     }
 
     /// The kv pages of suspended sets a shard keeps on its own tiers. Idle
     /// cache set aside is none of them: it yields its place there to them.
     #[must_use]
     pub fn vm_suspended_total(&self) -> usize {
-        self.vm_suspended.values().map(Vec::len).sum()
+        (self.pool.vm_suspended_count()).saturating_sub(self.aside)
+    }
+
+    /// The pages `working_sets` map that are put out, whichever set they left
+    /// with, each once.
+    fn away(
+        &self,
+        working_sets: &HashSet<WorkingSetId>,
+    ) -> Result<Vec<(TriePageLocation, PhysicalKvPageId)>, KvStoreError> {
+        if self.vm_suspended_total() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut pages = self.table.resident_pages(working_sets)?;
+        pages.retain(|&(_, id)| self.pool.vm_is_suspended(id));
+        Ok(pages)
     }
 
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
     /// device credits back to the planner while retaining logical page IDs in `VmPool`.
+    /// What a running set reads too, or a restore under way brings, stays, and
+    /// a page a fire on its way copies: only that fire's hold says it is read.
     pub fn vm_suspend(&mut self, working_sets: &HashSet<WorkingSetId>) -> usize {
-        let mut by_ws: HashMap<WorkingSetId, Vec<PhysicalKvPageId>> = HashMap::new();
-        let mut all_pages = Vec::new();
-        let mut seen = HashSet::new();
-        for &ws in working_sets {
-            let single: HashSet<WorkingSetId> = std::iter::once(ws).collect();
-            let movable = self
-                .table
-                .movable_resident_pages(&single)
-                .unwrap_or_default();
-            let mut ws_pages = Vec::new();
-            for (_, pid) in movable {
-                if seen.insert(pid) {
-                    ws_pages.push(pid);
-                    all_pages.push(pid);
-                }
-            }
-            if !ws_pages.is_empty() {
-                by_ws.insert(ws, ws_pages);
-            }
-        }
-        // Also capture pages shared solely among `working_sets` (not with outside readers).
-        if working_sets.len() > 1
-            && let Ok(group_movable) = self.table.movable_resident_pages(working_sets)
-            && let Some(&first_ws) = working_sets.iter().next()
-        {
-            let entry = by_ws.entry(first_ws).or_default();
-            for (_, pid) in group_movable {
-                if seen.insert(pid) {
-                    entry.push(pid);
-                    all_pages.push(pid);
-                }
-            }
-        }
+        let movable = self.table.movable_resident_pages(working_sets);
+        let pages: Vec<_> = (movable.unwrap_or_default().into_iter())
+            .map(|(_, id)| id)
+            .filter(|&id| self.copied_through(id) == 0)
+            .collect();
         let mode = ::engine::wire::UnpinMode::Preserve;
-        let unpinned = self.pool.vm_suspend(&all_pages, mode);
-        for (ws, pages) in by_ws {
-            self.vm_suspended.entry(ws).or_default().extend(pages);
-        }
+        let unpinned = self.pool.vm_suspend(&pages, mode);
         self.table.set_suspended(working_sets, true);
         unpinned.len()
     }
 
-    /// Transfers granted device credits onto previously VM-suspended logical pages
-    /// and returns `(resumed_pages, pin_mutations)` to apply via `scheduler::pin_vm`.
+    /// Takes back a suspend that gave nothing: `working_sets` run on, and
+    /// what they read is no neighbour's to put out. Not so (`false`) where one
+    /// put a page of theirs out meanwhile: they are suspended then.
+    pub fn vm_unsuspend(&mut self, working_sets: &HashSet<WorkingSetId>) -> bool {
+        if (self.away(working_sets)).is_ok_and(|away| !away.is_empty()) {
+            return false;
+        }
+        self.table.set_suspended(working_sets, false);
+        true
+    }
+
+    /// Gives granted device credits to every page those of `working_sets`
+    /// still live map that is put out, and answers the pins to apply via
+    /// `scheduler::pin_vm`. Until [`Self::vm_commit_restore`] or
+    /// [`Self::vm_abort_restore`] what they map stays where it is, and what
+    /// comes back is in this move alone: another restore that wants it waits
+    /// ([`KvStoreError::MoveInFlight`]).
     pub fn vm_prepare_restore(
         &mut self,
         working_sets: &HashSet<WorkingSetId>,
         granted: &mut Vec<PhysicalKvPageId>,
-    ) -> Result<(Vec<PhysicalKvPageId>, Vec<::engine::wire::ShardMutation>), KvStoreError> {
-        let mut saved = Vec::new();
-        for &ws in working_sets {
-            if let Some(pages) = self.vm_suspended.get(&ws) {
-                saved.extend_from_slice(pages);
-            }
+    ) -> Result<(KvResidencyTxn, Vec<::engine::wire::ShardMutation>), KvStoreError> {
+        let working_sets: HashSet<WorkingSetId> = (working_sets.iter().copied())
+            .filter(|&ws| self.table.page_len(ws).is_ok())
+            .collect();
+        if self.table.in_move(&working_sets)? {
+            return Err(KvStoreError::MoveInFlight);
         }
-        if granted.len() < saved.len() {
+        let away = self.away(&working_sets)?;
+        if granted.len() < away.len() {
             return Err(KvStoreError::GrantMismatch {
-                required: saved.len(),
+                required: away.len(),
                 granted: granted.len(),
             });
         }
-        if saved.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let dummy: Vec<PhysicalKvPageId> = granted.drain(..saved.len()).collect();
-        let lids = self.pool.vm_resume(&saved, dummy);
+        let pinned = self.table.pin_working_sets(&working_sets)?;
+        self.table
+            .pin_swap_locations(away.iter().map(|&(at, _)| at));
+        let saved: Vec<PhysicalKvPageId> = away.iter().map(|&(_, id)| id).collect();
+        let room = granted.drain(..saved.len()).collect();
+        let lids = self.pool.vm_resume(&saved, room);
         let ops = if lids.is_empty() {
             Vec::new()
         } else {
@@ -4434,23 +4608,58 @@ impl KvStore {
                 pages: lids,
             }]
         };
-        Ok((saved, ops))
+        let pages = (away.into_iter())
+            .map(|(location, gpu_id)| SwapPage {
+                location,
+                gpu_id,
+                swapped: KvPageBacking::Resident(gpu_id),
+            })
+            .collect();
+        let txn = KvResidencyTxn {
+            working_sets,
+            pages,
+            pinned,
+            shape: self.shape,
+        };
+        Ok((txn, ops))
     }
 
-    pub fn vm_commit_restore(&mut self, working_sets: &HashSet<WorkingSetId>) {
-        for &ws in working_sets {
-            self.vm_suspended.remove(&ws);
-        }
-        self.table.set_suspended(working_sets, false);
-        for &ws in working_sets {
+    pub fn vm_commit_restore(&mut self, txn: KvResidencyTxn) {
+        self.table.set_suspended(&txn.working_sets, false);
+        self.end_vm_restore(&txn);
+        for &ws in &txn.working_sets {
             self.refresh_flat(ws);
         }
-        self.moved.notify_waiters();
     }
 
-    pub fn vm_abort_restore(&mut self, resumed_pages: &[PhysicalKvPageId]) {
-        self.pool.vm_abort_resume(resumed_pages);
-        self.moved.notify_waiters();
+    /// Takes back what [`Self::vm_prepare_restore`] gave: the pages it
+    /// brought have come up with no other restore, and nothing fired on them.
+    pub fn vm_abort_restore(&mut self, txn: KvResidencyTxn) {
+        let given: Vec<PhysicalKvPageId> = txn.pages.iter().map(|page| page.gpu_id).collect();
+        self.pool.vm_abort_resume(&given);
+        if self.any_let_go(&txn) {
+            // As a set let go while put out leaves nothing in the cache.
+            let given: Vec<u32> = given.iter().map(|id| id.0).collect();
+            self.on_vm_evicted_pages(&given);
+        }
+        self.end_vm_restore(&txn);
+    }
+
+    /// What a set let go under the move held goes now.
+    fn end_vm_restore(&mut self, txn: &KvResidencyTxn) {
+        let nodes: Vec<NodeId> = match self.any_let_go(txn) {
+            true => (txn.pinned.iter())
+                .flat_map(|&node| self.table.ancestor_chain(node))
+                .collect(),
+            false => Vec::new(),
+        };
+        let freed = self.unpin_move(txn);
+        self.end_move(freed);
+        self.state_idle(&nodes);
+    }
+
+    fn any_let_go(&self, txn: &KvResidencyTxn) -> bool {
+        (txn.working_sets.iter()).any(|&ws| self.table.page_len(ws).is_err())
     }
 
     pub fn held_page_count(

@@ -78,7 +78,7 @@ __global__ __launch_bounds__(256) void resize_bilinear(
     const Lane ig = lane_at(grid, l);
     // (frames alike on both grids, as the trace holds them: a bound, no more)
     if (ig.h <= 0 || ig.w <= 0 || og.t > ig.t) {
-        y[e] = T{static_cast<unsigned short>(0)};
+        y[e] = Elem<T>::from_f32(0.f);
         return;
     }
     const Voxel o = unravel(og, row - og.off);
@@ -315,7 +315,7 @@ __global__ __launch_bounds__(256) void windows(
                 const int src = ravel(g, t, h, w) - x_base;
                 y[e] = x[static_cast<long long>(src) * c + col];
             } else {
-                y[e] = T{static_cast<unsigned short>(0)};
+                y[e] = Elem<T>::from_f32(0.f);
             }
             return;
         }
@@ -384,7 +384,7 @@ __global__ __launch_bounds__(256) void unwindows(
     const long long window = (static_cast<long long>(v.t) * s.nh + v.h / s.wh) * s.nw + v.w / s.ww;
     const long long src = base + window * s.wh * s.ww + (v.h % s.wh) * s.ww + v.w % s.ww;
     // (a clip padded past the rows `x` was carved at reads nothing)
-    y[e] = src < x_rows ? x[src * c + col] : T{static_cast<unsigned short>(0)};
+    y[e] = src < x_rows ? x[src * c + col] : Elem<T>::from_f32(0.f);
 }
 
 }

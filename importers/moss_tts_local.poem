@@ -1,0 +1,166 @@
+# How a release of the MOSS speech models that draw a frame's codes one after
+# another is read onto the program `models/moss_tts_local.poem` makes: the
+# release's weights (MOSS-TTS-Nano's a `pytorch_model.bin`), and the files of
+# the audio tokenizer it speaks through.
+
+load("./lib/codec.poem", "read_experts", "read_expr", "read_from", "read_tensor", "read_wb", "read_weight")
+load("./lib/moss_tts.poem", "read_carried_codec", "read_joined", "read_release")
+load("./lib/qwen3.poem", "read_qwen3_stack")
+load("./lib/rope.poem", "turned", "turns_at")
+
+def read_gpt2(b, stack, prefix, heads):
+    """A GPT-2 stack, its q, k and v one projection, its heads turning
+    adjacent pairs of channels where the program turns halves."""
+    read_wb(b, stack.norm, prefix + "ln_f")
+    for l, layer in enumerate(stack.layers):
+        n = lambda leaf: "{}h.{}.{}".format(prefix, l, leaf)
+        read_wb(b, layer.attn_norm, n("ln_1"))
+        read_wb(b, layer.mlp_norm, n("ln_2"))
+        wide = layer.q.w.shape[0]
+        order = turned(heads, wide // heads)
+        for i, proj in enumerate([layer.q, layer.k, layer.v]):
+            for w, leaf in [(proj.w, "weight"), (proj.bias, "bias")]:
+                name = n("attn.c_attn." + leaf)
+                leg = lambda: src(name).slice(0, i * wide, wide)
+                read_expr(b, w, name, lambda: leg() if i == 2 else src(name).gather(0, [i * wide + r for r in order]))
+        read_wb(b, layer.o, n("attn.c_proj"))
+        read_wb(b, layer.fc1, n("mlp.fc_in"))
+        read_wb(b, layer.fc2, n("mlp.fc_out"))
+
+def read_nano(b, s, c):
+    text = "transformer.wte.weight"
+    read_weight(b, s.embed, text)
+    read_gpt2(b, s.body, "transformer.", c.body.heads)
+    read_gpt2(b, s.local, "local_transformer.", c.local.heads)
+    books = ["audio_embeddings.{}.weight".format(i) for i in range(c.codec.books)]
+
+    # Each book's codes and its row of no code, the row of zeros, then that of
+    # the token beside a frame.
+    def rows():
+        none = fill(0.0, [1, c.body.hidden], stored(books[0]))
+        parts = [part for name in books for part in [src(name), none]]
+        return concat(0, parts + [none, src(text).slice(0, c.said, 1)])
+
+    read_expr(b, s.codes, books + [text], rows)
+    read_expr(b, s.gate, text, lambda: src(text).gather(0, [c.said, 7]))
+
+def read_realtime(b, s, c):
+    books = range(c.codec.books)
+    at = "local_transformer."
+    read_weight(b, s.embed, "embed_tokens.0.weight")
+    read_qwen3_stack(b, s.body, "language_model.")
+    read_qwen3_stack(b, s.local, at + "model.")
+    read_joined(b, s.codes, ["embed_tokens.{}.weight".format(1 + i) for i in books])
+    # The last book's code is read by no row after it.
+    read_joined(b, s.local_codes, [at + "model.embed_tokens.{}.weight".format(i) for i in books[:-1]])
+    read_joined(b, s.heads, [at + "local_lm_heads.{}.weight".format(i) for i in books])
+
+def read_v1(b, s, c):
+    k, a = c.codec, s.adapters
+    read_qwen3_stack(b, s.body, "model.language_model.")
+    read_qwen3_stack(b, s.local, "local_transformer.")
+    text = "model.embedding_list.0.weight"
+    read_weight(b, s.embed, text)
+    books = ["model.embedding_list.{}.weight".format(1 + i) for i in range(k.books)]
+
+    # The books' rows, that of zeros, and the row that opens a frame.
+    def rows():
+        return concat(0, [src(name) for name in books] + [fill(0.0, [1, c.body.hidden], stored(text)), src(text).slice(0, c.said, 1)])
+
+    for table in [s.codes, s.local_codes]:
+        read_expr(b, table, books + [text], rows)
+    for leg in ["gate", "up", "down"]:
+        read_weight(b, getattr(a, leg), "speech_embedding_to_local_mlp.{}_proj.weight".format(leg))
+        read_experts(b, getattr(a, "out_" + leg), ["local_to_speech_embedding_mlps.{}.{}_proj.weight".format(i, leg) for i in range(1 + k.books)])
+
+    # A head after its norm is the head under the norm's gain.
+    heads = ["lm_heads.{}.weight".format(i) for i in range(1 + k.books)]
+    gains = ["layer_norm_before_lm_heads.{}.weight".format(i) for i in range(1 + k.books)]
+
+    def gained(w, at, pick = None):
+        f32 = raw(dtype.f32)
+        want = encoding(w.dtype)
+        legs, rows = [], w.shape[0] // len(at)
+        for i in at:
+            step = lambda leaf, x, shape: b.push(tensor("{}.{}.{}".format(w.name, i, leaf), x, f32, shape = shape, internal = True))
+            wide = [1, w.shape[1]]
+            head = src(heads[i]) if pick == None else src(heads[i]).gather(0, pick)
+            step("head", head.cast(f32), [rows, w.shape[1]])
+            step("gain", src(gains[i]).transmute(wide, stored(gains[i])).cast(f32), wide)
+            step("by", out("{}.{}.head".format(w.name, i)).scale_by(out("{}.{}.gain".format(w.name, i))), [rows, w.shape[1]])
+            legs.append(out("{}.{}.by".format(w.name, i)))
+        whole = legs[0]
+        if len(legs) > 1:
+            b.push(tensor(w.name + ".whole", concat(0, legs), f32, shape = w.shape, internal = True))
+            whole = out(w.name + ".whole")
+        b.push(tensor(w.name, whole if want == f32 else whole.cast(want), want, shape = w.shape))
+
+    read_from(b, [(s.gate, [heads[0], gains[0]])], lambda: gained(s.gate, [0], [c.said, 151653]))
+    read_from(b, [(s.heads, heads[1:] + gains[1:])], lambda: gained(s.heads, range(1, 1 + k.books)))
+
+def read_v1p5(b, s, c):
+    read_weight(b, s.embed, "transformer.embed_tokens.weight")
+    read_qwen3_stack(b, s.body, "transformer.")
+    read_gpt2(b, s.local, "local_transformer.", c.local.heads)
+    read_joined(b, s.codes, ["audio_embeddings.{}.weight".format(i) for i in range(c.codec.books)], rows = 1)
+    read_tensor(b, s.gate, "local_text_lm_head.weight")
+
+# Each size's reads, the file its weights are in, the tensor that tells it, and
+# the numbers its `config.json` states of it.
+RELEASES = {
+    "nano": struct(
+        read = read_nano,
+        file = "pytorch_model.bin",
+        told = "transformer.wte.weight",
+        states = lambda c: {"gpt2_config.rope_base": c.body.theta, "gpt2_config.layer_norm_epsilon": c.body.eps},
+    ),
+    "realtime": struct(
+        read = read_realtime,
+        file = "model.safetensors",
+        told = "local_transformer.local_lm_heads.0.weight",
+        states = lambda c: {"language_config.rms_norm_eps": c.body.eps} | {"language_config." + key: want for key, want in turns_at(c.body.theta).items()},
+    ),
+    "v1": struct(
+        read = read_v1,
+        file = "model.safetensors.index.json",
+        told = "speech_embedding_to_local_mlp.down_proj.weight",
+        states = lambda c: {"language_config.rms_norm_eps": c.body.eps} | {"language_config." + key: want for key, want in turns_at(c.body.theta).items()},
+    ),
+    "v1p5": struct(
+        read = read_v1p5,
+        file = "model.safetensors",
+        told = "local_text_lm_head.weight",
+        states = lambda c: {"gpt2_config.rope_base": c.local.theta, "gpt2_config.layer_norm_epsilon": c.local.eps, "qwen3_config.rms_norm_eps": c.body.eps} | {"qwen3_config." + key: want for key, want in turns_at(c.body.theta).items()},
+    ),
+}
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    size = c.args.get("size", "nano")
+    release = RELEASES[size]
+    if size == "nano":
+        b.read_tokenizer(s.tokenizer, ["tokenizer.model"])
+    else:
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    read_release(b, c, release.file)
+
+    def extra(b, s):
+        release.read(b, s, c)
+        read_carried_codec(b, s, c)
+
+    return [
+        checkpoint(
+            "hf",
+            states = release.states(c),
+            recognizes = lambda ckpt: has(release.told),
+            extra = extra,
+        ),
+    ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"codec.**": compute(target), "local.**": compute(target)}
+
+# The file that answers for it.
+serves = "tts.wasm"

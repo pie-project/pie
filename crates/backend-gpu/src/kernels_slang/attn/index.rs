@@ -5,9 +5,11 @@
 
 use dtype::Dtype;
 
+use super::kv_append::Rows;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::{KvPool, Tensor};
+use crate::kernels_slang::ssm::RowSpan;
+use crate::kernels_slang::tensor::{KvPool, Placed, Tensor};
 
 const INDEX: &str = "attn/index.slang";
 
@@ -69,8 +71,8 @@ fn pool_pitch(op: &'static str, pool: &KvPool, row: u32) -> Result<(), Error> {
 
 pub fn layernorm_rope(
     ctx: &Ctx<'_>,
-    k: Tensor,
-    positions: Tensor,
+    k: Placed,
+    positions: Placed,
     weight: Tensor,
     bias: Tensor,
     eps: f32,
@@ -95,14 +97,16 @@ pub fn layernorm_rope(
             rope_dim.arg(),
             theta.arg(),
             eps.arg(),
+            k.at.arg(),
+            positions.at.arg(),
         ],
     )
 }
 
 pub fn rope(
     ctx: &Ctx<'_>,
-    q: Tensor,
-    positions: Tensor,
+    q: Placed,
+    positions: Placed,
     heads: u32,
     head_dim: u32,
     rope_dim: u32,
@@ -124,6 +128,8 @@ pub fn rope(
             stated(OP, head_dim)?.arg(),
             rope_dim.arg(),
             theta.arg(),
+            q.at.arg(),
+            positions.at.arg(),
         ],
     )
 }
@@ -134,12 +140,13 @@ pub fn kv_append(
     keys: &KvPool,
     write_page: Tensor,
     write_offset: Tensor,
+    at: Rows,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_kv_append";
     dtype_dispatch!(OP, k.dtype, { Bf16 => () });
     pool_pitch(OP, keys, k.width)?;
     let no_rope = Tensor::new(k.buf, k.rows, 0, k.dtype);
-    super::mla::kv_append(ctx, k, no_rope, keys, write_page, write_offset)
+    super::mla::kv_append(ctx, k, no_rope, keys, write_page, write_offset, at)
 }
 
 /// Each closed block's index keys averaged, for the indexer to rank.
@@ -151,6 +158,7 @@ pub fn block_mean(
     head_dim: u32,
     ratio: u32,
     entries: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_block_mean";
     let entry = dtype_dispatch!(OP, entries.dtype, { Bf16 => "attn_pool_block_mean_bf16" });
@@ -174,7 +182,7 @@ pub fn block_mean(
         ));
     }
     let ratio = nonzero(OP, "the block width this mean pools over", ratio)?;
-    let rows = nonzero(OP, "rows", boundary_pos.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     ctx.fire(
         Fire::at(POOL, entry).apply(Grid::of(
             [head_dim.div_ceil(2), rows, 1],
@@ -197,12 +205,14 @@ pub fn block_mean(
             stated(OP, ratio)?.arg(),
             keys.page_size.arg(),
             stated(OP, rows)?.arg(),
+            window.row0.arg(),
         ],
     )
 }
 
 /// Each row's `top_k` best of its request's every `ratio`-th cached key, or
 /// (`tokens`) the `ratio` keys each stands for and then those past the last.
+/// `window` is its rows of every plane but the scores, bound whole.
 pub fn topk(
     ctx: &Ctx<'_>,
     q: Tensor,
@@ -217,6 +227,7 @@ pub fn topk(
     ratio: u32,
     tokens: bool,
     selection: Tensor,
+    at: Rows,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "attn_index_topk_bf16" });
@@ -265,7 +276,7 @@ pub fn topk(
             "the selection this statement allocated is not the budget it stated",
         ));
     }
-    let rows = nonzero(OP, "rows", selection.rows)?;
+    let rows = nonzero(OP, "rows", at.window.rows)?;
     if scores.rows < rows {
         return Err(refuse(
             OP,
@@ -311,6 +322,8 @@ pub fn topk(
                 i32::from(weighted).arg(),
                 i32::from(tokens).arg(),
                 pack.arg(),
+                at.window.row0.arg(),
+                at.tables.arg(),
             ],
         ]
         .concat(),
@@ -319,7 +332,8 @@ pub fn topk(
 
 /// Each head's `top_k` blocks of `ratio` cached keys, by the best key of
 /// each its query scores, the row's own block always among them; `scores`
-/// holds each head's blocks a row.
+/// holds each head's blocks a row. `window` is its rows of every other plane,
+/// bound whole.
 pub fn topk_block_max(
     ctx: &Ctx<'_>,
     q: Tensor,
@@ -332,6 +346,7 @@ pub fn topk_block_max(
     top_k: u32,
     ratio: u32,
     selection: Tensor,
+    at: Rows,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "attn_index_block_max_bf16" });
@@ -343,7 +358,7 @@ pub fn topk_block_max(
         return Err(refuse(OP, "the index cache page size is zero"));
     }
     pool_pitch(OP, keys, head_dim)?;
-    let rows = nonzero(OP, "rows", selection.rows)?;
+    let rows = nonzero(OP, "rows", at.window.rows)?;
     if q.width != heads.saturating_mul(head_dim)
         || !(1..=MAX_BLOCK_PICKS).contains(&top_k)
         || selection.width != heads.saturating_mul(top_k)
@@ -393,6 +408,8 @@ pub fn topk_block_max(
                 stated(OP, stride)?.arg(),
                 stated(OP, top_k)?.arg(),
                 stated(OP, ratio)?.arg(),
+                at.window.row0.arg(),
+                at.tables.arg(),
             ],
         ]
         .concat(),

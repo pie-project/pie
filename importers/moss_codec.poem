@@ -1,0 +1,21 @@
+# How a release of the MOSS audio tokenizers is read onto the program
+# `models/moss_codec.poem` makes: each weight under its canonical name, the
+# path of its field in the model's state.
+
+load("./lib/moss_codec.poem", "holds_codec", "read_moss_codec")
+
+# What a speech model's release holds that carries the codec beside it, which
+# its own family reads.
+SPEECH = ["language_model.norm.weight", "model.language_model.norm.weight", "transformer.norm.weight", "transformer.wte.weight"]
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    return [
+        checkpoint(
+            "hf",
+            states = {"sampling_rate": c.rate},
+            recognizes = lambda ckpt: holds_codec(c) and not any([has(name) for name in SPEECH]),
+            extra = lambda b, s: read_moss_codec(b, s.codec, c),
+        ),
+    ]

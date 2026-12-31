@@ -9,7 +9,7 @@ use poem::star::{Knobs, Program, Source};
 fn a_weight_is_read_at_one_compute_dtype() {
     let entry = r#"
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 16)
+    x = inputs.input("x", "row", 16, dtype.f32)
     y = s.proj(x.cast(dtype.f16)).cast(dtype.f32) + s.proj(x.cast(dtype.bf16)).cast(dtype.f32)
     output("y", y)
 

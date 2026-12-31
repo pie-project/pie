@@ -56,6 +56,7 @@ impl Staged {
                 crate::device::free_bytes().unwrap_or(0) >> 20
             );
         }
+        super::stages::done("the pool fitted");
         let (filed, held_copied) = shell.preseats(weights_held);
         if filed || held_copied {
             shell.preseat_weights(filed, held_copied)?;
@@ -79,6 +80,7 @@ impl Staged {
             let armed = shell.arm_bodies();
             shell.arming_at_load = false;
             armed?;
+            super::stages::done("the bodies armed");
             // What arming's picks read an estimate of, before the products'
             // measuring lays a table of its own.
             let noted = shell
@@ -94,6 +96,7 @@ impl Staged {
                 shell.measured_refit(device_total, free_before)?;
             }
         }
+        super::stages::done("what it measured");
         let resident = footprint(&shell, device_total, free_before);
         // Whatever armed a body, the range stays where it lies: the bodies
         // name addresses in it, and a fit that reserved it anew (a flat
@@ -104,7 +107,7 @@ impl Staged {
         // No fire of the load's own is still in flight over the chunks the
         // last fit lets go and lays again.
         shell.device.synchronize()?;
-        let fitted = if deferred && shell.arena.has_rungs() {
+        let fitted = if deferred && shell.arena.has_rungs() && shell.pools.may_state_whole()? {
             // The bodies arm after the runtime has read the pool, so the
             // fit that follows them cannot be the one it is stated: it is
             // stated the range whole, what that fit may yet give the cache
@@ -125,12 +128,34 @@ impl Staged {
             // every composition, so the activation is at its high water; a
             // load that records no bodies has fired none, and keeps the
             // whole span for its fires; one that arms later and lends no
-            // rung keeps the bodies' allowance out as well.
-            let bodies = if deferred { shell.bodies_hold() } else { 0 };
+            // rung, or over a pool too small to be stated whole, keeps the bodies' allowance out as
+            // well: what they can take and no more, since what they leave of
+            // it comes back to no one.
+            let bodies = if deferred {
+                shell.late_bodies_hold()
+            } else {
+                0
+            };
             let settled = shell.records_bodies() && !deferred;
-            shell
-                .pools
-                .fit_and_state(bodies, shell.held_for_fires, settled, &resident)?
+            let most = if deferred { shell.bodies_most() } else { 0 };
+            if deferred {
+                shell.pools.price_bodies(most);
+            }
+            let fitted =
+                (shell.pools).fit_and_state(bodies, shell.held_for_fires, settled, &resident)?;
+            if deferred {
+                shell.bodies_mem = usize::try_from(fitted.bodies).unwrap_or(usize::MAX);
+                if bodies == crate::store::MEASURING {
+                    tracing::info!(
+                        "its graph bodies are held {} MiB of the {} MiB they may take, and its \
+                         experts and state the rest: a larger budget goes to the bodies first \
+                         until they have it",
+                        fitted.bodies >> 20,
+                        most >> 20,
+                    );
+                }
+            }
+            fitted
         };
         // A load that arms later may have had its range reserved anew by
         // its fit: the workspaces are laid where it now lies.
@@ -141,6 +166,16 @@ impl Staged {
         // driver's lock stalls no fire of this one's), and the pool the
         // runtime is stated is the pool the card backed.
         shell.back_whole()?;
+        shell.programs.set_room(shell.pools.state_room());
+        shell.pools.say_decode();
+        // (every figure said before it was the fit's: this one is served)
+        tracing::info!(
+            "the pool holds {} MiB; one sequence is served {} tokens at most",
+            shell.pools.declared_bytes() >> 20,
+            shell.paging().context()
+        );
+        super::stages::done("the pool backed");
+        tracing::info!("this load took {}", super::stages::said());
         if let Some(kv) = shell.pools.stated_kv() {
             tracing::info!(
                 "kv_device_tokens = {}: the device pool holds {} kv pages of {} \

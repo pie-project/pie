@@ -14,7 +14,7 @@ pub struct Shelf {
     /// `(path, text)` of each checked-in profile: `apple9.toml` is a family
     /// file, `apple9/apple-m4-pro.toml` a device file of that family, and
     /// `<device>.measured.toml` a committed measured profile of a device
-    /// ([`MEASURED_SUFFIX`]): its stored measurements, as `pie tune export`
+    /// ([`MEASURED_SUFFIX`]): its stored measurements, as `pie-tune export`
     /// writes them.
     pub seeded: &'static [(&'static str, &'static str)],
     /// The profile a device no family file applies to runs, from its name
@@ -212,7 +212,7 @@ impl Shelf {
     fn user(&self, device: &str, profiles: Option<&Path>) -> Option<Candidate> {
         let profiles = profiles?;
         let path = self.user_path(profiles, device);
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = crate::files::read(&path)?;
         Some(Candidate {
             source: Source::User(path.display().to_string()),
             text,
@@ -376,7 +376,7 @@ impl Shelf {
     }
 
     /// Every checked-in decision profile (not a committed measured one,
-    /// which holds measurements alone) loads, dumps as `pie tune` writes a
+    /// which holds measurements alone) loads, dumps as `pie-tune` writes a
     /// profile, and reads back strictly to the same rungs and assumed facts.
     pub fn check_dumps(&self, registry: &Registry) -> Result<(), String> {
         for (name, text) in self
@@ -404,7 +404,7 @@ impl Shelf {
     }
 }
 
-/// What `pie tune export` writes of a device's stored measurements: the
+/// What `pie-tune export` writes of a device's stored measurements: the
 /// `[rates]` of `user` (the device's user file, read from `origin`) in
 /// committed form ([`crate::Strict::Measured`], filed as
 /// [`measured_name`]): each entry with its key, in a fixed order
@@ -554,9 +554,9 @@ pub fn merge_committed(
         return Err(format!(
             "the committed profile states {}, whose keys do not match this build (a kernel's \
              code or the measuring method changed), and the home holds no current measurement of \
-             them: an export never writes a stale entry. Measure them in this home first (boot \
-             each model with `[engine] measure = true` and let it idle until its `behind serving \
-             ... done` lines, or `pie-tune --rates` for the rates), then export",
+             them: an export never writes a stale entry. Measure them in this home first (boot a \
+             model of those planes with `[engine] measure = true`, which times its curves as it \
+             loads, or `pie-tune --rates` for the rates), then export",
             refused.join(", ")
         ));
     }

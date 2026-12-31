@@ -282,6 +282,7 @@ mod imp {
                     .min()
                     .unwrap_or(u64::MAX);
                 if reached > released {
+                    let _drained = engine::memory::drained();
                     released = reached;
                     self.ready.0.setSignaledValue(reached);
                     let due: Vec<Arc<Gate>> = {

@@ -6,13 +6,7 @@ use crate::kernels_metal::encode::{
 };
 use crate::kernels_metal::tensor::Tensor;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Yarn {
-    pub factor: f32,
-    pub beta_fast: f32,
-    pub beta_slow: f32,
-    pub original_max_position: u32,
-}
+pub use poem_ir::Yarn;
 
 const FILE: &str = "elemwise/rope_neox.metal";
 
@@ -102,19 +96,12 @@ fn rotate_tail(
     let lanes = rope_grid(op, rotary, x.width, head_dim, x.rows)?;
     let (factor, low, high) = match yarn {
         Some(y) => {
-            let max_position = nonzero(
+            nonzero(
                 op,
                 "the position span this layer's YaRN ramp states",
                 y.original_max_position,
             )?;
-            let rotated = stated(op, rotary)?;
-            let (low, high) = ramp_bounds(
-                rotated,
-                theta,
-                y.beta_fast,
-                y.beta_slow,
-                stated(op, max_position)?,
-            );
+            let (low, high) = y.ramp(rotary, theta);
             (y.factor, low, high)
         }
         None => (1.0, 0.0, 0.0),
@@ -144,27 +131,6 @@ struct Ramp {
     high_dim: f32,
 
     mscale: f32,
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn ramp_bounds(
-    head_dim: i32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: i32,
-) -> (f32, f32) {
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        head_dim as f32 * (original_max_position as f32 / (rot * TWO_PI)).ln() / (2.0 * ln_theta)
-    };
-    let low_dim = corr_dim(beta_fast).floor().max(0.0);
-    let high_dim = corr_dim(beta_slow)
-        .ceil()
-        .min((head_dim / 2) as f32 - 1.0)
-        .max(low_dim);
-    (low_dim, high_dim)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,30 +279,21 @@ pub fn yarn(
     positions: Tensor,
     head_dim: u32,
     theta: f32,
-    factor: f32,
-    beta_fast: f32,
-    beta_slow: f32,
+    yarn: Yarn,
     attention_factor: f32,
-    original_max_position: u32,
     interleaved: bool,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
-    let max_position = stated(
+    nonzero(
         OP,
-        nonzero(
-            OP,
-            "the position span this checkpoint's YaRN block states",
-            original_max_position,
-        )?,
+        "the position span this checkpoint's YaRN block states",
+        yarn.original_max_position,
     )?;
-    let width = stated(
-        OP,
-        nonzero(OP, "the head width this rotation states", head_dim)?,
-    )?;
-    let (low_dim, high_dim) = ramp_bounds(width, theta, beta_fast, beta_slow, max_position);
+    nonzero(OP, "the head width this rotation states", head_dim)?;
+    let (low_dim, high_dim) = yarn.ramp(head_dim, theta);
     let ramp = Ramp {
-        factor,
+        factor: yarn.factor,
         low_dim,
         high_dim,
         mscale: attention_factor,

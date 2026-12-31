@@ -84,7 +84,6 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "gemma4_diffusion",
         "glm4",
         "gpt_oss",
-        "hunyuan3_image",
         "llama3",
         "mimo2",
         "minimax_m2",

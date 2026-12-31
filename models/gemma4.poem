@@ -1,52 +1,45 @@
 # The Gemma 4 family: `def model(size, drafter, layers, experts, vision,
-# kv_dtype)` is the program its arguments name (`-a size=e4b`), `gemma4(c)`
+# audio, kv_dtype)` is the program its arguments name (`-a size=e4b`), `gemma4(c)`
 # the model of dimensions `c`. Sliding and global GQA
 # (global layers wider-headed, partially rotated), q/k RMSNorms and an
 # unscaled v RMSNorm, a shared-KV tail where `c.shared_tail` states one,
 # per-layer embeddings where `c.ple_dim` does, a GeGLU-tanh MLP beside routed
 # experts where `c.moe` does, tied embeddings scaled by `sqrt(hidden)` and the
 # logits softcapped. Its parts, where the size states them: the vision tower
-# or a towerless release's embedder (`vision`, `c.vision`), and its drafters,
-# served one at most: the MTP assistant (`mtp`, `c.assistant`), an EAGLE head
-# (`eagle`, `c.eagle`) and a DFlash block drafter (`dflash`, `c.dflash`).
+# or a towerless release's embedder (`vision`, `c.vision`), its sound tower
+# (`audio`, `c.audio`), and its drafters, served one at most: the MTP
+# assistant (`mtp`, `c.assistant`), an EAGLE head (`eagle`, `c.eagle`) and a
+# DFlash block drafter (`dflash`, `c.dflash`).
 # `importers/gemma4.poem` reads a release onto it: Hugging Face or MLX
 # safetensors, or a GGUF (the trunk alone, no experts).
 #
-# Its weights state no dtype: the deployment's precisions hold them, by group:
-# `proj` (attention), `mlp` (the dense MLP), `experts` and `router` (routed),
-# `table` (the embeddings), `ple` (the per-layer embedding's projections),
-# `tower` (the vision encoder, at the compute dtype under an import), `draft`
-# (a drafter's). Its kv rows are kept at the `kv_dtype` it is given, else at
-# the deployment's kv dtype.
+# Its kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype.
 
-load("./lib/attn.poem", "logit_softcap", _attend = "attend")
+load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/drafters.poem", "dflash", "mtp")
-load("./lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/gemma_towers.poem", "PICTURE", "audio_tower", "hearing", "image", "vision_tower")
+load("./lib/heard.poem", "hears")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm", "rmsnorm_head")
-load("./lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
-load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized", "published")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "amended", "pictureless", "published", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
-MEAN = [0.5, 0.5, 0.5]
-STD = [0.5, 0.5, 0.5]
+# What its release makes of a clip (its `Gemma4VideoProcessor`): 32 frames,
+# each a still of at most 70 tokens behind its minute and second.
+VIDEO = {
+    "sampled": {"even": {"frames": 32}},
+    "together": 1,
+    "frame": {"budget": {"factor": 48, "max_pixels": 70 * 48 * 48}},
+    "filter": "bicubic",
+    "between": " ",
+    "stamp": {"text": "{mm}:{ss} "},
+    "span": ["<|image>", "<|video|>", "<image|>"],
+}
 
-def image(t):
-    """How a still is cut for the tower `t`: into `t.patch` patches pooled
-    `t.pool` square, placed in sequence, at most `t.soft_tokens` of them; for
-    an embedder, its pixels read as they are, 0 to 1."""
-    embedder = getattr(t, "embedder", False)
-    return media.image(
-        patch = t.patch,
-        block = t.pool,
-        mrope = False,
-        mean = [0.0, 0.0, 0.0] if embedder else MEAN,
-        std = [1.0, 1.0, 1.0] if embedder else STD,
-        most = t.soft_tokens,
-    )
-
-def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
+def attention(c, is_global, shared, kv, in_dim = None, out_dim = None):
     """Sliding or global GQA with per-head q/k RMSNorm, unscaled v RMSNorm,
     and optional shared KV cache."""
     in_dim = c.hidden if in_dim == None else in_dim
@@ -62,23 +55,24 @@ def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
     q_w = c.q_heads * head_dim
     kv_w = kv_heads * head_dim
     fields = dict(
-        q = linear(in_dim, q_w, group = group),
+        q = linear(in_dim, q_w),
         q_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
-        o = linear(q_w, out_dim, group = group),
+        o = linear(q_w, out_dim),
         kv = kv,
     )
     if not shared:
-        fields["k"] = linear(in_dim, kv_w, group = group)
-        fields["v"] = linear(in_dim, kv_w, group = group)
+        fields["k"] = linear(in_dim, kv_w)
+        fields["v"] = linear(in_dim, kv_w)
         fields["k_norm"] = rmsnorm_head(head_dim, eps = c.norm_eps)
     s = struct(**fields)
 
-    def forward(s, x, inputs, positions, lanes = None, plan = None):
-        pages = inputs.kv(s.kv)
+    # (`plain`: the rows of a lane that states no mask and asks no scores)
+    def forward(s, x, inputs, positions, plain = False):
         if shared:
             q = s.q_norm(s.q(x))
             rot = rotary.partial(c.global_rotary_dim, span = head_dim // 2) if is_global else rotary.partial(head_dim)
             q = ops.elemwise.rope(q, positions, head_dim, theta, rot)
+            k, v = s.kv.rows()
         else:
             q, k, v = s.q(x), s.k(x), s.v(x)
             v = rmsnorm_no_scale(v, head_dim, c.norm_eps)
@@ -86,24 +80,19 @@ def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
             k = s.k_norm(k)
             rot = rotary.partial(c.global_rotary_dim, span = head_dim // 2) if is_global else rotary.full()
             q, k = ops.elemwise.rope(q, positions, head_dim, theta, rot, k = k)
-            ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            k, v = s.kv.append(k, v)
 
-        if plan != None:
-            a = ops.attn.paged(q, plan, pages, win, head_dim, kv_heads, c.sm_scale)
-        else:
-            a = _attend(
-                q,
-                lanes,
-                s.kv,
-                c.q_heads,
-                kv_heads,
-                head_dim,
-                c.sm_scale,
-                window = win,
-                mask = True,
-                scores = is_global,
-                pictures = pictures,
-            )
+        a = attend(
+            q,
+            k,
+            v,
+            head_dim,
+            c.sm_scale,
+            window = win,
+            mask = not plain,
+            scores = is_global and not plain,
+            pictures = pictures and not plain,
+        )
         return s.o(a)
 
     return module(s, forward)
@@ -113,14 +102,14 @@ def moe(c, experts):
     mi = c.moe.inter
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        router = linear(c.hidden, experts, group = "router"),
+        router = linear(c.hidden, experts),
         per_expert_scale = weight([experts]),
         pre_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_1 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
-        gate = expert_bank(experts, mi, c.hidden, group = "experts"),
-        up = expert_bank(experts, mi, c.hidden, group = "experts"),
-        down = expert_bank(experts, c.hidden, mi, group = "experts"),
+        gate = expert_bank(experts, mi, c.hidden, dtype = c.experts_dtype),
+        up = expert_bank(experts, mi, c.hidden, dtype = c.experts_dtype),
+        down = expert_bank(experts, c.hidden, mi, dtype = c.experts_dtype),
     )
 
     def forward(s, y, dense_out):
@@ -150,9 +139,9 @@ def ple_gate(l, c):
     p = c.ple_dim
     scale = f32(sqrt(p))
     s = struct(
-        table = embed(c.vocab, p, group = "table"),
-        gate = linear(c.hidden, p, group = "ple"),
-        proj = linear(p, c.hidden, group = "ple"),
+        table = embed(c.vocab, p),
+        gate = linear(c.hidden, p),
+        proj = linear(p, c.hidden),
         norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]),
     )
@@ -171,7 +160,7 @@ def ple_relay(c, layers):
     p = c.ple_dim
     inv_root = f32(1.0 / f32(sqrt(c.hidden)))
     s = struct(
-        model_proj = linear(c.hidden, layers * p, group = "ple"),
+        model_proj = linear(c.hidden, layers * p),
         model_norm = rmsnorm_head(p, eps = c.norm_eps),
         per_layer = [ple_gate(l, c) for l in range(layers)],
     )
@@ -183,23 +172,21 @@ def ple_relay(c, layers):
 
 def decoder_layer(c, is_global, shared, iw, experts, kv):
     """Gemma 4 decoder layer: sliding or global attention (optionally shared KV),
-    LoRA, GeGLU MLP, optional routed experts, and optional layer scalar."""
+    GeGLU MLP, optional routed experts, and optional layer scalar."""
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, is_global, shared, "proj", kv),
+        attn = attention(c, is_global, shared, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, iw, group = "mlp"),
+        mlp = geglu(c.hidden, iw),
         moe = moe(c, experts) if experts != None else None,
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]) if getattr(c, "ple_dim", None) == None else None,
-        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, lanes = None, plan = None, ple_step = None, layer_ids = None, layer_relay = None):
+    def forward(s, y, inputs, positions, plain = False, ple_step = None, layer_ids = None, layer_relay = None):
         normed = s.attn_norm(y)
-        o = s.attn(normed, inputs, positions, lanes = lanes, plan = plan)
-        o = s.lora(normed, o)
+        o = s.attn(normed, inputs, positions, plain = plain)
         y = residual_add(s.post_attn_norm(o), y)
         f = s.mlp(s.pre_ffw_norm(y))
         if s.moe != None:
@@ -213,101 +200,6 @@ def decoder_layer(c, is_global, shared, iw, experts, kv):
 
     return module(s, forward)
 
-def clipped_linear(in_dim, out_dim, clipped):
-    """Linear projection with optional learned input/output clamping."""
-    s = struct(
-        bank = linear(in_dim, out_dim, group = "tower"),
-        clip = struct(
-            in_lo = weight([1]),
-            in_hi = weight([1]),
-            out_lo = weight([1]),
-            out_hi = weight([1]),
-        ) if clipped else None,
-    )
-
-    def forward(s, x):
-        if s.clip == None:
-            return s.bank(x)
-        k = s.clip
-        held = clamp_learned(copy(x), k.in_lo, k.in_hi)
-        return clamp_learned(s.bank(held), k.out_lo, k.out_hi)
-
-    return module(s, forward)
-
-def vision_block(t):
-    """One Gemma 4 vision encoder block: 2D split-mRoPE dense attention + GeGLU."""
-    th, ti = t.hidden, t.inter
-    head_dim = th // t.heads
-    s = struct(
-        attn_norm = rmsnorm(th, eps = t.norm_eps),
-        post_attn_norm = rmsnorm(th, eps = t.norm_eps),
-        pre_ffw_norm = rmsnorm(th, eps = t.norm_eps),
-        post_ffw_norm = rmsnorm(th, eps = t.norm_eps),
-        q = clipped_linear(th, th, t.clipped),
-        k = clipped_linear(th, th, t.clipped),
-        v = clipped_linear(th, th, t.clipped),
-        o = clipped_linear(th, th, t.clipped),
-        q_norm = rmsnorm_head(head_dim, eps = t.norm_eps),
-        k_norm = rmsnorm_head(head_dim, eps = t.norm_eps),
-        gate = clipped_linear(th, ti, t.clipped),
-        up = clipped_linear(th, ti, t.clipped),
-        down = clipped_linear(ti, th, t.clipped),
-    )
-
-    def forward(s, y, segments, grid):
-        n = s.attn_norm(y)
-        q = s.q_norm(s.q(n))
-        k = s.k_norm(s.k(n))
-        v = rmsnorm_no_scale(s.v(n), head_dim, t.norm_eps)
-        q, k = ops.elemwise.rope(q, grid, head_dim, t.theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "split", head_dim), k = k)
-        o = ops.attn.dense(q, k, v, segments, head_dim, t.sm_scale)
-        y = residual_add(s.post_attn_norm(s.o(o)), y)
-        n = s.pre_ffw_norm(y)
-        act = glu(s.gate(n), gating.geglu_tanh(), up = s.up(n))
-        return residual_add(s.post_ffw_norm(s.down(act)), y)
-
-    return module(s, forward)
-
-def vision_tower(c, t):
-    """Gemma 4 patch encoder, pooling, optional standardization, and trunk projection."""
-    th = t.hidden
-    patch_width = 3 * t.patch * t.patch
-    positions = 2 * t.positions
-    pool_scale = f32(sqrt(th))
-    s = struct(
-        patch_embed = linear(patch_width, th, group = "tower"),
-        pos_embed = weight([positions, th]),
-        blocks = [vision_block(t) for _ in range(t.depth)],
-        projection = linear(th, c.hidden, group = "proj"),
-        std = struct(bias = weight([th]), scale = weight([th])) if t.standardize else None,
-    )
-
-    def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "hwc", 1)
-        segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
-
-        y = s.patch_embed(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "axes", t.positions)
-        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
-        y = residual_add(pos, y)
-
-        # A grid row is a patch's (frame, row, column); the release turns a
-        # head's first half by the column and its second by the row.
-        frame, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
-        turned = ops.gather.concat_cols([frame, col, row]).cast(dtype.i32)
-        for b in s.blocks:
-            y = b(y, segments, turned)
-
-        pooled = ops.gather.pool_rows(y, t.pool) * pool_scale
-        if s.std != None:
-            pooled = _standardize(pooled, s.std.bias, s.std.scale)
-        # The release's embedder norms each row, with no gain, before it
-        # projects it: a pooled row is some thousand times a token's size.
-        return s.projection(rmsnorm_no_scale(pooled, None, t.norm_eps))
-
-    return module(s, forward)
-
 def vision_embedder(c, t):
     """The towerless releases' picture embedder: each `t.patch`-pixel patch
     normed, projected and normed, its column's and row's positions added,
@@ -315,17 +207,17 @@ def vision_embedder(c, t):
     patch_width = 3 * t.patch * t.patch
     s = struct(
         patch_norm = layernorm(patch_width),
-        patch_proj = linear(patch_width, t.hidden, bias = True, group = "tower"),
+        patch_proj = linear(patch_width, t.hidden, bias = True),
         proj_norm = layernorm(t.hidden),
         pos_embed = weight([2 * t.positions, t.hidden]),
         pos_norm = layernorm(t.hidden),
-        projection = linear(t.hidden, c.hidden, group = "proj"),
+        projection = linear(t.hidden, c.hidden),
     )
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(patch_width), [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], "hwc", 1)
         y = s.proj_norm(s.patch_proj(s.patch_norm(x)))
-        ids, weights = ops.gather.grid_taps(inputs.patch_positions(), inputs.image_grids(), inputs.patch_segments(), "axes", t.positions)
+        ids, weights = ops.gather.grid_taps(inputs.patch_positions(), "axes", t.positions)
         y = s.pos_norm(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, 2 * t.positions), y))
         return s.projection(rmsnorm_no_scale(y, None, t.norm_eps))
 
@@ -336,19 +228,13 @@ def eagle_drafter(c, kv):
     each between a norm before and after: the part `eagle`."""
     norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps)
 
-    def attend(attn, x, rows, positions):
-        plan = ops.attn.plan(rows, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
-        return attn(x, rows, positions, plan = plan)
-
     return mtp(
         c,
-        attention(c, True, False, "draft", kv),
-        geglu(c.hidden, c.inter, group = "draft"),
+        attention(c, True, False, kv),
+        geglu(c.hidden, c.inter),
         norm,
         eagle = True,
-        attend = attend,
-        picks = 1,
-        group = "draft",
+        attend = lambda attn, x, rows, positions: attn(x, rows, positions, plain = True),
         sandwich = True,
     )
 
@@ -357,16 +243,16 @@ def assistant_layer(c, a, is_global, kv):
     ah, iw = a.hidden, a.inter
     s = struct(
         attn_norm = rmsnorm(ah, eps = c.norm_eps),
-        attn = attention(c, is_global, True, "draft", kv, in_dim = ah, out_dim = ah),
+        attn = attention(c, is_global, True, kv, in_dim = ah, out_dim = ah),
         post_attn_norm = rmsnorm(ah, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(ah, eps = c.norm_eps),
-        mlp = geglu(ah, iw, group = "draft"),
+        mlp = geglu(ah, iw),
         post_ffw_norm = rmsnorm(ah, eps = c.norm_eps),
         scalar = weight([1]),
     )
 
-    def forward(s, y, inputs, positions, plan):
-        o = s.attn(s.attn_norm(y), inputs, positions, plan = plan)
+    def forward(s, y, inputs, positions):
+        o = s.attn(s.attn_norm(y), inputs, positions, plain = True)
         y = residual_add(s.post_attn_norm(o), y)
         f = s.mlp(s.pre_ffw_norm(y))
         y = residual_add(s.post_ffw_norm(f), y)
@@ -380,9 +266,9 @@ def assistant_drafter(c, a, sliding_kv, global_kv):
     ah = a.hidden
     root = f32(sqrt(c.hidden))
     s = struct(
-        pre = linear(2 * c.hidden, ah, group = "draft"),
-        post = linear(ah, c.hidden, group = "draft"),
-        embed = embed(c.vocab, ah, group = "draft"),
+        pre = linear(2 * c.hidden, ah),
+        post = linear(ah, c.hidden),
+        embed = embed(c.vocab, ah),
         norm = rmsnorm(ah, eps = c.norm_eps),
         layers = [
             assistant_layer(c, a, r == "global", global_kv if r == "global" else sliding_kv)
@@ -391,17 +277,14 @@ def assistant_drafter(c, a, sliding_kv, global_kv):
     )
 
     def forward(s, trunk_embed, inputs, positions, x, logits):
-        input_draft = inputs.on(fact.drafts)
         dpos = positions.on(fact.drafts)
-        plan_sliding = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, c.window)
-        plan_global = ops.attn.plan(input_draft, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
         dx = x.on(fact.drafts)
         dlogits = logits.on(fact.drafts)
         token = ops.sampling.argmax([dlogits])
         e = trunk_embed(token) * root
         y = s.pre(ops.gather.concat_cols([e, dx]))
-        for r, layer in zip(a.readings, s.layers):
-            y = layer(y, inputs, dpos, plan_global if r == "global" else plan_sliding)
+        for layer in s.layers:
+            y = layer(y, inputs, dpos)
         draft = ops.linear.lm_head(s.norm(y), s.embed)
         output("mtp.logits", draft)
         output("mtp.drafts", ops.sampling.argmax([draft]))
@@ -444,7 +327,7 @@ def gemma4(c):
     # would be served the first: none of them.
     drafters = []
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         ple = ple_relay(c, layers) if ple_dim != None else None,
         layers = [
             decoder_layer(
@@ -463,9 +346,13 @@ def gemma4(c):
     parts = {}
     media = {}
     if t != None:
-        fields["tower"] = vision_embedder(c, t) if getattr(t, "embedder", False) else vision_tower(c, t)
+        fields["tower"] = vision_embedder(c, t) if getattr(t, "embedder", False) else vision_tower(t, c.hidden)
         parts["vision"] = "tower"
         media["vision"] = image(t)
+    a = getattr(c, "audio", None)
+    if a != None:
+        fields["ear"] = audio_tower(a, c.hidden)
+        parts["audio"] = "ear"
     if getattr(c, "assistant", None) != None:
         fields["assistant"] = assistant_drafter(c, c.assistant, last_kv(False), last_kv(True))
         parts["mtp"] = "assistant"
@@ -475,7 +362,7 @@ def gemma4(c):
         parts["eagle"] = "draft"
         drafters.append("eagle")
     if getattr(c, "dflash", None) != None:
-        fields["dflash"] = dflash(c, c.dflash, group = "draft")
+        fields["dflash"] = dflash(c, c.dflash)
         parts["dflash"] = "dflash"
         drafters.append("dflash")
     s = struct(**fields)
@@ -485,6 +372,9 @@ def gemma4(c):
         dr = getattr(s, "dflash", None)
         draft = getattr(s, "draft", None)
         assistant = getattr(s, "assistant", None)
+        ear = getattr(s, "ear", None)
+        if ear != None and (dr != None or draft != None or assistant != None):
+            fail("a drafter drafts over text alone: serve it without `audio`")
         if tower != None and (dr != None or draft != None or assistant != None):
             fail("a drafter drafts over text alone: serve it without `vision`")
         if dr != None:
@@ -494,24 +384,30 @@ def gemma4(c):
         else:
             block_draft = None
             trunk_inputs = inputs
+        if ear != None:
+            text = hears(inputs, ear, c.hidden)
+            pictured, inputs, trunk_inputs = inputs, text.rows, text.rows
         positions = trunk_inputs.positions()
 
-        towered = tower(inputs) if tower != None else None
-        ids = inputs.tokens()
+        towered = tower(inputs if ear == None else pictured) if tower != None else None
+        ids = (inputs if ear == None else text.spoken).tokens()
         layer_ids = ids
         root = f32(sqrt(c.hidden))
         y = s.embed(ids) * root
 
         if towered != None:
-            imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            seated = text.seat if ear != None else lambda x, rows: x.on(fact.media).place(rows).everywhere()
+            y = seated(y, towered)
             # A picture's rows read each layer's own table at the pad id, 0,
             # as the release reads them, not at the token that holds their
             # place. Only the rows the tower lands on: `fact.media` holds for
             # every row of a lane with a picture, its text included.
             blank = ops.gather.slice(towered, 0, 1).cast(dtype.f32) * f32(0.0)
-            numbered = ids.cast(dtype.f32)
-            layer_ids = ops.gather.scatter_live_rows(blank, inputs.patch_routes(), numbered.on(fact.media)).everywhere().cast(dtype.i32)
+            layer_ids = seated(ids.cast(dtype.f32), blank).cast(dtype.i32)
+        if ear != None:
+            # As a picture's, a clip's rows read each layer's table at 0.
+            y = merge([text.heard, y])
+            layer_ids = merge([fill_like(text.heard, 0.0), ops.gather.reshape(layer_ids.cast(dtype.f32) + 0.0, [1])]).cast(dtype.i32)
 
         h_block = None
         if dr != None:
@@ -530,19 +426,14 @@ def gemma4(c):
                 tail = tail_start
         if tail != None:
             read = ~fact.mask & ~fact.scores
-            input_r = trunk_inputs.on(read)
-            rows_r = input_r.readout_rows()
-            plan_r = [
-                ops.attn.plan(input_r, c.q_heads, c.kv_heads, c.head_dim, c.window),
-                ops.attn.plan(input_r, c.q_heads, c.global_kv_heads, c.global_head_dim, None),
-            ]
-            gathered = lambda v: ops.gather.rows(v.on(read), rows_r)
+            gathered = lambda v: v.on(read).read()
             ro = struct(
                 positions = gathered(positions),
                 ids = gathered(layer_ids),
                 relay = gathered(relay) if relay != None else None,
-                plans = plan_r,
             )
+            # A program of readings holds these of its text's rows alone.
+            kept = (lambda v: v.on(~read)) if ear != None else (lambda v: v)
 
         def block(l, layer, carried):
             y, tapped = carried
@@ -550,23 +441,21 @@ def gemma4(c):
             if tail != None and l >= tail:
                 if l == tail:
                     y = struct(all_rows = y.on(~read), readouts = gathered(y))
-                plan = ro.plans[1 if full_at(l) else 0]
                 return (
                     struct(
                         all_rows = layer(
                             y.all_rows,
                             inputs,
-                            positions,
-                            lanes = trunk_inputs.on(~read),
+                            kept(positions),
                             ple_step = ple_step,
-                            layer_ids = layer_ids,
-                            layer_relay = relay,
+                            layer_ids = kept(layer_ids),
+                            layer_relay = kept(relay) if relay != None else None,
                         ),
                         readouts = layer(
                             y.readouts,
                             inputs,
                             ro.positions,
-                            plan = plan,
+                            plain = True,
                             ple_step = ple_step,
                             layer_ids = ro.ids,
                             layer_relay = ro.relay,
@@ -578,7 +467,6 @@ def gemma4(c):
                 y,
                 inputs,
                 positions,
-                lanes = trunk_inputs,
                 ple_step = ple_step,
                 layer_ids = layer_ids,
                 layer_relay = relay,
@@ -596,13 +484,13 @@ def gemma4(c):
         # never split its rows: it reads them out as one without a tail does.
         split = tail != None and hasattr(y, "all_rows")
         if split:
-            y = merge([ops.gather.rows(y.all_rows, trunk_inputs.on(~read).readout_rows()), y.readouts])
+            y = merge([y.all_rows.read(), y.readouts])
         x = s.final_norm(y)
         if dr != None:
             hb = dr(inputs, tapped, h_block, block_draft)
             x = merge([hb, x])
         if not split:
-            x = ops.gather.rows(x, inputs.readout_rows())
+            x = x.read()
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         if dr != None:
             block_drafter(
@@ -629,16 +517,6 @@ def gemma4(c):
             assistant(s.embed, inputs, positions, x, logits)
         output("logits", logits)
 
-    # Imported to `target`: the router 8-bit under 4-bit codes, the vision
-    # encoder at the compute dtype.
-    def precisions(target):
-        held = {}
-        if moe_ != None:
-            held["router"] = dtype.u8g64 if target == dtype.u4g64 else target
-        if t != None:
-            held["tower"] = compute(target)
-        return held
-
     # What a guest drafts by: a chained head's depth (an assistant's or
     # EAGLE's), and a block drafter's shape (DFlash's).
     draft = {}
@@ -654,15 +532,27 @@ def gemma4(c):
         s,
         forward,
         drafting = ["assistant", "draft", "dflash"],
+        warns = pictureless(c),
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
-        precisions = precisions,
-        meta = published(c, {"draft": draft} if draft else {}),
-        # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
-        # states; over its MLP, bf16.
-        acts = {"experts": dtype.nvfp4a4} if moe_ != None else {},
+        meta = published(c, ({"draft": draft} if draft else {}) | ({"picture": PICTURE, "video": VIDEO} if t != None else {}) | ({"audio": hearing(a)} if a != None else {})),
     )
+
+# The small sizes' sound tower.
+AUDIO = struct(
+    depth = 12,
+    hidden = 1024,
+    heads = 8,
+    kernel = 5,
+    channels = [128, 32],
+    mels = 128,
+    proj = 1536,
+    cap = 50.0,
+    norm_eps = 1e-6,
+    # The release cuts a clip there.
+    seconds = 30,
+)
 
 SIZES = {
     # Gemma 4 E2B (`google/gemma-4-E2B-it`): per-layer embeddings, a shared-KV
@@ -703,6 +593,7 @@ SIZES = {
             norm_eps = 1e-6,
             sm_scale = 1.0,
         ),
+        audio = AUDIO,
     ),
     # Gemma 4 E4B (`google/gemma-4-E4B-it`): per-layer embeddings, a shared-KV
     # tail, its vision tower, and an EAGLE head.
@@ -741,6 +632,7 @@ SIZES = {
             norm_eps = 1e-6,
             sm_scale = 1.0,
         ),
+        audio = AUDIO,
         eagle = True,
     ),
     # Gemma 4 12B (`google/gemma-4-12B-it`): its pictures embedded with no tower.
@@ -890,11 +782,14 @@ FORMATS = {"12b": "gemma4", "26b_a4b": "gemma4", "31b": "gemma4", "e2b": "gemma4
 # (`generation_config.json`).
 SAMPLING = {"top_p": 0.95, "top_k": 64}
 
-def config(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"12b": 262144, "26b_a4b": 262144, "31b": 262144, "e2b": 131072, "e4b": 131072, "bolt_e2b": 131072, "bolt_e4b": 131072}
+
+def config(size = "e2b", drafter = None, layers = None, experts = None, vision = None, audio = None, kv_dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
+    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, experts_dtype = experts_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size), context = CONTEXT.get(size))
     served = [name for name, field in DRAFTERS.items() if getattr(c, field, None) not in [None, False]]
     if drafter != None and drafter not in served:
         fail("Gemma 4 `{}` serves the drafters {}, not `{}`".format(size, served, drafter))
@@ -906,16 +801,26 @@ def config(size = "e2b", drafter = None, layers = None, experts = None, vision =
         if getattr(c, "moe", None) == None:
             fail("Gemma 4 `{}` routes no experts: `experts` is a routed size's".format(size))
         c = amended(c, moe = amended(c.moe, experts = experts))
-    if not vision:
+    # Every drafter of the family drafts over text alone.
+    if vision == None and drafter != None:
+        c = amended(c, vision = None, text_alone = drafter)
+    if vision == False:
         c = amended(c, vision = None)
+    if audio and getattr(c, "audio", None) == None:
+        fail("Gemma 4 `{}` hears nothing: `audio` is a size's with a sound tower".format(size))
+    if audio and drafter != None:
+        fail("Gemma 4's drafters draft over text alone: ask for `audio` or for `drafter`")
+    if audio == False or drafter != None:
+        c = amended(c, audio = None)
     return c
 
-def model(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+def model(size = "e2b", drafter = None, layers = None, experts = None, vision = None, audio = None, kv_dtype = None, experts_dtype = None, **overrides):
     """Gemma 4 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names of those it has (`mtp`, `eagle`, `dflash`), or none;
     `layers` deep and `experts` routed experts wide where they are given (a
     miniature reading its checkpoint's first layers and experts: its shared
     tail the part of its layers past the size's own unshared ones); its
-    vision tower unless `vision` is false; its kv rows at the dtype
+    vision and sound towers unless `vision` and `audio` are false or, unsaid,
+    it has a drafter, which drafts over text alone; its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return gemma4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))
+    return gemma4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, audio = audio, kv_dtype = kv_dtype, experts_dtype = experts_dtype, **overrides))

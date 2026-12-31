@@ -2,8 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("../models/bert.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def read_hf(b, s, c, p, mpnet):
     """A Transformers `BertModel` (`mpnet`: `MPNetModel`) under the prefix `p`."""
@@ -22,25 +21,24 @@ def read_hf(b, s, c, p, mpnet):
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
         if mpnet:
-            read_wb(b, w.attn.q, n("attention.attn.q"), quantized = "refuse")
-            read_wb(b, w.attn.k, n("attention.attn.k"), quantized = "refuse")
-            read_wb(b, w.attn.v, n("attention.attn.v"), quantized = "refuse")
-            read_wb(b, w.attn.o, n("attention.attn.o"), quantized = "refuse")
+            read_wb(b, w.attn.q, n("attention.attn.q"))
+            read_wb(b, w.attn.k, n("attention.attn.k"))
+            read_wb(b, w.attn.v, n("attention.attn.v"))
+            read_wb(b, w.attn.o, n("attention.attn.o"))
             read_wb(b, w.attn_norm, n("attention.LayerNorm"))
         else:
-            read_wb(b, w.attn.q, n("attention.self.query"), quantized = "refuse")
-            read_wb(b, w.attn.k, n("attention.self.key"), quantized = "refuse")
-            read_wb(b, w.attn.v, n("attention.self.value"), quantized = "refuse")
-            read_wb(b, w.attn.o, n("attention.output.dense"), quantized = "refuse")
+            read_wb(b, w.attn.q, n("attention.self.query"))
+            read_wb(b, w.attn.k, n("attention.self.key"))
+            read_wb(b, w.attn.v, n("attention.self.value"))
+            read_wb(b, w.attn.o, n("attention.output.dense"))
             read_wb(b, w.attn_norm, n("attention.output.LayerNorm"))
-        read_wb(b, w.fc1, n("intermediate.dense"), quantized = "refuse")
-        read_wb(b, w.fc2, n("output.dense"), quantized = "refuse")
+        read_wb(b, w.fc1, n("intermediate.dense"))
+        read_wb(b, w.fc2, n("output.dense"))
         read_wb(b, w.ffn_norm, n("output.LayerNorm"))
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     """A Transformers BERT or MPNet checkpoint, bare or under its model's
     prefix (`bert.`, `mpnet.`): one format a spelling."""
-    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = {"layer_norm_eps": c.eps}
     formats = []
@@ -48,9 +46,11 @@ def checkpoints(b, s, m):
         first = p + ("encoder.layer.0.attention.attn.q.weight" if mpnet else "encoder.layer.0.attention.self.query.weight")
         formats.append(checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = (lambda p, first: lambda ckpt: has(p + "embeddings.word_embeddings.weight") and has(first))(p, first),
             extra = (lambda p, mpnet: lambda b, s: read_hf(b, s, c, p, mpnet))(p, mpnet),
         ))
     return formats
+
+# The file that answers for it.
+serves = "embed.wasm"

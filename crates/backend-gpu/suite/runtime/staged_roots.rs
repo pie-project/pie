@@ -155,7 +155,7 @@ fn a_program_reads_its_output_root_in_its_second_stage() {
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .unwrap_or_else(|why| panic!("pass {pass}: the frame fires: {why}"));
         engine
             .settle_frame(&mut ticket)

@@ -1,6 +1,6 @@
 [package]
 name = "asr"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The asr driver: OpenAI's audio transcriptions and translations over a speech-recognition model."
 

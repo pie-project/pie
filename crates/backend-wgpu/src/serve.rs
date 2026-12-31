@@ -329,6 +329,31 @@ impl Serve for Api {
         pipelines.bound()
     }
 
+    fn shelf_room(device: &Context) -> backend_gpu::serve::ShelfRoom {
+        #[cfg(feature = "wgpu")]
+        {
+            let frame = device.core().pooled_scratch();
+            let threads = u32::try_from(crate::landing::guest_threads()).unwrap_or(u32::MAX);
+            let mirrors = if crate::device::pipelines::exact_guest(device.core().one_segment()) {
+                use crate::guest::session::Mirrors;
+                Mirrors::STATUS_BYTES + Mirrors::RECORD_BYTES
+            } else {
+                0
+            };
+            backend_gpu::serve::ShelfRoom {
+                fixed: frame * (1 + crate::device::ctx::GUEST_FRAMES as u64) + mirrors,
+                seat: frame,
+                row: crate::guest::widen::Widen::table_bytes(device, threads, 1),
+                rings: 0,
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = device;
+            backend_gpu::serve::ShelfRoom::default()
+        }
+    }
+
     fn shelf(
         device: &Context,
         pipelines: &Pipelines,

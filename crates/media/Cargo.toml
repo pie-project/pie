@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@yale.edu>"]
-description = "Media coding for Pie: still images (PNG/JPEG/GIF/WebP), WAV audio, Y4M and MP4 containers, RGB→I420/NV12 colour conversion, and optional NVENC hardware H.264/HEVC encode."
+description = "Media coding for Pie: still images (PNG/JPEG/GIF/WebP), WAV audio, FLAC/MP3/AAC/Vorbis/Opus decode, Y4M and MP4 containers, RGB→I420/NV12 colour conversion, and optional NVENC hardware H.264/HEVC encode, and AV1 in software."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -25,6 +25,33 @@ cudarc = { version = "0.19.8", optional = true, default-features = false, featur
     "fallback-dynamic-loading",
 ] }
 libloading = { version = "0.9", optional = true }
+# The H.264 reader: pure Rust, none of it `unsafe` without its `asm`.
+rusty_h264-decoder = { version = "=1.0.0", default-features = false, features = [
+    "std",
+] }
+
+# The coded sounds a clip may be sent as, pure Rust and none of it `unsafe`.
+symphonia = { version = "=0.6.1", default-features = false, features = [
+    "aac",
+    "flac",
+    "id3v1",
+    "id3v2",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "vorbis",
+] }
+symphonia-opus = "=0.1.3"
+
+# The software video encoder (AV1), pure Rust: no assembler at build.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
+# The AV1 reader: dav1d in Rust, without its assembler.
+re_rav1d = { version = "=0.1.3", default-features = false, features = [
+    "bitdepth_8",
+    "bitdepth_16",
+] }
 
 [features]
 default = []

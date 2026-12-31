@@ -32,7 +32,7 @@ def forward(s, inputs):
     ids = inputs.tokens()
     w = ops.elemwise.scale(0.01, ids.cast(dtype.f32))
     y = ops.gather.embed_weighted(ids, w, s.table, 64)
-    output("logits", ops.gather.rows(y, inputs.readout_rows()).cast(dtype.f32))
+    output("logits", y.read().cast(dtype.f32))
 
 def model():
     return program(struct(

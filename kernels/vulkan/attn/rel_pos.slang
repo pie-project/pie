@@ -82,6 +82,12 @@ struct Params {
     // The rectangles' row 0 in `grid`'s fire-wide rows.
     int base;
     float scale;
+    // The first element of the window's in each plane, bound whole.
+    uint q0;
+    uint k0;
+    uint v0;
+    uint grid0;
+    uint y0;
 };
 PIE_PARAMS_FIRED(8, Params, params);
 
@@ -105,7 +111,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int base = PIE_FIRE(base);
         key_lo = 0;
         key_hi = 0;
-        if (r < PIE_FIRE(rows) && clip_of(grid, PIE_FIRE(clips), r + base, g) >= 0) {
+        if (r < PIE_FIRE(rows) && clip_from(grid, int(PIE_FIRE(grid0) / 4u), PIE_FIRE(clips), r + base, g) >= 0) {
             int first = g.off - base;
             int n = clip_voxels(g);
             int lo = 0;
@@ -120,7 +126,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         }
     }
     for (uint e = tid; e < dim; e += uint(PIE_GROUP_X)) {
-        float x = bf16_at(q, uint(r) * c + col + e);
+        float x = bf16_at(q, PIE_FIRE(q0) + uint(r) * c + col + e);
         qu[e] = (x + bias_u[col + e]) * params.scale;
         qv[e] = (x + bias_v[col + e]) * params.scale;
     }
@@ -141,7 +147,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int j = tile + int(tid);
         float s = neg_inf();
         if (j < hi) {
-            uint key = uint(j) * c + col;
+            uint key = PIE_FIRE(k0) + uint(j) * c + col;
             uint far = uint(params.reach - 1 - (r - j)) * c + col;
             s = 0.0;
             for (uint e = 0u; e < dim; e += 2u) {
@@ -165,7 +171,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         for (int n = 0; n < keys; n++) {
             float p = exp(scores[n] - top);
             sum += p;
-            uint value = uint(tile + n) * c + col;
+            uint value = PIE_FIRE(v0) + uint(tile + n) * c + col;
             for (uint i = 0u; i < uint(PAIRS); i++) {
                 uint e = 2u * (tid + i * uint(PIE_GROUP_X));
                 if (e < dim) {
@@ -181,7 +187,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     for (uint i = 0u; i < uint(PAIRS); i++) {
         uint e = 2u * (tid + i * uint(PIE_GROUP_X));
         if (e < dim) {
-            y[(uint(r) * c + col + e) >> 1] = pack_bf16(acc[2u * i] / sum, acc[2u * i + 1u] / sum);
+            y[(PIE_FIRE(y0) + uint(r) * c + col + e) >> 1] = pack_bf16(acc[2u * i] / sum, acc[2u * i + 1u] / sum);
         }
     }
 }

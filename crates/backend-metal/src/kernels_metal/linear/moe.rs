@@ -416,38 +416,6 @@ pub fn topk_sqrt_softplus(
     )
 }
 
-pub fn predict_route(
-    ctx: &Ctx<'_>,
-    logits: Tensor,
-    bias: Tensor,
-    experts: u32,
-    top_k: u32,
-    routes: Tensor,
-    weights: Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "linear.moe_route";
-    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "router_predict_sqrt_softplus" });
-    debug_assert_eq!(
-        bias.dtype,
-        Dtype::F32,
-        "`{OP}` reads an f32 correction bias"
-    );
-    let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
-    ctx.fire(
-        Fire::at("linear/moe/route.metal", entry).apply(grid),
-        &[
-            logits.arg(),
-            bias.arg(),
-            routes.arg_mut(),
-            weights.arg_mut(),
-            experts.arg(),
-            top_k.arg(),
-            0u32.arg(),
-            1.0f32.arg(),
-        ],
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn hash_route(
     ctx: &Ctx<'_>,
@@ -959,13 +927,16 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
             ));
         }
     }
-    if !x.width.is_multiple_of(bank.group) {
+    // A block FP8 row may end part way through its last block, whose factor
+    // covers what is left; its kernels step 64 codes at a time.
+    let step = match bank.format() {
+        Some(BankFormat::TileFp8) => 64,
+        _ => bank.group,
+    };
+    if !x.width.is_multiple_of(step) {
         return Err(refuse(
             op,
-            format!(
-                "K is {}, not a whole number of {}-code groups",
-                x.width, bank.group
-            ),
+            format!("K is {}, not a whole number of {step} codes", x.width),
         ));
     }
     Ok(())
@@ -1124,6 +1095,7 @@ fn block_mpp_point(
         BankFormat::Nvfp4 => 2,
         BankFormat::Mxfp8 => 3,
         BankFormat::TileFp8 => 4,
+        BankFormat::RowFp8 | BankFormat::Fp8b128 | BankFormat::Fp8b32 => return None,
     };
     // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row (of
     // codes, or of their bytes).
@@ -1427,11 +1399,8 @@ pub fn matmul_select_batched(
             Some(BankFormat::Affine) if bank.bits == 8 => 6,
             Some(BankFormat::Affine) if bank.group == 32 => 5,
             Some(BankFormat::Affine) => 0,
-            Some(BankFormat::Mxfp4) => 1,
-            Some(BankFormat::Nvfp4) => 2,
-            Some(BankFormat::Mxfp8) => 3,
-            Some(BankFormat::TileFp8) => 4,
-            None => unreachable!("`nax_point` takes a bank of a format the kernel reads"),
+            format => (format.and_then(BankFormat::block))
+                .expect("`nax_point` takes a bank of a format the kernel reads"),
         };
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
             "routed_qmm_nax_m{bm}_f{format}_b{}",
@@ -2301,7 +2270,10 @@ pub fn register_down(
 
 /// The plane a quantized kernel reads beside a bank's codes and scales: an
 /// affine bank's zero points, or an NVFP4 bank's tensor scales.
-fn zero_points(ctx: &Ctx<'_>, bank: Bank) -> Result<crate::kernels_metal::encode::ArgValue, Error> {
+pub(super) fn zero_points(
+    ctx: &Ctx<'_>,
+    bank: Bank,
+) -> Result<crate::kernels_metal::encode::ArgValue, Error> {
     match (bank.biases, bank.gains) {
         (Some(biases), _) => Ok(biases.arg()),
         (None, Some(gains)) => Ok(gains.arg()),

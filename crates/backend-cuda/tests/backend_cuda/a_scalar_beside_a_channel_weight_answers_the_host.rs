@@ -30,7 +30,7 @@ fn trace() -> Trace {
     let entry = format!(
         r#"
 def forward(s, inputs):
-    x = ops.gather.rows(s.embed(inputs.tokens()), inputs.readout_rows()).cast(dtype.f32)
+    x = s.embed(inputs.tokens()).read().cast(dtype.f32)
     output("logits", x / (s.alpha + 1e-9))
 
 def model():

@@ -184,6 +184,9 @@ pub(crate) fn take(
 }
 
 fn current() -> Option<i32> {
+    if !crate::device::ctx::present() {
+        return None;
+    }
     let mut ordinal: i32 = 0;
     // SAFETY: `ordinal` is a local out-pointer.
     (unsafe { rt::cudaGetDevice(&raw mut ordinal) } == rt::cudaError::cudaSuccess)

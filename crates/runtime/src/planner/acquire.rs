@@ -126,6 +126,7 @@ impl ResidencyPlanner {
             need,
             total,
             runs: None,
+            lacks: self.port.pages_bytes(need.saturating_sub(total)),
         })
     }
 
@@ -763,7 +764,8 @@ impl ResidencyPlanner {
                 Err(PlannerError::PastDevice {
                     need: pages,
                     total,
-                    runs: Some((run.max(1), pieces)),
+                    runs: (pieces > 0).then_some((run.max(1), pieces)),
+                    lacks: self.port.pages_bytes(pages - total),
                 }),
             );
         }

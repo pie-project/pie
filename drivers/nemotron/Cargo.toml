@@ -1,6 +1,6 @@
 [package]
 name = "nemotron"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The Nemotron driver: Nemotron 3 chat, its <think> reasoning and XML calls, over OpenAI, Anthropic and Gemini."
 

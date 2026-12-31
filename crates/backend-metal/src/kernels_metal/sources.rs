@@ -93,6 +93,18 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/voxel.metal")),
     ),
     (
+        "attn/voxel_window.h",
+        include_str!(concat!(source_root!(), "/attn/voxel_window.h")),
+    ),
+    (
+        "attn/voxel_window.metal",
+        include_str!(concat!(source_root!(), "/attn/voxel_window.metal")),
+    ),
+    (
+        "attn/voxel_window_mpp.metal",
+        include_str!(concat!(source_root!(), "/attn/voxel_window_mpp.metal")),
+    ),
+    (
         "conv/conv3d.metal",
         include_str!(concat!(source_root!(), "/conv/conv3d.metal")),
     ),
@@ -287,6 +299,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "linear/moe/select_sg.metal",
         include_str!(concat!(source_root!(), "/linear/moe/select_sg.metal")),
+    ),
+    (
+        "linear/qmm_block.metal",
+        include_str!(concat!(source_root!(), "/linear/qmm_block.metal")),
     ),
     (
         "linear/qmm_mpp.metal",

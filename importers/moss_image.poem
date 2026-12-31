@@ -1,0 +1,70 @@
+# How a release of MOSS-Image is read onto the program `models/moss_image.poem`
+# makes: its pipeline's folder, the DiT, the Qwen3.5 text encoder and the
+# FLUX.2 VAE under `dit.`, `te.` and `vae.`, recognized by the modulation its
+# blocks share. Its text encoder's vision tower, which reads no prompt, is
+# passed over, and so are the rotary bands, which the program works out.
+# Read against, by its configs and every tensor's name and shape:
+#   5b  OpenMOSS-Team/MOSS-Image-SFT@f972bd4b, OpenMOSS-Team/MOSS-Image-Base@85975793
+
+load("./flux2.poem", "read_vae")
+load("./lib/codec.poem", "read_tensor", "read_wb")
+load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
+load("./qwen35.poem", "read_safetensors")
+
+def read_dit(b, d):
+    at = lambda leaf: "dit." + leaf
+    for x, stem in [
+        (d.x_embed, "video_embedder"),
+        (d.context_embed, "text_embedder.proj"),
+        (d.t_embed.linear_1, "time_embedding.0"),
+        (d.t_embed.linear_2, "time_embedding.2"),
+        (d.mod, "shared_block_modulation"),
+        (d.mod_out, "video_head_modulation"),
+    ]:
+        read_wb(b, x, at(stem))
+    read_tensor(b, d.norm_out.w, at("final_norm_video.weight"))
+    read_tensor(b, d.proj_out, at("final_linear_video.weight"))
+    for l, w in enumerate(d.refiner):
+        n = lambda leaf: at("text_embedder.blocks.{}.{}".format(l, leaf))
+        for x, leaf in [(w.qkv, "qkv"), (w.o, "proj"), (w.gate, "ffn_gate"), (w.up, "ffn_up"), (w.down, "ffn_down")]:
+            read_wb(b, x, n(leaf))
+        read_norms(b, w, n)
+    for l, w in enumerate(d.blocks):
+        n = lambda leaf: at("layers.{}.{}".format(l, leaf))
+        for x, leaf in [(w.q, "q"), (w.k, "k"), (w.v, "v"), (w.o, "o"), (w.up_gate, "ffn_up_gate"), (w.down, "ffn_down")]:
+            read_tensor(b, x, n("proj.{}.weight".format(leaf)))
+        read_norms(b, w, n)
+
+def read_norms(b, w, n):
+    for x in ["norm1", "norm2", "q_norm", "k_norm"]:
+        read_tensor(b, getattr(w, x).w, n(x + ".weight"))
+
+def read(b, s):
+    read_dit(b, s.dit)
+    read_safetensors(b, s.te, "te.language_model.", None, False)
+    via(lambda reads, s: read_vae(reads, s.vae))(b, s)
+
+def checkpoints(b, s, _c):
+    """The format a release is read in."""
+    b.passes_over("te.visual.")
+    b.passes_over("dit.rope.")
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    return [checkpoint(
+        "hf",
+        recognizes = lambda checkpoint: has("dit.shared_block_modulation.weight"),
+        extra = read,
+    )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Its blocks take 8 bits, not 4: at 4 the small characters it writes come
+    # out malformed.
+    return {
+        "dit.blocks.**": at_least_8_bits(target),
+        "dit.refiner.**": compute(target),
+        "te.**": text_encoder(target),
+    }
+
+# The file that answers for it.
+serves = "latent.wasm"

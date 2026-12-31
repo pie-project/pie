@@ -27,7 +27,12 @@ use crate::window::Windows;
 /// a weight stored in a form no kernel reads, or an op a request can reach
 /// that no kernel runs, by the readings that do and what each lacks.
 pub(crate) fn admit(trace: &Trace) -> Result<()> {
-    poem_exec::metal::admit(trace).map_err(Fault::Unserved)?;
+    let stored = poem_exec::Stored {
+        at: &|_| None,
+        imports_at: &|_| true,
+    };
+    poem_exec::admit_on(poem_ir::Platform::Metal, trace.clone(), &stored)
+        .map_err(Fault::Unserved)?;
     let lacking = without_a_kernel(trace)?;
     poem_exec::unserved(trace, &lacking).map_or(Ok(()), |why| Err(Fault::Unserved(why)))
 }
@@ -128,10 +133,11 @@ mod tests {
         for (name, lacks) in [
             ("qwen3(size=0p6b)-u4g64-kv-bf16", None),
             ("flux(size=dev)-u4g64-kv-bf16", None),
+            ("gemma4(size=e4b)-vision-u4g64-kv-bf16", None),
             ("deepseek3-u4g64-kv-bf16", None),
             ("deepseek3-u4g32-kv-bf16", None),
             ("deepseek3-ptq1_0-kv-bf16", Some("`linear.indexed_matmul`")),
-            ("qwen3(size=0p6b)-nvfp4-kv-bf16", Some("`linear.matmul`")),
+            ("qwen3(size=0p6b)-nvfp4-kv-bf16", None),
             ("qwen3(size=0p6b)-i4g32-kv-bf16", Some("i4g32")),
         ] {
             let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
@@ -147,6 +153,29 @@ mod tests {
         }
     }
 
+    /// Every program the repository ships asks what this engine has: a load is
+    /// not the first to say that an op has no kernel here.
+    #[test]
+    fn every_program_is_served() {
+        served(false);
+    }
+
+    /// [`every_program_is_served`] at each size a program has, before a
+    /// release: `cargo test --release -p backend-metal --lib -- --ignored
+    /// every_size_is_served`.
+    #[test]
+    #[ignore = "it traces every size of every program: before a release"]
+    fn every_size_is_served() {
+        served(true);
+    }
+
+    fn served(every_size: bool) {
+        let refused = poem_compiler::testing::refused(poem_ir::Platform::Metal, every_size, |t| {
+            crate::admit(t.clone()).err().map(|why| why.to_string())
+        });
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+
     /// What a host with no Metal engine is told each op lacks
     /// (`poem_exec::metal`) is what this dispatch says it does.
     #[test]
@@ -159,6 +188,9 @@ mod tests {
             "qwen3(size=0p6b)-e4m3g128-kv-bf16",
             "qwen35(size=d0p8b)-mxfp4-kv-bf16",
             "qwen4(size=35b_a3b)-mxfp4-kv-bf16",
+            "deepseek3(dtype=f32)-bf16-kv-bf16",
+            "nemotron_h(dtype=f32,size=nano_4b)-bf16-kv-bf16",
+            "qwen35(dtype=f32,size=d0p8b)-bf16-kv-bf16",
         ] {
             assert_eq!(unlike(name), Vec::<String>::new(), "{name}");
         }
@@ -174,7 +206,7 @@ mod tests {
             "deepseek4(size=v4_flash)-mxfp4-kv-bf16",
         ] {
             let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
-            let trace = poem_exec::metal::a16(model.trace(poem_ir::Platform::Metal));
+            let trace = poem_exec::a16(model.trace(poem_ir::Platform::Metal));
             let routed = trace.nodes.iter().filter(|node| {
                 let op = &node.op;
                 matches!(op, poem_ir::Operation::Linear(op) if op.name() == "linear.indexed_matmul")
@@ -186,15 +218,17 @@ mod tests {
         }
     }
 
-    /// The ops of `name` that one of the two says lack a kernel.
+    /// The ops of `name` that one of the two says lack a kernel, but for the
+    /// kv append: this dispatch reads its pool first, which no fire here has.
     fn unlike(name: &str) -> Vec<String> {
         let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
-        let trace = poem_exec::metal::a16(model.trace(poem_ir::Platform::Metal));
+        let trace = poem_exec::a16(model.trace(poem_ir::Platform::Metal));
         let lacking = super::without_a_kernel(&trace).expect("its weights are read");
         (trace.nodes.iter().enumerate())
             .filter(|(at, node)| {
                 let dispatch = lacking.iter().any(|(lacks, _)| lacks == at);
-                poem_exec::metal::lacks(&trace, node).is_some() != dispatch
+                node.op.name() != "attn.kv_append"
+                    && poem_exec::metal::lacks(&trace, node).is_some() != dispatch
             })
             .map(|(at, node)| format!("{at}: {}", node.op.name()))
             .collect()
@@ -226,14 +260,18 @@ mod tests {
         trace.nodes[0].op.inputs(&mut read);
         let mut landed = Vec::new();
         trace.nodes[0].op.outputs(&mut landed);
-        trace.nodes[0].op = poem_ir::Gather::CodebookLut {
-            indices: read[0],
-            table: read[0],
-            y: landed[0],
+        trace.nodes[0].op = poem_ir::Collective::Combine {
+            y: read[0],
+            origin: read[0],
+            local: read[0],
+            ep: 2,
+            top_k: 1,
+            comm: Default::default(),
+            routed: landed[0],
         }
         .into();
         let why = refused(&trace).expect("a reading needs the product");
-        let named = "reading `product`: this backend has no `gather.codebook_lut`";
+        let named = "reading `product`: this backend has no `collective.combine`";
         assert!(why.to_string().contains(named), "{why}");
         assert!(!why.to_string().contains("plain"), "{why}");
     }

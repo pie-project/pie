@@ -38,7 +38,7 @@ def forward(s, inputs):
     rule = routing.sigmoid(renormalize = True, scaling = 2.5)
     routes, weights = ops.linear.moe_route(logits, 16, 4, rule, groups = {groups})
     x = ops.linear.weighted_sum(ops.linear.indexed_matmul(x, s.bank, routes, 4), weights)
-    x = ops.gather.rows(x, inputs.readout_rows())
+    x = x.read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():

@@ -1,4 +1,4 @@
-package pie:policy@0.2.0;
+package pie:policy@0.7.0;
 
 interface schedule-priority {
     use types.{process-id, priority, error-code};

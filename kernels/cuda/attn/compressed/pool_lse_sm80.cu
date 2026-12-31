@@ -14,6 +14,7 @@
 #include <math_constants.h>
 
 #include "attn/compressed/pool.cuh"
+#include "window.cuh"
 #include "attn/selected.cuh"
 
 namespace pie::attn::compressed {
@@ -37,29 +38,15 @@ struct PoolShape {
 
 // `kSelected`: the row's `top_k` ids in `selection`, ended early by a negative
 // one; otherwise every compressed row the query sees.
-template <int D, bool kSelected, class SinkT = bf16>
-__global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ comp_kv_pages,
-    const i32* __restrict__ selection,
-    bf16* __restrict__ o,
-    float* __restrict__ lse_out,
-    const i32* __restrict__ positions,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const i32* __restrict__ req_of_token,
-    int num_q_heads,
-    int ratio,
-    int top_k,
-    int page_size,
-    float scale,
-    int compact,
-    long long page_stride,
-    const bf16* __restrict__ win_o,
-    const float* __restrict__ win_lse,
-    const SinkT* __restrict__ sinks,
-    const u32* __restrict__ win)
-{
+template <int D, bool kSelected, class SinkT>
+__device__ __forceinline__ void pool_lse_mma_rows(
+    Live live, const bf16* __restrict__ q, const bf16* __restrict__ comp_kv_pages,
+    const i32* __restrict__ selection, bf16* __restrict__ o, float* __restrict__ lse_out,
+    const i32* __restrict__ positions, const u32* __restrict__ kv_page_indices,
+    const u32* __restrict__ kv_page_indptr, const i32* __restrict__ req_of_token, int num_q_heads,
+    int ratio, int top_k, int page_size, float scale, int compact, long long page_stride,
+    const bf16* __restrict__ win_o, const float* __restrict__ win_lse,
+    const SinkT* __restrict__ sinks) {
     using S = PoolShape<D>;
     constexpr int kLd = S::kLd;
     constexpr int kChunks = D / 8;
@@ -68,8 +55,7 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
     static_assert(D % 64 == 0, "a warp's quarter of the head width is whole 16-wide steps");
 
     const int qi = static_cast<int>(blockIdx.x);
-    if (win != nullptr && qi >= static_cast<int>(win[0])) return;
-    const int qi_row = win != nullptr ? qi + static_cast<int>(win[1]) : qi;
+    if (live.past(qi)) return;
     const int head0 = static_cast<int>(blockIdx.y) * kPoolHeads;
     const int heads = min(kPoolHeads, num_q_heads - head0);
 
@@ -85,11 +71,11 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
     __shared__ long long s_slot[2][kPoolKeys];
     __shared__ int s_end;
 
-    const int req = req_of_token[qi_row];
-    const int qpos = positions[qi_row];
+    const int req = req_of_token[qi];
+    const int qpos = positions[qi];
     const int num_visible =
         min((qpos + 1) / ratio, owned_positions(kv_page_indptr, req, page_size) / ratio);
-    const i32* srow = kSelected ? selection + static_cast<long long>(qi_row) * top_k : nullptr;
+    const i32* srow = kSelected ? selection + static_cast<long long>(qi) * top_k : nullptr;
 
     // The walk's end: the first negative id (selected), else every visible row.
     if (tid == 0) s_end = kSelected ? top_k : max(num_visible, 0);
@@ -105,7 +91,7 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
         int4 v = make_int4(0, 0, 0, 0);
         if (row < heads) {
             v = *reinterpret_cast<const int4*>(
-                q + (static_cast<long long>(qi_row) * num_q_heads + head0 + row) * D + d);
+                q + (static_cast<long long>(qi) * num_q_heads + head0 + row) * D + d);
         }
         *reinterpret_cast<int4*>(sQ + row * kLd + d) = v;
     }
@@ -266,7 +252,7 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
             constexpr float kLog2e = 1.44269504088896340736f;
             constexpr float kLn2 = 0.69314718055994530942f;
             const float lp = l > 0.f ? (logf(l) + m) * kLog2e : -CUDART_INF_F;
-            const float lw = win_lse[qi_row * num_q_heads + head0 + h];
+            const float lw = win_lse[qi * num_q_heads + head0 + h];
             Fold f{0, 0.f, 0.f, 0.f, 1.f};
             float lse = lw;
             if (isfinite(lp)) {
@@ -302,12 +288,12 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
         for (int n = 0; n < kWarpTiles; ++n) {
             const int d = warp * kWarpDims + n * 8 + p;
             if (g < heads) {
-                const long long at = (static_cast<long long>(qi_row) * num_q_heads + head0 + g) * D + d;
+                const long long at = (static_cast<long long>(qi) * num_q_heads + head0 + g) * D + d;
                 land(lo, at, oacc[n][0] * inv_lo);
                 land(lo, at + 1, oacc[n][1] * inv_lo);
             }
             if (g + 8 < heads) {
-                const long long at = (static_cast<long long>(qi_row) * num_q_heads + head0 + g + 8) * D + d;
+                const long long at = (static_cast<long long>(qi) * num_q_heads + head0 + g + 8) * D + d;
                 land(hi, at, oacc[n][2] * inv_hi);
                 land(hi, at + 1, oacc[n][3] * inv_hi);
             }
@@ -318,12 +304,12 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
     for (int n = 0; n < kWarpTiles; ++n) {
         const int d = warp * kWarpDims + n * 8 + p;
         if (g < heads) {
-            bf16* row = o + (static_cast<long long>(qi_row) * num_q_heads + head0 + g) * D + d;
+            bf16* row = o + (static_cast<long long>(qi) * num_q_heads + head0 + g) * D + d;
             row[0] = f32_to_bf16(oacc[n][0] * inv_lo);
             row[1] = f32_to_bf16(oacc[n][1] * inv_lo);
         }
         if (g + 8 < heads) {
-            bf16* row = o + (static_cast<long long>(qi_row) * num_q_heads + head0 + g + 8) * D + d;
+            bf16* row = o + (static_cast<long long>(qi) * num_q_heads + head0 + g + 8) * D + d;
             row[0] = f32_to_bf16(oacc[n][2] * inv_hi);
             row[1] = f32_to_bf16(oacc[n][3] * inv_hi);
         }
@@ -331,12 +317,29 @@ __global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
     if (lse_out != nullptr && warp == 0 && (lane & 3) == 0) {
         constexpr float kLog2e = 1.44269504088896340736f;
         if (g < heads)
-            lse_out[qi_row * num_q_heads + head0 + g] =
+            lse_out[qi * num_q_heads + head0 + g] =
                 l_lo > 0.f ? (logf(l_lo) + m_lo) * kLog2e : -CUDART_INF_F;
         if (g + 8 < heads)
-            lse_out[qi_row * num_q_heads + head0 + g + 8] =
+            lse_out[qi * num_q_heads + head0 + g + 8] =
                 l_hi > 0.f ? (logf(l_hi) + m_hi) * kLog2e : -CUDART_INF_F;
     }
+}
+
+template <int D, bool kSelected, class SinkT = bf16>
+__global__ __launch_bounds__(kPoolThreads) void pool_lse_mma(
+        const bf16* __restrict__ q, const bf16* __restrict__ comp_kv_pages,
+        const i32* __restrict__ selection, bf16* __restrict__ o, float* __restrict__ lse_out,
+        const i32* __restrict__ positions, const u32* __restrict__ kv_page_indices,
+        const u32* __restrict__ kv_page_indptr, const i32* __restrict__ req_of_token,
+        int num_q_heads, int ratio, int top_k, int page_size, float scale, int compact,
+        long long page_stride, const bf16* __restrict__ win_o, const float* __restrict__ win_lse,
+        const SinkT* __restrict__ sinks, FireWindow win) {
+    windowed<&pool_lse_mma_rows<D, kSelected, SinkT>>(
+        win, by_rows(q, 1ull * num_q_heads * D), comp_kv_pages, by_rows(selection, top_k),
+        by_rows(o, 1ull * num_q_heads * D), by_rows(lse_out, num_q_heads), by_rows(positions, 1),
+        kv_page_indices, kv_page_indptr, by_rows(req_of_token, 1), num_q_heads, ratio, top_k,
+        page_size, scale, compact, page_stride, by_rows(win_o, 1ull * num_q_heads * D),
+        by_rows(win_lse, num_q_heads), sinks);
 }
 
 }  // namespace pie::attn::compressed

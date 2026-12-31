@@ -20,7 +20,7 @@
 use crate::kernels_slang::Tensor;
 use poem_compiler::{ArenaMap, Budgets, CompiledModel, FireRows, Placement};
 use poem_exec::store::arena::rect;
-use poem_ir::{Dim, Dtype, Trace, Ty, ValueId};
+use poem_ir::{ClassSet, Dim, Dtype, Trace, Ty, ValueId};
 
 use crate::backend::{GpuApi, Tactics};
 use crate::error::{Fault, Result};
@@ -54,6 +54,55 @@ pub struct Rung {
     arena_at: u64,
     /// The carve and the rooms.
     bytes: u64,
+}
+
+/// The rungs past the widest one that lies whole, laid for fires of some
+/// classes alone: a class whose own pass is within the whole ones (a text
+/// encoder's) then takes no room beside a wider pass of another. A fire of a
+/// lane of it brings at most `whole` rows in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parted {
+    /// The widest rung laid for every class.
+    pub whole: u32,
+    /// The classes the wider ones are laid for.
+    pub kept: ClassSet,
+}
+
+impl Parted {
+    /// How a load is parted whose rungs, as laid for every class, lie or do
+    /// not (`rungs`), where a pass of `need` rows is past the widest that
+    /// does; none where no class would be left out of a wider one, or every
+    /// class would. A collective runs on no rows too, so a trace with one has
+    /// no fire that reads nothing of a class it lacks.
+    #[must_use]
+    pub fn of(
+        trace: &Trace,
+        compiled: &CompiledModel,
+        rungs: impl Iterator<Item = (u32, bool)>,
+        need: u32,
+    ) -> Option<Parted> {
+        let whole = rungs.filter(|&(_, lies)| lies).map(|(at, _)| at).max()?;
+        let collective =
+            |node: &poem_ir::Node| matches!(node.op, poem_ir::Operation::Collective(_));
+        if need <= whole || trace.nodes.iter().any(collective) {
+            return None;
+        }
+        let most = trace.pass_rows(&compiled.classes);
+        let kept: Vec<usize> = (0..most.len())
+            .filter(|&class| most[class].is_none_or(|rows| rows > whole))
+            .collect();
+        (!kept.is_empty() && kept.len() < most.len()).then(|| Parted {
+            whole,
+            kept: ClassSet::of(kept),
+        })
+    }
+
+    /// The most rows of a fire a lane of one of `classes` is in, where the
+    /// rungs bound it below the widest.
+    #[must_use]
+    pub fn most(&self, mut classes: impl Iterator<Item = usize>) -> Option<u32> {
+        (classes.any(|class| !self.kept.contains(class))).then_some(self.whole)
+    }
 }
 
 /// The score rows of a load whose trace captures (`Dim::Capturing`): a
@@ -156,19 +205,25 @@ impl Rung {
         routers: &[u32],
         planes: &[u64],
         max_buffer: u64,
+        target: crate::kernels_slang::Target,
+        parted: Option<&Parted>,
     ) -> Result<Rung> {
-        let map = if tokens >= budgets.tokens.max_tokens {
+        let kept = parted
+            .filter(|parted| tokens > parted.whole)
+            .map(|parted| &parted.kept);
+        let map = if tokens >= budgets.tokens.max_tokens && kept.is_none() {
             compiled.arena.clone()
         } else {
-            poem_compiler::arena_rung(trace, budgets, compiled, tokens).map_err(|why| {
-                Fault::Program {
+            poem_compiler::arena_rung_for(trace, budgets, compiled, tokens, kept).map_err(
+                |why| Fault::Program {
                     at: "arena::Rung::lay",
                     why: format!("the carve for fires of {tokens} tokens: {why}"),
-                }
-            })?
+                },
+            )?
         };
         let rooms = Rooms::lay(
             trace, compiled, &map, budgets, tokens, paging, tuning, routers, planes, max_buffer,
+            target,
         );
         let rooms_at = map.bytes.next_multiple_of(ALIGN);
         let bytes = (rooms_at + rooms.bytes()).next_multiple_of(ALIGN);
@@ -186,22 +241,12 @@ impl Rung {
     }
 
     /// This rung with room for its fires' own windowed rows: the slots a
-    /// fire of its tokens and lanes takes, `slot_bytes` each, the first on
+    /// fire of its tokens takes, whatever lanes bring them
+    /// ([`crate::ring::fire_places`]), `slot_bytes` each, the first on
     /// a `unit` (CONTRACT-BC 19: a fire's activation holds its own folded
     /// rows' K/V for its reads).
-    fn with_fire_slots(
-        &mut self,
-        tokens_a_slot: u32,
-        lanes: u32,
-        slot_bytes: u64,
-        unit: u64,
-        first: bool,
-    ) {
-        // A lane's rows from a slot's first row: one slot more a lane.
-        let slots = self
-            .tokens
-            .div_ceil(tokens_a_slot.max(1))
-            .saturating_add(self.tokens.min(lanes));
+    fn with_fire_slots(&mut self, tokens_a_slot: u32, slot_bytes: u64, unit: u64, first: bool) {
+        let slots = self.tokens.div_ceil(tokens_a_slot.max(1));
         if first {
             // Under the carve: the slots the pool's binding reaches, the
             // carve and rooms past them, which it does not.
@@ -225,15 +270,16 @@ impl Rung {
         self.bytes
     }
 
-    /// Whether a fire of `rows` carrying `carried` recurrent rows ahead of
-    /// its own fits this rung: its own rows and its carried rows each at
-    /// most the rung's tokens (`engine::fire::ActivationRows`).
-    fn holds(&self, rows: FireRows, carried: u32) -> bool {
-        let tokens = u64::from(self.tokens);
-        rows.tokens <= tokens
-            && rows.lanes <= tokens
-            && rows.readouts <= tokens
-            && carried <= self.tokens
+    /// What of a fire of `rows` is past what this rung's carve is laid for,
+    /// and how many.
+    fn past(&self, rows: FireRows) -> Option<(&'static str, u64)> {
+        [
+            ("rows", rows.tokens),
+            ("lanes", rows.lanes),
+            ("rows to read out", rows.readouts),
+        ]
+        .into_iter()
+        .find(|&(_, count)| count > u64::from(self.tokens))
     }
 }
 
@@ -245,10 +291,15 @@ pub struct Span<B: GpuApi> {
     rungs: Vec<Rung>,
     /// For each rung, the carve its fires take ([`Span::widen`]).
     widest: Vec<usize>,
+    /// The bytes the pool states for each rung class, by its tokens
+    /// ([`Span::widen`]); none before.
+    stated: Vec<(u32, u64)>,
     routers: Vec<u32>,
     /// The score rows a capturing lane takes in a pair's score room, where
     /// the trace captures.
     capture: Option<CaptureRows>,
+    /// Where the rungs past one are laid without some classes.
+    parted: Option<Parted>,
     /// The pool's last segment and the byte in it the span ends at: the
     /// segment is the span a fire's carve may take, and the pool states it
     /// so (`ChunkFacts::act_span_chunks`).
@@ -267,6 +318,8 @@ impl<B: GpuApi> Span<B> {
         paging: Paging,
         tuning: &B::Tuning,
         max_buffer: u64,
+        target: crate::kernels_slang::Target,
+        parted: Option<Parted>,
     ) -> Result<Span<B>> {
         let routers = crate::scratch::routers(trace);
         // A projection whose bank outgrows one binding lands its logits in
@@ -277,15 +330,27 @@ impl<B: GpuApi> Span<B> {
             .iter()
             .map(|&tokens| {
                 Rung::lay(
-                    trace, compiled, budgets, tokens, paging, tuning, &routers, &planes, max_buffer,
+                    trace,
+                    compiled,
+                    budgets,
+                    tokens,
+                    paging,
+                    tuning,
+                    &routers,
+                    &planes,
+                    max_buffer,
+                    target,
+                    parted.as_ref(),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Span {
             widest: (0..rungs.len()).collect(),
+            stated: Vec::new(),
             rungs,
             routers,
             capture,
+            parted,
             place: None,
         })
     }
@@ -306,6 +371,12 @@ impl<B: GpuApi> Span<B> {
     #[must_use]
     pub fn capture(&self) -> Option<CaptureRows> {
         self.capture
+    }
+
+    /// Where the rungs past one are laid without some classes.
+    #[must_use]
+    pub fn parted(&self) -> Option<&Parted> {
+        self.parted.as_ref()
     }
 
     /// `(rung tokens, chunks)` of every rung, chunks of `chunk_bytes`,
@@ -352,41 +423,94 @@ impl<B: GpuApi> Span<B> {
         Ok(self.placed()?.0)
     }
 
-    /// The carve a fire of `rows` carrying `carried` recurrent rows takes:
-    /// the widest whose bytes lie in the chunks stated for the narrowest
-    /// rung that holds it ([`Span::widen`]).
+    /// The carve a fire of `rows` by lanes of `classes` takes: the widest whose bytes lie in the
+    /// chunks stated for the narrowest rung that holds it ([`Span::widen`]).
+    /// A fire no rung's carve holds is refused by what of it is past the
+    /// widest, one with a lane of a class its carve is laid without by the
+    /// widest laid for every class ([`Parted`]). The runtime lends state the chunks under the rung a step's
+    /// own rows take, so no row a fire carries widens its carve: none lies
+    /// in it ([`Span::carried_rung`]).
+    pub fn rung_of(&self, rows: FireRows, classes: &ClassSet) -> Result<usize> {
+        let narrowest = narrowest(&self.rungs, rows)?;
+        let rung = self.widest.get(narrowest).copied().unwrap_or(narrowest);
+        if !self.rungs[rung].map.holds(classes) {
+            return Err(Fault::Ceiling {
+                what: "rows of a fire with a lane of a class its wider rungs are laid without",
+                need: [rows.tokens, rows.lanes, rows.readouts]
+                    .into_iter()
+                    .max()
+                    .unwrap_or(0),
+                have: self
+                    .parted
+                    .as_ref()
+                    .map_or(0, |parted| u64::from(parted.whole)),
+            });
+        }
+        Ok(rung)
+    }
+
+    /// The tokens a fire at rung `rung` carrying `carried` rows ahead of its
+    /// own states the work on them by (its ring folds, its recurrent
+    /// copies): the narrowest rung's that holds either, else the widest's.
+    /// What holds carried rows lies outside the span, laid for the widest.
     #[must_use]
-    pub fn rung_of(&self, rows: FireRows, carried: u32) -> usize {
-        let narrowest = self
-            .rungs
-            .iter()
-            .position(|rung| rung.holds(rows, carried))
-            .unwrap_or(self.rungs.len().saturating_sub(1));
-        self.widest.get(narrowest).copied().unwrap_or(narrowest)
+    pub fn carried_rung(&self, rung: usize, carried: u32) -> u32 {
+        let own = self.rung_tokens(rung);
+        (self.rungs.iter())
+            .map(|at| at.tokens)
+            .find(|&tokens| tokens >= own.max(carried))
+            .or(self.rungs.last().map(|at| at.tokens))
+            .unwrap_or(own)
     }
 
     /// Takes the rungs the pool states, `(tokens, chunks)` of `chunk_bytes`
     /// each class once: a fire then carves the widest carve that lies in
     /// its rung's stated chunks, so where rungs share their chunks (all of
     /// them, where the span lies past the kernels' state index) it lays
-    /// out as at the top fire and lends nothing it would not.
+    /// out as at the top fire and lends nothing it would not. None widens to
+    /// a carve laid without some classes: a fire's is by its rows alone.
     pub fn widen(&mut self, stated: &[(u32, u32)], chunk_bytes: u64) {
-        let room = |tokens: u32| {
-            stated
-                .iter()
-                .find(|&&(rung, _)| rung >= tokens)
-                .or(stated.last())
-                .map_or(0, |&(_, chunks)| u64::from(chunks) * chunk_bytes)
-        };
+        self.stated = (stated.iter())
+            .map(|&(rung, chunks)| (rung, u64::from(chunks) * chunk_bytes))
+            .collect();
+        let whole = self.parted.as_ref().map_or(u32::MAX, |parted| parted.whole);
         self.widest = (0..self.rungs.len())
             .map(|at| {
-                let room = room(self.rungs[at].tokens);
+                let room = self.stated_for(self.rungs[at].tokens);
                 (at..self.rungs.len())
                     .rev()
+                    .filter(|&wide| {
+                        self.rungs[at].tokens > whole || self.rungs[wide].tokens <= whole
+                    })
                     .find(|&wide| self.rungs[wide].bytes <= room)
                     .unwrap_or(at)
             })
             .collect();
+    }
+
+    /// The bytes stated for fires of `tokens` tokens: the smallest rung's
+    /// that holds them, the widest's past them all.
+    fn stated_for(&self, tokens: u32) -> u64 {
+        (self.stated.iter())
+            .find(|&&(rung, _)| rung >= tokens)
+            .or(self.stated.last())
+            .map_or(0, |&(_, bytes)| bytes)
+    }
+
+    /// Refuses a fire at rung `rung` whose carve takes more of the pool than
+    /// is stated for the `cleared` rows the runtime holds free of state for
+    /// it ([`engine::FrameSubmission::cleared`]): under it lies what other
+    /// lanes keep.
+    pub fn cleared(&self, rung: usize, cleared: u32) -> Result<()> {
+        let (need, have) = (self.rungs[rung].bytes, self.stated_for(cleared));
+        if need > have {
+            return Err(Fault::Ceiling {
+                what: "bytes of the pool for its carve, past the rows its frame is cleared for",
+                need,
+                have,
+            });
+        }
+        Ok(())
     }
 
     /// Where rung `rung`'s carve starts in the span's buffer: the span's
@@ -401,16 +525,9 @@ impl<B: GpuApi> Span<B> {
     /// `first` (a pool of one segment, which a fire binds up to the start of
     /// its carve: `Shell::carve_below`), they lie under the carve, where
     /// that binding reaches them; else past its rooms.
-    pub fn with_fire_slots(
-        &mut self,
-        tokens_a_slot: u32,
-        lanes: u32,
-        slot_bytes: u64,
-        unit: u64,
-        first: bool,
-    ) {
+    pub fn with_fire_slots(&mut self, tokens_a_slot: u32, slot_bytes: u64, unit: u64, first: bool) {
         for rung in &mut self.rungs {
-            rung.with_fire_slots(tokens_a_slot, lanes, slot_bytes, unit, first);
+            rung.with_fire_slots(tokens_a_slot, slot_bytes, unit, first);
         }
     }
 
@@ -569,6 +686,22 @@ impl<B: GpuApi> Span<B> {
     }
 }
 
+/// The narrowest of `rungs` (ascending) whose carve holds a fire of `rows`.
+fn narrowest(rungs: &[Rung], rows: FireRows) -> Result<usize> {
+    if let Some(at) = rungs.iter().position(|rung| rung.past(rows).is_none()) {
+        return Ok(at);
+    }
+    let widest = rungs.last();
+    let (what, need) = widest
+        .and_then(|rung| rung.past(rows))
+        .unwrap_or(("rows", rows.tokens));
+    Err(Fault::Ceiling {
+        what,
+        need,
+        have: widest.map_or(0, |rung| u64::from(rung.tokens)),
+    })
+}
+
 /// The top rung among `rungs` (`(tokens, bytes)`, the most any one of the
 /// rung's reservations takes: its span, an arm's readout seat): the widest
 /// whose every reservation lies in one `binding`, as the span lies in the
@@ -626,4 +759,48 @@ pub fn capacities(map: &ArenaMap) -> Vec<u32> {
             u32::try_from(bytes / row).unwrap_or(u32::MAX)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fire of more rows than any carve holds is refused.
+    #[test]
+    fn a_fire_no_rung_holds_is_refused() {
+        let rung = |tokens| Rung {
+            tokens,
+            map: ArenaMap {
+                placements: Vec::new(),
+                spans: Vec::new(),
+                live_in: Vec::new(),
+                cover_scratch: Vec::new(),
+                bytes: 0,
+                classes: None,
+            },
+            rooms: Rooms::default(),
+            capacity: Vec::new(),
+            rooms_at: 0,
+            fire_at: 0,
+            fire_slots: 0,
+            arena_at: 0,
+            bytes: 0,
+        };
+        let rungs = [rung(4), rung(16)];
+        let at = |rows| narrowest(&rungs, FireRows::text_only(rows, 1));
+        assert_eq!(at(4).expect("the first holds it"), 0);
+        assert_eq!(at(5).expect("the last holds it"), 1);
+        let refused = at(17);
+        assert!(
+            matches!(
+                refused,
+                Err(Fault::Ceiling {
+                    what: "rows",
+                    need: 17,
+                    have: 16
+                })
+            ),
+            "{refused:?}"
+        );
+    }
 }

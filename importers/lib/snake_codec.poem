@@ -3,7 +3,7 @@
 # upsampler and a decoder of DAC's own names.
 
 load("./codec.poem", "notes_leaf", "read_expr", "read_tensor")
-load("./vocoder.poem", "read_conv_transpose", "read_weight_normed", "weight_normed")
+load("./vocoder.poem", "read_conv_transpose", "read_weight_normed")
 
 def cast_to(expr, held, want):
     """`expr`, held as `held`, read as `want`: cast only where they differ (a
@@ -82,13 +82,4 @@ def read_dac_decoder(b, d, stem, pre, width, rates):
         c_in = c_out
     last = len(rates) + 1
     snake(d.snake, n(str(last)))
-    # The audio, and the zero channel beside it.
-    at = n(str(last + 1)) + ".conv"
-    if not b.reads_weights:
-        read_weight_normed(b, d.last.w, at, [1, c_in, 7])
-    else:
-        want = encoding(d.last.w.dtype)
-        both = concat(0, [weight_normed(b, d.last.w.name, at, [1, c_in, 7]), fill(0.0, [1, c_in * 7], raw(dtype.f32))])
-        b.push(tensor(d.last.w.name, cast_to(both, raw(dtype.f32), want), want, shape = d.last.w.shape))
-    bias = at + ".bias"
-    read_expr(b, d.last.bias, bias, lambda: concat(0, [src(bias), fill(0.0, [1], stored(bias))]))
+    conv(d.last, n(str(last + 1)), 1, c_in, 7)

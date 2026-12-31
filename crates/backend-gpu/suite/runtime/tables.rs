@@ -1,6 +1,7 @@
 //! The contract's table cases (`eta_compiler::contract::table_stage`)
 //! through the fire: the rows of a table a channel holds, or a vector's view
-//! is, are the interpreter's byte for byte.
+//! is, are the interpreter's byte for byte; and so are the integer unaries at
+//! their edges, and each step that picks what it reads, in every dtype.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +9,9 @@ use engine::Engine;
 use engine::channel::{ChannelId, ChannelSeed};
 use engine::fire::{Attachment, FrameSubmission, Lane, Readout, Step};
 use engine::program::{BindExtents, InstanceBinding, ProgramRegistration};
-use eta_compiler::contract::{Case, TABLE_READ, table_stage};
+use eta_compiler::contract::{
+    Case, TABLE_READ, gathers, integer_unaries, selects_and_scatters, table_stage,
+};
 use eta_ir::registry::GeometryClass;
 use eta_ir::types::Dtype as EtaDtype;
 use poem::{Dtype, ForwardHybrid, Input, Request, StateRows, Weight, ops};
@@ -99,19 +102,22 @@ fn fired(loaded: &mut Loaded, slots: &mut Slots, at: u64, case: &mut Case) -> Ve
         ..Lane::default()
     };
     let mut ticket = engine
-        .submit(&FrameSubmission::of(Step {
-            lanes: vec![lane],
-            attachments: vec![Attachment {
-                lane: 0,
-                lanes: 1,
-                instance,
-                adapter_only: false,
-                scratch: engine::ScratchPlace::None,
-            }],
-            media: Vec::new(),
-            voxels: Vec::new(),
-            shape: None,
-        }))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: vec![lane],
+                attachments: vec![Attachment {
+                    lane: 0,
+                    lanes: 1,
+                    instance,
+                    adapter_only: false,
+                    scratch: engine::ScratchPlace::None,
+                }],
+                media: Vec::new(),
+                voxels: Vec::new(),
+                shape: None,
+            },
+        ))
         .expect("the frame fires");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     (case.readers.iter())
@@ -141,7 +147,11 @@ fn a_tables_rows_answer_what_the_interpreter_answers() {
     let top = chunks.segment_chunks;
     let mut slots = Slots::of(chunks, top - 4, top - 16);
     let mut wrong = Vec::new();
-    for (at, mut case) in (0..).zip(table_stage()) {
+    let mut cases = table_stage();
+    cases.push(integer_unaries());
+    cases.extend(selects_and_scatters());
+    cases.extend(gathers());
+    for (at, mut case) in (0..).zip(cases) {
         let got = fired(&mut loaded, &mut slots, at, &mut case);
         for ((channel, got), want) in case.readers.iter().zip(&got).zip(&case.expected()) {
             if got != want {

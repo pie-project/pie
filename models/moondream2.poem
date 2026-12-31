@@ -1,18 +1,15 @@
 # Moondream 2 (`vikhyatk/moondream2`) as a family: `def model(size, ...)` is
-# the program its arguments name (`-a size=2b`), `moondream2(c)` the model
-# of dimensions `c`. A SigLIP vision encoder with a 2-layer GELU projection
-# MLP (the part `vision`) feeds a Phi-1.5 parallel-block decoder with
-# partial RoPE, fused QKV and a biased LM head. Its weights state no dtype:
-# the deployment's precisions hold them; imported to a target, the table,
-# the head and the tower stay at the compute dtype. Its kv rows are kept at
-# the `kv_dtype` it is given, else at the deployment's kv dtype. A release
-# is read onto it by `importers/moondream2.poem`.
+# the program its arguments name (`-a size=2b`), `moondream2(c)` the model of
+# dimensions `c`. A SigLIP vision encoder with a 2-layer GELU projection MLP
+# (the part `vision`) feeds a Phi-1.5 parallel-block decoder with partial
+# RoPE, fused QKV and a biased LM head. Its kv rows are kept at the `kv_dtype`
+# it is given, else at the deployment's kv dtype. A release is read onto it by
+# `importers/moondream2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
-load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "sized", "published")
 
 # The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
@@ -47,21 +44,36 @@ def image(v):
         std = STD,
     )
 
+def picture(v):
+    """How a picture is read: stretched to the tower's square, the global
+    view, a token a patch, and up to 12 crops as large beside it
+    (`overlap_crop_image`), pooled onto the global view's patches. The run
+    opens after the text's opening and is followed by the query's, as the
+    release's `query` template frames a question."""
+    side = v.patch * v.grid_side
+    return {
+        "frame": {"fixed": {"height": side, "width": side}},
+        "filter": "lanczos",
+        "span": ["", "<|endoftext|>", "<|md_reserved_0|>query<|md_reserved_1|>"],
+        "crops": {"side": side, "patch": v.patch, "margin": v.margin, "most": 12, "opens": True},
+        "ground": None,
+    }
+
 def vision_block(th, ti, heads, eps):
     hd = th // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(th, eps = eps),
-        qkv = linear(th, 3 * th, bias = True, group = "tower"),
-        proj = linear(th, th, bias = True, group = "tower"),
+        qkv = linear(th, 3 * th, bias = True),
+        proj = linear(th, th, bias = True),
         ln2 = layernorm(th, eps = eps),
-        fc1 = linear(th, ti, bias = True, group = "tower"),
-        fc2 = linear(ti, th, bias = True, group = "tower"),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
     )
 
-    def forward(s, y, segments):
+    def forward(s, y):
         q, k, v = ops.gather.split_qkv(s.qkv(s.ln1(y)), th, th)
-        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        o = ops.attention(q, k, v, hd, sm_scale)
         y = residual_add(s.proj(o), y)
         return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln2(y)))), y)
 
@@ -101,34 +113,33 @@ def crop_pool(v, y, inputs):
     pad = iota_like(u, hd - 2 * side) * 0.0
     col = iota_like(u, v.hidden)
     at = col - (col / float(hd)).floor() * float(hd)
-    q = ops.gather.concat_cols([q, pad]).gather_cols(at).cast(dtype.bf16)
-    k = ops.gather.concat_cols([k, pad]).gather_cols(at).cast(dtype.bf16)
-    return ops.attn.dense(q, k, y, inputs.run_segments(), hd, 1.0)
+    q = ops.gather.concat_cols([q, pad]).gather_cols(at).cast()
+    k = ops.gather.concat_cols([k, pad]).gather_cols(at).cast()
+    return ops.attention(q, k, y, hd, 1.0, within = "run")
 
 def vision_tower(v, out_dim):
     th = v.hidden
     patch_w = 3 * v.patch * v.patch
     positions = v.grid_side * v.grid_side
     s = struct(
-        patch_emb = linear(patch_w, th, bias = True, group = "tower"),
+        patch_emb = linear(patch_w, th, bias = True),
         pos_emb = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
         post_ln = layernorm(th, eps = v.eps),
-        proj_fc1 = linear(2 * th, v.proj_inner, bias = True, group = "tower"),
-        proj_fc2 = linear(v.proj_inner, out_dim, bias = True, group = "tower"),
+        proj_fc1 = linear(2 * th, v.proj_inner, bias = True),
+        proj_fc2 = linear(v.proj_inner, out_dim, bias = True),
     )
 
     def forward(s, inputs):
         # Its code cuts at most 12 crops beside the global view.
         pixels = inputs.pixels(patch_w, rows = most(13 * positions))
         x = ops.gather.pixels(pixels, MEAN, STD, "chw", 1)
-        segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_emb(x)
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
+        ids, weights = ops.gather.grid_taps(grid, "corners", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_emb, positions), y)
         for b in s.blocks:
-            y = b(y, segments)
+            y = b(y)
         y = s.post_ln(y)
         return s.proj_fc2(gelu_tanh(s.proj_fc1(ops.gather.concat_cols([y, crop_pool(v, y, inputs)]))))
 
@@ -146,11 +157,10 @@ def phi_attention(c):
     )
 
     def forward(s, x, inputs, positions):
-        pages = inputs.kv(s.kv)
         q, k, v = ops.gather.split_qkv(s.qkv(x), q_w, kv_w)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, pictures = True)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, mask = True, pictures = True)
         return s.proj(o)
 
     return module(s, forward)
@@ -161,12 +171,11 @@ def phi_layer(c):
         attn = phi_attention(c),
         fc1 = linear(c.hidden, c.inter, bias = True),
         fc2 = linear(c.inter, c.hidden, bias = True),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions):
         x = s.ln(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.attn(x, inputs, positions)
         m = s.fc2(gelu_tanh(s.fc1(x)))
         return residual_add(m, residual_add(o, y))
 
@@ -191,11 +200,11 @@ def fourier(x, rows, n):
     cols = [x] if len(rows) == 1 else ops.gather.split_cols(x, [1] * len(rows))
     f = None
     for xi, w in zip(cols, rows):
-        scaled = (xi.cast(dtype.bf16).cast(dtype.f32) * (2.0 * PI)).cast(dtype.bf16)
+        scaled = (xi.cast().cast(dtype.f32) * (2.0 * PI)).cast()
         term = ops.elemwise.mul(iota_like(xi, n) * 0.0 + scaled.cast(dtype.f32), w.cast(dtype.f32))
         f = term if f == None else f + term
-    f = f.cast(dtype.bf16).cast(dtype.f32)
-    return ops.gather.concat_cols([f.cos(), f.sin()]).cast(dtype.bf16)
+    f = f.cast().cast(dtype.f32)
+    return ops.gather.concat_cols([f.cos(), f.sin()]).cast()
 
 def places(r):
     """What a guest asking for places reads: each task's prompt opening
@@ -221,7 +230,7 @@ def places(r):
 
 def region(c):
     r = c.region
-    linear_r = lambda i, o: linear(i, o, bias = True, group = "region")
+    linear_r = lambda i, o: linear(i, o, bias = True)
     s = struct(
         coord_features = weight([r.coord_feat // 2]),
         coord_encoder = linear_r(r.coord_feat, c.hidden),
@@ -257,10 +266,10 @@ def moondream2(c):
     """The Moondream 2 model of dimensions `c`, its vision tower the part
     `vision`."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [phi_layer(c) for _ in range(c.layers)],
         post_ln = layernorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        head = linear(c.hidden, c.vocab, bias = True),
         tower = vision_tower(c.vision, c.hidden),
         region = region(c),
         tokenizer = TOKENIZER,
@@ -276,33 +285,27 @@ def moondream2(c):
         towered = s.tower(inputs) if s.tower != None else None
         y = s.embed(inputs.tokens())
         if placed != None:
-            spatial = placed.input("spatial", dtype.f32, "row", 2)
+            spatial = placed.input("spatial", "row", 2, dtype.f32)
             y = merge([s.region(y.on(spatial_rows), placed.tokens(), spatial, None), y.on(~spatial_rows)])
         if towered != None:
             imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            y = imaged.place(towered).everywhere()
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.post_ln(y), inputs.readout_rows())
+        x = s.post_ln(y).read()
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
         if placed != None:
-            coords, sizes = s.region(None, None, None, ops.gather.rows(y.on(spatial_rows), placed.readout_rows()))
+            coords, sizes = s.region(None, None, None, y.on(spatial_rows).read())
             output("coord", coords)
             output("size", sizes)
-
-    # Imported to `target`: the decoder's projections at the target; the
-    # table, the head and the tower at the compute dtype.
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target), "tower": compute(target), "region": compute(target)}
 
     return program(
         s,
         forward,
         parts = {"vision": "tower", "region": "region"},
         media = {"vision": image(c.vision)},
-        precisions = precisions,
-        meta = published(c, {"places": places(c.region)}),
+        meta = published(c, {"picture": picture(c.vision), "places": places(c.region)}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -337,9 +340,9 @@ SAMPLING = {"temperature": 0.5, "top_p": 0.3}
 
 def config(size = "2b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "moondream2")
+    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "moondream2", context = 2048)
 
 def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where

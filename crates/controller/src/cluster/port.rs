@@ -53,6 +53,10 @@ pub fn call_deadline() -> Duration {
 /// hold.
 const STATE_TICK: Duration = Duration::from_secs(1);
 
+/// The epoch of the views handed out while no policy runs: below every
+/// host's, so that a host's first view is news to who waits.
+pub(crate) const NO_POLICY: u64 = 1;
+
 /// Why the policies did not load.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -299,7 +303,7 @@ impl Host {
         }
         let courier = views.keys().all(|other| other.0 > gateway.0);
         let mut view = decisions_of(&self.shared, gateway, courier);
-        view.epoch = 1;
+        view.epoch = NO_POLICY + 1;
         let (tx, rx) = watch::channel(view);
         views.insert(gateway, tx);
         rx
@@ -313,7 +317,7 @@ impl Host {
             return view.subscribe();
         }
         let mut view = pool_orders_of(&self.shared, pool);
-        view.epoch = 1;
+        view.epoch = NO_POLICY + 1;
         let (tx, rx) = watch::channel(view);
         views.insert(pool, tx);
         rx

@@ -118,7 +118,10 @@ impl BodyOut {
                 BodyPart::End => break,
             }
             if all.len() > most {
-                return Err(format!("the request body is past the {most}-byte limit"));
+                return Err(format!(
+                    "the request's body is past the {most} bytes this server takes \
+                     (`[server] max_upload`)"
+                ));
             }
         }
         Ok(all.into())

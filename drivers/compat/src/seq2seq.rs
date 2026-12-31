@@ -71,6 +71,12 @@ impl Attending {
         })
     }
 
+    /// The input its memory's rows are read on, by which an encoder writes
+    /// them.
+    pub fn memory(&self) -> &str {
+        &self.input
+    }
+
     /// The width of a memory row.
     pub fn width(&self) -> u32 {
         self.width

@@ -77,6 +77,14 @@ pub struct WeightShape {
     /// would leave conversations only what the weights do not take.
     #[serde(default)]
     pub reclaimable: bool,
+    /// The most staging slots one read of the shape's atoms uses (a layer's
+    /// experts), for an engine that copies the atoms it misses on before the
+    /// op that reads them more than once; 0 for one that does not. Past the
+    /// floor they are a runtime's to lend, from chunks no state needs, and
+    /// to take back: with fewer, the engine reads what they do not seat where
+    /// it lies.
+    #[serde(default)]
+    pub staged: u32,
 }
 
 impl WeightShape {

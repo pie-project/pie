@@ -23,6 +23,9 @@ unsafe impl Sync for Resolved {}
 
 /// The ordinal of the device bound to this thread.
 pub(crate) fn current_device() -> Result<i32, Fault> {
+    if crate::kernels_cuda::jit::device::cardless() {
+        return Ok(0);
+    }
     let api = api("hipGetDevice")?;
     let mut ordinal: i32 = 0;
     // SAFETY: `ordinal` is a live local out-parameter.

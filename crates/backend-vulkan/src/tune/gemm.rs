@@ -95,10 +95,10 @@ pub struct Measured {
 }
 
 impl Measured {
-    /// What `pie tune --refit` reads back.
+    /// What `pie-tune --refit` reads back.
     #[must_use]
     pub fn to_text(&self, device: &str) -> String {
-        let mut out = format!("# pie tune measurements, kernel.gemm.path, {device}\n");
+        let mut out = format!("# pie-tune measurements, kernel.gemm.path, {device}\n");
         for p in &self.candidates {
             let _ = writeln!(out, "candidate {}", body(p));
         }

@@ -10,7 +10,6 @@ const GDN_RECURRENT: &str = "ssm/gdn_recurrent.cu";
 pub fn gated_delta(
     ctx: &Ctx,
     qkv: Tensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -21,37 +20,22 @@ pub fn gated_delta(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
 
-    const SMEM_ARM_WIDTH: u32 = 128;
-
-    const SMEM_BV: u32 = 128;
-
-    let _ = z;
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "gdn_step", true, false, false)?;
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
-    if fused_fits(&shape, state, &rows, qkv, y) {
+    // (the streamed step loads eight 2-byte elements at once)
+    if qkv.dtype == Dtype::Bf16 && fused_fits(&shape, state, &rows, qkv, y) {
         return shape.decode_fused(ctx, OP, qkv, gates, state, y);
     }
     let staged = shape.stage(ctx, OP, qkv, gates, StagePlanes::Step)?;
 
-    let (entrypoint, launch) = if v_dim == SMEM_ARM_WIDTH && k_dim == SMEM_ARM_WIDTH {
-        (
-            "::pie::ssm::gdn_step_smem<::pie::ssm::gqa_smem_bv>",
-            Launch::grid([v_dim.div_ceil(SMEM_BV), shape.n, v_heads], [SMEM_BV, 1, 1])
-                .smem(k_dim * SMEM_BV * 2 + 2 * k_dim * FLOAT),
-        )
-    } else {
-        (
-            "::pie::ssm::gdn_step<::pie::ssm::state_bf16, false>",
-            Launch::grid([shape.n, v_heads, 1], [GDN_BLOCK, 1, 1]).smem(2 * k_dim * FLOAT),
-        )
-    };
     ctx.fire(
         OP,
-        Fire::at(kernel(GDN_RECURRENT, entrypoint)).apply(launch),
+        Fire::at(kernel(GDN_RECURRENT, "::pie::ssm::gdn_step"))
+            .apply(Launch::grid([shape.n, v_heads, 1], [GDN_BLOCK, 1, 1]).smem(2 * k_dim * FLOAT)),
         &[
             ArgValue::Ptr(staged.q_norm),
             ArgValue::Ptr(staged.k_norm),
@@ -88,8 +72,8 @@ const PRODUCT_BK: u32 = 128;
 /// where none), a prompt's snapshots land the state after their rows, and
 /// each own row past the commit lands its keys and corrected values (a
 /// decode step's its gates too) in the lane's buffer. A warp holds 32 value
-/// columns of a head's state whole, so the key width is at most 128; the
-/// state f32 or bf16, `y` f32 or bf16.
+/// columns of a head's state whole, so the key width is at most 128; `y` f32
+/// or bf16.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product(
     ctx: &Ctx,
@@ -104,7 +88,7 @@ pub fn gated_delta_product(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
     const BK: u32 = PRODUCT_BK;
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, qkv.dtype)?;
     dtype_dispatch!(OP, gates.dtype, { F32 => () });
     nonzero(OP, "the key heads this statement states", k_heads)?;
     nonzero(OP, "the value heads this statement states", v_heads)?;
@@ -152,12 +136,8 @@ pub fn gated_delta_product(
             ),
         ));
     }
+    f32_state(OP, state)?;
     seated(OP, state, "gdn_product", true, true, false)?;
-    let state_t = match state.slab.dtype {
-        Dtype::F32 => "float",
-        Dtype::Bf16 => "::pie::ssm::state_bf16",
-        dtype => return Err(Error::DtypeUnsupported { op: OP, dtype }),
-    };
     let out_t = match y.dtype {
         Dtype::F32 => "float",
         Dtype::Bf16 => "::pie::bf16",
@@ -180,7 +160,7 @@ pub fn gated_delta_product(
     } else {
         crate::kernels_cuda::Snapshots::NONE.args()
     };
-    let entry = format!("::pie::ssm::gdn_product<{state_t}, {out_t}, {BK}>");
+    let entry = format!("::pie::ssm::gdn_product<{out_t}, {BK}, {elem}>");
     ctx.fire(
         OP,
         Fire::at(kernel(GDN_RECURRENT, &entry)).apply(
@@ -215,12 +195,14 @@ pub fn gated_delta_product(
 
 /// Folds each beam group's fold rows (`carry`'s planes gates, keys,
 /// corrected values) into its gated-delta-product state, as a decode step
-/// folds them, the state stored once ([`gated_delta_fold`]'s table).
+/// folds them, the state stored once ([`gated_delta_fold`]'s table). The keys
+/// are held in the rows' element, `keys`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product_fold(
     ctx: &Ctx,
     state: &RecurrentPool,
     (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+    keys: Dtype,
     carry: &Carry,
     folds: Tensor,
     groups: u32,
@@ -243,10 +225,11 @@ pub fn gated_delta_product_fold(
             ),
         ));
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     ctx.fire(
         OP,
-        Fire::at(product_fold_kernel(state.slab.dtype)?).apply(
+        Fire::at(product_fold_kernel(conv1d::element(OP, keys)?)).apply(
             Launch::grid([v_dim.div_ceil(WARP), v_heads, 1], [WARP, 1, 1])
                 .smem(householder * k_dim * FLOAT),
         ),
@@ -264,24 +247,12 @@ pub fn gated_delta_product_fold(
     )
 }
 
-/// The gated delta product's group fold kernel ([`gated_delta_product_fold`])
-/// over a state of `dtype`.
-pub(super) fn product_fold_kernel(
-    dtype: Dtype,
-) -> Result<&'static crate::kernels_cuda::jit::Kernel, Error> {
-    Ok(match dtype {
-        Dtype::F32 => kernel(GDN_RECURRENT, "::pie::ssm::gdp_fold<float, 128>"),
-        Dtype::Bf16 => kernel(
-            GDN_RECURRENT,
-            "::pie::ssm::gdp_fold<::pie::ssm::state_bf16, 128>",
-        ),
-        dtype => {
-            return Err(Error::DtypeUnsupported {
-                op: "ssm.gated_delta group fold",
-                dtype,
-            });
-        }
-    })
+/// The gated delta product's group fold kernel ([`gated_delta_product_fold`]).
+pub(super) fn product_fold_kernel(elem: &str) -> &'static crate::kernels_cuda::jit::Kernel {
+    kernel(
+        GDN_RECURRENT,
+        &format!("::pie::ssm::gdp_fold<{PRODUCT_BK}, {elem}>"),
+    )
 }
 
 /// The shared memory a block of the carried step stages a chunk of buffered
@@ -321,15 +292,14 @@ fn fused_fits(
 const FUSED_WARPS: u32 = 4;
 
 /// Warps per block of the fused step where the SM's shared memory seats two
-/// four-warp blocks (100 KiB: A40, L40S): the same eight warps in one block,
-/// which streams the eight value tiles of a head's state rows together where
-/// two blocks each streamed half of every row. Qwen3.8-27B's mini at 128
-/// rows on an A40: 818 to 780 us a step of a layer.
+/// four-warp blocks (164 KiB: A100): the same eight warps in one block, which
+/// streams the eight value tiles of a head's state rows together where two
+/// blocks each streamed half of every row.
 const FUSED_WARPS_WIDE: u32 = 8;
 
 /// The bytes one warp's stage of the fused step streams: its state tile, the
 /// q and k rows, its value slice and the two gates.
-const FUSED_STAGE: u32 = 4096 + 512 + 32 + 32;
+const FUSED_STAGE: u32 = 8192 + 512 + 32 + 32;
 
 /// The shared memory the runtime keeps a block.
 const BLOCK_RESERVED: u32 = 1024;
@@ -461,9 +431,11 @@ pub fn gated_delta_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, gated.ba.dtype, { Bf16 => () });
-    dtype_dispatch!(OP, gated.dt_bias.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, qkv.dtype)?;
+    debug_assert!(
+        gated.ba.dtype == qkv.dtype && gated.dt_bias.dtype == qkv.dtype,
+        "`{OP}` reads its rows, its gates' rows and their bias in one element"
+    );
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     debug_assert_eq!(
         gated.a_log.dtype,
@@ -473,6 +445,7 @@ pub fn gated_delta_carried(
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     seated(OP, state, "gdn_step_carried", true, false, false)?;
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     if !fused_fits(&shape, state, &rows, qkv, y) {
         return Err(refuse(
@@ -485,6 +458,40 @@ pub fn gated_delta_carried(
     }
     #[allow(clippy::cast_precision_loss)]
     let q_scale = (k_dim as f32).sqrt().recip();
+    if qkv.dtype != Dtype::Bf16 {
+        const WARPS: u32 = 4;
+        let tiles = v_heads * (v_dim / FUSED_BV);
+        return ctx.fire(
+            OP,
+            Fire::at(kernel(
+                GDN_RECURRENT,
+                &format!("::pie::ssm::gdn_step_carried_plain<{WARPS}, {elem}>"),
+            ))
+            .apply(Launch::grid(
+                [tiles.div_ceil(WARPS), shape.n, 1],
+                [32 * WARPS, 1, 1],
+            )),
+            &[
+                qkv.arg(),
+                gates.arg(),
+                gated.ba.arg(),
+                gated.dt_bias.arg(),
+                gated.a_log.arg(),
+                rows.arg(),
+                y.arg(),
+                stated(OP, k_heads)?.arg(),
+                stated(OP, v_heads)?.arg(),
+                stated(OP, k_dim)?.arg(),
+                stated(OP, v_dim)?.arg(),
+                stated(OP, shape.conv_dim)?.arg(),
+                q_scale.arg(),
+                state.write_state.arg(),
+                state.write_state_mask.arg(),
+                carry.arg(),
+                ctx.stage(),
+            ],
+        );
+    }
     let sms = ctx.multiprocessors().unwrap_or(148);
     let tiles = shape
         .n
@@ -584,7 +591,7 @@ pub fn gated_delta_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, qkv.dtype)?;
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -598,12 +605,17 @@ pub fn gated_delta_tail(
             ),
         ));
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let tiles = v_heads * (v_dim / FUSED_BV);
     let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
     ctx.fire(
         OP,
-        Fire::at(kernel(GDN_RECURRENT, "::pie::ssm::gdn_tail_corrected<4>")).apply(Launch::grid(
+        Fire::at(kernel(
+            GDN_RECURRENT,
+            &format!("::pie::ssm::gdn_tail_corrected<{WARPS}, {elem}>"),
+        ))
+        .apply(Launch::grid(
             [tiles.div_ceil(WARPS), lanes, 1],
             [32 * WARPS, 1, 1],
         )),
@@ -654,7 +666,7 @@ pub fn gated_delta_fold(
     if groups == 0 {
         return Ok(());
     }
-    dtype_dispatch!(OP, dt_bias.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, dt_bias.dtype)?;
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     if k_dim > 128
         || !k_dim.is_multiple_of(16)
@@ -670,10 +682,11 @@ pub fn gated_delta_fold(
             ),
         ));
     }
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     ctx.fire(
         OP,
-        Fire::at(fold_kernel()).apply(Launch::grid([v_heads, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(fold_kernel(elem)).apply(Launch::grid([v_heads, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
             dt_bias.arg(),
@@ -698,28 +711,26 @@ pub fn carry_split_bytes(sms: u32) -> u64 {
 }
 
 /// The gated delta's group fold kernel ([`gdn_fold`]).
-pub(super) fn fold_kernel() -> &'static crate::kernels_cuda::jit::Kernel {
-    kernel(GDN_RECURRENT, "::pie::ssm::gdn_fold")
+pub(super) fn fold_kernel(elem: &str) -> &'static crate::kernels_cuda::jit::Kernel {
+    kernel(GDN_RECURRENT, &format!("::pie::ssm::gdn_fold<{elem}>"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Four blocks of the fused step where the SM holds them, as on a B200
-    /// (228 KiB) or an A100 (164 KiB); one block of eight warps on a 100 KiB
-    /// SM, which holds two of four; the profile's fewer where it asks
-    /// (A100's three).
+    /// Three four-warp blocks of the fused step on a B200's SM (228 KiB); one
+    /// block of eight warps on an A100's (164 KiB), which holds two of four;
+    /// one of four on a 100 KiB SM; the profile's fewer where it asks.
     #[test]
     fn the_fused_step_seats_what_the_sm_holds() {
-        assert_eq!(fused_seats(Some(233_472), 4), (4, 4));
-        assert_eq!(fused_seats(Some(167_936), 4), (4, 4));
-        assert_eq!(fused_seats(Some(102_400), 4), (8, 1));
-        assert_eq!(fused_seats(Some(102_400), 3), (8, 1));
-        assert_eq!(fused_seats(Some(102_400), 1), (4, 1));
+        assert_eq!(fused_seats(Some(233_472), 4), (4, 3));
+        assert_eq!(fused_seats(Some(233_472), 1), (4, 1));
+        assert_eq!(fused_seats(Some(167_936), 4), (8, 1));
+        assert_eq!(fused_seats(Some(167_936), 2), (8, 1));
+        assert_eq!(fused_seats(Some(167_936), 1), (4, 1));
+        assert_eq!(fused_seats(Some(102_400), 4), (4, 1));
         assert_eq!(fused_seats(Some(16_384), 4), (4, 1));
         assert_eq!(fused_seats(None, 4), (4, 4));
-        assert_eq!(fused_seats(Some(167_936), 3), (4, 3));
-        assert_eq!(fused_seats(Some(167_936), 2), (4, 2));
     }
 }

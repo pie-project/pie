@@ -1,5 +1,5 @@
 //! A program states the dtype its release computes in (`program(...,
-//! compute = dtype.f16)`), and a deployment's weights knob still chooses
+//! compute = dtype.f16)`), and a deployment's target still chooses
 //! what its weights are stored as. With no target, a weight stating no
 //! dtype is held at the program's compute dtype; with one, at the target's.
 //! An engine whose f16 products read f16 weights only refuses at load,
@@ -12,19 +12,20 @@ use poem_ir::{Dtype, Platform};
 fn trace(weights: Option<Dtype>) -> poem_ir::Trace {
     let entry = r#"
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 16).cast(dtype.f16)
+    x = inputs.input("x", "row", 16, dtype.f32).cast(dtype.f16)
     output("y", s.proj(x).cast(dtype.f32))
 
 def model():
     return program(struct(proj = linear(16, 8, bias = True)), forward, compute = dtype.f16)
 "#;
     let source = Source::files([("half.poem", entry.to_string())]).unwrap();
-    let knobs = Knobs {
-        weights,
-        ..Knobs::default()
-    };
-    Program::open(&source, "half.poem")
-        .and_then(|p| p.trace("half", Platform::Cuda, &knobs))
+    let program = Program::open(&source, "half.poem").unwrap_or_else(|e| panic!("{e:#}"));
+    let mut knobs = Knobs::default();
+    if let Some(target) = weights {
+        knobs.precisions = program.laid(target, &knobs).expect("a plain target");
+    }
+    program
+        .trace("half", Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 

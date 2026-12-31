@@ -1,0 +1,123 @@
+# The MOSS-Transcribe-Diarize family (`OpenMOSS-Team/MOSS-Transcribe-Diarize`):
+# `def model(size, ...)` is the program its arguments name (`-a size=0p9b`),
+# `moss_transcribe_diarize(c)` the model of dimensions `c`, read onto by
+# `importers/moss_transcribe_diarize.poem`. Whisper Medium's encoder, each 30
+# seconds of a clip a window of its own, in front of a dense Qwen3 that reads
+# its rows, each four as one through an adaptor, in place of its audio tokens'
+# embeddings. Three readings: `audio.conv`, `audio.encode` and `text`.
+#
+# It writes who speaks when, `[0.48][S01]Welcome.[1.66]`: each segment's
+# start, its speaker, numbered as the clip has them, its text and its end.
+
+load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
+load("./lib/speech.poem", "HEARING", "mel_stem", "spoken", "thinker", "whisper_encoder")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN3_SPECIALS")
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151672,
+    nfc = True,
+    split = QWEN2_SPLIT_REGEX,
+    specials = dict(QWEN3_SPECIALS, **{
+        "<|audio_start|>": 151669,
+        "<|audio_end|>": 151670,
+        "<|audio_pad|>": 151671,
+    }),
+)
+
+# What the release asks of a clip where a user asks nothing else
+# (`moss_transcribe_diarize/inference_utils.py`, `DEFAULT_PROMPT`), and how
+# its `examples/prompts.md` adds the words to listen for.
+ASKED = "请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。"
+HOTWORDS = "热词提示：{context}"
+
+def inlet(c):
+    """The rows the encoder makes, four as one, to the trunk's."""
+    s = struct(
+        fc1 = linear(c.audio_out, c.hidden, bias = True),
+        fc2 = linear(c.hidden, c.hidden, bias = True),
+        norm = layernorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, x):
+        return [s.norm(s.fc2(s.fc1(x).silu()))]
+
+    return module(s, forward)
+
+def moss_transcribe_diarize(c):
+    """The MOSS-Transcribe-Diarize model of dimensions `c`."""
+    s = struct(
+        audio = struct(conv = mel_stem(c.ear), encoder = whisper_encoder(c.ear)),
+        text = thinker(c, inlet(c)),
+        tokenizer = TOKENIZER,
+    )
+    meta = {
+        "context": c.context,
+        "audio": dict(
+            HEARING,
+            mels = c.ear.mel_bins,
+            # Every 30 seconds heard apart, the last padded with silence.
+            pad_to = 480000,
+            chunk = 2 * c.ear.max_src,
+            grid = "channels",
+            convs = [[3, 1, 1], [3, 2, 1]],
+            window = c.ear.max_src,
+            # The seconds said between a clip's rows, every fifth.
+            marks = {"every": 5, "rows_a_second": 12.5},
+        ),
+        "transcribe": {
+            "head": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|audio_start|>",
+            "pad": "<|audio_pad|>",
+            "tail": "<|audio_end|>\n" + ASKED + "{context}<|im_end|>\n<|im_start|>assistant\n",
+            "context": HOTWORDS,
+            "answer": "",
+            "stops": ["<|im_end|>", "<|endoftext|>"],
+            # Its `generation_config.json`'s `"max_new_tokens": 5120`, and
+            # more for long audio.
+            "cap": {"grows": {"least": 5120, "a_second": 8}},
+            "languages": {},
+            "segments": "speakers",
+        },
+    }
+    return program(s, spoken, meta = meta)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # MOSS-Transcribe-Diarize 0.9B (`OpenMOSS-Team/MOSS-Transcribe-Diarize`).
+    "0p9b": struct(
+        vocab = 151936,
+        layers = 28,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        tied = True,
+        theta = 1000000.0,
+        eps = 1e-6,
+        # Four of the encoder's rows.
+        audio_out = 4096,
+        ear = struct(
+            mel_bins = 80,
+            d_model = 1024,
+            heads = 16,
+            ffn = 4096,
+            enc_layers = 24,
+            max_src = 1500,
+            eps = 1e-5,
+        ),
+    ),
+}
+
+def config(size = "0p9b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MOSS-Transcribe-Diarize", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 131072)
+
+def model(size = "0p9b", layers = None, kv_dtype = None, **overrides):
+    """MOSS-Transcribe-Diarize of the size `size` names (`SIZES`); `layers`
+    layers of its Qwen3 deep where given (a miniature reading its
+    checkpoint's first layers); its kv rows at the dtype `kv_dtype` names
+    (`"e4m3"`), the deployment's where none."""
+    return moss_transcribe_diarize(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

@@ -109,12 +109,12 @@ def _pat_pool_attention(selected, rotated, floored):
         heads = p.u32("heads")
         if selected:
             po, plse = ops.attn.pool_lse(
-                q, positions, requests, entries, ratio, heads, d, sm_scale,
-                p.rows("selection", W, dtype.i32), p.u32("top_k"),
+                q, positions, entries, ratio, heads, d, sm_scale,
+                p.rows("selection", W, dtype.i32), p.u32("top_k"), request_of_token = requests,
             )
         else:
             po, plse = ops.attn.pool_lse(
-                q, positions, requests, entries, ratio, heads, d, sm_scale, None, None
+                q, positions, entries, ratio, heads, d, sm_scale, request_of_token = requests
             )
         p.name("po", po)
         p.name("plse", plse)
@@ -1533,6 +1533,123 @@ def _ds_rows_packed(call):
     return _ds_rows_packed_slot(call, "")
 
 # 1. attn.kv_append (DS FP8/MX8/NV4 + BF16 & E4M3 explicit + optional kv_envelope update + shared K=V)
+_FLOATS = {dtype.bf16: "::pie::bf16", dtype.f32: "float"}
+
+# The element a plain kernel reads and writes a cache at.
+def _cache_element(call):
+    if call.attr("kv_f32", False):
+        return "float"
+    if call.attr("kv_bf16", False):
+        return "::pie::bf16"
+    if call.attr("kv_fp8", False):
+        return "__nv_fp8_e4m3"
+    return None
+
+# `attn.paged` over f32 rows or an f32 cache: a block a (row, head), every
+# form of the op, with no schedule and no scratch (`paged_plain.cu`).
+def _paged_plain(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    kv = _cache_element(call)
+    if t == None or kv == None or call.dtype("o") != call.dtype("q"):
+        return None
+    head_dim = call.attr("head_dim", 0)
+    kv_heads = call.attr("heads", 0)
+    if head_dim <= 0 or kv_heads <= 0 or call.cols("q") % head_dim != 0:
+        return None
+    heads = call.cols("q") // head_dim
+    if heads % kv_heads != 0:
+        return None
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    v_stride = call.attr("kv_page_stride_v_elems", 0)
+    # The query, the running sum, and a score a thread.
+    threads = 128
+    smem = 4 * (2 * head_dim + threads)
+    if k_stride <= 0 or v_stride <= 0 or smem > dev.max_smem_optin:
+        return None
+    given = lambda slot: IN(slot, offset = False) if call.has(slot) else NULL_PTR
+    return launch(
+        source = "paged_plain.cu",
+        entry = "::pie::attn::paged_plain<{}, {}>".format(t, kv),
+        grid = [call.bucket_rows, heads, 1],
+        block = [threads, 1, 1],
+        smem = smem,
+        args = [
+            IN("q", offset = False),
+            KV_K("cache"),
+            KV_V("cache"),
+            SEQ_KV_META,
+            WINDOW,
+            given("ceiling"),
+            given("floor"),
+            given("selection"),
+            given("bias"),
+            OUT("o", offset = False),
+            OUT("lse", offset = False) if call.has("lse") else NULL_PTR,
+            i32_val(heads),
+            i32_val(kv_heads),
+            i32_val(head_dim),
+            u64_val(k_stride),
+            u64_val(v_stride),
+            f32_val(call.attr("sm_scale", 1.0)),
+        ] + [i32_val(call.attr(at, 0)) for at in ["window", "causal", "ahead", "picks", "ratio", "per_head", "extent", "log_floor"]] + [f32_val(call.attr("log_alpha", 0.0))],
+    )
+
+kernel(
+    "attn.paged_plain",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "cache", "ceiling", "floor", "selection", "bias"],
+    outs = ["o", "lse"],
+    attrs = ["head_dim", "heads", "sm_scale", "window", "causal", "ahead", "picks", "ratio", "per_head", "extent", "log_floor", "log_alpha"],
+    variants = [
+        variant(when = {"q.dtype": dtype.f32}, configure = _paged_plain),
+        variant(when = {"q.dtype": dtype.bf16}, configure = _paged_plain),
+    ],
+)
+
+def _kv_append_plain(call, dev):
+    t = _FLOATS.get(call.dtype("k"))
+    kv = _cache_element(call)
+    rows = call.attr("k_rows", 0)
+    width = call.cols("k")
+    if t == None or kv == None or rows <= 0:
+        return None
+    # bf16 rows into a cache of their own element are the fast append's.
+    if call.dtype("k") == dtype.bf16 and not call.attr("kv_f32", False):
+        return None
+    if call.has("v") and (call.dtype("v") != call.dtype("k") or call.cols("v") != width or call.rows("v") != rows):
+        return None
+    hnd = call.attr("kv_layout_hnd", False)
+    head_dim = call.attr("kv_seq_stride", 0) if hnd else call.attr("kv_head_stride", 0)
+    page_size = call.attr("kv_page_size", 0)
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    v_stride = call.attr("kv_page_stride_v_elems", 0)
+    if head_dim <= 0 or width % head_dim != 0 or page_size <= 0 or k_stride <= 0 or v_stride <= 0:
+        return None
+    return launch(
+        source = "paged_plain.cu",
+        entry = "::pie::attn::kv_append_plain<{}, {}>".format(t, kv),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("k", offset = False),
+            IN("v", offset = False) if call.has("v") else IN("k", offset = False),
+            KV_K("cache"),
+            KV_V("cache"),
+            IN("write_page", offset = False),
+            IN("write_offset", offset = False),
+            IN_AUX("cache", 7),
+            i32_val(rows),
+            i32_val(page_size),
+            i32_val(width // head_dim),
+            i32_val(head_dim),
+            u64_val(k_stride),
+            u64_val(v_stride),
+            i32_val(1 if hnd else 0),
+            WINDOW,
+        ],
+    )
+
 def _kv_append(call, dev):
     k_rows = call.attr("k_rows", 0)
     k_cols = call.cols("k")
@@ -1641,12 +1758,15 @@ kernel(
     attrs = ["k_rows", "num_requests"],
     variants = [
         variant(when = {"k.dtype": dtype.bf16}, configure = _kv_append),
+        variant(when = {"k.dtype": dtype.bf16}, configure = _kv_append_plain),
+        variant(when = {"k.dtype": dtype.f32}, configure = _kv_append_plain),
     ],
 )
 
 # 2. attn.dense (bidirectional segmented dense attention)
 def _dense_bidirectional(call, dev):
-    if call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+    dt = call.dtype("q")
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
     head_dim = call.attr("head_dim", 0)
     if head_dim <= 0 or head_dim > 256:
@@ -1674,7 +1794,7 @@ def _dense_bidirectional(call, dev):
     # a head a block, 16 a warp, bf16 `mma.sync` for `Q Kᵀ` and `P V`. Up to
     # 96 columns, in pairs; its output may differ from the kernels below in a
     # last bf16 bit (P rounds to bf16 before `P V`).
-    if head_dim <= 96 and head_dim % 2 == 0 and dev.sm_major >= 8:
+    if dt == dtype.bf16 and head_dim <= 96 and head_dim % 2 == 0 and dev.sm_major >= 8:
         return launch(
             source = "cuda/attn/dense.cu",
             entry = "::pie::attn::dense_bidirectional_mma<{}>".format(head_dim),
@@ -1698,7 +1818,7 @@ def _dense_bidirectional(call, dev):
     # A thread a (row, warp) of the kernel below, its answer bit for bit
     # (`dense_bidirectional_rows`): 32 rows of a head a block, sharing each
     # key tile. Its accumulators sit in registers: up to 96 columns, in pairs.
-    if head_dim <= 96 and head_dim % 2 == 0:
+    if dt == dtype.bf16 and head_dim <= 96 and head_dim % 2 == 0:
         return launch(
             source = "cuda/attn/dense.cu",
             entry = "::pie::attn::dense_bidirectional_rows<{}>".format(head_dim),
@@ -1722,7 +1842,7 @@ def _dense_bidirectional(call, dev):
     smem = (head_dim * 5 + 8) * 4
     return launch(
         source = "cuda/attn/dense.cu",
-        entry = "::pie::attn::dense_bidirectional<{}, 4>".format(stamp),
+        entry = "::pie::attn::dense_bidirectional<{}, {}, 4>".format("float" if dt == dtype.f32 else "::pie::bf16", stamp),
         grid = [q_rows, num_q_heads, 1],
         block = [128, 1, 1],
         smem = smem,
@@ -1750,18 +1870,19 @@ kernel(
     attrs = ["head_dim", "sm_scale", "q_rows", "num_segments"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _dense_bidirectional),
+        variant(when = {"q.dtype": dtype.f32}, configure = _dense_bidirectional),
     ],
 )
 
 # 3. attn.voxel (voxel / clip segmented dense attention)
 def _voxel_attn(call, dev):
-    # bf16 rows, or f16 (torch's half attention): q, k, v and o all one
+    # bf16 rows, f16 (torch's half attention) or f32: q, k, v and o all one
     dt = call.dtype("q")
     if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
-    elem = "::pie::f16" if dt == dtype.f16 else "::pie::bf16"
+    elem = {dtype.bf16: "::pie::bf16", dtype.f16: "::pie::f16", dtype.f32: "float"}.get(dt)
 
-    if not call.attr("aligned16", False):
+    if elem == None or not call.attr("aligned16", False):
         return None
     # A row a warp, each lane its `width / 32` columns in registers: a VAE
     # mid block's single head is as wide as its channels (Qwen-Image's 1152).
@@ -1818,13 +1939,18 @@ kernel(
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _voxel_attn),
         variant(when = {"q.dtype": dtype.f16}, configure = _voxel_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _voxel_attn),
     ],
 )
 
 # 3b. attn.rel_pos (Transformer-XL relative-position attention over voxel clips)
 def _rel_pos_attn(call, dev):
-    for slot in ["q", "k", "v", "rel_k", "o"]:
-        if call.dtype(slot) != dtype.bf16:
+    t = _FLOATS.get(call.dtype("q"))
+    w = _FLOATS.get(call.dtype("rel_k"))
+    if t == None or w == None:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != call.dtype("q"):
             return None
     if call.dtype("bias_u") != dtype.f32 or call.dtype("bias_v") != dtype.f32:
         return None
@@ -1866,14 +1992,14 @@ def _rel_pos_attn(call, dev):
     )
     p_proj = launch(
         source = "cuda/attn/rel_pos.cu",
-        entry = "::pie::attn::rel_pos::project",
+        entry = "::pie::attn::rel_pos::project<{}>".format(w),
         grid = [_cdiv(span, 64), _cdiv(width, 64), 1],
         block = [256, 1, 1],
         args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
     )
     p_attn = launch(
         source = "cuda/attn/rel_pos.cu",
-        entry = "::pie::attn::rel_pos::attention<{}>".format(head_dim // 32),
+        entry = "::pie::attn::rel_pos::attention<{}, {}>".format(head_dim // 32, t),
         grid = [_cdiv(q_rows, 4), heads, 1],
         block = [128, 1, 1],
         args = [
@@ -1906,13 +2032,17 @@ kernel(
     attrs = ["heads", "sm_scale", "base", "chunk", "left", "q_rows", "lanes"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rel_pos_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rel_pos_attn),
     ],
 )
 
 # 3c. attn.channel (attention over channels within voxel clips)
 def _channel_attn(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    if t == None:
+        return None
     for slot in ["k", "v", "o"]:
-        if call.dtype(slot) != dtype.bf16:
+        if call.dtype(slot) != call.dtype("q"):
             return None
     if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
         return None
@@ -1933,14 +2063,14 @@ def _channel_attn(call, dev):
     sizes = [i32_val(lanes), i32_val(q_rows), i32_val(width), i32_val(head_dim), GRID_BASE(0)]
     p_score = launch(
         source = "cuda/attn/channel.cu",
-        entry = "::pie::attn::channel::scores",
+        entry = "::pie::attn::channel::scores<{}>".format(t),
         grid = [width, lanes, 1],
         block = [head_dim, 1, 1],
         args = [IN("q", offset = False), IN("k", offset = False), IN("grid", offset = False), SCRATCH] + sizes,
     )
     p_mix = launch(
         source = "cuda/attn/channel.cu",
-        entry = "::pie::attn::channel::mix",
+        entry = "::pie::attn::channel::mix<{}>".format(t),
         grid = [_cdiv(q_rows * width, 256), 1, 1],
         block = [256, 1, 1],
         args = [IN("v", offset = False), IN("grid", offset = False), SCRATCH, OUT("o", offset = False)] + sizes,
@@ -1956,6 +2086,77 @@ kernel(
     attrs = ["head_dim", "q_rows", "lanes"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _channel_attn),
+        variant(when = {"q.dtype": dtype.f32}, configure = _channel_attn),
+    ],
+)
+
+# 3d. attn.voxel_window (each voxel over the box of voxels around it)
+def _voxel_window(call, dev):
+    dt = call.dtype("q")
+    if dt != dtype.bf16 and dt != dtype.f32:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    width = call.cols("q")
+    d = call.attr("head_dim", 0)
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    tiles = call.attr("tiles", 0)
+    if d <= 0 or width <= 0 or width % d != 0 or q_rows <= 0 or lanes <= 0 or tiles <= 0:
+        return None
+    # The voxels a block takes, neighbours that share their boxes' keys.
+    tile = [call.attr(at, 1) for at in ["tile_t", "tile_h", "tile_w"]]
+    voxels = tile[0] * tile[1] * tile[2]
+    if tiles > 2147483647:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != dt or call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    heads = width // d
+    sides = [call.attr(at, 1) for at in ["window_t", "window_h", "window_w"]]
+    planes = [IN("q", offset = False), IN("k", offset = False), IN("v", offset = False), IN("grid", offset = False), OUT("o", offset = False)]
+    sm_scale = call.attr("sm_scale", 0.0)
+    if dt == dtype.bf16 and d % 16 == 0 and d <= 128:
+        block, slices, shape = 2 * voxels, 1, []
+        entry = "::pie::attn::voxel_window::attention_mma<{}, {}, {}, {}>".format(d, tile[0], tile[1], tile[2])
+        # Four steps of 32 keys and values, and who reads each.
+        smem = 4 * 32 * (2 * 2 * (d + 8) + 2)
+        scale = sm_scale * 1.4426950408889634
+    else:
+        block, slices, shape = voxels, _cdiv(d, 32), [i32_val(d)]
+        entry = "::pie::attn::voxel_window::attention<{}, {}, {}, {}>".format("::pie::bf16" if dt == dtype.bf16 else "float", tile[0], tile[1], tile[2])
+        smem = 16 * 4 * (32 + d)
+        scale = sm_scale
+    if smem > dev.max_smem_optin:
+        return None
+    # A launch over a run of the tiles, each run some two tera-operations: any
+    # runs land the same bits.
+    keys = (sides[0] + tile[0] - 1) * (sides[1] + tile[1] - 1) * (sides[2] + tile[2] - 1)
+    run = max(2000000000000 // (4 * width * voxels * keys), 1)
+    run = max(run, _cdiv(tiles, 64))
+    passes = []
+    for first in range(0, tiles, run):
+        passes.append(launch(
+            source = "voxel_window.cu",
+            entry = entry,
+            grid = [min(run, tiles - first), heads, slices],
+            block = [block, 1, 1],
+            smem = smem,
+            args = planes + [i32_val(lanes), i32_val(width)] + shape + [i32_val(first), GRID_BASE(0)]
+                + [i32_val(side) for side in sides] + [f32_val(scale)],
+        ))
+    return plan(passes = passes)
+
+kernel(
+    "attn.voxel_window",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["window_t", "window_h", "window_w", "head_dim", "sm_scale", "q_rows", "lanes", "tile_t", "tile_h", "tile_w", "tiles"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _voxel_window),
+        variant(when = {"q.dtype": dtype.f32}, configure = _voxel_window),
     ],
 )
 
@@ -2040,18 +2241,21 @@ def _mla_kv_append(call, dev):
     k_stride = call.attr("kv_page_stride_k_elems", 0)
     if ckv_rows <= 0 or num_requests <= 0 or page_size <= 0 or k_stride <= 0:
         return None
+    t = _FLOATS.get(call.dtype("kv_c"))
+    kv = _cache_element(call)
+    plain = "::pie::attn::mla::mla_kv_append<{}, {}>".format(t, kv)
     kv_c_cols = call.cols("kv_c")
     if kv_c_cols <= 0:
         return None
     if not call.has("k_pe"):
-        if not call.attr("kv_bf16", False) or call.attr("kv_layout_hnd", False):
+        if t == None or kv == None or call.attr("kv_layout_hnd", False):
             return None
         v_stride = call.attr("kv_page_stride_v_elems", 0)
         if call.attr("kv_seq_stride", 0) != kv_c_cols:
             return None
         return launch(
             source = "cuda/attn/mla/prep.cu",
-            entry = "::pie::attn::mla::mla_kv_append",
+            entry = plain,
             grid = [ckv_rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -2079,7 +2283,7 @@ def _mla_kv_append(call, dev):
     keys_dt = call.attr("kv_keys_dtype", "")
     keys_w = call.attr("kv_keys_width", 0)
 
-    if keys_dt == "u8" and (keys_w == 512 or keys_w == 576):
+    if call.dtype("kv_c") == dtype.bf16 and keys_dt == "u8" and (keys_w == 512 or keys_w == 576):
         rope = keys_w - 512
         if kv_c_cols != 512:
             return None
@@ -2107,14 +2311,14 @@ def _mla_kv_append(call, dev):
             ],
         )
 
-    if call.attr("kv_values_dtype", "") != "bf16":
+    if t == None or kv == None or call.dtype("k_pe") != call.dtype("kv_c") or call.attr("kv_values_dtype", "") != keys_dt:
         return None
     v_stride = call.attr("kv_page_stride_v_elems", 0)
     if v_stride <= 0 or k_pe_rows != ckv_rows:
         return None
     return launch(
         source = "cuda/attn/mla/prep.cu",
-        entry = "::pie::attn::mla::mla_kv_append",
+        entry = plain,
         grid = [ckv_rows, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -2146,6 +2350,7 @@ kernel(
     attrs = ["ckv_rows", "num_requests"],
     variants = [
         variant(when = {"kv_c.dtype": dtype.bf16}, configure = _mla_kv_append),
+        variant(when = {"kv_c.dtype": dtype.f32}, configure = _mla_kv_append),
     ],
 )
 
@@ -2354,7 +2559,9 @@ kernel(
 
 # 11. attn.pool_lse (`compressed/pool_lse_sm80.cu` MMA + `compressed/pool.cu` scalar)
 def _pool_lse(call, dev):
-    if call.dtype("o") != dtype.bf16 or call.dtype("lse") != dtype.f32:
+    t = _FLOATS.get(call.dtype("q"))
+    kv = "float" if call.attr("kv_f32", False) else "::pie::bf16"
+    if t == None or call.dtype("o") != call.dtype("q") or call.dtype("lse") != dtype.f32:
         return None
     if call.dtype("request_of_token") != dtype.i32:
         return None
@@ -2388,7 +2595,8 @@ def _pool_lse(call, dev):
     )
     compact_i = 1 if is_compact else 0
 
-    if call.tuning("pool_mma", False) and (head_dim in [128, 256, 512]):
+    plain = t == "float" or kv == "float"
+    if (not plain) and call.tuning("pool_mma", False) and (head_dim in [128, 256, 512]):
         ld = head_dim + 8
         smem = 2 * 16 * ld * 2 + 4 * 16 * 16 * 4
         return launch(
@@ -2424,7 +2632,7 @@ def _pool_lse(call, dev):
     smem = (head_dim + 128) * 4
     return launch(
         source = "cuda/attn/compressed/pool.cu",
-        entry = "::pie::attn::compressed::pool_lse_paged<{}>".format(sel_s),
+        entry = "::pie::attn::compressed::pool_lse_paged<{}, {}, {}>".format(sel_s, t, kv),
         grid = [o_rows, heads, 1],
         block = [128, 1, 1],
         smem = smem,
@@ -2459,6 +2667,7 @@ kernel(
     attrs = ["ratio", "top_k", "heads", "head_dim", "sm_scale", "o_rows"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _pool_lse),
+        variant(when = {"q.dtype": dtype.f32}, configure = _pool_lse),
     ],
 )
 
@@ -2774,9 +2983,8 @@ kernel(
 
 # 15. attn.index_topk (`index/index.cu` + SM100 `logits_sm100.cu` / `logits_fp4_sm100.cu` + `select.cu`)
 def _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, top_k, r):
-    radix = call.tuning("index_radix", False)
     split_until = call.tuning("index_split_until", 0)
-    if radix and rows <= split_until and score_stride >= 4096:
+    if rows <= split_until and score_stride >= 4096:
         header = 34032
         max_smem = dev.max_smem_optin if dev.max_smem_optin > 0 else 227 * 1024
         room = max(max_smem - header, 0)
@@ -2825,10 +3033,9 @@ def _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, t
                     OUT("selection", offset = False),
                 ],
             )
-    radix_s = "true" if radix else "false"
     return launch(
         source = "cuda/attn/index/select.cu",
-        entry = "::pie::attn::index::pie_index_select_rows<{}>".format(radix_s),
+        entry = "::pie::attn::index::pie_index_select_rows",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
         args = [
@@ -3042,14 +3249,12 @@ def _index_topk(call, dev):
             p2 = _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, top_k, r)
             return plan(passes = [p1, p2], scratch_bytes = scratch_bytes)
 
-    radix_s = "true" if call.tuning("index_radix", False) else "false"
-
     if call.tuning("index_mma", False) and head_dim == 128 and heads <= 64 and page_size < 65536:
         tiles = 1 if heads <= 16 else (2 if heads <= 32 else 4)
         smem = (16 * tiles + 2 * 8 * 16) * (128 + 8) * 2
         return launch(
             source = "cuda/attn/index/index.cu",
-            entry = "::pie::attn::index::index_topk_paged_mma<::pie::bf16, {}, {}, false>".format(tiles, radix_s),
+            entry = "::pie::attn::index::index_topk_paged_mma<::pie::bf16, {}, false>".format(tiles),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             smem = smem,
@@ -3085,7 +3290,7 @@ def _index_topk(call, dev):
 
     return launch(
         source = "cuda/attn/index/index.cu",
-        entry = "::pie::attn::index::index_topk_paged<::pie::bf16, {}>".format(radix_s),
+        entry = "::pie::attn::index::index_topk_paged<::pie::bf16>",
         grid = [rows, 1, 1],
         block = [256, 1, 1],
         scratch_bytes = scratch_bytes,
@@ -3220,7 +3425,8 @@ kernel(
 
 # 18. attn.mla_paged (`mla/sparse_sm90.cu` WGMMA + `mla/decode_sm80.cu` MMA/fold/naive)
 def _mla_paged(call, dev):
-    if call.dtype("o") != dtype.bf16:
+    # (an f32 cache is the naive walk's, by its host)
+    if call.dtype("o") != dtype.bf16 or call.attr("kv_f32", False):
         return None
     heads = call.attr("heads", 0)
     kv_lora_rank = call.attr("kv_lora_rank", 0)
@@ -3846,34 +4052,59 @@ def _log2_attn(x):
     ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
     return e + ln_v / 0.6931471805599453
 
-def _yarn_ramp_bounds_attn(rotary_dim, theta, yarn_factor, beta_fast, beta_slow, orig_max_pos):
-    if yarn_factor == None or yarn_factor <= 1.0:
-        return (1.0, 0.0, 0.0)
-    if beta_fast == None or beta_slow == None or orig_max_pos == None or orig_max_pos <= 0 or theta <= 1.0:
+def _yarn_attn(factor, low, high):
+    return (1.0, 0.0, 0.0) if factor == None else (factor, low, high)
+
+def _window_sink_plain(call, dev):
+    t = _FLOATS.get(call.dtype("q"))
+    sink = _FLOATS.get(call.dtype("sink"))
+    kv = {"bf16": "::pie::bf16", "f32": "float"}.get(call.attr("kv_keys_dtype", ""))
+    if t == None or sink == None or kv == None or call.dtype("o") != call.dtype("q"):
         return None
-    ln2 = 0.6931471805599453
-    two_pi = 6.283185307179586
-    ln_theta = _log2_attn(theta) * ln2
-    c_fast = rotary_dim * (_log2_attn(orig_max_pos / (beta_fast * two_pi)) * ln2) / (2.0 * ln_theta)
-    c_slow = rotary_dim * (_log2_attn(orig_max_pos / (beta_slow * two_pi)) * ln2) / (2.0 * ln_theta)
-    fl = int(c_fast)
-    if c_fast < fl:
-        fl = fl - 1
-    low = float(fl)
-    if low < 0.0:
-        low = 0.0
-    ce = int(c_slow)
-    if c_slow > ce:
-        ce = ce + 1
-    high = float(ce)
-    max_pair = float(rotary_dim // 2 - 1)
-    if high > max_pair:
-        high = max_pair
-    if high < low:
-        high = low
-    return (float(yarn_factor), low, high)
+    if call.dtype("positions") != dtype.i32 or call.dtype("request_of_token") != dtype.i32:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    window = call.attr("window", 0)
+    rows = call.attr("o_rows", 0)
+    page_size = call.attr("kv_page_size", 0)
+    k_stride = call.attr("kv_page_stride_k_elems", 0)
+    if head_dim <= 0 or call.cols("q") % head_dim != 0 or rows <= 0 or window <= 0 or page_size <= 0 or k_stride <= 0:
+        return None
+    # One plane, every head's keys and values.
+    if call.attr("kv_layout_hnd", False) or call.attr("kv_seq_stride", 0) != head_dim:
+        return None
+    smem = 4 * (2 * head_dim + 128)
+    if smem > dev.max_smem_optin:
+        return None
+    heads = call.cols("q") // head_dim
+    return launch(
+        source = "cuda/attn/paged_plain.cu",
+        entry = "::pie::attn::window_sink_plain<{}, {}, {}>".format(t, kv, sink),
+        grid = [rows, heads, 1],
+        block = [128, 1, 1],
+        smem = smem,
+        args = [
+            IN("q", offset = False),
+            KV_K("cache"),
+            IN_AUX("cache", 4),
+            IN_AUX("cache", 5),
+            i32_val(page_size),
+            u64_val(k_stride),
+            i32_val(window),
+            IN("positions", offset = False),
+            IN("request_of_token", offset = False),
+            IN("sink", offset = False),
+            OUT("o", offset = False),
+            f32_val(call.attr("sm_scale", 1.0)),
+            i32_val(heads),
+            i32_val(head_dim),
+            WINDOW,
+        ],
+    )
 
 def _window_sink(call, dev):
+    if call.dtype("q") == dtype.f32 or call.attr("kv_keys_dtype", "") == "f32":
+        return _window_sink_plain(call, dev)
     if call.dtype("o") != dtype.bf16 or call.dtype("positions") != dtype.i32 or call.dtype("request_of_token") != dtype.i32:
         return None
     sink_dt = call.dtype("sink")
@@ -4056,6 +4287,7 @@ kernel(
     attrs = ["window", "head_dim", "sm_scale", "o_rows"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _window_sink),
+        variant(when = {"q.dtype": dtype.f32}, configure = _window_sink),
     ],
 )
 
@@ -4077,9 +4309,8 @@ def _fused_pool_attention(call, dev):
     interleaved = _a(call, "interleaved", "10", False)
     inverse = _a(call, "inverse", "11", False)
     yarn_factor = _a(call, "yarn_factor", "12", None)
-    yarn_bf = _a(call, "yarn_beta_fast", "13", None)
-    yarn_bs = _a(call, "yarn_beta_slow", "14", None)
-    yarn_omp = _a(call, "yarn_orig_max_pos", "15", None)
+    yarn_low = _a(call, "yarn_low", "13", None)
+    yarn_high = _a(call, "yarn_high", "14", None)
 
     if d != 512 or heads != 64 or kv_heads != 1 or window <= 0 or ratio <= 0:
         return None
@@ -4118,9 +4349,7 @@ def _fused_pool_attention(call, dev):
     if rotated:
         if (not interleaved) or (not inverse) or (rotary_dim != 32 and rotary_dim != 64):
             return None
-        yarn = _yarn_ramp_bounds_attn(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
-        if yarn == None:
-            return None
+        yarn = _yarn_attn(yarn_factor, yarn_low, yarn_high)
         turn_dim = rotary_dim
         turn_theta = theta
         turn_factor = yarn[0]

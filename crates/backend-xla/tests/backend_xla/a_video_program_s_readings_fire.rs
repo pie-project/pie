@@ -40,7 +40,7 @@ pub fn load(trace: Trace) -> Shell {
     .unwrap_or_else(|why| panic!("the program loads: {why}"))
 }
 
-/// A lane's switches, rows and clip.
+/// A lane's switches (`fresh`: its sequence starts here), rows and clip.
 pub type Fired<'a> = (&'a [(&'a str, &'a str)], u32, Option<[u32; 3]>);
 
 /// Fires `lanes` in one group, every input it reads
@@ -62,9 +62,11 @@ fn fire_clips(shell: &mut Shell, trace: &Trace, lanes: &[Laid<'_>]) -> Result<()
     let classes = shell.classes();
     let mut held = Vec::new();
     for (at, (switches, rows, clips)) in lanes.iter().enumerate() {
-        let request = (switches.iter()).fold(Request::new(*rows, false), |r, (name, value)| {
-            r.switched(name, value)
-        });
+        let request =
+            (switches.iter()).fold(Request::new(*rows, false), |r, (name, value)| match *name {
+                "fresh" => r.starting(true),
+                name => r.switched(name, value),
+            });
         let word = trace.facts.word(&request);
         let (mut cells, mut shots) = (Vec::new(), Vec::new());
         for (id, decl) in (0u32..).zip(&decls).filter(|(_, d)| d.read_by(word)) {
@@ -133,17 +135,20 @@ fn a_video_program_s_readings_fire() {
     let mut shell = load(trace.clone());
     let latents: &[_] = &[("reading", "denoise"), ("stream", "latents")];
     let context: &[_] = &[("reading", "denoise"), ("stream", "context")];
-    let [text, decode, encode]: [&[_]; 3] = [
+    let [text, decode, first, encode]: [&[_]; 4] = [
         &[("reading", "text")],
         &[("reading", "vae.decode")],
+        &[("reading", "vae.encode"), ("fresh", "")],
         &[("reading", "vae.encode")],
     ];
-    let picture = Some([1, 16, 16]);
-    let fires: [&[Fired<'_>]; 4] = [
+    // (the encoder takes a clip's first frame alone, then four at a time)
+    let (picture, frames) = (Some([1, 16, 16]), Some([4, 16, 16]));
+    let fires: [&[Fired<'_>]; 5] = [
         &[(text, 8, None)],
         &[(latents, 64, picture), (context, 8, None)],
         &[(decode, 1, picture); 2],
-        &[(encode, 1, picture); 2],
+        &[(first, 1, picture); 2],
+        &[(encode, 1, frames); 2],
     ];
     for lanes in fires {
         fire(&mut shell, &trace, lanes).unwrap_or_else(|why| panic!("{:?}: {why}", lanes[0].0));

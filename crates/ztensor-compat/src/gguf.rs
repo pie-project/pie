@@ -46,13 +46,20 @@ fn type_name(id: u32) -> Result<&'static str> {
         // ggml's ternary block.
         34 => "tq1_0",
         39 => "mxfp4",
-        // Prism-private ternary block (Ternary-Bonsai-2-27B-PTQ1_0). 142 (PQ2_0)
-        // is deliberately left unmapped — that is M2.
+        // Prism-private ternary block (Ternary-Bonsai-2-27B-PTQ1_0).
         143 => "ptq1_0",
+        // The same trits, each in two bits: releases ship them beside a PTQ1_0 file.
+        42 | 142 => {
+            return Err(Error::Unsupported(format!(
+                "gguf type {} is not read; a ternary release's `PTQ1_0` file holds the same \
+                 weights and is: import that `.gguf` by its path",
+                if id == 42 { "Q2_0" } else { "PQ2_0" }
+            )));
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "gguf tensor type id {other} has no registered projection"
-            )))
+            )));
         }
     })
 }

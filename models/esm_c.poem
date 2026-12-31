@@ -8,16 +8,11 @@
 # its untied sequence head (`dense -> GELU -> LayerNorm -> linear`). It emits
 # the head's `"logits"` and the final hidden `"embeddings"` at the rows read
 # out.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection of the encoder; `table` the token table and
-# `head` the sequence head's projections, at the compute dtype whatever an
-# import's target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 
 # ESM-C's residue vocabulary (ESM++'s `tokenizer.json`): its markers, one
 # token a residue, unsplit.
@@ -33,30 +28,29 @@ def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        qkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
-        q_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
-        k_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
-        o = linear(c.hidden, c.hidden, group = "proj"),
+        norm = layernorm(c.hidden, eps = c.eps),
+        qkv = linear(c.hidden, 3 * c.hidden),
+        q_ln = layernorm(c.hidden, eps = c.eps, bias = False),
+        k_ln = layernorm(c.hidden, eps = c.eps, bias = False),
+        o = linear(c.hidden, c.hidden),
         kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
-        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), c.hidden, c.hidden)
         q, k = s.q_ln(q), s.k_ln(k)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        a = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.heads, sm_scale, causal = False)
+        k, v = s.kv.append(k, v)
+        a = ops.attention(q, k, v, hd, sm_scale, causal = False)
         return s.o(a)
 
     return module(s, forward)
 
 def swiglu_packed(c):
     s = struct(
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        gate_up = linear(c.hidden, 2 * c.inter, group = "proj"),
-        down = linear(c.inter, c.hidden, group = "proj"),
+        norm = layernorm(c.hidden, eps = c.eps),
+        gate_up = linear(c.hidden, 2 * c.inter),
+        down = linear(c.inter, c.hidden),
     )
 
     def forward(s, x):
@@ -90,9 +84,9 @@ def encoder_layer(c):
 
 def sequence_head(c):
     s = struct(
-        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
-        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        out = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        dense = linear(c.hidden, c.hidden, bias = True),
+        norm = layernorm(c.hidden, eps = c.eps),
+        out = linear(c.hidden, c.vocab, bias = True),
     )
 
     def forward(s, x):
@@ -105,9 +99,9 @@ def esm_c(c, layers = None):
     """The ESM-C model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         layers = [encoder_layer(c) for _ in range(layers)],
-        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        final_norm = layernorm(c.hidden, eps = c.eps, bias = False),
         head = sequence_head(c),
         tokenizer = TOKENIZER,
     )
@@ -118,14 +112,11 @@ def esm_c(c, layers = None):
         for layer in s.layers:
             y = layer(y, inputs, positions)
         y = s.final_norm(y)
-        x = ops.gather.rows(y, inputs.readout_rows())
+        x = y.read()
         output("logits", s.head(x))
         output("embeddings", x)
 
-    def precisions(target):
-        return {"table": compute(target), "head": compute(target)}
-
-    return program(s, forward, precisions = precisions)
+    return program(s, forward, meta = published(c))
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -155,9 +146,9 @@ SIZES = {
 
 def config(size = "300m", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("ESM C", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("ESM C", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 4096)
 
 def model(size = "300m", layers = None, kv_dtype = None, **overrides):
     """ESM C of the size `size` names (`SIZES`), `layers` deep where it

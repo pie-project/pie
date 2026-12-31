@@ -4,7 +4,7 @@ use super::context::FireContext;
 use super::{
     FireWs, PendingFire, Reserved, Switched, TicketReservation, admit_pass_media, advance_shadow,
     bound_rs_working_sets, every_lane, lora_program_of, open_pipeline, record_submit_failure,
-    reserve, rs, settle_and_wait_resident, stamp_lane_facts, stamp_lane_words,
+    reserve, rs, settle_and_wait_resident, stamp_lane_facts, stamp_lane_words, states_stand,
 };
 use crate::inferlet::host::working_set::WorkingSet;
 use crate::pipeline::Pipeline;
@@ -104,6 +104,10 @@ pub(crate) async fn fire_counted<C: FireContext>(
             Err(error) => return Ok(Err(error)),
         };
 
+    let on = (&pipe_fires, &pipeline_failure, &pipeline_scope);
+    if let Err(refusal) = states_stand(ctx, &fwd, on).await? {
+        return Ok(Err(refusal));
+    }
     let (
         counted,
         embed_ids,
@@ -178,9 +182,11 @@ pub(crate) async fn fire_counted<C: FireContext>(
     };
 
     let mut kvs: Vec<KvWorkingSet> = Vec::new();
+    let mut lane_kvs: Vec<KvWorkingSet> = Vec::with_capacity(kv_reps.len());
     for &rep in &kv_reps {
         let res: Resource<KvWorkingSet> = Resource::new_borrow(rep);
         let ws = ctx.resources().get(&res)?.clone();
+        lane_kvs.push(ws.clone());
         if !kvs.iter().any(|seen| seen.id == ws.id) {
             kvs.push(ws);
         }
@@ -327,9 +333,16 @@ pub(crate) async fn fire_counted<C: FireContext>(
     req.single_token_mode = false;
     // A lane binding no state touches no state row.
     let rs_ids = match kvs.first() {
-        Some(ws) => {
+        Some(_) => {
             let qo_indptr: Vec<u32> = (0..=req.lanes.len() as u32).collect();
-            match bound_rs_working_sets(ctx, ws, &rs_reps, &qo_indptr, &pipeline_scope)? {
+            match bound_rs_working_sets(
+                ctx,
+                &fwd,
+                &lane_kvs,
+                &rs_reps,
+                &qo_indptr,
+                &pipeline_scope,
+            )? {
                 Ok(ids) => ids,
                 Err(error) => return Ok(Err(error)),
             }
@@ -375,8 +388,16 @@ pub(crate) async fn fire_counted<C: FireContext>(
         lane.rs_reset = ::engine::RsReset::Held;
     }
     rs_prepared.apply_to(&mut req);
-    super::rs::apply_shared(&mut req, stores.shared.as_ref(), Some(&rs_prepared));
-    let rs_copy = rs_prepared.state_copy();
+    super::rs::apply_shared(
+        &mut req,
+        stores.shared.as_ref(),
+        Some(&rs_prepared),
+        &Default::default(),
+    );
+    if rs_prepared.copies_unstated(stores.shared.is_some(), &Default::default()) {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, super::rs::UNSTATED);
+        return Ok(Err(super::rs::UNSTATED.to_string()));
+    }
     let rstxn = super::RsTxnsGuard::new(model, engine, rs_prepared.txn);
     let lanes_of = every_lane(&req);
     stamp_lane_words(&mut req, &switched, &lanes_of, false, None);
@@ -391,6 +412,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
         |at, input| super::staged_row_value(&cells, &req.lanes[at].inputs, input),
     )
     .and_then(|()| super::admit_pass_voxels(&req, classes))
+    .and_then(|()| super::admit_pass_readouts(&req, classes))
     {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
         return Ok(Err(reason));
@@ -404,16 +426,13 @@ pub(crate) async fn fire_counted<C: FireContext>(
     let ticket_reservation = TicketReservation::new(&cells, &accesses);
     ticket_reservation.apply_to(&mut req);
     let lora_program = lora_program_of(ctx, &fwd)?;
-    let submit_error = crate::scheduler::submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
+    let submit_error = crate::scheduler::submit_prebuilt_tracked_async_on(
         &scheduler,
         req,
         instance_id,
         pid,
         quorum_pipeline_id,
         completion.clone(),
-        Vec::new(),
-        Vec::new(),
-        rs_copy,
         frame,
         lora_program,
         Some(super::give_back_of(&stores, leases.iter(), &rstxn)),

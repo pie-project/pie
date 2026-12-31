@@ -32,7 +32,7 @@ impl Mamba2 {
         y: &Tensor,
         state_dim: u32,
     ) -> Result<u32, Error> {
-        dtype_dispatch!(op, xbc.dtype, { Bf16 => () });
+        conv1d::element(op, xbc.dtype)?;
         let head_dim = if self.heads > 0 && z.width.is_multiple_of(self.heads) {
             z.width / self.heads
         } else {
@@ -59,10 +59,13 @@ impl Mamba2 {
             ));
         }
         for (what, t) in [("dt", dt.dtype), ("z", z.dtype), ("output", y.dtype)] {
-            if t != Dtype::Bf16 {
+            if t != xbc.dtype {
                 return Err(refuse(
                     op,
-                    format!("Mamba-2 reads and lands bf16, and its {what} is {t:?}"),
+                    format!(
+                        "Mamba-2 reads {:?} rows, and its {what} is {t:?}",
+                        xbc.dtype
+                    ),
                 ));
             }
         }
@@ -97,14 +100,11 @@ pub fn mamba2(
     seated(OP, state, "mamba2_step", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
-    let entry = match head_dim {
-        64 => "::pie::ssm::mamba2_step<64>",
-        80 => "::pie::ssm::mamba2_step<80>",
-        _ => unreachable!("checked above"),
-    };
+    let elem = conv1d::element(OP, xbc.dtype)?;
+    let entry = format!("::pie::ssm::mamba2_step<{head_dim}, {elem}>");
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(MAMBA2, &entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -147,14 +147,11 @@ pub fn mamba2_carried(
     seated(OP, state, "mamba2_step_carried", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
-    let entry = match head_dim {
-        64 => "::pie::ssm::mamba2_step_carried<64>",
-        80 => "::pie::ssm::mamba2_step_carried<80>",
-        _ => unreachable!("checked above"),
-    };
+    let elem = conv1d::element(OP, xbc.dtype)?;
+    let entry = format!("::pie::ssm::mamba2_step_carried<{head_dim}, {elem}>");
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(MAMBA2, &entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -195,7 +192,7 @@ pub fn mamba2_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, xbc.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, xbc.dtype)?;
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -209,8 +206,11 @@ pub fn mamba2_tail(
     }
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, "::pie::ssm::mamba2_tail_rows"))
-            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            MAMBA2,
+            &format!("::pie::ssm::mamba2_tail_rows<{elem}>"),
+        ))
+        .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             qo_indptr.arg(),
@@ -273,15 +273,22 @@ fn mamba2_scan(
     f32_state(OP, state)?;
     seated(OP, state, "mamba2_scan", true, true, true)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
-    let entry = match head_dim {
-        64 => "::pie::ssm::mamba2_scan<64>",
-        80 => "::pie::ssm::mamba2_scan<80>",
-        _ => unreachable!("checked above"),
+    // The scan's products are the tensor cores', of bf16 rows; any other
+    // element walks its rows in order.
+    let (entry, block, smem) = if xbc.data.dtype == Dtype::Bf16 {
+        (format!("::pie::ssm::mamba2_scan<{head_dim}>"), 128, smem)
+    } else {
+        let elem = conv1d::element(OP, xbc.data.dtype)?;
+        (
+            format!("::pie::ssm::mamba2_walk<{head_dim}, {elem}>"),
+            BLOCK,
+            0,
+        )
     };
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, entry))
-            .apply(Launch::grid([lanes * m.heads, 1, 1], [128, 1, 1]).smem(smem)),
+        Fire::at(kernel(MAMBA2, &entry))
+            .apply(Launch::grid([lanes * m.heads, 1, 1], [block, 1, 1]).smem(smem)),
         &[
             xbc.data.arg(),
             dt.arg(),
@@ -309,11 +316,12 @@ fn mamba2_scan(
 /// folds a committed row, the state stored once.
 /// The groups that fold lead `folds` (`groups` entries at most, the first of
 /// no rows ending them); a block folds each in turn, so a fire none of whose
-/// groups folds costs one read a block.
+/// groups folds costs one read a block. The planes are held in `held`.
 pub fn mamba2_fold(
     ctx: &Ctx,
     state: &RecurrentPool,
     m: Mamba2,
+    held: Dtype,
     carry: &Carry,
     folds: Tensor,
     groups: u32,
@@ -331,7 +339,8 @@ pub fn mamba2_fold(
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
     ctx.fire(
         OP,
-        Fire::at(fold_kernel(head_dim)).apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(fold_kernel(head_dim, conv1d::element(OP, held)?))
+            .apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
             m.a_log.arg(),
@@ -346,9 +355,10 @@ pub fn mamba2_fold(
 }
 
 /// Mamba-2's group fold kernel ([`mamba2_fold`]).
-pub(super) fn fold_kernel(head_dim: u32) -> &'static crate::kernels_cuda::jit::Kernel {
-    match head_dim {
-        80 => kernel(MAMBA2, "::pie::ssm::mamba2_fold<80>"),
-        _ => kernel(MAMBA2, "::pie::ssm::mamba2_fold<64>"),
-    }
+pub(super) fn fold_kernel(head_dim: u32, elem: &str) -> &'static crate::kernels_cuda::jit::Kernel {
+    let head_dim = if head_dim == 80 { 80 } else { 64 };
+    kernel(
+        MAMBA2,
+        &format!("::pie::ssm::mamba2_fold<{head_dim}, {elem}>"),
+    )
 }

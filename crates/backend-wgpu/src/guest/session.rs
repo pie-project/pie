@@ -398,21 +398,18 @@ impl Library {
         core.take_error("create_pipeline_layout")?;
         let started = crate::device::host::Instant::now();
         let calls = backend_gpu::guest::step_calls();
-        tracing::info!(calls, "building every guest step's pipeline");
-        let pipelines: Vec<_> = (0..calls)
-            .map(|call| {
-                let at = crate::device::host::Instant::now();
-                let built = build_call(&core, &layout, call, one);
-                tracing::info!(
-                    call,
-                    of = calls,
-                    built = built.is_ok(),
-                    ms = at.elapsed().as_millis() as u64,
-                    "a guest step's pipeline"
-                );
-                built
-            })
-            .collect();
+        let pipelines = backend_gpu::guest::pipelines(calls, |call| {
+            let at = crate::device::host::Instant::now();
+            let built = build_call(&core, &layout, call, one);
+            tracing::info!(
+                call,
+                of = calls,
+                built = built.is_ok(),
+                ms = at.elapsed().as_millis() as u64,
+                "a guest step's pipeline"
+            );
+            built
+        });
         tracing::info!("binding the guest steps' segment groups");
         let mut groups = std::collections::HashMap::with_capacity(segments.len().pow(2));
         let mut mirrors = mirrors;
@@ -774,7 +771,7 @@ impl Session {
             .map(|plan| {
                 stage_tables(plan, extents).map_err(|why| Fault::Program {
                     at: "guest::session",
-                    why,
+                    why: why.to_string(),
                 })
             })
             .collect::<Result<Vec<StageTables>>>()?;

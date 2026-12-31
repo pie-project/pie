@@ -20,6 +20,10 @@ __device__ __forceinline__ long long atom_offset(int row, int col, int cols) {
         + ((row / 32) % 4) * 4 + col % 4;
 }
 
+// The scales a row of `k` columns has, one a `gran`: the last covers what is
+// left of the row.
+__device__ __forceinline__ int blocks_of(int k, int gran) { return (k + gran - 1) / gran; }
+
 __device__ __forceinline__ void cp_async16(unsigned dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src),
                  "r"(bytes));
@@ -95,9 +99,9 @@ __device__ __forceinline__ unsigned affine2(unsigned run, int half, unsigned s2,
 }
 
 // An expert's atom-laid exponents (a Scaled bank's plane 1) and the atom
-// row its weight row 0 is: under an expert table its own plane from row 0
-// (`n` whole 128s, so an expert's atoms are a run of their own), else the
-// bank's from row `expert * n`, as the contiguous bank always read them.
+// row its weight row 0 is: an expert's atoms are a run of their own, whole
+// 128-row blocks (its last holding the rows left of `n`), under an expert
+// table at its own plane, else one after another in the bank's.
 struct ExpertAtoms {
     const u8* at;
     int row0;
@@ -108,7 +112,7 @@ __device__ __forceinline__ ExpertAtoms expert_atoms(
 {
     return table != nullptr
         ? ExpertAtoms{reinterpret_cast<const u8*>(table[static_cast<long long>(expert) * 2 + 1]), 0}
-        : ExpertAtoms{atoms, expert * n};
+        : ExpertAtoms{atoms, expert * ((n + 127) / 128 * 128)};
 }
 
 }

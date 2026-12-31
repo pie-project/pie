@@ -1,7 +1,7 @@
 //! Pure Common Subexpression Elimination (CSE) over `poem-ir::Trace`.
 //!
 //! Eliminates redundant pure ops (`Elemwise::{Binary, Unary, Select, Fill, Cast,
-//! Iota, Peer, BitUnpack}`, `Gather::{Slice, Transpose, CodebookLut}`) that share
+//! Iota, Peer}`, `Gather::{Slice, Transpose}`) that share
 //! the exact same guard, inputs, op kind, and output type outside claimed Covers.
 
 use std::collections::HashMap;
@@ -54,24 +54,11 @@ enum PureKey {
         at: ValueId,
         ty: Ty,
     },
-    BitUnpack {
-        guard: Guard,
-        x: ValueId,
-        bits: u8,
-        signed: bool,
-        ty: Ty,
-    },
     Slice {
         guard: Guard,
         x: ValueId,
         offset: u32,
         width: u32,
-        ty: Ty,
-    },
-    CodebookLut {
-        guard: Guard,
-        indices: ValueId,
-        table: ValueId,
         ty: Ty,
     },
 }
@@ -149,16 +136,6 @@ fn pure_key(node: &Node, values: &[poem_ir::ValueDecl]) -> Option<(PureKey, Valu
             },
             *y,
         )),
-        Operation::Elemwise(Elemwise::BitUnpack { x, bits, signed, y }) => Some((
-            PureKey::BitUnpack {
-                guard: g,
-                x: *x,
-                bits: *bits,
-                signed: *signed,
-                ty: values[y.0 as usize].ty.clone(),
-            },
-            *y,
-        )),
         Operation::Gather(Gather::Slice {
             x,
             offset,
@@ -170,15 +147,6 @@ fn pure_key(node: &Node, values: &[poem_ir::ValueDecl]) -> Option<(PureKey, Valu
                 x: *x,
                 offset: *offset,
                 width: *width,
-                ty: values[y.0 as usize].ty.clone(),
-            },
-            *y,
-        )),
-        Operation::Gather(Gather::CodebookLut { indices, table, y }) => Some((
-            PureKey::CodebookLut {
-                guard: g,
-                indices: *indices,
-                table: *table,
                 ty: values[y.0 as usize].ty.clone(),
             },
             *y,
@@ -235,7 +203,7 @@ pub fn pure_cse(trace: &mut Trace) -> usize {
         }
     }
 
-    // Compact dead nodes and remap Cover / CoverHint / Def::Op indices.
+    // Compact dead nodes and remap Cover / Def::Op indices.
     let mut remap = vec![0u32; trace.nodes.len() + 1];
     let mut next = 0u32;
     let mut kept = Vec::with_capacity(trace.nodes.len());
@@ -261,9 +229,6 @@ pub fn pure_cse(trace: &mut Trace) -> usize {
     }
     for cover in &mut trace.covers {
         cover.span = remap[cover.span.start as usize]..remap[cover.span.end as usize];
-    }
-    for hint in &mut trace.cover_hints {
-        hint.nodes = remap[hint.nodes.start as usize]..remap[hint.nodes.end as usize];
     }
     removed
 }

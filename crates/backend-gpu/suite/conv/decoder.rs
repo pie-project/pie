@@ -414,6 +414,7 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

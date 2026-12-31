@@ -82,6 +82,8 @@ fn fire(
         .map(|&(slot, pages, tokens, held)| Seated {
             pages,
             held: Some(held),
+            // (the lanes past the first share a page, as one set's)
+            set: u64::from(slot.min(1)),
             ..Seated::of(Lane {
                 slot,
                 word: trace.facts.word(&Request::new(tokens.len() as u32, false)),

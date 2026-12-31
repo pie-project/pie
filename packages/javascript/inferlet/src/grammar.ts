@@ -4,8 +4,8 @@
 // model's vocabulary; `Matcher` walks one generation against it, exposing
 // the packed allowed-token bitmask that `mask.ts` interprets.
 
-import * as _grammar from 'pie:inferlet/grammar@0.3.0';
-import * as _session from 'pie:inferlet/session@0.3.0';
+import * as _grammar from 'pie:inferlet/grammar@0.7.0';
+import * as _session from 'pie:inferlet/session@0.7.0';
 
 /** A grammar the host refused to compile, or a token the matcher refused. */
 export class GrammarError extends Error {

@@ -4,7 +4,7 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "read_tensor", "told")
+load("./lib/codec.poem", "read_tensor")
 
 def read_hf(b, s):
     read = lambda w, name: read_tensor(b, w, name)
@@ -24,13 +24,13 @@ def read_hf(b, s):
         read(w.mlp.up, n("mlp.up_proj.weight"))
         read(w.mlp.down, n("mlp.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("model.embed_tokens.weight") and
                 has("model.layers.0.pre_feedforward_layernorm.weight") and
@@ -39,3 +39,6 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "gemma.wasm"

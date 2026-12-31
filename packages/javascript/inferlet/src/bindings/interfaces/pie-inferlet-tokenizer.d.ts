@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/tokenizer@0.3.0 **/
+/** @module Interface pie:inferlet/tokenizer@0.7.0 **/
 /**
  * The tokenizer the model names `name`, none where it names no such.
  */
@@ -15,7 +15,8 @@ export function list(): Array<string>;
  */
 export function encode(text: string): Uint32Array;
 /**
- * Converts token IDs back into a decoded string
+ * Converts token IDs back into a decoded string, the special tokens
+ * written out but the roles `pad` and `unk`, which say nothing
  *
  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
@@ -55,7 +56,8 @@ export function specialTokens(): Array<Token>;
 /**
  * The id of the token the model gives `name` (HF's pad, bos, eos...): an
  * open set of roles the model states and the host gives no meaning to.
- * None when the model gives that role no token.
+ * None when the model gives that role no token; `unk` it need not state,
+ * the tokenizer holding it.
  */
 export function role(name: string): number | undefined;
 export type Error = import('./pie-inferlet-types.js').Error;

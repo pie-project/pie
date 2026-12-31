@@ -43,6 +43,7 @@ pub(super) fn select_bf16_wgmma(
             Share::Take
         },
     )?;
+    let table = stage_misses(ctx, op, offsets, experts, slice, fan.route_count, table)?;
     // A CTA 64 of the expert's rows, K 128 a stage where it divides (fewer
     // barriers a row: 3.0 TB/s at Gemma 4 26B-A4B's gate-up, every expert
     // routed), else 64: `kWgStages` stages of the rows and the slice's route
@@ -157,6 +158,7 @@ pub(super) fn select_bf16_mma(
             Share::Take
         },
     )?;
+    let table = stage_misses(ctx, op, offsets, experts, 8 * nb, fan.route_count, table)?;
     let grid = [work_cap, y.width.div_ceil(COLS), 1];
     // Three stages of 128 weight rows and 8 nb route rows, each a K step of
     // 64 bf16 padded by 8 (`kBf16MmaStages`, `kBf16MmaBK`).
@@ -368,6 +370,7 @@ pub fn select_bf16_tiled(
     let wide = per >= ctx.tuning().bf16_wide_from().max(128);
     let bm: u32 = if wide { 128 } else { 64 };
     let order = route_order_sliced(ctx, op, routes, &fan, experts, bm, true, share)?;
+    let table = stage_misses(ctx, op, order.offsets, experts, bm, fan.route_count, table)?;
     let fire = if wide {
         let cols = if glu.is_some() { 128 } else { 256 };
         Fire::at(kernel(

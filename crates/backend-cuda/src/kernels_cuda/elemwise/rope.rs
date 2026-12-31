@@ -15,35 +15,6 @@ const ROPE: &str = "elemwise/rope.cu";
 
 pub const ROTATE_BLOCK: u32 = 256;
 
-#[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn ramp_bounds(
-    head_dim: i32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: i32,
-) -> (f32, f32) {
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        head_dim as f32 * (original_max_position as f32 / (rot * TWO_PI)).ln() / (2.0 * ln_theta)
-    };
-    let mut low_dim = corr_dim(beta_fast).floor();
-    let mut high_dim = corr_dim(beta_slow).ceil();
-    if low_dim < 0.0 {
-        low_dim = 0.0;
-    }
-    let max_pair = (head_dim / 2) as f32 - 1.0;
-    if high_dim > max_pair {
-        high_dim = max_pair;
-    }
-    if high_dim < low_dim {
-        high_dim = low_dim;
-    }
-    (low_dim, high_dim)
-}
-
 pub fn partial_q(
     ctx: &Ctx,
     q: &mut Tensor,
@@ -54,19 +25,12 @@ pub fn partial_q(
     span: u32,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
     positions_stream(OP, positions, q);
     let k = Tensor::new(q.ptr, q.rows, 0, q.dtype);
     rope_partial(ctx, OP, *q, k, positions, rotary_dim, head_dim, theta, span)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Yarn {
-    pub factor: f32,
-    pub beta_fast: f32,
-    pub beta_slow: f32,
-    pub original_max_position: u32,
-}
+pub use poem_ir::Yarn;
 
 #[allow(clippy::too_many_arguments)]
 pub fn partial_last(
@@ -83,23 +47,17 @@ pub fn partial_last(
     const OP: &str = "elemwise.rope";
     let (factor, low_dim, high_dim) = match yarn {
         Some(y) => {
-            let max_position = nonzero(
+            nonzero(
                 OP,
                 "the position span this layer's YaRN ramp states",
                 y.original_max_position,
             )?;
-            let (low, high) = ramp_bounds(
-                stated(OP, rotary_dim)?,
-                theta,
-                y.beta_fast,
-                y.beta_slow,
-                stated(OP, max_position)?,
-            );
+            let (low, high) = y.ramp(rotary_dim, theta);
             (y.factor, low, high)
         }
         None => (UNSCALED, 0.0, 0.0),
     };
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     positions_stream(OP, positions, q);
     if rotary_dim > head_dim {
         return Err(refuse(
@@ -117,7 +75,8 @@ pub fn partial_last(
     let half = rotary_dim / 2;
     // Four pairs a thread over 16- or 8-byte runs, a block as many heads as
     // fill it, the angles the spread form's.
-    if ctx.tuning().rows_vec()
+    if q.dtype == Dtype::Bf16
+        && ctx.tuning().rows_vec()
         && half > 0
         && half <= ROTATE_BLOCK
         && rotary_dim.is_multiple_of(8)
@@ -152,7 +111,7 @@ pub fn partial_last(
             ],
         );
     }
-    if half > 0 && half <= ROTATE_BLOCK {
+    if q.dtype == Dtype::Bf16 && half > 0 && half <= ROTATE_BLOCK {
         const HEADS: u32 = 8;
         let heads = num_q_heads;
         return ctx.fire(
@@ -180,8 +139,11 @@ pub fn partial_last(
     }
     ctx.fire(
         OP,
-        Fire::at(kernel(ROPE, "::pie::elemwise::rope_partial_last"))
-            .apply(Launch::per_row(q.rows, ROTATE_BLOCK)),
+        Fire::at(kernel(
+            ROPE,
+            &format!("::pie::elemwise::rope_partial_last<{t}>"),
+        ))
+        .apply(Launch::per_row(q.rows, ROTATE_BLOCK)),
         &[
             q.arg(),
             q.arg(),
@@ -213,11 +175,12 @@ fn rope_partial(
     theta: f32,
     span: u32,
 ) -> Result<(), Error> {
+    let t = dtype_dispatch!(op, q.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     let num_q_heads = q_heads(op, q.width, head_dim)?;
     let num_kv_heads = heads(op, k.width, head_dim)?;
     ctx.fire(
         op,
-        Fire::at(kernel(ROPE, "::pie::elemwise::rope_partial<::pie::bf16>"))
+        Fire::at(kernel(ROPE, &format!("::pie::elemwise::rope_partial<{t}>")))
             .apply(Launch::per_row(q.rows, ROTATE_BLOCK)),
         &[
             q.arg(),
@@ -273,7 +236,7 @@ pub fn rope(
     pairs: Pairs,
     freqs: Freqs<'_>,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, q.dtype, { Bf16 => () });
+    let t = dtype_dispatch!(op, q.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     let Pairs {
         head_dim,
         span,
@@ -337,7 +300,7 @@ pub fn rope(
     let rows = nonzero(op, "rows", q.rows)?;
     ctx.fire(
         op,
-        Fire::at(kernel(ROPE, "::pie::elemwise::rope_table<::pie::bf16>"))
+        Fire::at(kernel(ROPE, &format!("::pie::elemwise::rope_table<{t}>")))
             .apply(Launch::per_row(rows, ROTATE_BLOCK).smem(2 * turned * 4)),
         &[
             q.arg(),

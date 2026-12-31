@@ -35,19 +35,17 @@ impl ForwardHybrid for Attending {
         let table = Weight::sym("embed", [u64::from(VOCAB), u64::from(WIDTH)], Dtype::Bf16);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
         let x_txt = x.on(text.clone());
-        let attend = |x: &Value, lanes: &Value, mask| {
-            let o = ops::attn::ragged(x, x, x, lanes, lanes, WIDTH, SCALE, mask)
+        let attend = |x: &Value, rows: &Input, mask| {
+            let (perm, bounds) = (rows.row_permutation(), rows.group_indptr());
+            let x = ops::gather::pack_rows(x, &perm);
+            let o = ops::attn::ragged(&x, &x, &x, &bounds, &bounds, WIDTH, SCALE, mask)
                 .expect("one head of the rows' width");
-            ops::elemwise::cast(&o, Dtype::F32)
+            ops::elemwise::cast(&ops::gather::unpack_rows(&o, &perm), Dtype::F32)
         };
         let img = inputs.on(!text.clone());
         let out = Value::merge(vec![
-            attend(&x_txt, &txt.group_indptr(), RaggedMask::Stated),
-            attend(
-                &x.on(!text),
-                &img.group_indptr(),
-                RaggedMask::GroupBlockDiagonal,
-            ),
+            attend(&x_txt, &txt, RaggedMask::Stated),
+            attend(&x.on(!text), &img, RaggedMask::GroupBlockDiagonal),
         ]);
         let out = ops::gather::gather_rows(&out, &inputs.readout_rows());
         poem::output("logits", &out, None);
@@ -82,7 +80,6 @@ fn a_stated_group_mask_hides_its_own_lane_s_rows() {
                 max_lanes: 5,
                 max_tokens: tokens,
                 buckets: vec![tokens],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -158,7 +155,7 @@ fn a_stated_group_mask_hides_its_own_lane_s_rows() {
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .unwrap_or_else(|why| panic!("masked {masked}: {why}"));
         engine.settle_frame(&mut ticket).expect("the frame settles");
         let readouts = &ticket.steps[0].readouts;

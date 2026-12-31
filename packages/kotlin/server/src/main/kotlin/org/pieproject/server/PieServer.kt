@@ -65,7 +65,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         @SerialName("args") public var args: JsonObject? = null
         /**
          * The drivers that answer the HTTP API, each at a path prefix
-         * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie serve`'s
+         * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie-server`'s
          * `[routes]`. null mounts none: only the `/_pie/` routes answer.
          */
         @SerialName("routes") public var routes: Map<String, Route>? = null

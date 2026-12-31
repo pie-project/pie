@@ -1,0 +1,17 @@
+# MiniMax-M3's miniature, the tests' own: narrow, two dense layers deep, its
+# tower two blocks.
+SIZES["mini"] = amended(
+    SIZES["m3"],
+    layers = 2,
+    vocab = 96,
+    hidden = 64,
+    dense_layers = 2,
+    q_heads = 2,
+    kv_heads = 1,
+    head_dim = 32,
+    rotary_dim = 16,
+    dense_inter = 64,
+    index_heads = 1,
+    index_head_dim = 16,
+    vision = struct(depth = 2, hidden = 160, heads = 2, inter = 64, theta = 10000.0, eps = 1e-5),
+)

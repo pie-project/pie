@@ -59,8 +59,11 @@ struct Params {
     uint channels;
     uint groups;
     uint splits;
-    // `x`'s row 0 in `grid`'s fire-wide rows (a segmented fire's window starts later).
+    // The launch's first row in `grid`'s fire-wide rows (a segmented fire's window starts later).
     uint base;
+    // That row in `x`, and the launch's first clip in `grid`: each bound whole.
+    uint row0;
+    uint clip0;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -71,7 +74,7 @@ void main(uint3 tgid : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint split = tgid.x;
     uint clip = tgid.y;
     uint group = tgid.z;
-    Clip g = clip_at(grid, int(clip));
+    Clip g = clip_at(grid, int(PIE_FIRE(clip0) + clip));
     uint n = uint(max(clip_voxels(g), 0));
     uint chunk = (n + params.splits - 1u) / params.splits;
     uint begin = split * chunk;
@@ -83,7 +86,7 @@ void main(uint3 tgid : SV_GroupID, uint3 local : SV_GroupThreadID) {
     float mean = 0.0;
     float m2 = 0.0;
     for (uint v = begin; v < end; ++v) {
-        uint row = (uint(g.off) - PIE_FIRE(base) + v) * params.channels + c0;
+        uint row = (PIE_FIRE(row0) + uint(g.off) - PIE_FIRE(base) + v) * params.channels + c0;
         for (uint c = lid; c < cg; c += uint(THREADS)) {
             float value = bf16_at(x, row + c);
             cnt += 1.0;
@@ -158,6 +161,8 @@ struct Params {
     uint rows;
     uint row_span;
     uint base;
+    uint row0;
+    uint clip0;
 };
 PIE_PARAMS_FIRED(6, Params, params);
 
@@ -180,10 +185,11 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
         return;
     }
     Clip box;
-    int l = clip_of(grid, int(PIE_FIRE(clips)), int(row + PIE_FIRE(base)), box);
+    int l = clip_from(grid, int(PIE_FIRE(clip0)), int(PIE_FIRE(clips)), int(row + PIE_FIRE(base)), box);
     if (l < 0) {
         return;
     }
+    row += PIE_FIRE(row0);
     float2 v = float2(normed(uint(l), row, col), normed(uint(l), row, col + 1u));
     y[(row * params.channels + col) >> 1] = pack_bf16(v.x, v.y);
 }

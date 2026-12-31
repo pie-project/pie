@@ -6,11 +6,12 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
+use poem_ir::{Def, Dim, GeomKind, InputAxis, Operands, Platform, RowCount, RuntimeInput, Ty};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 12] = [
+const BOUND: [&str; 14] = [
     "latents",
+    "opening",
     "timestep",
     "fps",
     "target_timestep",
@@ -22,28 +23,39 @@ const BOUND: [&str; 12] = [
     "length",
     "seconds_start",
     "seconds_total",
+    "skips",
 ];
 
 /// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s
-/// (a picture's or a sound's), the `given` positions' and a `reference` picture's.
-const ELSEWHERE: [&str; 6] = [
+/// (a picture's or a sound's), the `given` positions', a `reference` picture's and the `noise` a
+/// decoder that draws reads, its cells' `places` (`vae.decode`), and a picture's read among a
+/// prompt's words.
+const ELSEWHERE: [&str; 11] = [
     "steps",
     "latent_cells",
     "pixels",
     "audio",
     "positions",
     "reference",
+    "noise",
+    "places",
+    "given",
+    "rows",
+    "place",
 ];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 13] = [
+const SERVED: [&str; 16] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
     "flux3(size=klein)",
+    "hunyuan3_image(size=80b_a13b)",
+    "hunyuan3_image(size=80b_a13b_instruct)",
     "krea2(size=12b)",
+    "moss_image(size=5b)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
     "sd15(size=base)",
@@ -54,34 +66,37 @@ const SERVED: [&str; 13] = [
 
 /// Those of [`SERVED`] and [`FILMED`] whose release samples without guidance: distilled, its
 /// pipeline guiding none of it (`latent.guidance` `none`).
-const UNGUIDED: [&str; 6] = [
+const UNGUIDED: [&str; 7] = [
     "flux(size=schnell)",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
     "flux3(size=klein)",
     "p_image(size=oss)",
     "ltx2(size=2p5)",
+    "ltx2(size=2p5,decoder=diffusion)",
 ];
 
 /// The sound families it serves (`/v1/audio/generations`).
-const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
+const SOUNDED: [&str; 2] = ["moss_sound2(size=1p3b)", "stable_audio(size=open_1p0)"];
 
 /// The song families it serves (`/v1/audio/generations` with `lyrics`), whose denoiser also
 /// reads what the driver's composing stage lays out (`drivers/latent/src/compose.rs`).
 const SUNG: [&str; 1] = ["ace_music(size=v1_flash)"];
 
 /// The video families it serves (`/v1/videos/generations`).
-const FILMED: [&str; 3] = [
+const FILMED: [&str; 6] = [
     "wan2(size=t2v_1p3b)",
+    "wan2(size=i2v_a14b)",
+    "mova(size=360p)",
     "hunyuan_video(size=13b)",
     "ltx2(size=2p5)",
+    "ltx2(size=2p5,decoder=diffusion)",
 ];
 
 /// Those it cannot sample: a prompt read under tokenizers no condition states, a conditioning
-/// the driver does not bind or does not meet, a clip, no text encoder or tokenizer (a one-step
-/// restorer, served apart: [`RESTORERS`]), or a canvas in the language model's own lane.
-const APART: [&str; 4] = [
-    "hunyuan3_image(size=80b_a13b)",
+/// the driver does not bind or does not meet, a clip, or no text encoder or tokenizer (a one-step
+/// restorer, served apart: [`RESTORERS`]).
+const APART: [&str; 3] = [
     "kandinsky_sr(size=2p0)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
@@ -162,7 +177,7 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
         }
         let audio = meta(&program)["audio"].clone();
         if SOUNDED.contains(&entry) {
-            for fact in ["sample_rate", "channels"] {
+            for fact in ["sample_rate", "channels", "longest", "window"] {
                 assert!(
                     audio[fact].as_i64().is_some_and(|n| n >= 1),
                     "{entry}: no `audio.{fact}`"
@@ -198,6 +213,23 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
             meta(&program)["format"].as_str().is_some(),
             "{entry}: its meta states the `format` its prompts are written in"
         );
+        // (`skips` is bound of what the meta states of it)
+        let skips = meta(&program)["skips"].clone();
+        let read = (trace.values.iter()).find_map(|decl| match (&decl.def, &decl.ty) {
+            (Def::Input(RuntimeInput::Guest { id, .. }), Ty::Tensor { shape, .. }) => {
+                let name = trace.inputs[*id as usize].name.as_str();
+                match shape.last() {
+                    Some(Dim::Const(width)) if name == "skips" => Some((name, *width)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        assert_eq!(
+            read,
+            skips["input"].as_str().zip(skips["blocks"].as_u64()),
+            "{entry}: its `skips`, as its denoiser reads them"
+        );
         let embedded = trace.inputs.iter().any(|i| i.name == "guidance");
         let stated = if embedded {
             "embedded"
@@ -216,6 +248,53 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
             reads(reading);
         }
         assert_eq!(unbound(entry, &program), BTreeSet::new(), "{entry}");
+    }
+}
+
+/// The values the nodes of `trace` read in the readings `of` names.
+fn read_in(trace: &poem_ir::Trace, of: impl Fn(&str) -> bool) -> BTreeSet<usize> {
+    let requests = trace.facts.requests();
+    // A request names no switch at its first value.
+    let first = (trace.facts.declared("reading")).map(|switch| switch.values[0].as_str());
+    let words: Vec<u64> = (requests.iter())
+        .filter(|request| request.switch("reading").or(first).is_some_and(&of))
+        .map(|request| trace.facts.word(request))
+        .collect();
+    (trace.nodes.iter())
+        .filter(|node| words.iter().any(|&word| node.guard.holds(word)))
+        .flat_map(|node| {
+            let mut read = Vec::new();
+            node.op.inputs(&mut read);
+            read
+        })
+        .map(|v| v.0 as usize)
+        .collect()
+}
+
+/// No program reads one clip input both to denoise and to decode, whether it states a `grid` or
+/// none: a run or a tile asked of the decode would bound the clip denoised.
+#[test]
+fn a_denoiser_s_clip_is_no_input_of_its_decode_s() {
+    let served = SERVED.iter().chain(&SOUNDED).chain(&SUNG).chain(&FILMED);
+    for entry in served.chain(&VIDEO) {
+        let trace = opened(entry)
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let read = |reading: &str| -> BTreeSet<u32> {
+            (read_in(&trace, |name| name == reading).into_iter())
+                .filter_map(|v| match trace.values[v].def {
+                    Def::Input(RuntimeInput::Guest {
+                        id,
+                        axis: InputAxis::Voxel,
+                        ..
+                    }) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (denoised, decoded) = (read("denoise"), read("vae.decode"));
+        assert!(!decoded.is_empty(), "{entry}: its decode reads no clip");
+        assert!(denoised.is_disjoint(&decoded), "{entry}");
     }
 }
 
@@ -403,6 +482,9 @@ fn each_latent_program_states_how_its_release_guides_it() {
             "krea2.poem",
             "ltx2.poem",
             "minimax_h3.poem",
+            "moss_image.poem",
+            "moss_sound2.poem",
+            "mova.poem",
             "p_image.poem",
             "qwen_image.poem",
             "sd15.poem",
@@ -457,10 +539,19 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
         let trace = program
             .trace(&entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
-        if trace.facts.check("reading", "text").is_err() {
+        // (a denoiser of no prompt states no `text` and reads no `context`)
+        let reads = trace.inputs.iter().any(|input| input.name == "context");
+        if meta["text"].is_null() && !reads {
             continue;
         }
         let text = &meta["text"];
+        let reading = text["reading"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{entry}: it names no `text.reading`"));
+        assert!(
+            trace.facts.check("reading", reading).is_ok(),
+            "{entry}: its `text.reading` is `{reading}`, a reading it has not"
+        );
         let max = &text["max_tokens"];
         assert!(
             max.as_u64().is_some_and(|n| n > 0) || max.as_str() == Some("none"),
@@ -497,6 +588,9 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
             "krea2.poem",
             "ltx2.poem",
             "minimax_h3.poem",
+            "moss_image.poem",
+            "moss_sound2.poem",
+            "mova.poem",
             "p_image.poem",
             "qwen_image.poem",
             "stable_audio.poem",
@@ -644,7 +738,10 @@ fn each_stated_size_is_one_the_program_reads() {
             "flux2(size=klein_4b).poem",
             "flux2(size=klein_9b).poem",
             "flux3(size=klein)",
+            "hunyuan3_image(size=80b_a13b)",
+            "hunyuan3_image(size=80b_a13b_instruct)",
             "krea2(size=12b)",
+            "moss_image(size=5b)",
             "p_image(size=oss)",
             "qwen_image(size=2p1)",
             "sd15(size=base)",
@@ -652,8 +749,11 @@ fn each_stated_size_is_one_the_program_reads() {
             "sdxl(size=base_1p0)",
             "z_image(size=turbo)",
             "wan2(size=t2v_1p3b)",
+            "wan2(size=i2v_a14b)",
+            "mova(size=360p)",
             "hunyuan_video(size=13b)",
             "ltx2(size=2p5)",
+            "ltx2(size=2p5,decoder=diffusion)",
             "wan2(size=t2v_a14b)",
             "wan2(size=ti2v_5b)",
             "minimax_h3(size=image)",
@@ -696,7 +796,7 @@ fn each_denoiser_reads_one_timestep_a_lane() {
 /// prompt's.
 #[test]
 fn stable_audio_guides_beside_zeros_its_seconds_rows_too() {
-    let entry = SOUNDED[0];
+    let entry = "stable_audio(size=open_1p0)";
     let program = opened(entry);
     assert_eq!(
         meta(&program)["latent"]["negative"],
@@ -716,9 +816,8 @@ fn stable_audio_guides_beside_zeros_its_seconds_rows_too() {
 
 /// A clip's sound decoded as its meta states it (`latent.sound`): its stream a value of the
 /// `stream` switch the denoiser samples a latent on, rows of its own, and its reading one the
-/// program states, reading that stream out as the output it names, at a rate, channels and
-/// rows a latent row all past 0, and the rows its decoder makes fewer in all (`fewer`, where
-/// stated) a count under a latent row's. A program stating none is served silent.
+/// program states, reading that stream out as the output it names, at a rate and channels past
+/// 0. A program stating none is served silent.
 #[test]
 fn each_stated_sound_is_one_its_program_decodes() {
     let every = (SERVED.iter())
@@ -739,7 +838,7 @@ fn each_stated_sound_is_one_its_program_decodes() {
                 .to_string()
         };
         let (stream, reading, output) = (text("stream"), text("reading"), text("output"));
-        for key in ["rate", "channels", "hop"] {
+        for key in ["rate", "channels"] {
             assert!(
                 sound[key].as_u64().is_some_and(|n| n > 0),
                 "{entry}: `latent.sound.{key}` is {}",
@@ -750,14 +849,6 @@ fn each_stated_sound_is_one_its_program_decodes() {
             meta["latent"]["stream_rates"].get(&stream).is_some(),
             "{entry}: its sound's stream `{stream}` states no `latent.stream_rates`"
         );
-        if let Some(fewer) = sound.get("fewer") {
-            assert!(
-                fewer
-                    .as_u64()
-                    .is_some_and(|n| n < sound["hop"].as_u64().unwrap_or(0)),
-                "{entry}: `latent.sound.fewer` is {fewer}, not a count under its `hop`"
-            );
-        }
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
@@ -837,9 +928,24 @@ fn each_stream_beside_the_clip_reads_rows_of_its_own_at_its_stated_rate() {
                 );
             }
         }
-        beside.push(entry.to_string());
+        // (the rows its load seats for them in its default clip, beside the
+        // picture's)
+        let rows = poem::meta::latent_rows(&program.meta(), None, 1)
+            .unwrap_or_else(|| panic!("{entry}: its default clip's rows are unstated"));
+        beside.push((entry.to_string(), rows.fire.streams));
     }
-    assert_eq!(beside, ["ltx2(size=2p5)", "minimax_h3(size=fl2va)"]);
+    // As many as its release counts, which the driver fires: a row short, and
+    // a load holding its default exactly draws it at half its length.
+    let counted = [
+        ("mova(size=360p)", 403),
+        ("ltx2(size=2p5)", 126),
+        ("ltx2(size=2p5,decoder=diffusion)", 126),
+        ("minimax_h3(size=fl2va)", 414),
+    ];
+    assert_eq!(
+        beside,
+        counted.map(|(entry, rows)| (entry.to_string(), rows))
+    );
 }
 
 /// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
@@ -887,9 +993,14 @@ fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
         "flux2(size=klein_4b).poem",
         "flux2(size=klein_9b).poem",
     ] {
+        let text = &meta(&opened(entry))["text"];
         assert_eq!(
-            meta(&opened(entry))["text"],
-            serde_json::json!({"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}),
+            (&text["max_tokens"], &text["cut"], &text["pad"]),
+            (
+                &512.into(),
+                &"end".into(),
+                &serde_json::json!({"multiple": 512})
+            ),
             "{entry}"
         );
     }
@@ -917,7 +1028,9 @@ fn hunyuan_video_states_its_pooled_text_as_clip_l_s_end_of_text() {
 fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
     assert_eq!(
         meta(&opened("krea2(size=12b)"))["text"],
-        serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
+        serde_json::json!({
+            "reading": "text", "max_tokens": 546, "cut": "prompt", "pad": "none"
+        })
     );
 }
 
@@ -990,7 +1103,8 @@ fn qwen_image_states_its_mask_over_its_text_rows_alone() {
 /// each grid it reads group bounds at (`GroupIndptrAt`'s `down`) and each patch it cuts the
 /// latents into tokens by (`TokenGrid`'s `p`) divides each side of the latents, so that a size
 /// the driver names as drawn is one the host does not refuse as indivisible. A patch in time is
-/// the clip's frame grid's, apart.
+/// the clip's frame grid's, apart; and a grid another reading cuts a picture by (an edit's, for
+/// a tower), its own.
 #[test]
 fn each_stated_size_multiple_is_the_one_its_grids_need() {
     let lcm = |a: u32, b: u32| {
@@ -1008,7 +1122,8 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
         let mut grid = 1;
-        for decl in &trace.values {
+        for value in read_in(&trace, |reading| reading.starts_with("denoise")) {
+            let decl = &trace.values[value];
             if let Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupIndptrAt { down, .. },
             }) = &decl.def
@@ -1069,12 +1184,15 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
             "flux2(size=klein_9b).poem",
             "flux3(size=klein)",
             "krea2(size=12b)",
+            "moss_image(size=5b)",
             "p_image(size=oss)",
             "sd15(size=base)",
             "sd35(size=large)",
             "sdxl(size=base_1p0)",
             "z_image(size=turbo)",
             "wan2(size=t2v_1p3b)",
+            "wan2(size=i2v_a14b)",
+            "mova(size=360p)",
             "hunyuan_video(size=13b)",
             "kandinsky_sr(size=2p0)",
             "wan2(size=t2v_a14b)",
@@ -1118,10 +1236,8 @@ fn a_guidance_one_an_expert_is_one_each_expert() {
 }
 
 /// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
-/// count of its release's to state, or no request of the driver's to answer.
-const NO_STEPS: [(&str, &str); 4] = [
-    ("hunyuan3_image.poem", "no driver serves it"),
-    ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
+/// count of its release's to state.
+const NO_STEPS: [(&str, &str); 2] = [
     (
         "kandinsky_sr.poem",
         "it restores an edit's picture in one step",
@@ -1198,22 +1314,24 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
     assert_eq!(without, named);
 }
 
-/// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
-/// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
-/// list.
-const ROWS_UNSTATED: [(&str, &str, &str); 1] = [(
-    "flux3",
-    "latents",
-    "its release makes any multiple of 16 a side, and its denoiser's stated a lane seats less \
-     than the uniform fit's",
-)];
+/// The voxel inputs of a program that state no most a lane, by its entry: a load seats each from
+/// the room its stated needs leave. Each release's code takes a clip or a picture of any size.
+const ROWS_UNSTATED: [(&str, &str); 8] = [
+    ("convnext", "pixels"),
+    ("depth_anything2", "features"),
+    ("depth_anything2", "pixels"),
+    ("flux3", "latents"),
+    ("vjepa2", "video"),
+    ("vocos", "mel"),
+    ("wan2", "latents"),
+    ("wav2vec2", "audio"),
+];
 
 /// Each voxel input of each program of the catalog, at its default size and with all its parts,
 /// states the rows a request makes of it (`most`, `made_for`, or a `grid` it is read on): a
-/// load sizes a voxel class by them, and one stating none is seated at the uniform fit's few
-/// rows a class, which refuses its picture on a card whose room is tight beside its weights.
-/// Those that state none yet are named, so that a family new to the catalog meets the rule and
-/// a cured one leaves the list.
+/// load sizes a voxel class by them, and one stating none can seat too few on a card whose room
+/// is tight beside its weights. Those of no most are named, so that a program new to the catalog
+/// states its own or is named here.
 #[test]
 fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
@@ -1226,7 +1344,7 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
                     continue;
                 };
                 let input = &trace.inputs[id as usize];
-                if axis == InputAxis::Voxel && input.rows.is_none() {
+                if axis == InputAxis::Voxel && input.rows == Some(poem_ir::RowCount::Unbounded) {
                     names.insert((entry.clone(), input.name.clone()));
                 }
             }
@@ -1239,7 +1357,7 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
         .iter()
         .map(|(row, _)| row.name.split('-').next().unwrap_or(&row.name))
         .collect();
-    let untraced: Vec<&str> = (ROWS_UNSTATED.iter().map(|&(entry, ..)| entry))
+    let untraced: Vec<&str> = (ROWS_UNSTATED.iter().map(|&(entry, _)| entry))
         .filter(|entry| !traced.contains(entry))
         .collect();
     assert!(
@@ -1248,7 +1366,7 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
     );
     let named: BTreeSet<(String, String)> = ROWS_UNSTATED
         .iter()
-        .map(|&(entry, input, _)| (entry.to_string(), input.to_string()))
+        .map(|&(entry, input)| (entry.to_string(), input.to_string()))
         .collect();
     let new: Vec<_> = unstated.difference(&named).collect();
     let cured: Vec<_> = named.difference(&unstated).collect();

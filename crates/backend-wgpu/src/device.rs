@@ -7,7 +7,11 @@ pub mod host;
 #[cfg(feature = "wgpu")]
 pub mod memory;
 #[cfg(feature = "wgpu")]
+mod pace;
+#[cfg(feature = "wgpu")]
 pub mod pipelines;
+#[cfg(feature = "wgpu")]
+mod shuffles;
 
 #[cfg(feature = "wgpu")]
 pub use alloc::{Buffer, FileWriter, Memory};

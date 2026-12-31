@@ -1,5 +1,31 @@
 #![allow(unsafe_code)]
 use super::e8m0::{encode_e8m0, exp2_e8m0};
+use super::invalid;
+use super::mxfp8::e8m0_scale;
+use super::nvfp4::E2M1;
+use crate::error::Error;
+
+/// The weights `codes` hold, 32 a block of 16 bytes (low nibble first), each
+/// `e2m1(code)` times its block's power of two (`scales`, an e8m0 byte a
+/// block).
+pub fn decode(codes: &[u8], scales: &[u8]) -> Result<Vec<f32>, Error> {
+    let (blocks, rest) = codes.as_chunks::<16>();
+    if !rest.is_empty() || blocks.len() != scales.len() {
+        return Err(invalid(format!(
+            "{} MXFP4 code bytes are not a 16-byte block for each of {} scales",
+            codes.len(),
+            scales.len()
+        )));
+    }
+    Ok((blocks.iter().zip(scales))
+        .flat_map(|(block, &scale)| {
+            let scale = e8m0_scale(scale);
+            (block.iter()).flat_map(move |&pair| {
+                [pair & 0xF, pair >> 4].map(|code| E2M1[usize::from(code)] * scale)
+            })
+        })
+        .collect())
+}
 
 pub fn encode_mxfp4_group(group: &[f32; 32], out: &mut [u8; 16]) -> u8 {
     #[cfg(target_arch = "x86_64")]
@@ -124,6 +150,44 @@ pub mod avx2 {
                 out[k] = ((pair[1] as u8) << 4) | pair[0] as u8;
             }
             sb
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_mxfp4_group, encode_mxfp4_group_scalar};
+
+    /// A block's scale is its largest value's power of two, less two, at
+    /// every end of the exponent, and what stands past six scales clips.
+    #[test]
+    fn a_blocks_scale_is_its_largest_values_exponent_less_two() {
+        let under = |v: f32| f32::from_bits(v.to_bits() - 1);
+        for (largest, other, scale, codes) in [
+            (0.0, 0.0, 0, [0, 0]),
+            (f32::from_bits(1), 0.0, 0, [0, 0]),
+            (under(f32::MIN_POSITIVE), 0.0, 0, [4, 0]),
+            (2f32.powi(-125), 2f32.powi(-126), 0, [6, 4]),
+            (2f32.powi(-124), 2f32.powi(-126), 1, [6, 2]),
+            (4.0, 1.0, 127, [6, 2]),
+            // 6 to 8: one scale, clipped, and the rest no coarser.
+            (6.0, 0.5, 127, [7, 1]),
+            (7.0, -0.5, 127, [7, 9]),
+            (under(8.0), 1.5, 127, [7, 3]),
+            (8.0, 1.5, 128, [6, 2]),
+            // Halfway between two codes: the larger.
+            (5.0, 2.5, 127, [7, 5]),
+            (f32::MAX, 0.0, 252, [7, 0]),
+        ] {
+            let mut block = [0f32; 32];
+            (block[3], block[30]) = (largest, other);
+            let mut want = [0u8; 16];
+            (want[1], want[15]) = (codes[0] << 4, codes[1]);
+            for encode in [encode_mxfp4_group, encode_mxfp4_group_scalar] {
+                let mut got = [0u8; 16];
+                assert_eq!(encode(&block, &mut got), scale, "{largest:e}'s scale");
+                assert_eq!(got, want, "{largest:e} and {other:e}'s codes");
+            }
         }
     }
 }

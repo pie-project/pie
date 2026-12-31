@@ -816,7 +816,7 @@ constexpr u32 kBatchVoid = 0xfffff000u;
 // weight, read once, whole lines), and 1, 2, 4 or 8 bytes cached (a factor
 // run, whose line the neighbouring stages read).
 __device__ __forceinline__ void bload_nt(i32x4& d, moe_rsrc r, u32 v) {
-    asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen nt" : "=v"(d) : "v"(v), "s"(r) : "memory");
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, 0 offen" PIE_NT : "=v"(d) : "v"(v), "s"(r) : "memory");
 }
 // The same cached: a weight other blocks read again.
 __device__ __forceinline__ void bload_kept(i32x4& d, moe_rsrc r, u32 v) {

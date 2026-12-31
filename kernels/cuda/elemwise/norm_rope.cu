@@ -2,6 +2,7 @@
 #include "prim/paged_kv.cuh"
 #include "prim/rope.cuh"
 #include "prim/kv_rows.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
@@ -16,28 +17,28 @@ namespace pie::elemwise {
 // also writes the row as DeepSeek's fp8 row at its page and offset, as
 // `rows_append<kV4>` writes it: a 64-wide tile's exponent over its eight lanes'
 // runs, the rotated tile kept in bf16.
-// A unit's head as its lane holds it: which plane row (-1 past the stage's
-// live rows) and its runs.
+// A unit's head as its lane holds it: which unit (-1 past the live rows)
+// and its runs.
 template <int PER>
 struct NormRuns {
     static constexpr int RUN = PER == 4 ? 4 : 8;
     static constexpr int RUNS = PER / RUN;
-    int plane_row;
+    int unit;
     bf16 v[RUNS][RUN];
 };
 
-// Loads unit `unit`'s head (its plane row's, where the stage's window keeps it).
+// Loads unit `unit`'s head, where the window keeps its row.
 template <int PER>
 __device__ __forceinline__ void norm_rope_fetch(NormRuns<PER>& in, int unit, const bf16* __restrict__ x,
-                                                int heads, const u32* __restrict__ win)
+                                                int heads, Live live)
 {
     static_assert(PER == 4 || PER == 8 || PER == 16, "a lane holds one to two runs");
     constexpr int RUN = NormRuns<PER>::RUN;
-    in.plane_row = -1;
-    if (win != nullptr && unit / heads >= static_cast<int>(win[0])) return;
-    in.plane_row = win != nullptr ? unit + static_cast<int>(win[1]) * heads : unit;
+    in.unit = -1;
+    if (live.past<int>(unit, heads)) return;
+    in.unit = unit;
     const int lane = threadIdx.x & 31;
-    const long long at = static_cast<long long>(in.plane_row) * (32 * PER);
+    const long long at = static_cast<long long>(in.unit) * (32 * PER);
 #pragma unroll
     for (int r = 0; r < NormRuns<PER>::RUNS; ++r) {
         const int e = (lane + 32 * r) * RUN;
@@ -73,11 +74,11 @@ __device__ __forceinline__ void norm_rope_unit(
     constexpr int head_dim = 32 * PER;
     constexpr int RUN = NormRuns<PER>::RUN;
     constexpr int RUNS = NormRuns<PER>::RUNS;
-    if (in.plane_row < 0) return;
-    const int plane_row = in.plane_row;
-    const int row = plane_row / heads;
+    if (in.unit < 0) return;
+    const int unit = in.unit;
+    const int row = unit / heads;
     const int lane = threadIdx.x & 31;
-    const long long at = static_cast<long long>(plane_row) * head_dim;
+    const long long at = static_cast<long long>(unit) * head_dim;
 
     bf16 v[RUNS][RUN];
 #pragma unroll
@@ -150,9 +151,9 @@ __device__ __forceinline__ void norm_rope_unit(
     }
     if constexpr (APPEND) {
         namespace ds = ::pie::kv_rows;
-        if (row_valid != nullptr && row_valid[plane_row] == 0) return;
-        const int page = static_cast<int>(w_page[plane_row]);
-        const int off = static_cast<int>(w_off[plane_row]);
+        if (row_valid != nullptr && row_valid[unit] == 0) return;
+        const int page = static_cast<int>(w_page[unit]);
+        const int off = static_cast<int>(w_off[unit]);
         if (off < 0 || off >= page_size) return;
         const ds::DsRow dst = ds::ds_row(pages, page, off, page_size, page_stride);
 #pragma unroll
@@ -195,27 +196,18 @@ __device__ __forceinline__ void norm_rope_unit(
 
 
 template <int PER, bool WEIGHTED, bool APPEND = false>
-__global__ void __launch_bounds__(256) norm_rope_last(
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ weight,
-    bf16* __restrict__ y,
-    const i32* __restrict__ positions,
-    int units,
-    int heads,
-    float eps,
-    int rotary_dim,
-    float theta,
-    bool inverse,
-    float yarn_factor,
-    float yarn_low_dim,
-    float yarn_high_dim,
-    std::uint8_t* __restrict__ pages,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int page_size,
-    long long page_stride,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void norm_rope_last_rows(Live live, const bf16* __restrict__ x,
+                                                    const bf16* __restrict__ weight,
+                                                    bf16* __restrict__ y,
+                                                    const i32* __restrict__ positions, int units,
+                                                    int heads, float eps, int rotary_dim,
+                                                    float theta, bool inverse, float yarn_factor,
+                                                    float yarn_low_dim, float yarn_high_dim,
+                                                    std::uint8_t* __restrict__ pages,
+                                                    const u32* __restrict__ w_page,
+                                                    const u32* __restrict__ w_off,
+                                                    const u8* __restrict__ row_valid, int page_size,
+                                                    long long page_stride)
 {
     // The tail's frequencies once a block, as the spread form works them.
     __shared__ float freq_s[64];
@@ -234,15 +226,35 @@ __global__ void __launch_bounds__(256) norm_rope_last(
     int unit = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
     if (unit >= units) return;
     NormRuns<PER> cur;
-    norm_rope_fetch<PER>(cur, unit, x, heads, win);
+    norm_rope_fetch<PER>(cur, unit, x, heads, live);
     for (; unit < units; unit += stride) {
         NormRuns<PER> next;
-        next.plane_row = -1;
-        if (unit + stride < units) norm_rope_fetch<PER>(next, unit + stride, x, heads, win);
+        next.unit = -1;
+        if (unit + stride < units) norm_rope_fetch<PER>(next, unit + stride, x, heads, live);
         norm_rope_unit<PER, WEIGHTED, APPEND>(freq_s, cur, weight, y, positions, heads, eps, rotary_dim,
                                               inverse, pages, w_page, w_off, row_valid, page_size, page_stride);
         cur = next;
     }
+}
+
+template <int PER, bool WEIGHTED, bool APPEND = false>
+__global__ void __launch_bounds__(256) norm_rope_last(const bf16* __restrict__ x, const bf16* __restrict__ weight,
+                               bf16* __restrict__ y, const i32* __restrict__ positions, int units,
+                               int heads, float eps, int rotary_dim, float theta, bool inverse,
+                               float yarn_factor, float yarn_low_dim, float yarn_high_dim,
+                               std::uint8_t* __restrict__ pages, const u32* __restrict__ w_page,
+                               const u32* __restrict__ w_off, const u8* __restrict__ row_valid,
+                               int page_size, long long page_stride, FireWindow win)
+{
+    windowed<&norm_rope_last_rows<PER, WEIGHTED, APPEND>>(win, by_rows(x, 32 * PER * heads), weight,
+                                                          by_rows(y, 32 * PER * heads),
+                                                          by_rows(positions, 1), units, heads, eps,
+                                                          rotary_dim, theta, inverse, yarn_factor,
+                                                          yarn_low_dim, yarn_high_dim, pages,
+                                                          by_rows(w_page, heads),
+                                                          by_rows(w_off, heads),
+                                                          by_rows(row_valid, heads), page_size,
+                                                          page_stride);
 }
 
 // DeepSeek-V4's q (scale-free, QPER a lane) and its kv plane (scaled, one
@@ -250,30 +262,19 @@ __global__ void __launch_bounds__(256) norm_rope_last(
 // one launch: warps [0, q_units) take q's (row, head) units, the rest the
 // plane's rows, the frequencies shared.
 template <int QPER, bool APPEND>
-__global__ void __launch_bounds__(256) norm_rope_pair(
-    const bf16* __restrict__ qx,
-    bf16* __restrict__ qy,
-    int q_units,
-    int q_heads,
-    float q_eps,
-    const bf16* __restrict__ kx,
-    const bf16* __restrict__ kw,
-    bf16* __restrict__ ky,
-    int kv_units,
-    float kv_eps,
-    const i32* __restrict__ positions,
-    int rotary_dim,
-    float theta,
-    float yarn_factor,
-    float yarn_low_dim,
-    float yarn_high_dim,
-    std::uint8_t* __restrict__ pages,
-    const u32* __restrict__ w_page,
-    const u32* __restrict__ w_off,
-    const u8* __restrict__ row_valid,
-    int page_size,
-    long long page_stride,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void norm_rope_pair_rows(Live live, const bf16* __restrict__ qx,
+                                                    bf16* __restrict__ qy, int q_units, int q_heads,
+                                                    float q_eps, const bf16* __restrict__ kx,
+                                                    const bf16* __restrict__ kw,
+                                                    bf16* __restrict__ ky, int kv_units,
+                                                    float kv_eps, const i32* __restrict__ positions,
+                                                    int rotary_dim, float theta, float yarn_factor,
+                                                    float yarn_low_dim, float yarn_high_dim,
+                                                    std::uint8_t* __restrict__ pages,
+                                                    const u32* __restrict__ w_page,
+                                                    const u32* __restrict__ w_off,
+                                                    const u8* __restrict__ row_valid, int page_size,
+                                                    long long page_stride)
 {
     __shared__ float freq_s[64];
     if (threadIdx.x < rotary_dim / 2) {
@@ -290,21 +291,42 @@ __global__ void __launch_bounds__(256) norm_rope_pair(
     const int stride = static_cast<int>(gridDim.x) * 8;
     int unit = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
     NormRuns<QPER> cur;
-    if (unit < q_units) norm_rope_fetch<QPER>(cur, unit, qx, q_heads, win);
+    if (unit < q_units) norm_rope_fetch<QPER>(cur, unit, qx, q_heads, live);
     for (; unit < q_units; unit += stride) {
         NormRuns<QPER> next;
-        next.plane_row = -1;
-        if (unit + stride < q_units) norm_rope_fetch<QPER>(next, unit + stride, qx, q_heads, win);
+        next.unit = -1;
+        if (unit + stride < q_units) norm_rope_fetch<QPER>(next, unit + stride, qx, q_heads, live);
         norm_rope_unit<QPER, false, false>(freq_s, cur, nullptr, qy, positions, q_heads, q_eps, rotary_dim,
                                            false, nullptr, nullptr, nullptr, nullptr, 0, 0);
         cur = next;
     }
     for (; unit < q_units + kv_units; unit += stride) {
         NormRuns<16> kv;
-        norm_rope_fetch<16>(kv, unit - q_units, kx, 1, win);
+        norm_rope_fetch<16>(kv, unit - q_units, kx, 1, live);
         norm_rope_unit<16, true, APPEND>(freq_s, kv, kw, ky, positions, 1, kv_eps, rotary_dim, false, pages,
                                          w_page, w_off, row_valid, page_size, page_stride);
     }
+}
+
+template <int QPER, bool APPEND>
+__global__ void __launch_bounds__(256) norm_rope_pair(const bf16* __restrict__ qx, bf16* __restrict__ qy, int q_units,
+                               int q_heads, float q_eps, const bf16* __restrict__ kx,
+                               const bf16* __restrict__ kw, bf16* __restrict__ ky, int kv_units,
+                               float kv_eps, const i32* __restrict__ positions, int rotary_dim,
+                               float theta, float yarn_factor, float yarn_low_dim,
+                               float yarn_high_dim, std::uint8_t* __restrict__ pages,
+                               const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+                               const u8* __restrict__ row_valid, int page_size,
+                               long long page_stride, FireWindow win)
+{
+    windowed<&norm_rope_pair_rows<QPER, APPEND>>(win, by_rows(qx, 32 * QPER * q_heads),
+                                                 by_rows(qy, 32 * QPER * q_heads), q_units, q_heads,
+                                                 q_eps, by_rows(kx, 512), kw, by_rows(ky, 512),
+                                                 kv_units, kv_eps, by_rows(positions, 1),
+                                                 rotary_dim, theta, yarn_factor, yarn_low_dim,
+                                                 yarn_high_dim, pages, by_rows(w_page, 1),
+                                                 by_rows(w_off, 1), by_rows(row_valid, 1),
+                                                 page_size, page_stride);
 }
 
 }

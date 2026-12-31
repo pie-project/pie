@@ -43,7 +43,7 @@ impl<B: GpuApi> Run<'_, B> {
         })
     }
 
-    fn state_pool(&self, id: ValueId) -> StatePool {
+    pub(super) fn state_pool(&self, id: ValueId) -> StatePool {
         let pool = self.recurrent(id);
         StatePool {
             bank: pool.state,
@@ -363,6 +363,47 @@ impl<B: GpuApi> Run<'_, B> {
                 groups,
                 state_dim,
                 y,
+            } if self.rs_extending().is_some() => {
+                const OP: &str = "ssm.mamba2_committed";
+                let seat = self.rs_extending().expect("guarded");
+                mamba2::mamba2_committed(
+                    ctx,
+                    mamba2::Rows {
+                        xbc: self.rs_ext_of(OP, &seat, *xbc)?,
+                        dt: self.rs_extend(OP, &seat, *dt)?,
+                        z: self.attended(*z),
+                    },
+                    self.csr(),
+                    &self.rs_committed(&seat),
+                    mamba2::Mamba2 {
+                        a_log: self.slang_of(*a_log),
+                        dt_bias: self.slang_of(*dt_bias),
+                        d: self.slang_of(*d),
+                        norm: self.slang_of(*norm),
+                        eps: *eps,
+                        heads: *heads,
+                        groups: *groups,
+                    },
+                    &self.state_pool(*state),
+                    *state_dim,
+                    self.attended(*y),
+                    self.row_span(),
+                )
+            }
+            Ssm::Mamba2 {
+                xbc,
+                dt,
+                z,
+                a_log,
+                dt_bias,
+                d,
+                norm,
+                eps,
+                state,
+                heads,
+                groups,
+                state_dim,
+                y,
             } => mamba2::mamba2(
                 ctx,
                 mamba2::Rows {
@@ -385,10 +426,6 @@ impl<B: GpuApi> Run<'_, B> {
                 self.attended(*y),
                 self.row_span(),
             ),
-            // No kernel here reads a conv's bias a channel.
-            Ssm::CausalConv1d { bias: Some(_), .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
             Ssm::DynConv {
                 x,
                 coeff,
@@ -416,6 +453,7 @@ impl<B: GpuApi> Run<'_, B> {
                 x,
                 weight,
                 state,
+                bias,
                 conv_width,
                 dilation,
                 epilogue,
@@ -454,6 +492,7 @@ impl<B: GpuApi> Run<'_, B> {
                     ctx,
                     self.attended(*x),
                     self.slang_of(*weight),
+                    bias.map(|bias| self.tensor(bias)),
                     &self.state_pool(*state),
                     &carry,
                     plane,
@@ -478,6 +517,7 @@ impl<B: GpuApi> Run<'_, B> {
                 x,
                 weight,
                 state,
+                bias,
                 conv_width,
                 dilation,
                 epilogue,
@@ -502,6 +542,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.csr(),
                     &self.rs_committed(&seat),
                     self.slang_of(*weight),
+                    bias.map(|bias| self.tensor(bias)),
                     &self.state_pool(*state),
                     *conv_width,
                     *dilation,
@@ -659,6 +700,7 @@ impl<B: GpuApi> Run<'_, B> {
                 x,
                 weight,
                 state,
+                bias,
                 coeff,
                 conv_width,
                 dilation,
@@ -668,7 +710,7 @@ impl<B: GpuApi> Run<'_, B> {
             } => {
                 let is_step = self.is_step_window();
                 let own = coeff.map(|coeff| self.attended(coeff));
-                if own.is_none() && (is_step || self.rs_snapshots().is_none()) {
+                if own.is_none() && bias.is_none() && (is_step || self.rs_snapshots().is_none()) {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -697,6 +739,7 @@ impl<B: GpuApi> Run<'_, B> {
                         ctx,
                         self.attended(*x),
                         self.slang_of(*weight),
+                        bias.map(|bias| self.tensor(bias)),
                         own,
                         &self.state_pool(*state),
                         *conv_width,
@@ -711,6 +754,7 @@ impl<B: GpuApi> Run<'_, B> {
                         self.attended(*x),
                         self.csr(),
                         self.slang_of(*weight),
+                        bias.map(|bias| self.tensor(bias)),
                         own,
                         &self.state_pool(*state),
                         *conv_width,

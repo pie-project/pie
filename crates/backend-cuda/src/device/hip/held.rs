@@ -59,8 +59,9 @@ pub(crate) fn forget_stream(stream: usize) {
             }
             // SAFETY: the slot's own event, recorded on `stream`, which is
             // live until its caller destroys it after this returns.
+            let _ = crate::device::silence::event(event.cast());
+            // SAFETY: as above.
             unsafe {
-                let _ = rt::hipEventSynchronize(*event);
                 let _ = rt::hipEventDestroy(*event);
             }
             let mut fresh: rt::Event = core::ptr::null_mut();

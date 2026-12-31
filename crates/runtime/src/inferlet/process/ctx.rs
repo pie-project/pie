@@ -63,6 +63,9 @@ pub struct ProcessCtx {
     /// Whom its working sets share as (`working-set.share`): set from its
     /// arrival before it runs.
     keying: Option<Keying>,
+    /// The adapter the sets it makes, and its passes binding none, compute
+    /// with (`forward.adapter`).
+    pub(crate) adapter: Option<u32>,
     /// The hash of the program it runs, set as [`Self::keying`] is.
     program: Option<String>,
     /// This context's count among those a shutdown waits to see torn down
@@ -127,9 +130,9 @@ impl WasiView for ProcessCtx {
 pub struct PieHttpHooks {
     /// `network_allowed_hosts`: a request goes only to an address it lets.
     network: crate::inferlet::sandbox::NetworkPolicy,
-    /// The process whose guest sends: it waits on the outside until the
-    /// response comes back ([`crate::inferlet::process::away_while`]).
-    pid: ProcessId,
+    /// The guest that sends: it waits on the outside until the response
+    /// comes back ([`super::idle::GuestWaits::outside`]).
+    waits: super::idle::GuestWaits,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,7 +162,7 @@ impl WasiHttpHooks for PieHttpHooks {
             > + Send,
     > {
         _ = fut;
-        let pid = self.pid;
+        let waits = self.waits.clone();
         let network = self.network.clone();
         Box::new(async move {
             use http_body_util::BodyExt;
@@ -168,11 +171,8 @@ impl WasiHttpHooks for PieHttpHooks {
                     .await
                     .map(Iterator::collect)
             };
-            let (response, io) = crate::inferlet::process::away_while(
-                pid,
-                super::outbound::send(network, lookup, request, options),
-            )
-            .await?;
+            let sent = super::outbound::send(network, lookup, request, options);
+            let (response, io) = waits.outside(sent).await?;
             Ok((
                 response.map(BodyExt::boxed_unsync),
                 Box::new(io) as Box<dyn Future<Output = _> + Send>,
@@ -264,6 +264,7 @@ impl ProcessCtx {
         #[cfg(not(target_arch = "wasm32"))]
         let wasi_ctx = builder.build();
 
+        let guest_waits = super::idle::GuestWaits::default();
         Ok(ProcessCtx {
             id,
             wasi_ctx,
@@ -274,7 +275,7 @@ impl ProcessCtx {
             #[cfg(not(target_arch = "wasm32"))]
             http_hooks: PieHttpHooks {
                 network: policy.network.clone(),
-                pid: id,
+                waits: guest_waits.clone(),
             },
             scratch_dir,
             script,
@@ -295,12 +296,13 @@ impl ProcessCtx {
             client_id_slot: super::client_id_slot(id),
             cached_tokens: 0,
             keying: None,
+            adapter: None,
             program: None,
             live: Some(super::teardown::Live::new()),
             serve_sink: None,
             serve_opened: false,
             serve_finished: false,
-            guest_waits: super::idle::GuestWaits::default(),
+            guest_waits,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),

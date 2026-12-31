@@ -26,6 +26,8 @@ pub struct Pipeline {
     pub writable: Vec<bool>,
     /// The bytes of an element of each binding's array ([`spirv::Declared`]).
     pub stride: Vec<u32>,
+    /// The element each binding reads.
+    pub elements: &'static [(&'static str, backend_gpu::kernels_slang::Element)],
     pub push_bytes: u32,
     /// The scalars the kernel reads from the fire block.
     pub fire: Option<spirv::Fire>,
@@ -136,7 +138,8 @@ impl Pipelines {
     }
 
     /// Holds kernel `key` of `file` to the storage buffers `device` binds a
-    /// shader stage: its layout declares every binding of its module one.
+    /// shader stage (its layout declares every binding of its module one), the
+    /// memory it gives a workgroup and the lanes its subgroups hold.
     pub fn hold(device: &Context, file: &'static str, key: &'static str) -> Result<()> {
         let shader = |why: String| Fault::Shader {
             file,
@@ -165,8 +168,23 @@ impl Pipelines {
                 limit,
             });
         }
-        Ok(())
+        backend_gpu::workgroup_memory(
+            key,
+            declared.shared,
+            device.core().limits.max_compute_shared_memory_size,
+        )?;
+        holds_lanes(device.core(), key).map_err(|why| shader(why.to_string()))
     }
+}
+
+/// Refuses kernel `key` where its folds count on wider subgroups than the
+/// device runs.
+fn holds_lanes(
+    core: &Core,
+    key: &'static str,
+) -> std::result::Result<(), backend_gpu::kernels_slang::Error> {
+    let target = backend_gpu::kernels_slang::Target::Spirv;
+    backend_gpu::kernels_slang::holds_lanes(target, key, core.subgroup_min)
 }
 
 pub(crate) fn build(
@@ -183,6 +201,20 @@ pub(crate) fn build(
     };
     let words = spirv::words(code).map_err(shader)?;
     let declared = spirv::declared(&words).map_err(shader)?;
+    let elements = holds_lanes(core, key)
+        .and_then(|()| {
+            backend_gpu::kernels_slang::elements(backend_gpu::kernels_slang::Target::Spirv, key)
+        })
+        .map_err(|why| Fault::Shader {
+            file,
+            entrypoint: key,
+            why: why.to_string(),
+        })?;
+    backend_gpu::workgroup_memory(
+        key,
+        declared.shared,
+        core.limits.max_compute_shared_memory_size,
+    )?;
     // Set 0 the buffers; the fire block's uniform its own set 1
     // (`kernels/prim/params.slang`).
     let fire_binding = declared.fire.as_ref().map(|fire| fire.binding);
@@ -317,6 +349,7 @@ pub(crate) fn build(
                 used: declared.used,
                 writable: declared.writable,
                 stride: declared.stride,
+                elements,
                 push_bytes: declared.push_bytes,
                 fire: declared.fire,
                 segments,

@@ -379,6 +379,18 @@ impl QuantSpec {
             && to.normalized_group_size() == crate::codec::gguf_split::GROUP as u32
     }
 
+    /// Whether `to` holds the affine codes of `self` as they are, each in
+    /// more bits, under the same scale and bias a group: every weight kept.
+    #[must_use]
+    pub fn widens_to(&self, to: &QuantSpec) -> bool {
+        self.scheme == QuantScheme::MlxAffineU4
+            && to.scheme == QuantScheme::MlxAffineU4
+            && self.normalized_group_size() == to.normalized_group_size()
+            && self.normalized_group_size().is_multiple_of(8)
+            && self.normalized_bits() < to.normalized_bits()
+            && matches!(to.normalized_bits(), 4 | 8)
+    }
+
     pub fn normalized_bits(&self) -> u8 {
         if self.bits_per_element == 0 {
             self.scheme.default_bits()
