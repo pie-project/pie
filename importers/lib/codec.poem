@@ -909,9 +909,6 @@ def _mlx(w, name, scales, biases):
     columns = w.shape[-1]
     words = shape(name)[-1]
     groups = shape(scales)[-1]
-    if groups > 0 and columns > 0 and columns < 64 * groups and 32 * words > 8 * columns and (64 * groups) % columns == 0:
-        # `w` is a run of the plane's columns, which its groups count.
-        columns = 64 * groups
     if columns <= 0 or groups <= 0 or (32 * words) % columns != 0 or columns % groups != 0:
         fail("`{}` packs {} words and {} scales a row over {} columns, which is no MLX affine width and grouping".format(name, words, groups, columns))
     bits, group = 32 * words // columns, columns // groups

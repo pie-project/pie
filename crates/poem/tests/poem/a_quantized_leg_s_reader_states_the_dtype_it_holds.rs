@@ -292,3 +292,49 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
         ],
     );
 }
+
+/// A layer's table read out of the one that holds every layer's is told as its
+/// whole row is packed: no width is guessed of the scales a row has. Codes no
+/// dtype names (eight bits, a scale to 32) are told decoded.
+#[test]
+fn columns_of_packed_codes_are_told_by_the_width_of_their_row() {
+    const ROW: u64 = 2048;
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let args = poem::Args::parse([
+        "size=e2b",
+        "layers=1",
+        "vision=false",
+        "audio=false",
+        "vocab=128",
+    ]);
+    let program = Program::open_with_args(&Source::dir(models), "gemma4.poem", &args.unwrap());
+    let program = program.unwrap_or_else(|e| panic!("{e:#}"));
+    let trunk = |leaf: &str| format!("language_model.model.{leaf}");
+    let table = |leaf: &str| trunk(&format!("embed_tokens_per_layer.{leaf}"));
+    for (bits, group, want) in [
+        (4, 32, Dtype::U4g32),
+        (8, 32, Dtype::Bf16),
+        (4, 64, Dtype::U4g64),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = release(
+            dir.path(),
+            1536,
+            &[
+                (&trunk("layers.0.layer_scalar"), &[1], BF16),
+                (
+                    &trunk("per_layer_model_projection.weight"),
+                    &[ROW, 1536],
+                    BF16,
+                ),
+                (&table("weight"), &[128, ROW * bits / 32], U32),
+                (&table("scales"), &[128, ROW / group], BF16),
+                (&table("biases"), &[128, ROW / group], BF16),
+            ],
+        );
+        let stored = program.stored_precisions(&src);
+        let stored = stored.unwrap_or_else(|e| panic!("{bits} bits by {group}: {e:#}"));
+        let told = (stored.get("ple.per_layer.0.table")).map_or(Dtype::Bf16, |p| p.dtype);
+        assert_eq!(told, want, "{bits} bits by {group}");
+    }
+}

@@ -3553,7 +3553,7 @@ fn layouts_of<'v>(
             }
             Read::One(w, leg)
             | Read::Over(w, leg, _)
-            | Read::Columns(w, leg, _, _)
+            | Read::Columns(w, leg, ..)
             | Read::Rows(w, leg, _, _)
             | Read::Gathered(w, leg, _)
             | Read::Scaled(w, leg, _) => (w, vec![leg]),
@@ -3579,7 +3579,7 @@ fn layouts_of<'v>(
                     w.name
                 );
             }
-            let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
+            let value = heap.alloc(crate::star::values::WeightValue::new(read.packed_as(w)));
             let stated = eval
                 .eval_function(told, &[value, heap.alloc(leg.as_str())], &[])
                 .map_err(|e| {
@@ -3723,7 +3723,7 @@ fn probe(
             formats::READS.with(|r| {
                 for read in r.borrow().iter() {
                     if let Some((w, names)) = read.sources() {
-                        formats::note_leaf(w, names);
+                        formats::note_leaf(&read.packed_as(w), names);
                     }
                 }
             });
