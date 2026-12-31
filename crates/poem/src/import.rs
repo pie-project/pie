@@ -1306,7 +1306,8 @@ pub fn join_read(
             }
         }
         // Quantized legs are joined before quantizing, so the joined weight's scales are the
-        // loader's; a plane of factors cast as it is read, before the cast.
+        // loader's; a plane of factors cast as it is read, before the cast. Legs stored in
+        // codes of two kinds, which no plane holds, are joined as what each lands.
         fn quantized(t: &TensorContract) -> Option<(&Expr, &checkpoint::types::Encoding)> {
             match &t.expr {
                 Expr::Cast { src, to, chunks: 0 } if t.scales.is_none() || src.is_affine() => {
@@ -1315,6 +1316,10 @@ pub fn join_read(
                 _ => None,
             }
         }
+        let stored = |leg: &Expr| {
+            let of = leg.sources().first().copied()?;
+            stored_encoding(src, of).ok()
+        };
         let cast = legs
             .iter()
             .map(|t| quantized(t))
@@ -1322,6 +1327,9 @@ pub fn join_read(
             .filter(|casts| {
                 (plane.is_empty() || casts.iter().all(|(src, _)| src.is_affine()))
                     && casts.iter().all(|(_, to)| *to == casts[0].1)
+                    && casts
+                        .iter()
+                        .all(|(leg, _)| stored(leg) == stored(casts[0].0))
             });
         let expr = if let Some(casts) = cast {
             inlined.extend(legs.iter().map(|t| t.name.clone()));
@@ -6247,6 +6255,58 @@ mod tests {
         };
         assert_eq!(joined(unit.clone()), Ok(unit.clone()));
         joined(Expr::src("k.input_scales")).expect_err("one leg states a scale, one none");
+    }
+
+    /// Legs a load joins, stored in codes of two kinds and each widened (a GGUF
+    /// at Q2_K keeps its value projections in Q3_K), land at their own values.
+    #[test]
+    fn legs_in_codes_of_two_kinds_are_joined_at_their_values() {
+        use checkpoint::executor::{Execution, walk::decode_gguf_block_into};
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        let (mut held, mut tensors) = (Vec::new(), Vec::new());
+        let kinds = [QuantScheme::GgufQ2K, QuantScheme::GgufQ3K];
+        for (leg, kind, scheme) in [("q", "q2_k", kinds[0]), ("v", "q3_k", kinds[1])] {
+            let row = ztensor::vocab::gguf::row_of(kind).expect("a block");
+            let mut block = vec![0x55; row.block_bytes as usize - 4];
+            block.extend([0, 0x38, 0, 0x3c]);
+            let mut values = [0.0; 256];
+            decode_gguf_block_into(scheme, &block, &mut values);
+            let bf16 = checkpoint::types::DType::Bf16;
+            let values = checkpoint::codec::cast::encode_values(&values.map(f64::from), bf16);
+            held.push(values.expect("bf16 values"));
+            let sizes = [("elems_per_block", 256), ("block_bytes", row.block_bytes)];
+            let object = writer.object(leg, |o| {
+                (o.shape(vec![1, 256]).layout(row.layout_id()))
+                    .attributes(ztensor::format::cbor::map(sizes))
+                    .term(row.term().expect("its type"))
+                    .bytes(&block)
+            });
+            object.expect("a block lands");
+            let bf16 = encoding(Dtype::Bf16);
+            let read = Expr::src(leg).cast(bf16.clone());
+            tensors.push(TensorContract::new(leg, read, vec![1, 256], bf16));
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let (alignment, factors) = (1, Default::default());
+        let mut contract = ModelContract {
+            alignment,
+            tensors,
+            factors,
+        };
+        let join = crate::Join {
+            name: "qv".into(),
+            legs: vec!["q".into(), "v".into()],
+            axis: 0,
+        };
+        join_read(&src, &mut contract, &join).expect("they join");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        let plan = checkpoint::plan::compile(&metadata, &contract, Default::default());
+        let plan = plan.expect("the join has a plan");
+        let landed = Execution::new(&plan, dir.path()).run().expect("it lands");
+        assert_eq!(landed.tensors["qv"], held.concat());
     }
 
     /// A bank of four experts over two ranks of three slots: rank 1 holds
