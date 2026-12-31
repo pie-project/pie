@@ -919,25 +919,33 @@ fn tiled(
         Ok(rows)
     };
     // (the spans or lasts table, the firsts table, and the words `ahead`,
-    // `lasts` and `firsts`; an unread table binds the other)
+    // `lasts` and `firsts`; an unread table binds the other, or none where two
+    // views of a buffer may not overlap)
+    let unread = |other: Tensor| match ctx.binds_overlap() {
+        true => Ok(other.arg()),
+        false => ctx.absent(),
+    };
     let ahead = match reach {
         Reach::Causal => None,
         Reach::Span { rows, ahead } => {
             let rows = table(rows, 2)?;
-            extra.extend([rows.arg(), rows.arg()]);
+            extra.extend([rows.arg(), unread(rows)?]);
             Some([ahead.map_or(Ok(-1), |keys| stated(op, keys))?, 0, 0])
         }
         Reach::Bounds { first, last } => {
             let first = first.map(|rows| table(rows, 1)).transpose()?;
             let last = last.map(|rows| table(rows, 1)).transpose()?;
-            let (lasts, firsts) = (last.or(first), first.or(last));
-            let (Some(lasts_t), Some(firsts_t)) = (lasts, firsts) else {
-                return Err(refuse(
-                    op,
-                    "a row bounded by neither a first nor a last key",
-                ));
-            };
-            extra.extend([lasts_t.arg(), firsts_t.arg()]);
+            extra.extend(match (last, first) {
+                (Some(last), Some(first)) => [last.arg(), first.arg()],
+                (Some(last), None) => [last.arg(), unread(last)?],
+                (None, Some(first)) => [unread(first)?, first.arg()],
+                (None, None) => {
+                    return Err(refuse(
+                        op,
+                        "a row bounded by neither a first nor a last key",
+                    ));
+                }
+            });
             Some([
                 -1,
                 if last.is_some() { 1 } else { 2 },
