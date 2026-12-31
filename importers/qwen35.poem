@@ -11,8 +11,8 @@
 #   next_80b_a3b    Qwen/Qwen3-Next-80B-A3B-Instruct@9c7f2fbe
 #   coder_next      Qwen/Qwen3-Coder-Next@a7fbcb5c
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
-#   ornith1p5_9b    ornith-ai/Ornith-1.5-9B-MLX-4bit@a48173b2
-#   ornith1p5_35b_a3b ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit@19504d91
+#   ornith1p5_9b    ornith-ai/Ornith-1.5-9B@489cb979
+#   ornith1p5_35b_a3b ornith-ai/Ornith-1.5-35B-A3B@10fbf86f
 
 load("../models/qwen35.poem", "config")
 load("./lib/chat.poem", "QWEN3", "templated")
