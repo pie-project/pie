@@ -68,6 +68,11 @@ struct Params {
     int dh;
     int dw;
     int depthwise;
+    // The first element of the window's in each plane, bound whole.
+    uint x0;
+    uint grid0;
+    uint o0;
+    uint o_grid0;
 #if defined(PIE_CACHED)
     uint seg_words;
     uint state_origin;
@@ -77,6 +82,8 @@ struct Params {
     uint piece_atoms;
     // The voxels a record holds.
     int held;
+    // The window's first clip in `slots`, bound whole.
+    uint kept_row;
 #endif
 };
 PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
@@ -149,7 +156,7 @@ float input_at(int l, int src, uint width, uint c) {
         return kept_at(uint(l), uint(-2 - src), width, c);
     }
 #endif
-    return bf16_at(x, uint(src) * width + c);
+    return bf16_at(x, PIE_FIRE(x0) + uint(src) * width + c);
 }
 
 [shader("compute")]
@@ -161,10 +168,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 #if defined(PIE_FLAT)
     uint first = clip_row(group, PIE_FIRE(row_span)) * uint(STRIPS);
     uint outputs = uint(PIE_FIRE(rows_out)) * uint(params.c_out);
-    if (first >= outputs) {
+    // The window's first output may be its word's second: the one before it
+    // lies past the last here.
+    uint before = PIE_FIRE(o0) & 1u;
+    if (first >= outputs + before) {
         return;
     }
-    uint slot = first + uint(strip);
+    uint slot = first + uint(strip) - before;
     int row = int(slot / uint(params.c_out));
     int n = int(slot % uint(params.c_out));
     bool live = slot < outputs;
@@ -179,10 +189,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     Clip og;
     int fire_row = row + PIE_FIRE(o_base);
-    int l = live ? clip_of(o_grid, PIE_FIRE(clips), fire_row, og) : -1;
+    int l = live ? clip_from(o_grid, int(PIE_FIRE(o_grid0) / 4u), PIE_FIRE(clips), fire_row, og) : -1;
     float acc = 0.0;
     if (l >= 0 && live) {
-        Clip in_ = clip_at(grid, l);
+        Clip in_ = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
         in_.off -= PIE_FIRE(x_base);
         Voxel v = unravel(og, fire_row - og.off);
         int taps = params.kt * params.kh * params.kw;
@@ -234,17 +244,18 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 #if defined(PIE_FLAT)
     // Strips 0 and 2 land their output and the next one's as a word; a half
     // of no clip, or past the end, keeps what it holds.
-    if (lane == 0 && (strip & 1) == 0 && live && (flat_l[strip] >= 0 || flat_l[strip + 1] >= 0)) {
+    if (lane == 0 && (strip & 1) == 0 && (flat_l[strip] >= 0 || flat_l[strip + 1] >= 0)) {
+        uint at = (PIE_FIRE(o0) >> 1) + ((first + uint(strip)) >> 1);
         bool held = flat_l[strip] >= 0;
         bool next = flat_l[strip + 1] >= 0;
         float x = conv_fold[strip][0] + (params.has_bias != 0u ? bias[flat_n[strip]] : 0.0);
         float y = conv_fold[strip + 1][0] + (params.has_bias != 0u ? bias[flat_n[strip + 1]] : 0.0);
         uint word = pack_bf16(held ? x : 0.0, next ? y : 0.0);
         if (!held || !next) {
-            uint kept = o[slot >> 1] & (held ? 0xffff0000u : 0x0000ffffu);
+            uint kept = o[at] & (held ? 0xffff0000u : 0x0000ffffu);
             word = (word & (held ? 0x0000ffffu : 0xffff0000u)) | kept;
         }
-        o[slot >> 1] = word;
+        o[at] = word;
     }
 #else
     // Strips 0 and 2 land their channel and the next one's as a word.
@@ -253,7 +264,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (params.has_bias != 0u) {
             sum += float2(bias[n], bias[n + 1]);
         }
-        o[(uint(row) * uint(params.c_out) + uint(n)) >> 1] = pack_bf16(sum.x, sum.y);
+        o[(PIE_FIRE(o0) + uint(row) * uint(params.c_out) + uint(n)) >> 1] = pack_bf16(sum.x, sum.y);
     }
 #endif
 }

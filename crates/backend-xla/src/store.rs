@@ -65,16 +65,6 @@ impl From<poem_exec::store::Fault> for Fault {
     }
 }
 
-const STATE_DTYPE: Dtype = Dtype::Bf16;
-
-fn state_dtype(declared: Dtype) -> Dtype {
-    match declared {
-        Dtype::I32 => Dtype::I32,
-        Dtype::Bf16 => Dtype::Bf16,
-        _ => STATE_DTYPE,
-    }
-}
-
 /// The null chunk; the sink is the pool's top chunk ([`Pools::sink_chunk`]),
 /// one past the range the load states (`ChunkFacts::total_chunks`): every
 /// kernel that treats a plane view's last page or block as the sink (the
@@ -274,7 +264,7 @@ fn plane_pages(paging: Paging, windowed: bool) -> u64 {
 /// The widest window a windowed kv row is declared with (backend-cuda
 /// `store::window_of`). Every read of such a row must look through a window
 /// no wider, since the pages behind it read the null page.
-pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
+pub fn window_of(trace: &Trace) -> Result<Option<kv::Sliding>> {
     for node in &trace.nodes {
         let Some(read) = kv::reads(&node.op) else {
             continue;
@@ -301,14 +291,7 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
             });
         }
     }
-    Ok(trace
-        .caches
-        .iter()
-        .filter_map(|row| match row {
-            CacheRow::Kv { window, .. } => *window,
-            CacheRow::State { .. } => None,
-        })
-        .max())
+    Ok(kv::sliding(trace))
 }
 
 /// Bytes the pools of `trace` take at `paging`, sink page and slot included:
@@ -453,9 +436,9 @@ fn layout_rows<'a>(
             CacheRow::State {
                 name, slab, dtype, ..
             } => {
-                let elem = elem_bytes(name, state_dtype(*dtype))?;
+                let elem = elem_bytes(name, *dtype)?;
                 let (per, width) = state_block(slab, elem);
-                state[index] = Some((narrow(per), narrow(width), state_dtype(*dtype)));
+                state[index] = Some((narrow(per), narrow(width), *dtype));
             }
         }
     }
@@ -1138,6 +1121,7 @@ impl Pools {
             total_chunks: self.sink_chunk(),
             segment_chunks: self.sink_chunk(),
             run_chunks: 0,
+            pass_room: None,
             segments: SegmentFacts {
                 committed: 1,
                 max: 1,
@@ -1474,11 +1458,6 @@ impl Pools {
     /// bytes beside the rings).
     fn paged_kv(&self) -> bool {
         self.layout.kv().is_some_and(|kv| kv.slot_bytes > 0)
-    }
-
-    #[must_use]
-    pub fn has_windowed(&self) -> bool {
-        self.layout.window().is_some()
     }
 
     #[must_use]

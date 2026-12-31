@@ -74,6 +74,7 @@ fn a_text_lane_reads_its_cells_with_no_clip_in_its_fire() {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

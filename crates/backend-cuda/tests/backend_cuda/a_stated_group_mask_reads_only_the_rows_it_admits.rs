@@ -155,7 +155,7 @@ fn a_mask_over_an_attention_stating_none_is_refused() {
         Err(why) => why.to_string(),
     };
     assert!(
-        why.contains("stated_group_mask()"),
+        why.contains("`mask = True`"),
         "the refusal names what the model must state: {why}"
     );
 }

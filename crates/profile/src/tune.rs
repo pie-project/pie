@@ -1,4 +1,4 @@
-//! From measurements to a ladder: what `pie tune` writes for a decision.
+//! From measurements to a ladder: what `pie-tune` writes for a decision.
 //!
 //! Times are weighed relative to the fastest candidate at each point, so a
 //! decode row and a long prefill count by their weight in the workload mix,

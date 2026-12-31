@@ -185,14 +185,19 @@ impl Shell {
         let before = self.pools.chunk_table().clone();
         let mut frame = self.device.frame()?;
         self.pools.evacuate(&mut frame, evacuation)?;
-        frame.commit()?;
+        // (refused, each chunk's bytes lie where they lay)
+        if let Err(fault) = frame.commit() {
+            self.pools.evacuated_nothing(before);
+            return Err(fault);
+        }
         // Guest tables, rings and landed adapters in moved chunks: the refs
         // stand, their addresses do not.
         let Err(refused) = self.repoint_after_move() else {
             return Ok(());
         };
         // Refused past the copies (a holder whose refs this table cannot
-        // resolve): the evacuation is taken back whole, so the refusal
+        // resolve): the evacuation is taken back whole, each chunk's bytes
+        // still where they lay and nothing run since, so the refusal
         // means nothing moved (`Engine::evacuate`), the runtime takes its
         // raise back too, and the two keep one map. Answered as half done,
         // the runtime's map and this one would part, and a later hand-out
@@ -202,9 +207,7 @@ impl Shell {
             moves = evacuation.moves.len(),
             "metal: an evacuation's rebind was refused; its moves are taken back"
         );
-        let mut frame = self.device.frame()?;
-        self.pools.evacuate_back(&mut frame, evacuation, before)?;
-        frame.commit()?;
+        self.pools.evacuated_nothing(before);
         self.repoint_after_move().map_err(|again| {
             Fault::program(
                 "serve::evacuate",
@@ -251,8 +254,33 @@ impl Shell {
     }
 
     /// See `Tiers::move_record`: the pieces copied, and what a fold left
-    /// ahead of the runtime's count kept under none of the slots left.
+    /// ahead of the runtime's count kept under none of the slots left. Waited
+    /// for: refused, the record stands where it stood.
     pub fn move_record(
+        &mut self,
+        domain: engine::MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> Result<()> {
+        self.drain()?;
+        let ahead = self.frozen_ahead.clone();
+        let earlier = std::mem::take(&mut self.unsettled.submitted);
+        let moved = self.copy_record(domain, from, to);
+        let moved = moved.and(self.settle_copies());
+        self.unsettled.submitted = earlier;
+        if moved.is_err() {
+            self.frozen_ahead = ahead;
+            return moved;
+        }
+        for ((shape, src), (_, dst)) in from.iter().zip(to) {
+            if *shape == self.pools.record_shape() {
+                forget_left(&mut self.frozen_ahead, src, dst);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_record(
         &mut self,
         domain: engine::MemoryDomain,
         from: &[(engine::chunk::ShapeId, Vec<u32>)],
@@ -269,9 +297,6 @@ impl Shell {
                 slots,
                 runs: Vec::new(),
             })?;
-            if *shape == crate::store::layout::FIXED {
-                forget_left(&mut self.frozen_ahead, src, dst);
-            }
         }
         Ok(())
     }
@@ -294,19 +319,22 @@ impl Shell {
             if *shape == crate::store::layout::FIXED {
                 fixed_moves.extend(moves);
             } else {
-                self.pools
-                    .copy_shape(&mut frame, *shape, &moves.collect::<Vec<_>>())?;
+                let moves = moves.collect::<Vec<_>>();
+                self.pools.copy_shape(&mut frame, *shape, &moves)?;
+                if *shape == self.pools.record_shape() {
+                    carry_folds(&mut self.frozen_ahead, &moves);
+                }
             }
         }
         self.copy_fixed_slots(&mut frame, &fixed_moves)?;
-        self.grafted = Some(frame.commit_async(None)?);
+        self.unsettled.of_fire(frame.commit_async(None)?);
         Ok(())
     }
 
     /// See `Engine::copy_slots`.
     pub fn copy_slots(&mut self, copy: &engine::chunk::SlotCopy) -> Result<()> {
         if let Some(frame) = self.encode_copy(copy)? {
-            self.grafted = Some(frame.commit_async(None)?);
+            self.unsettled.submitted(frame.commit_async(None)?);
         }
         Ok(())
     }
@@ -319,6 +347,10 @@ impl Shell {
             return Ok(None);
         }
         self.drain()?;
+        if copy.src != copy.dst {
+            // (the host reads or writes the slots itself)
+            self.unsettled.landed()?;
+        }
         let mut frame = self.device.frame()?;
         let device = engine::MemoryDomain::Device {
             ordinal: 0,
@@ -331,9 +363,13 @@ impl Shell {
             self.pools.copy_slots(&mut frame, copy)?;
             // A record brought back from disk carries the boundary the
             // runtime already settled before parking it.
-            if copy.shape == fixed && copy.dst == device && copy.src != device {
-                for &(_, dst) in &copy.slots {
-                    self.frozen_ahead.remove(&dst);
+            if copy.shape == self.pools.record_shape() && copy.dst == device {
+                if copy.src == device {
+                    carry_folds(&mut self.frozen_ahead, &copy.slots);
+                } else {
+                    for &(_, dst) in &copy.slots {
+                        self.frozen_ahead.remove(&dst);
+                    }
                 }
             }
         }
@@ -371,19 +407,22 @@ impl Shell {
         let Some(frame) = self.encode_copy(copy)? else {
             return Ok(true);
         };
-        // Told once the buffer retires, faulted or not: a faulted copy has
-        // stopped reading its sources too, and its fault reaches the next
-        // drain.
-        self.grafted = Some(frame.commit_async(Some(Box::new(move |_| {
-            sink(token, engine::Landing::Landed)
-        })))?);
+        // Told once the buffer retires, landed or not: a faulted copy has
+        // stopped reading its sources too.
+        let copy = frame.commit_async(Some(Box::new(move |refused| {
+            sink(
+                token,
+                refused.map_or(engine::Landing::Landed, engine::Landing::Failed),
+            )
+        })))?;
+        self.unsettled.submitted(copy);
         Ok(false)
     }
 
     /// Slot ref `slot` of shape `id`, read whole on the host once every
     /// copy has settled.
     pub fn read_slot_bytes(&mut self, id: engine::chunk::ShapeId, slot: u32) -> Result<Vec<u8>> {
-        self.settle_copies()?;
+        self.unsettled.landed()?;
         self.pools.read_slot_bytes(id, slot)
     }
 
@@ -395,7 +434,7 @@ impl Shell {
         slot: u32,
         bytes: &[u8],
     ) -> Result<()> {
-        self.settle_copies()?;
+        self.unsettled.wait();
         self.pools.write_slot_bytes(id, slot, bytes)
     }
 
@@ -403,7 +442,7 @@ impl Shell {
     /// before has landed: a snapshot's share of this load.
     pub fn read_slots(&mut self, slots: &[(engine::chunk::ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
         self.drain()?;
-        self.settle_copies()?;
+        self.unsettled.landed()?;
         slots
             .iter()
             .map(|&(id, slot)| self.pools.read_slot_bytes(id, slot))
@@ -429,10 +468,9 @@ impl Shell {
             });
         }
         self.drain()?;
-        self.settle_copies()?;
         for (&(id, slot), bytes) in slots.iter().zip(bytes) {
             self.pools.write_slot_bytes(id, slot, bytes)?;
-            if id == crate::store::layout::FIXED {
+            if id == self.pools.record_shape() {
                 self.frozen_ahead.remove(&slot);
             }
         }
@@ -456,18 +494,87 @@ impl Shell {
         self.pools.poison_ranges(ranges)
     }
 
-    /// See `Engine::settle_copies`: the last copy's command buffer retires.
+    /// See `Engine::settle_copies`: every copy submitted since the last retires,
+    /// its sink told; refused by the first that did not land.
     pub fn settle_copies(&mut self) -> Result<()> {
-        if let Some(grafted) = self.grafted.take() {
-            grafted.wait()?;
+        self.unsettled.settle()
+    }
+
+    /// Lets go of what was copied for a fire refused before it was committed.
+    pub fn forget_fire_copies(&mut self) {
+        for copy in self.unsettled.fire.drain(..) {
+            let _ = copy.wait();
         }
-        Ok(())
+    }
+}
+
+/// The copies committed beside the fires, whose verdict is not taken yet: each
+/// is, by who settles them and by the fire that may read what it wrote.
+#[derive(Default)]
+pub(super) struct Copies {
+    submitted: Vec<Copied>,
+    /// Those made for the next fire alone, which answers for them.
+    fire: Vec<Pending>,
+}
+
+struct Copied {
+    copy: Pending,
+    /// Whether a fire answered for its failure.
+    told: bool,
+}
+
+impl Copies {
+    pub(super) fn submitted(&mut self, copy: Pending) {
+        (self.submitted).retain(|held| held.copy.ended() != Some(true));
+        self.submitted.push(Copied { copy, told: false });
+    }
+
+    pub(super) fn of_fire(&mut self, copy: Pending) {
+        self.fire.push(copy);
+    }
+
+    /// Has the fire `frame` answer for every copy it may read the destination
+    /// of: its own, and each that has not ended yet or failed untold.
+    pub(super) fn ahead_of(&mut self, frame: &mut Frame) {
+        for held in &mut self.submitted {
+            let failed = match held.copy.ended() {
+                Some(true) => continue,
+                Some(false) => true,
+                None => false,
+            };
+            if failed && std::mem::replace(&mut held.told, true) {
+                continue;
+            }
+            frame.behind(&held.copy);
+        }
+        for copy in self.fire.drain(..) {
+            frame.behind(&copy);
+        }
+    }
+
+    /// Every copy ended, its sink told, whatever it ended with.
+    pub(super) fn wait(&self) {
+        for copy in (self.submitted.iter().map(|held| &held.copy)).chain(&self.fire) {
+            let _ = copy.wait();
+        }
+    }
+
+    /// Refused by the first submitted that did not land, all of them ended.
+    fn landed(&self) -> Result<()> {
+        self.wait();
+        self.submitted.iter().try_for_each(|held| held.copy.wait())
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        let settled = self.landed();
+        self.submitted.clear();
+        settled
     }
 }
 
 /// What a fold left ahead of the runtime's count goes with the record's
 /// bytes. In the blits' order: a later source can be an earlier destination.
-fn carry_folds(ahead: &mut std::collections::HashMap<u32, u32>, moves: &[(u32, u32)]) {
+pub(super) fn carry_folds(ahead: &mut std::collections::HashMap<u32, u32>, moves: &[(u32, u32)]) {
     for &(src, dst) in moves {
         match ahead.get(&src).copied() {
             Some(at) => ahead.insert(dst, at),

@@ -1,6 +1,7 @@
 //! A gather that repeats a source block back to back (a row's one scale
 //! spread over its spans) is a byte run a repeat as a copy list: it lowers to
-//! one gather write instead, landing the bytes the copy list would.
+//! one gather write instead, landing the bytes the copy list would; one over
+//! some of the rows does too.
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
@@ -81,6 +82,11 @@ fn a_broadcast_gather_lands_as_one_gather_write() {
         Expr::src("scale").gather(1, vec![0; SPANS]),
         shape.clone(),
     );
+    let rows = one(
+        "rows",
+        Expr::src("scale").slice(0, 2, 3).gather(1, vec![0; SPANS]),
+        vec![3, SPANS as i64],
+    );
     // The same bytes as a join: a copy list, a run a factor.
     let joined = one(
         "spread",
@@ -97,6 +103,13 @@ fn a_broadcast_gather_lands_as_one_gather_write() {
             gather_writes(&plan),
             1,
             "streamed: {streamed}: one gather write"
+        );
+        let (plan, some) = landed(dir.path(), &rows, streamed);
+        assert_eq!(gather_writes(&plan), 1, "streamed: {streamed}: of rows");
+        assert_eq!(
+            some.tensors["rows"],
+            bytes(&want[2 * SPANS..5 * SPANS]),
+            "streamed: {streamed}: of rows"
         );
         let (plan, copied) = landed(dir.path(), &joined, streamed);
         assert_eq!(

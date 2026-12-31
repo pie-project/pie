@@ -739,8 +739,11 @@ impl Pools {
         let len = usize::try_from(bytes).unwrap_or(usize::MAX);
         let mut edge = engine::disk::Aligned::zeroed(engine::disk::ALIGN);
         let io = std::sync::Arc::clone(&spill.io);
+        // The file's lock is held for its I/O alone, never while the stream is
+        // waited on: the stream may stand behind a move to the device whose
+        // bytes the tier's landing thread brings only after a move into this
+        // file, which takes the lock.
         for &(device, disk) in slots {
-            let _io = io.lock().expect("the slot file's I/O");
             if spill.stage.landing {
                 crate::device::ctx::sync(stream)?;
                 spill.stage.landing = false;
@@ -751,10 +754,14 @@ impl Pools {
             if to_disk {
                 crate::device::copy_any(stream, at, device, len)?;
                 crate::device::ctx::sync(stream)?;
+                let _io = io.lock().expect("the slot file's I/O");
                 keep_edges(&spill.file, start, staged, lead, len, &mut edge)?;
                 spill.file.write_span(start, staged).map_err(slot_file)?;
             } else {
-                spill.file.read_span(start, staged).map_err(slot_file)?;
+                {
+                    let _io = io.lock().expect("the slot file's I/O");
+                    spill.file.read_span(start, staged).map_err(slot_file)?;
+                }
                 crate::device::copy_any(stream, device, at, len)?;
                 spill.stage.landing = true;
             }

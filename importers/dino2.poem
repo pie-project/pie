@@ -2,8 +2,7 @@
 # `models/dino2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/dino2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 def read_hf(b, s, c, p):
     """`Dinov2Model` (`p` empty) or one under `dinov2.` (`p`)."""
@@ -52,21 +51,21 @@ def recognizes(c, p):
         return False
     return c.use_swiglu == has(p + "encoder.layer.0.mlp.weights_in.weight")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: recognizes(c, "dinov2."),
             extra = lambda b, s: read_hf(b, s, c, "dinov2."),
         ),
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: not has("dinov2.embeddings.cls_token") and recognizes(c, ""),
             extra = lambda b, s: read_hf(b, s, c, ""),
         ),
     ]
+
+# The file that answers for it.
+serves = "embed.wasm"

@@ -10,7 +10,6 @@
 //! backend-gpu's suite holds the same test (`runtime/lane_refusal.rs`); this
 //! is Metal's mapping of its lane faults to that contract.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use backend_metal::serve::Seated;
@@ -74,7 +73,7 @@ pub(super) fn write(path: &Path, table: &[f32]) {
     emit::write(
         path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -127,21 +126,14 @@ fn reads(table: &[f32], token: u32, values: &[f32]) {
     }
 }
 
-#[test]
-fn a_refused_lane_is_refused_alone() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("pie-metal-{NAME}-{}", std::process::id()));
+/// The miniature, loaded at its widest rung in a directory of its own.
+fn loaded(name: &str, trace: &Trace, table: &[f32]) -> (backend_metal::Metal, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("pie-metal-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = dir.join(format!("metal-{NAME}.zt"));
-    let table = table();
-    write(&path, &table);
+    write(&path, table);
 
-    let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
     let tokens = 16;
     // Every rung: the frames below are built by hand, three lanes wide,
     // past the one-token top the ruling picks for this miniature (the
@@ -159,7 +151,6 @@ fn a_refused_lane_is_refused_alone() {
                 max_lanes: LANES,
                 max_tokens: tokens,
                 buckets: vec![tokens],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -186,13 +177,26 @@ fn a_refused_lane_is_refused_alone() {
         .expect("loaded")
         .raise_whole()
         .expect("the widest rung");
+    (engine, dir)
+}
+
+#[test]
+fn a_refused_lane_is_refused_alone() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let table = table();
+    let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
+    let (mut engine, dir) = loaded(NAME, &trace, &table);
 
     // At the first step: the frame is refused, naming lane 1 alone.
     let refused = engine
-        .submit(&FrameSubmission::of(step_of(
-            &trace,
-            &[(3, false), (7, true), (11, false)],
-        )))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            step_of(&trace, &[(3, false), (7, true), (11, false)]),
+        ))
         .expect_err("a lane routed to an adapter this load lacks is refused");
     let engine::Error::Lanes(lanes) = &refused else {
         panic!("the refusal names its lane, not the frame: {refused}");
@@ -210,6 +214,7 @@ fn a_refused_lane_is_refused_alone() {
             step_of(&trace, &[(3, false), (11, false)]),
             step_of(&trace, &[(5, false), (7, true)]),
         ],
+        cleared: engine::fire::TOP_RUNG,
     };
     let mut ticket = engine
         .submit(&frame)
@@ -240,10 +245,10 @@ fn a_refused_lane_is_refused_alone() {
 
     // The plain lanes fire on, the refused one gone.
     let mut ticket = engine
-        .submit(&FrameSubmission::of(step_of(
-            &trace,
-            &[(5, false), (11, false)],
-        )))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            step_of(&trace, &[(5, false), (11, false)]),
+        ))
         .expect("the rest fires again");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     assert!(ticket.refused.is_empty());
@@ -274,6 +279,52 @@ fn a_refused_lane_is_refused_alone() {
     for (row, token) in rows.iter().zip([5, 11, 3]) {
         reads(&table, token, row);
     }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step reading back more rows than the load's seat of them holds wants a
+/// buffer of its own. Where the device has none to give, the lane that reads
+/// the most is refused alone, before the step runs.
+#[test]
+fn a_readout_the_device_has_no_room_for_refuses_its_lane() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let table = table();
+    let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
+    let (mut engine, dir) = loaded("readout-room", &trace, &table);
+    let mut both = step_of(&trace, &[(3, false), (7, false)]);
+    let rows = LANES + 1;
+    both.lanes[1].tokens = (0..rows).collect();
+    both.lanes[1].readout = Readout::Rows((0..rows).collect());
+    let mut rest = both.clone();
+    rest.lanes.truncate(1);
+    let fire = |engine: &mut backend_metal::Metal, step| {
+        let mut ticket = engine.submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))?;
+        engine.settle_frame(&mut ticket)?;
+        Ok::<_, engine::Error>(ticket)
+    };
+
+    backend_metal::device::refuse_buffers_from(u64::from((rows + 1) * WIDTH * 2));
+    let refused = fire(&mut engine, both.clone()).map(|_| ());
+    let alone = fire(&mut engine, rest).map(|_| ());
+    backend_metal::device::refuse_buffers_from(u64::MAX);
+    let Err(engine::Error::Lanes(lanes)) = &refused else {
+        panic!("the lane that reads the most is refused, by name: {refused:?}");
+    };
+    assert_eq!(
+        lanes.iter().map(|fault| fault.lane).collect::<Vec<_>>(),
+        [1]
+    );
+    alone.expect("the lane beside it answers");
+
+    let ticket = fire(&mut engine, both).expect("with room both answer");
+    let read: Vec<u32> = ticket.steps[0].readouts.iter().map(|r| r.rows).collect();
+    assert_eq!(read, [1, rows]);
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);

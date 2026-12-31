@@ -6,7 +6,9 @@
 // map, of row `lane_of_row[row]`. `PIE_MODULATE`: `o = x * (1 + scale) +
 // shift` (form 0), `x * (1 + scale)` (1) or `tanh(gate) * x` (2), the
 // vectors side by side in `m`. `PIE_GATED`: `r += g * y` in place. The
-// modulation is bf16, or f32 with `PIE_MOD_F32`; rows are `PIE_ACT`.
+// modulation is bf16, or f32 with `PIE_MOD_F32`; rows are `PIE_ACT`. The
+// planes are bound whole, the launch's rows from the element each states on;
+// bf16 rows are an even width, so they start at a word.
 
 #ifdef PIE_MOD_F32
 [[vk::binding(1)]] StructuredBuffer<float> m;
@@ -33,8 +35,12 @@ struct Params {
     uint m_width;
     int form;
     uint has_lanes;
+    uint x_from;
+    uint m_from;
+    uint lanes_from;
+    uint o_from;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 float2 stable_tanh(float2 v) {
     float2 t = 1.0 - 2.0 / (exp(2.0 * abs(v)) + 1.0);
@@ -51,9 +57,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     bool both = c + 1u < params.width;
     uint at = row * params.width + c;
-    uint lane = params.has_lanes != 0u ? uint(lane_of_row[row]) : row;
-    uint mat = lane * params.m_width + c;
-    float2 xv = pair_at(x, at, both);
+    uint lane = params.has_lanes != 0u ? uint(lane_of_row[PIE_FIRE(lanes_from) + row]) : row;
+    uint mat = PIE_FIRE(m_from) + lane * params.m_width + c;
+    float2 xv = pair_at(x, PIE_FIRE(x_from) + at, both);
     float2 v;
     if (params.form == 0) {
         v = xv * (1.0 + mod_at(mat, both)) + mod_at(mat + params.width, both);
@@ -62,7 +68,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     } else {
         v = stable_tanh(mod_at(mat, both)) * xv;
     }
-    pair_put(o, at, both, v);
+    pair_put(o, PIE_FIRE(o_from) + at, both, v);
 }
 
 #elif defined(PIE_GATED)
@@ -74,8 +80,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
 struct Params {
     uint width;
     uint has_lanes;
+    uint r_from;
+    uint g_from;
+    uint y_from;
+    uint lanes_from;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -87,9 +97,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     bool both = c + 1u < params.width;
     uint at = row * params.width + c;
-    uint lane = params.has_lanes != 0u ? uint(lane_of_row[row]) : row;
-    float2 v = mod_at(lane * params.width + c, both) * pair_at(y, at, both) + pair_at(r, at, both);
-    pair_put(r, at, both, v);
+    uint lane = params.has_lanes != 0u ? uint(lane_of_row[PIE_FIRE(lanes_from) + row]) : row;
+    uint to = PIE_FIRE(r_from) + at;
+    float2 gate = mod_at(PIE_FIRE(g_from) + lane * params.width + c, both);
+    pair_put(r, to, both, gate * pair_at(y, PIE_FIRE(y_from) + at, both) + pair_at(r, to, both));
 }
 
 #else

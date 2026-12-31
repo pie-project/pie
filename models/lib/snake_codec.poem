@@ -4,8 +4,7 @@
 # under Snake activations. A family composes them in its own readings and
 # reads each by `importers/lib/snake_codec.poem`.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "copy", "residual_add", "snake")
+load("//lib/elemwise.poem", "residual_add", "snake")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "standardize")
 
@@ -14,7 +13,7 @@ def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
     ahead of the first."""
     per = 1 if depthwise else c_in
     s = struct(
-        w = weight([c_out, per * taps], dtype.bf16),
+        w = weight([c_out, per * taps]),
         bias = weight([c_out], dtype.f32),
     )
 
@@ -47,46 +46,48 @@ def snake1d(ch):
 
     return module(s, forward)
 
-def stream_layer(c, dense):
+def stream_layer(c):
     """A layer of the causal transformer over a stream's frames, its keys those
     of the last `c.window` rows; `c`: `hidden`, `heads`, `head_dim`,
     `inter`, `window`, `theta`, `eps`. A release's layer scales are folded
     into `o` and the MLP's `down`."""
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
+    attn_norm = rmsnorm(c.hidden, eps = c.eps)
     s = struct(
-        attn_norm = rmsnorm(c.hidden, dense, eps = c.eps),
-        q = linear(c.hidden, c.heads * hd, dense),
-        k = linear(c.hidden, c.heads * hd, dense),
-        v = linear(c.hidden, c.heads * hd, dense),
-        o = linear(c.heads * hd, c.hidden, dense),
-        mlp_norm = rmsnorm(c.hidden, dense, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, dense),
-        kv = state([tokens, 2, c.heads, hd], dense),
+        attn_norm = attn_norm,
+        q = linear(c.hidden, c.heads * hd),
+        k = linear(c.hidden, c.heads * hd),
+        v = linear(c.hidden, c.heads * hd),
+        o = linear(c.heads * hd, c.hidden),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter),
+        # (what the codec computes in, at any kv)
+        kv = state([tokens, 2, c.heads, hd], attn_norm.w.dtype),
     )
 
-    def forward(s, y, arm, positions):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, c.heads, c.heads, hd, sm_scale, window = c.window)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, hd, sm_scale, window = c.window)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
-def upsampler(dim, r, dense):
+def upsampler(dim, r):
     """`r` frames a frame, then a ConvNeXt block over them."""
     s = struct(
-        w = linear(dim, r * dim, dense, bias = dense),
+        w = linear(dim, r * dim, bias = True),
         dw = causal_conv1d(dim, dim, 7, depthwise = True),
-        norm = layernorm(dim, dense, eps = 1e-6),
-        fc1 = linear(dim, 4 * dim, dense, bias = dense),
-        fc2 = linear(4 * dim, dim, dense),
+        norm = layernorm(dim, eps = 1e-6),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim),
         # The bias negated, which the layer scale standardizes against.
-        fc2_bias = weight([dim], dense),
-        gamma = weight([dim], dense),
+        fc2_bias = weight([dim]),
+        gamma = weight([dim]),
     )
 
     def forward(s, x, grid):
@@ -100,16 +101,16 @@ def upsampler(dim, r, dense):
 
     return module(s, forward)
 
-def snake_unit(c_out, dilation, dense, snake):
+def snake_unit(c_out, dilation, snake):
     s = struct(
         snake1 = snake(c_out),
         conv1 = causal_conv1d(c_out, c_out, 7, dilation = dilation),
         snake2 = snake(c_out),
-        conv2 = linear(c_out, c_out, dense, bias = dense),
+        conv2 = linear(c_out, c_out, bias = True),
     )
 
     def forward(s, x, grid):
-        h = s.snake1(copy(x))
+        h = s.snake1(x)
         h = s.conv1(h, grid)
         h = s.snake2(h)
         h = s.conv2(h)
@@ -117,13 +118,13 @@ def snake_unit(c_out, dilation, dense, snake):
 
     return module(s, forward)
 
-def snake_block(c_in, r, dense, snake):
+def snake_block(c_in, r, snake):
     """`r` frames a frame at half the channels, then three dilated units."""
     c_out = c_in // 2
     s = struct(
         snake = snake(c_in),
         up = causal_conv1d(r * c_out, c_in, 2),
-        units = [snake_unit(c_out, d, dense, snake) for d in [1, 3, 9]],
+        units = [snake_unit(c_out, d, snake) for d in [1, 3, 9]],
     )
 
     def forward(s, x, grid):
@@ -136,7 +137,7 @@ def snake_block(c_in, r, dense, snake):
 
     return module(s, forward)
 
-def snake_decoder(pre, width, up, rates, dense, snake, clip, bounded = False):
+def snake_decoder(pre, width, up, rates, snake, clip, bounded = False):
     """A clip of the transformer's frames (`pre` wide), time along its frames,
     up to the waveform: `up` a frame, then the channels halved from `width`
     at each of `rates`. Each transposed conv is a causal conv into the
@@ -144,18 +145,16 @@ def snake_decoder(pre, width, up, rates, dense, snake, clip, bounded = False):
     run of it holds; `bounded`: the release's last `tanh`."""
     last = width // (1 << len(rates))
     s = struct(
-        upsamplers = [upsampler(pre, r, dense) for r in up],
+        upsamplers = [upsampler(pre, r) for r in up],
         first = causal_conv1d(width, pre, 7),
-        blocks = [snake_block(width // (1 << i), r, dense, snake) for i, r in enumerate(rates)],
+        blocks = [snake_block(width // (1 << i), r, snake) for i, r in enumerate(rates)],
         snake = snake(last),
-        # The audio and a zero channel beside it: a bf16 row lands in whole
-        # words on Vulkan.
-        last = causal_conv1d(2, last, 7),
+        last = causal_conv1d(1, last, 7),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", pre, rows = most(clip))
+        x = arm.input("frames", "voxel", pre, rows = most(clip))
         for u in s.upsamplers:
             x, grid = u(x, grid)
         x = s.first(x, grid)

@@ -140,6 +140,28 @@ impl<'a> Marked<'a> {
         }
     }
 
+    /// Each run of spaces its first one, and none at either end.
+    pub(crate) fn squeezed(&self) -> Marked<'static> {
+        let mut out = Marked::of(&[]);
+        let mut at = 0;
+        for word in self.text.split(' ') {
+            if !word.is_empty() {
+                // (the space ahead of the word, once there is one before it)
+                let gap = if out.text.is_empty() { at } else { at - 1 };
+                out.append(&self.part(gap..at + word.len()));
+            }
+            at += word.len() + 1;
+        }
+        out
+    }
+
+    /// The text after `prefix`, which is a template's.
+    pub(crate) fn after(&self, prefix: &str) -> Marked<'static> {
+        let mut out = Marked::of(&[(Mark::Control, prefix)]);
+        out.append(self);
+        out
+    }
+
     fn append(&mut self, part: &Marked<'_>) {
         let start = self.text.len();
         self.text.to_mut().push_str(&part.text);

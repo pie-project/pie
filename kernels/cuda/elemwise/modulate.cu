@@ -1,4 +1,5 @@
 #include "elemwise/row.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
@@ -94,28 +95,20 @@ __device__ __forceinline__ void norm_gate_in(const T (&v)[8], const T* __restric
 // `y = n`. Under `NEXT` the next sublayer's input norm over `y` too: `z =
 // rmsnorm(y) * w` (`1 + w` where `plus_one`).
 template <class T, int BLOCK, bool NEXT>
-__global__ void __launch_bounds__(BLOCK) norm_gate(
-    const T* __restrict__ x,
-    const T* __restrict__ scale,
-    const T* __restrict__ res,
-    const float* __restrict__ gate,
-    T* __restrict__ y,
-    float eps,
-    float temperature,
-    int fan,
-    const T* __restrict__ next_w,
-    float next_eps,
-    int plus_one,
-    T* __restrict__ z,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void norm_gate_row(Live live, const T* __restrict__ x,
+                                              const T* __restrict__ scale,
+                                              const T* __restrict__ res,
+                                              const float* __restrict__ gate, T* __restrict__ y,
+                                              float eps, float temperature, int fan,
+                                              const T* __restrict__ next_w, float next_eps,
+                                              int plus_one, T* __restrict__ z)
 {
     constexpr int hidden = 8 * BLOCK;
     // A routed plane holds `fan` rows a token; the window counts tokens.
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0]) * fan) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) * fan : row;
+    if (live.past<int>(row, fan)) return;
     const int at = threadIdx.x * 8;
-    const long long base = static_cast<long long>(plane_row) * hidden + at;
+    const long long base = static_cast<long long>(row) * hidden + at;
     T v[8];
     *reinterpret_cast<uint4*>(v) = *reinterpret_cast<const uint4*>(x + base);
     float u[8];
@@ -133,30 +126,38 @@ __global__ void __launch_bounds__(BLOCK) norm_gate(
         base, at, y, eps, next_w, next_eps, plus_one, z, buf);
 }
 
+template <class T, int BLOCK, bool NEXT>
+__global__ void __launch_bounds__(BLOCK) norm_gate(const T* __restrict__ x, const T* __restrict__ scale,
+                          const T* __restrict__ res, const float* __restrict__ gate,
+                          T* __restrict__ y, float eps, float temperature, int fan,
+                          const T* __restrict__ next_w, float next_eps, int plus_one,
+                          T* __restrict__ z, FireWindow win)
+{
+    windowed<&norm_gate_row<T, BLOCK, NEXT>>(win,
+                                             by_rows(x, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                             scale,
+                                             by_rows(res, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                             gate,
+                                             by_rows(y, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                             eps, temperature, fan, next_w, next_eps, plus_one,
+                                             by_rows(z, static_cast<unsigned long long>(8 * BLOCK) * fan));
+}
+
 // norm_gate over a long fire, a block ROWS rows in turn: its channels' gate
 // math taken once, and each row's loads out while the last is normed.
 template <class T, int BLOCK, bool NEXT, int ROWS>
-__global__ void __launch_bounds__(BLOCK) norm_gate_rows(
-    const T* __restrict__ x,
-    const T* __restrict__ scale,
-    const T* __restrict__ res,
-    const float* __restrict__ gate,
-    T* __restrict__ y,
-    float eps,
-    float temperature,
-    int fan,
-    const T* __restrict__ next_w,
-    float next_eps,
-    int plus_one,
-    T* __restrict__ z,
-    int rows,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void norm_gate_turns(Live live, const T* __restrict__ x,
+                                                const T* __restrict__ scale,
+                                                const T* __restrict__ res,
+                                                const float* __restrict__ gate, T* __restrict__ y,
+                                                float eps, float temperature, int fan,
+                                                const T* __restrict__ next_w, float next_eps,
+                                                int plus_one, T* __restrict__ z, int rows)
 {
     constexpr int hidden = 8 * BLOCK;
     const int first = blockIdx.x * ROWS;
-    const int end = win != nullptr ? min(rows, static_cast<int>(win[0]) * fan) : rows;
+    const int end = static_cast<int>(live.rows(rows, fan));
     const int last = min(first + ROWS, end);
-    const long long shift = win != nullptr ? static_cast<long long>(win[1]) * fan : 0;
     const int at = threadIdx.x * 8;
     float alpha[8], beta[8];
     if (res != nullptr) {
@@ -169,11 +170,11 @@ __global__ void __launch_bounds__(BLOCK) norm_gate_rows(
     __shared__ float buf[BLOCK];
     uint4 xn{}, rn{};
     if (first < last) {
-        xn = *reinterpret_cast<const uint4*>(x + (first + shift) * hidden + at);
-        if (res != nullptr) rn = *reinterpret_cast<const uint4*>(res + (first + shift) * hidden + at);
+        xn = *reinterpret_cast<const uint4*>(x + static_cast<long long>(first) * hidden + at);
+        if (res != nullptr) rn = *reinterpret_cast<const uint4*>(res + static_cast<long long>(first) * hidden + at);
     }
     for (int row = first; row < last; ++row) {
-        const long long base = (row + shift) * hidden + at;
+        const long long base = static_cast<long long>(row) * hidden + at;
         T v[8], rv[8];
         *reinterpret_cast<uint4*>(v) = xn;
         *reinterpret_cast<uint4*>(rv) = rn;
@@ -188,6 +189,25 @@ __global__ void __launch_bounds__(BLOCK) norm_gate_rows(
             u, rv, res != nullptr, [&](int e, float& a, float& b) { a = alpha[e], b = beta[e]; },
             base, at, y, eps, next_w, next_eps, plus_one, z, buf);
     }
+}
+
+template <class T, int BLOCK, bool NEXT, int ROWS>
+__global__ void __launch_bounds__(BLOCK) norm_gate_rows(const T* __restrict__ x, const T* __restrict__ scale,
+                               const T* __restrict__ res, const float* __restrict__ gate,
+                               T* __restrict__ y, float eps, float temperature, int fan,
+                               const T* __restrict__ next_w, float next_eps, int plus_one,
+                               T* __restrict__ z, int rows, FireWindow win)
+{
+    windowed<&norm_gate_turns<T, BLOCK, NEXT, ROWS>>(win,
+                                                     by_rows(x, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                                     scale,
+                                                     by_rows(res, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                                     gate,
+                                                     by_rows(y, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                                     eps, temperature, fan, next_w, next_eps,
+                                                     plus_one,
+                                                     by_rows(z, static_cast<unsigned long long>(8 * BLOCK) * fan),
+                                                     rows);
 }
 
 constexpr int kMaxBlocks = 32;
@@ -215,29 +235,27 @@ __device__ __forceinline__ void res_load8(const T* v, i32 h, float (&x)[8]) {
 // candidates under it.
 template <class T>
 __device__ __forceinline__ void res_blend_body(
+    Live live,
     const T* __restrict__ prefix,
     const ResBlocks& blocks,
     const T* __restrict__ norm_weight,
     const T* __restrict__ proj_weight,
     T* __restrict__ out,
-    i32 B, i32 H, float eps,
-    const u32* __restrict__ win)
+    i32 B, i32 H, float eps)
 {
     const i32 t = static_cast<i32>(blockIdx.x);
 
-    if (win != nullptr && t >= static_cast<i32>(win[0])) return;
-
-    const i32 row = win != nullptr ? t + static_cast<i32>(win[1]) : t;
+    if (live.past<i32>(t)) return;
 
     __shared__ float prob_s[kMaxBlocks + 1];
 
-    const long long token_off = static_cast<long long>(row) * H;
+    const long long token_off = static_cast<long long>(t) * H;
     const i32 rows = B + 1;
 
     auto row_ptr = [&](i32 j) -> const T* {
         return (j < B) ? static_cast<const T*>(blocks.at[j]) + token_off : prefix + token_off;
     };
-    // 16-byte runs where every row and both weights allow them.
+    // 16-byte runs where every t and both weights allow them.
     bool wide = (H % 8) == 0
         && (reinterpret_cast<unsigned long long>(norm_weight) & 15ull) == 0
         && (reinterpret_cast<unsigned long long>(proj_weight) & 15ull) == 0
@@ -368,17 +386,17 @@ __device__ __forceinline__ void res_blend_body(
 // `B` closed blocks (`b0` up; the rest unread) and the running prefix blended,
 // a row a CTA.
 template <class T>
-__global__ void res_blend(
+__device__ __forceinline__ void res_blend_rows(
+    Live live,
     const T* __restrict__ prefix,
     const T* __restrict__ norm_weight,
     const T* __restrict__ proj_weight,
     T* __restrict__ out,
     i32 B, i32 H, float eps,
-    const u32* __restrict__ win,
-    const void* b0, const void* b1, const void* b2, const void* b3, const void* b4, const void* b5, const void* b6, const void* b7,
-    const void* b8, const void* b9, const void* b10, const void* b11, const void* b12, const void* b13, const void* b14, const void* b15,
-    const void* b16, const void* b17, const void* b18, const void* b19, const void* b20, const void* b21, const void* b22, const void* b23,
-    const void* b24, const void* b25, const void* b26, const void* b27, const void* b28, const void* b29, const void* b30, const void* b31)
+    const T* b0, const T* b1, const T* b2, const T* b3, const T* b4, const T* b5, const T* b6, const T* b7,
+    const T* b8, const T* b9, const T* b10, const T* b11, const T* b12, const T* b13, const T* b14, const T* b15,
+    const T* b16, const T* b17, const T* b18, const T* b19, const T* b20, const T* b21, const T* b22, const T* b23,
+    const T* b24, const T* b25, const T* b26, const T* b27, const T* b28, const T* b29, const T* b30, const T* b31)
 {
     const ResBlocks blocks = {{
         b0, b1, b2, b3, b4, b5, b6, b7,
@@ -386,7 +404,32 @@ __global__ void res_blend(
         b16, b17, b18, b19, b20, b21, b22, b23,
         b24, b25, b26, b27, b28, b29, b30, b31,
     }};
-    res_blend_body<T>(prefix, blocks, norm_weight, proj_weight, out, B, H, eps, win);
+    res_blend_body<T>(live, prefix, blocks, norm_weight, proj_weight, out, B, H, eps);
+}
+
+template <class T>
+__global__ void res_blend(
+    const T* __restrict__ prefix,
+    const T* __restrict__ norm_weight,
+    const T* __restrict__ proj_weight,
+    T* __restrict__ out,
+    i32 B, i32 H, float eps,
+    FireWindow win,
+    const T* b0, const T* b1, const T* b2, const T* b3, const T* b4, const T* b5, const T* b6, const T* b7,
+    const T* b8, const T* b9, const T* b10, const T* b11, const T* b12, const T* b13, const T* b14, const T* b15,
+    const T* b16, const T* b17, const T* b18, const T* b19, const T* b20, const T* b21, const T* b22, const T* b23,
+    const T* b24, const T* b25, const T* b26, const T* b27, const T* b28, const T* b29, const T* b30, const T* b31)
+{
+    windowed<&res_blend_rows<T>>(
+        win, by_rows(prefix, H), norm_weight, proj_weight, by_rows(out, H), B, H, eps,
+        by_rows(b0, H), by_rows(b1, H), by_rows(b2, H), by_rows(b3, H),
+        by_rows(b4, H), by_rows(b5, H), by_rows(b6, H), by_rows(b7, H),
+        by_rows(b8, H), by_rows(b9, H), by_rows(b10, H), by_rows(b11, H),
+        by_rows(b12, H), by_rows(b13, H), by_rows(b14, H), by_rows(b15, H),
+        by_rows(b16, H), by_rows(b17, H), by_rows(b18, H), by_rows(b19, H),
+        by_rows(b20, H), by_rows(b21, H), by_rows(b22, H), by_rows(b23, H),
+        by_rows(b24, H), by_rows(b25, H), by_rows(b26, H), by_rows(b27, H),
+        by_rows(b28, H), by_rows(b29, H), by_rows(b30, H), by_rows(b31, H));
 }
 
 constexpr int kModScaleShift = 0;
@@ -400,24 +443,18 @@ __device__ __forceinline__ int modulation_row(
 }
 
 template <class T, class TM, int FORM>
-__global__ void modulate(
-    const T* __restrict__ x,
-    const TM* __restrict__ m,
-    const i32* __restrict__ lane_of_row,
-    T* __restrict__ o,
-    int width,
-    int m_width,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void modulate_rows(Live live, const T* __restrict__ x,
+                                              const TM* __restrict__ m,
+                                              const i32* __restrict__ lane_of_row,
+                                              T* __restrict__ o, int width, int m_width)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (live.past<int>(n)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const T* xr = x + static_cast<long long>(row) * width;
-    T* orow = o + static_cast<long long>(row) * width;
-    const TM* mr = m + static_cast<long long>(modulation_row(lane_of_row, row)) * m_width;
+    const T* xr = x + static_cast<long long>(n) * width;
+    T* orow = o + static_cast<long long>(n) * width;
+    const TM* mr = m + static_cast<long long>(modulation_row(lane_of_row, n)) * m_width;
 
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         const float xv = Elem<T>::to_f32(xr[i]);
@@ -433,30 +470,48 @@ __global__ void modulate(
     }
 }
 
+template <class T, class TM, int FORM>
+__global__ void modulate(const T* __restrict__ x, const TM* __restrict__ m,
+                         const i32* __restrict__ lane_of_row, T* __restrict__ o, int width,
+                         int m_width, FireWindow win)
+{
+    windowed<&modulate_rows<T, TM, FORM>>(win, by_rows(x, width),
+                                          by_rows(m, lane_of_row != nullptr ? 0 : m_width),
+                                          by_rows(lane_of_row, 1), by_rows(o, width), width,
+                                          m_width);
+}
+
 template <class T, class TM>
-__global__ void gated_residual_add(
-    const T* __restrict__ r,
-    const TM* __restrict__ g,
-    const T* __restrict__ y,
-    const i32* __restrict__ lane_of_row,
-    T* __restrict__ r_out,
-    int width,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void gated_residual_add_rows(Live live, const T* __restrict__ r,
+                                                        const TM* __restrict__ g,
+                                                        const T* __restrict__ y,
+                                                        const i32* __restrict__ lane_of_row,
+                                                        T* __restrict__ r_out, int width)
 {
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (live.past<int>(n)) return;
 
-    const T* rr = r + static_cast<long long>(row) * width;
-    const T* yr = y + static_cast<long long>(row) * width;
-    T* orow = r_out + static_cast<long long>(row) * width;
-    const TM* gr = g + static_cast<long long>(modulation_row(lane_of_row, row)) * width;
+    const T* rr = r + static_cast<long long>(n) * width;
+    const T* yr = y + static_cast<long long>(n) * width;
+    T* orow = r_out + static_cast<long long>(n) * width;
+    const TM* gr = g + static_cast<long long>(modulation_row(lane_of_row, n)) * width;
 
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         orow[i] = Elem<T>::from_f32(fmaf(Elem<TM>::to_f32(gr[i]),
                                          Elem<T>::to_f32(yr[i]),
                                          Elem<T>::to_f32(rr[i])));
     }
+}
+
+template <class T, class TM>
+__global__ void gated_residual_add(const T* __restrict__ r, const TM* __restrict__ g,
+                                   const T* __restrict__ y, const i32* __restrict__ lane_of_row,
+                                   T* __restrict__ r_out, int width, FireWindow win)
+{
+    windowed<&gated_residual_add_rows<T, TM>>(win, by_rows(r, width),
+                                              by_rows(g, lane_of_row != nullptr ? 0 : width),
+                                              by_rows(y, width), by_rows(lane_of_row, 1),
+                                              by_rows(r_out, width), width);
 }
 
 }

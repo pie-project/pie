@@ -11,7 +11,7 @@
 //
 // `transposed` is 1 where `w` lies as written here, 0 where its last two
 // axes are the other way round. The tensors are read flat, an invocation a
-// word of `y` (two elements); the last word's half past `y` is kept.
+// word of `y` (two elements); a word's half before or past `y` is kept.
 
 [[vk::binding(0)]] StructuredBuffer<uint> act;
 [[vk::binding(1)]] StructuredBuffer<uint> w;
@@ -23,6 +23,9 @@ struct Params {
     uint inner;
     uint n;
     uint transposed;
+    // The first element of the window's in each plane, bound whole.
+    uint act0;
+    uint y0;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -49,7 +52,7 @@ float element(uint at) {
     b_step = params.transposed != 0u ? 1u : params.n;
     float sum = 0.0;
     for (uint t = 0u; t < terms; t++) {
-        sum += bf16_at(act, a + t * a_step) * bf16_at(w, b + t * b_step);
+        sum += bf16_at(act, PIE_FIRE(act0) + a + t * a_step) * bf16_at(w, b + t * b_step);
     }
     return sum;
 }
@@ -62,16 +65,23 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #else
     uint total = PIE_FIRE(rows) * params.heads * params.n;
 #endif
-    uint lo = 2u * gid.x;
-    if (lo >= total) {
+    // The window's first element may be its word's second: the one before it
+    // lies past the last here.
+    uint before = PIE_FIRE(y0) & 1u;
+    if (2u * gid.x >= total + before) {
         return;
     }
-    uint low = f32_to_bf16(element(lo));
-    if (lo + 1u < total) {
-        y[gid.x] = low | (f32_to_bf16(element(lo + 1u)) << 16u);
-    } else {
-        y[gid.x] = (y[gid.x] & 0xffff0000u) | low;
+    uint lo = 2u * gid.x - before;
+    uint hi = lo + 1u;
+    uint at = (PIE_FIRE(y0) >> 1) + gid.x;
+    uint word = lo < total && hi < total ? 0u : y[at];
+    if (lo < total) {
+        word = (word & 0xffff0000u) | f32_to_bf16(element(lo));
     }
+    if (hi < total) {
+        word = (word & 0xffffu) | (f32_to_bf16(element(hi)) << 16u);
+    }
+    y[at] = word;
 }
 
 // pie:instantiate linear_heads_within PIE_GROUP_X=256

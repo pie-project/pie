@@ -16,6 +16,37 @@ pub enum Short {
     Sequence { budget: u64, least: u64 },
     /// No budget stated, and the room the allowance leaves holds no sequence.
     Room { room: u64, least: u64 },
+    /// The weights that lie on the device for the load's life past the room it
+    /// has there; `raised`, the least `budget_device` that holds them, where
+    /// one would.
+    Weights {
+        weights: u64,
+        room: u64,
+        raised: Option<u64>,
+    },
+}
+
+/// Refuses `weights`, which lie on the device while the model is served, past
+/// the `room` a load under `budget` has there. A larger budget holds them
+/// where the device has them `free` (or says nothing of it).
+pub fn weights_lie(
+    weights: u64,
+    room: u64,
+    budget: Option<u64>,
+    free: Option<u64>,
+) -> Result<(), Short> {
+    let lacks = weights.saturating_sub(room);
+    if lacks == 0 {
+        return Ok(());
+    }
+    let raised = budget
+        .filter(|_| free.is_none_or(|free| weights <= free))
+        .map(|budget| budget.saturating_add(lacks));
+    Err(Short::Weights {
+        weights,
+        room,
+        raised,
+    })
 }
 
 impl fmt::Display for Short {
@@ -48,6 +79,35 @@ impl fmt::Display for Short {
                 mib(room),
                 mib(least),
             ),
+            Short::Weights {
+                weights,
+                room,
+                raised,
+            } => {
+                let up = |bytes: u64| bytes.div_ceil(1 << 20);
+                write!(
+                    f,
+                    "the weights that lie on the device while the model is served take {} MiB, \
+                     and this load has {} MiB there: they lack {} MiB. ",
+                    up(weights),
+                    mib(room),
+                    up(weights.saturating_sub(room)),
+                )?;
+                match raised {
+                    Some(budget) => write!(
+                        f,
+                        "State `[engine.memory] budget_device` at {} MiB for them alone, and more \
+                         for one sequence and a fire beside them, or serve a smaller size of the \
+                         model or a quantized one",
+                        up(budget),
+                    ),
+                    None => write!(
+                        f,
+                        "No `[engine.memory] budget_device` holds them there now: serve a smaller \
+                         size of the model or a quantized one, or free what else holds the device",
+                    ),
+                }
+            }
         }
     }
 }
@@ -216,7 +276,35 @@ pub fn pool_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{Short, pages_for, pool_for};
+    use super::{Short, pages_for, pool_for, weights_lie};
+
+    /// MOSS-TTS 8B at 16 GiB: 19580 MiB of weights that never stream. Its room
+    /// was 0, and a table of a mebibyte that may stream was all it was said to
+    /// lack.
+    #[test]
+    fn weights_past_the_device_are_refused_with_all_they_lack() {
+        const MIB: u64 = 1 << 20;
+        let (weights, budget) = (19_580 * MIB, 16_384 * MIB);
+        let room = budget - 370 * MIB;
+        assert!(weights_lie(room, room, Some(budget), None).is_ok());
+        let said = |budget, free| {
+            let refused = weights_lie(weights, room, budget, free).expect_err("refused");
+            refused.to_string()
+        };
+        for free in [None, Some(48_000 * MIB)] {
+            let said = said(Some(budget), free);
+            assert!(said.contains("they lack 3566 MiB"), "{said}");
+            assert!(said.contains("at 19950 MiB for them alone"), "{said}");
+        }
+        // That budget holds them: the room grows by what it is raised.
+        assert!(weights_lie(weights, room + 3566 * MIB, None, None).is_ok());
+        for said in [said(None, None), said(Some(budget), Some(18_000 * MIB))] {
+            assert!(
+                said.contains("No `[engine.memory] budget_device`"),
+                "{said}"
+            );
+        }
+    }
 
     #[test]
     fn a_budget_buys_its_pages_and_none_fills_the_room() {

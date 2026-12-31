@@ -22,7 +22,7 @@ pub fn pixels(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.pixels";
-    let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16" });
+    let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     if x.dtype != Dtype::U8 {
         return Err(refuse(
             OP,

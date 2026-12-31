@@ -10,7 +10,8 @@ use crate::gpu::{Gpu, bf16, noise, widen};
 const STORE: usize = 64;
 
 /// (first element, values): odd and even starts and ends, a seat of one,
-/// neighbours sharing a word (10 and 11), a seat ending the store.
+/// neighbours sharing a word (10 and 11), a seat ending the store. Each cell
+/// lies among others' values, as many ahead of it as its seat's first element.
 const SEATS: [(usize, usize); 6] = [(0, 6), (3, 7), (10, 1), (11, 4), (20, 9), (50, 14)];
 
 #[test]
@@ -25,8 +26,8 @@ fn the_port_cast_answers_the_reference() {
         let cells: Vec<(u32, usize, Vec<f32>)> = frames
             .iter()
             .map(|&(at, n)| {
-                let v = noise(at as u64 + 9, n);
-                (gpu.up_f32(&v), at, v)
+                let lies = noise(at as u64 + 9, at + n + 3);
+                (gpu.up_f32(&lies), at, lies[at..at + n].to_vec())
             })
             .collect();
         for (_, at, v) in &cells {
@@ -38,7 +39,13 @@ fn the_port_cast_answers_the_reference() {
             for (cell, at, v) in &cells {
                 backend_gpu::kernels_slang::runtime::port::cast(
                     c,
-                    backend_gpu::kernels_slang::Tensor::new(*cell, 1, v.len() as u32, Dtype::F32),
+                    backend_gpu::kernels_slang::Tensor::new(
+                        *cell,
+                        1,
+                        (at + v.len() + 3) as u32,
+                        Dtype::F32,
+                    ),
+                    (*at as u32, v.len() as u32),
                     backend_gpu::kernels_slang::Tensor::new(store, 1, STORE as u32, Dtype::Bf16),
                     *at as u32,
                 )?;
@@ -72,6 +79,7 @@ fn a_port_cast_past_one_dimension_lands_every_value() {
         backend_gpu::kernels_slang::runtime::port::cast(
             c,
             backend_gpu::kernels_slang::Tensor::new(x, 1, n as u32, Dtype::F32),
+            (0, n as u32),
             backend_gpu::kernels_slang::Tensor::new(store, 1, (at + n + 3) as u32, Dtype::Bf16),
             at as u32,
         )

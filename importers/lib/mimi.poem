@@ -2,39 +2,48 @@
 # builds (`load("//lib/mimi.poem", ...)`): the release of the codec alone,
 # and one bundling it under a prefix of its own.
 
-load("./codec.poem", "read_expr", "read_wb")
+load("./codec.poem", "notes_leaf", "read_expr", "read_tensor")
 
 def as_plane(name, shape):
     return src(name).transmute(shape, stored(name))
 
-def read_conv(b, cv, stem, biased = True):
+def read_conv(b, cv, stem, biased = True, part = None):
     name = stem + ".weight"
-    read_expr(b, cv.w, name, lambda: as_plane(name, cv.w.shape))
+    read_expr(b, cv.w, name, lambda: as_plane(name, cv.w.shape), part = part)
     if biased:
-        b.read(cv.bias, stem + ".bias")
+        read_tensor(b, cv.bias, stem + ".bias", part = part)
 
-def read_tf(b, tf, pfx):
+def read_tf(b, tf, pfx, part = None):
     for l, layer in enumerate(tf.layers):
         lp = "{}layers.{}.".format(pfx, l)
-        read_wb(b, layer.attn_norm, lp + "input_layernorm")
-        b.read(layer.q, lp + "self_attn.q_proj.weight")
-        b.read(layer.k, lp + "self_attn.k_proj.weight")
-        b.read(layer.v, lp + "self_attn.v_proj.weight")
-        b.read(layer.o, lp + "self_attn.o_proj.weight")
-        b.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
-        read_wb(b, layer.mlp_norm, lp + "post_attention_layernorm")
-        b.read(layer.fc1, lp + "mlp.fc1.weight")
-        b.read(layer.fc2, lp + "mlp.fc2.weight")
-        b.read(layer.mlp_scale, lp + "mlp_layer_scale.scale")
+        for w, name in [
+            (layer.attn_norm.w, "input_layernorm.weight"),
+            (layer.attn_norm.bias, "input_layernorm.bias"),
+            (layer.q, "self_attn.q_proj.weight"),
+            (layer.k, "self_attn.k_proj.weight"),
+            (layer.v, "self_attn.v_proj.weight"),
+            (layer.o, "self_attn.o_proj.weight"),
+            (layer.attn_scale, "self_attn_layer_scale.scale"),
+            (layer.mlp_norm.w, "post_attention_layernorm.weight"),
+            (layer.mlp_norm.bias, "post_attention_layernorm.bias"),
+            (layer.fc1, "mlp.fc1.weight"),
+            (layer.fc2, "mlp.fc2.weight"),
+            (layer.mlp_scale, "mlp_layer_scale.scale"),
+        ]:
+            read_tensor(b, w, lp + name, part = part)
 
-def read_codebooks(b, q, books, c):
+def read_codebooks(b, q, books, c, part = None):
     """Each codebook its `embed_sum` over its `cluster_usage`, and each
     code's squared norm of its row as held."""
     # Derived from running statistics (kept f32 by the release), the table
     # is no weight stored at a dtype: it holds its group's precision, so the
-    # survey of stored
-    # dtypes does not note it.
+    # survey of stored dtypes is told of no tensor for it.
     if not b.reads_weights:
+        if part != None:
+            b.reads_part(part, [stem + leg for stem in books for leg in [".cluster_usage", ".embed_sum"]])
+        for k in range(len(books)):
+            notes_leaf(b, q.books[k], [])
+            notes_leaf(b, q.norms[k], [])
         return
     f32 = encoding(dtype.f32)
     for k, stem in enumerate(books):
@@ -48,27 +57,49 @@ def read_codebooks(b, q, books, c):
         held = out(code_name)
         b.push(tensor(book.name, held if stored(usage) == want else held.cast(want), want, shape = book.shape))
         rows, squares, norms = ["mimi.{}.{}".format(n, k) for n in ["rows", "squares", "norms"]]
-        b.push(tensor(rows, out(book.name).cast(f32), f32, shape = book.shape, internal = True))
-        b.push(tensor(squares, out(rows).unary("square"), f32, shape = book.shape, internal = True))
+        if want != f32:
+            b.push(tensor(rows, out(book.name).cast(f32), f32, shape = book.shape, internal = True))
+        b.push(tensor(squares, out(rows if want != f32 else book.name).unary("square"), f32, shape = book.shape, internal = True))
         b.push(tensor(norms, out(squares).sum([1]), f32, shape = [c.codebook_size, 1], internal = True))
         b.push(tensor(q.norms[k].name, out(norms).transmute([c.codebook_size], f32), f32, shape = q.norms[k].shape))
+
+def read_encoder(b, s, c, pfx, part = None):
+    """The encoder, its transformer and the downsampling of `s`."""
+    enc_ratios = list(reversed(c.ratios))
+    conv = lambda cv, name, biased = True: read_conv(b, cv, pfx + name, biased = biased, part = part)
+    conv(s.encoder.first, "encoder.layers.0.conv")
+    for i in range(len(enc_ratios)):
+        rb = 3 * i + 1
+        conv(s.encoder.blocks[i].conv1, "encoder.layers.{}.block.1.conv".format(rb))
+        conv(s.encoder.blocks[i].conv2, "encoder.layers.{}.block.3.conv".format(rb))
+        conv(s.encoder.downs[i], "encoder.layers.{}.conv".format(3 * i + 3))
+    conv(s.encoder.last, "encoder.layers.{}.conv".format(3 * len(enc_ratios) + 2))
+
+    read_tf(b, s.enc_tf, pfx + "encoder_transformer.", part = part)
+    conv(s.downsample.conv, "downsample.conv", biased = False)
+
+def book_stems(c, pfx):
+    """The stems of the books of `c`, the semantic ones first."""
+    of = lambda kind, n: ["{}quantizer.{}_residual_vector_quantizer.layers.{}.codebook".format(pfx, kind, k) for k in range(n)]
+    return of("semantic", c.semantic_books) + of("acoustic", c.acoustic_books)
+
+def read_listener(b, s, c, pfx, part):
+    """The codec's half that hears (`mimi_listener` of `c`) from the tensors
+    under `pfx`, of the part `part`."""
+    if b.reads_weights and s == None:
+        return
+    read_encoder(b, s, c, pfx, part = part)
+    q = s.quantizer
+    for w, kind in [(q.sem_in, "semantic"), (q.ac_in, "acoustic")]:
+        name = "{}quantizer.{}_residual_vector_quantizer.input_proj.weight".format(pfx, kind)
+        read_expr(b, w, name, lambda: as_plane(name, [c.codebook_dim, c.hidden]), part = part)
+    read_codebooks(b, q, book_stems(c, pfx), c, part = part)
 
 def read_mimi(b, s, c, pfx = ""):
     """Transformers' `MimiModel` onto the codec's fields `s` (`mimi_fields`
     of `c`), each name under `pfx` (`codec_model.` where a release bundles
     the codec)."""
-    enc_ratios = list(reversed(c.ratios))
-    read_conv(b, s.encoder.first, pfx + "encoder.layers.0.conv")
-    for i in range(len(enc_ratios)):
-        rb = 3 * i + 1
-        read_conv(b, s.encoder.blocks[i].conv1, pfx + "encoder.layers.{}.block.1.conv".format(rb))
-        read_conv(b, s.encoder.blocks[i].conv2, pfx + "encoder.layers.{}.block.3.conv".format(rb))
-        read_conv(b, s.encoder.downs[i], pfx + "encoder.layers.{}.conv".format(3 * i + 3))
-    read_conv(b, s.encoder.last, pfx + "encoder.layers.{}.conv".format(3 * len(enc_ratios) + 2))
-
-    read_tf(b, s.enc_tf, pfx + "encoder_transformer.")
-    read_conv(b, s.downsample.conv, pfx + "downsample.conv", biased = False)
-
+    read_encoder(b, s, c, pfx)
     q = s.quantizer
     sem = pfx + "quantizer.semantic_residual_vector_quantizer."
     ac = pfx + "quantizer.acoustic_residual_vector_quantizer."
@@ -83,9 +114,7 @@ def read_mimi(b, s, c, pfx = ""):
             as_plane(ac + "output_proj.weight", [c.hidden, c.codebook_dim]),
         ]),
     )
-    books = [sem + "layers.{}.codebook".format(k) for k in range(c.semantic_books)]
-    books += [ac + "layers.{}.codebook".format(k) for k in range(c.acoustic_books)]
-    read_codebooks(b, q, books, c)
+    read_codebooks(b, q, book_stems(c, pfx), c)
 
     up_w = pfx + "upsample.conv.weight"
     r = c.down_stride

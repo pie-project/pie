@@ -79,7 +79,7 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         &shapes,
         TOP,
     );
-    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
+    let (curves, _) = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,
@@ -168,7 +168,7 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
         &shapes,
         TOP,
     );
-    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
+    let (curves, _) = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,
@@ -264,7 +264,7 @@ fn a_head_past_the_bound_is_timed_on_slices_of_its_columns() {
         &shapes,
         top,
     );
-    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
+    let (curves, _) = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,

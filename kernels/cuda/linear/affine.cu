@@ -1,6 +1,7 @@
 #include "linear/codec.cuh"
 #include "linear/quant.cuh"
 #include "prim/device.cuh"
+#include "window.cuh"
 #include "prim/mma_sm80.cuh"
 #include "prim/smem.cuh"
 #include <cuda_bf16.h>
@@ -9,17 +10,10 @@
 namespace pie::linear {
 
 template <class T, class F, int kBits, int kOffset, int kGroup, int kRowsT>
-__global__ void matmul_affine(
-    const T* __restrict__ act,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ out,
-    int n,
-    int k,
-    const MoeGroupBases* __restrict__ bases,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void matmul_affine_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int n, int k,
+    const MoeGroupBases* __restrict__ bases) {
     constexpr int kRows = kRowsT;
     constexpr int kPerWord = 32 / kBits;
     constexpr unsigned kMask = (1u << kBits) - 1u;
@@ -27,7 +21,7 @@ __global__ void matmul_affine(
     constexpr float kExcess = static_cast<float>(1 << (kBits - 1));
     const int token = blockIdx.x;
 
-    if (win != nullptr && token >= static_cast<int>(win[0])) return;
+    if (live.past(token)) return;
     const int warp_in_block = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
     const int row0 = (blockIdx.y * (blockDim.x >> 5) + warp_in_block) * kRows;
@@ -129,6 +123,15 @@ __global__ void matmul_affine(
     }
 }
 
+template <class T, class F, int kBits, int kOffset, int kGroup, int kRowsT>
+__global__ void matmul_affine(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, int n, int k,
+        const MoeGroupBases* __restrict__ bases, FireWindow win) {
+    windowed<&matmul_affine_rows<T, F, kBits, kOffset, kGroup, kRowsT>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), n, k, bases);
+}
+
 constexpr int kMmaK = 16;
 
 constexpr int kMmaM = 16;
@@ -184,17 +187,10 @@ __device__ __forceinline__ unsigned fold_post(unsigned dq, unsigned s2, unsigned
 }
 
 template <class T, int kBits, int kGroup, int kM, int kN, int kThreads, int kStages>
-__global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
-    const T* __restrict__ act,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ out,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void matmul_affine_tiled_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int m, int n,
+    int k) {
     static_assert(is_same<T, bf16>::value,
                   "this point is bf16 activations only -- the mma wrapper it uses "
                   "is bf16, and an f16 twin needs its own parity run");
@@ -234,11 +230,7 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
     const int m0 = static_cast<int>(blockIdx.x) * kM;
     const int n0 = static_cast<int>(blockIdx.y) * kN;
 
-    int rows = m;
-    if (win != nullptr) {
-        const int staged = static_cast<int>(win[0]);
-        if (staged < rows) rows = staged;
-    }
+    const int rows = static_cast<int>(live.rows(m));
     if (m0 >= rows) return;
 
     extern __shared__ __align__(16) unsigned char tiled_smem[];
@@ -262,7 +254,7 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
     const int groups = k / kGroup;
 
     const int band = (n0 / kTiledBand) + warp;
-    const bool live = band * kTiledBand < n;
+    const bool lands = band * kTiledBand < n;
     const int col_of = lane >> 2;
     const int row_of = lane & 3;
 
@@ -317,7 +309,7 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
     }
 
     uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
-    if (live) q4 = wq[0];
+    if (lands) q4 = wq[0];
 
     for (int step = 0; step < steps; ++step) {
         const int fetch = step + kStages - 1;
@@ -328,7 +320,7 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
         }
 
         const unsigned qs[kTiledQuad] = {q4.x, q4.y, q4.z, q4.w};
-        if (live && step + 1 < steps) q4 = wq[(step + 1) * 32];
+        if (lands && step + 1 < steps) q4 = wq[(step + 1) * 32];
 
         __pipeline_wait_prior(kStages - 1);
         __syncthreads();
@@ -340,7 +332,7 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
             const int kt = step * kTiledQuad + kk;
 
             const int g = (kt * kMmaK) / kGroup;
-            if (live && g != held) {
+            if (lands && g != held) {
                 held = g;
                 const long long at =
                     (static_cast<long long>(band) * groups + g) * kTiledBand + col_of;
@@ -429,18 +421,19 @@ __global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
     }
 }
 
+template <class T, int kBits, int kGroup, int kM, int kN, int kThreads, int kStages>
+__global__ __launch_bounds__(kThreads) void matmul_affine_tiled(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, int m, int n, int k, FireWindow win) {
+    windowed<&matmul_affine_tiled_rows<T, kBits, kGroup, kM, kN, kThreads, kStages>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), m, n, k);
+}
+
 template <class T, int kBits, int kGroup, int kRowsT, int kBands, int kSplit>
-__global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled(
-    const T* __restrict__ act,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ out,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void gemv_affine_tiled_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int m, int n,
+    int k) {
     static_assert(is_same<T, bf16>::value,
                   "this point is bf16 activations only -- it reads two of them as one "
                   "32-bit word, and an f16 twin needs its own parity run");
@@ -462,11 +455,7 @@ __global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled(
     const int row_of = lane & 3;
     const int slice = warp % kSplit;
 
-    int rows = m;
-    if (win != nullptr) {
-        const int staged = static_cast<int>(win[0]);
-        if (staged < rows) rows = staged;
-    }
+    const int rows = static_cast<int>(live.rows(m));
 
     const int bands = (n + kTiledBand - 1) / kTiledBand;
     const int band = static_cast<int>(blockIdx.x) * kBands + (warp / kSplit);
@@ -604,23 +593,24 @@ __global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled(
     }
 }
 
+template <class T, int kBits, int kGroup, int kRowsT, int kBands, int kSplit>
+__global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, int m, int n, int k, FireWindow win) {
+    windowed<&gemv_affine_tiled_rows<T, kBits, kGroup, kRowsT, kBands, kSplit>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), m, n, k);
+}
+
 // The decode point's tensor-core twin for a verify's or a few lanes' rows:
 // the same tile-order codes as the B fragment of one m16n8k16 a band, the
 // rows as its A fragment (up to 16; a lane loads its two rows' words, not
 // every row's), so the multiply-adds leave the CUDA cores and each
 // activation word is read once a warp.
 template <class T, int kBits, int kGroup, int kRowsT, int kBands, int kSplit>
-__global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled_mma(
-    const T* __restrict__ act,
-    const u8* __restrict__ codes,
-    const u8* __restrict__ scales,
-    const u8* __restrict__ biases,
-    T* __restrict__ out,
-    int m,
-    int n,
-    int k,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void gemv_affine_tiled_mma_rows(
+    Live live, const T* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, T* __restrict__ out, int m, int n,
+    int k) {
     static_assert(is_same<T, bf16>::value, "this point is bf16 activations only");
     static_assert(kBits == 4, "this point serves the four-bit code plane only");
     static_assert(kGroup % kMmaK == 0, "a 16-wide k tile must sit inside one group");
@@ -637,11 +627,7 @@ __global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled_mma(
     const int row_of = lane & 3;
     const int slice = warp % kSplit;
 
-    int rows = m;
-    if (win != nullptr) {
-        const int staged = static_cast<int>(win[0]);
-        if (staged < rows) rows = staged;
-    }
+    const int rows = static_cast<int>(live.rows(m));
 
     const int bands = (n + kTiledBand - 1) / kTiledBand;
     const int band = static_cast<int>(blockIdx.x) * kBands + (warp / kSplit);
@@ -768,6 +754,14 @@ __global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled_mma(
             }
         }
     }
+}
+
+template <class T, int kBits, int kGroup, int kRowsT, int kBands, int kSplit>
+__global__ __launch_bounds__(32 * kBands * kSplit) void gemv_affine_tiled_mma(
+        const T* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, T* __restrict__ out, int m, int n, int k, FireWindow win) {
+    windowed<&gemv_affine_tiled_mma_rows<T, kBits, kGroup, kRowsT, kBands, kSplit>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), m, n, k);
 }
 
 template <int kBits>

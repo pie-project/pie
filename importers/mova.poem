@@ -1,0 +1,66 @@
+# How a release of MOVA is read onto the program `models/mova.poem` makes: its
+# pipeline's folders, `video_dit.` and `video_dit_2.` (named as Wan's own code
+# names them), `audio_dit.`, `dual_tower_bridge.`, `te.`, `vae.` and `avae.`.
+# Read against, by every tensor's name and shape:
+#   360p  OpenMOSS-Team/MOVA-360p@eab4aa91
+#   720p  OpenMOSS-Team/MOVA-720p@8462bea9
+
+load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "text_encoder")
+load("./moss_sound2.poem", "read_dac")
+load("./wan2.poem", "own_name", "reads_of")
+
+CROSSING = {
+    "norm": "y_norm",
+    "q": "inner.q",
+    "k": "inner.k",
+    "v": "inner.v",
+    "norm_q": "inner.norm_q",
+    "norm_k": "inner.norm_k",
+    "out": "inner.o",
+}
+
+# What each release calls itself by, in its towers' `_name_or_path`.
+NAMES = ["360p", "720p"]
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    # (this model makes sound and hears none)
+    b.leaves_out("what a sound is read with", ["avae.encoder.", "avae.quant_conv."])
+    size = c.args.get("size") or NAMES[0]
+
+    def read(reads, m):
+        parts = reads_of(c)
+        parts.dit(reads, m.dit, "video_dit.", named = own_name)
+        parts.dit(reads, m.dit2, "video_dit_2.", named = own_name)
+        parts.dit(reads, m.audio, "audio_dit.", named = own_name, clip = False, dim = c.audio.dim)
+        parts.te(reads, m.te)
+        parts.vae(reads, m.vae)
+        for l, between in enumerate(m.bridge):
+            for cross, stem in [(between.to_video, "audio_to_video"), (between.to_audio, "video_to_audio")]:
+                for path, name in CROSSING.items():
+                    part = getattr(cross, path)
+                    at = "dual_tower_bridge.{}_conditioners.{}.{}".format(stem, l, name)
+                    reads.read(part.w, at + ".weight")
+                    if not path.startswith("norm_"):
+                        reads.read(part.bias, at + ".bias")
+        read_dac(b, c.audio, m.snd, lambda stem: "avae." + stem)
+
+    return [checkpoint(
+        "hf",
+        recognizes = lambda ckpt: has("dual_tower_bridge.audio_to_video_conditioners.0.inner.q.weight"),
+        # (two releases of one shape: each says its own name)
+        states = {"video_dit._name_or_path": wording(has = [size], lacks = [n for n in NAMES if n != size])},
+        extra = via(read),
+    )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # (its sound tower takes no codes: a Wan of this width draws poorly at 4 bits)
+    return {"te.**": text_encoder(target), "audio.**": compute(target)}
+
+def serves(c):
+    """The file that answers for it, and how it reads its video VAE: Wan's."""
+    return ("latent.wasm", {"decode": {"tile": 256, "stride": 192, "blend": 64}})

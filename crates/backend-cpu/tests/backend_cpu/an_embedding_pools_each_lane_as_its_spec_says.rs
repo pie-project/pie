@@ -15,8 +15,8 @@ load("./lib/pool.poem", "pooled_embedding")
 
 def model(pooling = "cls"):
     def forward(s, inputs):
-        y = inputs.input("x", dtype.f32, "row", 4)
-        output("embeddings", pooled_embedding(y, inputs, pooling))
+        y = inputs.input("x", "row", 4, dtype.f32)
+        output("embeddings", pooled_embedding(y, pooling))
 
     return program(struct(), forward)
 "#;

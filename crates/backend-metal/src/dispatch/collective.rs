@@ -411,22 +411,26 @@ impl Run<'_> {
                 if self.is_dry() || self.host_comm_active() {
                     Ok(())
                 } else {
-                    Err(crate::kernels_metal::Error::Unsupported { op: "send" })
+                    Err(crate::kernels_metal::Error::Unsupported {
+                        op: "collective.send",
+                    })
                 }
             }
             Collective::Recv { .. } => {
                 if self.is_dry() || self.host_comm_active() {
                     Ok(())
                 } else {
-                    Err(crate::kernels_metal::Error::Unsupported { op: "recv" })
+                    Err(crate::kernels_metal::Error::Unsupported {
+                        op: "collective.recv",
+                    })
                 }
             }
-            Collective::Dispatch { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: "dispatch" })
-            }
-            Collective::Combine { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: "combine" })
-            }
+            Collective::Dispatch { .. } => Err(crate::kernels_metal::Error::Unsupported {
+                op: "collective.dispatch",
+            }),
+            Collective::Combine { .. } => Err(crate::kernels_metal::Error::Unsupported {
+                op: "collective.combine",
+            }),
         }
     }
 }

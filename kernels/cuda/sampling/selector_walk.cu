@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::sampling {
 
@@ -9,8 +10,10 @@ constexpr unsigned WALK_THREADS = 256;
 constexpr unsigned WALK_LANES = 16;
 constexpr unsigned WALK_MAX_K = WALK_THREADS / WALK_LANES;
 
+// A request a block, its rows as `indptr`, the window's own table, names them.
 template <class T>
-__global__ void __launch_bounds__(WALK_THREADS) selector_walk(
+__device__ __forceinline__ void walk_request(
+    const Live live,
     const i32* __restrict__ cand,
     const i32* __restrict__ indptr,
     const float* __restrict__ unary,
@@ -23,11 +26,10 @@ __global__ void __launch_bounds__(WALK_THREADS) selector_walk(
     int rank,
     int vocab,
     int has_hp,
-    int first,
-    const u32* __restrict__ win)
+    int first)
 {
     const int r = static_cast<int>(blockIdx.x);
-    if (win != nullptr && blockIdx.x >= win[2]) return;
+    if (blockIdx.x >= live.lanes(gridDim.x)) return;
     const unsigned tid = threadIdx.x;
     const unsigned c = tid / WALK_LANES;
     const unsigned lane = tid % WALK_LANES;
@@ -91,6 +93,28 @@ __global__ void __launch_bounds__(WALK_THREADS) selector_walk(
         }
         __syncthreads();
     }
+}
+
+template <class T>
+__global__ void __launch_bounds__(WALK_THREADS) selector_walk(
+    const i32* __restrict__ cand,
+    const i32* __restrict__ indptr,
+    const float* __restrict__ unary,
+    const T* __restrict__ hp,
+    const i32* __restrict__ tokens,
+    const T* __restrict__ pred,
+    const T* __restrict__ succ,
+    i32* __restrict__ picks,
+    int k,
+    int rank,
+    int vocab,
+    int has_hp,
+    int first,
+    FireWindow win)
+{
+    windowed<&walk_request<T>>(win, by_rows(cand, k), indptr, by_rows(unary, k), by_rows(hp, rank),
+                               by_rows(tokens, 1), pred, succ, by_rows(picks, 1), k, rank, vocab,
+                               has_hp, first);
 }
 
 }

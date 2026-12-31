@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use engine::error::{Error, Result as EngineResult};
 use engine::fire::{FoldLen, Lane, LaneRecord};
 
-use super::pool::{BUFFER, RECORD};
+use super::pool::{BUFFER, KV, RECORD};
 
 #[derive(Default)]
 pub(super) struct Windows {
@@ -43,10 +43,14 @@ impl Windows {
     /// reads or writes.
     pub(super) fn copy_slots(&mut self, lanes: &[Lane]) -> EngineResult<()> {
         for (shape, pairs) in lanes.iter().flat_map(|lane| &lane.slot_copies) {
+            // (kv pages: `Kv::copy_slots`)
+            if *shape == KV {
+                continue;
+            }
             if *shape != BUFFER {
                 return Err(Error::Invalid(format!(
-                    "a slot copy of shape {shape}: the spatial engine's only list a lane \
-                     shares partly written is the window buffer ({BUFFER})"
+                    "a slot copy of shape {shape}: the lists a lane shares partly written here \
+                     are kv ({KV}) and the window buffer ({BUFFER})"
                 )));
             }
             for &[src, dst] in pairs {

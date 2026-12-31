@@ -17,20 +17,53 @@ use tokenizer::canonical::CanonicalTokenizer;
 use tokenizer::{Candidate, Source, Specials, Tokenizer, TokenizerSpec};
 
 /// Every tokenizer `program` states, by its field's name, read against the
-/// checkpoint at `weights` (a directory or one checkpoint file).
-pub fn read_all(
+/// checkpoint at `weights` (a directory or one checkpoint file), or, for a
+/// field `outside` names, against the file it gives.
+fn read_all(
     program: &poem::star::Program,
     weights: &Path,
+    outside: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<String, Arc<Tokenizer>>> {
     program
         .tokenizers()
         .iter()
         .map(|(field, (spec, candidates))| {
-            let tokenizer = read(spec, candidates, weights)
-                .with_context(|| format!("the tokenizer `s.{field}`"))?;
+            let of = || format!("the tokenizer `s.{field}`");
+            let tokenizer = match outside.get(field) {
+                Some(file) => Some(Place::File(file.clone()).read(spec)),
+                None => held(spec, candidates, weights).transpose(),
+            };
+            let tokenizer = tokenizer.transpose().with_context(of)?;
+            let tokenizer = tokenizer.ok_or_else(|| {
+                anyhow!("{}: {}", of(), lacking(program, field, candidates, weights))
+            })?;
             Ok((field.clone(), Arc::new(tokenizer)))
         })
         .collect()
+}
+
+/// That the checkpoint at `weights` holds none of the `candidates` the
+/// tokenizer `field` of `program` is read from, and the release that does,
+/// where the importer says which.
+fn lacking(
+    program: &poem::star::Program,
+    field: &str,
+    candidates: &[String],
+    weights: &Path,
+) -> String {
+    let files = candidates.join(" or ");
+    let of = (candidates.first()).and_then(|path| program.elsewhere(field, path));
+    let of = of.map_or(String::new(), |of| {
+        format!(", which is `{}` of {} at {}", of.file, of.repo, of.commit)
+    });
+    let tokenizer = match field {
+        "tokenizer" => "its tokenizer".to_string(),
+        _ => format!("the tokenizer `{field}`"),
+    };
+    format!(
+        "{} does not hold {tokenizer}: it is read from {files}{of}",
+        directory(weights).display()
+    )
 }
 
 /// A tokenizer the model names, as a guest asks it.
@@ -38,6 +71,9 @@ pub struct Named {
     tokenizer: Arc<Tokenizer>,
     /// Each role the model gives a token of it, as its id.
     roles: BTreeMap<String, u32>,
+    /// The padding and the token of what no piece spells, where they are
+    /// special: a model may draw one, and a text says nothing by it.
+    mute: Vec<u32>,
     vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
 }
 
@@ -46,10 +82,18 @@ impl Named {
         tokenizer: Arc<Tokenizer>,
         roles: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Result<Self, tokenizer::contract::Fault> {
-        let roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        let mut roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        if let Some(unk) = tokenizer.unk_id() {
+            roles.entry("unk".to_string()).or_insert(unk);
+        }
+        let mute = (["pad", "unk"].iter())
+            .filter_map(|role| roles.get(*role).copied())
+            .filter(|id| tokenizer.special_token_ids().contains(id))
+            .collect();
         Ok(Named {
             tokenizer,
             roles,
+            mute,
             vocab: OnceLock::new(),
         })
     }
@@ -59,9 +103,13 @@ impl Named {
         &self.tokenizer
     }
 
+    /// The text of `tokens`, its markers written out and its mute ones not.
     #[must_use]
     pub fn decode(&self, tokens: &[u32]) -> String {
-        self.tokenizer.decode(tokens, Specials::Keep)
+        let said: Vec<u32> = (tokens.iter().copied())
+            .filter(|id| !self.mute.contains(id))
+            .collect();
+        self.tokenizer.decode(&said, Specials::Keep)
     }
 
     /// Every token the vocabulary spells, each with its bytes.
@@ -80,7 +128,8 @@ impl Named {
         tokens.iter().map(|id| text(id).into_owned()).collect()
     }
 
-    /// The id of the token the model gives `role`, if it gives one.
+    /// The id of the token the model gives `role`, if it gives one; `unk`,
+    /// where it states none, the one its tokenizer holds for it.
     #[must_use]
     pub fn role(&self, role: &str) -> Option<u32> {
         self.roles.get(role).copied()
@@ -139,6 +188,20 @@ fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<O
     (find(candidates, weights)?)
         .map(|place| place.read(spec))
         .transpose()
+}
+
+/// The tokenizers of `program` the checkpoint at `weights` holds none of the
+/// candidates of, by their fields, each with the first of those.
+pub fn lacked(program: &poem::star::Program, weights: &Path) -> Result<Vec<(String, String)>> {
+    let mut lacked = Vec::new();
+    for (field, (_, candidates)) in program.tokenizers() {
+        if let Some(first) = candidates.first()
+            && find(candidates, weights)?.is_none()
+        {
+            lacked.push((field.clone(), first.clone()));
+        }
+    }
+    Ok(lacked)
 }
 
 /// Where a checkpoint holds a tokenizer: the first candidate it has.
@@ -338,10 +401,7 @@ pub fn stated(
             (tokenizer, Vec::new())
         } else {
             let Some(place) = find(candidates, weights).with_context(of)? else {
-                let why = format!(
-                    "{} does not hold the tokenizer `{field}`: it is read from {files}",
-                    directory(weights).display()
-                );
+                let why = lacking(program, field, candidates, weights);
                 stated.missing.insert(field.clone(), why);
                 continue;
             };
@@ -368,9 +428,10 @@ pub fn stated(
 pub fn compiled(
     program: &poem::star::Program,
     weights: &Path,
+    outside: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<(String, CanonicalTokenizer)>> {
     let several = program.tokenizers().len() > 1;
-    read_all(program, weights)?
+    read_all(program, weights, outside)?
         .into_iter()
         .map(|(field, tokenizer)| {
             let canonical = tokenizer
@@ -555,11 +616,15 @@ pub fn wanted(weights: &Path) -> String {
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
-/// is one, else the first (by name) `.gguf` of the directory, where a split
+/// is one (the first part of it, where it is split), else the first (by name) `.gguf` of the directory, where a split
 /// GGUF's first shard keeps the metadata.
 fn gguf_of(weights: &Path) -> Result<Option<PathBuf>> {
     if weights.is_file() {
-        return Ok(is_gguf(weights)?.then(|| weights.to_path_buf()));
+        if !is_gguf(weights)? {
+            return Ok(None);
+        }
+        let parts = checkpoint::file::read::gguf_shard_set(weights)?;
+        return Ok(parts.into_iter().next());
     }
     if !weights.is_dir() {
         return Ok(None);
@@ -823,7 +888,7 @@ mod tests {
 
         // An artifact carries both, and needs no folder of the release's.
         let artifact = tempfile::tempdir().unwrap();
-        let objects: Vec<(String, Vec<u8>)> = compiled(&program, dir.path())
+        let objects: Vec<(String, Vec<u8>)> = compiled(&program, dir.path(), &BTreeMap::new())
             .unwrap_or_else(|e| panic!("{e:#}"))
             .iter()
             .flat_map(|(prefix, canonical)| canonical.objects_under(prefix))
@@ -857,11 +922,14 @@ mod tests {
         let why = only("m", &started.named, &started.missing).err();
         let why = why.expect("a missing one").to_string();
         assert!(why.contains("it is read from tokenizer.json"), "{why}");
-        assert!(compiled(&one, bare.path()).is_err());
+        assert!(compiled(&one, bare.path(), &BTreeMap::new()).is_err());
         // Its only tokenizer goes under the names every artifact had, and
         // its release is told apart by the file's bytes.
         std::fs::write(bare.path().join("tokenizer.json"), tokenizer_json()).unwrap();
-        assert_eq!(compiled(&one, bare.path()).unwrap()[0].0, "tokenizer");
+        assert_eq!(
+            compiled(&one, bare.path(), &BTreeMap::new()).unwrap()[0].0,
+            "tokenizer"
+        );
         let read = stated(&one, None, bare.path()).unwrap();
         assert_eq!(read.identity, tokenizer_json());
 

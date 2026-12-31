@@ -13,6 +13,10 @@ const BLOCK: u32 = 256;
 
 const MAX_EXPERTS: u32 = 512;
 
+/// The most scores a router's wavefront holds in its registers
+/// (`linear/moe.hip`'s `kRouterMax`).
+const ROUTER_EXPERTS: u32 = 1024;
+
 mod grouped;
 #[cfg(feature = "rocm")]
 mod lt;

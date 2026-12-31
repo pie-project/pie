@@ -55,10 +55,9 @@ fn gpt_oss_reads_a_release_whole() {
     );
 }
 
-#[test]
-fn inkling2_reads_a_release_whole() {
-    // Inkling 2 Mini's twelve-layer miniature: every layer's experts NVFP4,
-    // the loop layers 6 to 11, a full layer every sixth.
+/// Inkling 2 Mini's twelve-layer miniature: every layer's experts NVFP4,
+/// the loop layers 6 to 11, a full layer every sixth.
+fn inkling2_mini() -> Tensors {
     let (h, experts, inter) = (2304, 128, 1152);
     let full = |l: usize| (l + 1).is_multiple_of(6);
     let mut t = Tensors::new("model.llm.");
@@ -123,10 +122,121 @@ fn inkling2_reads_a_release_whole() {
             t.put_as(e("_outer_scale_denominator"), &[1], Dtype::F32);
         }
     }
+    t
+}
+
+#[test]
+fn inkling2_reads_a_release_whole() {
     reads_whole_without(
         "inkling2.poem",
         &["experts=16", "layers=12", "size=mini"],
-        &t.release(),
+        &inkling2_mini().release(),
         &["vision"],
     );
+}
+
+/// mlx_lm's renaming of [`inkling2_mini`]: its embedding in 4-bit affine
+/// codes, each bank's codes as words beside its scales and one gain an
+/// expert, and one table of the loop's message queries.
+fn renamed_by_mlx(released: Tensors) -> Tensors {
+    let mut t = Tensors::new("model.language_model.");
+    let (trunk, vocab, h) = ("model.llm.", 201_024, 2304);
+    t.put_as("embed_tokens.weight", &[vocab, h / 8], Dtype::U32);
+    t.put("embed_tokens.scales", &[vocab, h / 64]);
+    t.put("embed_tokens.biases", &[vocab, h / 64]);
+    t.put_as("message_input.query", &[6, 4, h], Dtype::F32);
+    let mut head = Vec::new();
+    for (name, shape, dtype) in released.held {
+        let leaf = name.strip_prefix(trunk).expect("one of the trunk");
+        let query = |stem: &str| Some(leaf.strip_prefix(stem)?.parse::<usize>().expect("a layer"));
+        if leaf == "embed.weight" || leaf.starts_with("middle_cycle_") {
+            continue;
+        } else if leaf == "unembed.weight" {
+            head.push(("lm_head.weight".to_string(), shape, dtype));
+        } else if leaf == "attn_res.output_query" {
+            t.put_as("final_input.query", &shape, dtype);
+        } else if let Some(l) = query("attn_res.attn_queries.") {
+            t.put_as(
+                format!("layers.{}.attention_input.query", l + 1),
+                &shape,
+                dtype,
+            );
+        } else if let Some(l) = query("attn_res.mlp_queries.") {
+            t.put_as(format!("layers.{l}.mlp_input.query"), &shape, dtype);
+        } else if let Some((at, bank)) = leaf.split_once("mlp.experts.") {
+            let (stem, leg) = bank.split_once("_weight").expect("a bank's leg");
+            let to = match stem {
+                "w13" => "gate_up_proj",
+                _ => "down_proj",
+            };
+            let stem = format!("{at}mlp.experts.{to}");
+            match leg {
+                "" => {
+                    let words = [shape[0], shape[1], shape[2] / 4];
+                    t.put_as(format!("{stem}.weight"), &words, Dtype::U32);
+                }
+                "_scale" => t.put_as(format!("{stem}.scales"), &shape, Dtype::U8),
+                "_amax" => t.put_as(format!("{stem}.global_scale"), &shape, dtype),
+                _ => {}
+            }
+        } else {
+            let mut to = leaf.to_string();
+            for (native, renamed) in [
+                ("q_input_norm.", "q_input_layernorm."),
+                ("k_input_norm.", "k_input_layernorm."),
+                ("v_input_norm.", "v_input_layernorm."),
+                (".attn_norm.", ".input_layernorm."),
+                (".mlp_norm.", ".post_attention_layernorm."),
+                (".attn_sconv.", ".post_attention_convolution.conv1d."),
+                (".mlp_sconv.", ".post_mlp_convolution.conv1d."),
+                ("controllers.attn.", "q_message_gate."),
+                ("controllers.k.", "k_message_gate."),
+                ("controllers.v.", "v_message_gate."),
+                ("controllers.mlp.", "mlp_message_gate."),
+                ("down_weight", "down_proj.weight"),
+                ("forget_weight", "forget_gate_proj.weight"),
+                ("gain_weight", "message_gate_proj.weight"),
+                ("mlp.gate.bias", "mlp.gate.e_score_correction_bias"),
+                (".attn.", ".self_attn."),
+                ("wq_du", "q_proj"),
+                ("wk_dv", "k_proj"),
+                ("wv_dv", "v_proj"),
+                ("wr_du", "r_proj"),
+                ("wo_ud", "o_proj"),
+                ("gate_attn", "gate_proj"),
+                ("attn_sink_proj", "sink_proj"),
+                ("k_sconv.weight", "k_sconv.conv1d.weight"),
+                ("v_sconv.weight", "v_sconv.conv1d.weight"),
+                ("conv1d.weight_proj", "weight_proj.weight"),
+                ("static_w", "static_weight"),
+            ] {
+                to = to.replace(native, renamed);
+            }
+            t.put_as(to, &shape, dtype);
+        }
+    }
+    t.held.extend(head);
+    t
+}
+
+/// A bank asked for `packed` lands in the codes both releases store it in,
+/// with no precision asked: the makers' names, and mlx_lm's.
+#[test]
+fn inkling2_keeps_its_experts_packed() {
+    for (released, form) in [
+        (inkling2_mini(), "the makers'"),
+        (renamed_by_mlx(inkling2_mini()), "mlx_lm's"),
+    ] {
+        let release = released.release();
+        let args = ["experts=16", "layers=12", "packed=true", "size=mini"];
+        let program = crate::common::program("inkling2.poem", &args);
+        let source = checkpoint::file::snapshot::open(release.path()).expect("it opens");
+        let stored = (program.stored_precisions(&source))
+            .unwrap_or_else(|why| panic!("{form} names: {why:#}"));
+        for bank in ["gate_up", "down"] {
+            let at = stored.get(&format!("layers.0.mlp.{bank}")).map(|p| p.dtype);
+            assert_eq!(at, Some(poem::Dtype::Nvfp4), "{form} names: `{bank}`");
+        }
+        reads_whole_without("inkling2.poem", &args, &release, &["vision"]);
+    }
 }

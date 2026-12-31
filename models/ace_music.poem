@@ -6,15 +6,14 @@
 # transformer over the song's latent frames, one a music token; `vae.decode`,
 # a convolutional decoder over time and frequency whose bins the host's
 # inverse STFT turns into 48 kHz stereo; and `schedule`. Its meta states the
-# prompts, the draws and the lengths of its release (`song`). The trunks'
-# projections state no dtype: the deployment's precisions hold them.
+# prompts, the draws and the lengths of its release (`song`).
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "amended", "published", "sized")
+load("./lib/sizes.poem", "amended", "dtype_named", "published", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "ACE_MUSIC_TOKENIZER", "QWEN35_TOKENIZER")
 load("./lib/vocoder.poem", "transpose_reach")
@@ -43,16 +42,16 @@ def held(c, l):
     if attention_at(c, l):
         return struct(kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)))
     return struct(
-        conv = state([c.conv_kernel, 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim], dtype.bf16),
-        delta = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+        conv = state([c.conv_kernel, 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim]),
+        delta = state([c.v_heads, c.k_dim, c.v_dim], dtype.f32),
     )
 
-def recur(g, c, x, arm, keeps):
+def recur(g, c, x, keeps):
     """The gated-delta recurrence `g` over `x`, and its queries."""
-    qkv = g.conv(g.in_qkv(x), arm.state(keeps.conv))
+    qkv = g.conv(g.in_qkv(x), keeps.conv)
     z = g.in_z(x)
     gates = gdn_gates(ops.gather.concat_cols([g.in_b(x), g.in_a(x)]), g.dt_bias, g.a_log)
-    core = ops.ssm.gated_delta(qkv, z, gates, arm.state(keeps.delta), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+    core = ops.ssm.gated_delta(qkv, gates, keeps.delta, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
     o = g.out_proj(rmsnorm_gated(core, z, g.norm, c.v_dim, c.norm_eps, "silu"))
     return o, ops.gather.split_cols(qkv, c.k_heads * c.k_dim)[0]
 
@@ -69,12 +68,12 @@ def causal(w, c, y, arm, keeps):
     x = w.mixer_norm(y)
     if w.attn != None:
         def over(q, k, v):
-            ops.attn.kv_append(k, v, arm.kv(keeps.kv), arm.write_page(keeps.kv), arm.write_offset(keeps.kv))
-            return attend(q, arm, keeps.kv, c.q_heads, c.kv_heads, c.head_dim, scale_of(c), mask = True)
+            k, v = keeps.kv.append(k, v)
+            return attend(q, k, v, c.head_dim, scale_of(c), mask = True)
 
         o = attend_with(w.attn, c, x, arm.positions(), over)[0]
     else:
-        o = recur(w.gdn, c, x, arm, keeps)[0]
+        o = recur(w.gdn, c, x, keeps)[0]
     y = residual_add(o, y)
     return residual_add(w.mlp(w.mlp_norm(y)), y)
 
@@ -97,27 +96,27 @@ def start_states(positions, width):
         x = (x + y * y + high * 577.0 + k) % m
         y = (y + x * x + k) % m
     radius = (((x + 0.5) / m).log() * -2.0).sqrt()
-    return (radius * ((y + 0.5) * (6.283185307179586 / m)).cos() * (1.0 / sqrt(width))).cast(dtype.bf16)
+    return (radius * ((y + 0.5) * (6.283185307179586 / m)).cos() * (1.0 / sqrt(width))).cast()
 
 def loop_boundary(c):
     """What stands before the loop at each visit: the state it was left,
     decayed, less its part along the first visit's write, and that write."""
     s = struct(
-        projection = linear(c.hidden, c.hidden, dtype.bf16),
-        log_a = weight([c.hidden], dtype.bf16),
-        dt_bias = weight([c.hidden], dtype.bf16),
+        projection = linear(c.hidden, c.hidden),
+        log_a = weight([c.hidden]),
+        dt_bias = weight([c.hidden]),
     )
 
     def forward(s, h, state, write):
         like = h.cast(dtype.f32)
         step = ((like * 0.0 + s.dt_bias.cast(dtype.f32)).exp() + 1.0).log()
         if write == None:
-            write = (s.projection(h).cast(dtype.f32) * step.cast(dtype.bf16).cast(dtype.f32)).cast(dtype.bf16)
-        decay = (step * (like * 0.0 + s.log_a.cast(dtype.f32)).exp() * -1.0).exp().cast(dtype.bf16).cast(dtype.f32)
-        kept = (state.cast(dtype.f32) * decay).cast(dtype.bf16).cast(dtype.f32)
+            write = (s.projection(h).cast(dtype.f32) * step.cast().cast(dtype.f32)).cast()
+        decay = (step * (like * 0.0 + s.log_a.cast(dtype.f32)).exp() * -1.0).exp().cast().cast(dtype.f32)
+        kept = (state.cast(dtype.f32) * decay).cast().cast(dtype.f32)
         w = write.cast(dtype.f32)
         along = (kept * w).sum_row() / ((w * w).sum_row() + c.ortho_eps)
-        kept = (kept - along * w).cast(dtype.bf16)
+        kept = (kept - along * w).cast()
         return residual_add(kept, write), write
 
     return module(s, forward)
@@ -128,7 +127,7 @@ def composer(c):
     first, last = c.loop
     visits = list(range(first)) + list(range(first, last)) * c.depth + list(range(last, c.layers))
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [layer(c, l) for l in range(c.layers)],
         boundary = loop_boundary(c),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
@@ -145,8 +144,7 @@ def composer(c):
             y = causal(s.layers[l], c, y, arm, keeps)
         # A lane's last row, a lane axis of its own: over the rows a fire
         # reads out, this table's width would bound the denoiser's frames.
-        rows = ops.gather.pack_rows(s.final_norm(y), arm.row_permutation())
-        x = ops.gather.segment_pool(rows, arm.lane_indptr(), "last").cast(dtype.bf16)
+        x = s.final_norm(y).pool("last").cast()
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return module(s, forward)
@@ -155,7 +153,7 @@ def composer(c):
 
 def encoder(c):
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
+        embed = embed(c.vocab, c.hidden),
         layers = [layer(c, l) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         states = [held(c, l) for l in range(c.layers)],
@@ -165,7 +163,7 @@ def encoder(c):
         y = s.embed(arm.tokens())
         for w, keeps in zip(s.layers, s.states):
             y = causal(w, c, y, arm, keeps)
-        output("hidden", ops.gather.rows(s.final_norm(y), arm.readout_rows()))
+        output("hidden", s.final_norm(y).read())
 
     return module(s, forward)
 
@@ -175,8 +173,8 @@ def refiner(c, heads, width):
     """A read of `c.refiner_rows` learned rows by a layer's queries."""
     rows = c.refiner_rows
     s = struct(
-        keys = weight([heads, rows, width], dtype.bf16),
-        values = weight([heads, rows, width], dtype.bf16),
+        keys = weight([heads, rows, width]),
+        values = weight([heads, rows, width]),
         scale = weight([1], dtype.f32),
     )
 
@@ -184,19 +182,20 @@ def refiner(c, heads, width):
         """`o`, and on the rows that read (`reads`, 1 or 0) what `q` reads."""
         by_key = ops.linear.einsum("mbk,bnk->mbn", ops.gather.reshape(q, [heads, width]), s.keys)
         score = ops.gather.reshape(by_key, [heads * rows]).cast(dtype.f32) * f32(1.0 / f32(sqrt(width)))
-        share = (score - score.max_head(rows)).exp()
-        share = (share / share.sum_head(rows)).cast(dtype.bf16)
+        share = (score - score.max_head(rows).spread(rows)).exp()
+        share = (share / share.sum_head(rows).spread(rows)).cast()
         read = ops.linear.einsum("mbn,bnk->mbk", ops.gather.reshape(share, [heads, rows]), s.values)
         read = ops.gather.reshape(read, [heads * width]).cast(dtype.f32)
-        return residual_add((read * (reads * 0.0 + s.scale) * reads).cast(dtype.bf16), o)
+        return residual_add((read * (reads * 0.0 + s.scale) * reads).cast(), o)
 
     return module(s, forward)
 
-def denoiser(c, text_width):
+def denoiser(c, text_width, song_rows):
     """The transformer over one lane of rows, each of a `kind`: the prompt's
     and the lyrics' (`context`, as their encoders read them out), the voice
     none was given for, the `timestep`, and the song's frames, each its
-    latent, its music token `code` and its index `frame`. A song of an odd
+    latent, its music token `code` and its index `frame`: `song_rows` in all at
+    the default length. A song of an odd
     number of frames is padded by one that repeats the last token and holds
     the latent of silence. Attention reads the whole lane; every other
     recurrence runs from its end. The last layers' frames also read the
@@ -210,40 +209,39 @@ def denoiser(c, text_width):
 
     dim, z = c.hidden, c.latent_dim
     s = struct(
-        silence = weight([c.silence_frames, z], dtype.bf16),
-        target_proj = linear(z, dim, dtype.bf16, bias = True),
-        source_proj = linear(z, dim, dtype.bf16, bias = True),
-        mask_embed = weight([2, dim], dtype.bf16),
-        time_embed = weight([c.time_marks, dim], dtype.bf16),
-        code_embed = weight([c.codes, c.code_dim], dtype.bf16),
-        code_proj = linear(c.code_dim, dim, dtype.bf16),
-        proj_in = linear(4 * dim, dim, dtype.bf16, bias = True),
-        prompt_proj = linear(text_width, dim, dtype.bf16, bias = True),
-        lyric_proj = linear(text_width, dim, dtype.bf16, bias = True),
-        no_voice = weight([1, dim], dtype.bf16),
-        t_fc1 = linear(c.t_freq, dim, dtype.bf16, bias = True),
-        t_fc2 = linear(dim, dim, dtype.bf16, bias = True),
+        silence = weight([c.silence_frames, z]),
+        target_proj = linear(z, dim, bias = True),
+        source_proj = linear(z, dim, bias = True),
+        mask_embed = weight([2, dim]),
+        time_embed = weight([c.time_marks, dim]),
+        code_embed = weight([c.codes, c.code_dim]),
+        code_proj = linear(c.code_dim, dim),
+        proj_in = linear(4 * dim, dim, bias = True),
+        prompt_proj = linear(text_width, dim, bias = True),
+        lyric_proj = linear(text_width, dim, bias = True),
+        no_voice = weight([1, dim]),
+        t_fc1 = linear(c.t_freq, dim, bias = True),
+        t_fc2 = linear(dim, dim, bias = True),
         layers = [layer(c, l) for l in range(c.layers)],
         refiners = [refined(l) for l in range(c.layers)],
         states = [None if attention_at(c, l) else held(c, l) for l in range(c.layers)],
         final_norm = rmsnorm(dim, eps = c.norm_eps, plus_one = True),
-        proj_out = linear(dim, dim, dtype.bf16, bias = True),
-        flow_head = linear(dim, z, dtype.bf16, bias = True),
+        proj_out = linear(dim, dim, bias = True),
+        flow_head = linear(dim, z, bias = True),
     )
 
     def forward(s, arm):
-        row = lambda name, width, d: arm.input(name, d, "row", width)
-        kind = row("kind", 1, dtype.i32).cast(dtype.f32)
+        row = lambda name, width, d = None: arm.input(name, "row", width, d)
+        kind = arm.input("kind", "row", 1, dtype.i32, default = song_rows).cast(dtype.f32)
         frame = row("frame", 1, dtype.i32)
         at = frame.cast(dtype.f32)
         is_pad = kind.eq(float(PAD))
-        lanes = arm.request_of_token()
         whole = lambda x: x.cast(dtype.f32)
 
         # A frame's row: its latent, the silence it is drawn over, whether
         # it is drawn, a mark every `c.mark_every` frames, and its token.
         source = ops.gather.embed((at % float(c.silence_frames)).cast(dtype.i32), s.silence, c.silence_frames)
-        x = is_pad.select(whole(source), whole(row("latents", z, dtype.bf16))).cast(dtype.bf16)
+        x = is_pad.select(whole(source), whole(row("latents", z))).cast()
         drawn = ops.gather.embed(is_pad.select(fill_like(at, 0.0), fill_like(at, 1.0)).cast(dtype.i32), s.mask_embed, 2)
         every = float(c.mark_every)
         mark = ((at / every).floor() + 1.0).min(float(c.time_marks - 1))
@@ -254,33 +252,27 @@ def denoiser(c, text_width):
         framed = residual_add(code, framed)
 
         # The timestep's row, embedded a lane.
-        t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = arm.input("timestep", "lane", 1, dtype.f32)
         half = c.t_freq // 2
         freqs = (iota_like(t, half) * (-9.210340371976184 / half)).exp()
         angle = freqs * t
-        timed = ops.gather.concat_cols([angle.cos(), angle.sin()]).cast(dtype.bf16)
-        timed = ops.gather.rows(s.t_fc2(ops.elemwise.silu(s.t_fc1(timed))), lanes)
+        timed = ops.gather.concat_cols([angle.cos(), angle.sin()]).cast()
+        timed = s.t_fc2(ops.elemwise.silu(s.t_fc1(timed))).expand_as(arm)
 
-        context = row("context", text_width, dtype.bf16)
+        context = row("context", text_width)
         no_voice = ops.gather.embed(ops.elemwise.scale(0.0, at).cast(dtype.i32), s.no_voice, 1)
         y = whole(framed)
         for of, e in [(PROMPT, s.prompt_proj(context)), (LYRIC, s.lyric_proj(context)), (VOICE, no_voice), (TIME, timed)]:
             y = kind.eq(float(of)).select(whole(e), y)
-        y = y.cast(dtype.bf16)
+        y = y.cast()
 
         # The lane's rows from its last to its first.
-        perm, csr = arm.row_permutation(), arm.group_indptr()
-        groups = arm.group_of_lane()
-        top = ops.gather.group_first(perm.cast(dtype.f32) + fill_like(perm, 0.0), csr, groups, lanes)
-        count = ops.gather.group_rows(csr, groups, lanes)
+        turned = arm.reversed()
         positions = arm.positions()
-        turned = (top + count - 1.0 - positions.cast(dtype.f32)).cast(dtype.i32)
         turn = lambda v: ops.gather.rows(v, turned)
 
         def over(q, k, v):
-            pack = lambda e: ops.gather.pack_rows(e, perm)
-            o = ops.attn.ragged(pack(q), pack(k), pack(v), csr, csr, c.head_dim, scale_of(c), group_block_diagonal())
-            return ops.gather.unpack_rows(o, perm)
+            return ops.attention(q, k, v, c.head_dim, scale_of(c))
 
         reads = kind.ge(float(FRAME)).select(fill_like(at, 1.0), fill_like(at, 0.0))
         for l, w in enumerate(s.layers):
@@ -288,11 +280,11 @@ def denoiser(c, text_width):
             if w.attn != None:
                 o, q = attend_with(w.attn, c, h, positions, over)
             elif reversed_at(l):
-                o, q = recur(w.gdn, c, turn(h), arm, s.states[l])
+                o, q = recur(w.gdn, c, turn(h), s.states[l])
                 o = turn(o)
                 q = turn(q) if s.refiners[l] != None else None
             else:
-                o, q = recur(w.gdn, c, h, arm, s.states[l])
+                o, q = recur(w.gdn, c, h, s.states[l])
             if s.refiners[l] != None:
                 o = s.refiners[l](q, o, reads)
             y = residual_add(o, y)
@@ -388,7 +380,7 @@ def decoder(c):
         frame: the left channel's real and imaginary part, then the
         right's. The bin past the last is zero."""
         grid = arm.grid()
-        z = arm.input("latents", dtype.f32, "voxel", c.latent_dim, rows = most(c.chunk))
+        z = arm.input("latents", "voxel", c.latent_dim, dtype.f32, rows = most(c.chunk))
         clip = struct(x = z, grid = grid)
         z = z.cast(c.dtype)
         h = s.conv1(s.act1(z), grid, k1)[0]
@@ -408,13 +400,18 @@ def decoder(c):
 
 def ace_music(c):
     """The model of dimensions `c`."""
-    trunk = lambda t: amended(c.trunk, kv = getattr(c, "kv", None), **t)
+    trunk = lambda t: amended(c.trunk, dtype = c.dtype, experts_dtype = c.experts_dtype, kv = getattr(c, "kv", None), **t)
     d = c.decoder
     s = struct(
         composer = composer(trunk(c.composer)),
         prompt_encoder = encoder(trunk(c.encoder)),
         lyric_encoder = encoder(trunk(c.encoder)),
-        dit = denoiser(trunk(c.denoiser), c.encoder["hidden"]),
+        # (a song of 4 minutes beside its words)
+        dit = denoiser(
+            trunk(c.denoiser),
+            c.encoder["hidden"],
+            240 * d.sample_rate // d.hop + SONG["conditions"]["text"]["tokens"] + SONG["conditions"]["lyrics"]["tokens"] + 3,
+        ),
         decoder = decoder(d),
         tokenizer = ACE_MUSIC_TOKENIZER,
         text_tokenizer = QWEN35_TOKENIZER,
@@ -431,14 +428,9 @@ def ace_music(c):
         s.dit(reading("denoise"))
         s.decoder(reading("vae.decode"))
 
-    def precisions(target):
-        held = compute(target) if target in [dtype.e4m3tile128, dtype.e4m3tile128a8] else target
-        return {"table": held, "ba": held}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             "latent": {
                 "channels": d.latent_dim,
@@ -447,25 +439,20 @@ def ace_music(c):
                 "first_frames": d.hop,
                 "guidance": "none",
             },
-            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            "text": {"reading": "text", "max_tokens": 512, "cut": "end", "pad": "none"},
             "audio": {
                 "sample_rate": d.sample_rate,
                 "channels": 2,
                 "istft": {"n_fft": d.n_fft, "hop": d.stft_hop},
                 # A finished song is leveled so (acemusic/audio_output.py).
                 "master": {"lufs": -16.0, "knee_db": -2.0, "ceiling_db": -0.01},
-                # The decoder reads this many frames at once, neighbours
-                # sharing `overlap` of them, each heard to its middle.
-                "chunk": {"frames": d.chunk, "overlap": d.overlap},
             },
             "schedule": {"kind": "flow", "shift": 1.0, "train_steps": 1},
             # 16 intervals, two evaluations each (`DEFAULT_SAMPLER`).
             "sampling": {"steps": 16, "guidance": 1.0, "solver": "midpoint"},
             "song": SONG,
-            # Every frame of a song reads every other beside its words: no
-            # fire cuts one of 4 minutes. A deployment whose fires are wider
-            # writes a longer one.
-            "fire_rows": 240 * d.sample_rate // d.hop + SONG["conditions"]["text"]["tokens"] + SONG["conditions"]["lyrics"]["tokens"] + 3,
+            # The longest song, behind its words and its plan.
+            "context": SONG["seconds"]["most"] * d.sample_rate // d.hop + SONG["conditions"]["text"]["tokens"] + SONG["conditions"]["lyrics"]["tokens"] + SONG["plan"]["tokens"] + 3,
         }),
     )
 
@@ -563,7 +550,6 @@ SIZES = {
             n_fft = 4096,
             stft_hop = 480,
             chunk = 128,
-            overlap = 32,
         ),
     ),
 }
@@ -572,20 +558,21 @@ SIZES = {
 # among the chat formats: a song's are `SONG`'s own.
 FORMATS = {"v1_flash": "plain"}
 
-def config(size = "v1_flash", kv_dtype = None, decoder_dtype = "bf16", **overrides):
+def config(size = "v1_flash", kv_dtype = None, decoder_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`depth = 3`)."""
     c = sized("ACE Music", SIZES, size, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
     if c.depth < 1 or c.depth > 3:
         fail("ACE Music visits its loop 1 to 3 times, not {}".format(c.depth))
-    if decoder_dtype not in ["bf16", "f16"]:
+    if decoder_dtype not in [None, "bf16", "f16"]:
         fail("ACE Music's decoder is bf16 or f16, not {}".format(decoder_dtype))
-    decoder = amended(c.decoder, dtype = getattr(dtype, decoder_dtype))
+    decoder = amended(c.decoder, dtype = dtype_named(decoder_dtype))
     return amended(c, composer = dict(c.composer, depth = c.depth), decoder = decoder)
 
-def model(size = "v1_flash", kv_dtype = None, decoder_dtype = "bf16", **overrides):
+def model(size = "v1_flash", kv_dtype = None, decoder_dtype = None, **overrides):
     """ACE Music of the size `size` names (`SIZES`), its composer's loop
     visited `depth` times, its sound decoder's convolutions at the dtype
-    `decoder_dtype` names: `"f16"`, as released, or `"bf16"`."""
+    `decoder_dtype` names: `"f16"`, as released, or `"bf16"`; where None, at
+    the one the program computes in."""
     return ace_music(config(size = size, kv_dtype = kv_dtype, decoder_dtype = decoder_dtype, **overrides))

@@ -5,7 +5,8 @@
 //! device's rates (its profile's `[rates]`) and the model's counts
 //! ([`engine::load::Counts`]). A device whose profile states no rates has
 //! nothing to weigh the rungs by: the load is refused, naming it, or, where it
-//! skips measuring, takes the narrowest decode rung ([`narrowest`]).
+//! skips measuring, takes the widest that leaves one working set beside all
+//! its fire lays ([`widest_of`]).
 
 use engine::load::{Counts, Kept, RungFacts, TopRung};
 use poem_ir::Trace;
@@ -91,12 +92,34 @@ pub struct Weighed {
     pub fire_top: u32,
 }
 
-/// The narrowest feasible rung of `rungs` a decode fire of `lanes` takes (a
-/// row a lane), else the widest feasible: the fire top of a load that skips
+/// `candidates`, each beside what a fire of its rung lays past its plan's
+/// span as well (`past_span`, by its tokens). No rate holds back the top of
+/// a load that weighs none, so a rung of its must be feasible with all its
+/// fire takes, not its plan alone.
+pub fn beside_all(
+    candidates: &[Candidate],
+    past_span: impl Fn(u32) -> Result<u64>,
+) -> Result<Vec<Candidate>> {
+    (candidates.iter())
+        .map(|candidate| {
+            Ok(Candidate {
+                beside: (candidate.beside).saturating_add(past_span(candidate.tokens)?),
+                ..*candidate
+            })
+        })
+        .collect()
+}
+
+/// The widest feasible rung of `rungs`: the fire top of a load that skips
 /// measuring on a card whose profile states no rates to weigh them by.
-/// Refused, with the widest rung's reason, where none is feasible.
-pub fn narrowest(rungs: &[RungFacts], lanes: u32) -> Result<u32> {
-    poem_exec::top::narrowest(rungs, lanes).map_err(Fault::Card)
+/// Refused, with each rung's reason, where none is feasible.
+pub fn widest_of(rungs: &[RungFacts]) -> Result<u32> {
+    widest(rungs).ok_or_else(|| {
+        let refused = (rungs.iter())
+            .filter_map(|rung| Some((rung.tokens, rung.span_bytes, rung.infeasible?)))
+            .collect();
+        Fault::Card(engine::load::NoRung { refused }.to_string())
+    })
 }
 
 /// The fire top a device's profile states (`engine.fire_rows`, from a
@@ -247,5 +270,30 @@ mod stated_tests {
         let none = [rung(4096, Some("no room"))];
         let why = stated(&none, 4096).unwrap_err().to_string();
         assert!(why.contains("engine.fire_rows"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no rate to weigh the rungs, the top is the widest that leaves
+    /// one working set beside all its fire lays: the recurrences' extended
+    /// run, which grows with the rung and lies past its plan's span, too.
+    #[test]
+    fn an_unweighed_top_leaves_one_working_set_beside_its_extended_run() {
+        let candidates = [(1024, 100), (4096, 400), (8192, 800)].map(|(tokens, span)| Candidate {
+            tokens,
+            plan: Ok((span, 1)),
+            beside: 300,
+        });
+        let top = |a_row: u64| {
+            let laid = beside_all(&candidates, |tokens| Ok(u64::from(tokens) / 1024 * a_row))?;
+            widest_of(&rung_facts(&laid, 8, 8, 1200, |rows| rows))
+        };
+        assert_eq!(top(0).unwrap(), 8192);
+        assert_eq!(top(100).unwrap(), 4096);
+        assert_eq!(top(500).unwrap(), 1024);
+        assert!(top(900).is_err(), "no rung leaves a working set");
     }
 }

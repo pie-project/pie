@@ -1,0 +1,54 @@
+# A clip in a chat, as a vision tower whose patches are two frames deep reads
+# it: a patch row holds both frames' pixels (`media.image(..., frames = 2)`),
+# a still's its one frame twice. What its release makes of a clip is a
+# program's `meta.video` (or, of one that takes none, why, in words):
+#
+#   sampled   which frames are read: `{"spread": {"fps", "least", "most"}}`
+#             (evenly, first to last), `{"grouped": {"fps", "most"}}` (as
+#             many whole groups, evenly), `{"paced": {"fps", "most"}}` (the
+#             first at or past each tick) or `{"even": {"frames"}}` or
+#             `{"even": {"fps"}}` (the first of as many equal parts, `least` to
+#             `most`)
+#   together  the frames a patch row holds
+#   run       the stills of as many that a tower reads together, each at its
+#             time, the text between them left where it stands; one, unstated
+#   frame     the size each is read at, a still's rule (`pictures.poem` says
+#             them) or `{"rows": {"factor", "max_pixels", "max_frame_pixels"}}`
+#             (the largest whole blocks within the frame, a row of them closed
+#             by one more token); `whole`, where the figures bound the clip's
+#             frames taken together
+#   filter    what it is resampled by
+#   open, close, between    tokens about the clip, and between its groups
+#   stamp     each group's time, its `text` with the seconds (`{s}`, to a
+#             tenth, `{s2}`, to a hundredth), `{mm}:{ss}` or `{hms}` in it, `middle` where it is the
+#             mean of the group's first and last, `after` where it follows
+#   span      the tokens about a group's rows, and the rows' own
+
+def paired(x, patch, mean, std, by_frame = False):
+    """The patch rows `x`, each two frames' `patch`-square pixels, normalized
+    as `ops.gather.pixels` does one's, their columns a channel's two frames,
+    channel by channel, or, `by_frame`, a frame's three channels, frame by
+    frame."""
+    one = 3 * patch * patch
+    frames = [ops.gather.pixels(f, mean, std, "chw", 1) for f in ops.gather.split_cols(x, [one, one])]
+    if by_frame:
+        return ops.gather.concat_cols(frames)
+    first, second = [ops.gather.split_cols(f, [patch * patch] * 3) for f in frames]
+    return ops.gather.concat_cols([first[0], second[0], first[1], second[1], first[2], second[2]])
+
+# Qwen3-VL's, 3.5's, 3.6's and 3.8's: two frames a second, each two a
+# still of their own behind their time, the clip's frames within so many
+# pixels together (their `Qwen3VLVideoProcessor`).
+QWEN3_VIDEO = {
+    "sampled": {"spread": {"fps": 2.0, "least": 4, "most": 768}},
+    "together": 2,
+    "frame": {"smart": {"factor": 32, "min_pixels": 4096, "max_pixels": 25165824, "raised": "cut"}},
+    "whole": True,
+    "filter": "bicubic",
+    "stamp": {"text": "<{s} seconds>", "middle": True},
+    "span": ["<|vision_start|>", "<|video_pad|>", "<|vision_end|>"],
+}
+
+# Qwen4's, as its own processor writes it: the same between the markers its
+# template puts about any picture.
+QWEN4_VIDEO = QWEN3_VIDEO | {"open": "<|vision_start|>", "close": "<|vision_end|>"}

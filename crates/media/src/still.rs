@@ -43,6 +43,39 @@ pub fn over(rgb: &[u8], alpha: &[u8], fill: [u8; 3]) -> Vec<u8> {
         .collect()
 }
 
+/// A ground of `side`-pixel squares of two greys by turns, the first at the
+/// top left, and whether a colour laid over it is rounded to the nearest
+/// byte or, as a cast of the 32-bit blend does, down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkers {
+    pub greys: [u8; 2],
+    pub side: u32,
+    pub nearest: bool,
+}
+
+/// `rgb`, `width` pixels wide, set over `ground` by its `alpha`, a byte a
+/// pixel.
+#[must_use]
+pub fn over_checkers(rgb: &[u8], alpha: &[u8], width: u32, ground: Checkers) -> Vec<u8> {
+    let (width, side) = (width.max(1) as usize, ground.side.max(1) as usize);
+    let pixels = rgb.as_chunks::<3>().0.iter().zip(alpha).enumerate();
+    pixels
+        .flat_map(|(at, (pixel, &a))| {
+            let square = at / width / side + at % width / side;
+            let under = ground.greys[square % 2];
+            pixel.map(|x| {
+                if ground.nearest {
+                    let (x, a) = (u32::from(x), u32::from(a));
+                    ((x * a + u32::from(under) * (255 - a) + 127) / 255) as u8
+                } else {
+                    let a = f32::from(a) / 255.0;
+                    (a * f32::from(x) + (1.0 - a) * f32::from(under)) as u8
+                }
+            })
+        })
+        .collect()
+}
+
 /// [`resize`] of a picture with an `alpha`, a byte a pixel, as Pillow
 /// resizes RGBA: the colours weighed by the alpha they show through, both
 /// resampled, and the colours read back out of it.
@@ -549,11 +582,41 @@ mod tests {
         assert_eq!(sized[9..], [117, 160, 137, 93, 95, 134, 108, 95, 137]);
         let white = over(&rgb, &alpha, [255; 3]);
         assert_eq!(white[..9], [255, 255, 255, 227, 235, 243, 246, 155, 170]);
+        checkered(&rgb, &alpha);
         let bytes = png(&rgb, Some(&alpha), 6, 4).expect("a png");
         assert_eq!(super::alpha(&bytes), Ok(Some(alpha)));
         assert_eq!(decode(&bytes).map(|(back, ..)| back), Ok(rgb.clone()));
         let opaque = png(&rgb, Some(&[255; 24]), 6, 4).expect("a png");
         assert_eq!(super::alpha(&opaque), Ok(None));
+    }
+
+    /// Kimi-K3's `fill_transparent_bg_with` and Inkling 2's `convert_to_rgb`
+    /// of that picture, on squares of two pixels.
+    fn checkered(rgb: &[u8], alpha: &[u8]) {
+        let over = |greys, nearest| {
+            let side = 2;
+            let ground = Checkers {
+                greys,
+                side,
+                nearest,
+            };
+            over_checkers(rgb, alpha, 6, ground)
+        };
+        let down = [
+            255, 255, 255, 227, 235, 242, 202, 110, 126, 122, 145, 168, 208, 239, 57, 247, 249,
+            250, 233, 242, 251, 149, 165, 182, 147, 172, 196, 233, 43, 76, 243, 246, 249, 241, 252,
+            191, 123, 141, 159, 175, 201, 227, 51, 84, 117, 242, 246, 250, 202, 133, 145, 141, 160,
+            180, 206, 233, 74, 78, 113, 148, 244, 250, 219, 179, 192, 205, 162, 183, 203, 45, 73,
+            102,
+        ];
+        assert_eq!(over([255, 180], false), down);
+        let nearest = [
+            204, 204, 204, 187, 195, 202, 186, 95, 111, 112, 136, 159, 200, 231, 49, 199, 200, 201,
+            195, 204, 213, 121, 138, 154, 139, 163, 187, 230, 40, 72, 196, 199, 202, 205, 215, 154,
+            109, 127, 145, 168, 193, 219, 46, 80, 113, 197, 201, 205, 184, 115, 127, 128, 148, 167,
+            200, 227, 67, 77, 112, 146, 201, 206, 175, 146, 159, 172, 151, 171, 192, 39, 67, 96,
+        ];
+        assert_eq!(over([204, 153], true), nearest);
     }
 
     fn a_png_decodes_back_to_the_pixels_it_encoded() {

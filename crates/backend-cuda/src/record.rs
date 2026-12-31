@@ -49,6 +49,8 @@ pub struct BodyMap {
     cold_refused: HashSet<BodyKey>,
     bodies_refused: HashSet<BodyKey>,
     sealed: bool,
+    /// Never sealed ([`crate::Knobs::records_served`]).
+    open: bool,
 }
 
 #[derive(Default)]
@@ -201,6 +203,79 @@ impl core::fmt::Display for Uncut {
                  mask about whether a graph can hold it"
             ),
         }
+    }
+}
+
+/// How this thread's last fire was laid: what a test holds its fires to.
+#[cfg(feature = "test-pins")]
+pub mod laid {
+    use std::cell::RefCell;
+
+    use poem_compiler::CompiledModel;
+    use poem_ir::{Operands, PerAxis, Trace};
+
+    use super::Admit;
+    use crate::window::Windows;
+
+    /// An op launched over some of the fire's classes alone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Launched {
+        pub op: &'static str,
+        /// Its rows lie past the fire's first, another class's before them.
+        pub late: bool,
+        /// A kept body holds it, and the kernel finds its rows; else it is
+        /// walked over pointers cut at them.
+        pub kept: bool,
+    }
+
+    #[derive(Default)]
+    struct Last {
+        bodied: bool,
+        own: Vec<Launched>,
+    }
+
+    thread_local! {
+        static LAST: RefCell<Last> = RefCell::default();
+    }
+
+    /// `None`: walked over its own rows. Else as a kept body is laid, and
+    /// whether it holds some region's rows from past the fire's first.
+    #[must_use]
+    pub fn last() -> Option<bool> {
+        LAST.with_borrow(|last| (last.bodied).then(|| last.own.iter().any(|at| at.late && at.kept)))
+    }
+
+    /// The ops of the regions that held some of its rows, not all.
+    #[must_use]
+    pub fn own() -> Vec<Launched> {
+        LAST.with_borrow(|last| last.own.clone())
+    }
+
+    pub(crate) fn note(
+        bodied: bool,
+        admits: &[Admit],
+        windows: &Windows,
+        totals: PerAxis<u32>,
+        trace: &Trace,
+        compiled: &CompiledModel,
+    ) {
+        let mut own = Vec::new();
+        for (at, region) in (0u32..).zip(compiled.template()) {
+            let kept = bodied && admits.get(at as usize) == Some(&Admit::Captured);
+            for run in 0..windows.runs(at) {
+                let span = windows.at(at, run).span();
+                let late = span.row_offset > 0 || span.lane_offset > 0;
+                if span.rows == 0 || !late && span.rows >= totals[windows.axis_of(at)] {
+                    continue;
+                }
+                own.extend(region.nodes.clone().map(|node| Launched {
+                    op: trace.nodes[node as usize].op.name(),
+                    late,
+                    kept,
+                }));
+            }
+        }
+        LAST.set(Last { bodied, own });
     }
 }
 
@@ -453,6 +528,63 @@ pub const MAX_BODIES: usize = 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tiers {
     pub plain: poem_ir::ClassSet,
+    /// The widest bucket a class past the plain tiers has a body of its own
+    /// at, alone in its fire.
+    pub alone: u32,
+    /// The widest bucket any body is recorded at: a fire past it is eager by
+    /// statement.
+    pub widest: u32,
+}
+
+impl Tiers {
+    /// [`Tiers::alone`] of a speech model. What an eager fire loses is its
+    /// launches' time on the host: much of a pass of a few rows, thousands to a
+    /// sentence, and nothing one of a thousand rows shows.
+    pub const ALONE: u32 = 512;
+    /// [`Tiers::widest`] of what draws by a step no body holds: the rows a few
+    /// lanes decode by, or a short prompt.
+    pub const DRAWN: u32 = 64;
+
+    /// The tiers of `trace`, `plain` its plain classes and `grouped` those one
+    /// attention group joins (`exports::grouped_classes`).
+    ///
+    /// No class has a body alone where the program draws at a size it states or
+    /// no lane holds state between its fires: its passes are few and a
+    /// picture's rows wide, and such bodies made its load five times as long for
+    /// no faster a step. Where its step joins classes and so is eager by
+    /// statement, the wide bodies would serve its prompt's one pass and its
+    /// decoder's: none is recorded past [`Tiers::DRAWN`].
+    #[must_use]
+    pub fn of(
+        trace: &poem_ir::Trace,
+        plain: poem_ir::ClassSet,
+        grouped: &poem_ir::ClassSet,
+    ) -> Tiers {
+        let facts = &trace.facts;
+        let draws = facts.default_fire.is_some();
+        Tiers {
+            plain,
+            alone: if draws || facts.prompt_state || trace.caches.is_empty() {
+                0
+            } else {
+                Self::ALONE
+            },
+            widest: if draws && !grouped.is_empty() {
+                Self::DRAWN
+            } else {
+                u32::MAX
+            },
+        }
+    }
+
+    /// Whether a body at `bucket` of the classes `present` is keyed by them:
+    /// where the plain tiers hold them all, or one is alone up to
+    /// [`Tiers::alone`]. Any other is keyed by its bucket alone.
+    #[must_use]
+    pub fn name(&self, bucket: u32, present: &[usize]) -> bool {
+        present.len() == 1 && bucket <= self.alone
+            || present.iter().all(|&class| self.plain.contains(class))
+    }
 }
 
 /// How a fire's lanes treat their recurrent rows, which picks the kernels a
@@ -613,6 +745,8 @@ impl AxisKey {
 pub struct Ladder(Box<[(u32, u32)]>);
 
 impl Ladder {
+    /// The classes a body is keyed by: a fire's own, where [`Tiers::name`]
+    /// names them, else none.
     #[must_use]
     pub fn of(
         classes: &WindowTable,
@@ -621,21 +755,20 @@ impl Ladder {
         lane_ceiling: u32,
         tiers: &Tiers,
     ) -> Ladder {
-        let plain = classes
+        let mut listed: Vec<usize> = classes
             .present_in_order()
-            .all(|class| tiers.plain.contains(class as usize));
-        let listed: Vec<u32> = if plain {
-            classes.present_in_order().collect()
-        } else {
-            Vec::new()
-        };
+            .map(|class| class as usize)
+            .collect();
+        if !tiers.name(bucket, &listed) {
+            listed.clear();
+        }
         Ladder(
             listed
                 .into_iter()
                 .map(|class| {
                     (
-                        class,
-                        Ladder::rung(class as usize, bucket, decoding, lane_ceiling),
+                        class as u32,
+                        Ladder::rung(class, bucket, decoding, lane_ceiling),
                     )
                 })
                 .collect(),
@@ -801,14 +934,43 @@ struct Body {
     /// (`Run::lay_gate`): recorded in its graph, or laid ahead of it where
     /// it walks. None where the body gates no fold.
     gate_step: Option<usize>,
-    grids: Box<[(u32, u32)]>,
+    grids: Box<[Grid]>,
     shape: u64,
     launched_at: u64,
     pinned: bool,
     bytes: Option<usize>,
 }
 
-fn launch_grids(at: &Fire<'_>, run: &Run<'_>) -> Box<[(u32, u32)]> {
+/// What a body's launches over one run of a region were recorded for, and
+/// what a fire asks of them. A body may be replayed under another mix of
+/// classes than it was recorded over, where they still answer for it
+/// ([`Grid::holds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Grid {
+    region: u32,
+    rows: u32,
+    lanes: u32,
+    /// The run is the fire's every row: laid from the fire's first, to its
+    /// bucket.
+    whole: bool,
+}
+
+impl Grid {
+    /// Whether launches recorded for these rows launch `want`'s: no more
+    /// rows or lanes (they stop at the fire's own), laid over the fire alike.
+    /// Not asked: whether the rows were a decode's, one a lane. An op that
+    /// picks its kernels by that runs in regions of one kind of class alone
+    /// (`poem_compiler::regime`), or by its plan, which the schedule's shape
+    /// tells; the rest launch the same over either.
+    fn holds(&self, want: &Grid) -> bool {
+        self.region == want.region
+            && want.rows <= self.rows
+            && want.lanes <= self.lanes
+            && (want.rows == 0 || want.whole == self.whole)
+    }
+}
+
+fn launch_grids(at: &Fire<'_>, run: &Run<'_>) -> Box<[Grid]> {
     let mut grids = Vec::new();
     for region in 0..at.compiled.template().len() as u32 {
         if at.island(region) {
@@ -821,32 +983,36 @@ fn launch_grids(at: &Fire<'_>, run: &Run<'_>) -> Box<[(u32, u32)]> {
     grids.into_boxed_slice()
 }
 
-fn launch_grid(at: &Fire<'_>, run: &Run<'_>, region: u32, at_run: u32) -> (u32, u32) {
+fn launch_grid(at: &Fire<'_>, run: &Run<'_>, region: u32, at_run: u32) -> Grid {
     let windows = run.windows();
-    let span = windows.at(region, at_run).span();
+    let window = windows.at(region, at_run);
+    let span = window.span();
     let axis = windows.axis_of(region);
+    let grid = |rows, lanes| Grid {
+        region,
+        rows,
+        lanes,
+        whole: window.is_whole(at.ceilings.pads[axis].rows),
+    };
     let carved = at.ceilings.carve.and_then(|carve| carve.on(axis)).is_some();
     if !carved || at.ceilings.pads[axis].bucket == 0 {
-        return (span.rows, span.lanes);
+        return grid(span.rows, span.lanes);
     }
     let standing = run.standing_as(region, at_run, true);
     let rows = standing.rows(span).unwrap_or(span.rows);
     let lanes = standing.lanes(windows, span).unwrap_or(span.lanes);
-    (rows.max(span.rows), lanes.max(span.lanes))
+    grid(rows.max(span.rows), lanes.max(span.lanes))
 }
 
-fn grew_past(held: &[(u32, u32)], at: &Fire<'_>, run: &Run<'_>) -> bool {
+fn grew_past(held: &[Grid], at: &Fire<'_>, run: &Run<'_>) -> bool {
     let mut seen = 0usize;
     for region in 0..at.compiled.template().len() as u32 {
         if at.island(region) {
             continue;
         }
         for at_run in 0..run.windows().runs(region) {
-            let Some(&(rows, lanes)) = held.get(seen) else {
-                return true;
-            };
-            let (want_rows, want_lanes) = launch_grid(at, run, region, at_run);
-            if want_rows > rows || want_lanes > lanes {
+            let want = launch_grid(at, run, region, at_run);
+            if !held.get(seen).is_some_and(|held| held.holds(&want)) {
                 return true;
             }
             seen += 1;
@@ -884,6 +1050,16 @@ pub struct LastCapture {
     pub nodes: usize,
     pub edges: usize,
     pub islands: usize,
+}
+
+/// What a body holds of the card a launch it records, by an A40's: over 101
+/// bodies of Qwen3 0.6B 17 KB, over 87 of VoxCPM2 13 KB, the kind that takes
+/// the most 23 KB (each held in steps of 2 MiB).
+const LAUNCH_BYTES: u64 = 24 << 10;
+
+/// What bodies of `launches` launches in all weigh, before any is captured.
+pub(crate) const fn weighed_at(launches: u64) -> u64 {
+    launches.saturating_mul(LAUNCH_BYTES)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -999,7 +1175,16 @@ impl Bodies {
     }
 
     pub fn seal_bodies(&mut self) {
-        self.map.seal();
+        if !self.map.open {
+            self.map.seal();
+        }
+    }
+
+    /// Goes on recording past arming, a key no body is held for at its first
+    /// fire ([`crate::Knobs::records_served`]).
+    #[cfg(feature = "test-pins")]
+    pub fn keep_open(&mut self) {
+        self.map.open = true;
     }
 
     /// States the composition `key` names eager by name: the allowance left
@@ -1246,7 +1431,7 @@ impl Bodies {
             walk_capture(at, run, place, Streams::Warm)?;
         }
 
-        if self.sealed_decline() {
+        if self.sealed_decline(&key, at.arming) {
             // Stated at arming: eager by statement.
             if self.recorder.stated.contains(&key) {
                 self.recorder.bstats.stated_eager += 1;
@@ -1276,7 +1461,7 @@ impl Bodies {
         self.recorder.bstats.misses += 1;
 
         let warmed = self.map.warm(&key);
-        if warmed < WARM_FIRES && !cold {
+        if warmed < WARM_FIRES && !cold && !self.map.open {
             return Ok(());
         }
         if !run.capturable() {
@@ -1401,12 +1586,12 @@ impl Bodies {
                 steps.push(Step::Island(cut));
                 continue;
             }
-            // What the instantiation holds on the device is what the card's
-            // bytes in use grew by, landed, less what its other processes put
-            // down meanwhile (a peer rank capturing its own bodies at the same
-            // moment): weighed as it is made, whatever the graph (one with
-            // conditional nodes holds one instantiation at a time, so no
-            // copies of it can be weighed apart).
+            // What the instantiation holds on the device is what this
+            // process's bytes there grew by, landed, whatever its other
+            // processes put down meanwhile (a peer rank capturing its own
+            // bodies at the same moment): weighed as it is made, whatever the
+            // graph (one with conditional nodes holds one instantiation at a
+            // time, so no copies of it can be weighed apart).
             let before = crate::device::own::used_now();
             let graph_edges = graph.edges().unwrap_or(0);
             let exec = graph.instantiate(at.stream)?;
@@ -1452,7 +1637,7 @@ impl Bodies {
                 let template = &at.compiled.template()[region as usize];
                 for at_run in 0..windows.runs(region) {
                     let span = windows.at(region, at_run).span();
-                    let (rows, lanes) = grids.get(seen).copied().unwrap_or((0, 0));
+                    let (rows, lanes) = grids.get(seen).map_or((0, 0), |g| (g.rows, g.lanes));
                     seen += 1;
                     eprintln!(
                         "[grid-trace] {key} r{region} run{at_run} nodes={:?} phase={:?} stream={} \
@@ -1484,8 +1669,11 @@ impl Bodies {
         Ok(())
     }
 
-    fn sealed_decline(&mut self) -> bool {
-        self.map.sealed()
+    /// Whether a fire no body replayed is recorded none: past the seal, or
+    /// where a map kept open holds a body for its key already, which an
+    /// arming fire or an earlier one recorded and others of the key fit.
+    fn sealed_decline(&self, key: &BodyKey, arming: bool) -> bool {
+        self.map.sealed() || self.map.open && !arming && self.map.holds(key)
     }
 
     fn insert_body(&mut self, key: BodyKey, body: Body) -> bool {
@@ -1933,6 +2121,8 @@ mod tests {
     fn plain_tiers() -> Tiers {
         Tiers {
             plain: poem_ir::ClassSet::of(0..8usize),
+            alone: 0,
+            widest: u32::MAX,
         }
     }
 
@@ -2024,6 +2214,38 @@ mod tests {
             media: false,
         };
         assert_eq!(armed, fired, "the armed key must be the fired key");
+    }
+
+    /// A speech model's switched classes, VoxCPM2's though it publishes a latent
+    /// space, have bodies alone and at every bucket. What draws a picture or a
+    /// clip has none alone, one whose denoiser keeps rows too, and only narrow
+    /// ones where its step joins its caption's lanes to its picture's.
+    #[test]
+    fn what_draws_a_picture_keeps_few_bodies() {
+        for (name, alone, widest) in [
+            ("voxcpm2", Tiers::ALONE, u32::MAX),
+            ("moss_tts_local(size=realtime)", Tiers::ALONE, u32::MAX),
+            ("qwen3(size=0p6b)", Tiers::ALONE, u32::MAX),
+            ("qwen_image(size=2p1)", 0, Tiers::DRAWN),
+            ("qwen_image(edit=true,size=2p1)", 0, Tiers::DRAWN),
+            ("z_image(size=turbo)", 0, Tiers::DRAWN),
+        ] {
+            let trace = poem_compiler::catalog::deployment(&format!("{name}-bf16-kv-bf16"))
+                .unwrap_or_else(|| panic!("{name}"))
+                .trace(poem_ir::Platform::Cuda);
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+            let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, LANES);
+            let budgets = match ladder {
+                Some(ladder) => budgets.with_voxels(ladder),
+                None => budgets,
+            };
+            let profile = poem_compiler::DeviceProfile::default();
+            let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                .unwrap_or_else(|why| panic!("{name}: {why}"));
+            let grouped = crate::exports::grouped_classes(&trace, &compiled);
+            let tiers = Tiers::of(&trace, poem_ir::ClassSet::default(), &grouped);
+            assert_eq!((tiers.alone, tiers.widest), (alone, widest), "{name}");
+        }
     }
 
     /// A fire holding voxel rows runs in order on the main stream, however

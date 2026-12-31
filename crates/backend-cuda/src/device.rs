@@ -8,6 +8,7 @@ pub mod guard;
 pub mod health;
 #[cfg(feature = "device")]
 pub mod held;
+pub mod silence;
 /// Without a device runtime nothing is kept: no shape pools.
 #[cfg(not(feature = "device"))]
 pub mod held {

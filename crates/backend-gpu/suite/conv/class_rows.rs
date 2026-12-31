@@ -4,12 +4,12 @@
 //! program states, and each serves the largest clip it states.
 
 use crate::backend::{self, Clips, Lane, Seated, Shell};
-use poem::ops::{conv, elemwise, gather};
+use poem::ops::{attn, conv, elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, InputAxis, Request, StateRows, Trace, fact, trace_hybrid};
 use poem_compiler::VoxelLadder;
 use poem_ir::RowCount;
 
-use super::own_rows::{device, load};
+use super::own_rows::{device, load, load_checked};
 
 /// The latents the wide class is made for: no whole share of the pixels, so
 /// its rows are carved at a fraction.
@@ -22,7 +22,12 @@ const DECODED: [u32; 3] = [1, 25, 40];
 const SIDE: u32 = 4;
 const PIXELS: usize = 3 * (SIDE * SIDE) as usize;
 
-struct WideAndGrown;
+/// The two, and where it has one a text that keeps its keys and values.
+struct WideAndGrown {
+    text: bool,
+}
+
+const HEAD: u32 = 64;
 
 fn made_for(rows: u32) -> Option<RowCount> {
     Some(RowCount::Sized {
@@ -33,13 +38,29 @@ fn made_for(rows: u32) -> Option<RowCount> {
 
 impl ForwardHybrid for WideAndGrown {
     fn states(&self) -> StateRows {
-        StateRows::new()
+        let mut rows = StateRows::new();
+        if self.text {
+            rows.kv("kv", Dtype::Bf16, [u64::from(HEAD); 2], HEAD);
+        }
+        rows
     }
 
     fn forward(&self, inputs: Input) {
         inputs
             .recorder()
             .declare_switch("reading", &["denoise", "decode", "text"]);
+        if self.text {
+            let arm = inputs.on(fact::switch_is("reading", "text"));
+            let x = arm.input("text", Dtype::Bf16, InputAxis::Row, HEAD, None);
+            let (page, offset) = (arm.write_page("kv"), arm.write_offset("kv"));
+            attn::kv_append(&x, Some(&x), arm.kv("kv"), &page, &offset);
+            let y = attn::attend(
+                &x, &arm, "kv", 1, 1, HEAD, 0.125, None, None, None, false, None, None, false,
+                false,
+            );
+            let y = gather::gather_rows(&y, &arm.readout_rows());
+            poem::output("logits", &y, None);
+        }
         let arm = inputs.on(fact::switch_is("reading", "denoise"));
         let rows = made_for(LATENTS);
         let x = arm.input(
@@ -138,7 +159,11 @@ fn each_class_serves_the_largest_clip_it_states_past_one_binding() {
     let Some(device) = device() else {
         return;
     };
-    let trace = trace_hybrid("wide-and-grown", &WideAndGrown, backend::PLATFORM);
+    let trace = trace_hybrid(
+        "wide-and-grown",
+        &WideAndGrown { text: false },
+        backend::PLATFORM,
+    );
     // (0 rows: left to the load, which fits them to memory)
     let mut ladder = VoxelLadder::new(1, 2);
     (ladder.max_voxels, ladder.max_clips) = (0, 2);
@@ -173,4 +198,33 @@ fn each_class_serves_the_largest_clip_it_states_past_one_binding() {
     );
     drop(shell);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rung past the asked top is judged with each class at its own rows, as
+/// the asked ladder is: a program none of whose rungs lies at one ceiling
+/// lays the rung its pass states, beside a text whose seats hold fewer rows.
+#[test]
+fn a_rung_past_the_asked_top_is_laid_with_each_class_at_its_own_rows() {
+    let Some(device) = device() else {
+        return;
+    };
+    // (past the four seats of 64 rows together)
+    let rung = 1024;
+    let mut trace = trace_hybrid(
+        "wide-and-grown-pass",
+        &WideAndGrown { text: true },
+        backend::PLATFORM,
+    );
+    trace.facts.fire_rows = Some(rung);
+    // (0 rows: left to the load, which fits them to memory)
+    let mut ladder = VoxelLadder::new(1, 2);
+    (ladder.max_voxels, ladder.max_clips) = (0, 2);
+    let (shell, dir) = load_checked(&trace, ladder, &device, 4, None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut shell = shell.expect("each class at its own rows lies in one binding");
+    shell.walk_binds().expect("every fire shape binds");
+    assert!(shell.taken_back.is_empty(), "{:?}", shell.taken_back);
+    assert_eq!(shell.budget().max_tokens, rung);
+    let decoded = DECODED.iter().product::<u32>();
+    assert_eq!(shell.voxel_limits().1, decoded * SIDE * SIDE);
 }

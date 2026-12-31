@@ -5,6 +5,7 @@
 //! forms that do not vary apart ([`Format`], a route's `args`).
 
 use crate::args::Args;
+use crate::request::Still;
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::pieces::{Pieces, Span};
@@ -58,16 +59,15 @@ pub struct Variant {
 }
 
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
-pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
+pub type See<'a> = dyn FnMut(&Still) -> Result<Span, String> + 'a;
 
-/// What a model's `format` names: the release's template, and whether it
-/// takes pictures.
-const FORMATS: &[(&str, (Format, bool))] = &[
-    ("glm45", (Format::Glm45, false)),
-    ("glm47", (Format::Glm47, false)),
-    ("glm51", (Format::Glm51, false)),
-    ("glm53", (Format::Glm53, false)),
-    ("glm53_flash", (Format::Glm53, true)),
+/// What a model's `format` names.
+const FORMATS: &[(&str, Format)] = &[
+    ("glm45", Format::Glm45),
+    ("glm47", Format::Glm47),
+    ("glm51", Format::Glm51),
+    ("glm53", Format::Glm53),
+    ("glm53_flash", Format::Glm53),
 ];
 
 impl Variant {
@@ -76,28 +76,9 @@ impl Variant {
     /// is refused by name.
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("GLM", model, args)?;
-        let (format, released) = args.format(FORMATS)?;
-        let sees = args.model_flag("vision")?.unwrap_or(released);
-        if sees && !released {
-            return Err(
-                "the model's meta states `vision`, and its format's release takes no pictures"
-                    .into(),
-            );
-        }
-        let mut vision = sees;
-        args.flag("vision", &mut vision)?;
+        let (format, vision) = (args.format(FORMATS)?, args.vision()?);
         args.finish()?;
-        if vision && !sees {
-            return Err(
-                "`args.vision` may only turn off pictures the model takes, and this model \
-                 takes none"
-                    .into(),
-            );
-        }
-        Ok(Self {
-            format,
-            vision: vision.then(Vision::glm53_flash),
-        })
+        Ok(Self { format, vision })
     }
 
     /// Whether the cue leaves the generation inside a thinking block.
@@ -214,7 +195,8 @@ impl Variant {
                 Part::Image(i) if self.vision.is_some() => p.span(see(&m.images[*i])?),
                 // `write` refuses one where the release writes no words for it.
                 Part::Image(_) => p.control(NO_PICTURES),
-                Part::Audio(_) => p,
+                Part::Said(mark, text) => p.push(*mark, text),
+                Part::Audio(_) | Part::Video(_) => p,
             };
         }
         Ok(())
@@ -549,14 +531,14 @@ mod tests {
 
     #[test]
     fn a_route_may_turn_off_the_pictures_a_model_takes_but_never_on() {
-        let flash = json!({"format": "glm53_flash"});
+        let flash = json!({"format": "glm53_flash", "picture": {
+            "frame": {"ceil": {"factor": 28, "min_pixels": 12544, "max_pixels": 6_272_000}},
+            "filter": "bicubic",
+            "span": ["", "<|image|>", ""],
+        }});
         let sees = |model: &Value, args: Value| Variant::stated(model, &args).map(|v| v.vision);
         assert!(sees(&flash, json!({})).unwrap().is_some());
         assert_eq!(sees(&flash, json!({"vision": false})), Ok(None));
-        let built_without = json!({"format": "glm53_flash", "vision": false});
-        assert_eq!(sees(&built_without, json!({})), Ok(None));
-        let why = sees(&built_without, json!({"vision": true})).unwrap_err();
-        assert!(why.contains("takes none"), "{why}");
         let glm53 = json!({"format": "glm53"});
         assert_eq!(sees(&glm53, json!({})), Ok(None));
         let why = sees(&glm53, json!({"vision": true})).unwrap_err();

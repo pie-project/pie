@@ -4,8 +4,10 @@
 
 use backend_gpu::serve::Serve as _;
 
-use crate::backend::{Api, Shell};
-use crate::model_logits::{CONTEXT, DENSE, fixture, load};
+use crate::backend::{self, Api, Shell};
+use crate::model_logits::{CONTEXT, Fixture, fixture_of, load};
+use poem::ops::{gather, linear};
+use poem::{Dtype, ForwardHybrid, Input, StateRows, Weight, fact, trace_hybrid};
 
 /// Builds baseline kernel `name`, which no fire of the load asks for, as a
 /// fire that reached one no walk named would.
@@ -19,9 +21,44 @@ fn build(shell: &Shell, name: &str) -> Vec<&'static str> {
     vec![key]
 }
 
+/// A text whose one reading joins columns, over rows that start past the other
+/// reading's in a fire of both: a kernel that reads its window as it is bound,
+/// from past what a binding may start at.
+struct Joined;
+
+impl ForwardHybrid for Joined {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs
+            .recorder()
+            .declare_switch("reading", &["plain", "joined"]);
+        for reading in ["plain", "joined"] {
+            let arm = inputs.on(fact::switch_is("reading", reading));
+            let w = |name: &str, rows, cols| {
+                Weight::sym(format!("{reading}.{name}"), [rows, cols], Dtype::Bf16)
+            };
+            let x = gather::embed(&arm.tokens(), &w("table", 64, 64), 64);
+            let x = match reading {
+                "joined" => gather::concat_cols(&[&x, &linear::matmul(&x, &w("up", 64, 64))]),
+                _ => linear::matmul(&x, &w("up", 128, 64)),
+            };
+            let x = gather::gather_rows(&x, &arm.readout_rows());
+            poem::output("logits", &x, None);
+        }
+    }
+}
+
+fn joined() -> Fixture {
+    let trace = trace_hybrid("joined", &Joined, backend::PLATFORM);
+    fixture_of(trace, "joined", "")
+}
+
 #[test]
 fn the_bind_walks_builds_are_the_loads_and_any_other_is_counted() {
-    let Some(mut shell) = load(&fixture(DENSE, None), CONTEXT) else {
+    let Some(mut shell) = load(&joined(), CONTEXT) else {
         return;
     };
     shell.built_serving();

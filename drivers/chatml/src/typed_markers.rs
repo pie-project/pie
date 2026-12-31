@@ -21,6 +21,7 @@ const FORMATS: &[&str] = &[
     "qwen3",
     "qwen3_instruct",
     "qwen3_coder",
+    "qwen3_coder_next",
     "qwen3_vl",
     "qwen3_vl_thinking",
     "qwen3_thinking",

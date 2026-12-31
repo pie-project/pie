@@ -67,6 +67,11 @@ struct Params {
     int dt;
     int dh;
     int dw;
+    // The first element of the window's in each plane, bound whole.
+    uint x0;
+    uint grid0;
+    uint o0;
+    uint o_grid0;
 #if defined(PIE_CACHED)
     uint seg_words;
     uint state_origin;
@@ -76,6 +81,8 @@ struct Params {
     uint piece_atoms;
     // The voxels a record holds.
     int held;
+    // The window's first clip in `slots`, bound whole.
+    uint kept_row;
 #endif
 };
 PIE_PARAMS_FIRED(PARAMS_AT, Params, params);
@@ -169,9 +176,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (row < PIE_FIRE(rows_out)) {
             Clip og;
             int fire_row = row + PIE_FIRE(o_base);
-            int l = clip_of(o_grid, PIE_FIRE(clips), fire_row, og);
+            int l = clip_from(o_grid, int(PIE_FIRE(o_grid0) / 4u), PIE_FIRE(clips), fire_row, og);
             if (l >= 0) {
-                Clip in_ = clip_at(grid, l);
+                Clip in_ = clip_at(grid, int(PIE_FIRE(grid0) / 4u) + l);
                 in_.off -= PIE_FIRE(x_base);
                 Voxel v = unravel(og, fire_row - og.off);
                 at = int4(v.t * params.st - params.pt, v.h * params.sh - params.ph, v.w * params.sw - params.pw, l);
@@ -218,7 +225,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             uint r = e / 2u;
             uint half_ = e % 2u;
             int from = src[r];
-            uint base = uint(from) * x_words + uint(c0) / 2u + half_ * 4u;
+            uint base = PIE_FIRE(x0) / 2u + uint(from) * x_words + uint(c0) / 2u + half_ * 4u;
             uint at = r / 4u;
             uint lane = r % 4u;
 #if defined(PIE_CACHED)
@@ -294,7 +301,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             if (params.has_bias != 0u) {
                 sum += float2(bias[col], bias[col + 1]);
             }
-            o[(uint(row) * uint(params.c_out) + uint(col)) >> 1] = pack_bf16(sum.x, sum.y);
+            o[(PIE_FIRE(o0) + uint(row) * uint(params.c_out) + uint(col)) >> 1] = pack_bf16(sum.x, sum.y);
         }
     }
 }

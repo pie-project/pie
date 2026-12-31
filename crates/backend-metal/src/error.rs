@@ -109,6 +109,14 @@ pub enum Fault {
         what: String,
     },
 
+    /// A step reads back more rows than its seat of them holds, and the
+    /// device has no buffer for them: the lane that reads the most.
+    ReadoutRoom {
+        lane: u32,
+        rows: u64,
+        why: String,
+    },
+
     /// The instance attached at `lane` reads an output's rows past what its
     /// lanes hold: refused, never launched into another request's rows.
     OutputRows {
@@ -261,6 +269,7 @@ impl Fault {
             | Self::GeometryLanes { lane, .. }
             | Self::Untabled { lane, .. }
             | Self::OutputRows { lane, .. }
+            | Self::ReadoutRoom { lane, .. }
             | Self::Adapterless { lane, .. }
             | Self::AdapterWord { lane, .. } => Some(*lane),
             Self::Fire(error) => error.lane(),
@@ -405,6 +414,12 @@ impl fmt::Display for Fault {
                 f,
                 "the instance {instance} attached at lane {lane}, in its `embed_tokens` port: \
                  {what}"
+            ),
+            Self::ReadoutRoom { lane, rows, why } => write!(
+                f,
+                "lane {lane} reads back {rows} rows, the most of its step, and the device has \
+                 no room for them beside the others': {why}; ask for fewer rows, or again when \
+                 less runs"
             ),
             Self::OutputRows {
                 lane,
@@ -555,6 +570,17 @@ impl From<checkpoint::error::Error> for Fault {
 impl From<poem_exec::Error> for Fault {
     fn from(error: poem_exec::Error) -> Self {
         Self::Fire(error)
+    }
+}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::program("serve::prepare", why),
+            Refused::Held(fault) => fault.into(),
+        }
     }
 }
 

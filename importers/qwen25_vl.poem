@@ -1,21 +1,32 @@
 # How a release of Qwen2.5-VL is read onto the program `models/qwen25_vl.poem`
 # makes: Qwen's safetensors, the decoder under `model.` and the ViT under
-# `visual.`. Each weight is read under its canonical name, the path of its
+# `visual.`, or mlx_vlm's conversion of them, under `language_model.` and
+# `vision_tower.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("../models/qwen25_vl.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
-def read_tower(b, t):
-    """The tower `t` (None where the part is cut) from `visual.`."""
-    v = lambda leaf: "visual." + leaf
+def read_tower(b, t, prefix, channels_last):
+    """The tower `t` (None where the part is cut) from `prefix`."""
+    v = lambda leaf: prefix + leaf
     weight = lambda w, leaf: read_weight(b, w, v(leaf), part = "vision")
     tensor = lambda w, leaf: read_tensor(b, w, v(leaf), part = "vision")
     pick = lambda m, f: getattr(m, f) if m != None else None
     patch = v("patch_embed.proj.weight")
     pe = pick(t, "patch_embed")
-    read_expr(b, pe, patch, lambda: flattened(patch, pe.shape), part = "vision")
+
+    def patch_embed():
+        flat = flattened(patch, pe.shape)
+        if channels_last:
+            # mlx_vlm stores the convolution [out, t, h, w, channels]; the
+            # tower reads [out, channels, t, h, w].
+            channels = shape(patch)[-1]
+            per = pe.shape[1] // channels
+            flat = flat.gather(1, [j * channels + ch for ch in range(channels) for j in range(per)])
+        return flat
+
+    read_expr(b, pe, patch, patch_embed, part = "vision")
 
     def biased(p, stem):
         weight(pick(p, "w"), stem + ".weight")
@@ -35,13 +46,13 @@ def read_tower(b, t):
     biased(pick(mg, "fc1"), "merger.mlp.0")
     biased(pick(mg, "fc2"), "merger.mlp.2")
 
-def read_hf(b, s):
-    read_weight(b, s.embed, "model.embed_tokens.weight")
-    b.read(s.final_norm.w, "model.norm.weight")
+def read_release(b, s, text, tower, channels_last):
+    read_weight(b, s.embed, text + "model.embed_tokens.weight")
+    b.read(s.final_norm.w, text + "model.norm.weight")
     if s.head != None:
-        read_weight(b, s.head, "lm_head.weight")
+        read_weight(b, s.head, text + "lm_head.weight")
     for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        n = lambda leaf: "{}model.layers.{}.{}".format(text, l, leaf)
         b.read(w.attn_norm.w, n("input_layernorm.weight"))
         b.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
         for p, stem in [(w.attn.q_proj, "q_proj"), (w.attn.k_proj, "k_proj"), (w.attn.v_proj, "v_proj")]:
@@ -51,19 +62,27 @@ def read_hf(b, s):
         read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
-    read_tower(b, s.tower)
+    read_tower(b, s.tower, tower, channels_last)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has("visual.blocks.0.mlp.gate_proj.weight"),
-            extra = read_hf,
+            extra = lambda b, s: read_release(b, s, "", "visual.", False),
+        ),
+        checkpoint(
+            "mlx",
+            states = states,
+            recognizes = lambda ckpt: has("language_model.model.layers.0.self_attn.q_proj.bias") and has("vision_tower.blocks.0.mlp.gate_proj.weight"),
+            extra = lambda b, s: read_release(b, s, "language_model.", "vision_tower.", True),
         ),
     ]
+
+# The file that answers for it.
+serves = "chatml.wasm"

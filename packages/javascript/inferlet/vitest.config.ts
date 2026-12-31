@@ -20,8 +20,8 @@ const mock = (name: string) =>
 export default defineConfig({
   resolve: {
     alias: Object.fromEntries(
-      ['model', 'tokenizer', 'session', 'types', 'channel', 'pipeline', 'working-set', 'forward', 'grammar', 'media', 'frames', 'blob'].flatMap((name) => [
-        [`pie:inferlet/${name}@0.3.0`, mock(name)],
+      ['model', 'tokenizer', 'session', 'system', 'types', 'channel', 'pipeline', 'working-set', 'forward', 'grammar', 'media', 'frames', 'blob'].flatMap((name) => [
+        [`pie:inferlet/${name}@0.7.0`, mock(name)],
         [`pie:inferlet/${name}`, mock(name)],
       ]),
     ),

@@ -1,12 +1,12 @@
-/** @module Interface pie:inferlet/frames@0.3.0 **/
+/** @module Interface pie:inferlet/frames@0.7.0 **/
 /**
  * The frames `format` is encoded at on this engine, as its encoder
  * answers them, so a guest refuses a size or a format before it runs a
- * pass for it. Only `mp4-h264` is bounded: NVENC answers its card's and
- * driver's own H.264 bounds (`nvEncGetEncodeCaps`), and `nothing` on an
- * engine with no H.264 encoder, or a card with none; VideoToolbox states
- * no bounds, nor does any other format (`any`). A card with an encoder
- * that cannot answer is an error by name.
+ * pass for it. Only `mp4` is bounded: NVENC answers its card's and
+ * driver's own H.264 bounds (`nvEncGetEncodeCaps`), the software AV1
+ * encoder its own where the card has none, and `nothing` in the browser;
+ * VideoToolbox states no bounds, nor does any other format (`any`). A
+ * card with an encoder that cannot answer is an error by name.
  *
  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
@@ -28,10 +28,11 @@ export type Channel = import('./pie-inferlet-channel.js').Channel;
  * sequence any decoder reads, which is what makes an mp4 regression
  * provable rather than merely visible.
  * 
- * `mp4-h264` is the real video format: H.264 High profile, muxed into ISO
- * base media (avc1 + avcC). The engine's host encodes it: NVENC on a
- * server built with the CUDA shell, VideoToolbox on a Metal server under
- * macOS. Any other refuses by name.
+ * `mp4` is the real video format, muxed into ISO base media: H.264 High
+ * profile (avc1 + avcC) by the card's encoder where it has one (NVENC
+ * on a CUDA server, VideoToolbox on a Metal one under macOS), else AV1
+ * (av01 + av1C) in software on any native server. The browser's engine
+ * encodes none and refuses by name.
  * # Variants
  * 
  * ## `"png"`
@@ -44,9 +45,9 @@ export type Channel = import('./pie-inferlet-channel.js').Channel;
  * 
  * ## `"y4m"`
  * 
- * ## `"mp4-h264"`
+ * ## `"mp4"`
  */
-export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h264";
+export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4";
 /**
  * How `resize` resamples. Every filter but the `-no-antialias` ones is
  * Pillow's to the byte: its weights over every source pixel a target one
@@ -121,6 +122,53 @@ export interface EncodesNothing {
  * ## `"raw-f32"`
  */
 export type AudioFormat = "wav" | "raw-f32";
+
+/**
+* A client's clip, its frames found and none decoded: a file of few
+* bytes holds gigabytes of them. `frames` decodes those asked for, each
+* at the size asked for. Read on every server: a y4m, a GIF, an mp4 or
+* QuickTime file of H.264; on a native one with `ffmpeg` installed,
+* HEVC, AV1, VP8 and VP9 too, in those, WebM, Matroska and AVI.
+*/
+export class Clip {
+  /**
+   * This type does not have a public constructor.
+   */
+  private constructor();
+  /**
+  * The clip `b` holds, its format sniffed from its bytes. Errors by
+  * name where they are no clip, or one no decoder here reads.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  static open(b: Blob): Clip;
+  /**
+  * Its frames' size, upright as the file says they are shown.
+  */
+  width(): number;
+  height(): number;
+  /**
+  * How many frames it shows.
+  */
+  count(): number;
+  /**
+  * Its mean frame rate; 0 where it states no time.
+  */
+  fps(): number;
+  /**
+  * Whether its file holds sound beside the frames.
+  */
+  hasSound(): boolean;
+  /**
+  * The frames at the places `at` holds, in its order and as often as
+  * it does, each resampled by `filter` to `width` x `height`, their
+  * rate 0. Errors past the last frame, on a zero side, and past the
+  * host's bounds on their bytes and on the time to decode them.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  frames(at: Uint32Array, width: number, height: number, filter: Filter): Frames;
+}
 
 /**
 * A host-side handle to decoded pixels: `count` frames of `width` x
@@ -271,6 +319,12 @@ export class Frames {
   */
   over(fill: [number, number, number]): Frames;
   /**
+  * `over`, on a ground of `side`-pixel squares of the two greys by
+  * turns, the first at the top left; a blend is rounded to the
+  * `nearest` byte, else down.
+  */
+  overCheckers(greys: [number, number], side: number, nearest: boolean): Frames;
+  /**
   * The `index`-th frame, alone: a still out of a clip. Errors past the
   * last frame.
   *
@@ -300,12 +354,12 @@ export class Frames {
   * 
   * `sound` is the clip's sound track, muxed beside the pictures: it
   * starts with the first frame and is cut, or padded with silence, to
-  * last what the frames last, to the sample. Only `mp4-h264` carries
+  * last what the frames last, to the sample. Only `mp4` carries
   * one (16-bit PCM today); a sound beside any other format is refused
   * by name rather than dropped.
   * 
   * Errors: a still format against a multi-frame handle, a sound beside
-  * a format that carries none, `mp4-h264` without an NVIDIA encoder,
+  * a format that carries none, `mp4` in the browser,
   * or an encoder failure — each by name.
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.

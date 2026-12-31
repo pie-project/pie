@@ -1,8 +1,8 @@
 use super::*;
 use ::engine::Engine;
 
-mod cancelled_launch;
 mod give_back;
+mod refused_lane;
 
 struct PanickingEngine;
 
@@ -176,13 +176,7 @@ fn a_refused_control_tells_its_tracked_completion() {
     let mut controls = InFlightControls::default();
     controls.settling.push(PendingControl {
         state: ControlSlotState::Posted { id: 41 },
-        logical_completion: None,
-        process_id: None,
-        pipeline_id: None,
-        tracked_completion: Some(tracked.clone()),
-        operation: "tracked roles copy",
-        holds_launches: false,
-        prelaunch: false,
+        completion: tracked.clone(),
         what: String::new(),
         since: crate::rt::Instant::now(),
     });
@@ -228,8 +222,6 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
         completion: crate::engine::WorkItemCompletion::new(1, 0),
         process_id: None,
         pipeline_id: Some(ProcessId::from_u128(u128::from(fire))),
-        prelaunch_copy: None,
-        prelaunch_state_copy: None,
         frame: Some(FrameStamp {
             lane: ProcessId::from_u128(u128::from(fire)),
             seq: 0,
@@ -263,7 +255,6 @@ fn refused_limits() -> SchedulerLimits {
 #[test]
 fn worker_every_case() {
     a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight();
-    a_launch_waits_for_the_copy_queued_ahead_of_it();
     a_held_fire_holds_its_pipeline_s_later_ones();
     a_single_passed_over_holds_its_pipeline_s_later_launches();
     a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once();
@@ -737,8 +728,6 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
     let request = |fire: u64, pipeline| {
         let mut request = refused_request(fire);
         request.pipeline_id = Some(pipeline);
-        request.prelaunch_copy = None;
-        request.prelaunch_state_copy = None;
         request
     };
     let batch = |fire| HeldForPlacement {
@@ -781,38 +770,6 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
     assert_eq!(pending.out_of_order(), None);
 }
 
-fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
-    let pipeline = ProcessId::from_u128(5);
-    let request = PendingRequest {
-        queued: std::time::Instant::now(),
-        lora_program: false,
-        logical_fire_id: 9,
-        request: crate::engine::FireRequest::default(),
-        instance_id: ::engine::InstanceId(1),
-        completion: crate::engine::WorkItemCompletion::new(1, 0),
-        process_id: None,
-        pipeline_id: Some(pipeline),
-        prelaunch_copy: None,
-        prelaunch_state_copy: Some(StateCopy::default()),
-        frame: None,
-        room_held: None,
-        behind_held: None,
-        held_since: None,
-        give_back: None,
-    };
-    let mut pending = PendingQueue::default();
-    BatchScheduler::queue_attempt(&mut pending, request);
-    let mut cache = ScanCache::default();
-    let scan = BatchScheduler::scan_queue(&mut cache, &pending, false);
-    assert!(scan.untracked.is_empty(), "behind its copy");
-    // The copy is dispatched: the launch rides.
-    let copy = pending.pop_front();
-    assert!(matches!(copy, Some(QueuedItem::PreLaunchCopy { .. })));
-    let mut cache = ScanCache::default();
-    let scan = BatchScheduler::scan_queue(&mut cache, &pending, false);
-    assert_eq!(scan.untracked, [9]);
-}
-
 fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
     let mut lane = Lane::spawn(
         0,
@@ -824,6 +781,7 @@ fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
     for token in [7_u64, 8] {
         let answer_rx = lane.fire(
             crate::engine::FrameFire {
+                cleared: 1,
                 wave_slot: 0,
                 steps: vec![crate::engine::StepFire {
                     fire_stamps: Vec::new(),
@@ -1208,7 +1166,6 @@ fn a_fire_held_after_its_process_left_leaves_too() {
             &mut PendingQueue::default(),
             &mut Vec::new(),
             terminated,
-            &mut InFlightControls::default(),
             &HashMap::new(),
             refused_limits(),
             16,

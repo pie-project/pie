@@ -50,7 +50,7 @@ impl Rgb8 {
 
 /// A still as the tower reads it: `rows` patches of `payload` bytes each
 /// `3 · patch²` long, and their `(row, col)` grid `positions`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct EncodedSpan {
     pub token_count: u32,
     pub position_span: u32,
@@ -64,6 +64,8 @@ pub struct EncodedSpan {
     /// still: rows the tower reads no patch for, the model's own rows.
     pub row_end: u32,
     pub end: u32,
+    /// The digest a host has taken of it, once ([`std::sync::OnceLock`]).
+    pub digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 /// A token row of a span that is no block of the still: `ROW_END` closes a
@@ -162,10 +164,12 @@ pub type Result<T> = std::result::Result<T, Fault>;
 /// in `block` × `block` blocks so the tower's row folds land on them, each
 /// block one token; `mrope` places the tokens on the merged grid, a row's
 /// `row_end` tokens its last columns; `row_end` tokens close each row of
-/// blocks and `end` the still.
+/// blocks and `end` the still. A patch holds the pixels of `frames` frames,
+/// one after the next (0 for one): a still's is its one frame, repeated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     pub patch: u32,
+    pub frames: u32,
     pub block: u32,
     pub mrope: bool,
     pub row_end: u32,
@@ -177,6 +181,26 @@ impl Image {
     /// order, three bytes each. A still that is no whole number of blocks
     /// is refused; sizing it so is its sender's.
     pub fn cut(&self, src: &Rgb8) -> Result<EncodedSpan> {
+        self.cut_frames(std::slice::from_ref(src))
+    }
+
+    /// The frames `srcs` of a clip as [`Image::cut`] cuts a still, a patch
+    /// holding those of each: as many as the model reads together, or fewer,
+    /// the last repeated.
+    pub fn cut_frames(&self, srcs: &[Rgb8]) -> Result<EncodedSpan> {
+        let frames = self.frames.max(1) as usize;
+        let (Some(src), true) = (srcs.first(), srcs.len() <= frames) else {
+            return Err(Fault::Frame(format!(
+                "{} frames are cut together, and this model reads {frames} so",
+                srcs.len()
+            )));
+        };
+        if srcs
+            .iter()
+            .any(|other| (other.h, other.w) != (src.h, src.w))
+        {
+            return Err(Fault::Frame("frames cut together are of one size".into()));
+        }
         let (p, b) = (self.patch, self.block);
         let (fh, fw) = (src.h, src.w);
         if fh == 0 || fw == 0 || !fh.is_multiple_of(p * b) || !fw.is_multiple_of(p * b) {
@@ -190,7 +214,10 @@ impl Image {
         let (gh, gw) = (fh / p, fw / p);
         let (bh, bw) = (gh / b, gw / b);
         let token_count = bh * (bw + self.row_end) + self.end;
-        let (payload, positions) = cut(&src.data, fw, p, b, gh, gw);
+        let of: Vec<&[u8]> = (0..frames)
+            .map(|i| &srcs[i.min(srcs.len() - 1)].data[..])
+            .collect();
+        let (payload, positions) = cut(&of, fw, p, b, gh, gw);
         Ok(EncodedSpan {
             token_count,
             position_span: if self.mrope {
@@ -206,16 +233,17 @@ impl Image {
             positions,
             row_end: self.row_end,
             end: self.end,
+            digest: std::sync::OnceLock::new(),
         })
     }
 }
 
-/// The patches of a `gh` × `gw` grid over an image `w` pixels wide, in
+/// The patches of a `gh` × `gw` grid over `frames`, each `w` pixels wide, in
 /// block order: block by block row-major, patch by patch row-major within.
-fn cut(rgb: &[u8], w: u32, p: u32, b: u32, gh: u32, gw: u32) -> (Vec<u8>, Vec<u32>) {
+fn cut(frames: &[&[u8]], w: u32, p: u32, b: u32, gh: u32, gw: u32) -> (Vec<u8>, Vec<u32>) {
     let (p, b, w) = (p as usize, b as usize, w as usize);
     let (gh, gw) = (gh as usize, gw as usize);
-    let patch_bytes = p * p * 3;
+    let patch_bytes = p * p * 3 * frames.len();
     let mut payload = Vec::with_capacity(gh * gw * patch_bytes);
     let mut positions = Vec::with_capacity(gh * gw * 2);
     for bi in 0..gh / b {
@@ -223,9 +251,11 @@ fn cut(rgb: &[u8], w: u32, p: u32, b: u32, gh: u32, gw: u32) -> (Vec<u8>, Vec<u3
             for i in 0..b {
                 for j in 0..b {
                     let (pr, pc) = (bi * b + i, bj * b + j);
-                    for r in 0..p {
-                        let at = ((pr * p + r) * w + pc * p) * 3;
-                        payload.extend_from_slice(&rgb[at..at + p * 3]);
+                    for rgb in frames {
+                        for r in 0..p {
+                            let at = ((pr * p + r) * w + pc * p) * 3;
+                            payload.extend_from_slice(&rgb[at..at + p * 3]);
+                        }
                     }
                     #[allow(clippy::cast_possible_truncation)]
                     positions.extend_from_slice(&[pr as u32, pc as u32]);
@@ -263,6 +293,7 @@ mod tests {
         // the still by a separator: 16 x (16 + 1) + 1 = 273 token rows.
         let image = Image {
             patch: 16,
+            frames: 1,
             block: 4,
             mrope: false,
             row_end: 1,
@@ -317,6 +348,18 @@ mod tests {
         // The third patch is rows 2..4 of columns 0..2: its first pixel is
         // (y=2, x=0).
         assert_eq!(&span.payload[2 * 12..2 * 12 + 3], &[2, 0, 7]);
+        // Two frames of a clip lie one after the other in each patch; a
+        // still is its own second.
+        let paired = Image { frames: 2, ..image };
+        let mut later = src.clone();
+        later.data.iter_mut().for_each(|b| *b += 100);
+        let pair = paired.cut_frames(&[src.clone(), later]).expect("encodes");
+        assert_eq!((pair.rows, pair.payload.len()), (8, 2 * span.payload.len()));
+        assert_eq!(&pair.payload[2 * 24..2 * 24 + 3], &[2, 0, 7]);
+        assert_eq!(&pair.payload[2 * 24 + 12..2 * 24 + 15], &[102, 100, 107]);
+        let twice = paired.cut(&src).expect("encodes");
+        assert_eq!(&twice.payload[..12], &twice.payload[12..24]);
+        assert!(image.cut_frames(&[src.clone(), src]).is_err());
         let empty = Rgb8::new(0, 4, Vec::new()).expect_err("zero side");
         assert_eq!(empty.name(), "Empty");
     }

@@ -5,12 +5,16 @@
 use dtype::Dtype;
 
 use crate::kernels_slang::conv::row_grid;
-use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, Target, Tier, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::Tensor;
 
 const DENSE: &str = "attn/dense.slang";
 const DENSE_TILED: &str = "attn/dense_tiled.slang";
+const DENSE_BLOCK: &str = "attn/dense_block.slang";
 
 /// The workgroup width of the scalar kernel: four strips of 32.
 const THREADS: u32 = 128;
@@ -48,19 +52,23 @@ fn heads(op: &'static str, what: &str, width: u32, head_dim: u32) -> Result<u32,
     Ok(width / head_dim)
 }
 
-/// Each patch row attends every row of its image, the images split by the
-/// i32 boundaries `segments`.
+/// Each patch row of `window` attends every row of its image, the images
+/// split by the `bounds` of the i32 boundaries `segments`, which count the
+/// window's first row at `seg_base`.
 #[allow(clippy::too_many_arguments)]
 pub fn bidirectional(
     ctx: &Ctx<'_>,
+    tier: Tier,
     q: Tensor,
     k: Tensor,
     v: Tensor,
     segments: Tensor,
+    bounds: RowSpan,
     seg_base: u32,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.dense";
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
@@ -91,14 +99,14 @@ pub fn bidirectional(
             ),
         ));
     }
-    let images = segments.rows.saturating_sub(1);
+    let images = bounds.rows.saturating_sub(1);
     if images == 0 {
         return Err(refuse(
             OP,
             "the patch window's segment list spells no images",
         ));
     }
-    let rows = nonzero(OP, "the patch rows this attention answers", q.rows)?;
+    let rows = nonzero(OP, "the patch rows this attention answers", window.rows)?;
     let args = |keys: &[ArgValue]| -> Result<Vec<ArgValue>, Error> {
         let mut args = vec![q.arg(), k.arg(), v.arg(), o.arg_mut(), segments.arg()];
         args.extend_from_slice(keys);
@@ -110,14 +118,25 @@ pub fn bidirectional(
             sm_scale.arg(),
             u32::from(!keys.is_empty()).arg(),
             stated(OP, seg_base)?.arg(),
+            window.row0.arg(),
+            window.rows.arg(),
+            bounds.row0.arg(),
         ]);
         Ok(args)
     };
-    if let Some(entry) = tiled(head_dim) {
-        return ctx.fire(
-            Fire::at(DENSE_TILED, entry).apply(tiled_grid(num_q_heads, rows)),
-            &args(&[ctx.absent()?])?,
-        );
+    let fire = block(ctx.target(), tier, head_dim, images, rows, rows)
+        .map(|fire| fire.apply(tiled_grid(num_q_heads, rows)))
+        .or_else(|| {
+            Some(tiled_fire(
+                tiled(head_dim)?,
+                tier,
+                head_dim,
+                num_q_heads,
+                rows,
+            ))
+        });
+    if let Some(fire) = fire {
+        return ctx.fire(fire, &args(&[ctx.absent()?])?);
     }
     let entry = [
         "attn_dense_bf16_d_64",
@@ -130,6 +149,29 @@ pub fn bidirectional(
     )
 }
 
+/// The block kernel (WGSL, folding by subgroups of 32) over `rows` in
+/// `segments`, against `keys`, at a head width it is stamped for, where a
+/// segment holds the rows and keys in the mean from which it is ahead of the
+/// tiled one: it answers a workgroup's segments one after another.
+/// `kernels/wgpu/attn/attn.poem` states the same.
+fn block(
+    target: Target,
+    tier: Tier,
+    head_dim: u32,
+    segments: u32,
+    rows: u32,
+    keys: u32,
+) -> Option<Fire> {
+    let (entry, least) = match head_dim {
+        64 => ("attn_dense_block_bf16_d_64", 32),
+        128 => ("attn_dense_block_bf16_d_128", 12),
+        _ => return None,
+    };
+    let folds = target == Target::Wgsl && tier == Tier::Subgroup;
+    let held = rows.min(keys) >= segments.saturating_mul(least);
+    (folds && held).then(|| Fire::at(DENSE_BLOCK, entry).tier(tier))
+}
+
 /// The tiled kernel at a head width it is stamped for.
 fn tiled(head_dim: u32) -> Option<&'static str> {
     Some(match head_dim {
@@ -140,6 +182,26 @@ fn tiled(head_dim: u32) -> Option<&'static str> {
         128 => "attn_dense_tiled_ragged_bf16_d_128",
         _ => return None,
     })
+}
+
+/// The head widths the tiled kernel is stamped for in cooperative matrices.
+const MATRIX_HEADS: [u32; 2] = [64, 128];
+
+/// The workgroup memory its cooperative matrices take at the widest, bytes: a device of
+/// less runs it without them.
+pub const MATRIX_SHARED: u32 = 41_120;
+
+/// `entry` over `rows` rows: in cooperative matrices where `tier` is theirs
+/// and the head is one they are stamped for.
+fn tiled_fire(entry: &'static str, tier: Tier, head_dim: u32, q_heads: u32, rows: u32) -> Fire {
+    let fire = Fire::at(DENSE_TILED, entry);
+    if tier == Tier::Bf16Matrix && MATRIX_HEADS.contains(&head_dim) {
+        return fire.tier(tier).apply(Grid::of(
+            [q_heads * 32, rows.div_ceil(TILED_ROWS) * 4, 1],
+            [32, 4, 1],
+        ));
+    }
+    fire.apply(tiled_grid(q_heads, rows))
 }
 
 fn tiled_grid(q_heads: u32, rows: u32) -> Grid {
@@ -178,6 +240,7 @@ pub enum RaggedMask {
 #[allow(clippy::too_many_arguments)]
 pub fn ragged(
     ctx: &Ctx<'_>,
+    tier: Tier,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -259,8 +322,13 @@ pub fn ragged(
         },
         _ => None,
     };
-    let (file, entry, grid) = match (tile, q.dtype) {
-        (Some(entry), _) => (DENSE_TILED, entry, tiled_grid(q_heads, rows)),
+    let whole = matches!((q.dtype, mask), (Dtype::Bf16, RaggedMask::Segments));
+    let blocks = (whole.then(|| block(ctx.target(), tier, head_dim, segments, rows, k.rows)))
+        .flatten()
+        .map(|fire| fire.apply(tiled_grid(q_heads, rows)));
+    let fire = match (tile, q.dtype) {
+        _ if blocks.is_some() => blocks.expect("just asked"),
+        (Some(entry), _) => tiled_fire(entry, tier, head_dim, q_heads, rows),
         (None, dtype) => {
             let at = stamp_for(OP, head_dim)?;
             let entry = match (dtype, custom) {
@@ -301,7 +369,7 @@ pub fn ragged(
                     });
                 }
             };
-            (DENSE, entry, row_grid(q_heads * THREADS, rows, THREADS).0)
+            Fire::at(DENSE, entry).apply(row_grid(q_heads * THREADS, rows, THREADS).0)
         }
     };
     // One CSR for both (self-attention) binds once: WebGPU refuses two
@@ -336,10 +404,13 @@ pub fn ragged(
         u32::from(self_kv).arg(),
         // (the query CSR counts `q`'s rows: the ragged binds them whole)
         0u32.arg(),
+        0u32.arg(),
+        rows.arg(),
+        0u32.arg(),
     ]);
     if let RaggedMask::Biased(bias) = mask {
         args.push(stated(OP, bias.max_len)?.arg());
         args.push(u32::from(bias.gate.is_some()).arg());
     }
-    ctx.fire(Fire::at(file, entry).apply(grid), &args)
+    ctx.fire(fire, &args)
 }

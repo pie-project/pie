@@ -19,7 +19,7 @@ pub fn embed_concat(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 rows");
-    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let heads = nonzero(OP, "the hashed head count", ids.width)?;
     let width = nonzero(OP, "the table row width", table.width)?;
     debug_assert_eq!(

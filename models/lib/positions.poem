@@ -12,6 +12,11 @@ def cubic_weights(t):
     less = lambda n: t * -1.0 + n
     return [far(t + 1.0), near(t), near(less(1.0)), far(less(2.0))]
 
+def table_start(table, rows, like):
+    """The first row of the learned `table` of `rows`, a class token's place
+    in it, at each row of the column `like`."""
+    return ops.gather.embed(fill_like(like, 0.0).cast(dtype.i32), table, rows)
+
 def resized_table_rows(table, side, at, row, col, grid_h, grid_w):
     """The rows of `table`'s `side` x `side` grid of positions (after its
     first `at` rows) resized bicubically to the `grid_h` x `grid_w` grid,
@@ -35,12 +40,12 @@ def resized_table_rows(table, side, at, row, col, grid_h, grid_w):
             out = term if out == None else out + term
     return out
 
-def still_sides(grid, grids, segments):
+def still_sides(grid):
     """Each patch's still's height and width in patches, off where a table
     finer than any still is tapped at it."""
     _, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
     fine = 1024.0
-    ids, weights = ops.gather.grid_taps(grid, grids, segments, "centered", int(fine))
+    ids, weights = ops.gather.grid_taps(grid, "centres_zeros", int(fine))
     first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
     _, w01, w10, w11 = ops.gather.split_cols(weights, [1, 1, 1, 1])
     tapped_row = (first * (1.0 / fine)).floor()

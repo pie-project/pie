@@ -131,10 +131,15 @@ pub enum Tally {
     /// body's. Right, at a walk's cost; a model whose mixed fires count
     /// this at every length replays none of them.
     WalkedForWindow,
+    /// A serving fire walked live, never recorded, as the load arms no body
+    /// for its mix of classes (prompts of two classes in one step, say):
+    /// right, at a walk's cost; what a server counts here says how often such
+    /// a mix is formed.
+    WalkedForMix,
 }
 
 impl Tally {
-    pub const ALL: [Tally; 20] = [
+    pub const ALL: [Tally; 21] = [
         Tally::Compiled,
         Tally::Fallback,
         Tally::Unrecorded,
@@ -155,6 +160,7 @@ impl Tally {
         Tally::HostSyncUs,
         Tally::WeightsFilledBytes,
         Tally::WalkedForWindow,
+        Tally::WalkedForMix,
     ];
 
     /// Its name in the model status.
@@ -181,6 +187,7 @@ impl Tally {
             Tally::HostSyncUs => "host_sync_us",
             Tally::WeightsFilledBytes => "weights_filled_bytes",
             Tally::WalkedForWindow => "walked_for_window",
+            Tally::WalkedForMix => "walked_for_mix",
         }
     }
 }

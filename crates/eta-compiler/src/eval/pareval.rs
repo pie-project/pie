@@ -6,6 +6,7 @@ use crate::eval::interp::{Evaled, PassInputs, Value, const_value, eval_op, value
 use eta_ir::container::PortSource;
 use eta_ir::op::{Op, ValueSource};
 use eta_ir::registry::{Port, Stage};
+use eta_ir::types::ValueType;
 use eta_ir::validate::BoundTrace;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,25 +57,27 @@ pub fn fold_stage(
     let ops = &bound.container.stages[index].ops;
     let types = &bound.stage_types[index];
     // Every value this fold holds is one `types` declares, read off a
-    // channel at its declared length or evaluated from such: within the
-    // budget the bind held the stage to, which is checked again here
-    // before anything is allocated.
-    if let Some(budget) = bound.budget {
-        let bytes = eta_ir::validate::values_bytes(types).ok_or_else(|| {
-            EvalBlocker::Fault(alloc::format!(
-                "stage {}: its values' bytes pass a u64",
-                stage.name()
-            ))
-        })?;
-        if bytes > budget.room_bytes {
-            return Err(EvalBlocker::Fault(alloc::format!(
-                "stage {}: its values take {bytes} bytes, past the {} an instance's \
-                 state room holds",
-                stage.name(),
-                budget.room_bytes
-            )));
+    // channel at its declared length or evaluated from such. Each is counted
+    // before it is held, and the fold refused where they pass the budget the
+    // bind held the program to: what a program names and the host never
+    // evaluates takes nothing.
+    let mut held = 0u64;
+    let mut holds = |types: &[ValueType]| -> Result<(), EvalBlocker> {
+        let Some(budget) = bound.budget else {
+            return Ok(());
+        };
+        let more = eta_ir::validate::values_bytes(types).unwrap_or(u64::MAX);
+        held = held.saturating_add(more);
+        if held <= budget.room_bytes {
+            return Ok(());
         }
-    }
+        Err(EvalBlocker::Fault(alloc::format!(
+            "stage {}: the values the host evaluates of it take {held} bytes or more, past the \
+             {} an instance's state room holds",
+            stage.name(),
+            budget.room_bytes
+        )))
+    };
     if !ops.iter().any(|op| matches!(op, Op::ChanPut { .. })) {
         return Ok(StageFold::default());
     }
@@ -121,6 +124,7 @@ pub fn fold_stage(
                     blocked_at.push(None);
                     continue;
                 }
+                holds(&types[next_id..=next_id])?;
                 let slot = match fold.puts.get(chan) {
                     Some(pending) => pending.clone(),
                     None => match known(*chan) {
@@ -198,6 +202,7 @@ pub fn fold_stage(
                     }
                     continue;
                 }
+                holds(&types[next_id..next_id + op.result_count() as usize])?;
                 let ty_of = |id: eta_ir::types::ValueId| types[id as usize];
                 let evaled = eval_op(op, &dense, &ty_of, &inputs, &bound.container.names)
                     .map_err(|error| EvalBlocker::Fault(alloc::format!("{error}")))?;
@@ -543,10 +548,9 @@ mod tests {
         );
     }
 
-    /// The host's fold of a stage holds only what the bind held to its
-    /// budget: a stage past the budget it carries, or a channel value at
-    /// another length than its decl's, is refused by name before anything
-    /// is evaluated.
+    /// The host's fold of a stage holds no more than the budget its bind
+    /// carries, counted before each value is made: one past it, or a channel
+    /// value at another length than its decl's, is refused by name.
     fn the_fold_allocates_only_within_its_budget() {
         let c = TraceContainer {
             channels: vec![chan(Shape::vector(4), Dtype::F32, 1)],
@@ -562,6 +566,7 @@ mod tests {
         };
         let room = eta_ir::validate::Budget {
             room_bytes: 32,
+            stages_whole: true,
             submit: None,
         };
         let mut bound =
@@ -582,11 +587,43 @@ mod tests {
 
         bound.budget = Some(eta_ir::validate::Budget {
             room_bytes: 31,
+            stages_whole: true,
             submit: None,
         });
         let refused = fold_stage(&bound, Stage::Prologue, &mut |_| Some(four.clone())).unwrap_err();
         assert!(
             matches!(&refused, EvalBlocker::Fault(why) if why.contains("state room")),
+            "{refused}"
+        );
+
+        // A quarter of a TiB the host knows every byte of, summed to a row: it
+        // binds where the engine sizes a stage itself, and is never made here.
+        let wide = TraceContainer {
+            channels: vec![chan(Shape::vector(1 << 16), Dtype::F32, 1)],
+            stages: vec![StageProgram {
+                stage: Stage::Prologue,
+                ops: vec![
+                    Op::Const(eta_ir::types::Literal::F32(1.0)),
+                    Op::Broadcast {
+                        value: 0,
+                        shape: Shape::matrix(1 << 16, 1 << 20),
+                    },
+                    Op::ReduceSum(1),
+                    Op::ChanPut { chan: 0, value: 2 },
+                ],
+            }],
+            ..TraceContainer::default()
+        };
+        let room = eta_ir::validate::Budget {
+            room_bytes: 1 << 20,
+            stages_whole: false,
+            submit: None,
+        };
+        let bound =
+            eta_ir::validate::bind_within(wide, vec![vec![]], EngineCaps::default(), room).unwrap();
+        let refused = fold_stage(&bound, Stage::Prologue, &mut |_| None).unwrap_err();
+        assert!(
+            matches!(&refused, EvalBlocker::Fault(why) if why.contains("the host evaluates")),
             "{refused}"
         );
     }

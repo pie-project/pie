@@ -20,7 +20,6 @@ qmm.split_warps_per_sm = 29  # 3.4% faster end to end
 # ssm.gdn_scan_until = 56 reset to its default: the tune timed it 4.3% faster on gpt-oss-20b,
 # which never reads it here (a recurrent (SSM) path; it has none): the win was noise.
 sdpa.index_mma = true
-sdpa.index_radix = true
 # a paged decode of a group of at most eight query heads on the tensor-core kernel, as the H200 and B200:
 # gpt-oss-20b c1024 20.0k -> 20.5k, c512 17.3k -> 17.9k tok/s
 sdpa.decode.gqa = true
@@ -129,7 +128,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

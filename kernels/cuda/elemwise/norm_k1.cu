@@ -13,6 +13,7 @@
 
 #include "pie_layout.cuh"
 #include "device.cuh"
+#include "window.cuh"
 
 __device__ __forceinline__ float load_weight_f32(
     const void* weight, size_t idx, uint32_t weight_is_f32, uint32_t plus_one
@@ -27,29 +28,25 @@ __device__ __forceinline__ float load_weight_f32(
 // head_dim <= 2048, head_dim % 8 == 0): 1 uint4 per thread, single bf16->f32
 // conversion cached in float[8], 1 __syncthreads() across warps, zero fallback
 // branches.
-extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(
-    const pie::bf16* __restrict__ x,
-    const pie::bf16* __restrict__ weight,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t head_dim,
-    uint32_t weight_width,
-    float eps,
-    float plus_one_f
-) {
+__device__ __forceinline__ void pie_rmsnorm_fast_bf16_rows(pie::Live live,
+                                                           const pie::bf16* __restrict__ x,
+                                                           const pie::bf16* __restrict__ weight,
+                                                           pie::bf16* __restrict__ y,
+                                                           uint32_t live_rows_fallback,
+                                                           uint32_t width, uint32_t head_dim,
+                                                           uint32_t weight_width, float eps,
+                                                           float plus_one_f)
+{
     // A programmatic dependent (`kernel.pdl`): touch nothing until the
     // producer is done; this kernel's own dependents may launch from here.
     pie::pdl_wait();
     pie::pdl_launch();
-    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
     const uint32_t head = blockIdx.y;
 
-    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t base = static_cast<size_t>(row) * width + static_cast<size_t>(head) * head_dim;
     const uint32_t vecs = head_dim >> 3;
     float xv[8];
     float sum_sq = 0.0f;
@@ -98,30 +95,35 @@ extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(const pie::bf16* __restrict__ x,
+                                      const pie::bf16* __restrict__ weight,
+                                      pie::bf16* __restrict__ y, pie::FireWindow win,
+                                      uint32_t live_rows_fallback, uint32_t width,
+                                      uint32_t head_dim, uint32_t weight_width, float eps,
+                                      float plus_one_f)
+{
+    pie::windowed<&pie_rmsnorm_fast_bf16_rows>(win, pie::by_rows(x, width), weight,
+                                               pie::by_rows(y, width), live_rows_fallback, width,
+                                               head_dim, weight_width, eps, plus_one_f);
+}
+
 // F32 rows (a VAE's norms, held in f32 as its reference holds them): one
 // block a row's head, f32 or bf16 weight, scalar loads.
-extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_f32(
-    const float* __restrict__ x,
-    const void* __restrict__ weight,
-    float* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t head_dim,
-    uint32_t weight_width,
-    float eps,
-    uint32_t plus_one,
-    uint32_t has_weight,
-    uint32_t weight_is_f32
-) {
-    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+__device__ __forceinline__ void pie_rmsnorm_f32_rows(pie::Live live, const float* __restrict__ x,
+                                                     const void* __restrict__ weight,
+                                                     float* __restrict__ y,
+                                                     uint32_t live_rows_fallback, uint32_t width,
+                                                     uint32_t head_dim, uint32_t weight_width,
+                                                     float eps, uint32_t plus_one,
+                                                     uint32_t has_weight, uint32_t weight_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t heads = width / head_dim;
     const uint32_t row = blockIdx.x;
     const uint32_t head = blockIdx.y;
     if (row >= live_rows || head >= heads) return;
 
-    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t base = static_cast<size_t>(row) * width + static_cast<size_t>(head) * head_dim;
     const float* xr = x + base;
     float* yr = y + base;
 
@@ -151,28 +153,34 @@ extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_f32(
     }
 }
 
-extern "C" __global__ void pie_rmsnorm_bf16(
-    const pie::bf16* __restrict__ x,
-    const void* __restrict__ weight,
-    pie::bf16* __restrict__ y,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t width,
-    uint32_t head_dim,
-    uint32_t weight_width,
-    float eps,
-    uint32_t plus_one,
-    uint32_t has_weight,
-    uint32_t weight_is_f32
-) {
-    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_f32(const float* __restrict__ x, const void* __restrict__ weight,
+                                float* __restrict__ y, pie::FireWindow win,
+                                uint32_t live_rows_fallback, uint32_t width, uint32_t head_dim,
+                                uint32_t weight_width, float eps, uint32_t plus_one,
+                                uint32_t has_weight, uint32_t weight_is_f32)
+{
+    pie::windowed<&pie_rmsnorm_f32_rows>(win, pie::by_rows(x, width), weight,
+                                         pie::by_rows(y, width), live_rows_fallback, width,
+                                         head_dim, weight_width, eps, plus_one, has_weight,
+                                         weight_is_f32);
+}
+
+__device__ __forceinline__ void pie_rmsnorm_bf16_rows(pie::Live live,
+                                                      const pie::bf16* __restrict__ x,
+                                                      const void* __restrict__ weight,
+                                                      pie::bf16* __restrict__ y,
+                                                      uint32_t live_rows_fallback, uint32_t width,
+                                                      uint32_t head_dim, uint32_t weight_width,
+                                                      float eps, uint32_t plus_one,
+                                                      uint32_t has_weight, uint32_t weight_is_f32)
+{
+    const uint32_t live_rows = live.rows_or(live_rows_fallback);
     const uint32_t heads = width / head_dim;
     const uint32_t row = blockIdx.x;
     const uint32_t head = blockIdx.y;
     if (row >= live_rows || head >= heads) return;
 
-    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t base = static_cast<size_t>(row) * width + static_cast<size_t>(head) * head_dim;
     const pie::bf16* xr = x + base;
     pie::bf16* yr = y + base;
 
@@ -300,4 +308,16 @@ extern "C" __global__ void pie_rmsnorm_bf16(
             yr[c] = pie::f32_to_bf16(pie::bf16_to_f32(xr[c]) * inv_rms * w);
         }
     }
+}
+
+extern "C" __global__ void pie_rmsnorm_bf16(const pie::bf16* __restrict__ x, const void* __restrict__ weight,
+                                 pie::bf16* __restrict__ y, pie::FireWindow win,
+                                 uint32_t live_rows_fallback, uint32_t width, uint32_t head_dim,
+                                 uint32_t weight_width, float eps, uint32_t plus_one,
+                                 uint32_t has_weight, uint32_t weight_is_f32)
+{
+    pie::windowed<&pie_rmsnorm_bf16_rows>(win, pie::by_rows(x, width), weight,
+                                          pie::by_rows(y, width), live_rows_fallback, width,
+                                          head_dim, weight_width, eps, plus_one, has_weight,
+                                          weight_is_f32);
 }

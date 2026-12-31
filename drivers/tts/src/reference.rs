@@ -44,7 +44,9 @@ pub struct Trim {
 /// is raised to (`rms`; the speech is lowered by as much), how the
 /// transcript ends (`close`), whether the text it is spoken beside joins
 /// it after a space where it ends in a one-byte character (`spaced`), how
-/// the clip is trimmed, and how a long text is spoken in chunks.
+/// the clip is trimmed, how a long text is spoken in chunks, and how a chunk
+/// is cleaned (`clean`) once its frames are reckoned, then read in pinyin where
+/// it is Chinese (`pinyin`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ReferenceMeta {
     pub text: String,
@@ -54,6 +56,10 @@ pub struct ReferenceMeta {
     pub spaced: bool,
     pub trim: Trim,
     pub chunks: Chunks,
+    #[serde(default)]
+    pub clean: Vec<compat::clean::Step>,
+    #[serde(default)]
+    pub pinyin: bool,
 }
 
 /// How a long text is spoken, as the release's `chunk_text` and
@@ -287,6 +293,51 @@ fn pieces(clip: &Ms<'_>, split: Split, seek: u64) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The milliseconds `clip` is quieter than `db` for at its start and, past
+/// that, at its end, each in 10 ms steps: the lead from the start; the tail
+/// from the end, over the clip reversed (its steps count back from the last
+/// sample).
+fn edges(clip: &Ms<'_>, db_least: f32) -> (u64, u64) {
+    let len = clip.len();
+    let mut lead = 0;
+    while lead < len && clip.db(lead, lead + 10) < db_least {
+        lead += 10;
+    }
+    let back = Ms {
+        x: clip.slice(lead.min(len), len),
+        rate: clip.rate,
+    };
+    let (n, at) = (back.x.len(), |ms: u64| back.at(ms));
+    let mut tail = 0;
+    while tail < back.len() && db(&back.x[n - at(tail + 10)..n - at(tail)]) < db_least {
+        tail += 10;
+    }
+    (lead, tail)
+}
+
+/// `samples` at `rate` Hz, each silence of `split`, sought every `seek_ms`,
+/// cut to what it keeps beside its speech, and but `lead_ms` and `tail_ms` of
+/// the quiet at the ends.
+#[must_use]
+pub fn unsilenced(
+    samples: &[f32],
+    rate: u32,
+    split: Split,
+    seek_ms: u32,
+    [lead_ms, tail_ms]: [u32; 2],
+) -> Vec<f32> {
+    let clip = Ms { x: samples, rate };
+    let kept: Vec<f32> = (pieces(&clip, split, u64::from(seek_ms)).into_iter())
+        .flat_map(|(a, b)| clip.slice(a, b))
+        .copied()
+        .collect();
+    let kept = Ms { x: &kept, rate };
+    let (lead, tail) = edges(&kept, split.db);
+    let from = lead.saturating_sub(u64::from(lead_ms));
+    let to = kept.len() - tail.saturating_sub(u64::from(tail_ms));
+    kept.slice(from, to).to_vec()
+}
+
 /// `samples` at `rate` Hz trimmed as `trim` states.
 #[must_use]
 pub fn trimmed(samples: &[f32], rate: u32, trim: &Trim) -> Vec<f32> {
@@ -311,22 +362,12 @@ pub fn trimmed(samples: &[f32], rate: u32, trim: &Trim) -> Vec<f32> {
     }
     let most = (u64::from(trim.most_ms) * u64::from(rate) / 1000) as usize;
     kept.truncate(most);
-    // The edges, each in 10 ms steps: the lead from the start; the tail
-    // from the end, over the clip reversed (its steps count back from the
-    // last sample), then cut that many milliseconds short.
     let edge = Ms { x: &kept, rate };
-    let len = edge.len();
-    let mut lead = 0;
-    while lead < len && edge.db(lead, lead + 10) < trim.edge_db {
-        lead += 10;
-    }
-    let rest = edge.slice(lead.min(len), len);
-    let back = Ms { x: rest, rate };
-    let (n, at) = (rest.len(), |ms: u64| back.at(ms));
-    let mut tail = 0;
-    while tail < back.len() && db(&rest[n - at(tail + 10)..n - at(tail)]) < trim.edge_db {
-        tail += 10;
-    }
+    let (lead, tail) = edges(&edge, trim.edge_db);
+    let back = Ms {
+        x: edge.slice(lead.min(edge.len()), edge.len()),
+        rate,
+    };
     let mut out = back.slice(0, back.len() - tail.min(back.len())).to_vec();
     out.extend(std::iter::repeat_n(
         0.0,
@@ -370,15 +411,23 @@ pub fn paced(held: usize, transcript: &str, text: &str, pace: f32) -> (usize, us
 }
 
 /// A reference voice's prompt, made: the frames the reference holds and
-/// all the frames, each lane's steady columns a frame (the reference's mel,
-/// zero past it, then the text's row; the guidance's lane neither), the
-/// reference's log-mel, and the gain it was raised by.
+/// all the frames, each lane's reference's mel and text rows a frame (the
+/// mel zero past it; the guidance's lane neither), the reference's log-mel,
+/// and the gain it was raised by.
 pub struct Prompted {
     pub held: usize,
     pub frames: usize,
-    pub steady: [Vec<f32>; 2],
+    pub steady: [Steady; 2],
     pub heard: Vec<f32>,
     pub gain: f32,
+}
+
+/// What a lane's every step reads of its prompt: the reference's mel and
+/// the text's rows, each a row a frame.
+#[derive(Clone, Debug)]
+pub struct Steady {
+    pub mel: Vec<f32>,
+    pub text: Vec<f32>,
 }
 
 impl ReferenceMeta {
@@ -447,21 +496,25 @@ impl ReferenceMeta {
         let bins = self.mel.bins;
         let (samples, gain) = self.heard(reference, rate);
         let (heard, heard_frames) = mel::log_mel(&samples, rate, self.mel)?;
-        let ids = model::encode(&format!("{}{text}", self.joined(reference)));
+        let said = format!("{}{text}", self.joined(reference));
+        let said = compat::clean::clean(&said, &self.clean);
+        let ids = match self.pinyin && crate::chinese::holds(&said) {
+            true => crate::chinese::encoded(&said).await?,
+            false => model::encode(&said),
+        };
         let (held, frames) = self.frames(samples.len(), reference, text);
         let frames = frames.max(ids.len().max(heard_frames) + 1);
         let [on, off] = text_rows(lane, &ids, frames, pipe).await?;
-        let tw = on.len() / frames;
-        let cols = bins + tw;
-        let mut steady = [vec![0f32; frames * cols], vec![0f32; frames * cols]];
-        for f in 0..frames {
-            let row = &mut steady[0][f * cols..(f + 1) * cols];
-            if f < heard_frames {
-                row[..bins].copy_from_slice(&heard[f * bins..(f + 1) * bins]);
-            }
-            row[bins..].copy_from_slice(&on[f * tw..(f + 1) * tw]);
-            steady[1][f * cols + bins..(f + 1) * cols].copy_from_slice(&off[f * tw..(f + 1) * tw]);
-        }
+        let mut mel = heard[..heard_frames.min(frames) * bins].to_vec();
+        mel.resize(frames * bins, 0.0);
+        let none = vec![0f32; frames * bins];
+        let steady = [
+            Steady { mel, text: on },
+            Steady {
+                mel: none,
+                text: off,
+            },
+        ];
         Ok(Prompted {
             held,
             frames,
@@ -638,6 +691,8 @@ mod tests {
             spaced: true,
             trim: trim(),
             chunks: chunks(),
+            clean: Vec::new(),
+            pinyin: false,
         };
         // A hiss under the edges' loudness, trimmed away.
         let hiss = |ms: usize| -> Vec<f32> {

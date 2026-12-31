@@ -1,8 +1,7 @@
 //! Products over an attention's heads (`linear.batched_matmul` within each,
 //! `linear.mix_heads` across them) from `linear/heads.hip`.
 
-use dtype::Dtype;
-
+use crate::kernels_cuda::attn::kv::element;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, kernel, refuse, stated};
 use crate::kernels_cuda::tensor::Tensor;
@@ -70,10 +69,10 @@ fn fire(
     [across, down]: [u32; 2],
     w_transposed: bool,
 ) -> Result<(), Error> {
-    for t in [act, w, y] {
-        if t.dtype != Dtype::Bf16 {
-            return Err(refuse(op, format!("a {:?} plane: it takes bf16", t.dtype)));
-        }
+    let t = element(op, act.dtype)?;
+    if w.dtype != act.dtype || y.dtype != act.dtype {
+        let held = [act, w, y].map(|t| t.dtype);
+        return Err(refuse(op, format!("planes of one element, not {held:?}")));
     }
     let weight = u64::from(w.rows) * u64::from(w.width);
     if held.contains(&0)
@@ -96,7 +95,7 @@ fn fire(
         op,
         Fire::at(kernel(
             "linear/heads.hip",
-            &format!("::pie::linear::{entry}<::pie::bf16, {w_transposed}>"),
+            &format!("::pie::linear::{entry}<{t}, {w_transposed}>"),
         ))
         .apply(Launch::grid([across, down, y.rows], [BLOCK, 1, 1])),
         &[

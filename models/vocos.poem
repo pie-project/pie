@@ -9,9 +9,9 @@ load("./lib/vocos.poem", "vocos")
 
 def vocos_program(c):
     """Vocos of dimensions `c`, alone."""
-    # Alone it vocodes a clip of any length: no most a lane
-    # (`unbounded()`), each deployment seating it from the room it has.
-    s = struct(vocoder = vocos(c, rows = unbounded()))
+    # Alone it vocodes a clip of any length: no most a lane, each
+    # deployment seating it from the room it has.
+    s = struct(vocoder = vocos(c))
 
     def forward(s, inputs):
         switch("reading", ["vocoder"])
@@ -39,7 +39,7 @@ SIZES = {
 
 def config(size = "mel_24khz", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`dim = 256`)."""
     return sized("Vocos", SIZES, size, overrides = overrides)
 

@@ -646,10 +646,12 @@ impl<'r, 't> Walk<'r, 't> {
     }
 
     /// Whether the policy cuts the bank `p` by its experts, and it is so
-    /// cut: its experts split evenly across the ranks.
+    /// cut: its experts split evenly across the ranks. An adapter's bank is not:
+    /// its routes count the experts of every adapter before its own.
     fn cut_experts(&mut self, p: usize) -> bool {
         let world = u64::from(self.reading.world);
         self.reading.policy.experts == Experts::Cut
+            && p < self.trace().params.len()
             && self.reading.logical[p]
                 .as_ref()
                 .and_then(|shape| shape.first())

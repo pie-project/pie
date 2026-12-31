@@ -92,6 +92,12 @@ fn a_hashers_lanes_behind_another_window_land_what_they_do_alone() {
                     None,
                     Tensor::new(out, n32, HEADS as u32, Dtype::I32),
                     row0,
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(
+                        id,
+                        n32,
+                        1,
+                        Dtype::I32,
+                    )),
                 )
             });
             g.down_u32(out, n * HEADS)
@@ -131,6 +137,12 @@ fn a_hashers_lanes_behind_another_window_land_what_they_do_alone() {
                     None,
                     Tensor::new(out, n32, HEADS as u32, Dtype::I32),
                     row0,
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(
+                        id,
+                        n32,
+                        1,
+                        Dtype::I32,
+                    )),
                 )
             });
             g.down_u32(out, n * HEADS)
@@ -201,6 +213,7 @@ fn a_mapped_window_hashes_as_the_host_does() {
             Some(table),
             landed,
             0,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(id),
         )
     });
     let want = [
@@ -228,6 +241,7 @@ fn a_mapped_window_hashes_as_the_host_does() {
             Some(table),
             landed,
             0,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(token),
         )
     });
     assert_eq!(gpu.down_u32(out, HEADS), hashed(22, [40, 13], &map));

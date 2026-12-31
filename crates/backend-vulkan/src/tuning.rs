@@ -11,6 +11,8 @@ pub const FACTS: &[Var] = &[
     // Multiprocessors or compute units; absent where no extension says.
     Var::fixed("cores", Domain::COUNT),
     Var::fixed("coopmat", Domain::Bool),
+    // Cooperative matrices of bf16 (VK_KHR_shader_bfloat16).
+    Var::fixed("coopmat_bf16", Domain::Bool),
     // A discrete GPU (`VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`).
     Var::fixed("discrete", Domain::Bool),
 ];
@@ -126,10 +128,14 @@ pub enum GemmPath {
     Coopmat,
 }
 
-/// Cooperative-matrix tiles where the path takes them.
-fn gemm_tactic(coopmat: bool) -> backend_gpu::kernels_slang::linear::gemm::Tactic {
+/// Cooperative-matrix tiles where the path takes them: of bf16 values where
+/// the device multiplies those and holds the tile in workgroup memory, else of
+/// halves.
+fn gemm_tactic(coopmat: bool, limits: Limits) -> backend_gpu::kernels_slang::linear::gemm::Tactic {
     backend_gpu::kernels_slang::linear::gemm::Tactic {
-        tier: if coopmat {
+        tier: if coopmat && limits.coopmat_bf16 && limits.shared_bytes >= BF16_TILE_BYTES {
+            backend_gpu::kernels_slang::Tier::Bf16Matrix
+        } else if coopmat {
             backend_gpu::kernels_slang::Tier::Coopmat
         } else {
             backend_gpu::kernels_slang::Tier::Baseline
@@ -141,12 +147,25 @@ fn gemm_tactic(coopmat: bool) -> backend_gpu::kernels_slang::linear::gemm::Tacti
     }
 }
 
+/// The workgroup memory `linear/gemm.slang`'s tile of bf16 matrices takes.
+pub(crate) const BF16_TILE_BYTES: u32 = 24 << 10;
+
 /// How routed (mixture-of-experts) matmuls read their sorted rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
 #[decision(id = "kernel.moe.path", default = "tiled", tune = search)]
 pub enum MoePath {
     Tiled,
     #[requires("coopmat")]
+    Coopmat,
+}
+
+/// How attention over stated segments scores its keys: tiles of cooperative
+/// matrices where the device multiplies bf16 ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.attn.dense.path", default = "tiled", tune = search)]
+pub enum DenseAttention {
+    Tiled,
+    #[requires("coopmat_bf16")]
     Coopmat,
 }
 
@@ -190,6 +209,7 @@ pub fn register(registry: &mut Registry) {
         .add::<Qmm>()
         .add::<GemmPath>()
         .add::<MoePath>()
+        .add::<DenseAttention>()
         .add::<MoeTileRows>()
         .add::<SdpaTileRowsPerRequest>()
         .add::<DecodeSplit>()
@@ -224,6 +244,8 @@ pub struct Limits {
     pub shared_bytes: u32,
     /// `maxComputeWorkGroupInvocations`.
     pub invocations: u32,
+    /// Whether its cooperative matrices multiply bf16 values.
+    pub coopmat_bf16: bool,
 }
 
 impl Limits {
@@ -233,6 +255,7 @@ impl Limits {
         lanes: 32,
         shared_bytes: 32 << 10,
         invocations: 1024,
+        coopmat_bf16: false,
     };
 }
 
@@ -407,7 +430,7 @@ impl backend_gpu::backend::Tactics for Tuning {
         _tier: backend_gpu::kernels_slang::Tier,
         rows: u32,
     ) -> backend_gpu::kernels_slang::linear::gemm::Tactic {
-        gemm_tactic(self.gemm_coopmat(rows))
+        gemm_tactic(self.gemm_coopmat(rows), self.limits)
     }
 
     /// The tactic of each path the profile takes over those rows.
@@ -418,7 +441,7 @@ impl backend_gpu::backend::Tactics for Tuning {
     ) -> Vec<backend_gpu::kernels_slang::linear::gemm::Tactic> {
         let mut tactics = Vec::new();
         for path in self.gemm_paths(capacity) {
-            let tactic = gemm_tactic(path == GemmPath::Coopmat);
+            let tactic = gemm_tactic(path == GemmPath::Coopmat, self.limits);
             if !tactics.contains(&tactic) {
                 tactics.push(tactic);
             }
@@ -434,7 +457,9 @@ impl backend_gpu::backend::Tactics for Tuning {
         backend_gpu::kernels_slang::linear::moe::select::Batch {
             tile: self.moe_tile_rows(pairs, experts),
             padded: self.moe_sorted_rows(pairs, experts),
-            tier: if self.moe_coopmat() {
+            tier: if self.moe_coopmat() && self.limits.coopmat_bf16 {
+                backend_gpu::kernels_slang::Tier::Bf16Matrix
+            } else if self.moe_coopmat() {
                 backend_gpu::kernels_slang::Tier::Coopmat
             } else {
                 backend_gpu::kernels_slang::Tier::Baseline
@@ -448,6 +473,15 @@ impl backend_gpu::backend::Tactics for Tuning {
         _tier: backend_gpu::kernels_slang::Tier,
     ) -> backend_gpu::kernels_slang::Tier {
         backend_gpu::kernels_slang::Tier::Baseline
+    }
+
+    fn dense_attention(&self) -> backend_gpu::kernels_slang::Tier {
+        let fits =
+            self.limits.shared_bytes >= backend_gpu::kernels_slang::attn::dense::MATRIX_SHARED;
+        match self.profile.get::<DenseAttention>() {
+            DenseAttention::Coopmat if fits => backend_gpu::kernels_slang::Tier::Bf16Matrix,
+            _ => backend_gpu::kernels_slang::Tier::Baseline,
+        }
     }
 
     fn lora_tier(&self) -> backend_gpu::kernels_slang::Tier {
@@ -466,7 +500,12 @@ impl backend_gpu::backend::Tactics for Tuning {
         let limits = self.limits;
         let shuffles = limits.lanes >= 16 && limits.invocations >= 256;
         backend_gpu::kernels_slang::attn::sdpa::Tactic {
-            tier: backend_gpu::kernels_slang::Tier::Subgroup,
+            // (the narrowest walk's registers hold a head over 8 lanes)
+            tier: if limits.lanes >= 8 {
+                backend_gpu::kernels_slang::Tier::Subgroup
+            } else {
+                backend_gpu::kernels_slang::Tier::Baseline
+            },
             narrow: limits.lanes < 32,
             decode_threads: self.sdpa_decode_threads(head_dim),
             tile_rows: if shuffles { 16 } else { self.sdpa_tile_rows() },
@@ -520,13 +559,14 @@ mod tests {
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         let t = Tuning::new(profile, Limits::ASSUMED);
         let tier = backend_gpu::kernels_slang::Tier::Coopmat;
-        let kernels = |tactic| {
+        let kernels = |tactic, capacity| {
             gemm::kernels(
                 backend_gpu::kernels_slang::Target::Spirv,
                 tactic,
                 "linear.matmul",
                 1024,
                 1024,
+                capacity,
             )
             .unwrap()
             .into_iter()
@@ -541,10 +581,10 @@ mod tests {
             let named: Vec<_> = t
                 .gemm_tactics(tier, capacity)
                 .into_iter()
-                .flat_map(kernels)
+                .flat_map(|tactic| kernels(tactic, capacity))
                 .collect();
             for rows in 1..=capacity {
-                for kernel in kernels(t.gemm(tier, rows)) {
+                for kernel in kernels(t.gemm(tier, rows), capacity) {
                     assert!(
                         named.contains(&kernel),
                         "a fire of {rows} rows takes {kernel:?}, which a load of up to \
@@ -553,6 +593,29 @@ mod tests {
                 }
             }
             assert_eq!(named.contains(&coopmat), capacity >= 96, "{capacity} rows");
+        }
+    }
+
+    /// The tile of bf16 matrices is taken where the device multiplies them and
+    /// holds it in workgroup memory; the path still decides.
+    #[test]
+    fn matrices_multiply_bf16_where_the_device_does() {
+        use backend_gpu::kernels_slang::Tier;
+        let device = Limits {
+            coopmat_bf16: true,
+            ..Limits::ASSUMED
+        };
+        let small = Limits {
+            shared_bytes: 16 << 10,
+            ..device
+        };
+        for (coopmat, limits, tier) in [
+            (true, device, Tier::Bf16Matrix),
+            (true, small, Tier::Coopmat),
+            (true, Limits::ASSUMED, Tier::Coopmat),
+            (false, device, Tier::Baseline),
+        ] {
+            assert_eq!(gemm_tactic(coopmat, limits).tier, tier, "{limits:?}");
         }
     }
 }

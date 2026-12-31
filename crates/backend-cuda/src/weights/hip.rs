@@ -19,12 +19,13 @@ use crate::run::WeightRow;
 pub(super) fn refuse_k_quants(trace: &Trace) -> Result<()> {
     match trace.params.iter().find(|param| {
         matches!(param.dtype, Dtype::U2g16k | Dtype::I3g16k)
-            || crate::UNREAD_STORED.contains(&param.dtype)
+            || (crate::UNREAD_STORED.iter())
+                .any(|unread| unread.holds(param.dtype, &poem::Weight::of_plane(param).shape))
     }) {
         Some(param) => Err(Fault::Param {
             name: param.name.clone(),
-            why: "is a GGUF K-quant (q2_k or q3_k) or PTQ1_0 bank, which rocm has no products for; \
-                  serve a bf16, u4g64 or mxfp4 deployment of this model",
+            why: "is a GGUF K-quant (q2_k or q3_k), PTQ1_0 or dense MXFP4 weight, which rocm has \
+                  no products for; serve a bf16 or u4g64 deployment of this model",
         }),
         None => Ok(()),
     }

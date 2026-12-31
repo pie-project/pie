@@ -79,7 +79,7 @@ fn a_selection_s_mean_pools_its_own_rows_past_another_stream_s() {
         shape: None,
     };
     let fired = engine
-        .submit(&FrameSubmission::of(step))
+        .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
         .and_then(|mut ticket| engine.settle_frame(&mut ticket).map(|()| ticket));
     let ticket = match fired {
         Ok(ticket) => ticket,

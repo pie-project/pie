@@ -425,13 +425,23 @@ impl Bench {
         let exe = client
             .compile(text)
             .map_err(|e| format!("{e}\n--- module ---\n{text}"))?;
+        // (a parameter the module reads of the host's memory lies there)
+        let pinned = client
+            .memory(dev, "pinned_host")
+            .map_err(|e| e.to_string())?;
+        let main = text.split("@main(").nth(1).unwrap_or_default();
+        let main = main.split(") ->").next().unwrap_or_default();
+        let mut hosted = (main.split("tensor<").skip(1))
+            .map(|param| param.contains("mhlo.memory_kind = \"pinned_host\""));
         let mut uploads = Vec::with_capacity(params.len());
         for &b in params {
             let a = &self.arrays[b as usize];
+            let memory = pinned.filter(|_| hosted.next().unwrap_or(false));
             uploads.push(
                 client
-                    .upload(
+                    .upload_to(
                         dev,
+                        memory,
                         &a.bytes,
                         element_type(a.dtype),
                         &[i64::from(a.rows), i64::from(a.width)],

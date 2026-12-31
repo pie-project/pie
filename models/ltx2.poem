@@ -1,28 +1,26 @@
-# LTX-2 as a program: `def model(size, kv_dtype)` is the program its
-# arguments name (`-a size=2p5`), `ltx2(c)` the model of dimensions
-# `c`. Lightricks' audio-video DiT, its video and audio streams
-# attending each other, with a Gemma 4 12B text encoder and its connector
-# projections, and the causal 3D video VAE's decoder. Its readings: `text`,
-# `vae.decode`, `denoise` and `schedule`, the flow schedule it samples under (its eight distilled
-# sigmas, resampled to the steps asked). Its blocks' attention projections and
-# feed-forwards are the group `blocks`, its text encoder's layers' projections
-# the group `text`, the rest of its projections and tables the group `proj`;
-# the VAE states its own dtypes.
+# LTX-2 as a program: `def model(size, kv_dtype)` is the program its arguments
+# name (`-a size=2p5`), `ltx2(c)` the model of dimensions `c`. Lightricks'
+# audio-video DiT, its video and audio streams attending each other, with a
+# Gemma 4 12B text encoder and its connector projections, and the causal 3D
+# video VAE's decoder, or (`-a decoder=diffusion`) the diffusion decoder its
+# release's quick start names. Its readings: `text`, `vae.decode`, `denoise` and
+# `schedule`, the flow schedule it samples under (its eight distilled sigmas,
+# resampled to the steps asked).
 
 load("./lib/bigvgan.poem", "aa_generator", "polyphase")
-load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "clamp", "gate_sigmoid_mul_heads", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_or_linear_flow_sigmas")
-load("./lib/sizes.poem", "published", "sized")
+load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU timestep embedder returning `(emb, hidden)`."""
     s = struct(
-        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
-        linear_2 = linear(dim, dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, dim, bias = True),
+        linear_2 = linear(dim, dim, bias = True),
     )
 
     def forward(s, x):
@@ -35,7 +33,7 @@ def adaln(dim, slices):
     """Timestep adaLN modulation head emitting `slices * dim` shifts/scales/gates."""
     s = struct(
         embed = embedder(256, dim),
-        proj = linear(dim, slices * dim, group = "proj", bias = True),
+        proj = linear(dim, slices * dim, bias = True),
     )
 
     def forward(s, sin):
@@ -44,9 +42,9 @@ def adaln(dim, slices):
 
     return module(s, forward)
 
-def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
+def gated_attention(dim, heads, head_dim, within, ctx = None):
     """Per-head sigmoid-gated self- or cross-attention with full-width Q/K RMSNorm,
-    its query, key, value and output projections of the group `group`."""
+    its query, key, value and output projections."""
     inner = heads * head_dim
     kv_in = dim if ctx == None else ctx
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
@@ -54,18 +52,17 @@ def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
     thetas = [10000.0] * 4
     gate_scale = 2.0
     s = struct(
-        q = linear(dim, inner, group = group, bias = True),
-        k = linear(kv_in, inner, group = group, bias = True),
-        v = linear(kv_in, inner, group = group, bias = True),
+        q = linear(dim, inner, bias = True),
+        k = linear(kv_in, inner, bias = True),
+        v = linear(kv_in, inner, bias = True),
         q_norm = rmsnorm(inner, eps = eps),
         k_norm = rmsnorm(inner, eps = eps),
-        gate = linear(dim, heads, group = "proj", bias = True),
-        out = linear(inner, dim, group = group, bias = True),
+        gate = linear(dim, heads, bias = True),
+        out = linear(inner, dim, bias = True),
     )
 
-    def forward(s, h, qg, kv = None, kg = None, rope = None):
+    def forward(s, h, kv = None, rope = None):
         kv_src = h if kv == None else kv
-        over = qg if kg == None else kg
         q = s.q_norm(s.q(h))
         k = s.k_norm(s.k(kv_src))
         v = s.v(kv_src)
@@ -73,28 +70,18 @@ def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
             q_pos, k_pos, rope_dims = rope
             q = ops.elemwise.rope_axes(q, q_pos, rope_dims, thetas, "split_ladder", head_dim, head_dim)
             k = ops.elemwise.rope_axes(k, k_pos, rope_dims, thetas, "split_ladder", head_dim, head_dim)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(q, qg.perm),
-            ops.gather.pack_rows(k, over.perm),
-            ops.gather.pack_rows(v, over.perm),
-            qg.csr,
-            over.csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        o = ops.gather.unpack_rows(o, qg.perm)
+        o = ops.attention(q, k, v, head_dim, sm_scale, within = within)
         return s.out(gate_sigmoid_mul_heads(o, s.gate(h), head_dim, gate_scale))
 
     return module(s, forward)
 
-def ffn(dim, mult, bias, group = "proj"):
+def ffn(dim, mult, bias):
     """Approximate-GELU feed-forward network with optional linear bias, of the
     group `group`."""
     inner = dim * mult
     s = struct(
-        up = linear(dim, inner, group = group, bias = bias),
-        down = linear(inner, dim, group = group, bias = bias),
+        up = linear(dim, inner, bias = bias),
+        down = linear(inner, dim, bias = bias),
     )
 
     def forward(s, h):
@@ -110,33 +97,33 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
         av_ss_table = weight([4 * width], dtype.f32),
         av_gate_table = weight([width], dtype.f32),
         prompt_table = weight([2 * width], dtype.f32),
-        self_attn = gated_attention(width, heads, head_dim, group = "blocks"),
-        cross = gated_attention(width, heads, head_dim, ctx_dim, group = "blocks"),
-        ffn = ffn(width, 4, bias, group = "blocks"),
+        self_attn = gated_attention(width, heads, head_dim, "request"),
+        cross = gated_attention(width, heads, head_dim, "request", ctx_dim),
+        ffn = ffn(width, 4, bias),
     )
 
-    def forward(s, x, ctx, mods, prompt, g, cg):
-        e = add_bias(s.table, copy(mods.proj9))
+    def forward(s, x, ctx, mods, prompt, positions):
+        e = add_bias(s.table, mods.proj9)
         msa_ss, rem = ops.gather.split_cols(e, 2 * width)
         msa_gate, rem = ops.gather.split_cols(rem, width)
         mlp_ss, rem = ops.gather.split_cols(rem, 2 * width)
         mlp_gate, rem = ops.gather.split_cols(rem, width)
         q_ss, q_gate = ops.gather.split_cols(rem, 2 * width)
 
-        av_e = add_bias(s.av_ss_table, copy(mods.av_ss))
+        av_e = add_bias(s.av_ss_table, mods.av_ss)
         a2v_ss, v2a_ss = ops.gather.split_cols(av_e, 2 * width)
-        av_gate = add_bias(s.av_gate_table, copy(mods.av_gate))
-        prompt_ss = add_bias(s.prompt_table, copy(prompt))
+        av_gate = add_bias(s.av_gate_table, mods.av_gate)
+        prompt_ss = add_bias(s.prompt_table, prompt)
 
-        c_mod = modulate(ctx, prompt_ss, cg.lanes, "scale_shift")
+        c_mod = modulate(ctx, prompt_ss, "scale_shift")
 
-        h = modulate(rmsnorm_no_scale(x, width, eps), msa_ss, g.lanes, "scale_shift")
-        o = s.self_attn(h, g, rope = (g.positions, g.positions, rope_dims))
-        x = gated_residual_add(x, msa_gate, o, g.lanes)
+        h = modulate(rmsnorm_no_scale(x, width, eps), msa_ss, "scale_shift")
+        o = s.self_attn(h, rope = (positions, positions, rope_dims))
+        x = gated_residual_add(x, msa_gate, o)
 
-        h = modulate(rmsnorm_no_scale(x, width, eps), q_ss, g.lanes, "scale_shift")
-        o = s.cross(h, g, kv = c_mod, kg = cg)
-        x = gated_residual_add(x, q_gate, o, g.lanes)
+        h = modulate(rmsnorm_no_scale(x, width, eps), q_ss, "scale_shift")
+        o = s.cross(h, kv = c_mod)
+        x = gated_residual_add(x, q_gate, o)
         return (x, mlp_ss, mlp_gate, a2v_ss, v2a_ss, av_gate)
 
     return module(s, forward)
@@ -152,37 +139,33 @@ def block(c):
     s = struct(
         video = stream_side(dim, c.heads, c.head_dim, c.cross_dim, False, rope_dims),
         audio = stream_side(audio_dim, c.audio_heads, c.audio_head_dim, c.audio_cross_dim, True, audio_rope_dims),
-        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, audio_dim, group = "blocks"),
-        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, dim, group = "blocks"),
+        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, "request", audio_dim),
+        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, "request", dim),
     )
 
-    def forward(s, xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx, actx, vg, ag, v_time, cg, acg):
-        xv, v_mlp_ss, v_mlp_gate, v_a2v_ss, v_v2a_ss, v_av_gate = s.video(xv, ctx, mods_v, prompt_v, vg, cg)
-        xa, a_mlp_ss, a_mlp_gate, a_a2v_ss, a_v2a_ss, a_av_gate = s.audio(xa, actx, mods_a, prompt_a, ag, acg)
+    def forward(s, xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx, actx, v_pos, a_pos, v_time):
+        xv, v_mlp_ss, v_mlp_gate, v_a2v_ss, v_v2a_ss, v_av_gate = s.video(xv, ctx, mods_v, prompt_v, v_pos)
+        xa, a_mlp_ss, a_mlp_gate, a_a2v_ss, a_v2a_ss, a_av_gate = s.audio(xa, actx, mods_a, prompt_a, a_pos)
 
         nv = rmsnorm_no_scale(xv, dim, eps)
         na = rmsnorm_no_scale(xa, audio_dim, eps)
 
         o_a2v = s.a2v(
-            modulate(nv, v_a2v_ss, vg.lanes, "scale_shift"),
-            vg,
-            kv = modulate(na, a_a2v_ss, ag.lanes, "scale_shift"),
-            kg = ag,
-            rope = (v_time, ag.positions, audio_rope_dims),
+            modulate(nv, v_a2v_ss, "scale_shift"),
+            kv = modulate(na, a_a2v_ss, "scale_shift"),
+            rope = (v_time, a_pos, audio_rope_dims),
         )
-        xv = gated_residual_add(xv, v_av_gate, o_a2v, vg.lanes)
+        xv = gated_residual_add(xv, v_av_gate, o_a2v)
 
         o_v2a = s.v2a(
-            modulate(na, a_v2a_ss, ag.lanes, "scale_shift"),
-            ag,
-            kv = modulate(nv, v_v2a_ss, vg.lanes, "scale_shift"),
-            kg = vg,
-            rope = (ag.positions, v_time, audio_rope_dims),
+            modulate(na, a_v2a_ss, "scale_shift"),
+            kv = modulate(nv, v_v2a_ss, "scale_shift"),
+            rope = (a_pos, v_time, audio_rope_dims),
         )
-        xa = gated_residual_add(xa, a_av_gate, o_v2a, ag.lanes)
+        xa = gated_residual_add(xa, a_av_gate, o_v2a)
 
-        xv = gated_residual_add(xv, v_mlp_gate, s.video.ffn(modulate(rmsnorm_no_scale(xv, dim, eps), v_mlp_ss, vg.lanes, "scale_shift")), vg.lanes)
-        xa = gated_residual_add(xa, a_mlp_gate, s.audio.ffn(modulate(rmsnorm_no_scale(xa, audio_dim, eps), a_mlp_ss, ag.lanes, "scale_shift")), ag.lanes)
+        xv = gated_residual_add(xv, v_mlp_gate, s.video.ffn(modulate(rmsnorm_no_scale(xv, dim, eps), v_mlp_ss, "scale_shift")))
+        xa = gated_residual_add(xa, a_mlp_gate, s.audio.ffn(modulate(rmsnorm_no_scale(xa, audio_dim, eps), a_mlp_ss, "scale_shift")))
         return (xv, xa)
 
     return module(s, forward)
@@ -190,13 +173,13 @@ def block(c):
 def stream_head(channels, dim):
     """Per-modality patch embedding, timestep adaLN heads, and final unpatch projection."""
     s = struct(
-        patchify = linear(channels, dim, group = "proj", bias = True),
+        patchify = linear(channels, dim, bias = True),
         adaln = adaln(dim, 9),
         av_ss = adaln(dim, 4),
         av_gate = adaln(dim, 1),
-        head_proj = linear(dim, 2 * dim, group = "proj", bias = True),
+        head_proj = linear(dim, 2 * dim, bias = True),
         head_table = weight([2 * dim], dtype.f32),
-        proj_out = linear(dim, channels, group = "proj", bias = True),
+        proj_out = linear(dim, channels, bias = True),
     )
 
     def forward(s, t):
@@ -214,12 +197,12 @@ def connector_block(dim, heads, head_dim):
     eps = 1e-6
     rope_dims = [dim, 0, 0, 0]
     s = struct(
-        attn = gated_attention(dim, heads, head_dim),
+        attn = gated_attention(dim, heads, head_dim, "stream"),
         ffn = ffn(dim, 4, True),
     )
 
-    def forward(s, h, g):
-        o = s.attn(rmsnorm_no_scale(h, dim, eps), g, rope = (g.positions, g.positions, rope_dims))
+    def forward(s, h, positions):
+        o = s.attn(rmsnorm_no_scale(h, dim, eps), rope = (positions, positions, rope_dims))
         h = residual_add(o, h)
         return residual_add(s.ffn(rmsnorm_no_scale(h, dim, eps)), h)
 
@@ -241,21 +224,16 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side):
         j, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 1)
         given = fact.switch("positions", "given")
         # Given positions are the video's three a row; a prompt row's is the first.
-        stated, _ = ops.gather.split_cols(arm.on(given).input("positions", dtype.f32, "row", 3), 1)
-        t = ops.elemwise.scale(f32(half_pi * 2.0 / conn_rope_base), copy(j).on(~given))
+        stated, _ = ops.gather.split_cols(arm.on(given).input("positions", "row", 3, dtype.f32), 1)
+        t = ops.elemwise.scale(f32(half_pi * 2.0 / conn_rope_base), j.on(~given))
         positions = merge([stated, add_bias(minus_half_pi, t)])
-        g = struct(
-            positions = positions,
-            perm = arm.row_permutation(),
-            csr = arm.lane_indptr(),
-        )
-        length = ops.gather.rows(arm.input("length", dtype.f32, "lane", 1), arm.request_of_token())
+        length = arm.input("length", "lane", 1, dtype.f32).expand_as(arm)
         pad = clamp(add_bias(one, ops.elemwise.add(j, ops.elemwise.scale(-1.0, length))), 0.0, 1.0)
-        x = arm.input("context", dtype.bf16, "row", cross_dim + audio_cross_dim, rows = text_len)
+        x = arm.input("context", "row", cross_dim + audio_cross_dim, rows = text_len)
         x = ops.gather.split_cols(x, cross_dim)[side]
         h = residual_add(ops.gather.embed_weighted(arm.positions(), pad, s.registers, text_len), x)
         for b in s.blocks:
-            h = b(h, g)
+            h = b(h, positions)
         return h
 
     return module(s, forward)
@@ -299,49 +277,45 @@ def denoiser(c):
         vid, aud = media.on(stream("latents")), media.on(~stream("latents"))
 
         def causal_mid(index, k, start, end):
-            first = clamp(add_bias(start, ops.elemwise.scale(float(k), copy(index))), 0.0, 3.0e38)
-            last = add_bias(end, ops.elemwise.scale(float(k), copy(index)))
+            first = clamp(add_bias(start, ops.elemwise.scale(float(k), index)), 0.0, 3.0e38)
+            last = add_bias(end, ops.elemwise.scale(float(k), index))
             return ops.elemwise.add(first, last)
 
         given = fact.switch("positions", "given")
 
         # Video positions: pixel-space midpoint (time in seconds) scaled to [-pi/2, pi/2].
-        v_stated = vid.on(given).input("positions", dtype.f32, "row", 3)
+        v_stated = vid.on(given).input("positions", "row", 3, dtype.f32)
         v_rows = vid.on(~given)
         v_cells, _ = ops.gather.split_cols(ops.conv.cells(v_rows.token_grid(patch), v_rows.positions(), 0), 3)
         v_t, v_hw = ops.gather.split_cols(v_cells, 1)
         v_span = causal_mid(v_t, video_t, s.video_start, s.video_end)
-        fps = ops.gather.rows(v_rows.input("fps", dtype.f32, "lane", 1), v_rows.request_of_token())
+        fps = v_rows.input("fps", "lane", 1, dtype.f32).expand_as(v_rows)
         v_t = add_bias(s.minus_half_pi, ops.elemwise.scale(f32(0.5 * half_pi * 2.0 / rope_base_t), ops.elemwise.div(v_span, fps)))
         v_hw = add_bias(s.hw_bias, ops.elemwise.scale(f32(half_pi * 2.0 * float(video_s) / rope_base_hw), v_hw))
         v_pos = merge([v_stated, ops.gather.concat_cols([v_t, v_hw])])
 
         # Audio positions: latent frame midpoint in seconds scaled to [-pi/2, pi/2].
         # (a sound row's given position the first of the three)
-        a_stated, _ = ops.gather.split_cols(aud.on(given).input("positions", dtype.f32, "row", 3), 1)
+        a_stated, _ = ops.gather.split_cols(aud.on(given).input("positions", "row", 3, dtype.f32), 1)
         a_rows = aud.on(~given)
         a_f, _ = ops.gather.split_cols(ops.conv.cells(a_rows.token_grid(patch), a_rows.positions(), 0), 1)
         a_span = causal_mid(a_f, audio_comp, s.audio_start, s.audio_end)
         a_pos = merge([a_stated, add_bias(s.minus_half_pi, ops.elemwise.scale(f32(0.5 * audio_hop * half_pi * 2.0 / rope_base_t), a_span))])
 
-        vg = struct(lanes = vid.request_of_token(), positions = v_pos, perm = vid.row_permutation(), csr = vid.group_indptr())
-        ag = struct(lanes = aud.request_of_token(), positions = a_pos, perm = aud.row_permutation(), csr = aud.group_indptr())
-        cg = struct(lanes = ctx.request_of_token(), perm = ctx.row_permutation(), csr = ctx.group_indptr())
-        acg = struct(lanes = actx.request_of_token(), perm = actx.row_permutation(), csr = actx.group_indptr())
-        v_time, _ = ops.gather.split_cols(vg.positions, 1)
+        v_time, _ = ops.gather.split_cols(v_pos, 1)
 
-        mods_v = s.video(vid.input("timestep", dtype.f32, "lane", 1))
-        mods_a = s.audio(aud.input("timestep", dtype.f32, "lane", 1))
-        prompt_v, _ = s.prompt(sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
-        prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
+        mods_v = s.video(vid.input("timestep", "lane", 1, dtype.f32))
+        mods_a = s.audio(aud.input("timestep", "lane", 1, dtype.f32))
+        prompt_v, _ = s.prompt(sinusoid(ctx.input("timestep", "lane", 1, dtype.f32), 256, 10000.0, True, 1.0))
+        prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", "lane", 1, dtype.f32), 256, 10000.0, True, 1.0))
 
-        v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(latents_read(c)))
+        v_lat = vid.input("latents", "voxel", c.channels, default = default_clip(c))
         # The sound's latent is rows of its own, as many as its clip's
         # duration takes (`latent.stream_rates`), not cells of the clip's grid:
         # at most the longest clip's, not held to that many (a row input
         # states its most, not a clip's size; the picture's largest clip,
         # 257 frames, makes 268 of them).
-        a_lat = aud.input("audio", dtype.bf16, "row", c.channels, rows = most(audio_latents_read(c)))
+        a_lat = aud.input("audio", "row", c.channels, rows = most([audio_latents_read(c), 1, 1]))
         xv = s.video.patchify(ops.conv.patchify(v_lat, vid.grid(), patch, vid.token_grid(patch)))
         xa = s.audio.patchify(a_lat)
 
@@ -352,10 +326,10 @@ def denoiser(c):
         actx_rows = rmsnorm_no_scale(actx_rows, c.audio_cross_dim, eps)
 
         for b in s.blocks:
-            xv, xa = b(xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx_rows, actx_rows, vg, ag, v_time, cg, acg)
+            xv, xa = b(xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx_rows, actx_rows, v_pos, a_pos, v_time)
 
-        vv = s.video.proj_out(modulate(layernorm_no_scale(xv, eps), mods_v.head, vg.lanes, "scale_shift"))
-        va = s.audio.proj_out(modulate(layernorm_no_scale(xa, eps), mods_a.head, ag.lanes, "scale_shift"))
+        vv = s.video.proj_out(modulate(layernorm_no_scale(xv, eps), mods_v.head, "scale_shift"))
+        va = s.audio.proj_out(modulate(layernorm_no_scale(xa, eps), mods_a.head, "scale_shift"))
         velocity = ops.conv.unpatchify(vv, vid.token_grid(patch), patch, vid.grid())
         output("velocity", velocity)
         output("audio.velocity", va)
@@ -382,28 +356,27 @@ def gemma_layer(l, kv):
         post_attn_norm = rmsnorm(hidden, eps = eps),
         pre_ffw_norm = rmsnorm(hidden, eps = eps),
         post_ffw_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_w, group = "text"),
-        k = linear(hidden, kv_w, group = "text"),
-        v = linear(hidden, kv_w, group = "text"),
+        q = linear(hidden, q_w),
+        k = linear(hidden, kv_w),
+        v = linear(hidden, kv_w),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        o = linear(q_w, hidden, group = "text"),
-        gate = linear(hidden, inter, group = "text"),
-        up = linear(hidden, inter, group = "text"),
-        down = linear(inter, hidden, group = "text"),
+        o = linear(q_w, hidden),
+        gate = linear(hidden, inter),
+        up = linear(hidden, inter),
+        down = linear(inter, hidden),
         scalar = weight([1]),
         kv = state([tokens, 2, kv_heads, head_dim], kv),
     )
 
-    def forward(s, y, arm, plans, positions):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         v = rmsnorm_no_scale(v, head_dim, eps)
         q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, turn, k = k)
-        pages = arm.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(q, plans[0 if window else 1], pages, window, head_dim, kv_heads, 1.0)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, head_dim, 1.0, window = window)
         y = residual_add(s.post_attn_norm(s.o(o)), y)
         h = s.pre_ffw_norm(y)
         f = s.down(glu(s.gate(h), gating.geglu_tanh(), up = s.up(h)))
@@ -416,7 +389,7 @@ def text_proj(in_dim, out_dim, hidden):
     """Connector input projection rescaled by `sqrt(out_dim / hidden)` before bias."""
     rescale = f32(sqrt(out_dim / hidden))
     s = struct(
-        w = linear(in_dim, out_dim, group = "proj"),
+        w = linear(in_dim, out_dim),
         bias = weight([out_dim]),
     )
 
@@ -425,16 +398,18 @@ def text_proj(in_dim, out_dim, hidden):
 
     return module(s, forward)
 
+# The tokens its release cuts a prompt at.
+PROMPT_TOKENS = 1024
+
 def text_encoder(c, kv):
     """Gemma 4 12B text encoder with stacked-layer connector projections."""
     hidden = 3840
     vocab = 262144
     layers = 48
-    q_heads = 16
     eps = 1e-6
     text_states = layers + 1
     s = struct(
-        embed = embed(vocab, hidden, group = "proj"),
+        embed = embed(vocab, hidden),
         layers = [gemma_layer(l, kv) for l in range(layers)],
         final_norm = rmsnorm(hidden, eps = eps),
         proj = [
@@ -444,17 +419,13 @@ def text_encoder(c, kv):
     )
 
     def forward(s, arm):
-        plans = [
-            ops.attn.plan(arm, q_heads, 8, 256, 1024),
-            ops.attn.plan(arm, q_heads, 1, 512, None),
-        ]
         positions = arm.positions()
-        y = s.embed(arm.tokens()) * f32(sqrt(hidden))
+        y = s.embed(arm.tokens(most = PROMPT_TOKENS)) * f32(sqrt(hidden))
         last = layers - 1
 
         states = [rmsnorm_no_scale(y, hidden, eps)]
         for l, layer in enumerate(s.layers):
-            y = layer(y, arm, plans, positions)
+            y = layer(y, positions)
             if l < last:
                 states = states + [rmsnorm_no_scale(y, hidden, eps)]
         states = states + [rmsnorm_no_scale(s.final_norm(y), hidden, eps)]
@@ -470,8 +441,8 @@ def vae_resnet(ch):
     eps = 1e-8
     shape = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1], time_pad = "replicate")
     s = struct(
-        conv1 = conv_3d(ch, ch, 27, dtype.bf16, bias = dtype.f32),
-        conv2 = conv_3d(ch, ch, 27, dtype.bf16, bias = dtype.f32),
+        conv1 = conv_3d(ch, ch, 27, bias = dtype.f32),
+        conv2 = conv_3d(ch, ch, 27, bias = dtype.f32),
     )
 
     def forward(s, x, g):
@@ -485,7 +456,7 @@ def vae_up_block(c_in, c_out, stride, n_resnets):
     """3D VAE upsampling stage: depth-to-space conv, trimmed pixel shuffle, and resnets."""
     shape = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1], time_pad = "replicate")
     s = struct(
-        upsampler = conv_3d(c_in, c_out * stride[0] * stride[1] * stride[2], 27, dtype.bf16, bias = dtype.f32),
+        upsampler = conv_3d(c_in, c_out * stride[0] * stride[1] * stride[2], 27, bias = dtype.f32),
         resnets = [vae_resnet(c_out) for _ in range(n_resnets)],
     )
 
@@ -512,15 +483,15 @@ def vae_decoder(c):
         latents_mean = weight([z_ch]),
         latents_std = weight([z_ch]),
         zero = weight([z_ch]),
-        conv_in = conv_3d(z_ch, dims[0], 27, dtype.bf16, bias = dtype.f32),
+        conv_in = conv_3d(z_ch, dims[0], 27, bias = dtype.f32),
         mid = [vae_resnet(dims[0]) for _ in range(2)],
         up = [vae_up_block(dims[i], dims[i + 1], up_strides[i], up_resnets[i]) for i in range(4)],
-        conv_out = conv_3d(dims[4], rgb * patch * patch, 27, dtype.bf16, bias = dtype.f32),
+        conv_out = conv_3d(dims[4], rgb * patch * patch, 27, bias = dtype.f32),
     )
 
     def forward(s, arm):
         g = arm.grid()
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = made_for(latents_read(c))))
+        z = arm.input("latents", "voxel", z_ch, default = default_clip(c))
         z = standardize(z, s.zero, s.latents_std)
         z = add_bias(s.latents_mean, z)
 
@@ -538,6 +509,193 @@ def vae_decoder(c):
 
     return module(s, forward)
 
+def window_attention(dim, window):
+    """Each voxel's attention over the box of `window` cells around it, in heads
+    of 64 turned by their frame, row and column."""
+    head_dim = 64
+    s = struct(
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        q_norm = rmsnorm_head(head_dim),
+        k_norm = rmsnorm_head(head_dim),
+        out = linear(dim, dim, bias = True),
+    )
+
+    def forward(s, x, grid, cells):
+        turn = lambda y: ops.elemwise.rope_axes(y, cells, [16, 24, 24, 0], [10000.0] * 4, "interleaved", head_dim, head_dim)
+        q, k = turn(s.q_norm(s.q(x))), turn(s.k_norm(s.k(x)))
+        return s.out(ops.attn.voxel_window(q, k, s.v(x), grid, window, head_dim, f32(1.0 / f32(sqrt(head_dim)))))
+
+    return module(s, forward)
+
+def moved(dim):
+    """`x * scale + shift`, a row's."""
+    s = struct(scale = weight([dim], dtype.f32), shift = weight([dim], dtype.f32))
+    return module(s, lambda s, x: (x.cast(dtype.f32) * s.scale + s.shift).cast(x.dtype))
+
+def by_parts(f, x, grid, parts):
+    """`f`, which reads each cell alone and keeps its width, over a clip's
+    cells, a part of them at a time: each box of `parts` cells gives one to every
+    part. What it works out on the way (a gate and an up, a row in f32) would for
+    a whole clip be more than one buffer holds."""
+    n = parts[0] * parts[1] * parts[2]
+    if n == 1:
+        return f(x)
+    # (a box's row holds each column's `n` cells together; a part is a cell's
+    # columns)
+    turned = lambda v, a, b: ops.gather.reshape(ops.gather.transpose(ops.gather.reshape(v, [a, b]), [1, 0]), [a * b])
+    y, boxes = ops.conv.pixel_unshuffle(x, grid, parts)
+    done = [f(part) for part in ops.gather.split_cols(turned(y, x.width, n), [x.width] * n)]
+    return ops.conv.pixel_shuffle(turned(ops.gather.concat_cols(done), n, x.width), boxes, parts)[0]
+
+def window_block(dim, window, context = None, parts = [1, 1, 1]):
+    """Attention over a window, then a SwiGLU, each over its norm and added
+    whole; with a `context` so wide, it is added in first, and each norm is
+    scaled and shifted (`moved`). What reads each cell alone runs `by_parts`."""
+    s = struct(
+        context = linear(context, dim, bias = True) if context else None,
+        moved1 = moved(dim) if context else None,
+        moved2 = moved(dim) if context else None,
+        norm1 = rmsnorm(dim),
+        attn = window_attention(dim, window),
+        norm2 = rmsnorm(dim),
+        mlp = swiglu(dim, 4 * dim),
+    )
+
+    def forward(s, x, grid, cells, context = None):
+        first, second = s.norm1, s.norm2
+        if context != None:
+            x = ops.elemwise.add(x, s.context(context))
+            first = lambda x: by_parts(lambda x: s.moved1(s.norm1(x)), x, grid, parts)
+            second = lambda x: s.moved2(s.norm2(x))
+        x = ops.elemwise.add(x, s.attn(first(x), grid, cells))
+        return ops.elemwise.add(x, by_parts(lambda x: s.mlp(second(x)), x, grid, parts))
+
+    return module(s, forward)
+
+def window_stage(dim, depth, window, stride, narrower, parts = [1, 1, 1]):
+    """`depth` blocks, then each cell opened into `stride` cells of
+    `dim / narrower` channels, the first frame's doubling dropped."""
+    s = struct(
+        blocks = [window_block(dim, window, parts = parts) for _ in range(depth)],
+        up = linear(dim, stride[0] * stride[1] * stride[2] * dim // narrower, bias = True),
+    )
+
+    def forward(s, x, grid, cells, cut = None):
+        for b in s.blocks:
+            x = b(x, grid, cells)
+        if cut != None:
+            x, grid = cut(x, grid)
+        return ops.conv.pixel_shuffle_trimming(s.up(x), grid, stride, stride[0] - 1)
+
+    return module(s, forward)
+
+def opened_places(by):
+    """Where the cells a pixel shuffle by `by` opens each cell into stand, its
+    first frames trimmed: from the cells' own frame, row and column, f32."""
+    vol = by[0] * by[1] * by[2]
+    subs = [(t, h, w) for t in range(by[0]) for h in range(by[1]) for w in range(by[2])]
+    first = [by[0] - 1, 0, 0]
+    s = struct(
+        scale = weight([3 * vol], dtype.f32, values = [float(by[axis]) for axis in range(3) for _ in range(vol)]),
+        shift = weight([3 * vol], dtype.f32, values = [float(sub[axis] - first[axis]) for axis in range(3) for sub in subs]),
+    )
+
+    def forward(s, places, grid):
+        opened = places.spread(vol) * s.scale + s.shift
+        return ops.conv.pixel_shuffle_trimming(opened, grid, by, by[0] - 1)[0]
+
+    return module(s, forward)
+
+def end_cut(dim, frames):
+    """A clip without its last `frames`: each voxel's own value, read by a
+    convolution that finds `frames` more after it."""
+    shape = conv([frames + 1, 1, 1], [1, 1, 1], [0, 0, 0], depthwise = True)
+    s = struct(own = weight([dim, frames + 1], values = ([1.0] + [0.0] * frames) * dim))
+
+    def forward(s, x, grid):
+        return ops.conv.conv3d(x, grid, s.own, None, shape, None)
+
+    return module(s, forward)
+
+# The latent frames past a clip's last its diffusion decoder reads, each the
+# last again: its windows move inward at the clip's end, and what these make is
+# cut before it is drawn.
+REPEATS = 2
+
+def diffusion_decoder(c):
+    """LTX-2.5's diffusion decoder (diffusers 0.43.0
+    models/autoencoders/ltx2_diffusion_decoder.py): the latent opened by four
+    stages of windowed attention into a context for each 4 x 4 pixels of a
+    frame, under which a fifth reads noise and answers the picture in one step.
+    That step is always at time 1 (`decoder_num_inference_steps` 1 and
+    `decoder_model_output_type` "x0" of its config.json; `denoise` there runs it
+    so), so what its time scales and shifts a block's norms by is the weights'
+    alone, and is held as weights (`moved`)."""
+    z_ch = c.channels
+    patch = 4
+    noised = 3 * patch * patch
+    dims = [2048, 1024, 512, 512, 256]
+    strides = [[1, 2, 2], [2, 1, 1], [2, 2, 2], [2, 2, 2]]
+    cell = [8, 8, 8]
+    # Eight parts, so that a part's gate and up together are no wider than the
+    # clip's own plane; the last two stages' rows and columns divide so at any size.
+    parts = [1, 2, 4]
+    s = struct(
+        latents_mean = weight([z_ch]),
+        latents_std = weight([z_ch]),
+        zero = weight([z_ch]),
+        opened = [opened_places(by) for by in strides[:-1]],
+        own = end_cut(3, REPEATS),
+        drawn = opened_places(cell),
+        conv_in = linear(z_ch, dims[0], bias = True),
+        stages = [
+            window_stage(dims[0], 4, [3, 7, 7], strides[0], 2),
+            window_stage(dims[1], 6, [3, 7, 7], strides[1], 2),
+            window_stage(dims[2], 4, [3, 5, 5], strides[2], 1),
+            window_stage(dims[3], 2, [3, 5, 5], strides[3], 2, parts = parts),
+        ],
+        cut = end_cut(dims[3], 4 * REPEATS),
+        noise_cut = end_cut(noised, 8 * REPEATS),
+        noise_in = linear(noised, dims[4], bias = True),
+        blocks = [window_block(dims[4], [11, 11, 11], context = dims[4], parts = parts) for _ in range(8)],
+        norm_out = rmsnorm(dims[4]),
+        out = linear(dims[4], noised, bias = True),
+    )
+
+    def forward(s, arm):
+        g = arm.grid()
+        # (the clip and its last frame `REPEATS` times more)
+        z = arm.input("latents", "voxel", z_ch, default = default_clip(c, REPEATS))
+        z = add_bias(s.latents_mean, standardize(z, s.zero, s.latents_std))
+        # Each latent voxel's own frame, row and column.
+        places = arm.input("places", "voxel", 3, dtype.f32)
+        x, at, stand = s.conv_in(z), g, places
+        for stage, opened in zip(s.stages[:-1], s.opened):
+            y, next = stage(x, at, stand)
+            stand = opened(stand, at)
+            x, at = y, next
+        context, at = s.stages[-1](x, at, stand, cut = s.cut)
+
+        # The noise of the clip's pixels, 8 x 8 x 8 cells of them a latent.
+        noise = arm.input("noise", "voxel", cell[0] * cell[1] * cell[2] * noised)
+        x, _ = s.noise_cut(*ops.conv.pixel_shuffle_trimming(noise, g, cell, cell[0] - 1))
+        x = s.noise_in(x)
+        # (whole numbers under 256, which bf16 holds)
+        own, drawn = s.own(places.cast(), g)
+        cells = s.drawn(own.cast(dtype.f32), drawn)
+        for b in s.blocks:
+            x = b(x, at, cells, context = context)
+        pixels, at = ops.conv.pixel_shuffle(s.out(s.norm_out(x)), at, [1, patch, patch])
+        output("pixels", pixels, grid = at)
+        return pixels
+
+    return module(s, forward)
+
+# What decodes a clip, by the name `-a decoder=...` gives it.
+DECODERS = {"conv": vae_decoder, "diffusion": diffusion_decoder}
+
 def audio_conv(k):
     """The audio VAE's convolution of `k` x `k` taps over (time, mel bins)
     (`LTX2AudioCausalConv2d(causality_axis = "height")`): causal in time,
@@ -550,9 +708,9 @@ def audio_resnet(c_in, c_out):
     convolution, twice; a 1 x 1 shortcut where the channels change."""
     eps = 1e-6
     s = struct(
-        conv1 = conv_3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        conv2 = conv_3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        nin_shortcut = conv_3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+        conv1 = conv_3d(c_in, c_out, 9, bias = dtype.f32),
+        conv2 = conv_3d(c_out, c_out, 9, bias = dtype.f32),
+        nin_shortcut = conv_3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
 
     def forward(s, x, g):
@@ -566,7 +724,7 @@ def audio_resnet(c_in, c_out):
 def audio_upsample(ch):
     """The audio VAE's upsample (`LTX2AudioUpsample`): each frame and bin
     twice, nearest, a causal 3 x 3 convolution, its first frame dropped."""
-    s = struct(conv = conv_3d(ch, ch, 9, dtype.bf16, bias = dtype.f32))
+    s = struct(conv = conv_3d(ch, ch, 9, bias = dtype.f32))
 
     def forward(s, x, g):
         x, g = ops.conv.upsample_nearest(x, g, [2, 2, 1], False)
@@ -593,10 +751,10 @@ def audio_decoder(c):
             c_in = widths[level]
         stages.append(struct(block = blocks, upsample = audio_upsample(c_in) if level != 0 else None))
     s = struct(
-        conv_in = conv_3d(a.latent_channels, widths[-1], 9, dtype.bf16, bias = dtype.f32),
+        conv_in = conv_3d(a.latent_channels, widths[-1], 9, bias = dtype.f32),
         mid = [audio_resnet(widths[-1], widths[-1]) for _ in range(2)],
         up = stages,
-        conv_out = conv_3d(widths[0], a.wave_channels, 9, dtype.bf16, bias = dtype.f32),
+        conv_out = conv_3d(widths[0], a.wave_channels, 9, bias = dtype.f32),
     )
 
     def forward(s, x, g):
@@ -625,13 +783,13 @@ def mel_stft(c):
     a = c.sound
     bins = a.n_fft // 2 + 1
     s = struct(
-        basis = weight([a.wave_channels * 2 * bins, a.wave_channels * a.n_fft], dtype.bf16),
+        basis = weight([a.wave_channels * 2 * bins, a.wave_channels * a.n_fft]),
         mel = linear(bins, a.mel_bins, dtype.f32),
     )
     shape = conv([a.n_fft, 1, 1], [a.hop, 1, 1], [a.n_fft - a.hop, 0, 0], time_pad = "causal zero")
 
     def forward(s, wave, g):
-        spec, g = ops.conv.conv3d(wave.cast(dtype.bf16), g, s.basis, None, shape, None)
+        spec, g = ops.conv.conv3d(wave.cast(), g, s.basis, None, shape, None)
         parts = ops.gather.split_cols(spec, [bins] * (2 * a.wave_channels))
         mels = []
         for ch in range(a.wave_channels):
@@ -662,19 +820,19 @@ def sound_decoder(c):
         # The release's resampler (`UpSample1d(ratio = 3, window_type =
         # "hann")`: a Hann-windowed sinc over 7 input frames a side, its
         # edges replicated), computed, not stored (`persistent = False`).
-        resampler = polyphase(a.wave_channels, a.out_rate // c.audio_rate, 2 * a.hann_width + 1, [(a.hann_width, a.hann_width)] * (a.out_rate // c.audio_rate), dtype.bf16),
+        resampler = polyphase(a.wave_channels, a.out_rate // c.audio_rate, 2 * a.hann_width + 1, [(a.hann_width, a.hann_width)] * (a.out_rate // c.audio_rate)),
     )
 
     def forward(s, arm):
         g = arm.grid()
-        z = copy(arm.input("audio", dtype.bf16, "voxel", c.channels, rows = most(audio_latents_read(c))))
+        z = arm.input("audio", "voxel", c.channels)
         z = add_bias(s.latents_mean, standardize(z, s.zero, s.latents_std))
         z, g = ops.conv.pixel_shuffle(z, g, [1, c.channels // a.latent_channels, 1])
         mel, g = s.vae(z, g)
         mel, g = ops.conv.pixel_unshuffle(mel, g, [1, a.mel_bins, 1])
         wave, g = s.vocoder(mel, g)
         log_mel, mg = s.mel_stft(wave, g)
-        residual, rg = s.bwe(log_mel.cast(dtype.bf16), mg)
+        residual, rg = s.bwe(log_mel.cast(), mg)
         skip, _ = s.resampler(wave, g)
         out = clamp(ops.elemwise.add(residual.cast(dtype.f32), skip.cast(dtype.f32)), -1.0, 1.0)
         output("wave", out, grid = rg)
@@ -688,11 +846,13 @@ DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 
 def ltx2(c, kv = None):
     """The LTX-2 model of dimensions `c`."""
+    if c.decoder not in DECODERS:
+        fail("LTX-2 decodes by {}, not `{}`".format(sorted(DECODERS.keys()), c.decoder))
     s = struct(
         tokenizer = GEMMA4_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = text_encoder(c, kv),
-        vae = vae_decoder(c),
+        vae = DECODERS[c.decoder](c),
         snd = sound_decoder(c),
     )
 
@@ -717,22 +877,9 @@ def ltx2(c, kv = None):
         s.vae(reading("vae.decode"))
         s.snd(reading("sound.decode").on(fact.switch("stream", "audio")))
 
-    # Imported to a target, the blocks' attention projections (query, key,
-    # value, output: self, text and audio-video) and feed-forwards are held at
-    # it, the set Lightricks' own `fp8-cast` quantizes (ltx-core
-    # quantization/fp8_cast.py, weights only); the gates, modulation, the
-    # patchify and output projections, the embedders, the connectors and the
-    # VAE stay wide, as there. The maker quantizes no Gemma; here its layers'
-    # projections (the group `text`, its table wide) are held at the target
-    # too, our choice: wide, the 12B encoder leaves a 46 GB card too little
-    # room to run beside the quantized denoiser.
-    def precisions(target):
-        return {"proj": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = published(c, {
             # Its release cuts the prompt at 1024 tokens and pads it on the
             # left (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:306,
@@ -741,8 +888,8 @@ def ltx2(c, kv = None):
             # (models/condition_embedders/condition_embedder_ltx2.py:288-318):
             # no pad's row reaches the denoiser. It reads them all twice, each
             # connector's in a stream of its own (`context`, `audio_context`).
-            "text": {"max_tokens": 1024, "cut": "end", "pad": "none", "streams": 2},
-            "sampling": c.sampling,
+            # It strips the prompt first (:336).
+            "text": {"reading": "text", "clean": ["strip"], "max_tokens": PROMPT_TOKENS, "cut": "end", "pad": "none", "streams": 2},
             # The largest clip it serves, a frame's pixels and its frames,
             # and the documentation that states it.
             # (`enforced`: its release's code refuses a larger one; else it is
@@ -761,17 +908,13 @@ def ltx2(c, kv = None):
                 "fps": 24,
                 "stream_rates": {"audio": c.audio_rate / (c.mel_hop * 4)},
                 # Its sound, decoded as its release decodes it ("sound.decode"
-                # on the audio stream, `sound_decoder`): stereo at 48 kHz, each
-                # latent row four mel frames of 480 samples, the causal audio
-                # VAE's first three fewer (`480 (4 L - 3)` samples a channel).
+                # on the audio stream, `sound_decoder`): stereo at 48 kHz.
                 "sound": {
                     "stream": "audio",
                     "reading": "sound.decode",
                     "output": "wave",
                     "rate": c.sound.out_rate,
                     "channels": c.sound.wave_channels,
-                    "hop": 4 * c.mel_hop * (c.sound.out_rate // c.audio_rate),
-                    "fewer": 3 * c.mel_hop * (c.sound.out_rate // c.audio_rate),
                 },
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1; `none`: its
@@ -781,14 +924,14 @@ def ltx2(c, kv = None):
                 # "runs unguided (`guidance_scale=1.0`, so `negative_prompt` is
                 # unused)"); its transformer reads no guidance.
                 "guidance": "none",
-            },
+            } | ({"decode_repeats": REPEATS} if c.decoder == "diffusion" else {}),
         }),
     )
 
-def latents_read(c):
-    """The most video latents a lane reads: the largest clip's, 32 pixels a
-    side and 8 frames to a latent past its first."""
-    return ((c.largest_frames - 1) // 8 + 1) * (c.largest // (32 * 32))
+def default_clip(c, past = 0):
+    """The video latents a lane reads at the default size, 32 pixels a side
+    and 8 frames to a latent past its first, and `past` latent frames more."""
+    return default_size(c, 32, lambda n: (n - 1) // 8 + 1 + past)
 
 def audio_latents_read(c):
     """The most audio latents a lane reads: the longest clip's seconds, at
@@ -867,17 +1010,21 @@ SIZES = {
         cross_dim = 4096,
         audio_cross_dim = 2048,
         conn_layers = 8,
+        # Its convolutional decoder; its release's quick start names the
+        # `diffusion` one, which draws finer and takes longer (Lightricks/LTX-2
+        # README.md).
+        decoder = "conv",
     ),
 }
 
 def config(size = "2p5", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     # Its release reads a prompt as written, stripped, no chat template
     # (pipeline_ltx2.py `_get_gemma_prompt_embeds`: `prompt = [p.strip() for p
     # in prompt]`, then the tokenizer; a template only to enhance a prompt).
-    return sized("LTX-2", SIZES, size, overrides = overrides, format = "plain")
+    return sized("LTX-2", SIZES, size, overrides = overrides, format = "plain", context = 1024)
 
 def model(size = "2p5", kv_dtype = None, **overrides):
     """LTX-2 of the size `size` names (`SIZES`), its text encoders' kv rows

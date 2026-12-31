@@ -3,7 +3,7 @@
 //! from a release of its smallest size, named as its published release
 //! names its tensors.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole};
+use crate::common::{Dtype, Release, Tensors, reads_whole, reads_whole_without};
 
 /// A tensor as a release holds one: name, shape and safetensors dtype.
 type Held = (String, Vec<u64>, &'static str);
@@ -19,6 +19,7 @@ fn written(held: Vec<Held>) -> Release {
             "F8_E4M3" => Dtype::F8E4M3,
             "I64" => Dtype::I64,
             "I32" => Dtype::I32,
+            "U32" => Dtype::U32,
             "U8" => Dtype::U8,
             other => panic!("no dtype `{other}`"),
         };
@@ -26,6 +27,49 @@ fn written(held: Vec<Held>) -> Release {
         tensors.put_as(name, &shape, dtype);
     }
     tensors.release()
+}
+
+/// The tensors a quantized projection is stored as in the place of its
+/// `.weight`: what follows its stem, the shape and the dtype of each.
+type Form = Vec<(&'static str, Vec<u64>, &'static str)>;
+
+/// `held`, each projection `form` answers for (by its name, rows and
+/// columns) stored as it says.
+fn quantized(held: Vec<Held>, form: impl Fn(&str, u64, u64) -> Option<Form>) -> Vec<Held> {
+    let mut out = Vec::new();
+    for (name, shape, dtype) in held {
+        let planes = match (name.strip_suffix(".weight"), &shape[..]) {
+            (Some(stem), &[rows, columns]) => form(&name, rows, columns).map(|f| (stem, f)),
+            _ => None,
+        };
+        match planes {
+            Some((stem, planes)) => out.extend(
+                (planes.into_iter())
+                    .map(|(leaf, shape, dtype)| (format!("{stem}{leaf}"), shape, dtype)),
+            ),
+            None => out.push((name, shape, dtype)),
+        }
+    }
+    out
+}
+
+/// compressed-tensors' NVFP4.
+fn packed_nvfp4(rows: u64, columns: u64) -> Form {
+    vec![
+        (".weight_packed", vec![rows, columns / 2], "U8"),
+        (".weight_scale", vec![rows, columns / 16], "F8_E4M3"),
+        (".weight_global_scale", vec![1], "F32"),
+        (".input_global_scale", vec![1], "F32"),
+    ]
+}
+
+/// MLX's affine codes, a scale and a bias a 64.
+fn mlx(bits: u64, rows: u64, columns: u64) -> Form {
+    vec![
+        (".weight", vec![rows, columns * bits / 32], "U32"),
+        (".scales", vec![rows, columns / 64], "F16"),
+        (".biases", vec![rows, columns / 64], "F16"),
+    ]
 }
 
 mod deepseek3 {
@@ -476,14 +520,18 @@ mod glm5 {
                 vec![heads * (nope + v_head_dim), kv_lora_rank],
             );
             put(a("o_proj.weight"), vec![hidden, heads * v_head_dim]);
-            put(
-                a("indexer.wq_b.weight"),
-                vec![index_heads * index_head_dim, q_lora_rank],
-            );
-            put(a("indexer.wk.weight"), vec![index_head_dim, hidden]);
-            put(a("indexer.weights_proj.weight"), vec![index_heads, hidden]);
-            put(a("indexer.k_norm.weight"), vec![index_head_dim]);
-            put(a("indexer.k_norm.bias"), vec![index_head_dim]);
+            // The dense layers rank keys, then every fourth and the draft
+            // head; a layer between reads the last ranking.
+            if l == depth || l.saturating_sub(2) % 4 == 0 {
+                put(
+                    a("indexer.wq_b.weight"),
+                    vec![index_heads * index_head_dim, q_lora_rank],
+                );
+                put(a("indexer.wk.weight"), vec![index_head_dim, hidden]);
+                put(a("indexer.weights_proj.weight"), vec![index_heads, hidden]);
+                put(a("indexer.k_norm.weight"), vec![index_head_dim]);
+                put(a("indexer.k_norm.bias"), vec![index_head_dim]);
+            }
             let mlp = |put: &mut dyn FnMut(String, Vec<u64>), p: String, inter: u64| {
                 put(format!("{p}.gate_proj.weight"), vec![inter, hidden]);
                 put(format!("{p}.up_proj.weight"), vec![inter, hidden]);
@@ -521,5 +569,360 @@ mod glm5 {
             &["experts=8", "layers=4", "size=v5p3"],
             &release,
         );
+    }
+
+    /// compressed-tensors' export: the layers' experts packed to NVFP4, the
+    /// draft head's left as the release stores them, MXFP8.
+    #[test]
+    fn glm5_reads_experts_packed_to_nvfp4_beside_a_draft_head_in_mxfp8() {
+        let held = quantized(v5p3(4), |name, rows, columns| {
+            if !name.contains(".experts.") {
+                None
+            } else if name.contains(".layers.4.") {
+                Some(vec![
+                    (".weight", vec![rows, columns], "F8_E4M3"),
+                    (".weight_scale_inv", vec![rows, columns / 32], "U8"),
+                ])
+            } else {
+                Some(packed_nvfp4(rows, columns))
+            }
+        });
+        reads_whole(
+            "glm5.poem",
+            &["experts=8", "layers=4", "size=v5p3"],
+            &written(held).with_file("config.json", r#"{"rope_theta": 8000000.0}"#),
+        );
+    }
+}
+
+mod glm5_next {
+    use super::*;
+
+    const ARGS: [&str; 4] = ["experts=8", "layers=4", "size=v5p3_flash", "vision=false"];
+
+    /// A GLM-5.3-Flash release's first four layers (three linear and dense,
+    /// one latent and routed), eight of its experts, and its draft head,
+    /// bf16.
+    fn flash() -> Vec<Held> {
+        const HIDDEN: u64 = 4096;
+        let mut tensors: Vec<Held> = Vec::new();
+        let mut put = |name: String, shape: &[u64]| tensors.push((name, shape.to_vec(), "BF16"));
+        put("lm_head.weight".into(), &[154_880, HIDDEN]);
+        let root = "model.language_model";
+        put(format!("{root}.embed_tokens.weight"), &[154_880, HIDDEN]);
+        put(format!("{root}.norm.weight"), &[HIDDEN]);
+        for l in 0..=4 {
+            let mut put =
+                |leaf: &str, shape: &[u64]| put(format!("{root}.layers.{l}.{leaf}"), shape);
+            put("input_layernorm.weight", &[HIDDEN]);
+            put("post_attention_layernorm.weight", &[HIDDEN]);
+            if l == 4 {
+                put("enorm.weight", &[HIDDEN]);
+                put("hnorm.weight", &[HIDDEN]);
+                put("eh_proj.weight", &[HIDDEN, 2 * HIDDEN]);
+                put("shared_head.norm.weight", &[HIDDEN]);
+            } else {
+                for mix in ["hc_attn", "hc_ffn"] {
+                    put(&format!("{mix}_base"), &[24]);
+                    put(&format!("{mix}_fn"), &[24, 4 * HIDDEN]);
+                    put(&format!("{mix}_scale"), &[3]);
+                }
+            }
+            let mut mlp = |stem: &str, inter: u64| {
+                put(&format!("{stem}.gate_proj.weight"), &[inter, HIDDEN]);
+                put(&format!("{stem}.up_proj.weight"), &[inter, HIDDEN]);
+                put(&format!("{stem}.down_proj.weight"), &[HIDDEN, inter]);
+            };
+            if l < 3 {
+                mlp("mlp", 12288);
+                for (leaf, shape) in [
+                    ("A_log", &[64][..]),
+                    ("dt_bias", &[8192]),
+                    ("o_norm.weight", &[128]),
+                    ("b_proj.weight", &[64, HIDDEN]),
+                    ("f_a_proj.weight", &[128, HIDDEN]),
+                    ("f_b_proj.weight", &[8192, 128]),
+                    ("g_a_proj.weight", &[128, HIDDEN]),
+                    ("g_b_proj.weight", &[8192, 128]),
+                    ("q_proj.weight", &[8192, HIDDEN]),
+                    ("k_proj.weight", &[8192, HIDDEN]),
+                    ("v_proj.weight", &[8192, HIDDEN]),
+                    ("q_conv1d.weight", &[8192, 1, 4]),
+                    ("k_conv1d.weight", &[8192, 1, 4]),
+                    ("v_conv1d.weight", &[8192, 1, 4]),
+                    ("o_proj.weight", &[HIDDEN, 8192]),
+                ] {
+                    put(&format!("self_attn.{leaf}"), shape);
+                }
+                continue;
+            }
+            mlp("mlp.shared_experts", 2048);
+            for e in 0..8 {
+                mlp(&format!("mlp.experts.{e}"), 2048);
+            }
+            put("mlp.gate.weight", &[8, HIDDEN]);
+            put("mlp.gate.e_score_correction_bias", &[8]);
+            for (leaf, shape) in [
+                ("q_a_proj.weight", &[1536, HIDDEN][..]),
+                ("q_a_layernorm.weight", &[1536]),
+                ("q_b_proj.weight", &[16384, 1536]),
+                ("kv_a_proj_with_mqa.weight", &[512, HIDDEN]),
+                ("kv_a_layernorm.weight", &[512]),
+                ("kv_b_proj.weight", &[32768, 512]),
+                ("o_proj.weight", &[HIDDEN, 16384]),
+                ("indexer.wq_b.weight", &[4096, 1536]),
+                ("indexer.wk.weight", &[128, HIDDEN]),
+                ("indexer.weights_proj.weight", &[32, HIDDEN]),
+                ("indexer.k_norm.weight", &[128]),
+                ("indexer.k_norm.bias", &[128]),
+                ("indexer.index_kpool_compress_ape", &[4, 128]),
+                ("indexer.index_kpool_compress_gate", &[128, HIDDEN]),
+            ] {
+                put(&format!("self_attn.{leaf}"), shape);
+            }
+        }
+        tensors
+    }
+
+    /// compressed-tensors' export: the layers' experts packed to NVFP4, the
+    /// draft head's in FP8 under a bf16 factor a 128-square block.
+    #[test]
+    fn glm5_next_reads_experts_packed_to_nvfp4_beside_a_draft_head_in_fp8() {
+        let held = quantized(flash(), |name, rows, columns| {
+            if !name.contains(".experts.") {
+                None
+            } else if name.contains(".layers.4.") {
+                Some(vec![
+                    (".weight", vec![rows, columns], "F8_E4M3"),
+                    (".weight_scale", vec![rows / 128, columns / 128], "BF16"),
+                ])
+            } else {
+                Some(packed_nvfp4(rows, columns))
+            }
+        });
+        let release = written(held);
+        reads_whole("glm5_next.poem", &ARGS, &release);
+        // Of the two, `experts_dtype` names the layers' own, and each bank
+        // keeps the codes it is stored in.
+        let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+        let program = crate::common::program("glm5_next.poem", &ARGS);
+        let told = program.computing(&source).expect("it is told");
+        assert_eq!(told.to_string(), "experts_dtype=nvfp4a4");
+    }
+
+    /// MLX's mixed recipe: four bits, five of a down projection, six of the
+    /// shared expert.
+    #[test]
+    fn glm5_next_reads_mlx_codes_of_four_five_and_six_bits() {
+        let held = quantized(flash(), |name, rows, columns| {
+            let bits = match name {
+                n if n.contains("shared_experts") => 6,
+                n if n.contains("mlp.") && n.contains("down_proj") => 5,
+                n if n.contains("mlp.") && n.contains("_proj") => 4,
+                _ => return None,
+            };
+            Some(mlx(bits, rows, columns))
+        });
+        reads_whole("glm5_next.poem", &ARGS, &written(held));
+    }
+}
+
+mod llama4 {
+    use super::*;
+
+    /// mlx_vlm's four-bit Llama 4 Scout, its first layer: every projection
+    /// quantized, the router's and the table's too, each bank stacked, its
+    /// gate and up apart.
+    #[test]
+    fn llama4_reads_mlx_s_stacked_experts() {
+        const HIDDEN: u64 = 5120;
+        let mut held: Vec<Held> = Vec::new();
+        let layer = "model.layers.0.";
+        for (at, leaf, rows, columns) in [
+            ("", "lm_head", 202_048, HIDDEN),
+            ("model.", "embed_tokens", 202_048, HIDDEN),
+            (layer, "self_attn.q_proj", HIDDEN, HIDDEN),
+            (layer, "self_attn.k_proj", 1024, HIDDEN),
+            (layer, "self_attn.v_proj", 1024, HIDDEN),
+            (layer, "self_attn.o_proj", HIDDEN, HIDDEN),
+            (layer, "feed_forward.router", 16, HIDDEN),
+            (layer, "feed_forward.shared_expert.gate_proj", 8192, HIDDEN),
+            (layer, "feed_forward.shared_expert.up_proj", 8192, HIDDEN),
+            (layer, "feed_forward.shared_expert.down_proj", HIDDEN, 8192),
+            (layer, "feed_forward.experts.gate_proj", 8192, HIDDEN),
+            (layer, "feed_forward.experts.up_proj", 8192, HIDDEN),
+            (layer, "feed_forward.experts.down_proj", HIDDEN, 8192),
+        ] {
+            for (plane, mut shape, dtype) in mlx(4, rows, columns) {
+                if leaf.contains(".experts.") {
+                    shape.insert(0, 16);
+                }
+                held.push((format!("language_model.{at}{leaf}{plane}"), shape, dtype));
+            }
+        }
+        for norm in [
+            "norm",
+            "layers.0.input_layernorm",
+            "layers.0.post_attention_layernorm",
+        ] {
+            let name = format!("language_model.model.{norm}.weight");
+            held.push((name, vec![HIDDEN], "F16"));
+        }
+        reads_whole_without(
+            "llama4.poem",
+            &["layers=1", "size=scout"],
+            &written(held),
+            &["vision"],
+        );
+    }
+}
+
+mod nemotron_h {
+    use super::*;
+
+    /// modelopt's FP8 of Nemotron-3 Nano, its first two layers and eight
+    /// experts, `inter` wide: a scale a projection, a scalar; with `plain`,
+    /// its experts left bf16.
+    fn nano_fp8(inter: u64, plain: bool) -> Release {
+        const HIDDEN: u64 = 2688;
+        let mut held: Vec<Held> = Vec::new();
+        let mut put = |name: &str, shape: &[u64], dtype| {
+            held.push((name.to_string(), shape.to_vec(), dtype));
+        };
+        for table in ["backbone.embeddings.weight", "lm_head.weight"] {
+            put(table, &[131_072, HIDDEN], "BF16");
+        }
+        for norm in ["norm_f", "layers.0.norm", "layers.1.norm"] {
+            put(&format!("backbone.{norm}.weight"), &[HIDDEN], "BF16");
+        }
+        for (leaf, shape) in [
+            ("A_log", &[64][..]),
+            ("D", &[64]),
+            ("dt_bias", &[64]),
+            ("conv1d.bias", &[6144]),
+            ("conv1d.weight", &[6144, 1, 4]),
+            ("norm.weight", &[4096]),
+        ] {
+            put(&format!("backbone.layers.0.mixer.{leaf}"), shape, "BF16");
+        }
+        let gate = "backbone.layers.1.mixer.gate";
+        put(&format!("{gate}.weight"), &[8, HIDDEN], "F32");
+        put(&format!("{gate}.e_score_correction_bias"), &[8], "F32");
+        let mut fp8 = |name: &str, rows: u64, columns: u64| {
+            let stem = format!("backbone.layers.{name}");
+            if plain && name.contains(".experts.") {
+                put(&format!("{stem}.weight"), &[rows, columns], "BF16");
+                return;
+            }
+            put(&format!("{stem}.weight"), &[rows, columns], "F8_E4M3");
+            put(&format!("{stem}.weight_scale"), &[], "F32");
+        };
+        fp8("0.mixer.in_proj", 10304, HIDDEN);
+        fp8("0.mixer.out_proj", HIDDEN, 4096);
+        fp8("1.mixer.shared_experts.up_proj", 3712, HIDDEN);
+        fp8("1.mixer.shared_experts.down_proj", HIDDEN, 3712);
+        for e in 0..8 {
+            fp8(&format!("1.mixer.experts.{e}.up_proj"), inter, HIDDEN);
+            fp8(&format!("1.mixer.experts.{e}.down_proj"), HIDDEN, inter);
+        }
+        let config = r#"{"layer_norm_epsilon": 1e-5, "max_position_embeddings": 262144}"#;
+        written(held).with_file("config.json", config)
+    }
+
+    /// The release's own width and one no kernel reads FP8 rows of.
+    #[test]
+    fn nemotron_h_reads_fp8_under_one_scale_a_projection() {
+        for inter in [1856, 1840] {
+            let wide = format!("moe_inter={inter}");
+            let args = ["experts=8", "layers=2", "size=nano", &wide];
+            reads_whole("nemotron_h.poem", &args, &nano_fp8(inter, false));
+        }
+    }
+
+    /// Experts in bf16 compute at no FP8 precision, though the projections
+    /// beside them do.
+    #[test]
+    fn nemotron_h_s_plain_experts_are_told_no_fp8_precision() {
+        let release = nano_fp8(1856, true);
+        let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+        let mut args = vec!["experts=8", "layers=2", "size=nano"];
+        for told in ["dtype=e4m3tile128a8", ""] {
+            let program = crate::common::program("nemotron_h.poem", &args);
+            assert_eq!(program.computing(&source).unwrap().to_string(), told);
+            args.push("dtype=e4m3tile128a8");
+        }
+    }
+
+    /// Nemotron-3 Super's bf16 release, its first two layers and eight
+    /// experts, and, with `drafts`, its draft head: an attention and routed
+    /// experts under `mtp.layers.`.
+    fn super_bf16(drafts: bool) -> Release {
+        const HIDDEN: u64 = 4096;
+        let mut held: Vec<Held> = Vec::new();
+        let mut put = |name: String, shape: &[u64]| {
+            let bias = name.ends_with("e_score_correction_bias");
+            held.push((name, shape.to_vec(), if bias { "F32" } else { "BF16" }));
+        };
+        put("backbone.embeddings.weight".into(), &[131_072, HIDDEN]);
+        put("lm_head.weight".into(), &[131_072, HIDDEN]);
+        put("backbone.norm_f.weight".into(), &[HIDDEN]);
+        for (leaf, shape) in [
+            ("norm.weight", &[HIDDEN][..]),
+            ("mixer.A_log", &[128]),
+            ("mixer.D", &[128]),
+            ("mixer.dt_bias", &[128]),
+            ("mixer.conv1d.bias", &[10240]),
+            ("mixer.conv1d.weight", &[10240, 1, 4]),
+            ("mixer.norm.weight", &[8192]),
+            ("mixer.in_proj.weight", &[18560, HIDDEN]),
+            ("mixer.out_proj.weight", &[HIDDEN, 8192]),
+        ] {
+            put(format!("backbone.layers.0.{leaf}"), shape);
+        }
+        let mut routed = |layer: &str| {
+            for (leaf, shape) in [
+                ("norm.weight", &[HIDDEN][..]),
+                ("mixer.gate.weight", &[8, HIDDEN]),
+                ("mixer.gate.e_score_correction_bias", &[8]),
+                ("mixer.fc1_latent_proj.weight", &[1024, HIDDEN]),
+                ("mixer.fc2_latent_proj.weight", &[HIDDEN, 1024]),
+                ("mixer.shared_experts.up_proj.weight", &[5376, HIDDEN]),
+                ("mixer.shared_experts.down_proj.weight", &[HIDDEN, 5376]),
+            ] {
+                put(format!("{layer}.{leaf}"), shape);
+            }
+            for e in 0..8 {
+                let expert = format!("{layer}.mixer.experts.{e}");
+                put(format!("{expert}.up_proj.weight"), &[2688, 1024]);
+                put(format!("{expert}.down_proj.weight"), &[1024, 2688]);
+            }
+        };
+        routed("backbone.layers.1");
+        if drafts {
+            routed("mtp.layers.1");
+            put("mtp.layers.1.final_layernorm.weight".into(), &[HIDDEN]);
+            for (leaf, shape) in [
+                ("enorm.weight", &[HIDDEN][..]),
+                ("hnorm.weight", &[HIDDEN]),
+                ("eh_proj.weight", &[HIDDEN, 2 * HIDDEN]),
+                ("norm.weight", &[HIDDEN]),
+                ("mixer.q_proj.weight", &[HIDDEN, HIDDEN]),
+                ("mixer.k_proj.weight", &[256, HIDDEN]),
+                ("mixer.v_proj.weight", &[256, HIDDEN]),
+                ("mixer.o_proj.weight", &[HIDDEN, HIDDEN]),
+            ] {
+                put(format!("mtp.layers.0.{leaf}"), shape);
+            }
+        }
+        written(held).with_file("config.json", r#"{"layer_norm_epsilon": 1e-5}"#)
+    }
+
+    /// Its draft head read where the release ships one, and served without
+    /// where it does not.
+    #[test]
+    fn nemotron_h_reads_super_s_draft_head() {
+        let args = ["experts=8", "layers=2", "size=super"];
+        reads_whole("nemotron_h.poem", &args, &super_bf16(true));
+        reads_whole_without("nemotron_h.poem", &args, &super_bf16(false), &["mtp"]);
     }
 }

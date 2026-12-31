@@ -1,4 +1,4 @@
-use poem_ir::{Attn, CacheRow, Def, Dim, GeomKind, Operation, Trace, Ty, ValueId};
+use poem_ir::{Attn, CacheRow, Def, Dim, GeomKind, Operands as _, Operation, Trace, Ty, ValueId};
 
 use crate::store::{Fault, Result};
 
@@ -171,13 +171,62 @@ pub struct Windowed {
     pub lanes: u32,
     /// Windowed pages past a short pool's kv pages, one a lane where asked.
     pub spare: u32,
+    /// As the [`Sliding`] it is of.
+    pub outlives: bool,
+}
+
+/// The widest window a trace's kv rows are declared with, and whether a set
+/// read through its windows alone runs on past any context (a codec's): a
+/// reading of them reads no row kept whole and no token ids. The context is
+/// its texts' then, and bounds neither its windows nor its tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sliding {
+    pub tokens: u32,
+    pub outlives: bool,
+}
+
+#[must_use]
+pub fn sliding(trace: &Trace) -> Option<Sliding> {
+    let tokens = declared_window(trace)?;
+    let mut inputs: Vec<ValueId> = Vec::new();
+    let outlives = trace.facts.requests().iter().any(|request| {
+        let word = trace.facts.word(request);
+        let (mut held, mut windowed) = (false, false);
+        for node in trace.nodes.iter().filter(|node| node.guard.holds(word)) {
+            inputs.clear();
+            node.op.inputs(&mut inputs);
+            for value in &inputs {
+                match trace.values.get(value.0 as usize).map(|v| &v.def) {
+                    Some(Def::Input(poem_ir::RuntimeInput::Tokens)) => held = true,
+                    Some(Def::Cache(row)) => {
+                        let row = trace.caches.get(*row as usize);
+                        if let Some(CacheRow::Kv { window, .. }) = row {
+                            held |= window.is_none();
+                            windowed |= window.is_some();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        windowed && !held
+    });
+    Some(Sliding { tokens, outlives })
+}
+
+/// The window from which on a row's is none, at `context`: one that spans it
+/// holds every row a text keeps, and is listed as any row is. None is, of a
+/// load whose sets outlive it.
+#[must_use]
+pub fn listed_from(context: u32, window: Option<Sliding>) -> u32 {
+    (window.filter(|window| window.outlives)).map_or(context, |w| context.max(w.tokens + 1))
 }
 
 /// The widest window a kv row of `trace` is declared with: the model's
 /// bounded half is then a window, whether or not the engine keeps a
 /// windowed pool for it.
 #[must_use]
-pub fn declared_window(trace: &poem_ir::Trace) -> Option<u32> {
+pub fn declared_window(trace: &Trace) -> Option<u32> {
     trace
         .caches
         .iter()
@@ -206,15 +255,16 @@ impl Paging {
         })
     }
 
-    /// The paging with windowed rows read through `tokens` and fires of
+    /// The paging with windowed rows read through `window` and fires of
     /// at most `max_tokens` rows. A window that spans the context holds
-    /// every page, so it is no window at all.
+    /// every page, so it is no window at all ([`listed_from`]).
     #[must_use]
-    pub fn windowed(mut self, tokens: Option<u32>, max_tokens: u32) -> Paging {
-        self.window = tokens
-            .filter(|&tokens| tokens < self.context())
-            .map(|tokens| Windowed {
+    pub fn windowed(mut self, window: Option<Sliding>, max_tokens: u32) -> Paging {
+        self.window = window
+            .filter(|window| window.tokens < listed_from(self.context(), Some(*window)))
+            .map(|Sliding { tokens, outlives }| Windowed {
                 tokens,
+                outlives,
                 fire_pages: max_tokens.div_ceil(self.page_size) + 1,
                 lanes: 0,
                 spare: 0,
@@ -223,13 +273,13 @@ impl Paging {
     }
 
     /// The paging as a sequence holds it between fires: windowed rows read
-    /// through `tokens`, each holding its window alone
+    /// through `window`, each holding its window alone
     /// ([`Paging::window_held`]), no fire's rows past it. What a sequence
     /// moved or seated between steps takes; a fire's rows past the window
     /// are the fire's ([`Paging::windowed`]).
     #[must_use]
-    pub fn held(self, tokens: Option<u32>) -> Paging {
-        let mut paging = self.windowed(tokens, 0);
+    pub fn held(self, window: Option<Sliding>) -> Paging {
+        let mut paging = self.windowed(window, 0);
         if let Some(window) = paging.window.as_mut() {
             window.fire_pages = 0;
         }
@@ -261,7 +311,7 @@ impl Paging {
     #[must_use]
     pub fn window_held(&self) -> u32 {
         self.window.map_or(self.pages_per_slot, |w| {
-            (w.tokens.div_ceil(self.page_size) + 1).min(self.pages_per_slot)
+            (w.tokens.div_ceil(self.page_size) + 1).min(self.most_pages())
         })
     }
 
@@ -270,8 +320,35 @@ impl Paging {
     #[must_use]
     pub fn window_ring(&self) -> u32 {
         self.window.map_or(self.pages_per_slot, |w| {
-            (self.window_held() + w.fire_pages).min(self.pages_per_slot)
+            (self.window_held() + w.fire_pages).min(self.most_pages())
         })
+    }
+
+    /// The most pages a set holds between its fires and in one: the
+    /// context's, which bounds no window that spans it.
+    fn most_pages(&self) -> u32 {
+        match self.window {
+            Some(window) if window.tokens >= self.context() => u32::MAX,
+            _ => self.pages_per_slot,
+        }
+    }
+
+    /// The most pages a lane's table names in a fire of `rows`: the
+    /// context's, or, where a set outlives it, its window's and the fire's,
+    /// the first and the last of which may each stand part empty. Weighed at
+    /// the rows a fire is laid for, not at the widest asked: a set takes no
+    /// more of the pool for it.
+    #[must_use]
+    pub fn table_pages(&self, rows: u32) -> u32 {
+        match self.window {
+            Some(Windowed {
+                tokens,
+                outlives: true,
+                ..
+            }) => (self.pages_per_slot)
+                .max(tokens.div_ceil(self.page_size) + rows.div_ceil(self.page_size) + 2),
+            _ => self.pages_per_slot,
+        }
     }
 
     /// The windowed pool beside `pages` kv pages: page 0, the null page
@@ -291,7 +368,13 @@ impl Paging {
                 // windowed page for each kv page.
                 let short = window.lanes > 0
                     && pages / u64::from(window.lanes) <= u64::from(self.window_held());
-                1 + pages.min(u64::from(self.window_ring()) + if short { past } else { past / 2 })
+                let kept = if window.outlives {
+                    self.window_ring()
+                } else {
+                    0
+                };
+                1 + (pages.min(u64::from(self.window_ring()) + if short { past } else { past / 2 }))
+                    .max(u64::from(kept))
                     + if short { u64::from(window.spare) } else { 0 }
             }
         }
@@ -320,10 +403,53 @@ impl Paging {
         self.context().min(asked)
     }
 
+    /// The pages a lane seated by `slot` keeps `rows` rows in: the slot's
+    /// own run of them.
+    ///
+    /// # Errors
+    ///
+    /// A slot the load does not have, or more rows than one holds.
+    pub fn run(&self, slot: u32, rows: u32) -> Result<Vec<u32>> {
+        if slot >= self.slots {
+            return Err(Fault::Ceiling {
+                what: "kv slots",
+                need: u64::from(slot) + 1,
+                have: u64::from(self.slots),
+            });
+        }
+        if rows > self.context() {
+            return Err(Fault::Ceiling {
+                what: "kv tokens in one slot",
+                need: u64::from(rows),
+                have: u64::from(self.context()),
+            });
+        }
+        let pages = u64::from(rows.div_ceil(self.page_size).max(1));
+        let first = self.base(slot);
+        (first..first + pages)
+            .map(|page| narrow(page, "page indices").map(|page| page as u32))
+            .collect()
+    }
+
     #[must_use]
     pub fn base(&self, slot: u32) -> u64 {
         u64::from(slot) * u64::from(self.pages_per_slot)
     }
+}
+
+/// The slot of the null chunk no lane's rows lie in and nothing reads, of a
+/// list of `per_chunk` slots of `slot_bytes` a chunk: its last, where the null
+/// slots of the pool's other shapes (`others`, their bytes) end before it.
+/// What a table names until the device says a page.
+#[must_use]
+pub fn stand_in(
+    per_chunk: u32,
+    slot_bytes: u64,
+    others: impl IntoIterator<Item = u64>,
+) -> Option<u32> {
+    let last = per_chunk.checked_sub(1).filter(|&last| last > 0)?;
+    let first = u64::from(last) * slot_bytes;
+    (slot_bytes > 0 && others.into_iter().all(|bytes| bytes <= first)).then_some(last)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +474,24 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// Holds the pages it names to the `room` staged for them: past it lie
+    /// the numbers staged next.
+    ///
+    /// # Errors
+    ///
+    /// More pages than that.
+    pub fn fits(&self, room: u64) -> Result<()> {
+        let need = self.indices.len() as u64;
+        match need > room {
+            true => Err(Fault::Ceiling {
+                what: "pages the tables of a fire name",
+                need,
+                have: room,
+            }),
+            false => Ok(()),
+        }
+    }
+
     pub fn pad_to(&mut self, lanes: usize) {
         pad_indptr(&mut self.indptr, lanes);
         self.last_page_len
@@ -363,167 +507,6 @@ pub fn pad_indptr(indptr: &mut Vec<i32>, lanes: usize) {
     indptr.resize(indptr.len().max(lanes + 1), last);
 }
 
-pub fn geometry(paging: &Paging, seats: &[Seat]) -> Result<Geometry> {
-    geometry_with(paging, seats, &[])
-}
-
-pub fn geometry_with(paging: &Paging, seats: &[Seat], tables: &[&[u32]]) -> Result<Geometry> {
-    let rows: u64 = seats.iter().map(|s| u64::from(s.rows)).sum();
-    let mut out = Geometry {
-        indptr: Vec::with_capacity(seats.len() + 1),
-        indices: Vec::new(),
-        last_page_len: Vec::with_capacity(seats.len()),
-        kv_len: Vec::with_capacity(seats.len()),
-        write_page: Vec::with_capacity(rows as usize),
-        write_offset: Vec::with_capacity(rows as usize),
-    };
-    out.indptr.push(0);
-
-    for (lane, seat) in seats.iter().enumerate() {
-        if seat.kv_less {
-            // No page, a length of none, and its rows written nowhere: page
-            // and offset -1, as a fire's padding rows, which every append
-            // skips.
-            out.indptr
-                .push(narrow(out.indices.len() as u64, "kv indptr")?);
-            out.last_page_len.push(0);
-            out.kv_len.push(0);
-            out.write_page
-                .extend(std::iter::repeat_n(-1, seat.rows as usize));
-            out.write_offset
-                .extend(std::iter::repeat_n(-1, seat.rows as usize));
-            continue;
-        }
-        let table = tables.get(lane).copied().unwrap_or(&[]);
-        let after = u64::from(seat.have) + u64::from(seat.rows);
-        let pages = after.div_ceil(u64::from(paging.page_size)).max(1);
-
-        if table.is_empty() {
-            if seat.slot >= paging.slots {
-                return Err(Fault::Ceiling {
-                    what: "kv slots",
-                    need: u64::from(seat.slot) + 1,
-                    have: u64::from(paging.slots),
-                });
-            }
-            if after > u64::from(paging.context()) {
-                return Err(Fault::Ceiling {
-                    what: "kv tokens in one slot",
-                    need: after,
-                    have: u64::from(paging.context()),
-                });
-            }
-            let base = paging.base(seat.slot);
-            for page in 0..pages {
-                out.indices.push(narrow(base + page, "page indices")?);
-            }
-            for token in 0..u64::from(seat.rows) {
-                let at = u64::from(seat.have) + token;
-                out.write_page.push(narrow(
-                    base + at / u64::from(paging.page_size),
-                    "page indices",
-                )?);
-                out.write_offset
-                    .push(narrow(at % u64::from(paging.page_size), "write offsets")?);
-            }
-        } else {
-            if (table.len() as u64) < pages {
-                return Err(Fault::Ceiling {
-                    what: "kv pages this lane stated",
-                    need: pages,
-                    have: table.len() as u64,
-                });
-            }
-            for &page in &table[..pages as usize] {
-                out.indices.push(narrow(u64::from(page), "page indices")?);
-            }
-            for token in 0..u64::from(seat.rows) {
-                let at = u64::from(seat.have) + token;
-                let page = table[(at / u64::from(paging.page_size)) as usize];
-                out.write_page
-                    .push(narrow(u64::from(page), "page indices")?);
-                out.write_offset
-                    .push(narrow(at % u64::from(paging.page_size), "write offsets")?);
-            }
-        }
-
-        out.indptr
-            .push(narrow(out.indices.len() as u64, "kv indptr")?);
-        out.last_page_len.push(narrow(
-            after - (pages - 1) * u64::from(paging.page_size),
-            "last page length",
-        )?);
-        out.kv_len.push(narrow(after, "kv length")?);
-    }
-    Ok(out)
-}
-
-/// A lane's table in the window list, as long as its table in the full
-/// one so the lengths, schedules and mask columns read the same: a page
-/// wholly behind the window of the lane's first row reads the null page 0,
-/// the rest the windowed ids the lane was handed (`ids`, aligned with
-/// `table`). A lane handed none keeps its own pages one past the null
-/// page, refused past the pool rather than folded onto a live one, and a
-/// lane seated by slot cycles through a ring of the slot's pages.
-pub fn window_table(paging: &Paging, seat: &Seat, table: &[u32], ids: &[u32]) -> Result<Vec<u32>> {
-    let Some(window) = paging.window else {
-        return Ok(table.to_vec());
-    };
-    let page_size = u64::from(paging.page_size);
-    let pages = (u64::from(seat.have) + u64::from(seat.rows))
-        .div_ceil(page_size)
-        .max(1);
-    let first = u64::from(seat.have.saturating_sub(window.tokens)) / page_size;
-    let ring = u64::from(paging.window_ring());
-    let capacity = paging.window_pages();
-    (0..pages)
-        .map(|page| {
-            if page < first {
-                return Ok(0);
-            }
-            let id = if !ids.is_empty() {
-                u64::from(*ids.get(page as usize).ok_or(Fault::Ceiling {
-                    what: "windowed pages this lane stated",
-                    need: page + 1,
-                    have: ids.len() as u64,
-                })?)
-            } else if table.is_empty() {
-                1 + u64::from(seat.slot) * ring + page % ring
-            } else {
-                u64::from(table.get(page as usize).copied().unwrap_or(u32::MAX)) + 1
-            };
-            if id == 0 {
-                return Err(Fault::Unbound {
-                    what: format!(
-                        "windowed page {page} of a lane holding {} tokens, which its window \
-                         still reads and the runtime has released",
-                        seat.have
-                    ),
-                });
-            }
-            if id >= capacity {
-                return Err(Fault::Ceiling {
-                    what: "windowed kv pages",
-                    need: id + 1,
-                    have: capacity,
-                });
-            }
-            narrow(id, "windowed page indices").map(|id| id as u32)
-        })
-        .collect()
-}
-
-pub fn indptr(seats: &[Seat]) -> Result<Vec<i32>> {
-    let mut out = Vec::with_capacity(seats.len() + 1);
-    let mut at = 0u64;
-    out.push(0);
-    for seat in seats {
-        at += u64::from(seat.rows);
-        out.push(narrow(at, "qo indptr")?);
-    }
-    Ok(out)
-}
-
 fn narrow(n: u64, what: &'static str) -> Result<i32> {
     i32::try_from(n).map_err(|_| Fault::Ceiling {
         what,
@@ -537,202 +520,65 @@ mod tests {
 
     use super::*;
 
-    fn paging() -> Paging {
-        Paging::of(16, 64, 4, 16).expect("a page size of 16 spells geometry")
+    #[test]
+    fn a_slot_keeps_its_own_run_of_pages() {
+        let paging = Paging::of(16, 64, 4, 16).expect("a page size of 16 spells geometry");
+        assert_eq!(paging.run(1, 20), Ok(vec![4, 5]));
+        assert_eq!(
+            paging.run(0, 68),
+            Err(Fault::Ceiling {
+                what: "kv tokens in one slot",
+                need: 68,
+                have: 64,
+            })
+        );
     }
 
     #[test]
-    fn kv_every_case() {
-        a_prefill_writes_its_own_prompt_and_then_attends_it();
-        a_decode_step_appends_one_row_past_what_the_slot_holds();
-        a_sequence_past_its_slots_pages_is_refused_rather_than_wrapped();
-        a_windowed_table_reads_the_null_page_behind_the_window();
-        a_held_sequence_holds_its_window_and_no_fire_past_it();
-        a_kv_less_seat_wider_than_the_context_lays_no_pages();
-        a_kv_less_seat_between_two_kv_seats_leaves_theirs_as_they_were();
-        a_kv_seat_past_the_context_still_faults_naming_it();
-    }
-
     fn a_held_sequence_holds_its_window_and_no_fire_past_it() {
         let of = || Paging::of(16, 1024, 1, 64).expect("a page size of 16 spells geometry");
         // A 32-token window straddles 3 pages; a fire of 100 rows adds 8.
-        let fired = of().windowed(Some(32), 100);
-        let held = of().held(Some(32));
+        let sliding = |tokens| {
+            Some(Sliding {
+                tokens,
+                outlives: false,
+            })
+        };
+        let fired = of().windowed(sliding(32), 100);
+        let held = of().held(sliding(32));
         assert_eq!(fired.window_held(), 3);
         assert_eq!(fired.window_ring(), 3 + 8);
         assert_eq!(held.window_held(), 3);
         assert_eq!(held.window_ring(), 3, "no fire's pages past the window");
         // A window spanning the context is none: every page held.
-        assert_eq!(of().held(Some(4096)).window_ring(), 64);
+        assert_eq!(of().held(sliding(4096)).window_ring(), 64);
         assert_eq!(of().held(None), of().windowed(None, 100));
     }
 
-    fn a_windowed_table_reads_the_null_page_behind_the_window() {
-        let paging = Paging::of(16, 256, 1, 16)
-            .expect("a page size of 16 spells geometry")
-            .windowed(Some(32), 16);
-        let seat = Seat {
-            slot: 0,
-            have: 70,
-            rows: 1,
-            kv_less: false,
+    /// A codec of a 400-row window beside a text of 8192 tokens: its tables are
+    /// room for the window and the fire a load lays, 512 rows or the 10240 it
+    /// was asked for, and one sequence is no longer for either. At a context
+    /// under the window it slides all the same, where a text's rows end.
+    #[test]
+    fn a_codec_asks_its_tables_room_of_the_fire_laid_and_no_longer_sequence() {
+        let paged = |context, outlives, rows| {
+            let paging = Paging::of(16, context, 1, 512).expect("a paging");
+            paging.windowed(
+                Some(Sliding {
+                    tokens: 400,
+                    outlives,
+                }),
+                rows,
+            )
         };
-        let table = [4, 3, 2, 1, 0];
-        assert_eq!(
-            window_table(&paging, &seat, &table, &[0, 0, 3, 4, 2]).expect("the ids stand"),
-            vec![0, 0, 3, 4, 2],
-            "tokens 38 on sit from page 2, so pages 0 and 1 read the null page"
-        );
-        assert_eq!(
-            window_table(&paging, &seat, &table, &[]).expect("the lane's own pages"),
-            vec![0, 0, 3, 2, 1],
-        );
-        assert!(
-            window_table(&paging, &seat, &table, &[5, 1, 0, 4, 2]).is_err(),
-            "a page the window still reads is never the null page"
-        );
-    }
-
-    fn a_prefill_writes_its_own_prompt_and_then_attends_it() {
-        let g = geometry(
-            &paging(),
-            &[Seat {
-                slot: 1,
-                have: 0,
-                rows: 20,
-                kv_less: false,
-            }],
-        )
-        .expect("one lane of 20 rows pages");
-
-        assert_eq!(g.indptr, vec![0, 2]);
-        assert_eq!(g.indices, vec![4, 5], "slot 1's block starts at page 4");
-        assert_eq!(g.kv_len, vec![20], "the length is AFTER the append");
-        assert_eq!(g.last_page_len, vec![4]);
-        assert_eq!(g.write_page.len(), 20);
-        assert_eq!(
-            &g.write_page[..17],
-            &[4; 16].iter().chain(&[5]).copied().collect::<Vec<_>>()[..]
-        );
-        assert_eq!(g.write_offset[0], 0);
-        assert_eq!(g.write_offset[15], 15);
-        assert_eq!(g.write_offset[16], 0, "row 16 opens the second page");
-    }
-
-    fn a_decode_step_appends_one_row_past_what_the_slot_holds() {
-        let g = geometry(
-            &paging(),
-            &[Seat {
-                slot: 0,
-                have: 20,
-                rows: 1,
-                kv_less: false,
-            }],
-        )
-        .expect("one decode row pages");
-
-        assert_eq!(g.kv_len, vec![21]);
-        assert_eq!(g.indptr, vec![0, 2]);
-        assert_eq!(g.last_page_len, vec![5]);
-        assert_eq!(
-            g.write_page,
-            vec![1],
-            "token 20 is page 1 of slot 0's block"
-        );
-        assert_eq!(g.write_offset, vec![4]);
-    }
-
-    fn a_sequence_past_its_slots_pages_is_refused_rather_than_wrapped() {
-        let refusal = geometry(
-            &paging(),
-            &[Seat {
-                slot: 0,
-                have: 60,
-                rows: 8,
-                kv_less: false,
-            }],
-        );
-        assert!(
-            matches!(
-                refusal,
-                Err(Fault::Ceiling {
-                    need: 68,
-                    have: 64,
-                    ..
-                })
-            ),
-            "a slot that overruns its block must name the numbers: {refusal:?}"
-        );
-    }
-
-    fn seat(slot: u32, have: u32, rows: u32, kv_less: bool) -> Seat {
-        Seat {
-            slot,
-            have,
-            rows,
-            kv_less,
-        }
-    }
-
-    fn a_kv_less_seat_wider_than_the_context_lays_no_pages() {
-        // 100 rows against a 64-token slot: a lane reading no kv lands none.
-        let g = geometry(&paging(), &[seat(0, 0, 100, true)]).expect("a kv-less lane seats");
-        assert_eq!(g.indptr, vec![0, 0]);
-        assert!(g.indices.is_empty());
-        assert_eq!(g.kv_len, vec![0]);
-        assert_eq!(g.last_page_len, vec![0]);
-        assert_eq!(g.write_page, vec![-1; 100], "its rows are written nowhere");
-        assert_eq!(g.write_offset, vec![-1; 100]);
-    }
-
-    fn a_kv_less_seat_between_two_kv_seats_leaves_theirs_as_they_were() {
-        let (first, last) = (seat(1, 0, 20, false), seat(2, 30, 3, false));
-        let alone = geometry(&paging(), &[first, last]).expect("two kv lanes page");
-        let mixed = geometry(&paging(), &[first, seat(0, 0, 100, true), last])
-            .expect("a kv-less lane between them seats");
-        assert_eq!(
-            mixed.indices, alone.indices,
-            "the kv lanes' pages, bit for bit"
-        );
-        assert_eq!(
-            mixed.indptr,
-            vec![
-                alone.indptr[0],
-                alone.indptr[1],
-                alone.indptr[1],
-                alone.indptr[2]
-            ]
-        );
-        assert_eq!(mixed.kv_len, vec![alone.kv_len[0], 0, alone.kv_len[1]]);
-        assert_eq!(
-            mixed.last_page_len,
-            vec![alone.last_page_len[0], 0, alone.last_page_len[1]]
-        );
-        let rows = |g: &Geometry, of: &[(usize, usize)]| -> (Vec<i32>, Vec<i32>) {
-            of.iter()
-                .flat_map(|&(from, to)| from..to)
-                .map(|row| (g.write_page[row], g.write_offset[row]))
-                .unzip()
-        };
-        assert_eq!(
-            rows(&mixed, &[(0, 20), (120, 123)]),
-            rows(&alone, &[(0, 23)])
-        );
-        assert_eq!(rows(&mixed, &[(20, 120)]), (vec![-1; 100], vec![-1; 100]));
-    }
-
-    fn a_kv_seat_past_the_context_still_faults_naming_it() {
-        let refusal = geometry(&paging(), &[seat(0, 0, 100, true), seat(1, 0, 100, false)]);
-        assert!(
-            matches!(
-                refusal,
-                Err(Fault::Ceiling {
-                    what: "kv tokens in one slot",
-                    need: 100,
-                    have: 64,
-                })
-            ),
-            "{refusal:?}"
-        );
+        let codec = |context, rows| paged(context, true, rows).table_pages(rows) * 16;
+        assert_eq!(codec(256, 512), 400 + 512 + 32);
+        assert_eq!(codec(8192, 512), 8192);
+        assert_eq!(codec(8192, 10_240), 400 + 10_240 + 32);
+        assert_eq!(paged(8192, true, 10_240).context(), 8192);
+        assert_eq!(paged(8192, false, 10_240).table_pages(10_240) * 16, 8192);
+        assert_eq!(paged(256, false, 512).window, None);
+        assert_eq!(paged(256, true, 512).window_ring(), 26 + 33);
+        assert_eq!(paged(8192, true, 10_240).window_ring(), 512);
     }
 }

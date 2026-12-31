@@ -1,69 +1,131 @@
 # How a release of Muse Spark is read onto the program
 # `models/muse_spark.poem` makes: transformers' names (each layer's experts
 # one stacked bank a leg: bf16, or modelopt's NVFP4 under its scales), AMD
-# Quark's MXFP4 release (one plane an expert and leg) or mlx's 4-bit cut
-# (each leg one stacked bank of affine codes). Each weight is read under its
-# canonical name, the path of its field in the model's state.
+# Quark's MXFP4 release (one plane an expert and leg) or mlx-lm's conversion
+# (each expert leg one stacked bank of affine codes, a layer's q, k, v and gate
+# one weight, its norms and residual gates as the model applies them; without
+# the sound tower, so imported `--without audio`). Each weight is read under
+# its canonical name, the path of its field in the model's state. Read
+# against, by its config and every tensor's name and shape:
+#   open  mlx-community/Muse-Spark-Open-816B-A42B-4bit
 
-load("../models/muse_spark.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "read_expr", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "kind", "land", "read_expr", "read_from", "read_fused", "read_stacked_bank", "read_tensor", "squeezed", "stacked_values")
+load("./lib/muse_vision.poem", "read_tower", "unpaired")
 
-def probed(b, w, names):
-    """Whether the reads are probed, `w`'s tensors `names` noted if so: a
-    reader below reads nothing then."""
-    if b.reads_weights:
-        return False
-    notes_leaf(b, w, names)
-    return True
+# What tells mlx-lm's conversion: the weights its residual gates come to.
+CONVERTED = "model.language_model.layers.0.add_attn_beta"
 
-def read_over(b, w, name, over):
-    if not probed(b, w, name):
-        b.read_over(w, name, over)
+def read_gate(b, w, name, temperature):
+    """The residual gate `w` whose sigmoid at `temperature` is stored as
+    `name`: `-ln(1 / beta - 1)` of it, held off the infinity a full gate
+    rounds to."""
+    def lay():
+        step = lambda leaf, value: tensor(name + leaf, value, encoding(dtype.f32), internal = True)
+        b.extend([
+            step(".recip", src(name).unary("recip")),
+            step(".odds", out(name + ".recip").bias(-1.0)),
+            step(".held", out(name + ".odds").at_least(5e-8)),
+            step(".under", out(name + ".held").scale(-1.0)),
+            step(".ln", out(name + ".under").unary("neg_ln")),
+            tensor(w.name, out(name + ".ln").scale(-temperature), encoding(dtype.f32)),
+        ])
+
+    read_from(b, [(w, name)], lay)
 
 def quark_bank(b, w, planes):
     """A bank `[experts, rows, cols]` from one plane an expert: bf16 rows
     stacked, or MXFP4 codes with their exponents."""
-    if probed(b, w, planes):
-        return
-    rows, cols = w.shape[1], w.shape[2]
-    if w.dtype != dtype.mxfp4:
-        b.read_expr(w, concat(0, [src(p) for p in planes]).transmute(list(w.shape), encoding(dtype.bf16)))
-        return
-    codes = []
-    scales = []
-    for part in planes:
-        scale = part + "_scale"
-        if not has(scale):
-            fail("`{}`: `{}` holds MXFP4 codes and the checkpoint holds no `{}`".format(w.name, part, scale))
-        codes.append(src(part).transmute([1, rows, cols], encoding(dtype.mxfp4)))
-        scales.append(src(scale).transmute([1, rows, cols // 32], encoding(dtype.e8m0)))
-    counted = scales_shape(w)
-    b.extend([
-        tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
-        tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = counted, scaling = w),
-    ])
+    def lay():
+        rows, cols = w.shape[1], w.shape[2]
+        if w.dtype != dtype.mxfp4:
+            b.read_expr(w, concat(0, [src(p) for p in planes]).transmute(list(w.shape), encoding(dtype.bf16)))
+            return
+        codes = []
+        scales = []
+        for part in planes:
+            scale = part + "_scale"
+            if not has(scale):
+                fail("`{}`: `{}` holds MXFP4 codes and the checkpoint holds no `{}`".format(w.name, part, scale))
+            codes.append(src(part).transmute([1, rows, cols], encoding(dtype.mxfp4)))
+            scales.append(src(scale).transmute([1, rows, cols // 32], encoding(dtype.e8m0)))
+        counted = scales_shape(w)
+        b.extend([
+            tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
+            tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = counted, scaling = w),
+        ])
+
+    read_from(b, [(w, planes)], lay)
+
+def read_sound(b, t):
+    """The sound tower `t` (None where the part is cut), a patch's rows
+    stored one after another where the tower lays each column's."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "audio")
+    at = lambda leaf: "model.audio_tower." + leaf
+
+    def biased(p, stem):
+        tensor(p.w, stem + ".weight")
+        tensor(p.bias, stem + ".bias")
+
+    def columns(name, taken):
+        out, patch = shape(name)[0], shape(name)[1] // taken
+        flat = src(name)
+        if taken == 1:
+            return flat
+        return flat.permute([out, patch, taken], [0, 2, 1], stored(name)).transmute([out, patch * taken], stored(name))
+
+    taken = 1
+    for i, stage in enumerate(t.stages if t != None else []):
+        n = lambda leaf: at("layers.{}.{}".format(i, leaf))
+        patch = n("patch_embedder.proj.weight")
+        read_expr(b, stage.patch.w, patch, lambda: columns(patch, taken), part = "audio")
+        taken = stage.norm.w.shape[0]
+        tensor(stage.patch.bias, n("patch_embedder.proj.bias"))
+        tensor(stage.norm.w, n("patch_embedder.norm.weight"))
+        for j, blk in enumerate(stage.blocks):
+            m = lambda leaf: n("conv_blocks.{}.{}".format(j, leaf))
+            conv = m("conv.weight")
+            read_expr(b, blk.conv.w, conv, lambda: squeezed(conv), part = "audio")
+            tensor(blk.conv.bias, m("conv.bias"))
+            tensor(blk.norm.w, m("norm.weight"))
+            biased(blk.fc1, m("mlp.fc1"))
+            biased(blk.fc2, m("mlp.fc2"))
+    if t != None:
+        tensor(t.norm.w, at("norm.weight"))
+        biased(t.proj, at("proj"))
+        tensor(t.out_norm.w, at("post_proj_norm.weight"))
 
 def read_spark(b, s, c, cut):
     trunk = "model.language_model."
-    probing = not b.reads_weights
     at = lambda leaf: trunk + leaf
+    converted = has(CONVERTED)
+    # A norm's scale is stored as its offset from one, or, converted, whole.
+    offset = lambda w, name: b.read_over(w, name, lambda x: x.bias(-1.0)) if converted else read_tensor(b, w, name)
+    whole = lambda w, name: read_tensor(b, w, name) if converted else b.read_over(w, name, lambda x: x.bias(1.0))
     read_tensor(b, s.embed, at("embed_tokens.weight"))
     # The head's input multiplier folded into the final norm's weight.
-    read_over(b, s.final_norm.w, at("norm.weight"), lambda x: x.scale(c.output_multiplier))
+    b.read_over(s.final_norm.w, at("norm.weight"), lambda x: x.scale(c.output_multiplier))
     read_tensor(b, s.lm_head, "lm_head.weight")
+    read_tower(b, s.tower, c.vision.hidden // c.vision.heads)
+    read_sound(b, s.sound)
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
-        read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_tensor(b, w.q, n("self_attn.q_proj.weight"))
-        read_tensor(b, w.k, n("self_attn.k_proj.weight"))
-        read_tensor(b, w.v, n("self_attn.v_proj.weight"))
-        read_tensor(b, w.g, n("self_attn.gate_proj.weight"))
+        offset(w.attn_norm.w, n("input_layernorm.weight"))
+        if converted:
+            q, kv = c.q_heads * c.head_dim, c.kv_heads * c.head_dim
+            rows = unpaired(q, c.head_dim) + unpaired(kv, c.head_dim, q) + list(range(q + kv, 2 * (q + kv)))
+            read_fused(b, [w.q, w.k, w.v, w.g], n("self_attn.qkvg_proj.weight"), rows = rows)
+            read_gate(b, w.attn_gate, n("add_attn_beta"), c.gate_temperature)
+            read_gate(b, w.ffw_gate, n("add_ffn_beta"), c.gate_temperature)
+        else:
+            read_tensor(b, w.q, n("self_attn.q_proj.weight"))
+            read_tensor(b, w.k, n("self_attn.k_proj.weight"))
+            read_tensor(b, w.v, n("self_attn.v_proj.weight"))
+            read_tensor(b, w.g, n("self_attn.gate_proj.weight"))
+            read_tensor(b, w.attn_gate, n("post_attention_residual_gate.gate"))
+            read_tensor(b, w.ffw_gate, n("post_feedforward_residual_gate.gate"))
         read_tensor(b, w.o_proj, n("self_attn.o_proj.weight"))
-        read_tensor(b, w.attn_gate, n("post_attention_residual_gate.gate"))
-        read_tensor(b, w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
-        # A post norm's scale is stored as its offset from one.
-        read_over(b, w.post_ffw_scale, n("post_feedforward_layernorm.weight"), lambda x: x.bias(1.0))
-        read_tensor(b, w.ffw_gate, n("post_feedforward_residual_gate.gate"))
+        offset(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
+        whole(w.post_ffw_scale, n("post_feedforward_layernorm.weight"))
         f = w.mlp
         # A miniature's first experts (`cut`): each expert-indexed tensor
         # cut to them.
@@ -71,15 +133,13 @@ def read_spark(b, s, c, cut):
         first = lambda name: lambda: cut_rows(src(name), name, count, cut)
         # The router's output multiplier folded into its weight, as vLLM does.
         router = n("mlp.gate.weight")
-        read_over(b, f.router, router, lambda x: cut_rows(x, router, count, cut).scale(c.output_multiplier))
+        b.read_over(f.router, router, lambda x: cut_rows(x, router, count, cut).scale(c.output_multiplier))
         bias = n("mlp.gate.e_score_correction_bias")
         read_expr(b, f.router_bias, bias, first(bias))
         read_tensor(b, f.pool, n("mlp.pre_expert_proj.weight"))
-        read_tensor(b, f.pool_norm.w, n("mlp.pre_expert_norm.weight"))
-        read_over(b, f.expert_scale, n("mlp.experts.post_expert_norm.weight"), lambda x: x.bias(1.0))
+        offset(f.pool_norm.w, n("mlp.pre_expert_norm.weight"))
+        whole(f.expert_scale, n("mlp.experts.post_expert_norm.weight"))
         read_tensor(b, f.unpool, n("mlp.post_expert_proj.weight"))
-        # Which layout the experts are stored in is chosen by what the
-        # checkpoint holds; probing, each is noted.
         mlx = has(n("mlp.experts.gate_proj.weight"))
         fused = has(n("mlp.experts.gate_up_proj"))
         if mlx:
@@ -94,19 +154,19 @@ def read_spark(b, s, c, cut):
                 quark_bank(b, bank, [n("mlp.experts.{}.{}_proj.weight".format(e, leg)) for e in range(experts)])
             continue
         gate_up, down = n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")
-        if probing:
-            read_fused(b, [f.gate, f.up], gate_up, axis = 1)
-            read_tensor(b, f.down, down)
-        else:
+
+        def fused_banks():
             # Joined by the deployment, gate and up are read as the one bank
             # the release stacks them in; apart, each leg its rows of it.
             j = joined(f.gate.name)
             legs = [(join([f.gate, f.up], j.name, axis = 1), None)] if j != None else [(f.gate, 0), (f.up, 1)]
-            if f.down.dtype == dtype.bf16:
+            if f.down.dtype not in [dtype.nvfp4, dtype.nvfp4a4]:
+                rows = f.gate.shape[1]
+                both = stacked_values(b, f.gate, gate_up, count, cut)
+                read = b.read_expr if kind(gate_up) == None else lambda w, value: land(b, w, value)
                 for w, leg in legs:
-                    rows = f.gate.shape[1]
-                    b.read_expr(w, first(gate_up)() if leg == None else first(gate_up)().slice(1, leg * rows, rows))
-                b.read_expr(f.down, first(down)())
+                    read(w, both if leg == None else both.slice(1, leg * rows, rows))
+                read(f.down, stacked_values(b, f.down, down, count, cut))
             elif count == shape(gate_up)[0] and j != None:
                 read_stacked_bank(b, legs[0][0], gate_up, legs = 2)
                 read_stacked_bank(b, f.down, down)
@@ -119,6 +179,8 @@ def read_spark(b, s, c, cut):
                     read_stacked_bank(b, f.down, down)
                 else:
                     nvfp4_leg(b, f.down, down, None, cut)
+
+        read_from(b, [(f.gate, gate_up), (f.up, gate_up), (f.down, down)], fused_banks)
 
 def nvfp4_leg(b, w, stem, leg, cut):
     """The routed bank `w`, the `leg`th of the two (gate, up) unsloth's
@@ -153,14 +215,21 @@ def nvfp4_leg(b, w, stem, leg, cut):
         tensor(input_scales_name(w.name), input, f32, shape = [count]),
     ])
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
-        told = told,
         # Its first residual gate: every multimodal release under
         # `model.language_model.` holds the table.
-        recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),
-        extra = lambda b, s: read_spark(b, s, c, cuts_experts(m)),
+        recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate") or has(CONVERTED),
+        extra = lambda b, s: read_spark(b, s, c, cuts_experts(c)),
     )]
+
+serves = "muse.wasm"
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "lm_head": compute(target) if target == dtype.u4g64 else target,
+    }

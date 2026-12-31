@@ -6,5 +6,5 @@ plugins {
 
 allprojects {
     group = "org.pieproject"
-    version = "0.6.0"
+    version = "0.7.0"
 }

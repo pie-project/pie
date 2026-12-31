@@ -17,11 +17,20 @@ def image(t):
         patch = t.patch,
         block = t.merge,
         mrope = False,
-        split_rows = True,
         mean = MEAN,
         std = STD,
         row_end = 1,
     )
+
+def picture(t):
+    """How a picture is read (mistral-common's `ImageEncoder`): its longer
+    side within `t.image_size`, by OpenCV's cubic."""
+    return {
+        "frame": {"longest": {"factor": t.patch * t.merge, "side": t.image_size}},
+        "filter": "bicubic_no_antialias",
+        "span": ["", "[IMG]", ""],
+        "closed": ["[IMG_BREAK]", "[IMG_END]"],
+    }
 
 def pixtral_block(t):
     """One Pixtral encoder block: RMSNorm, dense attention turned by a
@@ -31,18 +40,18 @@ def pixtral_block(t):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(th, eps = t.norm_eps),
-        q = linear(th, t.heads * hd, group = "tower"),
-        k = linear(th, t.heads * hd, group = "tower"),
-        v = linear(th, t.heads * hd, group = "tower"),
-        o = linear(t.heads * hd, th, group = "tower"),
+        q = linear(th, t.heads * hd),
+        k = linear(th, t.heads * hd),
+        v = linear(th, t.heads * hd),
+        o = linear(t.heads * hd, th),
         ffn_norm = rmsnorm(th, eps = t.norm_eps),
-        mlp = swiglu(th, t.inter, group = "tower"),
+        mlp = swiglu(th, t.inter),
     )
 
-    def forward(s, y, segments, at):
+    def forward(s, y, at):
         n = s.attn_norm(y)
         turned = lambda x: ops.elemwise.rope_axes(x, at, [hd // 2, hd // 2, 0, 0], [t.theta, t.theta, 0.0, 0.0], "neox", hd, hd)
-        o = ops.attn.dense(turned(s.q(n)), turned(s.k(n)), s.v(n), segments, hd, sm_scale)
+        o = ops.attention(turned(s.q(n)), turned(s.k(n)), s.v(n), hd, sm_scale)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.ffn_norm(y)), y)
 
@@ -63,22 +72,21 @@ def vision_tower(c, t):
     patch_width = 3 * t.patch * t.patch
     merged_width = t.merge * t.merge * th
     s = struct(
-        patch_conv = linear(patch_width, th, group = "tower"),
+        patch_conv = linear(patch_width, th),
         ln_pre = rmsnorm(th, eps = t.norm_eps),
         blocks = [pixtral_block(t) for _ in range(t.depth)],
         proj_norm = rmsnorm(th, eps = c.norm_eps),
-        merger = linear(merged_width, th, group = "tower"),
-        linear_1 = linear(th, c.hidden, group = "tower"),
-        linear_2 = linear(c.hidden, c.hidden, group = "tower"),
+        merger = linear(merged_width, th),
+        linear_1 = linear(th, c.hidden),
+        linear_2 = linear(c.hidden, c.hidden),
     )
 
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
-        segments = inputs.patch_segments()
         at = tower_axes(inputs.patch_positions(), t)
         y = s.ln_pre(s.patch_conv(x))
         for blk in s.blocks:
-            y = blk(y, segments, at)
+            y = blk(y, at)
         folded = ops.gather.merge_rows(s.proj_norm(y), t.merge)
         h = s.merger(folded)
         return s.linear_2(ops.elemwise.gelu(s.linear_1(h), getattr(t, "gelu_tanh", False)))

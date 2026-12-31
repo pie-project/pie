@@ -34,11 +34,12 @@ Clip clip_at(StructuredBuffer<int> grid, int l) {
     return g;
 }
 
-// The clip that holds `row`, and its index; -1 (and clip 0) when none does.
-int clip_of(StructuredBuffer<int> grid, int clips, int row, out Clip found) {
-    found = clip_at(grid, 0);
+// The clip of table rows `first` on, `clips` of them, that holds `row`, and
+// its index from `first`; -1 (and the first clip) when none does.
+int clip_from(StructuredBuffer<int> grid, int first, int clips, int row, out Clip found) {
+    found = clip_at(grid, first);
     for (int l = 0; l < clips; ++l) {
-        Clip g = clip_at(grid, l);
+        Clip g = clip_at(grid, first + l);
         int local = row - g.off;
         if (local >= 0 && local < clip_voxels(g)) {
             found = g;
@@ -46,6 +47,10 @@ int clip_of(StructuredBuffer<int> grid, int clips, int row, out Clip found) {
         }
     }
     return -1;
+}
+
+int clip_of(StructuredBuffer<int> grid, int clips, int row, out Clip found) {
+    return clip_from(grid, 0, clips, row, found);
 }
 
 Voxel unravel(Clip g, int local) {

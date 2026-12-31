@@ -76,9 +76,14 @@ fn whole(key: &str, n: f64) -> anyhow::Result<u32> {
 impl RopeScaling {
     /// The scaling a `rope_scaling` dict states, `max_position` the
     /// checkpoint's `max_position_embeddings` (what dynamic NTK and LongRoPE
-    /// read beside the dict); `None` for a rotation that turns as stated
+    /// read beside the dict) and `served` the longest sequence its deployment
+    /// serves, where it states one; `None` for a rotation that turns as stated
     /// (`"default"`, `"proportional"`, a dict without a type).
-    pub fn of(d: &impl Entries, max_position: Option<u32>) -> anyhow::Result<Option<Self>> {
+    pub fn of(
+        d: &impl Entries,
+        max_position: Option<u32>,
+        served: Option<u32>,
+    ) -> anyhow::Result<Option<Self>> {
         let kind = match d.text("rope_type")? {
             Some(kind) => kind,
             None => match d.text("type")? {
@@ -138,7 +143,8 @@ impl RopeScaling {
                     max_position,
                     short_mscale: d.number("short_mscale")?,
                     long_mscale: d.number("long_mscale")?,
-                    long: max_position > original_max_position,
+                    long: served.map_or(max_position, |n| n.min(max_position))
+                        > original_max_position,
                 }
             }
             other => anyhow::bail!(
@@ -146,6 +152,21 @@ impl RopeScaling {
                  llama3, longrope)"
             ),
         }))
+    }
+
+    /// The original context a deployment that serves nothing past it is turned
+    /// within, by a scaling that stretches the model beyond.
+    #[must_use]
+    pub fn kept_within(&self) -> Option<u32> {
+        match self {
+            Self::LongRope {
+                original_max_position,
+                max_position,
+                long: false,
+                ..
+            } if max_position > original_max_position => Some(*original_max_position),
+            _ => None,
+        }
     }
 
     /// The context this scaling stretches the model to, where it says.
@@ -201,17 +222,13 @@ impl RopeScaling {
                 attention_factor,
                 truncate,
             } => {
-                let correction = |rotations: f64| {
-                    dim * (f64::from(*original_max_position) / (rotations * core::f64::consts::TAU))
-                        .ln()
-                        / (2.0 * theta.ln())
-                };
-                let (mut low, mut high) = (correction(*beta_fast), correction(*beta_slow));
-                if *truncate {
-                    low = low.floor();
-                    high = high.ceil();
-                }
-                let (low, mut high) = (low.max(0.0), high.min(dim - 1.0));
+                let (low, mut high) = poem_ir::yarn_ramp(
+                    [*beta_fast, *beta_slow],
+                    f64::from(*original_max_position),
+                    dim,
+                    theta,
+                    *truncate,
+                );
                 if low == high {
                     high += 0.001;
                 }
@@ -316,8 +333,12 @@ mod tests {
         fn number(&self, key: &str) -> anyhow::Result<Option<f64>> {
             Ok(self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
         }
-        fn numbers(&self, _: &str) -> anyhow::Result<Option<Vec<f64>>> {
-            Ok(None)
+        fn numbers(&self, key: &str) -> anyhow::Result<Option<Vec<f64>>> {
+            Ok(match key {
+                "short_factor" => Some(vec![1.0; 2]),
+                "long_factor" => Some(vec![2.0; 2]),
+                _ => None,
+            })
         }
         fn text(&self, key: &str) -> anyhow::Result<Option<String>> {
             Ok((key == "rope_type").then(|| self.1.to_string()))
@@ -346,7 +367,7 @@ mod tests {
             ],
             "llama3",
         );
-        let s = RopeScaling::of(&d, None).unwrap().unwrap();
+        let s = RopeScaling::of(&d, None, None).unwrap().unwrap();
         let f = s.freqs(500_000.0, 64, 64).unwrap();
         assert_eq!(f.mscale, 1.0);
         close(f.inv_freq[0], 1.0);
@@ -366,7 +387,7 @@ mod tests {
             ],
             "yarn",
         );
-        let s = RopeScaling::of(&d, None).unwrap().unwrap();
+        let s = RopeScaling::of(&d, None, None).unwrap().unwrap();
         let f = s.freqs(1_000_000.0, 64, 64).unwrap();
         close(f.mscale, 0.1 * 4f64.ln() + 1.0);
         close(f.inv_freq[0], 1.0);
@@ -376,14 +397,14 @@ mod tests {
 
     #[test]
     fn linear_and_dynamic_move_every_pair() {
-        let lin = RopeScaling::of(&Dict(vec![("factor", 2.0)], "linear"), None)
+        let lin = RopeScaling::of(&Dict(vec![("factor", 2.0)], "linear"), None, None)
             .unwrap()
             .unwrap();
         let f = lin.freqs(10_000.0, 4, 4).unwrap();
         close(f.inv_freq[1], 10_000f64.powf(-0.25) / 2.0);
         // vLLM's dynamic NTK grows the base only past a stated trained
         // length: at the checkpoint's own it turns as stated.
-        let dynamic = RopeScaling::of(&Dict(vec![("factor", 2.0)], "dynamic"), Some(4096))
+        let dynamic = RopeScaling::of(&Dict(vec![("factor", 2.0)], "dynamic"), Some(4096), None)
             .unwrap()
             .unwrap();
         let f = dynamic.freqs(10_000.0, 4, 4).unwrap();
@@ -392,19 +413,40 @@ mod tests {
             vec![("factor", 2.0), ("max_trained_positions", 2048.0)],
             "dynamic",
         );
-        let dynamic = RopeScaling::of(&trained, Some(4096)).unwrap().unwrap();
+        let dynamic = RopeScaling::of(&trained, Some(4096), None)
+            .unwrap()
+            .unwrap();
         let f = dynamic.freqs(10_000.0, 4, 4).unwrap();
         let grown = 10_000.0 * 3f64.powf(8.0 / 6.0);
         close(f.inv_freq[1], grown.powf(-0.25));
     }
 
     #[test]
+    fn a_long_rope_turns_by_what_its_deployment_serves() {
+        let d = Dict(
+            vec![("original_max_position_embeddings", 4096.0)],
+            "longrope",
+        );
+        for (served, factor, within) in [
+            (None, 2.0, None),
+            (Some(8192), 2.0, None),
+            (Some(4096), 1.0, Some(4096)),
+        ] {
+            let s = RopeScaling::of(&d, Some(131_072), served).unwrap().unwrap();
+            let f = s.freqs(10_000.0, 2, 2).unwrap();
+            close(f.inv_freq[0], 1.0 / factor);
+            close(f.mscale, (1.0 + 32f64.ln() / 4096f64.ln()).sqrt());
+            assert_eq!(s.kept_within(), within);
+        }
+    }
+
+    #[test]
     fn a_default_rotation_is_not_scaled() {
         assert!(
-            RopeScaling::of(&Dict(vec![], "default"), None)
+            RopeScaling::of(&Dict(vec![], "default"), None, None)
                 .unwrap()
                 .is_none()
         );
-        assert!(RopeScaling::of(&Dict(vec![], "su2"), None).is_err());
+        assert!(RopeScaling::of(&Dict(vec![], "su2"), None, None).is_err());
     }
 }

@@ -25,6 +25,6 @@ pub use identity::{ModelIdentity, NumericsClass};
 pub use key::{Hash256, cache_domain, chain_slots, page_hash};
 pub use reshard::{HybridTransferOp, ReshardError, ReshardPlan, TransferOp};
 pub use shard_layout::{
-    BlockScaleFormat, ElementEncoding, HeadDistribution, HybridBoundaryLayout,
-    HybridBoundarySnapshot, LayerKind, LayerLayout, PageAxisOrder, ShardLayout,
+    BlockScaleFormat, ElementEncoding, HeadDistribution, HybridBoundaryLayout, LayerKind,
+    LayerLayout, PageAxisOrder, ShardLayout,
 };

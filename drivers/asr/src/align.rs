@@ -233,9 +233,10 @@ impl Aligner {
         for (x, near) in sum.iter_mut().zip(near) {
             *x += near;
         }
+        let summed = &self.lane.input_on(model::InputAxis::Voxel)?.name;
         let out = self
             .lane
-            .clip(len, &[("sum", &sum[..])], &[("edges", len)], pipe)
+            .clip(len, &[(summed, &sum[..])], &[("edges", len)], pipe)
             .await?;
         if !out[0].iter().all(|x| x.is_finite()) {
             return Err(format!(

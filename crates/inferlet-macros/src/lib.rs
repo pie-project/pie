@@ -103,7 +103,23 @@ pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// read from the route's `args` (`serde::de::DeserializeOwned`); `E` is
 /// `Into<Response>`. A `Response` returned as it is serves too.
 #[proc_macro_attribute]
-pub fn driver(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn driver(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut passes = None;
+    let parser = syn::meta::parser(|meta| {
+        if !meta.path.is_ident("passes") {
+            return Err(meta.error("#[inferlet::driver] takes `passes = <function>` alone"));
+        }
+        passes = Some(meta.value()?.parse::<syn::Path>()?);
+        Ok(())
+    });
+    parse_macro_input!(attr with parser);
+    let passes = match passes {
+        Some(passes) => quote! { #passes(&args, &meta, &inputs) },
+        None => quote! {{
+            let _ = (args, meta, inputs);
+            ::core::result::Result::Ok(::std::vec::Vec::new())
+        }},
+    };
     let mut input_fn = parse_macro_input!(item as ItemFn);
     if input_fn.sig.asyncness.is_none() {
         return syn::Error::new_spanned(
@@ -176,16 +192,30 @@ pub fn driver(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
 
+        impl ::inferlet::driver_world::exports::pie::inferlet::passes::Guest for __PieDriver {
+            fn passes(
+                args: String,
+                meta: String,
+                inputs: ::std::vec::Vec<::inferlet::passes::Input>,
+            ) -> ::core::result::Result<::std::vec::Vec<(u32, ::inferlet::passes::Pass)>, String>
+            {
+                #passes
+            }
+        }
+
         ::inferlet::driver_world::export_driver!(__PieDriver with_types_in ::inferlet::driver_world);
     };
     expanded.into()
 }
 
 /// The `pie.name` section: the name the program installs under, whatever its
-/// file is called.
+/// file is called. A program's alone: a driver's tests on the host have none,
+/// and Mach-O takes no section of that name.
 fn name_section() -> impl quote::ToTokens {
     quote! {
+        #[cfg(target_arch = "wasm32")]
         const __PIE_NAME_TEXT: &str = env!("CARGO_PKG_NAME");
+        #[cfg(target_arch = "wasm32")]
         #[used]
         #[unsafe(link_section = "pie.name")]
         static __PIE_NAME: [u8; __PIE_NAME_TEXT.len()] = {

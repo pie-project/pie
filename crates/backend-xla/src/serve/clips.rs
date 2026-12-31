@@ -81,7 +81,20 @@ fn fixed(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> Option<u64> {
 fn default_pass(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> u64 {
     let input = &trace.inputs[at];
     let lane = (input.default.map(u64::from)).or_else(|| fixed(trace, at, patch));
-    lane.unwrap_or(0) * u64::from(input.lanes.unwrap_or(1))
+    // (a denoiser of a row a voxel reads its guided pair together)
+    let pair = (trace.facts.default_fire)
+        .filter(|_| input.default.is_some() && patch == Some([1; 3]))
+        .map_or(1, |fire| fire.lanes);
+    lane.unwrap_or(0) * u64::from(pair)
+}
+
+/// The voxels of input `at` one pass brings: its default clip's, or the most of
+/// one its program states where it is given its clips and draws none.
+fn pass_of(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> u64 {
+    let given = poem_exec::feeds::clip_most(&trace.inputs[at])
+        .filter(|_| !trace.facts.draws)
+        .map_or(0, u64::from);
+    default_pass(trace, at, patch).max(given)
 }
 
 /// The most voxels of input `at` a lane carries, as its program states them:
@@ -92,8 +105,9 @@ fn lane_most(trace: &Trace, at: usize, patch: Option<[u32; 3]>) -> Option<u64> {
 }
 
 /// `ladder` at no more voxels a class than [`SHARE`] lays the inputs and the
-/// output rings of, `depth` planes a ring, or one pass of its default clip,
-/// and no more than its clips come to at the largest its program states.
+/// output rings of, `depth` planes a ring, or one pass of its default clip or
+/// of the largest it is given ([`pass_of`]), and no more than its clips come to
+/// at the largest its program states.
 /// The clips of a fire share its rows: every voxel input is counted, whichever
 /// classes ride together.
 pub(super) fn held(
@@ -133,7 +147,7 @@ pub(super) fn held(
                 (feeds.readers(**at as u32)).is_some_and(|classes| classes.contains(class))
             };
             let pass = (voxel.iter().filter(reads))
-                .map(|&at| default_pass(trace, at, lane.patch))
+                .map(|&at| pass_of(trace, at, lane.patch))
                 .max()
                 .unwrap_or(0);
             let clips = (voxel.iter().filter(reads))
@@ -197,7 +211,7 @@ mod tests {
             let mut pass = 0;
             for class in readers.iter() {
                 let holds = voxels[class].unwrap();
-                let one = default_pass(trace, at, lanes.classes[class].patch);
+                let one = pass_of(trace, at, lanes.classes[class].patch);
                 let input = &trace.inputs[at];
                 assert!(
                     holds >= one,

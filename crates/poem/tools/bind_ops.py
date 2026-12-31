@@ -67,16 +67,6 @@ PARAMS = {
     # A ranking a package may leave out: the indexer's own.
     "IndexScore": ("Option<IndexScore>", "{}.unwrap_or_default()"),
 }
-# Parameters naming a row by text in Rust, by op: a package passes the
-# `state(...)` handle the layout holds, never the name.
-ROW_NAMED = {
-    "attn::capture_scores": "kv",
-    "attn::score_capture": "kv",
-    "inputs::kv": "name",
-    "inputs::state": "name",
-    "inputs::write_offset": "row",
-    "inputs::write_page": "row",
-}
 # Parameters a package may leave out, by name, and what they then pass.
 DEFAULTED = {"per_head": ("bool", "false"), "mask": ("bool", "false"), "scores": ("bool", "false"), "whole": ("bool", "false"), "lse": ("bool", "false"), "causal": ("bool", "true")}
 RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, Value)", "()", "RaggedMask", "ValueId"}
@@ -86,8 +76,18 @@ RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, 
 # an order or a default the op's own signature does not.
 BY_HAND = {
     "inputs::input",
+    "attn::dense",
+    "attn::index_kv_append",
     "attn::kv_append",
+    "attn::kv_ends",
+    "attn::mla_kv_append",
     "attn::paged",
+    "attn::pool_boundary",
+    "attn::pool_kv_append",
+    "attn::pool_lse",
+    "attn::pool_state_write",
+    "attn::window_sink",
+    "gather::grid_taps",
     "conv::conv3d",
     "conv::upsample_nearest",
     "elemwise::mul",
@@ -96,9 +96,10 @@ BY_HAND = {
     "gather::slice",
     "gather::split_qkv_padded",
     "gather::transpose",
+    "linear::indexed_matmul",
+    "linear::lm_head",
     "inputs::readout_attention",
     "inputs::tokens",
-    "inputs::route_hints",
     "linear::einsum",
     "linear::matmul",
     "ssm::causal_conv1d",
@@ -107,21 +108,62 @@ BY_HAND = {
 
 # Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
 # `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`), or
-# composites `models/lib/elemwise.poem` spells (`add_bias`, `hadamard`).
+# composites `models/lib/elemwise.poem` spells (`add_bias`, `hadamard`), or
+# recorded for the op that reads them (an attention's plan, its scores).
 NOT_BOUND = {
+    "attn::capture_scores",
+    "attn::mla_plan",
+    "attn::plan",
+    "attn::score_capture",
+    "attn::score_pages",
     "elemwise::add_bias",
     "elemwise::fill_any",
     "elemwise::hadamard",
     "elemwise::hadamard_plain",
     "elemwise::hadamard_signed",
+    "elemwise::hadamard_signed_after",
     "elemwise::mul_scalar",
+    "elemwise::reduce_min_row",
+    "elemwise::reduce_sum_stride",
+    "elemwise::unary_gelu",
+    "elemwise::unary_silu",
+    "elemwise::unary_sqrt",
+    "elemwise::weight_val",
     "gather::gather_rows",
     "gather::split_rows",
 }
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by
-# hand in `src/star/forward.rs`, `recorder` not at all.
-NOT_GENERATED = ["recorder", "on", "partition", "input_passed", "tokens_passed"]
+# hand in `src/star/forward.rs`; the recorder and the tables of which rows are
+# whose, which it puts in where a value is read, not at all.
+NOT_GENERATED = [
+    "recorder",
+    "on",
+    "partition",
+    "input_passed",
+    "tokens_stated",
+    "whole_mask",
+    "readout_rows",
+    "image_grids",
+    "patch_segments",
+    "patch_routes",
+    "run_segments",
+    "kv_indptr",
+    "kv_indices",
+    "last_page_len",
+    "kv_len",
+    "row_valid",
+    "request_of_token",
+    "group_of_lane",
+    "group_indptr",
+    "group_indptr_at",
+    "lane_indptr",
+    "row_permutation",
+    "write_page",
+    "write_offset",
+    "kv",
+    "state",
+]
 
 
 def split(params):
@@ -169,18 +211,13 @@ def entry(module, name, params, call, receiver, fallible):
     unpacked parameters fill, but for a receiver the call names itself; a
     `fallible` call's refusal is the binding's error."""
     names = ", ".join(f'"{p}"' for p, _ in params)
-    row = ROW_NAMED.get(f"{module}::{name}")
 
     def unpacked(p, t):
-        if p == row:
-            return "StateName"
         if p in DEFAULTED and DEFAULTED[p][0] == t:
             return f"Option<{t}>"
         return PARAMS[t][0]
 
     def passed(p, t):
-        if p == row:
-            return f"&{p}.0"
         if p in DEFAULTED and DEFAULTED[p][0] == t:
             return f"{p}.unwrap_or({DEFAULTED[p][1]})"
         return PARAMS[t][1].format(p)

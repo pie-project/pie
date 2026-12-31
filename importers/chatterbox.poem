@@ -2,25 +2,33 @@
 # `models/chatterbox.poem` makes: the release's T3 and S3Gen weights, the
 # vocoder's convolutions folded where weight-normed, and its voice
 # (`conds.pt`, read beside them under its dict paths, `t3.speaker_emb`,
-# `gen.prompt_feat`, ..., its i64 token ids as the f32 the voice holds).
+# `gen.prompt_feat`, ..., its i64 token ids as the f32 the voice holds); and
+# what hears a clip, S3Gen's tokenizer and speaker encoder and T3's voice
+# encoder (`ve.safetensors`).
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("../models/chatterbox.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
+load("./lib/conformer.poem", "read_bn_rstd")
 load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
 
-# The T3 checkpoint of each size: the release ships its multilingual T3s
-# beside it, their tensors named alike, which no size here reads.
-T3_FILES = {"0p5b": "t3_cfg.safetensors"}
+# The T3 checkpoint of each size and its tokenizer: the release ships its
+# multilingual T3s beside the English one, their tensors named alike.
+T3_FILES = {
+    "0p5b": ("t3_cfg.safetensors", "tokenizer.json"),
+    "mtl_v3": ("t3_mtl23ls_v3.safetensors", "grapheme_mtl_merged_expanded_v1.json"),
+    "mtl_v2": ("t3_mtl23ls_v2.safetensors", "grapheme_mtl_merged_expanded_v1.json"),
+    "mtl": ("t3_23lang.safetensors", "mtl_tokenizer.json"),
+}
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    t3, tokenizer = T3_FILES[c.args.get("size", "0p5b")]
+    b.read_tokenizer(s.tokenizer, [tokenizer])
+    b.leaves_out("what a voice is cloned from a clip with", ["speaker_encoder."])
     # (S3Gen's v3 and the `.pt` twins of its safetensors beside them unread)
-    b.read_files([T3_FILES[m.args.get("size", "0p5b")], "s3gen.safetensors", "conds.pt"])
+    b.read_files([t3, "s3gen.safetensors", "conds.pt", "ve.safetensors"])
 
     def read_b(reads, proj, stem):
         read_tensor(reads, proj.w, stem + ".weight")
@@ -173,11 +181,103 @@ def checkpoints(b, s, m):
             ch = c_out
         read_hift_conv(vc.conv_post, "mel2wav.conv_post", ch, n_bins, 7)
 
+        read_clip(reads, m.clip)
+
+    def read_clip(reads, m):
+        """What hears a clip, the part `clip`."""
+        if reads.reads_weights and m == None:
+            return
+
+        def whole(w, name):
+            read_expr(reads, w, name, lambda: flattened(name, w.shape), part = "clip")
+
+        def b(x, stem):
+            whole(x.w, stem + ".weight")
+            read_tensor(reads, x.bias, stem + ".bias", part = "clip")
+
+        def ln(x, stem):
+            read_tensor(reads, x.w, stem + ".weight", part = "clip")
+            read_tensor(reads, x.bias, stem + ".bias", part = "clip")
+
+        t = m.tokenizer
+        b(t.conv1, "tokenizer.encoder.conv1")
+        b(t.conv2, "tokenizer.encoder.conv2")
+        for i, layer in enumerate(t.layers):
+            at = "tokenizer.encoder.blocks.{}.".format(i)
+            ln(layer.attn_norm, at + "attn_ln")
+            b(layer.q, at + "attn.query")
+            whole(layer.k, at + "attn.key.weight")
+            b(layer.v, at + "attn.value")
+            b(layer.o, at + "attn.out")
+            whole(layer.memory.w, at + "attn.fsmn_block.weight")
+            ln(layer.mlp_norm, at + "mlp_ln")
+            b(layer.fc1, at + "mlp.0")
+            b(layer.fc2, at + "mlp.2")
+        b(t.down, "tokenizer.quantizer._codebook.project_down")
+
+        def bn(x, stem):
+            read_tensor(reads, x.weight, stem + ".weight", part = "clip")
+            read_tensor(reads, x.bias, stem + ".bias", part = "clip")
+            read_tensor(reads, x.mean, stem + ".running_mean", part = "clip")
+            read_bn_rstd(reads, x.rstd, stem + ".running_var", part = "clip")
+
+        # (bands by frames as the release slides it, frames by bands here)
+        def picture(x, conv, norm):
+            name = conv + ".weight"
+            w = x.conv.w
+            read_expr(reads, w, name, lambda: src(name).permute([w.shape[0], w.shape[1] // 9, 3, 3], [0, 1, 3, 2], stored(name)).transmute(w.shape, stored(name)), part = "clip")
+            bn(x.norm, norm)
+
+        e = m.speaker
+        head = "speaker_encoder.head."
+        picture(e.stem, head + "conv1", head + "bn1")
+        for i, block in enumerate(e.pictures):
+            at = "{}layer{}.{}.".format(head, i // 2 + 1, i % 2)
+            picture(block.conv1, at + "conv1", at + "bn1")
+            picture(block.conv2, at + "conv2", at + "bn2")
+            if block.shortcut != None:
+                whole(block.shortcut.w, at + "shortcut.0.weight")
+                bn(block.shortcut_norm, at + "shortcut.1")
+        picture(e.last, head + "conv2", head + "bn2")
+        x = "speaker_encoder.xvector."
+        whole(e.first.w, x + "tdnn.linear.weight")
+        bn(e.first_norm, x + "tdnn.nonlinear.batchnorm")
+        for i, block in enumerate(e.blocks):
+            for j, layer in enumerate(block.layers):
+                at = "{}block{}.tdnnd{}.".format(x, i + 1, j + 1)
+                bn(layer.norm1, at + "nonlinear1.batchnorm")
+                whole(layer.reduce, at + "linear1.weight")
+                bn(layer.norm2, at + "nonlinear2.batchnorm")
+                whole(layer.local.w, at + "cam_layer.linear_local.weight")
+                b(layer.squeeze, at + "cam_layer.linear1")
+                b(layer.excite, at + "cam_layer.linear2")
+            bn(block.norm, "{}transit{}.nonlinear.batchnorm".format(x, i + 1))
+            whole(block.halve, "{}transit{}.linear.weight".format(x, i + 1))
+        bn(e.norm, x + "out_nonlinear.batchnorm")
+        whole(e.dense, x + "dense.linear.weight")
+        read_tensor(reads, e.dense_mean, x + "dense.nonlinear.batchnorm.running_mean", part = "clip")
+        read_bn_rstd(reads, e.dense_rstd, x + "dense.nonlinear.batchnorm.running_var", part = "clip")
+
+        for i, cell in enumerate(m.voice.cells):
+            for gate, of in [(cell.ih, "ih"), (cell.hh, "hh")]:
+                read_tensor(reads, gate.w, "lstm.weight_{}_l{}".format(of, i), part = "clip")
+                read_tensor(reads, gate.bias, "lstm.bias_{}_l{}".format(of, i), part = "clip")
+        b(m.voice.proj, "proj")
+
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda chk: has("speech_emb.weight") and has("tfmr.layers.0.self_attn.q_proj.weight") and has("flow.input_embedding.weight"),
             extra = lambda b, s: read(b, s),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "s3_cfm.**": dtype.bf16,
+        "s3_enc.**": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "tts.wasm"

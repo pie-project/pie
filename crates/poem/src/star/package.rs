@@ -37,9 +37,15 @@ pub(crate) fn globals() -> &'static Globals {
     &ALL
 }
 
-/// What every stage may use: Starlark's own library with structs and JSON,
-/// the dtypes and float rounding.
-pub(crate) fn base() -> GlobalsBuilder {
+/// The names of Starlark's own library, which it documents itself.
+pub(crate) fn base_library() -> std::collections::BTreeSet<String> {
+    (Globals::standard().names())
+        .chain(library().build().names())
+        .map(|name| name.as_str().to_string())
+        .collect()
+}
+
+fn library() -> GlobalsBuilder {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::StructType,
         LibraryExtension::Map,
@@ -47,8 +53,14 @@ pub(crate) fn base() -> GlobalsBuilder {
         LibraryExtension::Print,
         LibraryExtension::Json,
     ])
-    .with(crate::star::layout::numbers)
-    .with(crate::star::layout::dtypes)
+}
+
+/// What every stage may use: Starlark's own library with structs and JSON,
+/// the dtypes and float rounding.
+pub(crate) fn base() -> GlobalsBuilder {
+    library()
+        .with(crate::star::layout::numbers)
+        .with(crate::star::layout::dtypes)
 }
 
 /// Files evaluated and frozen, each once, by its path under the root.

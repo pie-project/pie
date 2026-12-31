@@ -10,6 +10,7 @@
 // The factors are F (bf16 or f16), one row of K / GROUP a weight row.
 
 #include "prim/mfma.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -58,19 +59,19 @@ __device__ __forceinline__ void issue_read(Words<BYTES / 4>& dst, const void* p)
     static_assert(BYTES == 4 || BYTES == 8 || BYTES == 16, "a read is one, two or four words");
     if constexpr (BYTES == 16) {
         if constexpr (NT) {
-            asm volatile("global_load_dwordx4 %0, %1, off nt" : "=v"(dst) : "v"(p) : "memory");
+            asm volatile("global_load_dwordx4 %0, %1, off" PIE_NT : "=v"(dst) : "v"(p) : "memory");
         } else {
             asm volatile("global_load_dwordx4 %0, %1, off" : "=v"(dst) : "v"(p) : "memory");
         }
     } else if constexpr (BYTES == 8) {
         if constexpr (NT) {
-            asm volatile("global_load_dwordx2 %0, %1, off nt" : "=v"(dst) : "v"(p) : "memory");
+            asm volatile("global_load_dwordx2 %0, %1, off" PIE_NT : "=v"(dst) : "v"(p) : "memory");
         } else {
             asm volatile("global_load_dwordx2 %0, %1, off" : "=v"(dst) : "v"(p) : "memory");
         }
     } else {
         if constexpr (NT) {
-            asm volatile("global_load_dword %0, %1, off nt" : "=v"(dst) : "v"(p) : "memory");
+            asm volatile("global_load_dword %0, %1, off" PIE_NT : "=v"(dst) : "v"(p) : "memory");
         } else {
             asm volatile("global_load_dword %0, %1, off" : "=v"(dst) : "v"(p) : "memory");
         }
@@ -430,9 +431,9 @@ __device__ __forceinline__ void affine_gemm(const T* __restrict__ act, T* __rest
 
 // y = Σ part over `splits` slices, in slice order, rounded once.
 template <class T>
-__global__ void affine_gemm_finalize(const float* __restrict__ part, T* __restrict__ out, int m, int n, int splits,
-                                     const u32* __restrict__ win) {
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+__device__ __forceinline__ void affine_gemm_finalize_rows(
+    Live live, const float* __restrict__ part, T* __restrict__ out, int m, int n, int splits) {
+    const int rows = static_cast<int>(live.rows(m));
     const long long cells = static_cast<long long>(rows) * n;
     for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < cells;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
@@ -440,6 +441,13 @@ __global__ void affine_gemm_finalize(const float* __restrict__ part, T* __restri
         for (int s = 0; s < splits; ++s) v += part[s * cells + i];
         out[i] = from_f32<T>(v);
     }
+}
+
+template <class T>
+__global__ void affine_gemm_finalize(
+        const float* __restrict__ part, T* __restrict__ out, int m, int n, int splits,
+        FireWindow win) {
+    windowed<&affine_gemm_finalize_rows<T>>(win, part, by_rows(out, n), m, n, splits);
 }
 
 }  // namespace pie::linear

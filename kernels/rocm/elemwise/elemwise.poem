@@ -99,13 +99,13 @@ def _pat_res_add_gated_lane(p):
     g = p.tensor("g", ["lanes", W], dtype.f32)
     x = p.rows("x", W)
     lanes = p.indices("lane_of_row")
-    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
+    p.export("y_out", gated_residual_add(r_in, g, x, of = lanes))
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
     g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
-    p.export("y_out", gated_residual_add(r_in, g, x, None))
+    p.export("y_out", gated_residual_add(r_in, g, x))
 
 def _pat_res_add_plain(p):
     x = p.rows("x", W)
@@ -178,7 +178,7 @@ def _pat_modulate(form, slices, by_lane):
         else:
             m = p.rows("m", m_width, dtype.f32)
             lanes = None
-        y = modulate(x, m, lanes, form)
+        y = modulate(x, m, form, of = lanes)
         p.export("y", y)
     return trace
 
@@ -556,11 +556,21 @@ def _rocm_residual_add_bf16(call, dev):
     )
 
 def _rocm_residual_add_f32(call, dev):
-    if call.attr("gated", False):
-        return None
     w = call.cols("x")
     if w <= 0:
         return None
+    if call.attr("gated", False):
+        has_lanes = call.has("lane_of_row")
+        g_is_f32 = _f32_flag(call, "g")
+        if g_is_f32 == None:
+            return None
+        return launch(
+            source = "elemwise_k2.hip",
+            entry = "pie_gated_residual_add_f32",
+            grid = [call.bucket_rows, 1, 1],
+            block = [_hip_block(w), 1, 1],
+            args = [IN("x"), IN("y"), IN_WIDE("g") if has_lanes else IN("g"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
+        )
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_residual_add_f32",
@@ -1149,24 +1159,11 @@ def _elem_bytes(dt):
         return 8
     return 0
 
-def _floor_dtype_tag(dt):
-    if dt == dtype.f32:
-        return 0
-    if dt == dtype.bf16:
-        return 1
-    if dt == dtype.f16:
-        return 2
-    if dt == dtype.i32:
-        return 3
-    if dt == dtype.u32:
-        return 4
-    if dt == dtype.i64:
-        return 5
-    return -1
-
 # 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _rocm_elemwise_rope(call, dev):
-    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+    dt = call.dtype("q")
+    t = _bf16_f16_f32(dt)
+    if t == None or call.dtype("positions") != dtype.i32:
         return None
     mode = call.attr("mode", "")
     rows = call.rows("q")
@@ -1180,7 +1177,7 @@ def _rocm_elemwise_rope(call, dev):
     has_k = call.has("k")
 
     if mode == "full":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1204,7 +1201,7 @@ def _rocm_elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "rocm/elemwise/rope.hip",
-            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+            entry = "::pie::elemwise::rope_full<{}>".format(t),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -1219,16 +1216,6 @@ def _rocm_elemwise_rope(call, dev):
                 u32_val(interleaved),
                 pairs,
                 per_block,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                NULL_PTR,
-                0,
-                0,
                 WINDOW,
             ],
         )
@@ -1239,7 +1226,7 @@ def _rocm_elemwise_rope(call, dev):
         if rotary_dim <= 0 or span <= 0:
             return None
         if has_k:
-            if call.dtype("k") != dtype.bf16 or call.cols("k") % head_dim != 0:
+            if call.dtype("k") != dt or call.cols("k") % head_dim != 0:
                 return None
             num_kv_heads = call.cols("k") // head_dim
             k_arg = IN("k", offset = False)
@@ -1250,7 +1237,7 @@ def _rocm_elemwise_rope(call, dev):
         pairs = half if half <= 4096 else 0
         return launch(
             source = "rocm/elemwise/rope.hip",
-            entry = "::pie::elemwise::rope_partial<::pie::bf16>",
+            entry = "::pie::elemwise::rope_partial<{}>".format(t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -1271,7 +1258,7 @@ def _rocm_elemwise_rope(call, dev):
         )
 
     if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1289,18 +1276,15 @@ def _rocm_elemwise_rope(call, dev):
         if mode == "mrope_split" and (s0 + s1 + s2) == 0:
             return None
         num_kv_heads = k_width // head_dim
-        entry = (
-            "::pie::elemwise::rope_mrope"
-            if mode == "mrope_interleaved"
-            else (
-                "::pie::elemwise::rope_mrope_blocked"
-                if mode == "mrope_blocked"
-                else ("::pie::elemwise::rope_mrope_sections" if mode == "mrope_sections" else "::pie::elemwise::rope_mrope_split")
-            )
-        )
+        form = {
+            "mrope_interleaved": "rope_mrope",
+            "mrope_blocked": "rope_mrope_blocked",
+            "mrope_split": "rope_mrope_split",
+            "mrope_sections": "rope_mrope_sections",
+        }[mode]
         return launch(
             source = "rocm/elemwise/rope_mrope.hip",
-            entry = entry,
+            entry = "::pie::elemwise::{}<{}>".format(form, t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             args = [
@@ -1329,7 +1313,7 @@ def _rocm_elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "rocm/elemwise/rope.hip",
-            entry = "::pie::elemwise::rope_partial_last",
+            entry = "::pie::elemwise::rope_partial_last<{}>".format(t),
             grid = [rows, 1, 1],
             block = [256, 1, 1],
             smem = 8 * (rotary_dim // 2),
@@ -1352,7 +1336,7 @@ def _rocm_elemwise_rope(call, dev):
         )
 
     if mode == "yarn":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != dt:
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1369,7 +1353,7 @@ def _rocm_elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "rocm/elemwise/rope.hip",
-            entry = "::pie::elemwise::rope_yarn",
+            entry = "::pie::elemwise::rope_yarn<{}>".format(t),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -1419,13 +1403,15 @@ kernel(
     ],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_elemwise_rope),
+        variant(when = {"q.dtype": dtype.f16}, configure = _rocm_elemwise_rope),
+        variant(when = {"q.dtype": dtype.f32}, configure = _rocm_elemwise_rope),
     ],
 )
 
 # 22. elemwise.rope_axes
 def _rocm_elemwise_rope_axes(call, dev):
     dt = call.dtype("x")
-    t = "::pie::bf16" if dt == dtype.bf16 else ("::pie::f16" if dt == dtype.f16 else None)
+    t = {dtype.bf16: "::pie::bf16", dtype.f16: "::pie::f16", dtype.f32: "float"}.get(dt)
     if t == None or call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
         return None
     rows = call.rows("y")
@@ -1439,7 +1425,7 @@ def _rocm_elemwise_rope_axes(call, dev):
         return None
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         return None
-    if width % head_dim != 0 or form < 0 or form > 3:
+    if width % head_dim != 0 or form < 0 or form > 4:
         return None
     heads = width // head_dim
     axes = call.cols("positions")
@@ -1521,6 +1507,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_elemwise_rope_axes),
         variant(when = {"x.dtype": dtype.f16}, configure = _rocm_elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rocm_elemwise_rope_axes),
     ],
 )
 
@@ -1716,6 +1703,10 @@ def _rocm_elemwise_cast(call, dev):
     width = call.cols("y")
     if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
         return None
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if src_dt == dst_dt:
         elem = _elem_bytes(src_dt)
         if elem <= 0 or width > 2147483647 // elem:
@@ -1739,6 +1730,8 @@ def _rocm_elemwise_cast(call, dev):
                 u32_val(width_bytes),
                 u32_val(0),
                 u32_val(wide),
+                u32_val(fan),
+                WINDOW,
             ],
         )
     if src_dt == dtype.f32 and (dst_dt == dtype.bf16 or dst_dt == dtype.f16):
@@ -1755,27 +1748,7 @@ def _rocm_elemwise_cast(call, dev):
                 IN("x", offset = False),
                 OUT("y", offset = False),
                 u64_val(n),
-            ],
-        )
-    x_tag = _floor_dtype_tag(src_dt)
-    y_tag = _floor_dtype_tag(dst_dt)
-    if x_tag >= 0 and y_tag >= 0:
-        if rows > 2147483647 // width:
-            return None
-        n = rows * width
-        blocks = min((n + 255) // 256, 2048)
-        return launch(
-            source = "rocm/elemwise/pointwise.hip",
-            entry = "::pie::elemwise::floor_cast_op",
-            grid = [blocks, 1, 1],
-            block = [256, 1, 1],
-            args = [
-                IN("x", offset = False),
-                OUT("y", offset = False),
-                u32_val(x_tag),
-                u32_val(y_tag),
-                u32_val(rows),
-                u32_val(width),
+                u32_val(width * fan),
                 WINDOW,
             ],
         )
@@ -1787,7 +1760,7 @@ kernel(
     stage = "pre",
     ins = ["x"],
     outs = ["y"],
-    attrs = ["aligned16"],
+    attrs = ["aligned16", "fan"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_elemwise_cast),
         variant(when = {"x.dtype": dtype.f16}, configure = _rocm_elemwise_cast),

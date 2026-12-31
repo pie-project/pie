@@ -30,14 +30,17 @@ fn a_groups_fold_is_the_carried_steps_commit() {
     let pitch = 2 * KH * D + VH * D;
     let (ba_row, k_row, u_row) = (VH, KH * D / 2, VH * D);
     let planes = [
-        CarryPlane { at: 0, row: ba_row },
+        CarryPlane {
+            at: 0,
+            halves: 2 * ba_row,
+        },
         CarryPlane {
             at: PAGE * ba_row,
-            row: k_row,
+            halves: 2 * k_row,
         },
         CarryPlane {
             at: PAGE * (ba_row + k_row),
-            row: u_row,
+            halves: 2 * u_row,
         },
     ];
     // The state's slab, then two rs pages; small values, a word apart.

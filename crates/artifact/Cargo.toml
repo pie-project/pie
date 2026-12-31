@@ -13,13 +13,17 @@ name = "artifact"
 
 [dependencies]
 anyhow = "1.0"
+blake3 = "1.8"
 checkpoint = { path = "../checkpoint", default-features = false }
 poem = { package = "pie-poem", path = "../poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+serde_json = "1.0"
 tokenizer = { path = "../tokenizer" }
 toml = "1.1"
 tracing = "0.1.44"
 ztensor = { workspace = true }
+# An adapter's folder is read as PEFT writes it: the safetensors reader alone.
+ztensor-compat = { path = "../ztensor-compat", default-features = false, features = ["safetensors"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Finds what `share/pie` holds (`paths::share_dirs`).
@@ -28,7 +32,6 @@ daemon = { path = "../daemon", default-features = false }
 [dev-dependencies]
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
-serde_json = "1.0"
 tempfile = "3"
 
 [lints]

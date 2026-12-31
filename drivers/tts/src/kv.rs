@@ -2,7 +2,7 @@
 //! reads out for codes.
 
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, prefill_cuts};
+use inferlet::lane::{Lane, most_read, prefill_cuts};
 use std::collections::BTreeMap;
 
 /// A reading's KV, its slots reserved as its rows need them.
@@ -65,9 +65,15 @@ impl Kv {
         let kv_len = Channel::from([to]);
         let slots = Channel::from_iter(from..to);
         let pass = lane.pass()?;
-        pass.embed(tokens, &indptr)?;
+        if lane.decl.embeds {
+            pass.embed(tokens, &indptr)?;
+        }
         for (name, ch) in inputs {
             pass.input(0, name, ch)?;
+        }
+        if !lane.decl.state {
+            // (its rows read none before them, and all are read out)
+            return Ok(pass);
         }
         pass.state(
             &[&self.ws],
@@ -79,7 +85,10 @@ impl Kv {
                 ..StateGeometry::default()
             },
         )?;
-        pass.readout(readout)?;
+        if lane.decl.outputs.iter().any(|o| o.readout) {
+            // (an output of every row reads out none by choice)
+            pass.readout(readout)?;
+        }
         Ok(pass)
     }
 
@@ -118,7 +127,8 @@ impl Kv {
         pass.epilogue(move || out.put(reshape(intrinsics::output(0, "hidden"), [count, width])));
         pass.submit(pipe)
             .with_context(|| format!("the `{}` fire", self.lane.reading))?;
-        Ok(Fired { out })
+        pass.release_on_drop();
+        Ok(Fired { out, _pass: pass })
     }
 }
 
@@ -268,6 +278,7 @@ impl Kv {
             let done = Channel::new([1], dtype::u32);
             pass.epilogue(move || done.put(iota(1)));
             pass.submit(pipe).context("a prompt's piece")?;
+            pass.release_on_drop();
         }
         let part = rows.part(last.clone());
         self.read(&lane, &part, from + last.start, &[], &last_row(&part))
@@ -318,9 +329,10 @@ impl Kv {
     }
 }
 
-/// A fire's readout, every row of it.
+/// A fire's readout, every row of it, and its pass, whose channels go with it.
 pub struct Fired {
     out: Channel,
+    _pass: ForwardPass,
 }
 
 impl Fired {
@@ -351,15 +363,23 @@ async fn looked_up(
     pipe: &Pipeline,
 ) -> Result<Vec<f32>> {
     let width = lane.width(output)?;
-    let n = tokens.len() as u32;
-    let pass = lane.pass()?;
-    pass.embed(&Channel::from_iter(tokens), &Channel::from([0u32, n]))?;
-    pass.readout(&Channel::from_iter(0..n))?;
-    let out = Channel::new([n, width], dtype::f32);
-    pass.epilogue(move || out.put(reshape(intrinsics::output(0, output), [n, width])));
-    pass.submit(pipe)
-        .with_context(|| format!("the `{}` fire", lane.reading))?;
-    out.take_host::<Vec<f32>>().await
+    let tokens: Vec<i32> = tokens.collect();
+    let mut rows = Vec::with_capacity(tokens.len() * width as usize);
+    // (every row is read out: no more a fire than the load reads out)
+    for cut in prefill_cuts(tokens.len() as u32, most_read(&lane.decl)) {
+        let n = cut.len() as u32;
+        let part = tokens[cut.start as usize..cut.end as usize].to_vec();
+        let pass = lane.pass()?;
+        pass.embed(&Channel::from(part), &Channel::from([0u32, n]))?;
+        pass.readout(&Channel::from_iter(0..n))?;
+        let out = Channel::new([n, width], dtype::f32);
+        pass.epilogue(move || out.put(reshape(intrinsics::output(0, output), [n, width])));
+        pass.submit(pipe)
+            .with_context(|| format!("the `{}` fire", lane.reading))?;
+        pass.release_on_drop();
+        rows.extend(out.take_host::<Vec<f32>>().await?);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

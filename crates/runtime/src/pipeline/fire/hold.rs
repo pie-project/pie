@@ -46,7 +46,6 @@ pub(super) fn heard_rows(req: &crate::engine::FireRequest, lag: u32) -> bool {
         return false;
     };
     !lane.inputs.is_empty()
-        && lane.adapter.is_none()
         && !lane.kv_less
         && lane.mask.is_none()
         && req.media.is_empty()
@@ -105,9 +104,20 @@ pub(crate) async fn hold_prefix<C: FireContext>(
     let folds = rows.len() as u64;
     let tracked = crate::store::vm::tracker(ws.engine).is_some();
     let promoted = if tracked {
-        super::promote::take_up(ctx, &stores, ws, &full, &slots, attach, folds, pipeline_id).await
+        super::promote::take_up(
+            ctx,
+            &stores,
+            ws,
+            &full,
+            rows,
+            &slots,
+            attach,
+            folds,
+            pipeline_id,
+        )
+        .await
     } else {
-        promote(ctx, &stores, ws, &full, &slots, pipeline_id).await
+        promote(ctx, &stores, ws, &full, rows, &slots, pipeline_id).await
     }
     .unwrap_or_else(|error| {
         tracing::debug!(%error, "hold: bringing kept pages back to the device");
@@ -117,13 +127,13 @@ pub(crate) async fn hold_prefix<C: FireContext>(
         let engine = ws.engine;
         let pin = |pins| crate::scheduler::pin_vm(engine, pins);
         let held = super::promote::hold_cached(
-            &stores, ws.id, &full, &slots, attach, folds, page_size, pin,
+            &stores, ws.id, &full, rows, &slots, attach, folds, page_size, pin,
         );
         Some(held.await)
     } else {
         None
     };
-    let cached = held.as_ref().map(super::promote::HeldRun::run);
+    let cached = held.as_ref().map(super::promote::HeldRun::found);
     let supplied = super::promote::supply_async(
         ws.engine, &stores, ws.id, &full, rows, &slots, attach, folds, page_size, cached,
     )

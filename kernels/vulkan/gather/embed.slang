@@ -3,19 +3,31 @@
 
 // Embedding lookups into bf16 rows, a word (two columns) a lane and a landed
 // row a grid row: a table row by token id (an out-of-range id reads row 0),
-// table rows side by side (`PIE_CONCAT`, an out-of-range id lands zeros), an
-// affine-quantized bank's rows (`PIE_AFFINE`, zeros out of range), and a
-// weighted sum of taps (`PIE_WEIGHTED`). `PIE_<KERNEL>` picks the kernel.
+// one run of a table's rows (`PIE_ROWS`), table rows side by side
+// (`PIE_CONCAT`, an out-of-range id lands zeros), an affine-quantized bank's
+// rows (`PIE_AFFINE`, zeros out of range), and a weighted sum of taps
+// (`PIE_WEIGHTED`). `PIE_<KERNEL>` picks the kernel.
+//
+// The ids and the landed rows are bound whole, a launch's from row `row0` on:
+// an id a row starts at no offset a binding may. `per` table rows lie side by
+// side in a landed row.
 
-#if defined(PIE_EMBED) || defined(PIE_CONCAT)
+#if defined(PIE_EMBED) || defined(PIE_ROWS) || defined(PIE_CONCAT)
 
 [[vk::binding(0)]] StructuredBuffer<int> ids;
-[[vk::binding(1)]] StructuredBuffer<uint> table;
-[[vk::binding(2)]] RWStructuredBuffer<uint> y;
+[Words] [[vk::binding(1)]] StructuredBuffer<uint> table;
+[Words] [[vk::binding(2)]] RWStructuredBuffer<uint> y;
 
 struct Params {
     int hidden;
     int vocab;
+#if defined(PIE_ROWS)
+    // The run's first row, and its rows.
+    int first;
+    int rows;
+#endif
+    uint row0;
+    uint per;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
@@ -24,7 +36,7 @@ PIE_PARAMS_FIRED(3, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint words = uint(max(params.hidden, 0)) / 2u;
     uint c = gid.x;
-    uint n = gid.y;
+    uint n = PIE_FIRE(row0) * params.per + gid.y;
     if (c >= words) {
         return;
     }
@@ -32,6 +44,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
     bool inside = raw >= 0 && raw < params.vocab;
 #if defined(PIE_CONCAT)
     y[n * words + c] = inside ? table[uint(raw) * words + c] : 0u;
+#elif defined(PIE_ROWS)
+    int row = (inside ? raw : 0) - PIE_FIRE(first);
+    if (row >= 0 && row < PIE_FIRE(rows)) {
+        y[n * words + c] = table[uint(row) * words + c];
+    }
 #else
     y[n * words + c] = table[(inside ? uint(raw) : 0u) * words + c];
 #endif
@@ -53,6 +70,8 @@ struct Params {
     int hidden;
     int vocab;
     int first;
+    uint row0;
+    uint per;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 
@@ -61,7 +80,7 @@ PIE_PARAMS_FIRED(5, Params, params);
 void main(uint3 gid : SV_DispatchThreadID) {
     uint hidden = uint(max(params.hidden, 0));
     uint k = 2u * gid.x;
-    uint m = gid.y;
+    uint m = PIE_FIRE(row0) * params.per + gid.y;
     if (k >= hidden) {
         return;
     }
@@ -93,7 +112,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // of every table sharing the slot side by side); a row of a block not
 // held was staged for this fire, `staged[first + n]` its row of `stage`
 // (a stage laid by the fire's rows, this gather reading those from
-// `first`). Each row read counts one use of its block in `hits`.
+// `first`, its ids from `ids0` and its landed rows from `row0`: an id a landed
+// row, so several of each where a token has several ids). Each row read counts one use of its block in `hits`.
 
 #define NOT_HELD 0xffffffffu
 
@@ -114,6 +134,8 @@ struct Params {
     uint origin;
     uint atom_words;
     uint first;
+    uint row0;
+    uint ids0;
 };
 PIE_PARAMS_FIRED(10, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
@@ -127,7 +149,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (c >= words) {
         return;
     }
-    int raw = ids[n];
+    uint at_row = PIE_FIRE(row0) + n;
+    int raw = ids[PIE_FIRE(ids0) + n];
     uint id = (raw >= 0 && raw < params.vocab) ? uint(raw) : 0u;
     uint block = id / params.block_rows;
     if (c == 0u) {
@@ -135,11 +158,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     uint unit = blocks[block];
     if (unit != NOT_HELD) {
-        y[n * words + c] = pie_pool_get(
+        y[at_row * words + c] = pie_pool_get(
             unit * params.unit_words + params.origin + (id % params.block_rows) * params.atom_words + c);
     } else {
         uint at = staged[PIE_FIRE(first) + n];
-        y[n * words + c] = at != NOT_HELD ? stage[at * words + c] : 0u;
+        y[at_row * words + c] = at != NOT_HELD ? stage[at * words + c] : 0u;
     }
 }
 
@@ -155,6 +178,7 @@ struct Params {
     int vocab;
     int taps;
     int rows;
+    uint row0;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 
@@ -167,6 +191,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (c >= hidden || n >= uint(max(PIE_FIRE(rows), 0))) {
         return;
     }
+    n += PIE_FIRE(row0);
     uint taps = uint(max(params.taps, 0));
     float2 acc = float2(0.0, 0.0);
     for (uint t = 0u; t < taps; t++) {
@@ -183,6 +208,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #endif
 
 // pie:instantiate gather_embed_bf16 PIE_EMBED=1 PIE_GROUP_X=256
+// pie:instantiate gather_embed_rows_bf16 PIE_ROWS=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_concat_bf16 PIE_CONCAT=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_tabled_bf16 PIE_TABLED=1 PIE_GROUP_X=256
 // pie:instantiate gather_embed_weighted_bf16 PIE_WEIGHTED=1 PIE_GROUP_X=256

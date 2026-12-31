@@ -421,7 +421,6 @@ impl Run<'_> {
                 logits,
                 bias,
                 scale: None,
-                hint: None,
                 experts,
                 top_k,
                 score:
@@ -552,7 +551,6 @@ impl Run<'_> {
                 top_k,
                 routes,
                 weights,
-                hint: _,
                 score:
                     poem_ir::RouteScore::Sigmoid {
                         renormalize,
@@ -605,35 +603,6 @@ impl Run<'_> {
                 bias: Some(bias),
                 experts,
                 top_k,
-                routes,
-                weights,
-                score: poem_ir::RouteScore::Predict,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let logits_v = l.read(self.tensor(*logits))?;
-                let bias_v = l.read(self.tensor(*bias))?;
-                let o_routes = self.tensor(*routes);
-                let o_weights = self.tensor(*weights);
-                let (v0, v1) = linear::moe::predict_route(
-                    l.f(),
-                    logits_v,
-                    bias_v,
-                    *experts,
-                    *top_k,
-                    o_routes.landing(),
-                    o_weights.landing(),
-                )?;
-                l.land(o_routes, v0)?;
-                l.land(o_weights, v1)?;
-                Ok(())
-            }),
-
-            Linear::MoeRoute {
-                logits,
-                bias: Some(bias),
-                experts,
-                top_k,
-                hint: _,
                 routes,
                 weights,
                 score:
@@ -768,6 +737,32 @@ impl Run<'_> {
                         let bank_v =
                             self.gather_adapter_plane(*bank, "linear.indexed_matmul", l)?;
                         let o_y = self.tensor(*y);
+                        // A page an expert of each adapter: a routed select
+                        // over the adapters' pages, one after another.
+                        let page = x_v.width.saturating_mul(o_y.width).max(1);
+                        if bank_v.width > page {
+                            let experts = bank_v.width / page;
+                            let pages = bank_v.rows.saturating_mul(experts);
+                            let val = (l.f())
+                                .reshape(bank_v.val, &[i64::from(pages), i64::from(page)])?;
+                            let bank_v = crate::lower::stablehlo::tensor::Operand {
+                                val,
+                                rows: pages,
+                                width: page,
+                                ..bank_v
+                            };
+                            let y_v = l.read(o_y)?;
+                            let tuning = l.tuning();
+                            let v = linear::moe::matmul_select(
+                                l.f(),
+                                x_v,
+                                bank_v,
+                                routes_v,
+                                y_v,
+                                tuning,
+                            )?;
+                            return l.land(o_y, v);
+                        }
                         if let Some(v) =
                             linear::lora::bank_select(l.f(), x_v, bank_v, routes_v, o_y.width)?
                         {

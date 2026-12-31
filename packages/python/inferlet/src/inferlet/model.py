@@ -20,6 +20,7 @@ import json
 from dataclasses import dataclass, field
 from enum import Enum
 
+from wit_world.imports import forward as _forward
 from wit_world.imports import model as _model
 
 InputAxis = _model.InputAxis
@@ -143,6 +144,18 @@ def rs_state_size() -> int:
 
 
 # -- lanes and what a model publishes -----------------------------------------
+
+
+def adapters() -> list[str]:
+    """The adapters served beside the model, by the names `adapter` takes."""
+    return _model.adapters()
+
+
+def adapter(name: str | None) -> None:
+    """Compute every working set made from here on, and every pass binding
+    none, with the served adapter ``name``; with ``None``, by the model
+    alone. Raises where none of the name is served."""
+    _forward.adapter(name)
 
 
 def switches() -> list[SwitchDecl]:

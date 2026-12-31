@@ -36,9 +36,9 @@ fn guest(trace: &mut Trace, id: u32, width: u64) -> RuntimeInput {
     trace.inputs.push(poem_ir::GuestInput {
         name: format!("in{id}"),
         rows: None,
-        lanes: None,
         default: None,
         grid: None,
+        behind: false,
     });
     RuntimeInput::Guest {
         id,
@@ -68,10 +68,9 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             },
@@ -263,7 +262,6 @@ fn payload(op: &Operation) -> usize {
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
         Operation::Conv(op) => address(op),
-        Operation::Extern(op) => address(op),
     }
 }
 

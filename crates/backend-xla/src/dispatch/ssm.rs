@@ -185,7 +185,6 @@ impl Run<'_> {
             }
             Ssm::GatedDelta {
                 qkv,
-                z: _,
                 gates,
                 state,
                 k_heads,

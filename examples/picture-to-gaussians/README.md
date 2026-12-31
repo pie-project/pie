@@ -10,9 +10,11 @@ A Gaussian is 236 bytes, so 600,000 are a 140 MB file and the most the model
 reads, 32,768 cells of 64, are 495 MB; the program holds it twice and the
 server once more, for every request in flight.
 
-FLiTo is imported from its checkpoint and, beside it in one directory,
-`model.safetensors` of `facebook/dinov2-with-registers-large` and
-`ss_dec_conv3d_16l8_fp16.safetensors` of `microsoft/TRELLIS-image-large`.
+FLiTo is imported from a directory of its checkpoint. The import fetches what
+other releases hold (`hf`, of `pip install huggingface_hub`), or says the
+commands that do: `model.safetensors` of `facebook/dinov2-with-registers-large`
+and `ckpts/ss_dec_conv3d_16l8_fp16.safetensors` of
+`microsoft/TRELLIS-image-large`.
 Apple licenses its weights for non-commercial research only.
 
 ```bash

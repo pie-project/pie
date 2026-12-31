@@ -10,7 +10,7 @@ def configured_numbers(path, n, past_zero = False):
     """The `n` finite numbers the release's configuration states at the
     dotted `path` (`"vae.latents_std"`), each past 0 where `past_zero`, as
     floats: refused by its path, what it reads there and what it found."""
-    found = config_value(path)
+    found = config_value(path, assumed = [1.0] * n)
     fits = type(found) == "list" and len(found) == n and all([
         _finite(v) and (not past_zero or v > 0)
         for v in found
@@ -27,7 +27,7 @@ def configured_numbers(path, n, past_zero = False):
 def configured_number(path, want):
     """That the release's configuration states `want` at the dotted `path`:
     refused by its path where it states another number or none."""
-    found = config_value(path)
+    found = config_value(path, assumed = want)
     if not _finite(found) or abs(found - want) > 1e-6 * max(abs(want), abs(found)):
         fail("the release's configuration states `%s` as %s; this model is built for %s" % (
             path,

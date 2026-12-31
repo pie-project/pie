@@ -535,6 +535,7 @@ pub fn alone(
     let hash = container_hash(&bytes);
     let budget = Budget {
         room_bytes: u64::MAX,
+        stages_whole: true,
         submit: None,
     };
     RegisteredProgram::build(
@@ -684,6 +685,7 @@ mod budget_tests {
         let mut registry = Registry::new(NonZeroUsize::new(4).unwrap());
         let budget = Budget {
             room_bytes: 64 << 20,
+            stages_whole: true,
             submit: None,
         };
         let refused = registry
@@ -738,6 +740,7 @@ mod tenant_tests {
 
     const ROOM: Budget = Budget {
         room_bytes: 1 << 30,
+        stages_whole: true,
         submit: None,
     };
 
@@ -822,6 +825,7 @@ mod register_tests {
 
     const ROOM: Budget = Budget {
         room_bytes: 64 << 20,
+        stages_whole: true,
         submit: None,
     };
 

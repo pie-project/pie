@@ -41,15 +41,22 @@
     [[vk::binding(binding_ + 3)]] access_<type_> pie_seg3;
 #endif
 
+// A segment's word read and written: an includer whose segments are atomic
+// states its own.
+#ifndef PIE_POOL_LOAD
+#define PIE_POOL_LOAD(word_) word_
+#define PIE_POOL_STORE(word_, x_) word_ = x_
+#endif
+
 #define PIE_POOL_READ(type_, seg_) \
     type_ pie_pool_get(uint v) { \
         uint s = (seg_); \
-        if (v < s) { return pie_seg0[v]; } \
+        if (v < s) { return PIE_POOL_LOAD(pie_seg0[v]); } \
         v -= s; \
-        if (v < s) { return pie_seg1[v]; } \
+        if (v < s) { return PIE_POOL_LOAD(pie_seg1[v]); } \
         v -= s; \
-        if (v < s) { return pie_seg2[v]; } \
-        return pie_seg3[v - s]; \
+        if (v < s) { return PIE_POOL_LOAD(pie_seg2[v]); } \
+        return PIE_POOL_LOAD(pie_seg3[v - s]); \
     } \
     /* The segment virtual element `v` lies in, and its index there: what */ \
     /* `pie_pool_get` reads, found once for a span inside one segment. */ \
@@ -131,12 +138,12 @@
 #define PIE_POOL_WRITE(type_, seg_) \
     void pie_pool_set(uint v, type_ x) { \
         uint s = (seg_); \
-        if (v < s) { pie_seg0[v] = x; return; } \
+        if (v < s) { PIE_POOL_STORE(pie_seg0[v], x); return; } \
         v -= s; \
-        if (v < s) { pie_seg1[v] = x; return; } \
+        if (v < s) { PIE_POOL_STORE(pie_seg1[v], x); return; } \
         v -= s; \
-        if (v < s) { pie_seg2[v] = x; return; } \
-        pie_seg3[v - s] = x; \
+        if (v < s) { PIE_POOL_STORE(pie_seg2[v], x); return; } \
+        PIE_POOL_STORE(pie_seg3[v - s], x); \
     } \
     struct pie_pool_chain_rw_t { \
         __subscript(uint i)->type_ { \
@@ -168,7 +175,7 @@
 
 // Snapshots (CONTRACT-BC 16): a lane folding its rows lands the state as
 // of up to `PIE_RS_SNAPSHOTS` rows inside it in records of their own.
-// `pie_snaps` holds, a lane (from `params.snap_lane0`; -1: no snapshots this
+// `pie_snaps` holds, a lane (from `PIE_FIRE(snap_lane0)`; -1: no snapshots this
 // fire), `PIE_RS_SNAPSHOTS` rows into the lane (ascending, a row `<= 0`
 // ends them), then each snapshot's record as `params.pieces` units, as a
 // `slots` entry holds a record. Needs `pie_snaps` and `params` (`pieces`,
@@ -178,7 +185,7 @@
 #define PIE_STATE_SNAPSHOTS \
     /* The snapshot lane of request `r`, or -1 where this fire lands none. */ \
     int pie_snap_lane(uint r) { \
-        return params.snap_lane0 >= 0 ? params.snap_lane0 + int(r) : -1; \
+        return PIE_FIRE(snap_lane0) >= 0 ? PIE_FIRE(snap_lane0) + int(r) : -1; \
     } \
     uint pie_snap_entry(uint lane) { \
         return lane * PIE_RS_SNAPSHOTS * (1u + params.pieces); \

@@ -1,13 +1,14 @@
 //! A causal convolution over a clip cut into fires, each reading the frames
 //! the last one left, answers the host's over the clip whole: two clips of
 //! different planes a fire, of one frame and of more than the taps reach, a
-//! record cut in pieces, through every kernel that runs it.
+//! record cut in pieces, through every kernel that runs it, the two in one
+//! window and each in its own, the second behind the first's odd rows.
 
 use backend_gpu::kernels_slang::Tensor;
-use backend_gpu::kernels_slang::conv::cache::cache_store;
+use backend_gpu::kernels_slang::conv::cache::{Kept, cache_store};
 use backend_gpu::kernels_slang::conv::conv3d::{Conv3d, conv3d};
 use backend_gpu::kernels_slang::ssm::StatePool;
-use backend_gpu::kernels_slang::tensor::Segments;
+use backend_gpu::kernels_slang::tensor::{Placed, Segments};
 use poem_ir::{Dtype, PadMode};
 
 use crate::gpu::{Gpu, close, noise};
@@ -36,12 +37,19 @@ fn a_convolution_reads_the_frames_the_last_fire_left() {
         (3, 3, true),
         (8, 8, true),
     ] {
-        whole(&mut gpu, c_in, c_out, depthwise);
+        for windows in [&[(0, 2)][..], &[(0, 1), (1, 1)]] {
+            answers(&mut gpu, (c_in, c_out, depthwise), windows);
+        }
     }
 }
 
-fn whole(gpu: &mut Gpu, c_in: usize, c_out: usize, depthwise: bool) {
-    let what = format!("{c_in} into {c_out}, depthwise {depthwise}");
+/// `windows`: the first clip of each, and how many.
+fn answers(
+    gpu: &mut Gpu,
+    (c_in, c_out, depthwise): (usize, usize, bool),
+    windows: &[(usize, usize)],
+) {
+    let what = format!("{c_in} into {c_out}, depthwise {depthwise}, windows {windows:?}");
     let t = |buf: u32, r: usize, w: usize, d: Dtype| Tensor::new(buf, r as u32, w as u32, d);
     let per = if depthwise { 1 } else { c_in };
     let (wb, w) = gpu.up(&noise(19, c_out * 27 * per));
@@ -72,10 +80,12 @@ fn whole(gpu: &mut Gpu, c_in: usize, c_out: usize, depthwise: bool) {
     let mut done = [0usize; 2];
     for lens in FIRES {
         let (mut grid, mut fed, mut want, mut rows) = (vec![], vec![], vec![], 0);
+        let mut starts = vec![];
         for clip in 0..2 {
             let ([h, wide], frames) = (PLANES[clip], lens[clip]);
             let plane = h * wide;
             grid.extend([frames, h, wide, rows].map(|n| n as i32));
+            starts.push(rows);
             fed.extend_from_slice(&x[clip][done[clip] * plane * c_in..][..frames * plane * c_in]);
             rows += frames * plane;
             for row in 0..frames * plane {
@@ -104,33 +114,45 @@ fn whole(gpu: &mut Gpu, c_in: usize, c_out: usize, depthwise: bool) {
             done[clip] += frames;
         }
         let (xb, _) = gpu.up(&fed);
-        let grid = t(gpu.up_i32(&grid), 2, 4, Dtype::I32);
-        let xt = t(xb, rows, c_in, Dtype::Bf16);
+        starts.push(rows);
+        let table = gpu.up_i32(&grid);
         let out = gpu.zeros(rows * c_out);
-        gpu.run(|c| {
-            conv3d(
-                c,
-                xt,
-                grid,
-                t(wb, c_out, 27 * per, Dtype::Bf16),
-                None,
-                Conv3d {
-                    k: [3; 3],
-                    stride: [1; 3],
-                    pad: [KEPT as u32, 1, 1],
-                    pad_back: [0, 1, 1],
-                    causal_t: true,
-                    pad_mode: [PadMode::Zero; 3],
-                    dilation: [1; 3],
-                    depthwise,
-                },
-                grid,
-                t(out, rows, c_out, Dtype::Bf16),
-                [0; 2],
-                Some(&state),
-            )?;
-            cache_store(c, xt, grid, KEPT as u32, &state, 0)
-        });
+        for &(first, clips) in windows {
+            let (from, to) = (starts[first], starts[first + clips]);
+            let of = |buf: u32, wide: usize| -> Placed {
+                let rows = t(buf, to - from, wide, Dtype::Bf16);
+                (rows, (from * wide) as u32).into()
+            };
+            let grid: Placed = (t(table, clips, 4, Dtype::I32), 4 * first as u32).into();
+            let kept = Kept {
+                state,
+                first: first as u32,
+            };
+            gpu.run(|c| {
+                conv3d(
+                    c,
+                    of(xb, c_in),
+                    grid,
+                    t(wb, c_out, 27 * per, Dtype::Bf16),
+                    None,
+                    Conv3d {
+                        k: [3; 3],
+                        stride: [1; 3],
+                        pad: [KEPT as u32, 1, 1],
+                        pad_back: [0, 1, 1],
+                        causal_t: true,
+                        pad_mode: [PadMode::Zero; 3],
+                        dilation: [1; 3],
+                        depthwise,
+                    },
+                    grid,
+                    of(out, c_out),
+                    [from as u32; 2],
+                    Some(&kept),
+                )?;
+                cache_store(c, of(xb, c_in), grid, KEPT as u32, &kept, from as u32)
+            });
+        }
         close(
             &gpu.down(out, rows * c_out),
             &want,

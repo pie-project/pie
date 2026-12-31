@@ -8,6 +8,7 @@
 
 #include "prim/device.hip"
 #include "runtime/rs_rows.hip"
+#include "include/window.h"
 
 namespace pie::attn {
 
@@ -75,6 +76,14 @@ struct Carry {
     // The fire's lanes' rows (`RsRows`), read by a lane whose `page_off`
     // carries `CARRY_ROWS`.
     const RsRows* lane_rows;
+
+    // The carried rows of the window's lanes on.
+    __device__ __forceinline__ Carry cut(const Cut& at) const {
+        Carry own = *this;
+        own.lanes = at(by_lanes(lanes));
+        own.commit_len = at(by_lanes(commit_len));
+        return own;
+    }
 
     __device__ __forceinline__ CarryLane lane(int rl) const {
         if (lanes == nullptr) return CarryLane{CARRY_NONE, 0u, 0u, 0u, 0u};

@@ -7,7 +7,8 @@
 pub mod demux;
 pub mod segments;
 
-use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
+use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role, Thinking, ToolChoice};
+use inferlet::pieces::Span;
 use inferlet::stand_in::{CHARS, literal};
 use serde_json::{Map, Value};
 
@@ -32,7 +33,7 @@ const MUST_NOT_CALL: &str = "The system is invoked with `tool_choice=none`.\nYou
 const RAW_JSON: &str = "Your response must be raw JSON data without markdown code blocks (```json) or any additional formatting.";
 
 /// A JSON value, as a grammar.
-const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
+pub(crate) const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
 json-members ::= json-pair (ws "," ws json-pair)*
 json-pair ::= json-string ws ":" ws json-value
 json-value ::= json-string | json-number | json-object | json-array | "true" | "false" | "null"
@@ -65,13 +66,10 @@ pub fn thinks(req: &ChatRequest) -> bool {
 }
 
 /// The conversation and the cue, which opens the model's `think` element,
-/// or its `response` with thinking off.
-pub fn write(req: &ChatRequest) -> Result<Segments, String> {
+/// or its `response` with thinking off; `spans` each message's pictures.
+pub fn write(req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Segments, String> {
     let thinks = thinks(req);
     let mut s = Segments::default();
-    if req.messages.iter().any(|m| !m.images.is_empty()) {
-        return Err("this model is served without its vision tower: it takes no pictures".into());
-    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
@@ -117,7 +115,24 @@ pub fn write(req: &ChatRequest) -> Result<Segments, String> {
                     "system"
                 };
                 open(&mut s, "message", &[("role", role)]);
-                s.text(&m.content);
+                // The texts between two pictures are one.
+                let mut said = String::new();
+                for part in &m.parts {
+                    match part {
+                        Part::Text(text) => said.push_str(text),
+                        Part::Image(i) => {
+                            s.text(&std::mem::take(&mut said));
+                            s.span(
+                                (spans.get(at - 1))
+                                    .and_then(|spans| spans.get(*i).cloned())
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        Part::Said(_, text) => said.push_str(text),
+                        Part::Audio(_) | Part::Video(_) => {}
+                    }
+                }
+                s.text(&said);
                 end_message(&mut s);
             }
             Role::Assistant => {

@@ -357,12 +357,12 @@ fn weight_scales(op: &'static str, atoms: u64, n: u32, k: u32) -> Result<Option<
                             stream,
                         )
                     };
-                    let code = rt::cudaStreamSynchronize(stream);
-                    let _ = rt::cudaStreamDestroy(stream);
-                    fired?;
-                    if code != rt::cudaError::cudaSuccess {
-                        return Err(fail("cudaStreamSynchronize", code));
+                    let landed = crate::device::silence::stream(stream.cast());
+                    if !crate::device::silence::standing() {
+                        let _ = rt::cudaStreamDestroy(stream);
                     }
+                    fired?;
+                    landed.map_err(|why| refuse(op, why.to_string()))?;
                     if copied != rt::cudaError::cudaSuccess {
                         return Err(fail("cudaMemcpyAsync", copied));
                     }

@@ -6,7 +6,7 @@ use poem_exec::fire::{FireDescriptor, Lane, compose_axes};
 use poem_ir::ops::Elemwise;
 
 fn test_slots() -> backend_cuda::window::Slots {
-    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
+    backend_cuda::window::Slots::new(64, 512, 8, 1, 4096, 4, 4096, false)
 }
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId,
@@ -52,10 +52,9 @@ impl Build {
                 drafter: None,
                 inputs: Vec::new(),
                 covers: Vec::new(),
-                cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
             },
@@ -162,6 +161,7 @@ fn each_region_is_cut_at_its_own_axis_s_window() {
         &indptr(&[5, 3, 4]),
         Copies::off(),
         test_slots(),
+        None,
     )
     .expect("every region seats a window");
 
@@ -247,6 +247,7 @@ fn a_fire_with_no_image_gets_the_token_windows_it_always_had() {
             &boundaries,
             Copies::off(),
             test_slots(),
+            None,
         )
         .expect("every region seats a window")
     };

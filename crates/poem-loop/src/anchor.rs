@@ -464,15 +464,11 @@ impl Pointwise {
                 | Op::Cast(..)
                 | Op::Broadcast(_)
                 | Op::Fma(..)
-                | Op::Column
-                | Op::BitUnpack { .. }
-                | Op::MinifloatCast { .. } => true,
+                | Op::Column => true,
                 // A head's sum and a gather within the row read other
                 // columns than their own: an epilogue's, within its span
                 // ([`Pointwise::span`]).
-                Op::ReduceHeads(..) | Op::Peer(..) | Op::CodebookLut { .. } => {
-                    space == Space::Product
-                }
+                Op::ReduceHeads(..) | Op::Peer(..) => space == Space::Product,
                 // A sum across the whole row reads every column: an
                 // epilogue's where the row is one span (a row one head
                 // wide, [`MAX_SPAN`] at most).
@@ -519,7 +515,7 @@ impl Pointwise {
                 Op::ReduceHeads(_, _, size) => heads = lcm(heads, size),
                 // the row whole: one group of every column
                 Op::Reduce(..) => heads = lcm(heads, n),
-                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => peers.push((at, mate)),
+                Op::Peer(_, mate) => peers.push((at, mate)),
                 _ => {}
             }
         }
@@ -575,9 +571,7 @@ impl Pointwise {
         let mut alone = vec![false; params as usize + region.ops.len()];
         for (at, op) in region.ops.iter().enumerate() {
             alone[params as usize + at] = match op {
-                Op::Peer(..) | Op::CodebookLut { .. } | Op::Reduce(..) | Op::ReduceHeads(..) => {
-                    false
-                }
+                Op::Peer(..) | Op::Reduce(..) | Op::ReduceHeads(..) => false,
                 op => op.args().iter().all(|&a| a >= params && alone[a as usize]),
             };
         }
@@ -591,7 +585,7 @@ impl Pointwise {
             }
             // a gather's mate is its column's: as far from it in each slice
             let mate = match *op {
-                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => {
+                Op::Peer(_, mate) => {
                     mates.push(mate);
                     Some(mate)
                 }

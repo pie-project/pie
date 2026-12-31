@@ -2,28 +2,35 @@
 # `models/dots3_note.poem` makes. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
-load("../models/dots3_note.poem", "config")
-load("./lib/codec.poem", "passes_draft", "read_expr", "read_weight", "told")
+load("./lib/codec.poem", "cuts_experts", "cuts_layers", "flattened", "layer_after", "passes_draft", "read_cut", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 # How a Dots3 NOTE checkpoint is laid out: Transformers' names, each
 # expert's projections a tensor of their own. The q and kv latents' rescale
 # (`apply_mla_qkv_lora_rescale`) is folded into their norms.
 
-def read_attention(b, a, c, cfg, at):
+def scaled(b, w, name, by, part):
+    """The weight `w`, at whatever dtype it is stored, from the tensor `name`
+    times `by`."""
+    if b.reads_weights and w != None:
+        b.read_over(w, name, lambda x: x.scale(by))
+    else:
+        read_expr(b, w, name, lambda: src(name).scale(by), part = part)
+
+def read_attention(b, a, c, cfg, at, part = None):
     q_a_scale = sqrt(c.hidden / cfg.q_lora_rank)
     kv_a_scale = sqrt(c.hidden / cfg.kv_lora_rank)
     q_a_norm = at("self_attn.q_a_layernorm.weight")
     kv_a_norm = at("self_attn.kv_a_layernorm.weight")
-    read_weight(b, a.q_a_proj, at("self_attn.q_a_proj.weight"))
-    read_expr(b, a.q_a_norm.w, q_a_norm, lambda: src(q_a_norm).scale(q_a_scale))
-    read_weight(b, a.q_b_proj, at("self_attn.q_b_proj.weight"))
-    read_weight(b, a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight"))
-    read_expr(b, a.kv_a_norm.w, kv_a_norm, lambda: src(kv_a_norm).scale(kv_a_scale))
-    read_weight(b, a.k_pe_norm.w, at("self_attn.k_rope_only_layernorm.weight"))
-    read_weight(b, a.kv_b_proj, at("self_attn.kv_b_proj.weight"))
-    read_weight(b, a.gate, at("self_attn.g_proj.weight"))
-    read_weight(b, a.o_proj, at("self_attn.o_proj.weight"))
+    read_weight(b, a.q_a_proj, at("self_attn.q_a_proj.weight"), part = part)
+    scaled(b, a.q_a_norm.w, q_a_norm, q_a_scale, part)
+    read_weight(b, a.q_b_proj, at("self_attn.q_b_proj.weight"), part = part)
+    read_weight(b, a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight"), part = part)
+    scaled(b, a.kv_a_norm.w, kv_a_norm, kv_a_scale, part)
+    read_weight(b, a.k_pe_norm.w, at("self_attn.k_rope_only_layernorm.weight"), part = part)
+    read_weight(b, a.kv_b_proj, at("self_attn.kv_b_proj.weight"), part = part)
+    read_weight(b, a.gate, at("self_attn.g_proj.weight"), part = part)
+    read_weight(b, a.o_proj, at("self_attn.o_proj.weight"), part = part)
     ix = a.indexer
     if ix == None:
         return
@@ -33,7 +40,7 @@ def read_attention(b, a, c, cfg, at):
     read_weight(b, ix.k_norm.w, at("self_attn.indexer.k_norm.weight"))
     read_weight(b, ix.k_norm.bias, at("self_attn.indexer.k_norm.bias"))
 
-def read_bank(b, w, leaf, proj):
+def read_bank(b, w, leaf, proj, part = None):
     """The routed bank `w` from each expert's `proj`, stacked."""
     names = [leaf(e, proj) for e in range(w.shape[0])]
 
@@ -41,13 +48,109 @@ def read_bank(b, w, leaf, proj):
         held = stored(names[0])
         return concat(0, [src(n).transmute([1] + w.shape[1:], held) for n in names])
 
-    read_expr(b, w, names, stacked)
+    read_expr(b, w, names, stacked, part = part)
+
+def read_vision(b, t):
+    """The picture tower `t`, as the part `vision`."""
+    at = lambda f: f(t) if t != None else None
+    tensor = lambda w, name: read_tensor(b, w, "vision_encoder." + name, part = "vision")
+    patch = "vision_encoder.patch_embed.proj.weight"
+    read_expr(b, at(lambda t: t.patch_embed.w), patch, lambda: flattened(patch, t.patch_embed.w.shape), part = "vision")
+    tensor(at(lambda t: t.patch_embed.bias), "patch_embed.proj.bias")
+    tensor(at(lambda t: t.patch_norm.w), "patch_embed.norm.weight")
+    tensor(at(lambda t: t.norm.w), "post_trunk_norm.weight")
+    tensor(at(lambda t: t.merge_norm.w), "adapter.ln_q.weight")
+    tensor(at(lambda t: t.merge_norm.bias), "adapter.ln_q.bias")
+    tensor(at(lambda t: t.fc1.w), "adapter.mlp.0.weight")
+    tensor(at(lambda t: t.fc1.bias), "adapter.mlp.0.bias")
+    tensor(at(lambda t: t.fc2.w), "adapter.mlp.2.weight")
+    tensor(at(lambda t: t.fc2.bias), "adapter.mlp.2.bias")
+    for l, k in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: "blocks.{}.{}".format(l, leaf)
+        for w, leaf in [
+            (k.norm1.w, "norm_1.weight"),
+            (k.qkv, "attn.qkv.weight"),
+            (k.q_norm.w, "attn.q_norm.weight"),
+            (k.k_norm.w, "attn.k_norm.weight"),
+            (k.proj, "attn.proj.weight"),
+            (k.norm2.w, "norm_2.weight"),
+        ]:
+            tensor(w, n(leaf))
+        f = k.mlp
+        banks = [(f.gate, "fc1"), (f.up, "fc3"), (f.down, "fc2")]
+        if not hasattr(f, "router"):
+            for w, leaf in banks:
+                tensor(w, n("mlp.{}.weight".format(leaf)))
+            continue
+        tensor(f.router, n("mlp.gate_weight"))
+        tensor(f.bias, n("mlp.router_bias"))
+        leaf = lambda e, proj: "vision_encoder." + n("mlp.experts.{}.{}.weight".format(e, proj))
+        for w, proj in banks:
+            read_bank(b, w, leaf, proj, part = "vision")
+
+def read_audio(b, t):
+    """The sound tower `t`, as the part `audio`. Its convolutions are stored
+    out by in by bands by frames, as the grid lies."""
+    at = lambda f: f(t) if t != None else None
+    e = "audio_encoder.dots_encoder.speech_encoder."
+    tensor = lambda w, name: read_tensor(b, w, name, part = "audio")
+
+    def both(x, stem):
+        tensor(at(lambda t: x(t).w), stem + ".weight")
+        tensor(at(lambda t: x(t).bias), stem + ".bias")
+
+    for i, conv in enumerate([lambda t: t.conv.conv1, lambda t: t.conv.conv2, lambda t: t.conv.conv3]):
+        name = "{}conv2d{}".format(e, i + 1)
+        w = at(lambda t: conv(t).w)
+        read_expr(b, w, name + ".weight", lambda: flattened(name + ".weight", w.shape), part = "audio")
+        tensor(at(lambda t: conv(t).bias), name + ".bias")
+    tensor(at(lambda t: t.conv.conv_out), e + "conv_out.weight")
+    tensor(at(lambda t: t.encoder.norm.w), e + "layer_norm.weight")
+    both(lambda t: t.encoder.out_norm, "audio_encoder.audio_adapter.proj.0")
+    both(lambda t: t.encoder.fc1, "audio_encoder.audio_adapter.proj.1")
+    both(lambda t: t.encoder.fc2, "audio_encoder.audio_adapter.proj.3")
+    for l, k in enumerate(t.encoder.layers if t != None else []):
+        n = "{}layers.{}.".format(e, l)
+        tensor(k.attn_norm.w, n + "self_attn_layer_norm.weight")
+        tensor(k.mlp_norm.w, n + "final_layer_norm.weight")
+        tensor(k.k, n + "self_attn.k_proj.weight")
+        for x, leaf in [(k.q, "self_attn.q_proj"), (k.v, "self_attn.v_proj"), (k.o, "self_attn.out_proj"), (k.gate_up, "fc1"), (k.down, "fc2")]:
+            both(lambda _t: x, n + leaf)
+
+def read_mtp(b, s, c):
+    """The draft head, the layer after the release's last, as the part `mtp`:
+    its fused `eh_proj` cut in two, over a table of its own."""
+    m, part = s.mtp, "mtp"
+    name = "model.layers.{}.{}".format
+    draft = layer_after(name, "eh_proj.weight", len(s.layers), cuts_layers(c))
+    at = lambda tail: name(draft, tail)
+    t = lambda w, tail: read_weight(b, w, at(tail), part = part)
+    read_weight(b, s.mtp_embed, "model.mtp.embed_tokens.weight", part = part)
+    t(m.pre_fc.embedding.w, "enorm.weight")
+    t(m.pre_fc.hidden.w, "hnorm.weight")
+    eh = at("eh_proj.weight")
+    read_expr(b, m.fc_embed, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, m.fc_hidden, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    t(m.mixer_norm.w, "input_layernorm.weight")
+    read_attention(b, m.attn, c, c.sliding, at, part)
+    t(m.mlp_norm.w, "post_attention_layernorm.weight")
+    t(m.mlp.gate, "mlp.gate_proj.weight")
+    t(m.mlp.up, "mlp.up_proj.weight")
+    t(m.mlp.down, "mlp.down_proj.weight")
+    t(m.norm.w, "shared_head.norm.weight")
 
 def read_hf(b, s, c):
+    if c.audio != None:
+        read_audio(b, s.ear)
+    if c.vision != None:
+        read_vision(b, s.tower)
     read_weight(b, s.embed, "model.embed_tokens.weight")
     read_weight(b, s.final_norm.w, "model.norm.weight")
     read_weight(b, s.head, "lm_head.weight")
-    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
+    if s.mtp != None:
+        read_mtp(b, s, c)
+    else:
+        passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, layer in enumerate(s.layers):
         at = lambda tail: "model.layers.{}.{}".format(l, tail)
         cfg = c.full if l in c.full_layers else c.sliding
@@ -60,8 +163,8 @@ def read_hf(b, s, c):
             read_weight(b, f.up, at("mlp.up_proj.weight"))
             read_weight(b, f.down, at("mlp.down_proj.weight"))
             continue
-        read_weight(b, f.router, at("mlp.gate.weight"))
-        read_weight(b, f.bias, at("mlp.gate.e_score_correction_bias"))
+        read_cut(b, f.router, at("mlp.gate.weight"), cuts_experts(c))
+        read_cut(b, f.bias, at("mlp.gate.e_score_correction_bias"), cuts_experts(c))
         leaf = lambda e, proj: at("mlp.experts.{}.{}.weight".format(e, proj))
         for w, proj in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
             read_bank(b, w, leaf, proj)
@@ -69,19 +172,29 @@ def read_hf(b, s, c):
         read_weight(b, f.shared.up, at("mlp.shared_experts.up_proj.weight"))
         read_weight(b, f.shared.down, at("mlp.shared_experts.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what the model sees with", ["vision_encoder."])
+    b.leaves_out("what the model hears with", ["audio_encoder."])
     states = dict(computes(c.full.theta, c.norm_eps), swa_rope_theta = c.sliding.theta)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             # Its latent attention's rope-only key norm is its own.
             recognizes = lambda ckpt: has("model.layers.0.self_attn.k_rope_only_layernorm.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+    }
+
+# The file that answers for it.
+serves = "invoke.wasm"

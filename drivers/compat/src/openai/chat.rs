@@ -6,7 +6,10 @@
 //! convention the open inference servers share.
 //!
 //! Supported: `messages` (system/user/assistant/tool, text and image
-//! parts, an image by `data:` URL or fetched by http(s) URL), `tools` and `tool_choice` (`none`/`auto`/`required`/named),
+//! parts, an image by `data:` URL or fetched by http(s) URL, and
+//! `video_url` parts as well, a video looked at as often as its model's
+//! release does or as vLLM's `mm_processor_kwargs` or
+//! `media_io_kwargs.video` ask, by `fps` or `num_frames`), `tools` and `tool_choice` (`none`/`auto`/`required`/named),
 //! `response_format` (`text`/`json_object`/`json_schema`, and vLLM's and
 //! SGLang's `structural_tag`), `stream` and `stream_options.include_usage`,
 //! `temperature`, `top_p`, `top_k`, the penalties, vLLM's `min_tokens` and
@@ -32,8 +35,9 @@ use super::{
 };
 use crate::chat::Pictures;
 use crate::error::ApiError;
+use crate::numbers;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
-use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{ChatRequest, Message, Pace, Role, Thinking, ToolCall, ToolChoice};
 use crate::sse::SseEvent;
 
 #[derive(Deserialize, Default)]
@@ -70,6 +74,8 @@ struct Body {
     repetition_penalty: Option<f32>,
     reasoning_effort: Option<Value>,
     chat_template_kwargs: Option<Value>,
+    mm_processor_kwargs: Option<Value>,
+    media_io_kwargs: Option<Value>,
     logit_bias: Option<Value>,
 }
 
@@ -111,26 +117,62 @@ fn clip(part: &Value, kind: &str) -> Result<crate::image::Picture, String> {
         let url = held.and_then(|u| u.get("url").or(Some(u)));
         return crate::image::clip_url(url.and_then(Value::as_str).unwrap_or(""));
     }
-    let stated = |key: &str| held.and_then(|a| a.get(key)).and_then(Value::as_str);
-    match stated("format") {
-        None | Some("wav") => {}
-        Some(other) => {
-            return Err(format!(
-                "`input_audio` of format `{other}`: only `wav` is read"
-            ));
-        }
-    }
-    let data = stated("data").ok_or("`input_audio` has no `data`")?;
+    // (its bytes say what they are, whatever `format` calls them)
+    let data = (held.and_then(|a| a.get("data"))).and_then(Value::as_str);
+    let data = data.ok_or("`input_audio` has no `data`")?;
     crate::image::base64(data)
         .map(crate::image::Picture::Bytes)
         .map_err(|_| "`input_audio.data` is not valid base64".into())
 }
 
+/// The usage of every choice, and in it that a video's sound went unheard.
+fn usage(req: &ChatRequest, outcomes: &[Finished]) -> Value {
+    let mut usage = usage_of(outcomes);
+    if req.options.unheard {
+        usage["prompt_tokens_details"]["video_sound"] = json!("unheard");
+    }
+    usage
+}
+
+/// How often the request asks its videos to be looked at.
+fn pace(body: &Body) -> Result<Pace, ApiError> {
+    let video = body.media_io_kwargs.as_ref().and_then(|k| k.get("video"));
+    let asked = |key: &str| {
+        let stated = |at: Option<&Value>| at?.get(key).filter(|v| !v.is_null()).cloned();
+        stated(body.mm_processor_kwargs.as_ref()).or_else(|| stated(video))
+    };
+    // (vLLM's -1: every one there is, which the model's own way thins)
+    let asked = |key: &str| asked(key).filter(|v| v.as_i64() != Some(-1));
+    let refuse = |key: &str| invalid(format!("`{key}` of a video is a number above 0"), Some(key));
+    let fps = match asked("fps") {
+        None => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|&n| n > 0.0 && numbers::held("fps", n, &(0.0..=numbers::LARGEST)).is_ok())
+                .ok_or_else(|| refuse("fps"))?,
+        ),
+    };
+    let frames = match asked("num_frames") {
+        None => None,
+        Some(v) => {
+            let count = v.as_u64().and_then(|n| u32::try_from(n).ok());
+            Some(
+                count
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| refuse("num_frames"))?,
+            )
+        }
+    };
+    Ok(Pace { fps, frames })
+}
+
 /// Appends `content` to `message`: its texts, the pictures its `image_url`
-/// parts carry, and the clips its `input_audio` and `audio_url` parts do.
+/// parts carry, the videos its `video_url` parts do, looked at as `pace`
+/// says, and the clips its `input_audio` and `audio_url` parts do.
 fn push_content(
     message: &mut Message,
     content: Option<Value>,
+    pace: Pace,
     param: &str,
 ) -> Result<(), ApiError> {
     match content {
@@ -153,13 +195,20 @@ fn push_content(
                             crate::image::url(url).map_err(|e| invalid(e, Some(param)))?,
                         );
                     }
+                    Some("video_url") => {
+                        let held = part.get("video_url");
+                        let url = held.and_then(|u| u.get("url").or(Some(u)));
+                        let url = url.and_then(Value::as_str).unwrap_or("");
+                        let video = crate::image::video_url(url);
+                        message.push_video(video.map_err(|e| invalid(e, Some(param)))?, pace);
+                    }
                     Some(kind @ ("input_audio" | "audio_url")) => {
                         message.push_clip(clip(&part, kind).map_err(|e| invalid(e, Some(param)))?);
                     }
                     Some(other) => {
                         return Err(invalid(
                             format!(
-                                "content part type `{other}` is not supported; only `text`, `image_url`, `input_audio` and `audio_url` parts are"
+                                "content part type `{other}` is not supported; only `text`, `image_url`, `video_url`, `input_audio` and `audio_url` parts are"
                             ),
                             Some(param),
                         ));
@@ -202,6 +251,7 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     // Tool-result messages carry a call id; the template wants the tool's
     // name, which the assistant turn that made the call knows.
     let mut call_names: Vec<(String, String)> = Vec::new();
+    let pace = pace(&body)?;
     let mut messages = Vec::with_capacity(body.messages.len());
     for (i, m) in body.messages.into_iter().enumerate() {
         let param = format!("messages[{i}]");
@@ -215,9 +265,12 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
             }
         };
         let mut message = Message::new(role);
-        push_content(&mut message, m.content, &param)?;
+        push_content(&mut message, m.content, pace, &param)?;
         if let (false, Some(why)) = (message.images.is_empty(), pictures.refuse(role)) {
             return Err(invalid(why, Some(&param)));
+        }
+        if role != Role::User && !message.videos.is_empty() {
+            return Err(invalid("only user messages may carry videos", Some(&param)));
         }
         if role != Role::User && !message.clips.is_empty() {
             return Err(invalid("only user messages may carry audio", Some(&param)));
@@ -309,8 +362,7 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     }
     if let Some(enabled) = body.speculative {
         req.sampling.speculative = enabled;
-        // Asked for outright, it holds above temperature zero too.
-        req.sampling.speculative_sampled = enabled;
+        req.sampling.speculative_asked = enabled;
     }
     if let Some(p) = body.top_p {
         req.sampling.top_p = Some(p);
@@ -333,10 +385,10 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     req.sampling.logprobs = logprobs;
     req.sampling.logprobs_mode = super::logprobs_mode(body.logprobs_mode)?;
     req.sampling.prompt_logprobs = super::prompt_logprobs(body.prompt_logprobs, body.stream)?;
-    let text = |m: &Message| m.images.is_empty() && m.clips.is_empty();
+    let text = |m: &Message| m.images.is_empty() && m.clips.is_empty() && m.videos.is_empty();
     if req.sampling.prompt_logprobs.is_some() && !req.messages.iter().all(text) {
         return Err(invalid(
-            "`prompt_logprobs` scores text prompts; this one carries images or audio",
+            "`prompt_logprobs` scores text prompts; this one carries images, videos or audio",
             Some("prompt_logprobs"),
         ));
     }
@@ -545,7 +597,7 @@ pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec
             "created": ids.created,
             "model": ids.model,
             "choices": [],
-            "usage": usage_of(outcomes),
+            "usage": usage(req, outcomes),
         })));
     }
     frames.push(SseEvent::raw("[DONE]"));
@@ -557,7 +609,7 @@ pub(crate) fn body(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Str
     let ids = Ids::of(host);
     let asked = req.sampling.logprobs.is_some();
     let as_ids = req.options.tokens_as_ids;
-    let total = usage_of(outcomes);
+    let total = usage(req, outcomes);
     let prompt_scored = outcomes.first().map(|o| o.prompt_logprobs.clone());
     let prompt_ids = outcomes.first().map(|o| o.prompt_token_ids.clone());
     let choices: Vec<Value> = outcomes
@@ -645,7 +697,13 @@ mod tests {
             [text("One "), Part::Image(0), text("two"), Part::Image(1)]
         );
         assert_eq!(user.content, "One two");
-        assert_eq!(user.images, [b"hello".to_vec(), b"hi".to_vec()]);
+        assert_eq!(
+            user.images,
+            [
+                crate::Still::Encoded(b"hello".to_vec()),
+                crate::Still::Encoded(b"hi".to_vec())
+            ]
+        );
         assert_eq!(assistant.parts, []);
         assert_eq!(bare.parts, [text("Go")]);
     }

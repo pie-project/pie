@@ -38,7 +38,7 @@ fn f5_tts_embeds_its_characters_as_tokens_and_bakes() {
         "the characters are tokens, no clip: {voxel_inputs:?}"
     );
     assert!(
-        voxel_inputs.contains(&("features", Dtype::F32)),
+        voxel_inputs.contains(&("mel", Dtype::F32)),
         "{voxel_inputs:?}"
     );
 

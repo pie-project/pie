@@ -376,6 +376,14 @@ pub(super) fn host_cuts_from_with_media(
         from = to;
     }
 
+    // A checkpoint past the first media, none of which it stands inside.
+    ends.extend(forced.iter().copied().filter(|&end| {
+        pre_media_end < end
+            && start < end
+            && end <= tail
+            && end < rows
+            && !(spans.iter()).any(|s| s.touches(0, end) && s.touches(end, u32::MAX))
+    }));
     ends.push(rows);
     ends.sort_unstable();
     ends.dedup();
@@ -412,7 +420,7 @@ pub(super) fn separable_rows(req: &crate::engine::FireRequest) -> bool {
 }
 
 pub(super) fn plain_lane(lane: &::engine::Lane) -> bool {
-    lane.adapter.is_none() && lane.inputs.is_empty() && !lane.kv_less
+    lane.inputs.is_empty() && !lane.kv_less
 }
 
 /// The first row the last piece must hold: what the readout names, and the
@@ -677,12 +685,14 @@ pub(super) fn separable_lanes(req: &crate::engine::FireRequest) -> bool {
 }
 
 /// The rows whose KV is what their tokens and the media among them make it
-/// (all or none), so their pages may seal.
+/// (all or none), so their pages may seal. A lane that reads a clip's voxels
+/// is none of these: its tokens stand in for them, all alike.
 pub(super) fn keyed_rows(req: &crate::engine::FireRequest, lag: u32) -> u32 {
     let [lane] = req.lanes.as_slice() else {
         return 0;
     };
     let keyed = plain_lane(lane)
+        && req.voxels.is_empty()
         && lane.mask.is_none()
         && !lane.tokens.contains(&u32::MAX)
         && at_its_slots(lane, lag);
@@ -706,7 +716,7 @@ pub(super) fn at_its_slots(lane: &::engine::Lane, lag: u32) -> bool {
 /// The rows a pass over `rows` keeps its state at: those the inferlet asks
 /// for (`asked`), each floored to whole pages, to the start of a picture
 /// that would end inside (`whole`), and within the `keyed` pages the pass
-/// keys. The runtime keeps none unasked: where a state is kept is
+/// keys. One a picture ends at (`ends`) stays where it is. The runtime keeps none unasked: where a state is kept is
 /// the inferlet's (and its policy's) to say.
 pub(crate) fn checkpoint_rows(
     asked: &[u32],
@@ -714,11 +724,19 @@ pub(crate) fn checkpoint_rows(
     page_size: u32,
     keyed: usize,
     whole: impl Fn(u64) -> u64,
+    ends: impl Fn(u64) -> bool,
 ) -> Vec<u64> {
     let page = u64::from(page_size.max(1));
     let mut at: Vec<u64> = asked
         .iter()
-        .map(|&row| whole(u64::from(row) / page * page))
+        .map(|&row| u64::from(row))
+        .map(|row| {
+            if ends(row) {
+                row
+            } else {
+                whole(row / page * page)
+            }
+        })
         .filter(|&row| rows.start < row && row <= rows.end && row / page <= keyed as u64)
         .collect();
     at.sort_unstable();

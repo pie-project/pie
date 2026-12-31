@@ -40,7 +40,7 @@ pub struct StepGates {
 
 /// A gated-delta or KDA layer's corrected planes
 /// (`ChunkProfile::rs_corrected`): each buffered row's keys (the conv
-/// output's key heads, bf16) and its corrected values (`u = beta (v - g
+/// output's key heads, as it lands them) and its corrected values (`u = beta (v - g
 /// S^T k)`, the value its delta rule writes, f32: `width` counts bf16
 /// elements, two a value). No per-head scalars: this engine's kernels
 /// recompute them (`ChunkProfile::rs_scalars` is off).
@@ -244,8 +244,9 @@ impl Buffers {
 /// backed it, under a widest bucket of `max_rows` tokens: what
 /// [`Buffers::reserve`] widens the activation's span by
 /// (`RsScratch::need` at [`Buffers::rows_ext`]); 0 for a trace that
-/// buffers no recurrence. Haru's, 57,728 bytes a row of the run, is 6624
-/// MiB at a 60097-token top.
+/// buffers no recurrence. Haru's, 49,536 bytes a row of the run (its conv's
+/// rows and what it makes of them, the recurrence's `[b | a]`, gates and f32
+/// output), is 5685 MiB at a 60097-token top.
 pub fn extended_run_bytes(trace: &Trace, max_rows: u32) -> Result<u64> {
     if read(trace, 1)?.is_none() {
         return Ok(0);
@@ -295,31 +296,28 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
         })?;
         Ok(*width * elem)
     };
-    let lone: std::collections::HashSet<usize> = poem_compiler::rs::buffered_convs(trace, true)
+    let lone: std::collections::HashSet<usize> = poem_compiler::rs::buffered_convs(trace)
         .filter(|conv| conv.feeds == poem_compiler::rs::Feeds::Alone)
         .map(|conv| conv.node)
         .collect();
     // A recurrence's operands and a lone conv's are laid side by side in the
     // extended run (`run::RsScratch` keeps the two kinds apart): the widest
-    // of each.
+    // recurrence's, and each width a lone conv's rows take.
     let mut widest = 0u64;
-    let mut widest_lone = 0u64;
+    let mut lone_rows = std::collections::HashSet::new();
     for (at, node) in trace.nodes.iter().enumerate() {
         let total = match &node.op {
             // A lone conv runs extended over its own rows when a lane replays.
             Operation::Ssm(Ssm::CausalConv1d { x, y, .. }) if lone.contains(&at) => {
-                widest_lone = widest_lone.max(row_bytes(*x)? + row_bytes(*y)?);
+                lone_rows.extend([(0, row_bytes(*x)?), (1, row_bytes(*y)?)]);
                 continue;
             }
             // A one-token class's recurrence pairs a chunked one at its
             // widths; its decode step reads its carried rows itself
             // (`dispatch::ssm`), its conv's carried outputs a plane of the
             // run.
-            Operation::Ssm(Ssm::GatedDelta {
-                qkv, z, gates, y, ..
-            }) => {
-                let mut total =
-                    row_bytes(*qkv)? + row_bytes(*z)? + row_bytes(*gates)? + row_bytes(*y)?;
+            Operation::Ssm(Ssm::GatedDelta { qkv, gates, y, .. }) => {
+                let mut total = row_bytes(*qkv)? + row_bytes(*gates)? + row_bytes(*y)?;
                 if let Some(Operation::Ssm(Ssm::CausalConv1d { x, .. })) =
                     defined.get(&qkv.0).map(|n| &trace.nodes[*n].op)
                 {
@@ -354,7 +352,7 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
         };
         widest = widest.max(total);
     }
-    Ok(widest + widest_lone)
+    Ok(widest + lone_rows.iter().map(|(_, bytes)| bytes).sum::<u64>())
 }
 
 /// The planes a recurrence reads besides the conv's rows: the gated-delta
@@ -366,7 +364,7 @@ enum Reads {
     Mamba2 {
         xbc: ValueId,
         dt: ValueId,
-        /// The elements of its `x | B`: its `xbc` but the `C`.
+        /// The channels of its `x | B`: its `xbc` but the `C`.
         xb: u64,
     },
     GatedDelta {
@@ -462,11 +460,11 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             }
             Ok(layer)
         };
-        // CUDA replays Mamba-2, so a conv feeding its scan is buffered.
-        let lone: HashMap<usize, (ValueId, bool)> = poem_compiler::rs::buffered_convs(trace, true)
+        let lone: HashMap<usize, (ValueId, bool)> = poem_compiler::rs::buffered_convs(trace)
             .filter(|conv| conv.feeds == poem_compiler::rs::Feeds::Alone)
             .map(|conv| (conv.node, (conv.x, conv.chunked)))
             .collect();
+        let replayed = poem_compiler::rs::replayed(trace);
         for (at, node) in trace.nodes.iter().enumerate() {
             if let Some(&(x, chunked)) = lone.get(&at) {
                 let width =
@@ -483,6 +481,9 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 continue;
             }
             let chunked = !poem_compiler::regime::is_step_arm(trace, node);
+            if !replayed.contains(&at) {
+                continue;
+            }
             let reads = match &node.op {
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
@@ -526,9 +527,10 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     state_dim,
                     ..
                 }) => {
-                    let xb = width_of(trace, *xbc)
+                    let channels = width_of(trace, *xbc)
                         .ok_or_else(|| unsized_plane("a Mamba-2 layer's `xbc`", *xbc))?
-                        .saturating_sub(u64::from(groups * state_dim));
+                        / per_channel(trace, *xbc);
+                    let xb = channels.saturating_sub(u64::from(groups * state_dim));
                     Reads::Mamba2 {
                         xbc: *xbc,
                         dt: *dt,
@@ -597,24 +599,10 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     continue;
                 }
                 return Err(Fault::Unbound {
-                    what: match reads {
-                        Reads::GatedDelta { .. } => format!(
-                            "the chunked recurrence at node {at}, whose `qkv` and `gates` are \
-                             not written by a chunked conv and a gate prep — this shell buffers \
-                             the two in-projection planes those ops read and knows no third \
-                             shape"
-                        ),
-                        Reads::Kda { .. } => format!(
-                            "the chunked KDA recurrence at node {at}, whose `mixed` is not \
-                             written by a chunked conv — this shell buffers the conv's rows \
-                             beside the forget and beta projections and knows no other shape"
-                        ),
-                        Reads::Mamba2 { .. } => format!(
-                            "the chunked Mamba-2 recurrence at node {at}, whose `xbc` is not \
-                             written by a chunked conv — this shell buffers the conv's rows \
-                             beside the step sizes and knows no other shape"
-                        ),
-                    },
+                    what: format!(
+                        "the chunked recurrence at node {at}, fed by a short conv's other \
+                         reading: its rows are buffered by the reading that lands them"
+                    ),
                 });
             };
             if let Some(late) = core::iter::once(conv_at)
@@ -657,8 +645,8 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     Ok((id, width))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // The keys and corrected values after them (a Mamba-2 layer's
-            // `x | B`), as the recipe's rs row lays them (`rs_corrected`):
+            // The keys and corrected values beside them (a Mamba-2 layer's
+            // `x | B`), which the recipe's rs row counts (`rs_corrected`):
             // with the conv output they are read from, the channel they
             // start at in it, and their count.
             let narrow = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
@@ -676,36 +664,34 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 } => (mixed, width, Some((y, width)), width),
                 Reads::Mamba2 { xbc, xb, .. } => (xbc, xb, None, 0),
             };
+            // (the keys as the conv lands them, two elements an f32 one)
+            let kept = keys * per_channel(trace, conv_y);
             let whole = read.iter().map(|(_, width)| width).sum::<u64>()
-                + keys
+                + kept
                 + values.map_or(0, |(_, values)| 2 * values);
             let layer = layer(node, chunked, whole)?;
+            // The conv's rows, the keys and the corrected values first: the
+            // kernels copy them by sixteen bytes, and each is a whole number
+            // of those a row. The per-head planes end the page, so that no
+            // count of heads or of a page's tokens sets another plane off them.
             let mut here = 0u64;
-            for (id, width) in read {
-                planes.insert(
-                    id.0,
-                    Plane {
-                        layer,
-                        at: page * here,
-                        width,
-                    },
-                );
+            let mut lay = |width: u64| {
+                let at = page * here;
                 here += width;
-            }
-            let k = Plane {
-                layer,
-                at: page * here,
-                width: keys,
+                Plane { layer, at, width }
             };
-            here += keys;
+            let mut read = read.into_iter();
+            if let Some((id, width)) = read.next() {
+                planes.insert(id.0, lay(width));
+            }
+            let k = lay(kept);
             keys_of.insert(conv_y.0, (k, narrow(k_off), narrow(keys)));
             if let Some((y, values)) = values {
-                let u = Plane {
-                    layer,
-                    at: page * here,
-                    width: 2 * values,
-                };
+                let u = lay(2 * values);
                 corrected.insert(y.0, Corrected { k, u });
+            }
+            for (id, width) in read {
+                planes.insert(id.0, lay(width));
             }
         }
         if !decode_widths.is_empty() && decode_widths != widths {
@@ -929,6 +915,16 @@ fn unsized_plane(what: &str, id: ValueId) -> Fault {
              shell can reserve a buffered page for",
             id.0
         ),
+    }
+}
+
+/// The buffer's elements a channel of `id` takes: two an f32 one.
+fn per_channel(trace: &Trace, id: ValueId) -> u64 {
+    match trace.values.get(id.0 as usize).map(|decl| &decl.ty) {
+        Some(Ty::Tensor {
+            dtype: Dtype::F32, ..
+        }) => 2,
+        _ => 1,
     }
 }
 
@@ -1226,15 +1222,15 @@ mod tests {
         assert_eq!(staged(&none), [0; 9]);
     }
 
-    /// Haru's extended run at a 60097-token top takes 6624 MiB once
-    /// arming has fired it, the term no fit counted (the A40's ledger:
-    /// "rs scratch 6624"); at main's 65536, 7223. A trace that buffers
-    /// nothing takes none.
+    /// Haru's extended run at a 60097-token top takes 5685 MiB once
+    /// arming has fired it; at main's 65536, 6199: a row of each of the five
+    /// planes its gated delta lays (`gated_delta_extended`), no more. A trace
+    /// that buffers nothing takes none.
     #[test]
     fn an_extended_run_takes_twice_the_top_of_its_widest_rows() {
         let haru = poem_compiler::testing::deployment("haru-bf16-kv-bf16").trace(Platform::Cuda);
-        assert_eq!(extended_run_bytes(&haru, 60097).unwrap() >> 20, 6624);
-        assert_eq!(extended_run_bytes(&haru, 65536).unwrap() >> 20, 7223);
+        assert_eq!(extended_run_bytes(&haru, 60097).unwrap() >> 20, 5685);
+        assert_eq!(extended_run_bytes(&haru, 65536).unwrap() >> 20, 6199);
         let clip = poem_compiler::testing::deployment("clip-bf16-kv-bf16").trace(Platform::Cuda);
         assert_eq!(extended_run_bytes(&clip, 65536).unwrap(), 0);
     }
@@ -1266,10 +1262,11 @@ mod tests {
 
     /// One KDA layer as `glm5_next` and `kimi_k3` state it: the conv's rows
     /// (0) through the chunked conv into `mixed` (3), which the scan reads
-    /// beside its forget (4) and beta (5) projections, landing `y` (9).
+    /// beside its forget (4) and beta (5) projections, landing `y` (9). The
+    /// conv's state (2) and the scan's (8) are cache rows.
     fn kda_values() -> Vec<ValueDecl> {
         let wide = HEADS * HEAD_DIM;
-        vec![
+        let mut values = vec![
             row(3 * wide, Dtype::Bf16),
             row(4, Dtype::Bf16),
             row(4, Dtype::Bf16),
@@ -1280,7 +1277,11 @@ mod tests {
             row(HEADS, Dtype::F32),
             row(wide, Dtype::F32),
             row(wide, Dtype::F32),
-        ]
+        ];
+        for (state, row) in [(2, 1), (8, 2)] {
+            values[state].def = Def::Cache(row);
+        }
+        values
     }
 
     fn kda_chunked(mixed: u32) -> Operation {
@@ -1318,19 +1319,18 @@ mod tests {
             drafter: None,
             inputs: Vec::new(),
             covers: Vec::new(),
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }
     }
 
-    /// A KDA layer buffers the conv's rows, then the forget and beta
-    /// projections, laid page by page behind one another, and after them its
+    /// A KDA layer buffers the conv's rows, laid page by page before its
     /// keys and corrected values (`rs_corrected`: the rows its decode reads
-    /// as a linear attention); its extended run stages the first three
+    /// as a linear attention) and the forget and beta projections after
+    /// them; its extended run stages the conv's rows and the projections
     /// beside `mixed` and `y`.
     #[test]
     fn a_kda_recurrence_buffers_its_conv_rows_beside_its_two_projections() {
@@ -1366,8 +1366,8 @@ mod tests {
             })
         };
         assert_eq!(planes.of(ValueId(0)), plane(0, 3 * wide));
-        assert_eq!(planes.of(ValueId(4)), plane(page * 3 * wide, wide));
-        assert_eq!(planes.of(ValueId(5)), plane(page * 4 * wide, HEADS));
+        assert_eq!(planes.of(ValueId(4)), plane(page * 6 * wide, wide));
+        assert_eq!(planes.of(ValueId(5)), plane(page * 7 * wide, HEADS));
         assert_eq!(
             ext_row_bytes(&trace).expect("the extended run's rows size"),
             2 * (3 * wide) + 2 * (3 * wide) + 2 * wide + 2 * HEADS + 4 * wide
@@ -1430,22 +1430,5 @@ mod tests {
             })
         );
         assert!(ext_row_bytes(&trace).expect("the extended run's rows size") >= 2 * (2 * wide) * 2);
-    }
-
-    /// A chunked KDA scan whose `mixed` no chunked conv writes has no plane
-    /// this shell knows to buffer, and the refusal names the scan.
-    #[test]
-    fn a_kda_recurrence_without_its_conv_is_refused_by_name() {
-        let trace = plan(kda_values(), vec![kda_chunked(0)]);
-        let why = read(&trace, PAGE).expect_err("no conv writes `mixed`");
-        assert!(
-            why.to_string().contains("chunked KDA recurrence at node 0"),
-            "{why}"
-        );
-        assert!(
-            read(&plan(Vec::new(), Vec::new()), PAGE)
-                .expect("an empty plan reads clean")
-                .is_none()
-        );
     }
 }

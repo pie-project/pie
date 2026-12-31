@@ -508,14 +508,18 @@ impl Free {
         }
     }
 
+    pub fn give(&self, at: u32) {
+        self.bits.fetch_or(1u64 << at, Ordering::Release);
+        self.wake();
+    }
+
+    /// Wakes a waiting claim to look again: under the lock, so one between
+    /// its look and its wait does not miss it.
     #[allow(
         clippy::disallowed_methods,
         reason = "the lock guards no state, so a holder that panicked left none half-written"
     )]
-    pub fn give(&self, at: u32) {
-        self.bits.fetch_or(1u64 << at, Ordering::Release);
-        // Under the lock, so a claim between its failed take and its wait
-        // does not miss this.
+    fn wake(&self) {
         let _held = self
             .lock
             .lock()
@@ -599,6 +603,9 @@ impl Drop for SlotGuard {
         self.free.give(self.at);
         if self.landing {
             self.free.landing.fetch_sub(1, Ordering::AcqRel);
+            // Woken again: a claim that took this slot and came back between
+            // the two, every other its own, waits on a landing there is not.
+            self.free.wake();
         }
     }
 }
@@ -1252,42 +1259,111 @@ impl MaskSeat {
 /// The threads that fault a staging slot's pages in before it is pinned.
 const STAGING_FAULTERS: usize = 16;
 
+/// What [`Inputs`] are laid for: the load's budget and paging, and what its
+/// trace and plan stage a fire. A voxel load's fit counts its slab
+/// ([`Inputs::laid`]) at each top it weighs, by the words the load reserves
+/// it by.
+pub struct Asks<'a> {
+    pub budget: &'a Budget,
+    pub fire_lanes: u32,
+    pub paging: Paging,
+    pub page_tables: usize,
+    pub facts: &'a Facts,
+    /// The slots its windows are staged at ([`crate::window::Seats::total`]).
+    pub windows: usize,
+    pub regions: usize,
+    pub runs: u32,
+    pub gathered: usize,
+    pub device: Device,
+    pub toggles: Toggles,
+    pub runahead: engine::runahead::Runahead,
+    pub patch: Option<PatchSeat>,
+    pub mrope: bool,
+    pub marks: bool,
+    pub ends: bool,
+    pub seats: &'a [Seat],
+    pub selections: usize,
+    pub masked: bool,
+    pub schedule_streams: &'a [Option<u32>],
+    pub state_ids: u32,
+    pub rs_page_tokens: Option<u32>,
+    pub kv_planes: usize,
+    pub rs_planes: usize,
+    pub group_mask_feeds: usize,
+    pub seatable: crate::store::SeatablePages,
+    pub mask_allowance: Option<u64>,
+}
+
 impl Inputs {
-    #[allow(clippy::too_many_arguments)]
-    pub fn reserve(
-        budget: &Budget,
-        fire_lanes: u32,
-        paging: Paging,
-        page_tables: usize,
-        facts: &Facts,
-        classes: usize,
-        regions: usize,
-        runs: u32,
-        gathered: usize,
-        device: Device,
-        toggles: Toggles,
-        runahead: engine::runahead::Runahead,
-        patch: Option<PatchSeat>,
-        mrope: bool,
-        marks: bool,
-        ends: bool,
-        seats: &[Seat],
-        selections: usize,
-        masked: bool,
-        schedule_streams: &[Option<u32>],
-        state_ids: u32,
-        rs_page_tokens: Option<u32>,
-        kv_planes: usize,
-        rs_planes: usize,
-        group_mask_feeds: usize,
-        seatable: crate::store::SeatablePages,
-        mask_allowance: Option<u64>,
-    ) -> Result<Inputs> {
+    /// The inputs of `asks`, their staging slots pinned.
+    pub fn reserve(asks: Asks<'_>) -> Result<Inputs> {
+        let depth = asks.runahead.staging_depth();
+        let context = u64::from(asks.paging.pages_per_slot) * u64::from(asks.paging.page_size);
+        let mut inputs = Inputs::laid(asks)?;
+        let slot_bytes = usize::try_from(inputs.stage_bytes).unwrap_or(usize::MAX);
+        tracing::info!(
+            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
+             work names {} pages at most, and its stated masks {} bits ({} rows at the \
+             context; 0, unbounded)",
+            inputs.stage_bytes >> 10,
+            inputs.bytes() >> 10,
+            inputs.pages_at.bases_cap,
+            inputs.mask_stated,
+            MaskSeat {
+                stated: inputs.mask_stated,
+                staged: 0,
+            }
+            .rows(context)
+        );
+        // A slot spans the widest fire's every staged table (a dense mask
+        // at every row by the context, gigabytes on a long one), a slot a
+        // fire in flight: faulted in before it is pinned.
+        for _ in 0..depth {
+            inputs
+                .staging
+                .push(Pinned::mapped_faulted(slot_bytes, STAGING_FAULTERS)?);
+        }
+        inputs.free = Free::of(depth);
+        Ok(inputs)
+    }
+
+    /// The inputs of `asks` with no staging slot: where each table lies in
+    /// the slab, and the slab's bytes ([`Inputs::bytes`]), nothing taken.
+    pub fn laid(asks: Asks<'_>) -> Result<Inputs> {
+        let Asks {
+            budget,
+            fire_lanes,
+            paging,
+            page_tables,
+            facts,
+            windows,
+            regions,
+            runs,
+            gathered,
+            device,
+            toggles,
+            runahead,
+            patch,
+            mrope,
+            marks,
+            ends,
+            seats,
+            selections,
+            masked,
+            schedule_streams,
+            state_ids,
+            rs_page_tokens,
+            kv_planes,
+            rs_planes,
+            group_mask_feeds,
+            seatable,
+            mask_allowance,
+        } = asks;
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
-        let pages = lanes * u64::from(paging.pages_per_slot);
+        let pages = lanes * u64::from(paging.table_pages(budget.max_tokens));
         let window_slots = crate::window::Slots::new(
-            classes,
+            windows,
             lanes,
             runs,
             gathered,
@@ -1527,28 +1603,9 @@ impl Inputs {
         // knows what else its fires take there ([`Inputs::lay`]); till then
         // it stands in, as every span of a size-only walk does.
         let store = Buffer::lent(usize::try_from(total).unwrap_or(usize::MAX));
-        let depth = runahead.staging_depth();
-        let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
-        tracing::info!(
-            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
-             work names {} pages at most, and its stated masks {} bits ({} rows at the \
-             context; 0, unbounded)",
-            stage_bytes >> 10,
-            total >> 10,
-            pages_at.bases_cap,
-            mask_seat.stated,
-            mask_seat.rows(context)
-        );
-        let mut staging = Vec::with_capacity(depth);
-        // A slot spans the widest fire's every staged table (a dense mask
-        // at every row by the context, gigabytes on a long one), a slot a
-        // fire in flight: faulted in before it is pinned.
-        for _ in 0..depth {
-            staging.push(Pinned::mapped_faulted(slot_bytes, STAGING_FAULTERS)?);
-        }
         let mut inputs = Inputs {
-            staging,
-            free: Free::of(depth),
+            staging: Vec::new(),
+            free: Free::of(0),
             stage_bytes,
             tokens,
             positions,
@@ -1972,6 +2029,7 @@ impl Inputs {
         let mut table_indices = Vec::with_capacity(self.page_tables.len());
         for (at, geometry) in self.page_tables.iter().zip(fire.page_tables) {
             put(at.indptr, bytes_of(&geometry.indptr), "staged kv indptr")?;
+            geometry.fits((at.last_page_len - at.indices) / 4)?;
             put(
                 at.indices,
                 bytes_of(&geometry.indices),
@@ -2445,7 +2503,13 @@ impl Inputs {
         }
 
         // SAFETY: the sources are the slot's pinned bytes, held until the `SlotGuard` drops.
-        unsafe { store.stage_batch_from(stream, &spans)? };
+        if let Err(why) = unsafe { store.stage_batch_from(stream, &spans) } {
+            // What did not land is not held: the next fire copies it again.
+            *staged_windows = None;
+            staged_mask_indptr.clear();
+            staged_mask_origin.clear();
+            return Err(why);
+        }
 
         inject_tokens(
             device,
@@ -2501,6 +2565,13 @@ impl Inputs {
             rs,
             page_faults,
         })
+    }
+
+    /// The bytes of masks over groups the load keeps for each ragged
+    /// attention of a fire.
+    #[must_use]
+    pub fn group_mask_bytes(&self) -> u64 {
+        self.group_masks.map_or(0, |at| at.bits_bytes)
     }
 
     /// Stages a fire's group masks, the `i`th ragged attention's into the

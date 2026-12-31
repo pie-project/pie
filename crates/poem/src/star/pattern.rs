@@ -1126,7 +1126,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     const OTHERWISE: NoneType = NoneType;
 
     /// Relative path helper (`file("my_kernel.cubin")`) resolved against the
-    /// enclosing `.star` manifest directory during `$PIE_HOME/kernels/` overlay.
+    /// enclosing `.star` manifest directory during `<kernels_dir>/` overlay.
     fn file(#[starlark(require = pos)] rel_path: &str) -> anyhow::Result<String> {
         Ok(rel_path.to_owned())
     }
@@ -1368,6 +1368,12 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
     #[allow(non_snake_case)]
+    fn FIRST(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::FirstElement {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
     fn SCRATCH_AT<'v>(
         #[starlark(require = pos)] offset: Star<'v>,
     ) -> anyhow::Result<LaunchArgValue> {
@@ -1489,8 +1495,11 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             "subgroup" => 1u8,
             "fp16" => 2u8,
             "coopmat" => 3u8,
+            "bf16matrix" => 4u8,
             other => {
-                anyhow::bail!("launch: unknown tier `{other}` (baseline, subgroup, fp16, coopmat)")
+                anyhow::bail!(
+                    "launch: unknown tier `{other}` (baseline, subgroup, fp16, coopmat, bf16matrix)"
+                )
             }
         };
         let tg_mem = match threadgroup_mem {

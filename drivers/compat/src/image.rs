@@ -22,19 +22,26 @@ pub fn clip_url(url: &str) -> Result<Picture, String> {
     named(url, "audio")
 }
 
+/// The video a video URL names, as [`url`] reads a picture's.
+pub fn video_url(url: &str) -> Result<Picture, String> {
+    named(url, "video")
+}
+
 fn named(url: &str, what: &str) -> Result<Picture, String> {
     if crate::fetch::is_remote(url) {
         return Ok(Picture::Remote(url.into()));
     }
     let Some((head, body)) = url.strip_prefix("data:").and_then(|u| u.split_once(',')) else {
-        return Err(format!("an {what} URL must be a `data:` or an http(s) URL"));
+        return Err(format!(
+            "{what} URL: it must be a `data:` or an http(s) URL"
+        ));
     };
     if !head.ends_with(";base64") {
-        return Err(format!("an {what} `data:` URL must be base64"));
+        return Err(format!("{what}: a `data:` URL must be base64"));
     }
     base64(body)
         .map(Picture::Bytes)
-        .map_err(|_| format!("an {what} `data:` URL is not valid base64"))
+        .map_err(|_| format!("{what}: the `data:` URL is not valid base64"))
 }
 
 /// An image URL that must be fetched: http(s) only.

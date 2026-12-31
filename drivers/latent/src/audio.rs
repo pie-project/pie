@@ -3,9 +3,9 @@
 //! channels; its `latent`: the channels of a frame and the samples it
 //! covers, `temporal_compression`).
 //!
-//! The request (JSON): `prompt`; `negative_prompt` (by default the empty
-//! one, under guidance; zeros where the prompt's inputs go, where the
-//! latent space says `negative = "zeros"`); `lyrics`, over a model that
+//! The request (JSON): `prompt`; `negative_prompt` (by default its
+//! release's own, `sampling.negative_prompt`, else the empty one, under
+//! guidance; zeros where the prompt's inputs go, where the latent space says `negative = "zeros"`); `lyrics`, over a model that
 //! composes songs (its meta's `song`: [`crate::compose`]), and refused over
 //! any other; `seconds`, the clip's length (by default 10, or as long as a
 //! song's plan says); `seconds_start`, where in a longer piece it starts
@@ -16,7 +16,9 @@
 //! `response_format`, `wav` (the default) or `pcm` (raw
 //! little-endian f32, interleaved).
 //!
-//! The latent is `ceil(seconds · rate / hop)` frames, one row each. The
+//! The latent is `ceil(seconds · rate / hop)` frames, one row each, or the
+//! model's `audio.window` where it states one: its release denoises that length
+//! whatever is asked, and cuts the sound from its start. The
 //! `denoise` reading is fired over every stream its model states, a lane
 //! each, the lanes of one prompt (and of its negative, under guidance) a
 //! group; each lane binds the inputs it states by name: `context` the
@@ -26,20 +28,23 @@
 //! with the solver the release states. A song's latent is a frame a music
 //! token, behind the rows of its words in the one lane that denoises it.
 //! The `vae.decode` reading turns the latent into `audio` rows, cut to the
-//! asked length; or, a piece at a time (`audio.chunk`), into the `spectrum`
-//! whose inverse transform (`audio.istft`) is the sound.
+//! asked length, no more of a window's frames decoded than that sound
+//! reads (a model whose text says that length, `text.seconds`, is told it
+//! after the prompt, not after the negative); or into the `spectrum` whose inverse transform
+//! (`audio.istft`) is the sound.
 
 use std::collections::BTreeMap;
 
-use compat::ApiError;
 use compat::images::{self, Reference};
+use compat::{ApiError, numbers};
 use inferlet::frames::{AudioFormat, Pcm};
+use inferlet::lane::{self, Lane};
 use inferlet::latent::prelude::*;
 use inferlet::vocoder::{Master, Overlap, Stft};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{Failed, compose, lane, on, sampler, sampling, start};
+use crate::{Failed, compose, sampler, sampling, start};
 
 /// The clip length a request that names none gets, in seconds.
 pub const DEFAULT_SECONDS: f32 = 10.0;
@@ -54,6 +59,8 @@ pub struct AudioRequest {
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
     pub seed: u32,
+    /// Whether the request names its `seed`.
+    pub seeded: bool,
     pub raw: bool,
     /// The sound it is made over, and how much of it anew ([`crate::start`]).
     pub audio: Option<Reference>,
@@ -62,17 +69,6 @@ pub struct AudioRequest {
 
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
-}
-
-fn number(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<f32>, ApiError> {
-    match body.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .map(|x| Some(x as f32))
-            .ok_or_else(|| invalid(format!("`{key}` must be a number"), key)),
-    }
 }
 
 fn uint(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<u32>, ApiError> {
@@ -99,11 +95,12 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
     crate::one_asked(uint(body, "n")?, "a sound")?;
-    let seconds = number(body, "seconds")?;
+    let length = 0.0..=numbers::LARGEST;
+    let seconds = numbers::read(body, "seconds", &length)?;
     if seconds.is_some_and(|seconds| seconds <= 0.0) {
         return Err(invalid("`seconds` must be more than 0", "seconds"));
     }
-    let seconds_start = number(body, "seconds_start")?.unwrap_or(0.0);
+    let seconds_start = numbers::read(body, "seconds_start", &length)?.unwrap_or(0.0);
     if seconds_start < 0.0 {
         return Err(invalid(
             "`seconds_start` must be 0 or more",
@@ -127,8 +124,9 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
         seconds,
         seconds_start,
         steps: uint(body, "steps")?,
-        guidance: number(body, "guidance")?,
+        guidance: numbers::read(body, "guidance", &numbers::GUIDANCE)?,
         seed: uint(body, "seed")?.unwrap_or(0),
+        seeded: images::names_seed(body),
         raw,
         audio: match body.get("audio") {
             None | Some(Value::Null) => None,
@@ -144,6 +142,8 @@ pub struct Clip {
     pub samples: Vec<f32>,
     pub rate: u32,
     pub channels: u32,
+    /// The header of [`crate::default_negative`].
+    pub negative: Option<(String, String)>,
 }
 
 impl Clip {
@@ -223,34 +223,47 @@ pub async fn generate(
         frames = composed.codes.len() as u32;
         wanted = req.seconds.map_or(frames * hop, |_| wanted);
     }
-    let chunk = Chunk::of_model()?;
-    // A clip past the frames the decoder states it reads a lane is the
-    // request's to fix: a 400 naming both, before any pass.
-    let vae = lane("vae.decode", "latents")?;
-    for input in vae.inputs.iter().filter(|i| i.name == "latents") {
-        if let Some(most) = input.rows.and_then(inferlet::model::RowCount::most)
-            && chunk.is_none()
-            && frames > most
-        {
-            return Err(invalid(
-                format!(
-                    "these `seconds` are {frames} latent frames; this model's `vae.decode` \
-                     reads at most {most}: ask for fewer `seconds`"
-                ),
-                "seconds",
-            )
-            .into());
-        }
+    let spectrum = Spectrum::of_model()?;
+    // A sound longer than the release makes, or than this deployment decodes
+    // even in pieces, is the request's to fix, before any pass.
+    if let Some(longest) = audio.longest.filter(|&longest| wanted > longest) {
+        // (rounded down, so that what it says is one it makes)
+        let most = f64::from(longest) / f64::from(audio.sample_rate);
+        return Err(invalid(
+            format!(
+                "this model makes at most {} `seconds`, not {seconds}",
+                (most * 100.0).floor() / 100.0
+            ),
+            "seconds",
+        )
+        .into());
+    }
+    // What is denoised: the window the model states, where it states one.
+    let drawn = audio.window.map_or(frames, |w| w.div_ceil(hop).max(frames));
+    let vae = Lane::on("vae.decode", Some("latents"))?;
+    let output = if spectrum.is_some() {
+        "spectrum"
+    } else {
+        "audio"
+    };
+    let settled = |frames: u32| {
+        vae.cut("latents", output, [frames, 1, 1], 0)
+            .map(|cut| cut.settled)
+            .map_err(|why| invalid(why.trim_start_matches("[never_fits] "), "seconds"))
+    };
+    let read = read_of(wanted, hop, frames, drawn, settled)?;
+    if let Some(over) = &over {
+        over.read_at(drawn * hop)?;
     }
 
-    let mut sched = SamplingSchedule::of_model(steps, frames).await?;
+    let mut sched = SamplingSchedule::of_model(steps, drawn).await?;
 
     // The denoiser's lanes, one a stream it states: the one reading
-    // `latents` denoises the clip's latent, `[frames, channels]`, behind
+    // `latents` denoises the clip's latent, `[drawn, channels]`, behind
     // the rows of a song's words.
     let pipe = Pipeline::new();
     let laid = composed.map(|song| song.laid(&pipe)).transpose()?;
-    let (first, rows) = laid.as_ref().map_or((0, frames), |l| (l.first, l.rows));
+    let (first, rows) = laid.as_ref().map_or((0, drawn), |l| (l.first, l.rows));
     let mut streams = sampler::streams(|_, decl| {
         Ok(decl
             .inputs
@@ -268,16 +281,22 @@ pub async fn generate(
         .ok_or("`denoise` reads no `latents`")?;
 
     // The prompt's text rows, and its negative's under guidance.
+    let release_s = crate::stated_negative(&inferlet::model::meta_value()?)?;
+    let named_negative = req.negative_prompt.as_deref();
+    let said_negative = crate::default_negative(named_negative, release_s.as_deref(), cfg);
     let negative = crate::negative(
-        req.negative_prompt.as_deref(),
+        named_negative,
+        release_s.as_deref(),
         space.guidance,
         guidance,
         cfg,
     )?;
+    let skips = crate::skips::Skips::asked(&inferlet::model::meta_value()?, None, None, cfg)?;
     // (zeros stand for no negative where its latent space says so: one
     // named is its text's)
     let zeros = cfg && space.zero_negative && negative.is_empty();
-    let mut texts = vec![req.prompt.as_str()];
+    let prompt = timed(&inferlet::model::meta_value()?, &req.prompt, seconds)?;
+    let mut texts = vec![prompt.as_str()];
     if cfg && !zeros {
         texts.push(negative);
     }
@@ -295,7 +314,7 @@ pub async fn generate(
         Some(over) => {
             sched = sched.skip(over.over.skipped(steps)?);
             Some(sampler::Started {
-                latent: over.encoded(&pipe, [rows, c], hop)?,
+                latent: over.encoded(&pipe, [rows, c], hop).await?,
                 drawn: None,
             })
         }
@@ -308,10 +327,11 @@ pub async fn generate(
             items: 1,
             seed: req.seed,
             sched: &sched,
-            cells: frames,
+            cells: drawn,
             guidance,
             by_expert: Vec::new(),
             cfg,
+            skips: skips.clone(),
             constants: vec![
                 ("seconds_start", req.seconds_start),
                 ("seconds_total", req.seconds_start + seconds),
@@ -326,155 +346,96 @@ pub async fn generate(
     .await?;
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;
 
-    if let Some(chunk) = chunk {
-        let mut samples = chunk
-            .decode(&pipe, x, [rows, c], first..first + frames)
+    let clip = lane::Clip::whole(x, first, [read, 1, 1]);
+    let mut samples = match &spectrum {
+        Some(spectrum) => spectrum.decode(&vae, clip, &pipe).await?,
+        None => {
+            let mut samples = Vec::new();
+            vae.read("latents", clip, "audio", &pipe, |part| {
+                samples.extend(part.values);
+                Ok(())
+            })
             .await?;
-        pipe.close();
-        samples.truncate((wanted * audio.channels) as usize);
-        if let Some(master) = &chunk.master {
-            master.level(&mut samples, audio.channels as usize, audio.sample_rate);
+            samples
         }
-        if let Some(peak) = peak {
-            compat::peak::to_peak(&mut samples, peak);
-        }
-        return Ok(Clip {
-            samples,
-            rate: audio.sample_rate,
-            channels: audio.channels,
-        });
-    }
-
-    // The latent decoded: one clip of `frames` frames.
-    let decode = ForwardPass::new();
-    on(&decode, 0, "vae.decode", "latents")?;
-    let ws = WorkingSet::new();
-    if vae.state {
-        decode.state(&[&ws], StateGeometry::default())?;
-    }
-    let clip = Channel::new([frames, 1, 1, c], dtype::f32).queued();
-    decode.input(0, "latents", &clip)?;
-    decode.prologue(move || {
-        clip.put(reshape(x.read(), [frames, 1, 1, c]));
-    });
-    let rows = frames * hop;
-    let ch = audio.channels;
-    let wave = Channel::new([rows, ch], dtype::f32);
-    decode.epilogue(move || {
-        clip.take();
-        wave.put(intrinsics::output_rows(0, "audio", rows));
-    });
-    decode.submit(&pipe)?;
-    let mut samples: Vec<f32> = wave.take_host().await?;
+    };
     pipe.close();
-    samples.truncate((wanted * ch) as usize);
+    samples.truncate((wanted * audio.channels) as usize);
+    if let Some(master) = spectrum.and_then(|spectrum| spectrum.master) {
+        master.level(&mut samples, audio.channels as usize, audio.sample_rate);
+    }
     if let Some(peak) = peak {
         compat::peak::to_peak(&mut samples, peak);
     }
     Ok(Clip {
         samples,
         rate: audio.sample_rate,
-        channels: ch,
+        channels: audio.channels,
+        negative: said_negative,
     })
 }
 
-/// How a decoder that reads out a spectrum is fired: `frames` latent frames
-/// at once, neighbours sharing `overlap`, each piece heard from the middle
-/// of what it shares with the one before to the middle of what it shares
-/// with the one after; and the transform (`audio.istft`) that makes them
-/// sound.
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct Chunk {
-    #[serde(rename = "chunk")]
-    piece: Piece,
-    istft: Stft,
-    /// How the whole sound is leveled, where the release levels it.
-    master: Option<Master>,
+/// `prompt` and the length of its sound, for a model that reads it there: what
+/// its meta's `text.seconds` writes after the prompt, `{}` the seconds to a
+/// tenth.
+fn timed(meta: &Value, prompt: &str, seconds: f32) -> Result<String> {
+    let Some(stated) = meta.pointer("/text/seconds") else {
+        return Ok(prompt.into());
+    };
+    let after = (stated.as_str().filter(|s| s.matches("{}").count() == 1))
+        .ok_or_else(|| format!("`text.seconds` is a text with one `{{}}`, not {stated}"))?;
+    Ok(prompt.trim().to_owned() + &after.replace("{}", &format!("{seconds:.1}")))
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct Piece {
+/// The latent frames decoded for the first `wanted` samples of a latent of
+/// `drawn` frames, `frames` of which cover them: the fewest whose decode makes
+/// those samples as the whole latent's does (`settled`, the samples a run of so
+/// many frames makes that stay as they are where the latent goes on), else all.
+fn read_of<E>(
+    wanted: u32,
+    hop: u32,
     frames: u32,
-    overlap: u32,
-}
-
-impl Piece {
-    /// The pieces of `total` frames: where each starts, and the frames of
-    /// the whole it is heard at.
-    fn of(self, total: u32) -> Vec<(u32, core::ops::Range<u32>)> {
-        let last = total.saturating_sub(self.frames);
-        let hop = (self.frames - self.overlap).max(1) as usize;
-        let mut heard = 0;
-        let mut pieces = Vec::new();
-        for start in (0..last).step_by(hop).chain([last]) {
-            let end = if start == last {
-                total
-            } else {
-                start + self.frames - self.overlap / 2
-            };
-            pieces.push((start, heard..end));
-            heard = end;
+    drawn: u32,
+    settled: impl Fn(u32) -> std::result::Result<u32, E>,
+) -> std::result::Result<u32, E> {
+    let mut read = frames;
+    loop {
+        let short = wanted.saturating_sub(settled(read)?);
+        if short == 0 || read >= drawn {
+            return Ok(read);
         }
-        pieces
+        read = (read + short.div_ceil(hop)).min(drawn);
     }
 }
 
-impl Chunk {
-    fn of_model() -> Result<Option<Chunk>> {
+/// What makes sound of a decoder's spectrum: the transform (`audio.istft`),
+/// and how the whole is leveled, where the release levels it.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Spectrum {
+    istft: Stft,
+    master: Option<Master>,
+}
+
+impl Spectrum {
+    fn of_model() -> Result<Option<Spectrum>> {
         match inferlet::model::meta_value()?.get("audio") {
-            Some(audio) if audio.get("chunk").is_some() => serde_json::from_value(audio.clone())
+            Some(audio) if audio.get("istft").is_some() => serde_json::from_value(audio.clone())
                 .map(Some)
                 .map_err(|why| format!("the model's `audio`: {why}")),
             _ => Ok(None),
         }
     }
 
-    /// The sound, interleaved, of the rows `at` of `x`, a latent of `shape`.
-    async fn decode(
-        &self,
-        pipe: &Pipeline,
-        x: Channel,
-        shape: [u32; 2],
-        at: core::ops::Range<u32>,
-    ) -> Result<Vec<f32>> {
-        let total = at.end - at.start;
-        let (n, c) = (self.piece.frames.min(total), shape[1]);
-        let vae = inferlet::lane::Lane::on("vae.decode", Some("latents"))?;
+    /// The sound, interleaved, of `clip`, frames of a latent.
+    async fn decode(&self, vae: &Lane, clip: lane::Clip<'_>, pipe: &Pipeline) -> Result<Vec<f32>> {
         // A row a bin of a frame of the transform, a real and an imaginary
         // part a channel; the bin past the last is zero.
-        let width = vae.width("spectrum")?;
-        let bins = self.istft.n_fft as u32 / 2;
-        let hop = inferlet::model::latent()?.map_or(1, |l| l.temporal_compression);
-        let each = bins * (hop / self.istft.hop as u32).max(1);
+        let width = vae.width("spectrum")? as usize;
+        let bins = self.istft.n_fft / 2;
         let mut sides: Vec<Overlap> = (0..width / 2).map(|_| Overlap::new(self.istft)).collect();
         let mut sound: Vec<Vec<f32>> = vec![Vec::new(); sides.len()];
-        for (start, heard) in self.piece.of(total) {
-            let pass = vae.pass()?;
-            let clip = Channel::new([n, 1, 1, c], dtype::f32).queued();
-            pass.input(0, "latents", &clip)?;
-            let (from, skip) = (
-                Channel::from([at.start + start]),
-                Channel::from([(heard.start - start) * each]),
-            );
-            pass.prologue(move || {
-                let rows = iota(n) + &broadcast(from.read(), [n]);
-                let latent = gather(reshape(x.read(), shape), rows);
-                clip.put(reshape(latent, [n, 1, 1, c]));
-            });
-            let kept = (heard.end - heard.start) * each;
-            let out = Channel::new([kept, width], dtype::f32);
-            pass.epilogue(move || {
-                clip.take();
-                let rows = iota(kept) + &broadcast(skip.read(), [kept]);
-                out.put(gather(
-                    intrinsics::output_rows(0, "spectrum", n * each),
-                    rows,
-                ));
-            });
-            pass.submit(pipe).context("the `vae.decode` fire")?;
-            let read: Vec<f32> = out.take_host().await?;
-            let (bins, width) = (bins as usize, width as usize);
-            let len = kept as usize / bins * (bins + 1);
+        vae.read("latents", clip, "spectrum", pipe, |part| {
+            let len = part.extent[0] as usize * (bins + 1);
             for (side, (overlap, sound)) in sides.iter_mut().zip(&mut sound).enumerate() {
                 sound.extend(overlap.push_bins(len, |i| {
                     let (frame, bin) = (i / (bins + 1), i % (bins + 1));
@@ -482,10 +443,12 @@ impl Chunk {
                         return (0.0, 0.0);
                     }
                     let at = (frame * bins + bin) * width + 2 * side;
-                    (f64::from(read[at]), f64::from(read[at + 1]))
+                    (f64::from(part.values[at]), f64::from(part.values[at + 1]))
                 }));
             }
-        }
+            Ok(())
+        })
+        .await?;
         for (overlap, sound) in sides.into_iter().zip(&mut sound) {
             sound.extend(overlap.finish());
         }
@@ -501,6 +464,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The length is said to a tenth, by a model that reads it alone.
+    #[test]
+    fn a_prompt_says_its_sound_s_length_where_the_model_reads_it() {
+        let meta = json!({"text": {"seconds": " duration: {}s"}});
+        let said = timed(&meta, " rain\n", 10.0).unwrap();
+        assert_eq!(said, "rain duration: 10.0s");
+        assert_eq!(timed(&json!({}), "rain", 10.0).unwrap(), "rain");
+        assert!(timed(&json!({"text": {"seconds": 3}}), "rain", 1.0).is_err());
+    }
+
+    /// A sound shorter than the model's window is decoded from the frames its
+    /// last sample reads, however far the decoder reaches past it; one of the
+    /// window's own length, or a model of none, from every frame it has.
+    #[test]
+    fn a_sound_cut_from_a_window_is_decoded_from_the_frames_it_reads() {
+        // A decoder that reads `reach` samples past each it makes.
+        let read = |wanted: u32, drawn: u32, reach: u32| {
+            let settled = |frames: u32| Ok::<_, ()>((frames * 2048).saturating_sub(reach));
+            read_of(wanted, 2048, wanted.div_ceil(2048), drawn, settled).unwrap()
+        };
+        assert_eq!(read(441_000, 1024, 0), 216);
+        assert_eq!(read(441_000, 1024, 9000), 220);
+        assert_eq!(read(441_000, 1024, u32::MAX), 1024);
+        assert_eq!(read(2_097_152, 1024, 9000), 1024);
+        assert_eq!(read(441_000, 216, 9000), 216);
+        let refused = read_of(1, 2048, 1, 1024, |_| Err("past a fire"));
+        assert_eq!(refused, Err("past a fire"));
+    }
 
     /// One sound a request: `n` 1, or none, passes; more is refused by name.
     #[test]

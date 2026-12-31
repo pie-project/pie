@@ -17,7 +17,9 @@ const SPARSE_SM90: &str = "attn/mla/sparse_sm90.cu";
 pub(crate) mod naive {
     use super::{ArgValue, Ctx, Error, Fire, Launch, refuse};
     use super::{DECODE_SM80, SPARSE_SM90};
+    use crate::kernels_cuda::attn::kv::element;
     use crate::kernels_cuda::jit::{Arg, kernel};
+    use dtype::Dtype;
 
     pub const NAIVE_BLOCK: u32 = 256;
 
@@ -76,6 +78,10 @@ pub(crate) mod naive {
         pub causal: bool,
         pub top_k: i32,
         pub window: i32,
+        /// The element of the query's rows, and of the cache's: an f32 one of
+        /// either is the lane-split kernel's alone.
+        pub rows: Dtype,
+        pub cache: Dtype,
         /// The pool's rows are fp8 (`fp8_rows`): the tensor-core kernel
         /// widens them as it stages them, and no other kernel here reads them.
         pub fp8: bool,
@@ -109,11 +115,13 @@ pub(crate) mod naive {
             ));
         }
         let selected = ptrs.selection != 0;
+        let plain = shape.rows != Dtype::Bf16 || (!shape.fp8 && shape.cache != Dtype::Bf16);
 
         // Hopper's wgmma kernel, 64 heads a CTA (`kernel.sdpa.mla_wgmma`), for
         // fires of `kernel.sdpa.mla_wgmma_rows` rows and more: a few rows' keys
         // split wider on the 16-head kernel.
-        if shape.window == 0
+        if !plain
+            && shape.window == 0
             && u32::try_from(shape.total_tokens).unwrap_or(0) >= ctx.tuning().mla_wgmma_rows()
             && (!selected || shape.top_k > 0)
             && !shape.fp8
@@ -131,7 +139,8 @@ pub(crate) mod naive {
 
         // A selection reads on the tensor cores as a dense window does: a
         // tile is the selection's positions rather than the window's.
-        if (!selected || shape.top_k > 0)
+        if !plain
+            && (!selected || shape.top_k > 0)
             && mma_supported(shape.kv_lora_rank, shape.rope_dim, shape.num_heads)
         {
             #[allow(clippy::cast_sign_loss)]
@@ -265,11 +274,12 @@ pub(crate) mod naive {
             op,
             Fire::at(kernel(
                 DECODE_SM80,
-                if ckv / 32 > 16 {
-                    "::pie::attn::mla::mla_naive::mla_naive_paged_kernel<32>"
-                } else {
-                    "::pie::attn::mla::mla_naive::mla_naive_paged_kernel<16>"
-                },
+                &format!(
+                    "::pie::attn::mla::mla_naive::mla_naive_paged_kernel<{}, {}, {}>",
+                    if ckv / 32 > 16 { 32 } else { 16 },
+                    element(op, shape.rows)?,
+                    element(op, shape.cache)?,
+                ),
             ))
             .apply(launch),
             &[
@@ -652,6 +662,8 @@ pub(crate) mod fa2 {
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
+    use dtype::Dtype;
+
     use super::naive::{Ptrs, Shape, fire};
     use crate::device::{Buffer, Context};
 
@@ -734,6 +746,8 @@ mod tests {
                     causal: true,
                     top_k: if selection == 0 { 0 } else { WINDOW as i32 },
                     window: window as i32,
+                    rows: Dtype::Bf16,
+                    cache: Dtype::Bf16,
                     fp8: false,
                 };
                 let launch =

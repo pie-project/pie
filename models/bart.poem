@@ -6,12 +6,8 @@
 # encoder's memory and the shared table as its head. One program reads both
 # halves: `switch("reading", ["encode", "decode"])`, the decoder given the
 # memory as its `"memory"` stream's input rows.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; `table` the shared token table, at the compute
-# dtype whatever an import's target.
 
-load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
+load("./lib/attn.poem", "memory_rows", "token_positions")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "amended", "sized")
@@ -20,8 +16,9 @@ load("./lib/sizes.poem", "amended", "sized")
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50265,
     specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 50264},
-    # The tokens its release's post-processor wraps a text in.
-    roles = {"bos": "<s>", "eos": "</s>"},
+    # The tokens its release's post-processor wraps a text in, and those its
+    # decoder opens on: its `decoder_start_token_id`, `forced_bos_token_id`.
+    roles = {"bos": "<s>", "eos": "</s>", "start": ["</s>", "<s>"]},
 )
 
 # Submodules: post-LN bidirectional BART encoder and post-LN KV-cached causal +
@@ -32,28 +29,19 @@ def bart_encoder_layer(c):
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         self_attn_ln = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, g):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(y), g.perm),
-            ops.gather.pack_rows(s.k(y), g.perm),
-            ops.gather.pack_rows(s.v(y), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        y = s.self_attn_ln(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
+    def forward(s, y):
+        o = ops.attention(s.q(y), s.k(y), s.v(y), hd, sm_scale, within = "stream")
+        y = s.self_attn_ln(residual_add(s.o(o), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
     return module(s, forward)
@@ -67,12 +55,11 @@ def bart_encoder(c, n_layers):
     )
 
     def forward(s, arm, shared):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         pos_idx = (arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
-        y = s.emb_norm(residual_add(shared(arm.tokens(lanes = 1)), pos))
+        y = s.emb_norm(residual_add(shared(arm.tokens()), pos))
         for layer in s.layers:
-            y = layer(y, g)
+            y = layer(y)
         output("hidden", y)
         return y
 
@@ -83,33 +70,31 @@ def bart_decoder_layer(c):
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        self_q = linear(dim, dim, bias = True, group = "proj"),
-        self_k = linear(dim, dim, bias = True, group = "proj"),
-        self_v = linear(dim, dim, bias = True, group = "proj"),
-        self_o = linear(dim, dim, bias = True, group = "proj"),
+        self_q = linear(dim, dim, bias = True),
+        self_k = linear(dim, dim, bias = True),
+        self_v = linear(dim, dim, bias = True),
+        self_o = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         self_attn_ln = layernorm(dim, eps = c.eps),
-        cross_q = linear(dim, dim, bias = True, group = "proj"),
-        cross_k = linear(dim, dim, bias = True, group = "proj"),
-        cross_v = linear(dim, dim, bias = True, group = "proj"),
-        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_q = linear(dim, dim, bias = True),
+        cross_k = linear(dim, dim, bias = True),
+        cross_v = linear(dim, dim, bias = True),
+        cross_o = linear(dim, dim, bias = True),
         cross_attn_ln = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
-        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.ffn, bias = True),
+        fc2 = linear(c.ffn, dim, bias = True),
         final_ln = layernorm(dim, eps = c.eps),
     )
 
-    def forward(s, y, dec_arm, mem_arm, mem, first, last):
-        # The memory's cross keys and values, once, at the lane's first slots.
-        ops.attn.kv_append(s.cross_k(mem), s.cross_v(mem), mem_arm.kv(s.kv), mem_arm.write_page(s.kv), mem_arm.write_offset(s.kv))
-
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(s.self_k(y), s.self_v(y), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        plan = ops.attn.plan(dec_arm, c.heads, c.heads, hd, None)
-        so = attend_tokens(s.self_q(y), plan, pages, c.heads, hd, sm_scale, first, dec_arm.whole_mask())
+    def forward(s, y, mem, first, last):
+        # The memory's cross keys and values, once, at the request's first
+        # slots, then the tokens' own: each reads its own part of them.
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
+        k, v = s.kv.append(s.self_k(y), s.self_v(y))
+        so = ops.attention(s.self_q(y), k, v, hd, sm_scale, floor = first, mask = True)
         y = s.self_attn_ln(residual_add(s.self_o(so), y))
 
-        co = attend_memory(s.cross_q(y), plan, pages, c.heads, hd, sm_scale, first, last)
+        co = ops.attention(s.cross_q(y), k, v, hd, sm_scale, floor = ops.elemwise.sub(first, first), ceiling = last)
         y = s.cross_attn_ln(residual_add(s.cross_o(co), y))
         return s.final_ln(residual_add(s.fc2(ops.elemwise.gelu(s.fc1(y), False)), y))
 
@@ -128,15 +113,15 @@ def bart_decoder(c, n_layers):
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         # The memory comes in at the compute dtype, which a weight stating
         # none (the embedding norm's) is held at.
-        mem = mem_arm.input("memory", s.emb_norm.w.dtype, "row", c.d_model)
+        mem = mem_arm.input("memory", "row", c.d_model, s.emb_norm.w.dtype)
         first, last = memory_rows(dec_arm)
 
         pos_idx = (token_positions(dec_arm, first).cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
         y = s.emb_norm(residual_add(shared(dec_arm.tokens()), pos))
         for layer in s.layers:
-            y = layer(y, dec_arm, mem_arm, mem, first, last)
-        x = ops.gather.rows(y, dec_arm.readout_rows())
+            y = layer(y, mem, first, last)
+        x = y.read()
         output("logits", ops.linear.lm_head(x, shared))
 
     return module(s, forward)
@@ -145,7 +130,7 @@ def bart(c, layers = None):
     """The BART model of dimensions `c`, its encoder and decoder each `layers`
     deep (`c.enc_layers` and `c.dec_layers` if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, group = "table"),
+        shared = embed(c.vocab, c.d_model),
         encoder = bart_encoder(c, layers or c.enc_layers),
         decoder = bart_decoder(c, layers or c.dec_layers),
         tokenizer = TOKENIZER,
@@ -158,19 +143,14 @@ def bart(c, layers = None):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    def precisions(target):
-        return {"table": compute(target)}
-
-    # The decoder opens on `</s>`, the release's `decoder_start_token_id`,
-    # then `<s>`, its `forced_bos_token_id`. The context it serves: a lane
+    # The context it serves: a lane
     # holds the encoder's rows (the memory) and then the decoder's tokens,
     # each at most the `max_pos` its position tables index (`positions`).
     # The memory's pass holds its rows in one fire.
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = {"decoder_start": [2, 0], "context": 2 * c.max_pos, "fire_rows": c.max_pos, "positions": c.max_pos},
+        meta = {"context": 2 * c.max_pos, "positions": c.max_pos},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -197,11 +177,23 @@ SIZES = {
         max_pos = 1024,
         eps = 1e-5,
     ),
+    # BART large summarizing news (`facebook/bart-large-cnn`): the large one
+    # without its mask token's row.
+    "large_cnn": struct(
+        enc_layers = 12,
+        dec_layers = 12,
+        vocab = 50264,
+        d_model = 1024,
+        heads = 16,
+        ffn = 4096,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
 }
 
 def config(size = "base", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     c = sized("BART", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
     if layers != None:

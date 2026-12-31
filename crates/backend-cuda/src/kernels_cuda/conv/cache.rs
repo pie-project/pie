@@ -41,9 +41,14 @@ fn check(
     frames: u32,
 ) -> Result<Checked, Error> {
     let slab = pool.slab;
-    dtype_dispatch!(op, cache.dtype, { Bf16 => () });
-    if slab.dtype != Dtype::Bf16 {
-        return Err(refuse(op, "the slab is not bf16"));
+    if slab.dtype != cache.dtype {
+        return Err(refuse(
+            op,
+            format!(
+                "the slab is {:?} and its frames {:?}",
+                slab.dtype, cache.dtype
+            ),
+        ));
     }
     let lanes = lanes_of(op, "input", grid)?;
     if clip_lanes.dtype != Dtype::I32 || clip_lanes.elements() < lanes as u64 {
@@ -89,11 +94,12 @@ pub fn cache_gather(
     cache: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cache_gather";
+    let elem = dtype_dispatch!(OP, cache.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let (lanes, frames, c, stride, total, blocks, rows) =
         check(OP, pool, clip_lanes, grid, *cache, frames)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::cache_gather<::pie::bf16>"))
+        Fire::at(kernel(FILE, &format!("::pie::conv::cache_gather<{elem}>")))
             .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
@@ -124,14 +130,18 @@ pub fn cache_store(
     x_base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cache_store";
+    let elem = dtype_dispatch!(OP, cache.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let (lanes, frames, c, stride, total, blocks, rows) =
         check(OP, pool, clip_lanes, grid, cache, frames)?;
-    if x.dtype != Dtype::Bf16 || x.width != cache.width {
-        return Err(refuse(OP, "the input is not `[rows, C_in]` bf16"));
+    if x.dtype != cache.dtype || x.width != cache.width {
+        return Err(refuse(
+            OP,
+            "the input is not `[rows, C_in]` of the cache's element",
+        ));
     }
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::cache_store<::pie::bf16>"))
+        Fire::at(kernel(FILE, &format!("::pie::conv::cache_store<{elem}>")))
             .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             x.arg(),

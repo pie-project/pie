@@ -51,14 +51,14 @@ use crate::kernels_slang::Tensor;
 use crate::kernels_slang::linear::moe::select::ExpertTable;
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
-use poem_ir::{Def, Dtype, Linear, Operands, Operation, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::{Binding, Handles};
 use crate::store::Pools;
-use crate::store::rows::{NOT_HELD, Uses};
+use crate::store::rows::{NOT_HELD, Uses, upload};
 
 /// Bytes one fill moves through its host-visible upload at most.
 const UPLOAD: u64 = 64 << 20;
@@ -72,75 +72,7 @@ fn lay_threads() -> usize {
     }
 }
 
-/// The routed planes of `trace` the cache streams: every plane of the
-/// checkpoint the residency census reads an expert at a time, where every
-/// op that reads it is a routed select (its bank or its expert bias) or a
-/// routed bias sum, the ops whose kernels read an expert table. A bank's
-/// companions (scales, zero points) stream with it.
-#[must_use]
-pub fn streamed(trace: &Trace) -> Vec<usize> {
-    use poem_ir::residency::{Residency, leads, residency};
-    let classes = residency(trace);
-    let lead = leads(trace);
-    let weight = |v: poem_ir::ValueId| match trace.values.get(v.0 as usize).map(|d| &d.def) {
-        Some(Def::Weight(w)) => Some(*w as usize),
-        _ => None,
-    };
-    let mut leads_read = vec![false; trace.params.len()];
-    let mut refused = vec![false; trace.params.len()];
-    let mut inputs = Vec::new();
-    for node in &trace.nodes {
-        inputs.clear();
-        node.op.inputs(&mut inputs);
-        let tabled: Vec<poem_ir::ValueId> = match &node.op {
-            Operation::Linear(Linear::IndexedMatmul {
-                bank,
-                bias,
-                quant: None,
-                ..
-            }) => std::iter::once(*bank).chain(*bias).collect(),
-            Operation::Gather(poem_ir::Gather::Embed {
-                ids,
-                weights: Some(_),
-                table: bias,
-                scales: None,
-                concat: false,
-                ..
-            }) if matches!(
-                trace.values.get(ids.0 as usize).map(|d| &d.def),
-                Some(Def::Op(n))
-                    if matches!(
-                        trace.nodes.get(*n as usize).map(|n| &n.op),
-                        Some(Operation::Linear(Linear::MoeRoute { .. }))
-                    )
-            ) =>
-            {
-                vec![*bias]
-            }
-            _ => Vec::new(),
-        };
-        for v in &inputs {
-            let Some(at) = weight(*v) else {
-                continue;
-            };
-            if tabled.contains(v) {
-                leads_read[at] = true;
-            } else {
-                refused[at] = true;
-            }
-        }
-    }
-    (0..trace.params.len())
-        .filter(|&at| {
-            let p = lead[at];
-            matches!(classes[at], Residency::Expert(_))
-                && true
-                && trace.params[at].shape.len() >= 2
-                && leads_read[p]
-                && !refused[p]
-        })
-        .collect()
-}
+pub use poem_ir::residency::streamed;
 
 /// One plane of a layer's atom: its param, where it lies in the atom and
 /// the bytes an expert of it takes.
@@ -178,7 +110,6 @@ pub struct ExpertShape {
     pub slot_bytes: u64,
     pub per_chunk: u32,
     pub count: u32,
-    pub floor: u32,
     /// The routes a fire of the load's most tokens names.
     pub pairs: u32,
     /// The seats of a layer's stage: the experts its widest fire names, or
@@ -189,14 +120,15 @@ pub struct ExpertShape {
 
 impl ExpertShape {
     /// The recipe's expert slots of one piece whose planes are all
-    /// `streamed`, a shape each, ids from `first`.
+    /// `streamed`, a shape each, ids from `first`; a stage takes no more
+    /// than `stage` bytes, or one expert.
     pub fn of(
         trace: &Trace,
         recipe: &ChunkRecipe,
         streamed: &[usize],
         first: u32,
         max_tokens: u32,
-        binding: u64,
+        stage: u64,
     ) -> Result<Vec<ExpertShape>> {
         use poem_ir::residency::{Residency, residency};
         let classes = residency(trace);
@@ -264,7 +196,7 @@ impl ExpertShape {
             }
             let widest = layers.iter().map(|l| l.experts).max().unwrap_or(0);
             let pairs = max_tokens.max(1).saturating_mul(top_k);
-            let bound = u32::try_from(binding / slot.bytes.max(1)).unwrap_or(u32::MAX);
+            let bound = u32::try_from(stage / slot.bytes.max(1)).unwrap_or(u32::MAX);
             let seats = widest.min(pairs).min(bound).max(1);
             let id = ShapeId(first + u32::try_from(shapes.len()).unwrap_or(u32::MAX));
             shapes.push(ExpertShape {
@@ -274,7 +206,6 @@ impl ExpertShape {
                 slot_bytes: slot.bytes,
                 per_chunk: u32::try_from(slot.per_chunk(recipe.chunk_bytes)).unwrap_or(u32::MAX),
                 count: atoms,
-                floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
                 pairs,
                 seats,
             });
@@ -290,13 +221,22 @@ impl ExpertShape {
             slot_bytes: self.slot_bytes,
             slots_per_chunk: self.per_chunk,
             count: self.count,
-            floor_slots: self.floor,
+            // (one no slot holds is read from its layer's stage, never through
+            // a slot: a fire runs without any)
+            floor_slots: 0,
             name: self.name.clone(),
             // The runtime places every expert; the load seats none.
             seated: None,
             lendable: 0,
             reclaimable: false,
+            staged: 0,
         }
+    }
+
+    /// The bytes of its stage, a seat an expert.
+    #[must_use]
+    pub fn stage_bytes(&self) -> u64 {
+        u64::from(self.seats) * self.slot_bytes
     }
 
     /// Every param of this shape.
@@ -360,7 +300,7 @@ impl<B: GpuApi> Cache<B> {
     }
 
     fn stage_bytes(&self) -> u64 {
-        u64::from(self.shape.seats) * self.shape.slot_bytes
+        self.shape.stage_bytes()
     }
 
     /// Whether a fire of layer `l` may read an expert only staging brings.
@@ -393,6 +333,7 @@ impl<B: GpuApi> Cache<B> {
         (self.pooled > 0).then(|| WeightShape {
             count: self.pooled,
             reclaimable: self.spread,
+            staged: 0,
             ..self.shape.facts()
         })
     }
@@ -964,7 +905,7 @@ impl<B: GpuApi> ExpertCaches<B> {
     }
 
     /// Fills the slots `fills` names (virtual byte, cache, atom) with their
-    /// experts from the host, in uploads of [`UPLOAD`] bytes at most.
+    /// experts from the host, in uploads of [`upload`]'s bytes at most.
     fn fill(
         &self,
         device: &B::Context,
@@ -974,13 +915,17 @@ impl<B: GpuApi> ExpertCaches<B> {
         fills: &mut [(u64, usize, u32)],
     ) -> Result<()> {
         fills.sort_unstable();
+        let widest = (fills.iter())
+            .map(|&(_, cache, _)| self.caches[cache].shape.slot_bytes)
+            .max();
+        let capacity = upload::<B>(device, widest.unwrap_or(0));
         let mut start = 0usize;
         while start < fills.len() {
             let mut bytes = 0u64;
             let mut end = start;
             while end < fills.len() {
                 let slot = self.caches[fills[end].1].shape.slot_bytes;
-                if bytes > 0 && bytes + slot > UPLOAD {
+                if bytes > 0 && bytes + slot > capacity {
                     break;
                 }
                 bytes += slot;
@@ -1495,7 +1440,7 @@ mod tests {
                 .unwrap_or_else(|why| panic!("{name}'s expert shapes: {why}"));
                 assert!(!shapes.is_empty(), "{name} streams a routed bank");
                 for shape in &shapes {
-                    let stage = u64::from(shape.seats) * shape.slot_bytes;
+                    let stage = shape.stage_bytes();
                     assert!(
                         stage <= binding,
                         "{name} on {platform:?}: `{}` stages {} seats of {} bytes, {stage} \

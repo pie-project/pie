@@ -33,14 +33,14 @@ seeded!(
     "imagination.toml",
     "nvidia.toml",
     "nvidia/nvidia-rtx-pro-4500-blackwell.toml",
-    // Committed measured profiles (`pie tune export --engine vulkan`).
+    // Committed measured profiles (`pie-tune export --engine vulkan`).
     "nvidia-rtx-pro-4500-blackwell.measured.toml",
     "adreno-tm-840.measured.toml",
     "nvidia-rtx-spark-n1x-6144-core-blackwell-rtx-gpu.measured.toml",
 );
 
 /// The host covers committed for this backend's devices
-/// (`profiles/<device>.covers.json`, `pie tune export --engine vulkan`),
+/// (`profiles/<device>.covers.json`, `pie-tune export --engine vulkan`),
 /// each listed here: the runtime takes a cover whose key matches where the
 /// home's own cache holds none (`engine::Engine::committed_covers`).
 pub const COVERS: &[&str] = &[];
@@ -61,7 +61,11 @@ pub struct Device {
     pub subgroup: u32,
     /// Multiprocessors or compute units, where an extension says.
     pub cores: Option<u32>,
+    /// Cooperative matrices of halves, which the driver lists and the device
+    /// multiplies as exactly as the kernels need (`backend_gpu::matrices`).
     pub coopmat: bool,
+    /// Those of bf16, likewise.
+    pub coopmat_bf16: bool,
     /// A discrete GPU, by its device type.
     pub discrete: bool,
 }
@@ -73,6 +77,7 @@ impl Device {
             .word("vendor", self.vendor)
             .int("subgroup", i64::from(self.subgroup))
             .flag("coopmat", self.coopmat)
+            .flag("coopmat_bf16", self.coopmat_bf16)
             .flag("discrete", self.discrete);
         match self.cores {
             Some(cores) => facts.int("cores", i64::from(cores)),
@@ -184,6 +189,7 @@ mod tests {
             subgroup,
             cores,
             coopmat,
+            coopmat_bf16: coopmat,
             discrete: matches!(vendor, "nvidia" | "amd"),
         }
     }
@@ -239,6 +245,30 @@ mod tests {
             tuning(&device("nvidia", 32, Some(10), false)).sdpa_split_groups(),
             10
         );
+    }
+
+    /// An NVIDIA device reads one row (a lane's decode) by the one-row kernel
+    /// at the banks it reads, and more rows, or a bank it does not read, by
+    /// the vector kernel.
+    #[test]
+    fn an_nvidia_device_reads_one_row_by_the_one_row_kernel() {
+        let first = |subgroup, rows, bits, group| {
+            let (profile, _) = resolve(&device("nvidia", subgroup, Some(142), true), None);
+            let t = Tuning::new(profile, Limits::ASSUMED);
+            t.qmm(&t.qmm_at(rows, 4096, 4096, bits, group))[0]
+        };
+        let row = Qmm::OneRow { lanes: 32, rows: 1 };
+        let vector = Qmm::Qmv { vecs: 4 };
+        for (bits, group) in [(4, 32), (4, 64), (4, 128), (8, 32), (8, 64), (8, 128)] {
+            assert_eq!(first(32, 1, bits, group), row, "{bits} bits, group {group}");
+            assert_eq!(
+                first(32, 2, bits, group),
+                vector,
+                "{bits} bits, group {group}"
+            );
+        }
+        assert_eq!(first(32, 1, 2, 64), vector);
+        assert_eq!(first(16, 1, 4, 64), vector);
     }
 
     #[test]

@@ -147,13 +147,13 @@ pub fn kv_ends(
     ctx: &Ctx<'_>,
     request_of_token: Tensor,
     pool: &KvPool,
-    last_page_len: Tensor,
+    last_page_len: poem_exec::fire::reach::ByFireLane<Tensor>,
     ends: Tensor,
 ) -> Result<(), Error> {
     lower(ctx, |l| {
         let req = l.read(request_of_token)?;
         let ip = l.read(pool.page_indptr)?;
-        let lp = l.read(last_page_len)?;
+        let lp = l.read(last_page_len.get())?;
         let v = crate::lower::stablehlo::attn::replay::kv_ends(
             l.f(),
             req,
@@ -286,26 +286,43 @@ pub fn kv_append_shared(
     })
 }
 
+/// `bounds`, which count their rows' first at `base`, counting it at 0.
+fn counted_from(
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    bounds: crate::lower::stablehlo::tensor::Operand,
+    base: u32,
+) -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
+    if base == 0 {
+        return Ok(bounds);
+    }
+    let first = f.like_i(bounds.val, i64::from(base));
+    let val = f.sub(bounds.val, first)?;
+    Ok(crate::lower::stablehlo::tensor::Operand { val, ..bounds })
+}
+
 pub mod dense {
     use crate::emit::Ctx;
     use crate::handle::Tensor;
     use crate::lower::stablehlo::Error;
 
     use super::super::lower;
+    use super::counted_from;
 
-    /// Bidirectional attention within each segment.
+    /// Bidirectional attention within each segment. `base`: the row
+    /// `segments` counts the queries' first at.
     pub fn bidirectional(
         ctx: &Ctx<'_>,
         q: Tensor,
         k: Tensor,
         v: Tensor,
-        segments: Tensor,
+        (segments, base): (Tensor, u32),
         head_dim: u32,
         sm_scale: f32,
         o: Tensor,
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let seg = l.read(segments)?;
+            let seg = counted_from(l.f(), seg, base)?;
             let qv = l.read(q)?;
             let kv = l.read(k)?;
             let vv = l.read(v)?;
@@ -333,15 +350,17 @@ pub mod ragged {
     use crate::lower::stablehlo::Error;
 
     use super::super::lower;
+    use super::counted_from;
 
-    /// Ragged (segmented) attention under `mask`.
+    /// Ragged (segmented) attention under `mask`. Each table's `base`: the
+    /// row it counts its rows' first at.
     pub fn forward(
         ctx: &Ctx<'_>,
         q: Tensor,
         k: Tensor,
         v: Tensor,
-        q_indptr: Tensor,
-        kv_indptr: Tensor,
+        (q_indptr, q_base): (Tensor, u32),
+        (kv_indptr, kv_base): (Tensor, u32),
         head_dim: u32,
         kv_heads: u32,
         sm_scale: f32,
@@ -351,6 +370,8 @@ pub mod ragged {
         lower(ctx, |l| {
             let qi = l.read(q_indptr)?;
             let ki = l.read(kv_indptr)?;
+            let qi = counted_from(l.f(), qi, q_base)?;
+            let ki = counted_from(l.f(), ki, kv_base)?;
             let mask = mask.try_map(|t| l.read(t))?;
             let qv = l.read(q)?;
             let kv = l.read(k)?;
@@ -976,7 +997,7 @@ pub mod pool {
         boundary_pos: Tensor,
         boundary_req: Tensor,
         into: &KvPool,
-        ratio: Option<u32>,
+        ratio: u32,
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let page_indices = l.read(into.page_indices)?;
