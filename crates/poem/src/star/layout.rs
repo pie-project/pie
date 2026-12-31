@@ -1,61 +1,52 @@
 //! What a layout may use: weights, dtypes and the arithmetic their shapes
 //! are written in.
 
-use crate::{AdapterWeight, Dtype, Precision, Weight};
+use crate::{Dtype, Precision, Weight};
 use std::cell::Cell;
+
+pub(crate) use crate::record::COMPUTE;
 
 use starlark::environment::GlobalsBuilder;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::ListRef;
 use starlark::values::list::UnpackList;
+use starlark::values::none::NoneOr;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::UnpackTuple;
 use starlark::values::{Heap, Value};
 use starlark_derive::starlark_module;
 
 use crate::star::values::{
-    AdapterWeightValue, DtypeValue, PrecisionValue, WeightValue, precision, precision_word, word,
+    DtypeValue, PrecisionValue, WeightValue, precision, precision_word, word,
 };
 
 thread_local! {
-    /// The dtype the deployment whose layout runs computes in: its first
-    /// stated dtype's (`compute`), a weight's where it states none.
-    pub(crate) static COMPUTE: Cell<Option<Dtype>> = const { Cell::new(None) };
-    /// The precision each leaf weight that states none is held at, by its
-    /// name: a program's, as its deployment states it.
+    /// What each leaf weight is stored at, by its name; one not named is
+    /// stored plain.
     pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The precision each group of weights quantizes its activations to,
-    /// by the group's name: a program's, as its deployment states it.
-    pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The quantization of the activations each group of weights reads, by
-    /// the group's name, as the model computes over what its checkpoint
-    /// stores (`program(..., acts = ...)`), where no `act` knob is given.
-    pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// The weights whose activations' quantization is `FACT_ACT`'s, by
-    /// name: a product reading one at its own dtype (a head) reads it so.
-    pub(crate) static FACT_ACTED: std::cell::RefCell<std::collections::BTreeSet<String>> =
-        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
-    /// The dtype a deployment imports its weights to, where it states one: a
-    /// leaf weight stating no dtype, none named by `PRECISIONS`, its group's
-    /// by `POLICY`, is held at it.
-    pub(crate) static TARGET: Cell<Option<Dtype>> = const { Cell::new(None) };
-    /// The precision each group of weights is held at under `TARGET`, as the
-    /// model's `precisions(target)` states it.
-    pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The factor the deployment stretches its model's rope by (YaRN), and
     /// whether a rope the model states took it (`stretched(native)`).
     pub(crate) static STRETCH: Cell<Option<u32>> = const { Cell::new(None) };
     pub(crate) static STRETCHED: Cell<bool> = const { Cell::new(false) };
+    /// The longest sequence the deployment serves, where it states one, and
+    /// the context a rope of the model is turned as within, for that.
+    pub(crate) static SERVED: Cell<Option<u32>> = const { Cell::new(None) };
+    pub(crate) static WITHIN: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The `linear`s the deployment's adapters correct, each by its path, and
+    /// the largest rank among them there.
+    pub(crate) static ADAPTED: std::cell::RefCell<std::collections::BTreeMap<String, u32>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// Whether an import decodes the weights its release stores in codes
+    /// (`recoding()`).
+    pub(crate) static RECODES: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the weight `name`'s activations' quantization is the one its
-/// model states of what it stores, not a knob's.
-pub(crate) fn of_fact(name: &str) -> bool {
-    FACT_ACTED.with(|a| a.borrow().contains(name))
+/// The dtype the program running computes in: what `what` stating none is of.
+pub(crate) fn own_dtype(what: &str) -> anyhow::Result<Dtype> {
+    COMPUTE.with(Cell::get).ok_or_else(|| {
+        anyhow::anyhow!("{what} states no dtype and its deployment computes in none")
+    })
 }
 
 #[starlark_module]
@@ -73,9 +64,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         crate::star::module::require_declare("weight")?;
         let stated = match dtype.filter(|d| !d.is_none()) {
             Some(dtype) => precision(dtype)?,
-            None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                anyhow::anyhow!("a weight states no dtype and its deployment computes in none")
-            })?),
+            None => Precision::of(own_dtype("a weight")?),
         };
         // A weight states no cut until the layout says otherwise; the
         // compiler infers it.
@@ -97,51 +86,27 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         Ok(WeightValue::new(w))
     }
 
-    /// Declare a single-request adapter weight bank (`Def::Bank`,
-    /// `BankKind::Adapter`, reloadable) of logical shape
-    /// `[dim]` (1D scale vector) or `[out_dim, in_dim]` (2D projection), stored
-    /// in `dtype` (or the deployment's compute dtype when omitted).
-    fn adapter_weight<'v>(
+    /// What an adapter holds beside a matrix, for each lane that carries one:
+    /// `[out, in]`, a matrix `ops.linear.matmul` multiplies by, or `[out]`, a
+    /// number a column (`y * s.scale`), at the dtype the deployment computes
+    /// in. A correction method states them, in its `banks(in_dim, out_dim,
+    /// rank)`.
+    fn adapter_weight(
         #[starlark(require = pos)] shape: UnpackList<u64>,
-        #[starlark(require = pos, default = starlark::values::none::NoneOr::None)]
-        dtype: starlark::values::none::NoneOr<Value<'v>>,
-    ) -> anyhow::Result<AdapterWeightValue> {
-        crate::star::module::require_declare("adapter_weight")?;
-        if shape.items.is_empty() || shape.items.len() > 2 {
-            anyhow::bail!(
-                "an adapter_weight has 1D `[dim]` or 2D `[out_dim, in_dim]` shape, got {:?}",
-                shape.items
-            );
-        }
-        if shape.items.contains(&0) {
-            anyhow::bail!(
-                "an adapter_weight shape cannot contain 0, got {:?}",
-                shape.items
-            );
-        }
-        let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
-            Some(dt) => {
-                let p = precision(dt)?;
-                if p.act.is_some() {
-                    anyhow::bail!(
-                        "an adapter_weight takes a compute dtype, not quantized precision `{}`",
-                        precision_word(p)
-                    );
-                }
-                p.dtype
-            }
-            None => COMPUTE.with(Cell::get).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "an adapter_weight states no dtype and its deployment computes in none"
-                )
-            })?,
-        };
-        Ok(AdapterWeightValue(AdapterWeight {
-            name: String::new(),
-            shape: shape.items,
-            dtype,
-            shard: crate::Split::Inferred,
-        }))
+    ) -> anyhow::Result<crate::star::values::AdapterWeightValue> {
+        anyhow::ensure!(
+            crate::star::method::STATING.get(),
+            "an `adapter_weight` is stated by a correction method's `banks(in_dim, out_dim, \
+             rank)`: a model holds none, and `[[adapters]]` says what is corrected"
+        );
+        anyhow::ensure!(
+            matches!(shape.items.len(), 1 | 2) && !shape.items.contains(&0),
+            "an adapter_weight is `[out, in]` or `[out]`, none of them 0, not {:?}",
+            shape.items
+        );
+        Ok(crate::star::values::AdapterWeightValue(
+            crate::AdapterWeight::sym("", shape.items, Dtype::Bf16),
+        ))
     }
 
     /// The deployment's stated dtypes named as the layout reads them: one
@@ -185,16 +150,26 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
     }
 
     /// The bits each element of a bank stored as `dtype` is coded in (`4`
-    /// for `u4g64` or `nvfp4`, `16` for `bf16`), its scales not counted.
+    /// for `u4g64` or `nvfp4`, `16` for `bf16`), its scales not counted; a
+    /// code of a fraction of a bit more counts it whole (`2` for `ptq1_0`).
     fn bits<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<i32> {
-        Ok(precision(dtype)?.dtype.bits() as i32)
+        let dtype = precision(dtype)?.dtype;
+        let (bits, elements) = (dtype.repr().code().rate())
+            .ok_or_else(|| anyhow::anyhow!("`{dtype}` codes its elements by a table"))?;
+        Ok(bits.div_ceil(elements) as i32)
     }
 
-    /// The dtype a bank stored as `dtype` computes in.
-    fn compute<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<DtypeValue> {
+    /// The dtype a bank stored as `dtype` computes in; `None` of `None`, the
+    /// target of an import that keeps what its release stores.
+    fn compute<'v>(
+        #[starlark(require = pos)] dtype: Value<'v>,
+    ) -> anyhow::Result<NoneOr<DtypeValue>> {
+        if dtype.is_none() {
+            return Ok(NoneOr::None);
+        }
         let stated = precision(dtype)?;
         crate::compute_dtype(stated.dtype)
-            .map(DtypeValue)
+            .map(|dtype| NoneOr::Other(DtypeValue(dtype)))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "`{}` is no representation a bank is stored in",

@@ -1,6 +1,6 @@
 [package]
 name = "tts"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The tts driver: OpenAI's audio speech over a speech-synthesis model."
 
@@ -10,6 +10,17 @@ crate-type = ["cdylib"]
 [dependencies]
 inferlet = { path = "../../crates/inferlet" }
 compat = { path = "../compat" }
+english = { path = "../english" }
+kana = { path = "../kana" }
 media = { path = "../../crates/media" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+pinyin = { path = "../pinyin" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+unicode-normalization = "0.1"
+zyphra-textnorm = { version = "0.4.3", optional = true }
+
+[features]
+# Texts written out as they are spoken (`spoken.rs`): `drivers/zonos`, this source
+# with it on, for the models that read them so.
+spoken = ["dep:zyphra-textnorm"]

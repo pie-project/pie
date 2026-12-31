@@ -437,7 +437,7 @@ mod tests {
             (
                 "attn/dense.cu",
                 &[
-                    "::pie::attn::dense_bidirectional<64, 4>",
+                    "::pie::attn::dense_bidirectional<::pie::bf16, 64, 4>",
                     "::pie::attn::voxel::attention<::pie::bf16, 64, 8>",
                 ],
             ),
@@ -451,7 +451,7 @@ mod tests {
             ),
             (
                 "attn/index/select.cu",
-                &["::pie::attn::index::pie_index_select_rows<false>"],
+                &["::pie::attn::index::pie_index_select_rows"],
             ),
             ("attn/kv_envelope.cu", &["::pie::attn::dot<256>"]),
             (
@@ -479,6 +479,10 @@ mod tests {
                 ],
             ),
             (
+                "attn/voxel_window.cu",
+                &["::pie::attn::voxel_window::attention_mma<64, 4, 4, 4>"],
+            ),
+            (
                 "elemwise/skeleton.cu",
                 &[
                     "::pie::elemwise::row_skeleton<::pie::elemwise::ResidualAddRmsnorm<false>, 256, 256, 4, 3, 2>",
@@ -500,8 +504,18 @@ mod tests {
                 ],
             ),
             (
+                "elemwise/rope.cu",
+                &[
+                    "::pie::elemwise::rope_mrope<::pie::bf16>",
+                    "::pie::elemwise::rope_mrope_blocked<::pie::bf16>",
+                    "::pie::elemwise::rope_mrope_split<::pie::bf16>",
+                    "::pie::elemwise::rope_mrope_sections<::pie::bf16>",
+                ],
+            ),
+            (
                 "gather/embed.cu",
                 &[
+                    "::pie::gather::embed<false, ::pie::bf16>",
                     "::pie::gather::embed_concat_e4m3<::pie::bf16>",
                     "::pie::gather::embed_concat_e4m3_vec16<::pie::bf16, false>",
                     "::pie::gather::embed_concat_e4m3_vec16<::pie::bf16, true>",
@@ -798,6 +812,83 @@ mod tests {
         refused.sort();
         failed.extend(refused);
         assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    }
+
+    /// No kernel compiled for sm_120 calls a copy routine: a bulk copy into
+    /// `.shared::cluster` lowers to a call there, for whose stack the driver
+    /// takes over 1.5 GiB at the kernel's first launch; into `.shared::cta`
+    /// it is an instruction. Each kernel is compiled under every name its
+    /// launch sites give it, since one arm of a template may copy so alone.
+    #[test]
+    fn no_kernel_calls_a_copy_routine_at_sm_120() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::kernels_cuda::jit::launches;
+
+        const ROUTINE: &[u8] = b"__cuda_syscall";
+
+        if !nvrtc_is_here() || !Features::NVRTC.met_by(version().unwrap_or(Toolchain::ANY)) {
+            return;
+        }
+        let scanned = launches::scan();
+        let listed = instantiated();
+        let mut jobs: Vec<(Root, String, Vec<String>)> = Vec::new();
+        for header in crate::kernels_cuda::source::LIBRARY {
+            // (a `_sm90` or `_sm100` unit is launched on its own chips alone)
+            if !header.text.contains("cp.async.bulk")
+                || ["_sm90", "_sm100"]
+                    .iter()
+                    .any(|of| header.name.contains(of))
+            {
+                continue;
+            }
+            let Some(root) = Root::of(header.name) else {
+                continue;
+            };
+            let arch = root.target("sm_120", false).expect("sm_120 has its twin");
+            let named = scanned.named.get(header.name).into_iter().flatten();
+            let named = named.flat_map(|n| launches::stand_ins(n));
+            let own = listed.iter().filter(|(file, _)| *file == header.name);
+            let own = own.flat_map(|(_, wanted)| wanted.clone());
+            jobs.push((root, arch.clone(), Vec::new()));
+            jobs.extend(named.chain(own).map(|n| (root, arch.clone(), vec![n])));
+        }
+        let next = AtomicUsize::new(0);
+        let found = Mutex::new((0usize, Vec::new()));
+        let workers = std::thread::available_parallelism().map_or(8, usize::from);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(jobs.len()) {
+                scope.spawn(|| {
+                    while let Some((root, arch, wanted)) =
+                        jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        // A stand-in the kernel does not take is no kernel;
+                        // `every_unit_lowers` holds that each has one.
+                        let Ok(built) = compile_text(&Job {
+                            name: root.name,
+                            source: root.text.to_owned(),
+                            arch,
+                            options: root.options,
+                            headers: root.header_set(),
+                            floor: root.floor,
+                            wanted,
+                        }) else {
+                            continue;
+                        };
+                        let mut found = found.lock().expect("a worker panicked");
+                        found.0 += 1;
+                        if built.cubin.windows(ROUTINE.len()).any(|w| w == ROUTINE) {
+                            found.1.push(format!("{} {}", root.file, wanted.concat()));
+                        }
+                    }
+                });
+            }
+        });
+        let (compiled, mut calling) = found.into_inner().expect("a worker panicked");
+        calling.sort();
+        assert!(compiled > 0, "no kernel compiled for sm_120");
+        assert!(calling.is_empty(), "{}", calling.join("\n"));
     }
 
     /// Every tcgen05 wrapper, issued once: what the arch-specific target

@@ -212,6 +212,7 @@ fn make_submission(slot: u32, tokens: &[u32], start: u32, kv_pages: &[u32]) -> F
             lanes: vec![lane],
             ..Step::default()
         }],
+        cleared: engine::fire::TOP_RUNG,
     }
 }
 
@@ -346,7 +347,12 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
     let baseline = wave_vals(&mut group, 0, &sub_prefill);
 
     tracker.note_unpin(PageKind::Kv, &[10, 11], UnpinMode::Droppable);
-    assert!(tracker.flush_pending_ops(&mut group).unwrap() >= 1);
+    assert!(
+        tracker
+            .flush_pending_ops(&mut group, &Default::default())
+            .unwrap()
+            >= 1
+    );
     group
         .update_shard_budget(1, Some(2 * page_bytes(&group, 1)), 0.9)
         .unwrap();
@@ -387,7 +393,12 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
         ),
         (1, 2, 2)
     );
-    assert!(tracker.flush_pending_ops(&mut group).unwrap() >= 1);
+    assert!(
+        tracker
+            .flush_pending_ops(&mut group, &Default::default())
+            .unwrap()
+            >= 1
+    );
     group
         .update_shard_budget(1, Some(2 * page_bytes(&group, 1)), 0.5)
         .unwrap();

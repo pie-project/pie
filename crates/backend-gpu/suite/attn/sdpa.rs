@@ -14,6 +14,7 @@
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::sdpa;
+use backend_gpu::mask::{self, row_table};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -278,6 +279,27 @@ fn paged_attention_answers_the_reference() {
         eprintln!("not asked: no device");
         return;
     };
+    // Widths a kernel is instantiated at, and two it is told: 36 leaves a
+    // tile's upper lanes a pair short of the lower, 80 past a lane's one.
+    answers(&mut gpu, &[32, 36, 64, 80, 128, 512], None);
+}
+
+/// On a device that gives a workgroup 16 KiB, WebGPU's default, the decode a
+/// load takes for heads 512 wide, whole, split and selected, answers the
+/// reference: 256 invocations would share more than that.
+#[test]
+fn a_decode_of_wide_heads_answers_the_reference_at_16_kib_a_workgroup() {
+    let Some(mut gpu) = Gpu::giving(16 << 10) else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let taken = crate::backend::sdpa(&gpu.device, 512);
+    answers(&mut gpu, &[512], Some(taken));
+}
+
+/// Attention over heads `widths` wide against the reference: every form at
+/// every tactic, or the decode's forms alone at `taken`.
+fn answers(gpu: &mut Gpu, widths: &[usize], taken: Option<sdpa::Tactic>) {
     let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
     let slots = 6 * PAGE;
     let (pi, pp) = (gpu.up_u32(&PAGES), gpu.up_u32(&INDPTR));
@@ -308,9 +330,7 @@ fn paged_attention_answers_the_reference() {
             .collect(),
     };
     let narrow = gpu.subgroup() < 32;
-    // Widths a kernel is instantiated at, and two it is told: 36 leaves a
-    // tile's upper lanes a pair short of the lower, 80 past a lane's one.
-    for hd in [32usize, 36, 64, 80, 128] {
+    for &hd in widths {
         let scale = 1.0 / (hd as f64).sqrt();
         let one = gpu.one_segment();
         let ((keys, kr), (values, vr)) = gpu.up_planes(
@@ -348,8 +368,6 @@ fn paged_attention_answers_the_reference() {
             let rows = batch.positions.len();
             let (q, qr) = gpu.up(&noise(hd as u64 + rows as u64, rows * QH * hd));
             let qr = f64s(&qr);
-            let pos = gpu.up_i32(&batch.positions);
-            let own = gpu.up_i32(&batch.owner);
             let sel = gpu.up_i32(&selection);
             let mut mask = vec![0u8; rows * MASK_STRIDE];
             // Two words a row: its boundary (none past every key) and where
@@ -374,12 +392,15 @@ fn paged_attention_answers_the_reference() {
                     })
                     .collect()
             };
-            let (mb, eb) = (gpu.up_u32(&pack(&mask)), gpu.up_u32(&words));
+            let staged = mask::Staged {
+                bytes: Vec::new(),
+                words,
+            };
+            let table = row_table(&batch.positions, &batch.owner, Some(&staged));
+            let (mb, rt) = (gpu.up_u32(&pack(&mask)), gpu.up_i32(&table));
             let tables = sdpa::Tables {
-                positions: t(pos, rows, 1, Dtype::I32),
-                request_of_token: t(own, rows, 1, Dtype::I32),
+                row_table: t(rt, rows, 4, Dtype::U32),
                 mask: t(mb, 1, rows * MASK_STRIDE, Dtype::U8),
-                mask_words: t(eb, rows, 2, Dtype::U32),
                 row0: 0,
                 table0: 0,
                 rows: rows as u32,
@@ -408,7 +429,23 @@ fn paged_attention_answers_the_reference() {
                 log_floor: LOG_FLOOR,
                 log_alpha: LOG_ALPHA,
             };
-            let forms: &[Form] = if prefilling && matches!(hd, 64 | 128) {
+            let forms: &[Form] = if taken.is_some() {
+                if prefilling {
+                    continue;
+                }
+                &[Form::Decode, Form::Split, Form::Selected]
+            } else if hd == 512 {
+                // (the forms that state their keys: the rest take a width alike)
+                if !prefilling {
+                    continue;
+                }
+                &[
+                    Form::Stated(None),
+                    Form::Stated(Some(4)),
+                    Form::Last,
+                    Form::Bounds,
+                ]
+            } else if prefilling && matches!(hd, 64 | 128) {
                 &[
                     Form::Tiled,
                     Form::Decode,
@@ -458,7 +495,17 @@ fn paged_attention_answers_the_reference() {
                     let win = window.map(|w| w as u32);
                     let shape = format!("{what} {form:?} d {hd} window {window:?}");
 
-                    let tactics: &[(bool, u32, u32, u32)] = if matches!(
+                    let own = taken.map(|taken| {
+                        [(
+                            taken.tier == backend_gpu::kernels_slang::Tier::Subgroup,
+                            taken.decode_threads,
+                            taken.tile_rows,
+                            taken.tile_lanes,
+                        )]
+                    });
+                    let tactics: &[(bool, u32, u32, u32)] = if let Some(own) = &own {
+                        own
+                    } else if matches!(
                         form,
                         Form::Tiled
                             | Form::BiasedTiled
@@ -472,6 +519,8 @@ fn paged_attention_answers_the_reference() {
                             (false, 256, 8, 32),
                             (false, 256, 16, 16),
                             (true, 256, 16, 16),
+                            // (what a device of narrower subgroups states)
+                            (true, 256, 32, 32),
                         ]
                     } else {
                         &[
@@ -629,4 +678,45 @@ fn paged_attention_answers_the_reference() {
             }
         }
     }
+}
+
+/// A kernel that folds over more lanes than the device's subgroups hold is
+/// refused by its name and both counts, and the tier the engine states its
+/// catalog is one whose kernels the device holds.
+#[test]
+fn a_fold_wider_than_the_device_s_subgroups_is_refused_by_name() {
+    use backend_gpu::kernels_slang::{Encode as _, Fire, Target, Tier, holds_lanes, key};
+    use backend_gpu::serve::Serve as _;
+
+    let Some(gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (target, file, entry) = if crate::backend::SPIRV {
+        let entry = "linear_qmv_row_bf16_gs_64_b_4";
+        (Target::Spirv, "linear/qmv_row.slang", entry)
+    } else {
+        let entry = "linear_gemm_pairs_gemv_v1_bf16";
+        (Target::Wgsl, "linear/gemm_pairs.slang", entry)
+    };
+    let vector = Fire::at(file, entry).tier(Tier::Subgroup);
+    let named = key(vector.entrypoint, vector.tier).expect("instantiated");
+    let held = gpu.subgroup();
+    let refused = holds_lanes(target, named, 31).expect_err("31 lanes fold no 32");
+    assert!(
+        refused.to_string().contains("folds over 32 lanes"),
+        "{refused}"
+    );
+    assert!(holds_lanes(target, named, 32).is_ok());
+    if held < 32 {
+        let refused = gpu.fires(|c| c.fire(vector, &[])).expect_err("too narrow");
+        assert!(
+            refused.to_string().contains("folds over 32 lanes"),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        crate::backend::Api::tier(&gpu.device) == Tier::Subgroup,
+        held >= 32
+    );
 }

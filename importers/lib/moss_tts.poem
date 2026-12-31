@@ -1,0 +1,49 @@
+# What the importers of the MOSS speech models share: the audio tokenizer each
+# speaks through, which a release of its own holds.
+
+load("./codec.poem", "read_expr")
+load("./moss_codec.poem", "holds_codec", "read_moss_codec")
+
+# The commit each codec's release is read at.
+CODECS = {
+    "OpenMOSS-Team/MOSS-Audio-Tokenizer": "3cd226ba2947efa357ef453bcad111b6eafba782",
+    "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano": "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68",
+    "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2": "f6e20e543b33d2c252a7ef71bdf8aa71e5ff9169",
+}
+
+def read_release(b, c, own):
+    """The files a speech model of dimensions `c` is read from: its release's
+    `own`, and its codec's, a release of its own."""
+    index = "model.safetensors.index.json"
+    beside = "audio_tokenizer/" + index
+    b.read_files([own, beside], elsewhere = {beside: "{}@{}:{}".format(c.codec.release, CODECS[c.codec.release], index)})
+
+def read_carried_codec(b, s, c):
+    """The codec of a speech model `s`, refused by the name of the release
+    that holds it where the checkpoint has none or another."""
+    k = c.codec
+    if b.reads_weights and not holds_codec(k):
+        other = has("quantizer.output_proj.bias")
+        fail("this model speaks through {}, {}: put that release's files in a folder `audio_tokenizer` beside this one's, and import again".format(
+            k.release,
+            "and the codec beside it is another" if other else "and no codec is beside it",
+        ))
+    read_moss_codec(b, s.codec, k)
+
+def read_joined(b, w, names, rows = 0):
+    """The table `w` from the tensors `names`, one book's after another's, each
+    followed by `rows` rows of zeros, and the last by as many as `w` has."""
+    def joined():
+        parts = []
+        for name in names:
+            parts.append(src(name))
+            if rows > 0:
+                parts.append(fill(0.0, [rows, w.shape[1]], stored(name)))
+        left = w.shape[0]
+        for name in names:
+            left -= shape(name)[0] + rows
+        if left > 0:
+            parts.append(fill(0.0, [left, w.shape[1]], stored(names[0])))
+        return concat(0, parts)
+
+    read_expr(b, w, names, joined)

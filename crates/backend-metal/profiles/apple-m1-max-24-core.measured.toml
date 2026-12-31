@@ -2,7 +2,7 @@ api = 1
 
 # The stored measurements of Apple M1 Max, each under its key: what a load of this device
 # takes where the user's own file stores none under a matching key. Written by
-# `pie tune export`; not edited by hand.
+# `pie-tune export`; not edited by hand.
 [rates]
 launch_ns = 5996
 gemm_tflops_by_rows = [
@@ -91,4 +91,4 @@ measured_by = [
 ]
 
 [provenance]
-rates = "pie tune export: Apple M1 Max's stored measurements, each under its key"
+rates = "pie-tune export: Apple M1 Max's stored measurements, each under its key"

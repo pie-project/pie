@@ -24,6 +24,8 @@ def _vk_argmax(call, dev):
             i32_val(width),
             i32_val(depth),
             i32_val(column),
+            FIRST("x"),
+            FIRST("y"),
         ],
     )
 

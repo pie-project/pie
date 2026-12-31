@@ -72,6 +72,9 @@ pub struct In {
     pub dtype: Dtype,
     /// One row every row reads (a norm's weight), not one a row.
     pub shared: bool,
+    /// The elements that one row holds, read over and over across a wider
+    /// row of the region's (0: not `shared`).
+    pub every: u32,
     /// One element every row reads (a layer's scale, a weight of one
     /// element): a scalar parameter.
     pub one: bool,
@@ -304,6 +307,7 @@ impl Search<'_, '_> {
                 (
                     i.dtype,
                     i.shared,
+                    i.every,
                     i.one,
                     i.each,
                     by(i.by),
@@ -960,13 +964,7 @@ pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Op
             attention_factor,
             interleaved,
         } if head_dim.is_multiple_of(2) && yarn.original_max_position > 0 => {
-            let (low, high) = ramp_bounds(
-                i32::try_from(head_dim).ok()?,
-                theta,
-                yarn.beta_fast,
-                yarn.beta_slow,
-                i32::try_from(yarn.original_max_position).ok()?,
-            );
+            let (low, high) = yarn.ramp(head_dim, theta);
             mscale = Some(attention_factor);
             (
                 build::Pairs::Tail {
@@ -1026,13 +1024,7 @@ pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Op
                     if y.original_max_position == 0 {
                         return None;
                     }
-                    let (low, high) = ramp_bounds(
-                        i32::try_from(rotary_dim).ok()?,
-                        theta,
-                        y.beta_fast,
-                        y.beta_slow,
-                        i32::try_from(y.original_max_position).ok()?,
-                    );
+                    let (low, high) = y.ramp(rotary_dim, theta);
                     Some(build::Ramp {
                         factor: y.factor,
                         low,
@@ -1072,36 +1064,6 @@ pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Op
         ramp,
         mscale,
     })
-}
-
-/// The dims YaRN's ramp runs between, as kernels-cuda's `ramp_bounds`
-/// works them out (the same f32 arithmetic, so the same bounds).
-#[allow(clippy::cast_precision_loss)]
-fn ramp_bounds(
-    head_dim: i32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: i32,
-) -> (f32, f32) {
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        head_dim as f32 * (original_max_position as f32 / (rot * TWO_PI)).ln() / (2.0 * ln_theta)
-    };
-    let mut low_dim = corr_dim(beta_fast).floor();
-    let mut high_dim = corr_dim(beta_slow).ceil();
-    if low_dim < 0.0 {
-        low_dim = 0.0;
-    }
-    let max_pair = (head_dim / 2) as f32 - 1.0;
-    if high_dim > max_pair {
-        high_dim = max_pair;
-    }
-    if high_dim < low_dim {
-        high_dim = low_dim;
-    }
-    (low_dim, high_dim)
 }
 
 /// Who may read each value past a chain: another op, an output or a merge.
@@ -1376,10 +1338,16 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
             if whole && !whole_table(trace, v).is_some_and(|n| u64::from(width) % n == 0) {
                 return None;
             }
+            let every = match form {
+                Form::Shared { width } => width,
+                _ if whole => whole_table(trace, v)?,
+                _ => 0,
+            };
             ins.push(In {
                 value: v,
                 dtype: dtype_of(trace, v),
                 shared: matches!(form, Form::Shared { .. }) || whole,
+                every: u32::try_from(every).ok()?,
                 one: matches!(form, Form::One),
                 each: (matches!(form, Form::Each) && !read.half) || read.elem,
                 by: read.by,

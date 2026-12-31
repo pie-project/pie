@@ -8,7 +8,7 @@ use poem_ir::Chunks;
 use crate::kernels_slang::conv::{clips_of, even_row};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const REL_POS: &str = "attn/rel_pos.slang";
 
@@ -48,18 +48,18 @@ pub struct Weights {
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     ctx: &Ctx<'_>,
-    [q, k, v]: [Tensor; 3],
-    grid: Tensor,
+    [q, k, v]: [Placed; 3],
+    grid: Placed,
     w: Weights,
     heads: u32,
     sm_scale: f32,
     base: f32,
     chunks: Option<Chunks>,
     table: Tensor,
-    o: Tensor,
+    o: Placed,
     first: u32,
 ) -> Result<(), Error> {
-    if let Some(t) = [q, k, v, w.rel_k, o]
+    if let Some(t) = [q.of, k.of, v.of, w.rel_k, o.of]
         .iter()
         .find(|t| t.dtype != Dtype::Bf16)
     {
@@ -68,7 +68,7 @@ pub fn attention(
             dtype: t.dtype,
         });
     }
-    let clips = clips_of(OP, grid)?;
+    let clips = clips_of(OP, grid.of)?;
     let (rows, width) = (q.rows, q.width);
     let head_dim = width.checked_div(heads).unwrap_or(0);
     if [k, v, o].iter().any(|t| (t.rows, t.width) != (rows, width))
@@ -128,6 +128,11 @@ pub fn attention(
             stated(OP, left)?.arg(),
             stated(OP, first)?.arg(),
             sm_scale.arg(),
+            q.at.arg(),
+            k.at.arg(),
+            v.at.arg(),
+            grid.at.arg(),
+            o.at.arg(),
         ],
     )
 }

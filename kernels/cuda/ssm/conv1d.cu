@@ -1,6 +1,7 @@
 #include "ssm/state.cuh"
 #include "prim/state_rows.cuh"
 #include "ssm/carry.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
@@ -15,50 +16,37 @@ __device__ __forceinline__ float conv_out(float acc, float x_t) {
     }
 }
 
-template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_chunked(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    const T* __restrict__ bias,
-    T* __restrict__ y,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    int C, int K, int dil, bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const int* commit_len,
-    const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_chunked_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K, int dil,
+    bool write_state, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, int lanes_stated) {
     (void)lanes_stated;
     const int c = blockIdx.x;
     const int r = blockIdx.y;
     if (c >= C) return;
 
-    if (win != nullptr && r >= static_cast<int>(win[2])) return;
-
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    if (live.past_lane(r)) return;
 
     int t0 = static_cast<int>(qo_indptr[r]);
     int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
 
     if (begin_at != nullptr) {
-        int b = begin_at[rl];
+        int b = begin_at[r];
         if (b > Nr) b = Nr;
         if (b > 0) { t0 += b; Nr -= b; }
     }
     if (commit_len != nullptr) {
-        const int c = commit_len[rl];
+        const int c = commit_len[r];
         if (c < Nr) Nr = c;
     }
     if (Nr <= 0) return;
 
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
-    const T* x_r = x + (long long)(t0 + row0) * C;
-    T* y_r = y + (long long)(t0 + row0) * C;
+    const T* x_r = x + (long long)t0 * C;
+    T* y_r = y + (long long)t0 * C;
     const int cs = rows.atoms;
     const int ci = c % cs;
     T* state = rows.piece<T>(rid, c / cs);
@@ -89,7 +77,7 @@ __global__ void conv1d_chunked(
     __syncthreads();
 
     if (rows.live() && write_state &&
-        (write_state_mask == nullptr || write_state_mask[rl] != 0) &&
+        (write_state_mask == nullptr || write_state_mask[r] != 0) &&
         tid == 0) {
         const int span = (K - 1) * dil + 1;
         for (int s = 0; s < span; ++s) {
@@ -103,7 +91,7 @@ __global__ void conv1d_chunked(
 }
 
 template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_chunked_channel_tile(
+__global__ void conv1d_chunked(
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
@@ -114,36 +102,44 @@ __global__ void conv1d_chunked_channel_tile(
     const u8* __restrict__ write_state_mask,
     const int* commit_len,
     const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_chunked_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, by_rows(y, C), rows, qo_indptr, C, K, dil, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_chunked_channel_tile_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K, int dil,
+    bool write_state, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, int lanes_stated) {
     (void)lanes_stated;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (c >= C) return;
 
-    if (win != nullptr && r >= static_cast<int>(win[2])) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    if (live.past_lane(r)) return;
 
     int t0 = static_cast<int>(qo_indptr[r]);
     int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
 
     if (begin_at != nullptr) {
-        int b = begin_at[rl];
+        int b = begin_at[r];
         if (b > Nr) b = Nr;
         if (b > 0) { t0 += b; Nr -= b; }
     }
     if (commit_len != nullptr) {
-        const int c = commit_len[rl];
+        const int c = commit_len[r];
         if (c < Nr) Nr = c;
     }
     if (Nr <= 0) return;
 
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
-    const T* x_r = x + static_cast<long long>(t0 + row0) * C;
-    T* y_r = y + static_cast<long long>(t0 + row0) * C;
+    const T* x_r = x + static_cast<long long>(t0) * C;
+    T* y_r = y + static_cast<long long>(t0) * C;
     const int cs = rows.atoms;
     const int ci = c % cs;
     T* state = rows.piece<T>(rid, c / cs);
@@ -174,7 +170,7 @@ __global__ void conv1d_chunked_channel_tile(
     }
 
     if (rows.live() && write_state &&
-        (write_state_mask == nullptr || write_state_mask[rl] != 0)) {
+        (write_state_mask == nullptr || write_state_mask[r] != 0)) {
         const int span = (K - 1) * dil + 1;
         for (int s = 0; s < span; ++s) {
             const int src_t = Nr - span + s;
@@ -186,10 +182,8 @@ __global__ void conv1d_chunked_channel_tile(
     }
 }
 
-constexpr int CONV_TT = 32;
-
 template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_chunked_row_tile(
+__global__ void conv1d_chunked_channel_tile(
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
@@ -200,18 +194,29 @@ __global__ void conv1d_chunked_row_tile(
     const u8* __restrict__ write_state_mask,
     const int* commit_len,
     const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_chunked_channel_tile_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, by_rows(y, C), rows, qo_indptr, C, K, dil, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
+constexpr int CONV_TT = 32;
+
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_chunked_row_tile_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K, int dil,
+    bool write_state, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, int lanes_stated) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     if (lanes <= 0) return;
     const int total = static_cast<int>(qo_indptr[lanes]);
     const int tile0 = static_cast<int>(blockIdx.y) * CONV_TT;
     if (tile0 >= total) return;
     const int tile_end = min(tile0 + CONV_TT, total);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int span = (K - 1) * dil + 1;
     const float bias_v = bias ? Elem<T>::to_f32(bias[c]) : 0.f;
     float wv[8];
@@ -232,21 +237,20 @@ __global__ void conv1d_chunked_row_tile(
         int t0 = static_cast<int>(qo_indptr[r]);
         int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
         if (t0 >= tile_end) break;
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
         if (begin_at != nullptr) {
-            int b = begin_at[rl];
+            int b = begin_at[r];
             if (b > Nr) b = Nr;
             if (b > 0) { t0 += b; Nr -= b; }
         }
         if (commit_len != nullptr) {
-            const int cl = commit_len[rl];
+            const int cl = commit_len[r];
             if (cl < Nr) Nr = cl;
         }
         if (Nr <= 0) continue;
-        const i32* rid = rows.row(rl);
+        const i32* rid = rows.row(r);
         if (rid[0] < 0) continue;
-        const T* x_r = x + static_cast<long long>(t0 + row0) * C;
-        T* y_r = y + static_cast<long long>(t0 + row0) * C;
+        const T* x_r = x + static_cast<long long>(t0) * C;
+        T* y_r = y + static_cast<long long>(t0) * C;
         const int cs = rows.atoms;
         const int ci = c % cs;
         T* state = rows.piece<T>(rid, c / cs);
@@ -272,12 +276,8 @@ __global__ void conv1d_chunked_row_tile(
     }
 }
 
-// The row-tiled conv eight channels a thread for a four-tap, undilated
-// kernel: a thread reads each of its rows as one 16-byte vector, carries the
-// three rows before the current one in registers, and reads a tile's rows
-// eight at a time so their loads are in flight together.
 template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_chunked_row_tile_vec8(
+__global__ void conv1d_chunked_row_tile(
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
@@ -288,21 +288,34 @@ __global__ void conv1d_chunked_row_tile_vec8(
     const u8* __restrict__ write_state_mask,
     const int* commit_len,
     const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_chunked_row_tile_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, by_rows(y, C), rows, qo_indptr, C, K, dil, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
+// The row-tiled conv eight channels a thread for a four-tap, undilated
+// kernel: a thread reads each of its rows as one 16-byte vector, carries the
+// three rows before the current one in registers, and reads a tile's rows
+// eight at a time so their loads are in flight together.
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_chunked_row_tile_vec8_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K, int dil,
+    bool write_state, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, int lanes_stated) {
     constexpr int TAPS = 4;
     constexpr int VEC = 8;
     constexpr int RUN = 8;
     const int c = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
     if (c >= C) return;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     if (lanes <= 0) return;
     const int total = static_cast<int>(qo_indptr[lanes]);
     const int tile0 = static_cast<int>(blockIdx.y) * CONV_TT;
     if (tile0 >= total) return;
     const int tile_end = min(tile0 + CONV_TT, total);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     auto unpack8 = [](const uint4& raw, float (&f)[VEC]) {
         const T* e = reinterpret_cast<const T*>(&raw);
         #pragma unroll
@@ -338,21 +351,20 @@ __global__ void conv1d_chunked_row_tile_vec8(
         int t0 = static_cast<int>(qo_indptr[r]);
         int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
         if (t0 >= tile_end) break;
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
         if (begin_at != nullptr) {
-            int b = begin_at[rl];
+            int b = begin_at[r];
             if (b > Nr) b = Nr;
             if (b > 0) { t0 += b; Nr -= b; }
         }
         if (commit_len != nullptr) {
-            const int cl = commit_len[rl];
+            const int cl = commit_len[r];
             if (cl < Nr) Nr = cl;
         }
         if (Nr <= 0) continue;
-        const i32* rid = rows.row(rl);
+        const i32* rid = rows.row(r);
         if (rid[0] < 0) continue;
-        const T* x_r = x + static_cast<long long>(t0 + row0) * C + c;
-        T* y_r = y + static_cast<long long>(t0 + row0) * C + c;
+        const T* x_r = x + static_cast<long long>(t0) * C + c;
+        T* y_r = y + static_cast<long long>(t0) * C + c;
         const int cs = rows.atoms;
         const T* state = rows.piece<const T>(rid, c / cs) + c % cs;
         const int t_lo = max(tile0, t0) - t0;
@@ -400,11 +412,8 @@ __global__ void conv1d_chunked_row_tile_vec8(
     }
 }
 
-// The row-tiled conv four channels a thread (one 8-byte vector a row): a
-// 64-register bound keeps eight blocks resident on sm_100. Same sums, same
-// order, same bits as the 16-byte form.
 template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
+__global__ void conv1d_chunked_row_tile_vec8(
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
@@ -415,9 +424,22 @@ __global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
     const u8* __restrict__ write_state_mask,
     const int* commit_len,
     const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_chunked_row_tile_vec8_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, by_rows(y, C), rows, qo_indptr, C, K, dil, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
+// The row-tiled conv four channels a thread (one 8-byte vector a row): a
+// 64-register bound keeps eight blocks resident on sm_100. Same sums, same
+// order, same bits as the 16-byte form.
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_chunked_row_tile_vec4_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K, int dil,
+    bool write_state, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, int lanes_stated) {
     using Run = uint2;
     constexpr int TAPS = 4;
     constexpr int VEC = 4;
@@ -425,13 +447,12 @@ __global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
     constexpr int TT = CONV_TT;
     const int c = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
     if (c >= C) return;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     if (lanes <= 0) return;
     const int total = static_cast<int>(qo_indptr[lanes]);
     const int tile0 = static_cast<int>(blockIdx.y) * TT;
     if (tile0 >= total) return;
     const int tile_end = min(tile0 + TT, total);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     // The taps, channel-major: element (u * TAPS + q) is channel c + u's tap q.
     T wraw[VEC * TAPS];
     {
@@ -459,21 +480,20 @@ __global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
         int t0 = static_cast<int>(qo_indptr[r]);
         int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
         if (t0 >= tile_end) break;
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
         if (begin_at != nullptr) {
-            int b = begin_at[rl];
+            int b = begin_at[r];
             if (b > Nr) b = Nr;
             if (b > 0) { t0 += b; Nr -= b; }
         }
         if (commit_len != nullptr) {
-            const int cl = commit_len[rl];
+            const int cl = commit_len[r];
             if (cl < Nr) Nr = cl;
         }
         if (Nr <= 0) continue;
-        const i32* rid = rows.row(rl);
+        const i32* rid = rows.row(r);
         if (rid[0] < 0) continue;
-        const T* x_r = x + static_cast<long long>(t0 + row0) * C + c;
-        T* y_r = y + static_cast<long long>(t0 + row0) * C + c;
+        const T* x_r = x + static_cast<long long>(t0) * C + c;
+        T* y_r = y + static_cast<long long>(t0) * C + c;
         const int cs = rows.atoms;
         const T* state = rows.piece<const T>(rid, c / cs) + c % cs;
         const int t_lo = max(tile0, t0) - t0;
@@ -523,52 +543,59 @@ __global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
     }
 }
 
-
-template <class T>
-__global__ void conv1d_state_commit(
+template <class T, bool SILU = true, bool RESIDUAL = false>
+__global__ void __launch_bounds__(128, 8) conv1d_chunked_row_tile_vec4(
     const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    T* __restrict__ y,
     StateRows rows,
     const u32* __restrict__ qo_indptr,
-    int C, int K, int dil,
+    int C, int K, int dil, bool write_state,
     const u8* __restrict__ write_state_mask,
     const int* commit_len,
     const int* begin_at,
-    const int* __restrict__ snap,
-    const int* __restrict__ snap_rows,
-    const int* __restrict__ snap_slots,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_chunked_row_tile_vec4_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, by_rows(y, C), rows, qo_indptr, C, K, dil, write_state,
+        by_lanes(write_state_mask), by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
+template <class T>
+__device__ __forceinline__ void conv1d_state_commit_rows(
+    Live live, const T* __restrict__ x, StateRows rows, const u32* __restrict__ qo_indptr, int C,
+    int K, int dil, const u8* __restrict__ write_state_mask, const int* commit_len,
+    const int* begin_at, const int* __restrict__ snap, const int* __restrict__ snap_rows,
+    const int* __restrict__ snap_slots, int lanes_stated) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     const int r = static_cast<int>(blockIdx.y);
     if (r >= lanes) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    if (write_state_mask != nullptr && write_state_mask[rl] == 0) return;
-    const i32* rid = rows.row(rl);
+    if (write_state_mask != nullptr && write_state_mask[r] == 0) return;
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     int t0 = static_cast<int>(qo_indptr[r]);
     int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
     if (begin_at != nullptr) {
-        int b = begin_at[rl];
+        int b = begin_at[r];
         if (b > Nr) b = Nr;
         if (b > 0) { t0 += b; Nr -= b; }
     }
     if (commit_len != nullptr) {
-        const int cl = commit_len[rl];
+        const int cl = commit_len[r];
         if (cl < Nr) Nr = cl;
     }
     if (Nr <= 0) return;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int span = (K - 1) * dil + 1;
-    const T* x_r = x + static_cast<long long>(t0 + row0) * C;
+    const T* x_r = x + static_cast<long long>(t0) * C;
     const int cs = rows.atoms;
     const int ci = c % cs;
     T* state = rows.piece<T>(rid, c / cs);
     // Each snapshot's window, from the rows and the window the lane started
     // with, before the lane's own overwrites it.
-    const Snaps sn = snaps_of(snap, rl);
+    const Snaps sn = snaps_of(snap, r);
     for (int e = sn.e0; e < sn.e1 && snap_rows[e] < Nr; ++e) {
         T* at = rows.piece<T>(snap_slots + static_cast<long long>(e) * rows.pieces, c / cs);
         for (int s = 0; s < span; ++s) {
@@ -586,34 +613,45 @@ __global__ void conv1d_state_commit(
     }
 }
 
-template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_update(
+template <class T>
+__global__ void conv1d_state_commit(
     const T* __restrict__ x,
-    const T* __restrict__ weight,
-    const T* __restrict__ bias,
     StateRows rows,
-    T* __restrict__ y,
-    int R, int C, int K, int dil,
-    bool write_state,
+    const u32* __restrict__ qo_indptr,
+    int C, int K, int dil,
     const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
+    const int* commit_len,
+    const int* begin_at,
+    const int* __restrict__ snap,
+    const int* __restrict__ snap_rows,
+    const int* __restrict__ snap_slots,
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&conv1d_state_commit_rows<T>>(
+        win, by_rows(x, C), rows, qo_indptr, C, K, dil, by_lanes(write_state_mask),
+        by_lanes(commit_len), by_lanes(begin_at), by_lanes(snap), snap_rows, snap_slots,
+        lanes_stated);
+}
+
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_update_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    StateRows rows, T* __restrict__ y, int R, int C, int K, int dil, bool write_state,
+    const u8* __restrict__ write_state_mask) {
     const int r = blockIdx.y;
 
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    if (live.past(r)) return;
 
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= R || c >= C) return;
 
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int cs = rows.atoms;
     const int ci = c % cs;
     T* state = rows.piece<T>(rid, c / cs);
-    const T* x_r = x + (long long)r_row * C;
-    T* y_r = y + (long long)r_row * C;
+    const T* x_r = x + (long long)r * C;
+    T* y_r = y + (long long)r * C;
 
     const float bias_v = bias ? Elem<T>::to_f32(bias[c]) : 0.f;
     const float new_x  = Elem<T>::to_f32(x_r[c]);
@@ -633,7 +671,7 @@ __global__ void conv1d_update(
     }
     y_r[c] = Elem<T>::from_f32(conv_out<SILU, RESIDUAL>(acc, new_x));
 
-    if (!folds(write_state, write_state_mask, rl)) return;
+    if (!folds(write_state, write_state_mask, r)) return;
     const int span = (K - 1) * dil;
     for (int k = 0; k < span; ++k) {
         state[k * cs + ci] = state[(k + 1) * cs + ci];
@@ -642,17 +680,26 @@ __global__ void conv1d_update(
 }
 
 template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_update_vec8(
+__global__ void conv1d_update(
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
     StateRows rows,
     T* __restrict__ y,
-    int R, int C, int K,
+    int R, int C, int K, int dil,
     bool write_state,
     const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
+    FireWindow win) {
+    windowed<&conv1d_update_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, rows, by_rows(y, C), R, C, K, dil, write_state,
+        by_lanes(write_state_mask));
+}
+
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_update_vec8_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    StateRows rows, T* __restrict__ y, int R, int C, int K, bool write_state,
+    const u8* __restrict__ write_state_mask) {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
@@ -662,13 +709,11 @@ __global__ void conv1d_update_vec8(
     union Vec { uint4 raw; T e[VEC]; };
 
     const int r = blockIdx.y;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
     const int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
     if (r >= R || c0 >= C) return;
 
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int cs = rows.atoms;
     const int ci = c0 % cs;
@@ -676,7 +721,7 @@ __global__ void conv1d_update_vec8(
     const int span = K - 1;
 
     Vec xv;
-    xv.raw = *reinterpret_cast<const uint4*>(x + (long long)r_row * C + c0);
+    xv.raw = *reinterpret_cast<const uint4*>(x + (long long)r * C + c0);
     Vec bv;
     bv.raw = make_uint4(0u, 0u, 0u, 0u);
     if (bias != nullptr) {
@@ -720,9 +765,9 @@ __global__ void conv1d_update_vec8(
     for (int u = 0; u < VEC; ++u) {
         yv.e[u] = Elem<T>::from_f32(conv_out<SILU, RESIDUAL>(acc[u], Elem<T>::to_f32(xv.e[u])));
     }
-    *reinterpret_cast<uint4*>(y + (long long)r_row * C + c0) = yv.raw;
+    *reinterpret_cast<uint4*>(y + (long long)r * C + c0) = yv.raw;
 
-    if (!folds(write_state, write_state_mask, rl)) return;
+    if (!folds(write_state, write_state_mask, r)) return;
     #pragma unroll
     for (int k = 0; k < K_MAX - 1; ++k) {
         if (k < span) {
@@ -730,6 +775,22 @@ __global__ void conv1d_update_vec8(
         }
     }
     *reinterpret_cast<uint4*>(state + (long long)span * cs + ci) = xv.raw;
+}
+
+template <class T, bool SILU = true, bool RESIDUAL = false>
+__global__ void conv1d_update_vec8(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    StateRows rows,
+    T* __restrict__ y,
+    int R, int C, int K,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    FireWindow win) {
+    windowed<&conv1d_update_vec8_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, rows, by_rows(y, C), R, C, K, write_state,
+        by_lanes(write_state_mask));
 }
 
 // A decode step over a lane's carried rows then its own (`Carry`). Row t of
@@ -742,30 +803,19 @@ __global__ void conv1d_update_vec8(
 // (plane 0), and the channels `[k_off, k_off + k_len)` of its output in
 // plane 1 (what its recurrence reads its buffered rows by). A thread a
 // channel, any dilation.
-template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_carried(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    const T* __restrict__ bias,
-    StateRows rows,
-    T* __restrict__ y,
-    int R, int C, int K, int dil,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    Carry carry,
-    int k_off, int k_len,
-    const u32* __restrict__ win)
-{
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_carried_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    StateRows rows, T* __restrict__ y, int R, int C, int K, int dil, bool write_state,
+    const u8* __restrict__ write_state_mask, Carry carry, int k_off, int k_len) {
     const int r = blockIdx.y;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= R || c >= C) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const CarryLane lane = carry.lane(rl);
-    const T x_own = x[(long long)r_row * C + c];
+    const CarryLane lane = carry.lane(r);
+    const T x_own = x[(long long)r * C + c];
     if (T* dst = carry.own_row<T>(lane, 0, 0)) dst[c] = x_own;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int cs = rows.atoms;
     const int ci = c % cs;
@@ -785,17 +835,35 @@ __global__ void conv1d_carried(
         acc += wv * at(n - (K - 1 - k) * dil);
     }
     const T out = Elem<T>::from_f32(conv_out<SILU, RESIDUAL>(acc, at(n)));
-    y[(long long)r_row * C + c] = out;
+    y[(long long)r * C + c] = out;
     if (c >= k_off && c < k_off + k_len) {
         if (T* dst = carry.own_row<T>(lane, 0, 1)) dst[c - k_off] = out;
     }
-    const int commit = carry.commit(rl, n + 1);
-    if (!folds(write_state, write_state_mask, rl) || commit <= 0) return;
+    const int commit = carry.commit(r, n + 1);
+    if (!folds(write_state, write_state_mask, r) || commit <= 0) return;
     // Ascending, each cell reads one above it or a row: the old window is
     // read before it is overwritten.
     for (int s = 0; s < span; ++s) {
         state[s * cs + ci] = Elem<T>::from_f32(at(commit - span + s));
     }
+}
+
+template <class T, bool SILU = true, bool RESIDUAL = false>
+__global__ void conv1d_carried(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    StateRows rows,
+    T* __restrict__ y,
+    int R, int C, int K, int dil,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    int k_off, int k_len,
+    FireWindow win) {
+    windowed<&conv1d_carried_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, rows, by_rows(y, C), R, C, K, dil, write_state,
+        by_lanes(write_state_mask), carry, k_off, k_len);
 }
 
 // `conv1d_carried` eight channels a thread, `conv1d_update_vec8`'s sums: a
@@ -804,20 +872,11 @@ __global__ void conv1d_carried(
 // carried rows, so the stored window is the one a fold a row would store;
 // the step's cells and the stored ones are all read before any write, one
 // round of resolutions and loads, as `conv1d_update_vec8` reads its window.
-template <class T, bool SILU = true, bool RESIDUAL = false>
-__global__ void conv1d_carried_vec8(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    const T* __restrict__ bias,
-    StateRows rows,
-    T* __restrict__ y,
-    int R, int C, int K_,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    Carry carry,
-    int k_off, int k_len,
-    const u32* __restrict__ win)
-{
+template <class T, bool SILU, bool RESIDUAL>
+__device__ __forceinline__ void conv1d_carried_vec8_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ bias,
+    StateRows rows, T* __restrict__ y, int R, int C, int K_, bool write_state,
+    const u8* __restrict__ write_state_mask, Carry carry, int k_off, int k_len) {
     pdl_wait();
     pdl_launch();
     constexpr int VEC = 8;
@@ -826,22 +885,20 @@ __global__ void conv1d_carried_vec8(
     (void)K_;
 
     const int r = blockIdx.y;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    if (live.past(r)) return;
     const int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
     if (r >= R || c0 >= C) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const CarryLane lane = carry.lane(rl);
+    const CarryLane lane = carry.lane(r);
     Vec xo;
-    xo.raw = *reinterpret_cast<const uint4*>(x + (long long)r_row * C + c0);
-    const i32* rid = rows.row(rl);
-    const bool live = rid[0] >= 0;
+    xo.raw = *reinterpret_cast<const uint4*>(x + (long long)r * C + c0);
+    const i32* rid = rows.row(r);
+    const bool inside = rid[0] >= 0;
     const int cs = rows.atoms;
     const int ci = c0 % cs;
-    T* state = live ? rows.piece<T>(rid, c0 / cs) : nullptr;
+    T* state = inside ? rows.piece<T>(rid, c0 / cs) : nullptr;
     const int n = carry.carried(lane);
-    const int commit = carry.commit(rl, n + 1);
-    const bool fold = live && folds(write_state, write_state_mask, rl) && commit > 0;
+    const int commit = carry.commit(r, n + 1);
+    const bool fold = inside && folds(write_state, write_state_mask, r) && commit > 0;
     // Run position t's input: a committed cell, a carried row or the own row.
     auto cell = [&](int t) {
         Vec v;
@@ -859,7 +916,7 @@ __global__ void conv1d_carried_vec8(
     // so their resolutions and loads are in flight together.
     Vec h[K];
     Vec out[K];
-    if (live) {
+    if (inside) {
         #pragma unroll
         for (int k = 0; k < K - 1; ++k) h[k] = cell(n - (K - 1) + k);
         h[K - 1] = xo;
@@ -871,7 +928,7 @@ __global__ void conv1d_carried_vec8(
     if (T* dst = carry.own_row<T>(lane, 0, 0)) {
         *reinterpret_cast<uint4*>(dst + c0) = xo.raw;
     }
-    if (!live) return;
+    if (!inside) return;
     float wf[K][VEC];
     {
         const uint4* w = reinterpret_cast<const uint4*>(weight + (long long)c0 * K);
@@ -902,7 +959,7 @@ __global__ void conv1d_carried_vec8(
         for (int k = 0; k < K; ++k) acc += wf[k][u] * Elem<T>::to_f32(h[k].e[u]);
         yo.e[u] = Elem<T>::from_f32(conv_out<SILU, RESIDUAL>(acc, Elem<T>::to_f32(h[K - 1].e[u])));
     }
-    *reinterpret_cast<uint4*>(y + (long long)r_row * C + c0) = yo.raw;
+    *reinterpret_cast<uint4*>(y + (long long)r * C + c0) = yo.raw;
     if (c0 >= k_off && c0 < k_off + k_len) {
         if (T* dst = carry.own_row<T>(lane, 0, 1)) {
             *reinterpret_cast<uint4*>(dst + (c0 - k_off)) = yo.raw;
@@ -913,6 +970,24 @@ __global__ void conv1d_carried_vec8(
     for (int k = 0; k < K; ++k) {
         *reinterpret_cast<uint4*>(state + (long long)k * cs + ci) = out[k].raw;
     }
+}
+
+template <class T, bool SILU = true, bool RESIDUAL = false>
+__global__ void conv1d_carried_vec8(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    StateRows rows,
+    T* __restrict__ y,
+    int R, int C, int K_,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    int k_off, int k_len,
+    FireWindow win) {
+    windowed<&conv1d_carried_vec8_rows<T, SILU, RESIDUAL>>(
+        win, by_rows(x, C), weight, bias, rows, by_rows(y, C), R, C, K_, write_state,
+        by_lanes(write_state_mask), carry, k_off, k_len);
 }
 
 // A beam group's fold of its conv window: the window
@@ -964,30 +1039,19 @@ __global__ void conv1d_fold(StateRows rows, int C, int span, Carry carry,
 // weight's taps of one of `groups` equal runs of channels; the sum lands with
 // the row's input added back. `conv1d_chunked_row_tile`'s walk; its state
 // commits as that kernel's does (`conv1d_state_commit`).
-template <class T, bool RESIDUAL = true>
-__global__ void short_conv_own_row_tile(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    const T* __restrict__ own,
-    int groups,
-    T* __restrict__ y,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    int C, int K,
-    const int* commit_len,
-    const int* begin_at,
-    const u32* __restrict__ win,
-    int lanes_stated)
-{
+template <class T, bool RESIDUAL>
+__device__ __forceinline__ void short_conv_own_row_tile_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ own,
+    int groups, T* __restrict__ y, StateRows rows, const u32* __restrict__ qo_indptr, int C, int K,
+    const int* commit_len, const int* begin_at, int lanes_stated) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
     if (lanes <= 0) return;
     const int total = static_cast<int>(qo_indptr[lanes]);
     const int tile0 = static_cast<int>(blockIdx.y) * CONV_TT;
     if (tile0 >= total) return;
     const int tile_end = min(tile0 + CONV_TT, total);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int g = c / (C / groups);
     int r = 0;
     {
@@ -1002,22 +1066,21 @@ __global__ void short_conv_own_row_tile(
         int t0 = static_cast<int>(qo_indptr[r]);
         int Nr = static_cast<int>(qo_indptr[r + 1]) - t0;
         if (t0 >= tile_end) break;
-        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
         if (begin_at != nullptr) {
-            int b = begin_at[rl];
+            int b = begin_at[r];
             if (b > Nr) b = Nr;
             if (b > 0) { t0 += b; Nr -= b; }
         }
         if (commit_len != nullptr) {
-            const int cl = commit_len[rl];
+            const int cl = commit_len[r];
             if (cl < Nr) Nr = cl;
         }
         if (Nr <= 0) continue;
-        const i32* rid = rows.row(rl);
+        const i32* rid = rows.row(r);
         if (rid[0] < 0) continue;
-        const T* x_r = x + static_cast<long long>(t0 + row0) * C;
-        T* y_r = y + static_cast<long long>(t0 + row0) * C;
-        const T* own_r = own + static_cast<long long>(t0 + row0) * groups * K;
+        const T* x_r = x + static_cast<long long>(t0) * C;
+        T* y_r = y + static_cast<long long>(t0) * C;
+        const T* own_r = own + static_cast<long long>(t0) * groups * K;
         const int cs = rows.atoms;
         const int ci = c % cs;
         T* state = rows.piece<T>(rid, c / cs);
@@ -1041,7 +1104,59 @@ __global__ void short_conv_own_row_tile(
     }
 }
 
+template <class T, bool RESIDUAL = true>
+__global__ void short_conv_own_row_tile(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ own,
+    int groups,
+    T* __restrict__ y,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    int C, int K,
+    const int* commit_len,
+    const int* begin_at,
+    FireWindow win,
+    int lanes_stated) {
+    windowed<&short_conv_own_row_tile_rows<T, RESIDUAL>>(
+        win, by_rows(x, C), weight, by_rows(own, groups * K), groups, by_rows(y, C), rows,
+        qo_indptr, C, K, by_lanes(commit_len), by_lanes(begin_at), lanes_stated);
+}
+
 // `conv1d_update` (a row a lane) with each row's own taps, as above.
+template <class T, bool RESIDUAL>
+__device__ __forceinline__ void short_conv_own_update_rows(
+    Live live, const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ own,
+    int groups, StateRows rows, T* __restrict__ y, int R, int C, int K, bool write_state,
+    const u8* __restrict__ write_state_mask) {
+    const int r = blockIdx.y;
+    if (live.past(r)) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= R || c >= C) return;
+    const i32* rid = rows.row(r);
+    if (rid[0] < 0) return;
+    const int cs = rows.atoms;
+    const int ci = c % cs;
+    T* state = rows.piece<T>(rid, c / cs);
+    const T* x_r = x + (long long)r * C;
+    T* y_r = y + (long long)r * C;
+    const T* taps = own + ((long long)r * groups + c / (C / groups)) * K;
+    const float new_x = Elem<T>::to_f32(x_r[c]);
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k >= K) break;
+        const float xv = (k < K - 1) ? Elem<T>::to_f32(state[(k + 1) * cs + ci]) : new_x;
+        acc += (Elem<T>::to_f32(weight[c * K + k]) + Elem<T>::to_f32(taps[k])) * xv;
+    }
+    y_r[c] = Elem<T>::from_f32(RESIDUAL ? acc + new_x : acc);
+    if (!folds(write_state, write_state_mask, r)) return;
+    for (int k = 0; k < K - 1; ++k) {
+        state[k * cs + ci] = state[(k + 1) * cs + ci];
+    }
+    state[(K - 1) * cs + ci] = Elem<T>::from_f32(new_x);
+}
+
 template <class T, bool RESIDUAL = true>
 __global__ void short_conv_own_update(
     const T* __restrict__ x,
@@ -1053,36 +1168,10 @@ __global__ void short_conv_own_update(
     int R, int C, int K,
     bool write_state,
     const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
-    const int r = blockIdx.y;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= R || c >= C) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const i32* rid = rows.row(rl);
-    if (rid[0] < 0) return;
-    const int cs = rows.atoms;
-    const int ci = c % cs;
-    T* state = rows.piece<T>(rid, c / cs);
-    const T* x_r = x + (long long)r_row * C;
-    T* y_r = y + (long long)r_row * C;
-    const T* taps = own + ((long long)r_row * groups + c / (C / groups)) * K;
-    const float new_x = Elem<T>::to_f32(x_r[c]);
-    float acc = 0.f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        if (k >= K) break;
-        const float xv = (k < K - 1) ? Elem<T>::to_f32(state[(k + 1) * cs + ci]) : new_x;
-        acc += (Elem<T>::to_f32(weight[c * K + k]) + Elem<T>::to_f32(taps[k])) * xv;
-    }
-    y_r[c] = Elem<T>::from_f32(RESIDUAL ? acc + new_x : acc);
-    if (!folds(write_state, write_state_mask, rl)) return;
-    for (int k = 0; k < K - 1; ++k) {
-        state[k * cs + ci] = state[(k + 1) * cs + ci];
-    }
-    state[(K - 1) * cs + ci] = Elem<T>::from_f32(new_x);
+    FireWindow win) {
+    windowed<&short_conv_own_update_rows<T, RESIDUAL>>(
+        win, by_rows(x, C), weight, by_rows(own, groups * K), groups, rows, by_rows(y, C), R, C, K,
+        write_state, by_lanes(write_state_mask));
 }
 
 }

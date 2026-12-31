@@ -4,7 +4,6 @@
 //! checked against the file's digests at load: one changed byte refuses the
 //! load by the weight's name, a dense weight mapped and a table seated.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use checkpoint::file::emit::{self, Object};
@@ -40,7 +39,7 @@ fn write(path: &Path) {
     emit::write(
         path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &[leaf("embed", &raw), leaf("proj", &other)],
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -75,7 +74,6 @@ fn a_damaged_weight_read_where_it_lies_is_refused() {
                     max_lanes: 1,
                     max_tokens: 16,
                     buckets: vec![16],
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),

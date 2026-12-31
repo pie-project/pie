@@ -51,19 +51,23 @@ export interface StartOptions extends LoadOptions {
   /**
    * The boot config: an object, or TOML text. `arch` and `args` name the
    * architecture serving the artifact (`qwen35.poem`, `{ size: "d0p8b" }`), as
-   * `[model] arch` and `args` do for `pie serve`; an object in the Node
+   * `[model] arch` and `args` do for `pie-server`; an object in the Node
    * host's shape (`model: { arch, args }`) is read the same, its `server`
    * table dropped. `routes` mounts the drivers
    * at path prefixes (`{ "/": { driver: "chatml.wasm", args: { format:
    * "qwen35" } } }`), as `[routes]` does (drivers/README.md gives each
    * model's); with none, the API routes answer 404. The drivers lie beside
    * the bundle (`drivers/<name>.wasm`), and only those mounted are fetched;
-   * a name of none of them is refused with their list.
+   * a name of none of them is refused with their list. `measure: true` times
+   * the device first, minutes of it on a first visit, and picks its kernels
+   * and fire sizes by that; what it measures is kept in the origin's private
+   * file system, and later visits read it whether they ask or not. Unstated,
+   * a tab measures nothing.
    */
   config?: Record<string, unknown> | string;
   /**
    * Poem files over the ones this package ships, as `[runtime] models_dir`
-   * does for `pie serve`: a path under that directory (`qwen3.poem`,
+   * does for `pie-server`: a path under that directory (`qwen3.poem`,
    * `mimo2.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
    * from. The boot is refused if one does not load.
    */

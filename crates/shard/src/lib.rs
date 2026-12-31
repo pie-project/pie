@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+mod losses;
 mod packing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
@@ -691,6 +692,12 @@ impl Shard {
         self.facts.as_ref().is_some_and(|f| f.supports_vm_memory)
     }
 
+    /// [`ShardFacts::vm_packs_records`].
+    #[must_use]
+    pub fn vm_packs_records(&self) -> bool {
+        self.facts.as_ref().is_some_and(|f| f.vm_packs_records)
+    }
+
     #[must_use]
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         match &*self.transport.lock().unwrap() {
@@ -759,6 +766,7 @@ impl Shard {
             frame_id,
             wave_slot: WaveSlot(0),
             steps,
+            cleared: frame.cleared,
             barrier,
         })?;
         Ok(FrameTicket {
@@ -1062,13 +1070,14 @@ impl Shard {
         pool_addr: &str,
         logical_keys: &[[u8; 32]],
         pages: &[u32],
+        record: Option<u32>,
     ) -> Result<(u64, Vec<state::ShardLayout>)> {
         if !self.supports_peers() {
             return Err(Error::unsupported(self.kind_static, "export_kv_to_pool"));
         }
         apply_expect!(
             self,
-            ShardMutation::ExportKvToPool { pool_addr: pool_addr.into(), logical_keys: logical_keys.to_vec(), pages: pages.to_vec() },
+            ShardMutation::ExportKvToPool { pool_addr: pool_addr.into(), logical_keys: logical_keys.to_vec(), pages: pages.to_vec(), record },
             ApplyResult::KvExported { bytes_transferred, layout } => (bytes_transferred, vec![*layout])
         )
     }
@@ -1079,13 +1088,14 @@ impl Shard {
         src_layouts: &[state::ShardLayout],
         logical_keys: &[[u8; 32]],
         local_pages: &[u32],
+        record: Option<u32>,
     ) -> Result<u64> {
         if !self.supports_peers() {
             return Err(Error::unsupported(self.kind_static, "import_kv_from_pool"));
         }
         apply_expect!(
             self,
-            ShardMutation::ImportKvFromPool { pool_addr: pool_addr.into(), src_layouts: src_layouts.to_vec(), logical_keys: logical_keys.to_vec(), local_pages: local_pages.to_vec() },
+            ShardMutation::ImportKvFromPool { pool_addr: pool_addr.into(), src_layouts: src_layouts.to_vec(), logical_keys: logical_keys.to_vec(), local_pages: local_pages.to_vec(), record },
             ApplyResult::KvImported { bytes_transferred } => bytes_transferred
         )
     }
@@ -1280,7 +1290,7 @@ mod tests {
         }
     }
 
-    fn test_load_request() -> LoadRequest {
+    pub(crate) fn test_load_request() -> LoadRequest {
         LoadRequest {
             trace: poem_ir::Trace {
                 name: "test".into(),
@@ -1289,10 +1299,9 @@ mod tests {
                 caches: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
-                cover_hints: Vec::new(),
                 covers: Vec::new(),
                 values: Vec::new(),
                 nodes: Vec::new(),
@@ -1311,14 +1320,14 @@ mod tests {
         }
     }
 
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         sink: Option<EventSink>,
         pinned: Vec<u32>,
         max_tokens: u32,
         last_control: Option<StepControl>,
     }
     impl MockBackend {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 sink: None,
                 pinned: Vec::new(),
@@ -1360,6 +1369,7 @@ mod tests {
                 supports_peers: false,
                 supports_taps: false,
                 supports_vm_memory: false,
+                vm_packs_records: false,
                 vm_swap_pages: 0,
                 vm_host_chunks: 0,
                 vm_disk_chunks: 0,
@@ -1517,6 +1527,7 @@ mod tests {
                     inbound_cells: Vec::new(),
                 }],
                 barrier: false,
+                cleared: engine::fire::TOP_RUNG,
             })
             .expect("fire overlay");
         assert_eq!(
@@ -1535,6 +1546,7 @@ mod tests {
                     inbound_cells: Vec::new(),
                 }],
                 barrier: false,
+                cleared: engine::fire::TOP_RUNG,
             })
             .expect_err("lane refusal");
         assert!(matches!(err, Error::Lanes(ref l) if l.len() == 1 && l[0].lane == 0));

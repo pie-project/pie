@@ -781,7 +781,10 @@ fn kernel(s: &Shape, vmem_cap: i64, old: &OldPages) -> Built<Compiled> {
                     let copies = vec![bias; gf as usize];
                     b.concat(&copies, 1)?
                 };
-                let st = b.addf(st, bias)?;
+                // (a key a row does not admit scores -inf whatever it holds)
+                let dropped = b.splat_f(&[bk, n], Elem::F32, f64::NEG_INFINITY)?;
+                let admits = b.cmpf(true, bias, dropped)?;
+                let st = b.select(admits, st, dropped)?;
                 let at = b.index(t2);
                 let m0 = b.vload(m_s, &[at, i0, i0], &[1, 1, n])?;
                 let m0 = b.shape_cast(m0, &[1, n])?;
@@ -810,8 +813,26 @@ fn kernel(s: &Shape, vmem_cap: i64, old: &OldPages) -> Built<Compiled> {
                 let ab = b.broadcast(al, &[dv, n])?;
                 let a = b.mulf(a0, ab)?;
                 let pb = b.convert_f(p, Elem::Bf16)?;
+                // A key whose value is not finite is summed as zeros, and a
+                // row that admits one answers no finite number: such a key's
+                // values times zero sum to none, any other's to zero.
+                let vf = b.convert_f(vv, Elem::F32)?;
+                let zv = b.splat_f(&[bk, dv], Elem::F32, 0.0)?;
+                let vf = b.mulf(vf, zv)?;
+                let sound = b.sum_lanes(vf)?;
+                let across = b.broadcast(sound, &[bk, dv])?;
+                let whole = b.cmpf(false, across, zv)?;
+                let none = b.splat_f(&[bk, dv], Elem::Bf16, 0.0)?;
+                let vv = b.select(whole, vv, none)?;
                 let zo = b.splat_f(&[dv, n], Elem::F32, 0.0)?;
                 let pv = b.matmul_tl(vv, pb, zo)?;
+                let zk = b.splat_f(&[bk, n], Elem::F32, 0.0)?;
+                let sound = b.broadcast(sound, &[bk, n])?;
+                let read = b.select(admits, sound, zk)?;
+                let read = b.reduce_cols(read, false)?;
+                let read = b.broadcast(read, &[dv, n])?;
+                let whole = b.cmpf(false, read, zo)?;
+                let pv = b.select(whole, pv, read)?;
                 let a = b.addf(a, pv)?;
                 let a3 = b.shape_cast(a, &[1, dv, n])?;
                 b.vstore(a3, acc_s, &[at, i0, i0])?;

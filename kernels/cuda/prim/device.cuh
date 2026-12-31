@@ -194,6 +194,11 @@ __device__ __forceinline__ bf16 ldg<bf16>(const bf16* p) {
 }
 
 template <>
+__device__ __forceinline__ f16 ldg<f16>(const f16* p) {
+    return f16{__ldg(reinterpret_cast<const unsigned short*>(p))};
+}
+
+template <>
 __device__ __forceinline__ bf16x2 ldg<bf16x2>(const bf16x2* p) {
     const unsigned int raw = __ldg(reinterpret_cast<const unsigned int*>(p));
     bf16x2 out;

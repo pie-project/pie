@@ -1,0 +1,153 @@
+# Apertus as a program: `model(size)` is Apertus of a size (`SIZES`),
+# `apertus(c)` the model of dimensions `c`. A pre-norm decoder of full
+# grouped-query attention, its q and k RMS-normed per head and rotated in
+# full, and an MLP of two products with no gate, between them xIELU: an
+# activation that learns two numbers a layer. Read from Transformers'
+# safetensors by `importers/apertus.poem`; a miniature (`layers`) reads the
+# first layers of the whole model's checkpoint.
+
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "attention", "rmsnorm")
+load("./lib/sizes.poem", "sized", "published")
+
+# Apertus' tokenizer: byte-level BPE, a word the vocabulary holds whole its
+# token, its first 1000 ids the added tokens. A chat is written in 61 to 72:
+# they open and close its system, developer, user and assistant turns, what it
+# deliberates and its calls. v1.1 gives them no names.
+CHAT = ["{}_{}".format(turn, end) for turn in ["system", "developer", "user", "assistant"] for end in ["start", "end"]] + ["{}_{}".format(part, end) for part in ["inner", "tools"] for end in ["prefix", "suffix"]]
+
+tokenizer_of = lambda named: tokenizer.byte_bpe(
+    vocab = 131072,
+    split = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    prefer_whole_token = True,
+    specials = dict(
+        {
+            "<unk>": 0,
+            "<s>": 1,
+            "</s>": 2,
+            "<pad>": 3 if named else 10,
+        },
+        **{"<|{}|>".format(name) if named else "<SPECIAL_{}>".format(61 + i): 61 + i for i, name in enumerate(CHAT)}
+    ),
+    # What the release opens every encoding with, and ends a text on.
+    roles = {"bos": "<s>", "eos": "</s>"},
+)
+TOKENIZER = tokenizer_of(False)
+TOKENIZER_2509 = tokenizer_of(True)
+
+def softplus(x):
+    """`log(1 + exp(x))`, finite however large `x` is."""
+    return x.max(0.0) + ((-x.abs()).exp() + 1.0).log()
+
+# What every release's xIELU adds of its input, on both sides of zero.
+BETA = 0.5
+
+def xielu(x, alpha_p, alpha_n):
+    """xIELU (arXiv 2411.13010), in F32: `a x^2 + x / 2` above zero and
+    `b (exp(x) - 1 - x) + x / 2` below it, `a = softplus(alpha_p)` and
+    `b = 1 / 2 + softplus(alpha_n)`."""
+    xf = x.cast(dtype.f32)
+    a = softplus(alpha_p.cast(dtype.f32))
+    b = softplus(alpha_n.cast(dtype.f32)) + BETA
+    above = a * xf * xf
+    below = b * (xf.min(0.0).exp() - 1.0 - xf)
+    return (xf.gt(0.0).select(above, below) + xf * BETA).cast(x.dtype)
+
+def mlp(c):
+    """Two products and the xIELU between them, its two numbers the layer's
+    own."""
+    s = struct(
+        up = linear(c.hidden, c.inter, c.dtype),
+        alpha_p = weight([1], dtype.f32),
+        alpha_n = weight([1], dtype.f32),
+        down = linear(c.inter, c.hidden, c.dtype),
+    )
+
+    def forward(s, x):
+        return s.down(xielu(s.up(x), s.alpha_p, s.alpha_n))
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
+            c.theta,
+            eps = c.eps,
+            qk_norm = "head",
+            dtype = c.dtype,
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = mlp(c),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        y = residual_add(s.attn(s.attn_norm(y), inputs, positions, scaling = scaling), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def apertus(c):
+    """The Apertus model of dimensions `c`."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        layers = [decoder_layer(c) for _ in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        tokenizer = TOKENIZER if c.rope_factor == None else TOKENIZER_2509,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling({
+            "rope_type": "llama3",
+            "factor": c.rope_factor,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192,
+        } if c.rope_factor != None else None)
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        x = s.final_norm(y.read())
+        output("logits", ops.linear.lm_head(x, s.head or s.embed))
+
+    return program(s, forward, meta = published(c))
+
+# The sizes of v1.1 (`swiss-ai/Apertus-v1.1-0.5B`) and of the first releases
+# (`8b`, `70b`: `swiss-ai/Apertus-8B-2509`), whose rope Llama 3.1's scaling
+# stretches.
+def size_of(layers, hidden, q_heads, kv_heads, inter, tied = False, rope_factor = None, theta = 500000.0):
+    return struct(layers = layers, vocab = 131072, hidden = hidden, q_heads = q_heads, kv_heads = kv_heads, head_dim = hidden // q_heads, inter = inter, tied = tied, theta = theta, rope_factor = rope_factor, eps = 1e-5)
+
+SIZES = {
+    # 0.5B: its embedding tied as the head.
+    "0p5b": size_of(20, 1024, 16, 4, 6144, tied = True),
+    "1p5b": size_of(16, 2048, 32, 8, 12288),
+    "4b": size_of(24, 3072, 24, 8, 16384),
+    "8b": size_of(32, 4096, 32, 8, 21504, rope_factor = 8.0, theta = 12000000.0),
+    "70b": size_of(80, 8192, 64, 8, 43008, rope_factor = 8.0, theta = 12000000.0),
+}
+
+# The chat format of a size's Instruct release, a size of its own
+# (`0p5b_instruct`: `swiss-ai/Apertus-v1.1-0.5B-Instruct`).
+FORMATS = {"0p5b": "apertus_v1p1", "1p5b": "apertus_v1p1", "4b": "apertus_v1p1", "8b": "apertus", "70b": "apertus"}
+SIZES.update({size + "_instruct": SIZES[size] for size in FORMATS})
+
+def config(size = "0p5b", layers = None, dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    format = FORMATS.get(size[:-len("_instruct")]) if size.endswith("_instruct") else None
+    context = 65536 if size.startswith("8b") or size.startswith("70b") else 4096
+    return sized("Apertus", SIZES, size, layers = layers, dtype = dtype, overrides = overrides, format = format, context = context)
+
+def model(size = "0p5b", layers = None, dtype = None, **overrides):
+    """Apertus of the size `size` names (`SIZES`), `layers` deep where given
+    (a miniature reading its checkpoint's first layers)."""
+    return apertus(config(size = size, layers = layers, dtype = dtype, **overrides))

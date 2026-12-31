@@ -12,8 +12,10 @@ use crate::gpu::{Gpu, widen};
 const GUARD: f32 = -7.0;
 
 /// `v` as the rows from value `ahead` of a longer plane of `dtype`, guards
-/// on both sides: the whole plane's handle, the window as a kernel binds it
-/// with the half it starts at, and `v` as the device holds it.
+/// on both sides: the whole plane's handle, the window as a fire binds it
+/// (the plane whole, and the value of it the window starts at: a view of the
+/// window alone starts where a device need not bind), and `v` as the device
+/// holds it.
 fn windowed(
     gpu: &mut Gpu,
     v: &[f32],
@@ -24,18 +26,14 @@ fn windowed(
     let guards = vec![GUARD; ahead];
     let plane = [&guards[..], v, &[GUARD; 4]].concat();
     let rows = (v.len() / width) as u32;
-    let (whole, held, bound, skip) = if dtype == Dtype::F32 {
-        let whole = gpu.up_f32(&plane);
-        (whole, plane, gpu.window(whole, 2 * ahead, 2 * v.len()), 0)
+    let (whole, held) = if dtype == Dtype::F32 {
+        (gpu.up_f32(&plane), plane)
     } else {
-        let (whole, held) = gpu.up(&plane);
-        let skip = ahead % 2;
-        let bound = gpu.window(whole, ahead - skip, v.len() + skip);
-        (whole, held, bound, skip)
+        gpu.up(&plane)
     };
     let held = held[ahead..ahead + v.len()].to_vec();
-    let bound = Tensor::new(bound, rows, width as u32, dtype);
-    (whole, (bound, skip as u32), held)
+    let bound = Tensor::new(whole, rows, width as u32, dtype);
+    (whole, (bound, ahead as u32), held)
 }
 
 /// `n` values of a plane of `dtype`.

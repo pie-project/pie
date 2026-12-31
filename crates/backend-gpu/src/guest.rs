@@ -355,11 +355,131 @@ impl Forms {
     }
 }
 
+/// `work` of every index below `items`, over the host's threads, each
+/// taking the next index left: the costly ones (a sort's, a select's) do
+/// not queue behind one another on one thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spread<T: Send>(items: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, items.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if at >= items {
+                            return mine;
+                        }
+                        mine.push((at, work(at)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a build thread panicked"))
+            .collect()
+    });
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
+/// `work` of every index below `items`, one after another: the tab has no
+/// threads.
+#[cfg(target_arch = "wasm32")]
+pub fn spread<T: Send>(items: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    (0..items).map(work).collect()
+}
+
+/// How often a build of the guest steps' pipelines says how far it is.
+const SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The guest steps' pipelines, `calls` of them, each `build`'s of its index
+/// ([`spread`]). A driver that holds none of them yet takes minutes over them,
+/// so the load says what it does, and how many are done while it lasts (in the
+/// tab, which has no thread to count on, only the first).
+pub fn pipelines<T: Send>(calls: usize, build: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    tracing::info!(
+        "compiling {calls} guest pipelines: a first start on a device can take minutes, \
+         later ones take seconds"
+    );
+    told(calls, SAID_EVERY, build, |done| {
+        tracing::info!("compiling guest pipelines: {done} of {calls} done");
+    })
+}
+
+/// [`spread`], telling `say` how many are done every `every` until all are.
+#[cfg(not(target_arch = "wasm32"))]
+fn told<T: Send>(
+    items: usize,
+    every: std::time::Duration,
+    work: impl Fn(usize) -> T + Sync,
+    say: impl Fn(usize) + Send,
+) -> Vec<T> {
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    // (dropped with the work, by a panic of it too: the count ends with it)
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let done = &done;
+        scope.spawn(move || {
+            while ended.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                say(done.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        });
+        let _ends = ends;
+        spread(items, |at| {
+            let built = work(at);
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            built
+        })
+    })
+}
+
+/// [`spread`], telling nothing: the tab has no thread to count on.
+#[cfg(target_arch = "wasm32")]
+fn told<T: Send>(
+    items: usize,
+    _every: std::time::Duration,
+    work: impl Fn(usize) -> T + Sync,
+    _say: impl Fn(usize) + Send,
+) -> Vec<T> {
+    spread(items, work)
+}
+
 #[cfg(test)]
 mod tests {
     use eta_exec::Extents;
 
     use super::*;
+
+    /// A build that lasts says how many are done, one stuck on its first as
+    /// well; one that is quick says nothing; each keeps its order.
+    #[test]
+    fn a_build_that_lasts_says_how_many_are_done() {
+        let ms = std::time::Duration::from_millis;
+        let said = std::sync::Mutex::new(Vec::new());
+        let say = |done| said.lock().expect("the counts").push(done);
+        let built = told(
+            3,
+            ms(20),
+            |at| {
+                while said.lock().expect("the counts").len() < 2 {
+                    std::thread::sleep(ms(1));
+                }
+                at
+            },
+            say,
+        );
+        assert_eq!(built, [0, 1, 2]);
+        let counts = std::mem::take(&mut *said.lock().expect("the counts"));
+        assert_eq!(counts[..2], [0, 0], "{counts:?}");
+        assert_eq!(told(3, ms(60_000), |at| at, say), [0, 1, 2]);
+        assert!(said.lock().expect("the counts").is_empty());
+    }
 
     /// A stage of two values and one op, `args` its operands, its result at
     /// `result`.

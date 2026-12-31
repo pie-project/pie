@@ -4,13 +4,11 @@
 # `audio_decoder*`. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 #
-# The codec is read from the release's `codec.pth` written as safetensors
-# beside the shards, its tensors' names kept (fishaudio/drama-3@78e5ab79,
-# sha256 74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f); a
-# directory without it is read without the codec.
+# The codec is read from the release's `codec.pth` beside the shards
+# (fishaudio/drama-3@78e5ab79,
+# sha256 74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f).
 
-load("../models/fish_drama3.poem", "config")
-load("./lib/codec.poem", "dequantized", "kept", "land", "notes_leaf", "read_bank", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "dequantized", "kept", "land", "read_bank", "read_expr", "read_from", "read_tensor")
 load("./lib/rope.poem", "computes")
 load("./lib/snake_codec.poem", "cast_to", "factor", "read_dac_decoder", "read_upsampler", "scaled")
 load("./lib/vocoder.poem", "weight_norm_legs", "weight_normed")
@@ -79,12 +77,12 @@ def read_release(b, s, c):
         count = f.gate.shape[0]
         for bk, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
             names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
-            # While probed, the bank's legs as stored; read, a bank kept at
-            # its codes, or one landed from each expert's dequantized legs.
-            if not b.reads_weights or kept(bk):
+            # A bank kept at its codes, or one landed from each expert's
+            # dequantized legs.
+            if kept(bk):
                 read_bank(b, bk, [[k] for k in names])
             else:
-                land(b, bk, concat(0, [dequantized(b, k).transmute([1] + bk.shape[1:], raw(dtype.bf16)) for k in names]))
+                read_from(b, [(bk, names)], lambda: land(b, bk, concat(0, [dequantized(b, k).transmute([1] + bk.shape[1:], raw(dtype.bf16)) for k in names])))
         read_tensor(b, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"))
         read_tensor(b, f.shared.up, n("mlp.shared_expert.up_proj.weight"))
         read_tensor(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"))
@@ -103,9 +101,9 @@ def read_release(b, s, c):
 def read_codec(b, m, k):
     """The decoder half of the release's `codec.pth`
     (`fish_speech/models/dac`, fishaudio/fish-speech@0f8a12e8)."""
-    if not b.reads_weights:
-        b.reads_part("codec", ["quantizer.post_module.norm.weight", "decoder.model.0.conv.bias"])
-    elif m == None:
+    # What a directory with the codec holds.
+    read_from(b, [(None, ["quantizer.post_module.norm.weight", "decoder.model.0.conv.bias"])], lambda: None, part = "codec")
+    if m == None:
         return
     f, d = m.frames, m.decoder
     stems = ["quantizer.semantic_quantizer.quantizers.0"]
@@ -113,10 +111,7 @@ def read_codec(b, m, k):
     for book, stem in zip(f.books, stems):
         read_tensor(b, book, stem + ".codebook.weight")
     outs = [stem + ".out_proj" for stem in stems]
-    if not b.reads_weights:
-        notes_leaf(b, f.project.w, [leg for o in outs for leg in weight_norm_legs(o) if leg != None])
-        notes_leaf(b, f.project.bias, [o + ".bias" for o in outs])
-    else:
+    def lay():
         F32 = raw(dtype.f32)
         want = encoding(f.project.w.dtype)
         # The books' projections one after another, then side by side.
@@ -131,6 +126,8 @@ def read_codec(b, m, k):
         b.push(tensor(name + ".books", concat(0, [row(o) for o in outs]), F32, shape = [len(outs), k.hidden], internal = True))
         b.push(tensor(name + ".sum", out(name + ".books").sum([0]), F32, shape = [1, k.hidden], internal = True))
         b.push(tensor(name, cast_to(out(name + ".sum").transmute([k.hidden], F32), F32, want), want, shape = [k.hidden]))
+
+    read_from(b, [(f.project.w, [leg for o in outs for leg in weight_norm_legs(o) if leg != None]), (f.project.bias, [o + ".bias" for o in outs])], lay)
 
     # The heads turn adjacent pairs of channels, which the program turns in
     # halves; q, k and v lie one after another.
@@ -154,18 +151,34 @@ def read_codec(b, m, k):
         read_upsampler(b, u, "quantizer.upsample.{}".format(i), k.hidden, r)
     read_dac_decoder(b, d, "decoder", k.hidden, k.width, k.rates)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what a voice is cloned from a clip with", ["encoder."])
+    b.read_files(["model.safetensors.index.json", "codec.pth"])
     states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    wide = compute(target) if target == dtype.u4g64 else target
+    return {
+        "embed": wide,
+        "head": wide,
+        "layers.*.mixer.in_a": wide,
+        "layers.*.mixer.in_b": wide,
+        "layers.*.mlp.**": wide,
+        "audio_dec.**": dtype.bf16,
+        "codec.**": dtype.bf16,
+    }
+
+# The file that answers for it.
+serves = "tts.wasm"

@@ -1,4 +1,5 @@
 #include "linear/codec.cuh"
+#include "window.cuh"
 #include "linear/wgmma.cuh"
 #include "linear/grouped_fp8.cuh"
 #include "linear/moe_w4.cuh"
@@ -21,11 +22,11 @@ namespace pie::linear {
 /// `fp8_w8a16_fold`. Grid `[n / 128, 1, splits]`, 128 threads,
 /// `kStages * 33792 + 1024` bytes of shared memory at 64 rows, `kStages *
 /// 50176 + 1024` at 128.
-template <int kGran, int kStages, int kN = 64>
-__global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
-    const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+template <int kGran, int kStages, int kN>
+__device__ __forceinline__ void fp8_w8a16_wgmma_rows(
+    Live live, const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
     const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k,
-    const u32* __restrict__ win, float* __restrict__ part, int splits) {
+    float* __restrict__ part, int splits) {
     static_assert(kGran == 32 || kGran == 128, "a block is 32 or 128 columns of K");
     static_assert(kN == 64 || kN == 128, "the batch's rows are an n64 or an n128 B");
     constexpr int kT = 2;
@@ -38,8 +39,7 @@ __global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
     constexpr int kRuns = kN * 16 / kThreads;
     constexpr int kSegs = kRows * 8 / kThreads;
 
-    int rows = m;
-    if (win != nullptr) rows = min(rows, static_cast<int>(win[0]));
+    int rows = static_cast<int>(live.rows(m));
     if (rows <= 0) return;
 
     extern __shared__ uint4 wgw8_smem[];
@@ -61,9 +61,9 @@ __global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
     for (int j = 0; j < kSegs; ++j) wr[j] = min(n0 + ((tid + kThreads * j) >> 3), n - 1);
     const int sr = min(n0 + tid, n - 1);
 
-    auto cp = [](void* dst, const void* from, int live) {
+    auto cp = [](void* dst, const void* from, int lands) {
         const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(at), "l"(from), "r"(live));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(at), "l"(from), "r"(lands));
     };
     auto stage = [&](int i) {
         if (i < chunks) {
@@ -72,9 +72,9 @@ __global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
 #pragma unroll
             for (int j = 0; j < kRuns; ++j) {
                 const int u = tid + kThreads * j, row = u >> 4, q = u & 15;
-                const bool live = row < rows;
-                const bf16* from = x + static_cast<long long>(live ? row : 0) * x_stride + ch * 128 + q * 8;
-                cp(st + (q >> 3) * kAtom + row * 128 + (((q & 7) ^ (row & 7)) << 4), from, live ? 16 : 0);
+                const bool lands = row < rows;
+                const bf16* from = x + static_cast<long long>(lands ? row : 0) * x_stride + ch * 128 + q * 8;
+                cp(st + (q >> 3) * kAtom + row * 128 + (((q & 7) ^ (row & 7)) << 4), from, lands ? 16 : 0);
             }
 #pragma unroll
             for (int j = 0; j < kSegs; ++j) {
@@ -169,6 +169,16 @@ __global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
                     y[static_cast<long long>(tok) * y_stride + col] = f32_to_bf16(acc[t][j][q]);
                 }
             }
+}
+
+template <int kGran, int kStages, int kN = 64>
+__global__ void __launch_bounds__(128) fp8_w8a16_wgmma(
+        const bf16* __restrict__ x, int x_stride, const u8* __restrict__ codes,
+        const u8* __restrict__ atoms, bf16* __restrict__ y, int y_stride, int m, int n, int k,
+        FireWindow win, float* __restrict__ part, int splits) {
+    windowed<&fp8_w8a16_wgmma_rows<kGran, kStages, kN>>(
+        win, by_rows(x, x_stride), x_stride, codes, atoms, by_rows(y, y_stride), y_stride, m, n, k,
+        part, splits);
 }
 
 }

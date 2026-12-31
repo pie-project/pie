@@ -118,7 +118,7 @@ fn block_digests_verify_one_window_at_a_time() {
     let t = src.tensor("t").unwrap();
     let blocks = t.blocks().unwrap();
     assert_eq!(blocks.size, 1000);
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.digests(t.nbytes()).end - blocks.at, 3 * 8);
     assert_eq!(ztensor::Blocks::count(1000, 2500), 3);
     let bytes = t.map().unwrap();
     for which in 0..3 {
@@ -140,6 +140,28 @@ fn block_digests_verify_one_window_at_a_time() {
         t.verify_block(2, &wrong).unwrap_err().rule(),
         Some(Rule::Digest)
     );
+    // The same bytes in blocks of another size are another blob; of the same
+    // size, the one written, whose digests they share.
+    let path = tmp("blocks-shared.zt");
+    let mut w = Writer::options()
+        .canonical(false)
+        .blocks(1000)
+        .create(&path)
+        .unwrap();
+    for (name, size) in [("a", 1000), ("b", 1000), ("c", 100)] {
+        w.object(name, |o| {
+            o.shape([2500u64]).term(Leaf::U8).blocks(size).bytes(&data)
+        })
+        .unwrap();
+    }
+    w.finish().unwrap();
+    let src = Source::open(&path).unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|name| src.tensor(name).unwrap());
+    assert_eq!(a.locate().unwrap().offset, b.locate().unwrap().offset);
+    assert_eq!(a.blocks(), b.blocks());
+    assert_ne!(a.locate().unwrap().offset, c.locate().unwrap().offset);
+    c.verify_block(24, &data[2400..]).unwrap();
+
     let src = Source::open(tmp("blocks-none.zt")).unwrap();
     assert!(src.tensor("plain").unwrap().blocks().is_none());
     assert!(matches!(

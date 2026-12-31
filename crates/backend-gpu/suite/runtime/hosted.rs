@@ -173,7 +173,7 @@ fn each_lane_hosts_what_it_reads_out_and_a_program_reads_its_rows_on_the_device(
                 shape: None,
             };
             let mut ticket = engine
-                .submit(&FrameSubmission::of(step))
+                .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
                 .expect("the frame fires");
             engine.settle_frame(&mut ticket).expect("the frame settles");
             let readouts = &ticket.steps[0].readouts;

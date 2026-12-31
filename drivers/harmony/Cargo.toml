@@ -1,6 +1,6 @@
 [package]
 name = "harmony"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The harmony driver: gpt-oss chat, its analysis, commentary and final channels and its function calls, over OpenAI, Anthropic and Gemini."
 

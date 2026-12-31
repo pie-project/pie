@@ -15,7 +15,7 @@
 // hash table (one i64 an entry), weighted by `sqrt(softplus)` of their logit,
 // a row a lane. `PIE_GROUP_ROUTES`: each row's routes are its group slots.
 
-#define MAX_TOPK 16u
+#define MAX_TOPK 32u
 #define MAX_EXPERTS 1024u
 #define MAX_GROUPS 64u
 static const float NEG = -3.0e38;
@@ -53,6 +53,10 @@ struct Params {
     uint experts_per_token;
     uint softmax_over_all;
     uint logits_pitch;
+    // The first element of the window's rows in each plane, bound whole.
+    uint logits0;
+    uint routes0;
+    uint weights0;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
@@ -69,7 +73,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint k = min(params.experts_per_token, MAX_TOPK);
     uint pitch = params.logits_pitch != 0u ? params.logits_pitch : n;
     for (uint e = lid; e < MAX_EXPERTS; e += uint(PIE_GROUP_X)) {
-        s_logits[e] = e < n ? logit_at(logits, row * pitch + e) : NEG;
+        s_logits[e] = e < n ? logit_at(logits, PIE_FIRE(logits0) + row * pitch + e) : NEG;
     }
     GroupMemoryBarrierWithGroupSync();
     if (lid != 0u) {
@@ -116,8 +120,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 #if defined(PIE_SCALED)
         w *= bf16_at(per_expert_scale, e);
 #endif
-        expert_ids[row * k + r] = int(e);
-        expert_weights[row * k + r] = w;
+        expert_ids[PIE_FIRE(routes0) + row * k + r] = int(e);
+        expert_weights[PIE_FIRE(weights0) + row * k + r] = w;
     }
 }
 
@@ -149,6 +153,10 @@ struct Params {
     uint groups;
     uint kept;
     uint sinks;
+    // The first element of the window's rows in each plane, bound whole.
+    uint logits0;
+    uint routes0;
+    uint weights0;
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
@@ -208,11 +216,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint picks = min(k, n);
     uint pitch = n + params.sinks;
     uint slots = k + params.sinks;
+    uint logit0 = PIE_FIRE(logits0) + row * pitch;
+    uint route0 = PIE_FIRE(routes0) + row * slots;
+    uint weight0 = PIE_FIRE(weights0) + row * slots;
     for (uint e = lid; e < MAX_EXPERTS; e += uint(PIE_GROUP_X)) {
         float s = NEG;
         float rank = NEG;
         if (e < n) {
-            s = score_of(logit_at(logits, row * pitch + e));
+            s = score_of(logit_at(logits, logit0 + e));
 #if defined(PIE_BIASED)
             rank = s + correction[e];
 #else
@@ -240,19 +251,19 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             }
         }
         s_rank[best_i] = NEG;
-        expert_ids[row * slots + r] = int(best_i);
-        expert_weights[row * slots + r] = s_score[best_i];
+        expert_ids[route0 + r] = int(best_i);
+        expert_weights[weight0 + r] = s_score[best_i];
         sum += s_score[best_i];
     }
     for (uint r = picks; r < k; r++) {
-        expert_ids[row * slots + r] = 0;
-        expert_weights[row * slots + r] = 0.0;
+        expert_ids[route0 + r] = 0;
+        expert_weights[weight0 + r] = 0.0;
     }
 #if defined(PIE_SINK)
     for (uint r = 0u; r < params.sinks; r++) {
-        float s = score_of(logit_at(logits, row * pitch + n + r));
-        expert_ids[row * slots + k + r] = int(n + r);
-        expert_weights[row * slots + k + r] = s;
+        float s = score_of(logit_at(logits, logit0 + n + r));
+        expert_ids[route0 + k + r] = int(n + r);
+        expert_weights[weight0 + k + r] = s;
         sum += s;
     }
     float scale = params.scaling * gain[0] / (sum + 1e-20);
@@ -260,7 +271,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     float scale = (params.renormalize != 0u && sum > 0.0) ? params.scaling / sum : params.scaling;
 #endif
     for (uint r = 0u; r < slots; r++) {
-        expert_weights[row * slots + r] *= scale;
+        expert_weights[weight0 + r] *= scale;
     }
 }
 
@@ -279,6 +290,11 @@ struct Params {
     uint renormalize;
     float scaling;
     uint rows;
+    // The first element of the window's rows in each plane, bound whole.
+    uint ids0;
+    uint logits0;
+    uint routes0;
+    uint weights0;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 
@@ -290,10 +306,11 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     uint k = min(params.experts_per_token, MAX_TOPK);
-    uint raw = token_ids[row];
+    uint raw = token_ids[PIE_FIRE(ids0) + row];
     uint tid = (params.vocab > 0u && raw < params.vocab) ? raw : 0u;
     uint picks = tid * params.experts_per_token;
-    uint base = row * params.experts_per_token;
+    uint route0 = PIE_FIRE(routes0) + row * params.experts_per_token;
+    uint weight0 = PIE_FIRE(weights0) + row * params.experts_per_token;
     float sum = 0.0;
     for (uint r = 0u; r < k; r++) {
         uint lo = tid2eid[2u * (picks + r)];
@@ -301,16 +318,16 @@ void main(uint3 gid : SV_DispatchThreadID) {
         float w = 0.0;
         // An i64 expert id: one past u32 or negative names no expert.
         if (hi == 0u && lo < params.n_experts) {
-            float x = bf16_at(logits, row * params.n_experts + lo);
+            float x = bf16_at(logits, PIE_FIRE(logits0) + row * params.n_experts + lo);
             w = sqrt(x <= 20.0 ? log(1.0 + exp(x)) : x);
         }
-        expert_ids[base + r] = int(lo);
-        expert_weights[base + r] = w;
+        expert_ids[route0 + r] = int(lo);
+        expert_weights[weight0 + r] = w;
         sum += w;
     }
     float scale = (params.renormalize != 0u && sum > 0.0) ? params.scaling / sum : params.scaling;
     for (uint r = 0u; r < k; r++) {
-        expert_weights[base + r] *= scale;
+        expert_weights[weight0 + r] *= scale;
     }
 }
 
@@ -320,6 +337,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 
 struct Params {
     uint groups;
+    // The first element of the window's rows, bound whole.
+    uint routes0;
 };
 PIE_PARAMS_FIRED(1, Params, params);
 
@@ -327,7 +346,7 @@ PIE_PARAMS_FIRED(1, Params, params);
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     if (gid.x < params.groups) {
-        routes[gid.y * params.groups + gid.x] = int(gid.x);
+        routes[PIE_FIRE(routes0) + gid.y * params.groups + gid.x] = int(gid.x);
     }
 }
 

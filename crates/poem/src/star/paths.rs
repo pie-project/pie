@@ -23,13 +23,49 @@ pub struct AliasOf {
     pub canonical: String,
 }
 
+/// Heads that are no `linear`: each one's path, its outputs and its inputs.
+type Heads = Vec<(String, [usize; 2])>;
+
 thread_local! {
     /// While set, each renaming: a weight's stated name and its path.
     pub(crate) static RENAMED: RefCell<Option<Vec<(String, String)>>> =
         const { RefCell::new(None) };
+    /// While set, the path of each `linear` and `expert_bank`.
+    pub(crate) static LINEARS: RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { RefCell::new(None) };
+    /// The path of each `linear` of the program named last, by its weight's
+    /// name.
+    static BY_WEIGHT: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// While set, each head that is no `linear` of its own but the embedding
+    /// read as one, by the path an adapter corrects it by.
+    pub(crate) static TIED: RefCell<Option<Heads>> = const { RefCell::new(None) };
     /// While set, each canonical alias discovered during `paths::named`.
     pub(crate) static ALIASES: RefCell<Option<Vec<AliasOf>>> =
         const { RefCell::new(None) };
+}
+
+/// The path an adapter corrects the head by that reads the weight `w`: its
+/// `linear`'s, or, where the embedding is read as the head, one of the head's
+/// own beside it (`embed.lm_head`), which leaves the embedding as it is.
+pub(crate) fn head_at(w: &crate::Weight) -> String {
+    if let Some(path) = BY_WEIGHT.with(|p| p.borrow().get(&w.name).cloned()) {
+        return path;
+    }
+    let path = format!("{}.lm_head", w.name);
+    LINEARS.with(|l| {
+        if let Some(linears) = l.borrow_mut().as_mut() {
+            linears.insert(path.clone());
+        }
+    });
+    TIED.with(|t| {
+        if let (Some(tied), &[out, input]) = (t.borrow_mut().as_mut(), &w.shape[..]) {
+            let head = (path.clone(), [out as usize, input as usize]);
+            if !tied.contains(&head) {
+                tied.push(head);
+            }
+        }
+    });
+    path
 }
 
 /// `f`, and every weight it named by path: the name it was stated under and
@@ -116,6 +152,7 @@ fn same_adapter(w: &crate::AdapterWeight, origin: u64) -> Same {
 /// embedding, or shared KV state) is one object: the first pre-order path
 /// owns the canonical name and subsequent visits record an [`AliasOf`].
 pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>> {
+    BY_WEIGHT.with(|p| p.borrow_mut().clear());
     let mut seen = HashMap::new();
     let mut states = HashMap::new();
     let mut err: Option<anyhow::Error> = None;
@@ -196,8 +233,22 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 None => stray = Some(path.to_string()),
                             }
                         }
+                        if matches!(
+                            leaf.kind,
+                            LeafKind::Linear { .. } | LeafKind::ExpertBank { .. }
+                        ) {
+                            LINEARS.with(|l| {
+                                if let Some(linears) = l.borrow_mut().as_mut() {
+                                    linears.insert(name.clone());
+                                }
+                            });
+                            crate::star::formats::note_linear(&name, &w);
+                        }
+                        if matches!(leaf.kind, LeafKind::Linear { .. }) {
+                            BY_WEIGHT.with(|p| p.borrow_mut().insert(w.name.clone(), name.clone()));
+                        }
                         let wv = heap.alloc(WeightValue::new(w));
-                        if let Some(b) = bias {
+                        let module = if let Some(b) = bias {
                             let bv = heap.alloc(WeightValue::new(b));
                             let st = heap.alloc(AllocStruct([("w", wv), ("bias", bv)]));
                             heap.alloc(Module {
@@ -217,7 +268,16 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 spec: Star::new_none(),
                                 primary: Star::new_none(),
                             })
-                        }
+                        };
+                        let Some(asked) = crate::star::method::asked_at(&name) else {
+                            return module;
+                        };
+                        let biased = leaf.bias.is_some();
+                        crate::star::module::adapted(heap, module, &leaf.kind, biased, &name, asked)
+                            .unwrap_or_else(|why| {
+                                err.get_or_insert(why);
+                                v
+                            })
                     }
                     Err(e) => {
                         if err.is_none() {

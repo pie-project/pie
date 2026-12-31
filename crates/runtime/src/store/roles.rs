@@ -209,7 +209,7 @@ pub enum RolesError {
     /// A bind found no device room for its items now, though the budget's
     /// state chunks hold them: it waits for room given back (a process
     /// completing, or parked), and binds again ([`bind_when_resident`]).
-    #[error("{0}; the budget holds it, so the bind waits for room")]
+    #[error("{0}, so the bind waits for room")]
     BindShort(Box<RolesError>),
     /// A parked process's items found no device room now, though the
     /// budget's state chunks hold them: the restore waits, queued, for room

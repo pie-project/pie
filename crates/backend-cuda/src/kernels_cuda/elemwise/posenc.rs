@@ -112,6 +112,7 @@ struct Geom {
     d: [i32; 3],
     flag: i32,
     lanes: i32,
+    first: i32,
 }
 
 fn triple(op: &'static str, v: [u32; 3]) -> Result<[i32; 3], Error> {
@@ -123,8 +124,10 @@ pub fn derive_grid(
     grid: Tensor,
     rule: GridRule,
     o_grid: &mut Tensor,
+    first: u32,
 ) -> Result<(), Error> {
     let lanes = lane_pair(OP, grid, *o_grid)?;
+    let first = stated(OP, first)?;
     let geom = match rule {
         GridRule::Conv {
             k,
@@ -140,6 +143,7 @@ pub fn derive_grid(
             d: triple(OP, pad_back)?,
             flag: i32::from(causal_t),
             lanes,
+            first,
         },
         GridRule::Upsample {
             factor,
@@ -152,6 +156,7 @@ pub fn derive_grid(
             d: [0; 3],
             flag: i32::from(keep_first_frame),
             lanes,
+            first,
         },
         GridRule::Shuffle { r, trim_t } => Geom {
             kind: 2,
@@ -161,6 +166,7 @@ pub fn derive_grid(
             d: [0; 3],
             flag: stated(OP, trim_t)?,
             lanes,
+            first,
         },
         GridRule::Unshuffle { r } => Geom {
             kind: 3,
@@ -170,6 +176,7 @@ pub fn derive_grid(
             d: [0; 3],
             flag: 0,
             lanes,
+            first,
         },
         GridRule::AvgDown { factor } => Geom {
             kind: 4,
@@ -179,6 +186,7 @@ pub fn derive_grid(
             d: [0; 3],
             flag: 0,
             lanes,
+            first,
         },
     };
     ctx.fire(

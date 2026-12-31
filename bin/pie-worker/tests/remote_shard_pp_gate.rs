@@ -167,7 +167,7 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
         }
         assert!(
             Instant::now() < deadline,
-            "pie serve --join follower did not exit within ABORT_GRACE"
+            "pie-worker --join follower did not exit within ABORT_GRACE"
         );
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -215,10 +215,14 @@ GATE = struct(
             "</tool_response>": 264,
         },
     ),
+    dtype = None,
 )
 
+def config():
+    return GATE
+
 def model():
-    return qwen3(GATE)
+    return qwen3(config())
 "#;
 
 /// The gate's entry, written under `tmp` beside a copy of the shipped
@@ -249,10 +253,7 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     std::fs::write(
         importers.join("qwen3_gate.poem"),
         "load(\"./qwen3.poem\", qwen3 = \"checkpoints\")\n\n\
-         # The gate's widths, as Qwen 3's arguments state them over its 0.6B.\n\
-         GATE = {\"size\": \"0p6b\", \"layers\": 2, \"vocab\": 512, \"hidden\": 256, \
-         \"q_heads\": 2, \"kv_heads\": 1, \"inter\": 256}\n\n\
-         def checkpoints(b, s, m):\n    return qwen3(b, s, struct(args = GATE))\n",
+         def checkpoints(b, s, c):\n    return qwen3(b, s, c)\n",
     )
     .unwrap();
     let entry = models.join("qwen3_gate.poem");
@@ -439,7 +440,7 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         &home,
         &base_args,
         "Cluster runtime ready",
-        "baseline CPU pie serve",
+        "baseline CPU pie-server",
         Duration::from_secs(90),
     );
     base_cluster
@@ -472,7 +473,7 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         None,
         None,
         None,
-        "remote CPU pie serve --join",
+        "remote CPU pie-worker --join",
     );
     let pp_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
         .concat()
@@ -494,7 +495,7 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         &home,
         &pp_args,
         "Cluster runtime ready",
-        "CPU pie serve --pp 2 --rendezvous",
+        "CPU pie-worker --pp 2 --rendezvous",
         Duration::from_secs(90),
     );
     pp_cluster

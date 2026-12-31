@@ -1,5 +1,6 @@
 #include "ssm/tile_sm80.cuh"
 #include "prim/state_rows.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
@@ -8,12 +9,12 @@ namespace pie::ssm {
 // span of `blockDim.x` runs of four (a few rows' fire is otherwise a few
 // blocks walking a long row), the staged window's rows only.
 __device__ __forceinline__ void gdn_narrow_rows_impl(
-    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int width,
-    const u32* __restrict__ win)
+    Live live,
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int width)
 {
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    if (live.past(r)) return;
+    const long long row = r;
     const float* s = src + row * width;
     __nv_bfloat16* d = dst + row * width;
     const int span = 4 * static_cast<int>(blockDim.x);
@@ -36,9 +37,9 @@ __device__ __forceinline__ void gdn_narrow_rows_impl(
 
 __global__ void gdn_narrow_rows(
     const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int width,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_narrow_rows_impl(src, dst, width, win);
+    windowed<&gdn_narrow_rows_impl>(win, by_rows(src, width), by_rows(dst, width), width);
 }
 
 // The chunk-parallel half of the chunked gated delta rule: one block per
@@ -50,6 +51,7 @@ __global__ void gdn_narrow_rows(
 // queries and keys (written once per key head) and the decay's running sum.
 template <int BK, int BV>
 __device__ __forceinline__ void gdn_chunk_prep_impl(
+    Live live,
     const bf16* __restrict__ qkv_post,
     const float* __restrict__ gates,
     StateRows rows,
@@ -65,8 +67,7 @@ __device__ __forceinline__ void gdn_chunk_prep_impl(
     int lanes, int K_h, int V_h, int conv_dim,
     float q_scale,
     const int* __restrict__ snap,
-    const int* __restrict__ snap_rows,
-    const u32* __restrict__ win)
+    const int* __restrict__ snap_rows)
 {
     static_assert(BK == 128 && BV == 128, "a lane carries four of a 128-wide row");
     constexpr int THREADS = 256;
@@ -81,18 +82,17 @@ __device__ __forceinline__ void gdn_chunk_prep_impl(
 
     const int h = blockIdx.x;
     const int s = blockIdx.y;
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (lanes <= 0) return;
-    const int r = gdn_slot_lane_snap(s, lanes, qo_indptr, begin_at, snap, win);
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const int r = gdn_slot_lane_snap(s, lanes, qo_indptr, begin_at, snap);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
-    const int j = s - gdn_chunk_base_snap(r, qo_indptr, begin_at, snap, win);
+    const int j = s - gdn_chunk_base_snap(r, qo_indptr, begin_at, snap);
     if (j < 0) return;
-    const GdnChunk ck = gdn_chunk(lane, snaps_of(snap, lane.rl), j, snap_rows);
+    const GdnChunk ck = gdn_chunk(lane, snaps_of(snap, r), j, snap_rows);
     if (ck.L <= 0) return;
     const int ta = ck.ta;
     const int L = ck.L;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int group = V_h / K_h;
     const int hk = h / group;
     const bool writer = h % group == 0;
@@ -109,7 +109,7 @@ __device__ __forceinline__ void gdn_chunk_prep_impl(
         const int i = e / (BK / 8);
         const int c = (e % (BK / 8)) * 8;
         const bool in = i < L;
-        const bf16* row = qkv_post + static_cast<long long>(ta + (in ? i : 0) + row0) * conv_dim;
+        const bf16* row = qkv_post + static_cast<long long>(ta + (in ? i : 0)) * conv_dim;
         gdn_cp16(ks + i * GDN_LD + c, row + K_dim + hk * BK + c, in);
         gdn_cp16(vs + i * GDN_LD + c, row + 2 * K_dim + h * BV + c, in);
         gdn_cp16(qs + i * GDN_LD + c, row + hk * BK + c, in);
@@ -117,7 +117,7 @@ __device__ __forceinline__ void gdn_chunk_prep_impl(
     gdn_cp_commit();
     if (tid < GDN_CH) {
         const bool in = tid < L;
-        const float* grow = gates + static_cast<long long>(ta + (in ? tid : 0) + row0) * 2 * V_h;
+        const float* grow = gates + static_cast<long long>(ta + (in ? tid : 0)) * 2 * V_h;
         G[tid] = in ? grow[h] : 0.f;
         B[tid] = in ? grow[V_h + h] : 0.f;
     }
@@ -168,7 +168,10 @@ __device__ __forceinline__ void gdn_chunk_prep_impl(
             const float up = __shfl_up_sync(0xffffffffu, run, off);
             if (l >= off) run += up;
         }
-        const float before = run - b;
+        // The sum of the pairs before, from the lane that has it: `run - b` is
+        // rounded by the second row's decay, which the first may not read.
+        const float upto = __shfl_up_sync(0xffffffffu, run, 1);
+        const float before = l > 0 ? upto : 0.f;
         G[2 * l] = before + a;
         G[2 * l + 1] = run;
         #pragma unroll
@@ -383,12 +386,12 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep(
     float q_scale,
     const int* __restrict__ snap,
     const int* __restrict__ snap_rows,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_chunk_prep_impl<BK, BV>(
-        qkv_post, gates, rows, qo_indptr, commit_len, begin_at,
-        gcum, qn_out, kn_out, w_out, u_out, p_out,
-        lanes, K_h, V_h, conv_dim, q_scale, snap, snap_rows, win);
+    windowed<&gdn_chunk_prep_impl<BK, BV>>(
+        win, by_rows(qkv_post, conv_dim), by_rows(gates, 2 * V_h), rows, qo_indptr,
+        by_lanes(commit_len), by_lanes(begin_at), gcum, qn_out, kn_out, w_out, u_out, p_out, lanes,
+        K_h, V_h, conv_dim, q_scale, by_lanes(snap), snap_rows);
 }
 
 // The sequential half: one block per (request, value head, `BV` values)
@@ -396,11 +399,12 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep(
 // landing `q_i S + P v_new` (`v_new = u - w S`) and folding
 // `S = D S + k^T v_new`, decaying by a scalar a row: `q_i` times
 // `exp(G_i)`, `D = exp(G_L)`, the fold's `v_new` rows times
-// `exp(G_L - G_j)`, its state bf16 `[keys][values]`. Rows split four ways
+// `exp(G_L - G_j)`, its state f32 `[keys][values]`. Rows split four ways
 // and value columns two over the eight warps; each next-chunk operand
 // streams in as soon as its buffer frees, so two blocks fit an SM.
 template <int BV>
 __device__ __forceinline__ void gdn_chunk_scan_impl(
+    Live live,
     const float* __restrict__ decay,
     const bf16* __restrict__ qn,
     const bf16* __restrict__ kn,
@@ -417,8 +421,7 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
     int lanes, int K_h, int V_h,
     const int* __restrict__ snap,
     const int* __restrict__ snap_rows,
-    const int* __restrict__ snap_slots,
-    const u32* __restrict__ win)
+    const int* __restrict__ snap_slots)
 {
     constexpr int BK = 128;
     constexpr int V = 128;
@@ -429,7 +432,6 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
     constexpr int LDV = BV + 8;
     // A chunk's decay: a row a step.
     constexpr int GD = GDN_CH;
-    using State = __nv_bfloat16;
     static_assert(CN % 16 == 0 && V % BV == 0, "a warp's value columns are whole sixteen-wide pairs");
     extern __shared__ __align__(16) unsigned char gdn_smem[];
     bf16* sq = reinterpret_cast<bf16*>(gdn_smem);
@@ -447,16 +449,15 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
     const int vt = static_cast<int>(blockIdx.x) % nvt;
     const int h = (static_cast<int>(blockIdx.x) / nvt) % V_h;
     const int r = static_cast<int>(blockIdx.x) / (nvt * V_h);
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (r >= lanes) return;
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int hk = h / (V_h / K_h);
     const int v0 = vt * BV;
-    const int base = gdn_chunk_base_snap(r, qo_indptr, begin_at, snap, win);
-    const Snaps sn = snaps_of(snap, lane.rl);
-    const bool lands = write_state && row_persists(write_state_mask, lane.rl);
+    const int base = gdn_chunk_base_snap(r, qo_indptr, begin_at, snap);
+    const Snaps sn = snaps_of(snap, r);
+    const bool lands = write_state && row_persists(write_state_mask, r);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int l = tid & 31;
@@ -469,7 +470,7 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
     const int kr0 = (warp & 3) * 32;
     auto h_row = [&](int q, int half) { return kr0 + (q / CT) * 16 + g + 8 * half; };
     auto h_col = [&](int q) { return c0 + (q % CT) * 8 + 2 * t; };
-    State* state = rows.atom<State>(rows.row(lane.rl), h, static_cast<long long>(BK) * V);
+    float* state = rows.atom<float>(rows.row(r), h, static_cast<long long>(BK) * V);
 
     float hacc[NT][4];
     #pragma unroll
@@ -478,8 +479,7 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
         for (int half = 0; half < 2; ++half) {
             const int kk = h_row(q, half);
             const int vv = v0 + h_col(q);
-            const float2 f = gdn_unpack(*reinterpret_cast<const unsigned*>(
-                state + static_cast<long long>(kk) * V + vv));
+            const float2 f = *reinterpret_cast<const float2*>(state + static_cast<long long>(kk) * V + vv);
             hacc[q][2 * half] = f.x;
             hacc[q][2 * half + 1] = f.y;
         }
@@ -642,7 +642,7 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
         for (int half = 0; half < 2; ++half) {
             const int i = m0 + g + 8 * half;
             if (i >= L) continue;
-            float* o = out + (static_cast<long long>(ta + i + row0) * V_h + h) * V + v0 + c0 + 2 * t;
+            float* o = out + (static_cast<long long>(ta + i) * V_h + h) * V + v0 + c0 + 2 * t;
             #pragma unroll
             for (int nt = 0; nt < CT; ++nt) {
                 *reinterpret_cast<float2*>(o + nt * 8) =
@@ -682,26 +682,20 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
                 }
             }
         }
-        // A snapshot lands the state as stored and the walk carries on from
-        // it rounded, as a pass cut there reloads it.
+        // A snapshot lands the state the walk carries.
         const int at_snap = sn.e0 < sn.e1 ? gdn_chunk(lane, sn, jc, snap_rows).snap : -1;
         #pragma unroll
         for (int q = 0; q < NT; ++q) {
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
-                const unsigned packed = pack_bf16x2(hacc[q][2 * half], hacc[q][2 * half + 1]);
-                *reinterpret_cast<unsigned*>(hs + h_row(q, half) * LDV + h_col(q)) = packed;
-                if (at_snap >= 0) {
-                    const float2 f = gdn_unpack(packed);
-                    hacc[q][2 * half] = f.x;
-                    hacc[q][2 * half + 1] = f.y;
-                    if (lands) {
-                        State* sat = rows.atom<State>(
-                            snap_slots + static_cast<long long>(at_snap) * rows.pieces, h,
-                            static_cast<long long>(BK) * V);
-                        *reinterpret_cast<unsigned*>(
-                            sat + static_cast<long long>(h_row(q, half)) * V + v0 + h_col(q)) = packed;
-                    }
+                const float x = hacc[q][2 * half], y = hacc[q][2 * half + 1];
+                *reinterpret_cast<unsigned*>(hs + h_row(q, half) * LDV + h_col(q)) = pack_bf16x2(x, y);
+                if (at_snap >= 0 && lands) {
+                    float* sat = rows.atom<float>(
+                        snap_slots + static_cast<long long>(at_snap) * rows.pieces, h,
+                        static_cast<long long>(BK) * V);
+                    *reinterpret_cast<float2*>(
+                        sat + static_cast<long long>(h_row(q, half)) * V + v0 + h_col(q)) = make_float2(x, y);
                 }
             }
         }
@@ -715,8 +709,8 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(
             for (int half = 0; half < 2; ++half) {
                 const int kk = h_row(q, half);
                 const int vv = v0 + h_col(q);
-                *reinterpret_cast<unsigned*>(state + static_cast<long long>(kk) * V + vv) =
-                    pack_bf16x2(hacc[q][2 * half], hacc[q][2 * half + 1]);
+                *reinterpret_cast<float2*>(state + static_cast<long long>(kk) * V + vv) =
+                    make_float2(hacc[q][2 * half], hacc[q][2 * half + 1]);
             }
         }
     }
@@ -741,11 +735,12 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan(
     const int* __restrict__ snap,
     const int* __restrict__ snap_rows,
     const int* __restrict__ snap_slots,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    gdn_chunk_scan_impl<BV>(
-        decay, qn, kn, w, u, pm, rows, qo_indptr, commit_len, begin_at,
-        write_state, write_state_mask, out, lanes, K_h, V_h, snap, snap_rows, snap_slots, win);
+    windowed<&gdn_chunk_scan_impl<BV>>(
+        win, decay, qn, kn, w, u, pm, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at),
+        write_state, by_lanes(write_state_mask), by_rows(out, V_h * 128), lanes, K_h, V_h,
+        by_lanes(snap), snap_rows, snap_slots);
 }
 
 // The chunked rule in three wmma launches, for a card whose blocks cannot
@@ -755,25 +750,14 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan(
 constexpr int GDN_WARPS = 8;
 
 template <int BK, int BV>
-__global__ void __launch_bounds__(256) gdn_chunk_wu(
-    const float* __restrict__ q_norm,
-    const float* __restrict__ k_norm,
-    const float* __restrict__ v,
-    const float* __restrict__ g_log,
-    const float* __restrict__ beta,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    const int* __restrict__ commit_len,
-    const int* __restrict__ begin_at,
-    float* __restrict__ gcum,
-    __nv_bfloat16* __restrict__ qb,
-    __nv_bfloat16* __restrict__ kb_out,
-    __nv_bfloat16* __restrict__ kT,
-    __nv_bfloat16* __restrict__ w_out,
-    __nv_bfloat16* __restrict__ u_out,
-    int lanes, int K_h, int V_h,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void gdn_chunk_wu_rows(
+    Live live, const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    const float* __restrict__ v, const float* __restrict__ g_log, const float* __restrict__ beta,
+    StateRows rows, const u32* __restrict__ qo_indptr, const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at, float* __restrict__ gcum, __nv_bfloat16* __restrict__ qb,
+    __nv_bfloat16* __restrict__ kb_out, __nv_bfloat16* __restrict__ kT,
+    __nv_bfloat16* __restrict__ w_out, __nv_bfloat16* __restrict__ u_out, int lanes, int K_h,
+    int V_h) {
     static_assert(BV == BK, "the value rows reuse the key buffer");
     namespace wmma = ::nvcuda::wmma;
     extern __shared__ float smem[];
@@ -786,10 +770,10 @@ __global__ void __launch_bounds__(256) gdn_chunk_wu(
     float* arow = BE + GDN_CH;
     const int h = blockIdx.y;
     const int s = blockIdx.x;
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (lanes <= 0) return;
-    const int r = gdn_slot_lane(s, lanes, qo_indptr, begin_at, win);
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const int r = gdn_slot_lane(s, lanes, qo_indptr, begin_at);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
     const int j = s - (lane.t0 / GDN_CH + r);
     if (j < 0 || j * GDN_CH >= lane.T) return;
@@ -928,23 +912,38 @@ __global__ void __launch_bounds__(256) gdn_chunk_wu(
     }
 }
 
-template <typename StateT, int BK, int BV, int BVT>
-__global__ void __launch_bounds__(256) gdn_chunk_h(
-    const float* __restrict__ gcum,
-    const __nv_bfloat16* __restrict__ kT,
-    const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ u,
-    __nv_bfloat16* __restrict__ vnT,
-    __nv_bfloat16* __restrict__ hcT,
+template <int BK, int BV>
+__global__ void __launch_bounds__(256) gdn_chunk_wu(
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ v,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta,
     StateRows rows,
     const u32* __restrict__ qo_indptr,
     const int* __restrict__ commit_len,
     const int* __restrict__ begin_at,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
+    float* __restrict__ gcum,
+    __nv_bfloat16* __restrict__ qb,
+    __nv_bfloat16* __restrict__ kb_out,
+    __nv_bfloat16* __restrict__ kT,
+    __nv_bfloat16* __restrict__ w_out,
+    __nv_bfloat16* __restrict__ u_out,
     int lanes, int K_h, int V_h,
-    const u32* __restrict__ win)
-{
+    FireWindow win) {
+    windowed<&gdn_chunk_wu_rows<BK, BV>>(
+        win, q_norm, k_norm, v, g_log, beta, rows, qo_indptr, by_lanes(commit_len),
+        by_lanes(begin_at), gcum, qb, kb_out, kT, w_out, u_out, lanes, K_h, V_h);
+}
+
+template <int BK, int BV, int BVT>
+__device__ __forceinline__ void gdn_chunk_h_rows(
+    Live live, const float* __restrict__ gcum, const __nv_bfloat16* __restrict__ kT,
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ u,
+    __nv_bfloat16* __restrict__ vnT, __nv_bfloat16* __restrict__ hcT, StateRows rows,
+    const u32* __restrict__ qo_indptr, const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at, bool write_state, const u8* __restrict__ write_state_mask,
+    int lanes, int K_h, int V_h) {
     static_assert(BVT == 16, "one value tile per mma column");
     namespace wmma = ::nvcuda::wmma;
     __shared__ float hf[BK * BVT];
@@ -956,18 +955,18 @@ __global__ void __launch_bounds__(256) gdn_chunk_h(
     const int vt = static_cast<int>(blockIdx.x) % (BV / BVT);
     const int h = (static_cast<int>(blockIdx.x) / (BV / BVT)) % V_h;
     const int r = static_cast<int>(blockIdx.x) / ((BV / BVT) * V_h);
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (r >= lanes) return;
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
     const int hk = h / (V_h / K_h);
     const int v0 = vt * BVT;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    StateT* state = rows.atom<StateT>(rows.row(lane.rl), h, static_cast<long long>(BK) * BV);
+    float* state = rows.atom<float>(rows.row(r), h, static_cast<long long>(BK) * BV);
     for (int e = tid; e < BK * BVT; e += blockDim.x) {
         const int kk = e / BVT, vv = e % BVT;
-        hf[e] = state_load(state + static_cast<long long>(kk) * BV + v0 + vv);
+        hf[e] = state[static_cast<long long>(kk) * BV + v0 + vv];
     }
     __syncthreads();
     const int base = lane.t0 / GDN_CH + r;
@@ -1034,29 +1033,42 @@ __global__ void __launch_bounds__(256) gdn_chunk_h(
         }
         __syncthreads();
     }
-    if (write_state && row_persists(write_state_mask, lane.rl)) {
+    if (write_state && row_persists(write_state_mask, r)) {
         for (int e = tid; e < BK * BVT; e += blockDim.x) {
             const int kk = e / BVT, vv = e % BVT;
-            state_store(state + static_cast<long long>(kk) * BV + v0 + vv, hf[e]);
+            state[static_cast<long long>(kk) * BV + v0 + vv] = hf[e];
         }
     }
 }
 
 template <int BK, int BV, int BVT>
-__global__ void __launch_bounds__(256) gdn_chunk_o(
+__global__ void __launch_bounds__(256) gdn_chunk_h(
     const float* __restrict__ gcum,
-    const __nv_bfloat16* __restrict__ qb,
-    const __nv_bfloat16* __restrict__ kb,
-    const __nv_bfloat16* __restrict__ vnT,
-    const __nv_bfloat16* __restrict__ hcT,
+    const __nv_bfloat16* __restrict__ kT,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ u,
+    __nv_bfloat16* __restrict__ vnT,
+    __nv_bfloat16* __restrict__ hcT,
     StateRows rows,
     const u32* __restrict__ qo_indptr,
     const int* __restrict__ commit_len,
     const int* __restrict__ begin_at,
-    float* __restrict__ out,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
     int lanes, int K_h, int V_h,
-    const u32* __restrict__ win)
-{
+    FireWindow win) {
+    windowed<&gdn_chunk_h_rows<BK, BV, BVT>>(
+        win, gcum, kT, w, u, vnT, hcT, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at),
+        write_state, by_lanes(write_state_mask), lanes, K_h, V_h);
+}
+
+template <int BK, int BV, int BVT>
+__device__ __forceinline__ void gdn_chunk_o_rows(
+    Live live, const float* __restrict__ gcum, const __nv_bfloat16* __restrict__ qb,
+    const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vnT,
+    const __nv_bfloat16* __restrict__ hcT, StateRows rows, const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len, const int* __restrict__ begin_at, float* __restrict__ out,
+    int lanes, int K_h, int V_h) {
     static_assert(BVT == 16, "one value tile per mma column");
     namespace wmma = ::nvcuda::wmma;
     __shared__ float S[GDN_CH * GDN_CH];
@@ -1066,16 +1078,15 @@ __global__ void __launch_bounds__(256) gdn_chunk_o(
     __shared__ float sG[GDN_CH];
     const int h = blockIdx.y;
     const int s = blockIdx.x;
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (lanes <= 0) return;
-    const int r = gdn_slot_lane(s, lanes, qo_indptr, begin_at, win);
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const int r = gdn_slot_lane(s, lanes, qo_indptr, begin_at);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
     const int j = s - (lane.t0 / GDN_CH + r);
     if (j < 0 || j * GDN_CH >= lane.T) return;
     const int ta = lane.t0 + j * GDN_CH;
     const int L = min(GDN_CH, lane.t0 + lane.T - ta);
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int hk = h / (V_h / K_h);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1130,12 +1141,31 @@ __global__ void __launch_bounds__(256) gdn_chunk_o(
         for (int e = tid; e < GDN_CH * BVT; e += blockDim.x) {
             const int i = e / BVT, vv = e % BVT;
             if (i < L) {
-                out[(static_cast<long long>(ta + i + row0) * V_h + h) * BV + v0 + vv]
+                out[(static_cast<long long>(ta + i) * V_h + h) * BV + v0 + vv]
                     = o1[e] * __expf(sG[i]) + o2[e];
             }
         }
         __syncthreads();
     }
+}
+
+template <int BK, int BV, int BVT>
+__global__ void __launch_bounds__(256) gdn_chunk_o(
+    const float* __restrict__ gcum,
+    const __nv_bfloat16* __restrict__ qb,
+    const __nv_bfloat16* __restrict__ kb,
+    const __nv_bfloat16* __restrict__ vnT,
+    const __nv_bfloat16* __restrict__ hcT,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    float* __restrict__ out,
+    int lanes, int K_h, int V_h,
+    FireWindow win) {
+    windowed<&gdn_chunk_o_rows<BK, BV, BVT>>(
+        win, gcum, qb, kb, vnT, hcT, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at),
+        by_rows(out, V_h * BV), lanes, K_h, V_h);
 }
 
 }
@@ -1145,10 +1175,11 @@ extern "C" __global__ void pie_gdn_narrow_rows(
     int off_wide_out,
     __nv_bfloat16* __restrict__ dst,
     int width,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* src = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_wide_out));
-    ::pie::ssm::gdn_narrow_rows_impl(src, dst, width, win);
+    ::pie::windowed<&::pie::ssm::gdn_narrow_rows_impl>(
+        win, ::pie::by_rows(src, width), ::pie::by_rows(dst, width), width);
 }
 
 extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_prep(
@@ -1160,7 +1191,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_prep(
     int off_gcum, int off_qn, int off_kn, int off_w, int off_u, int off_pm,
     int lanes, int K_h, int V_h, int conv_dim,
     float q_scale,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     float* gcum = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gcum));
     ::pie::bf16* qn_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_qn));
@@ -1168,10 +1199,10 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_prep(
     ::pie::bf16* w_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_w));
     ::pie::bf16* u_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_u));
     ::pie::bf16* p_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_pm));
-    ::pie::ssm::gdn_chunk_prep_impl<128, 128>(
-        qkv_post, gates, rows, qo_indptr, nullptr, nullptr,
-        gcum, qn_out, kn_out, w_out, u_out, p_out,
-        lanes, K_h, V_h, conv_dim, q_scale, nullptr, nullptr, win);
+    ::pie::windowed<&::pie::ssm::gdn_chunk_prep_impl<128, 128>>(
+        win, ::pie::by_rows(qkv_post, conv_dim), ::pie::by_rows(gates, 2 * V_h), rows, qo_indptr,
+        nullptr, nullptr, gcum, qn_out, kn_out, w_out, u_out, p_out, lanes, K_h, V_h, conv_dim,
+        q_scale, nullptr, nullptr);
 }
 
 extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv64(
@@ -1183,7 +1214,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv64(
     float* __restrict__ out,
     int off_wide_out,
     int lanes, int K_h, int V_h,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* decay = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gcum));
     const ::pie::bf16* qn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_qn));
@@ -1194,9 +1225,9 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv64(
     float* dst = off_wide_out >= 0
         ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
         : out;
-    ::pie::ssm::gdn_chunk_scan_impl<64>(
-        decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr,
-        write_state != 0, nullptr, dst, lanes, K_h, V_h, nullptr, nullptr, nullptr, win);
+    ::pie::windowed<&::pie::ssm::gdn_chunk_scan_impl<64>>(
+        win, decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr, write_state != 0, nullptr,
+        ::pie::by_rows(dst, V_h * 128), lanes, K_h, V_h, nullptr, nullptr, nullptr);
 }
 
 extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv32(
@@ -1208,7 +1239,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv32(
     float* __restrict__ out,
     int off_wide_out,
     int lanes, int K_h, int V_h,
-    const ::pie::u32* __restrict__ win)
+    ::pie::FireWindow win)
 {
     const float* decay = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gcum));
     const ::pie::bf16* qn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_qn));
@@ -1219,7 +1250,7 @@ extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv32(
     float* dst = off_wide_out >= 0
         ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
         : out;
-    ::pie::ssm::gdn_chunk_scan_impl<32>(
-        decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr,
-        write_state != 0, nullptr, dst, lanes, K_h, V_h, nullptr, nullptr, nullptr, win);
+    ::pie::windowed<&::pie::ssm::gdn_chunk_scan_impl<32>>(
+        win, decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr, write_state != 0, nullptr,
+        ::pie::by_rows(dst, V_h * 128), lanes, K_h, V_h, nullptr, nullptr, nullptr);
 }

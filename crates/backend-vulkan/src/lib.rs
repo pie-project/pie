@@ -21,7 +21,7 @@ pub fn specs() -> &'static [poem_ir::KernelSpec] {
     poem_compiler::kernels::builtin_specs("vulkan")
 }
 
-/// The compiled kernel catalog for Vulkan (built-ins + `$PIE_HOME/kernels/` overlay).
+/// The compiled kernel catalog for Vulkan (built-ins + `<kernels_dir>/` overlay).
 #[must_use]
 pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog("vulkan")

@@ -2,8 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("../models/inkling.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "flattened", "packed_bank", "packed_codes", "read_expr", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "flattened", "packed_bank", "packed_codes", "read_expr", "read_from", "read_weight")
 
 # How an Inkling checkpoint is laid out: the language model under
 # `model.llm.`, its MLPs' gate and up projections interleaved row by row;
@@ -60,45 +59,45 @@ def read_routed(b, f, n, c, cut):
         read_expr(b, sink.gate, shared_w13, lambda: one(shared_w13, 0, 2))
         read_expr(b, sink.up, shared_w13, lambda: one(shared_w13, 1, 2))
         read_expr(b, sink.down, shared_w2, lambda: src(shared_w2).slice(0, j, 1).transmute(shape(shared_w2)[1:], stored(shared_w2)))
-    if not b.reads_weights:
-        notes_leaf(b, f.router, router)
-        notes_leaf(b, f.bias, gate_bias)
-        notes_leaf(b, f.scale, n("mlp.gate.global_scale"))
-        if sinks != None:
-            # The NVFP4 release's codes, as they are stored.
-            b.reads_leaf(f.gate_up, w13, yields = dtype.nvfp4)
-            b.reads_leaf(f.down, w2, yields = dtype.nvfp4)
-            return
-        # NVFP4 routed experts are widened to join the shared ones' bf16.
-        yields = dtype.bf16 if has(w13 + ".scale") else None
-        b.reads_leaf(f.gate_up, [w13, shared_w13], yields = yields)
-        b.reads_leaf(f.down, [w2, shared_w2], yields = yields)
-        return
-    every = shape(gate_bias)[0]
     first = lambda name: cut_rows(src(name), name, c.experts, cut)
-    if not cut or c.experts == every:
-        b.read_expr(f.router, src(router))
-    else:
-        b.read_expr(f.router, concat(0, [src(router).slice(0, 0, c.experts), src(router).slice(0, every, c.sink)]))
-    b.read_expr(f.bias, first(gate_bias))
-    b.read(f.scale, n("mlp.gate.global_scale"))
+
+    def routes():
+        every = shape(gate_bias)[0]
+        if not cut or c.experts == every:
+            b.read_expr(f.router, src(router))
+        else:
+            b.read_expr(f.router, concat(0, [src(router).slice(0, 0, c.experts), src(router).slice(0, every, c.sink)]))
+        b.read_expr(f.bias, first(gate_bias))
+        b.read(f.scale, n("mlp.gate.global_scale"))
+
+    read_from(b, [(f.router, router), (f.bias, gate_bias), (f.scale, n("mlp.gate.global_scale"))], routes)
     # A w13's gate rows (its even ones), then its up rows.
     apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
-    if sinks != None:
+
+    def packed():
         nvfp4_packed(b, f.gate_up, w13, c.experts, cut, apart)
         nvfp4_packed(b, f.down, w2, c.experts, cut)
-        return
-    if has(w13 + ".scale"):
-        # NVFP4 (the release's routed experts past layer 2): the rows
-        # gathered from the stored codes and scales, widened.
-        gate_up = nvfp4_widened(b, w13, c.experts, cut, apart)
-        down = nvfp4_widened(b, w2, c.experts, cut)
+
+    def widened():
+        if has(w13 + ".scale"):
+            # NVFP4 (the release's routed experts past layer 2): the rows
+            # gathered from the stored codes and scales, widened.
+            gate_up = nvfp4_widened(b, w13, c.experts, cut, apart)
+            down = nvfp4_widened(b, w2, c.experts, cut)
+        else:
+            gate_up = first(w13).gather(1, apart)
+            down = first(w2)
+        # The routed experts, then the shared ones.
+        b.read_expr(f.gate_up, concat(0, [gate_up, src(shared_w13).gather(1, apart)]))
+        b.read_expr(f.down, concat(0, [down, src(shared_w2)]))
+
+    if sinks != None:
+        # The NVFP4 release's codes, as they are stored.
+        read_from(b, [(f.gate_up, w13), (f.down, w2)], packed, held = dtype.nvfp4)
     else:
-        gate_up = first(w13).gather(1, apart)
-        down = first(w2)
-    # The routed experts, then the shared ones.
-    b.read_expr(f.gate_up, concat(0, [gate_up, src(shared_w13).gather(1, apart)]))
-    b.read_expr(f.down, concat(0, [down, src(shared_w2)]))
+        # NVFP4 routed experts are widened to join the shared ones' bf16.
+        held = dtype.bf16 if has(w13 + ".scale") else None
+        read_from(b, [(f.gate_up, [w13, shared_w13]), (f.down, [w2, shared_w2])], widened, held = held)
 
 def read_hf(b, s, c, cut):
     trunk = "model.llm."
@@ -137,18 +136,57 @@ def read_hf(b, s, c, cut):
             continue
         read_routed(b, f, n, c, cut)
 
-def checkpoints(b, s, m):
-    c = config(**m.args)
+    # Its towers, beside the language model.
+    if c.vision != None:
+        t = s.tower
+        at = lambda f: f(t) if t != None else None
+        for w, leaf in [
+            (at(lambda t: t.proj0), "layers.linear_0"),
+            (at(lambda t: t.norm0.w), "layers.norm_0"),
+            (at(lambda t: t.proj1), "layers.linear_1"),
+            (at(lambda t: t.norm1.w), "layers.norm_1"),
+            (at(lambda t: t.proj2), "layers.linear_2"),
+            (at(lambda t: t.norm2.w), "layers.norm_2"),
+            (at(lambda t: t.proj3), "layers.linear_3"),
+            (at(lambda t: t.final_norm.w), "final_norm"),
+        ]:
+            read_weight(b, w, "model.visual.{}.weight".format(leaf), part = "vision")
+    if c.audio != None:
+        read_weight(b, s.ear.table if s.ear != None else None, "model.audio.encoder.weight", part = "audio")
+        read_weight(b, s.ear.norm.w if s.ear != None else None, "model.audio.final_norm.weight", part = "audio")
+
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("what the model sees with", ["model.visual."])
+    b.leaves_out("what the model hears with", ["model.audio."])
+    b.leaves_out("the head that drafts its next tokens", ["model.mtp."])
     states = {"text_config.rms_norm_eps": c.norm_eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             # Its relative-bias projection and its short convolutions
             # are its own.
             recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.layers.0.mlp_sconv.weight"),
-            extra = lambda b, s: read_hf(b, s, c, cuts_experts(m)),
+            extra = lambda b, s: read_hf(b, s, c, cuts_experts(c)),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    wide = compute(target) if target == dtype.u4g64 else target
+    rules = {
+        "embed": wide,
+        "unembed": wide,
+        "layers.**": wide,
+        "layers.*.mlp.**": target,
+        "layers.*.mlp.router": wide,
+    }
+    if c.packed:
+        for l in range(c.packed_from, c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = dtype.nvfp4
+    return rules
+
+# The file that answers for it.
+serves = "inkling.wasm"

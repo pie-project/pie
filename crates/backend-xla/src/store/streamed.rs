@@ -161,6 +161,7 @@ impl Shape {
             seated: Some(self.first_chunk * self.per_chunk),
             lendable: 0,
             reclaimable: false,
+            staged: 0,
         }
     }
 

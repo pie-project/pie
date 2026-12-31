@@ -71,6 +71,7 @@ impl CerebrasEngine {
                     tracing::error!(frame = at.frame.0, step = at.step, %error, "spatial: a posted step was lost");
                     StepOutcome::lost(
                         u32::try_from(step.lanes.len()).unwrap_or(u32::MAX),
+                        engine::LostBy::of(&error),
                         error.to_string(),
                     )
                 }

@@ -5,9 +5,8 @@
 # `mtp.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("../models/llama3.poem", "config")
 load("./lib/chat.poem", "DISTILLED", "UNTHINKING")
-load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/codec.poem", "plain_decoder", "read_weight")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 load("./lib/rope.poem", "computes")
 
@@ -37,7 +36,7 @@ def read_hf(b, s):
         read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
         read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
         read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
-        read_weight(b, w.attn.o.base, n("self_attn.o_proj.weight"))
+        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
         read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
         read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
@@ -45,10 +44,9 @@ def read_hf(b, s):
     if hasattr(s, "mtp"):
         read_mtp(b, s.mtp)
 
-def checkpoints(b, s, m):
-    """The formats a Llama 3 release is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a Llama 3 release is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     # Llama 3's own context, and the one its scaled rope reaches.
     states = dict(computes(c.theta, c.eps, c.rope_factor), **{
@@ -58,10 +56,21 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             states = states,
             extra = read_hf,
         ),
         gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads]), states = states),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = compute(target) if target == dtype.nvfp4 else target
+    return {
+        "embed": ends,
+        "head": ends,
+    }
+
+def serves(c):
+    """The file that answers for its release."""
+    return "deepseek.wasm" if c.args.get("size", "").startswith("r1_") else "llama.wasm"

@@ -1,8 +1,8 @@
 #![cfg(feature = "device")]
 //! `attn.dense` over one stream's lanes where another stream's lane comes
-//! first in the fire: the selection's lane bounds count the fire's rows, so
-//! its rows are read from where the bounds count them, not the window its
-//! own rows start at. An image lane, then two text lanes (the fire lays the
+//! first in the fire: the selection's lane bounds count its rows packed, so
+//! its rows are packed, read between them, and laid back where the fire has
+//! them. An image lane, then two text lanes (the fire lays the
 //! image class's rows first), each text lane's rows attending its own:
 //! against the host, at a head the tensor-core kernel takes (64) and one the
 //! plain kernel takes (128). An attending lane's answer is bit for bit the
@@ -33,7 +33,8 @@ impl ForwardHybrid for Behind {
         let w = |name: &str, out: u32, inner: u32| {
             Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
         };
-        let x_att = x.on(text.clone());
+        let perm = attending.row_permutation();
+        let x_att = ops::gather::pack_rows(&x.on(text.clone()), &perm);
         let q = ops::linear::matmul(&x_att, &w("q", hd, WIDTH));
         let k = ops::linear::matmul(&x_att, &w("k", hd, WIDTH));
         let v = ops::linear::matmul(&x_att, &w("v", hd, WIDTH));
@@ -45,6 +46,7 @@ impl ForwardHybrid for Behind {
             hd,
             1.0 / (hd as f32).sqrt(),
         );
+        let o = ops::gather::unpack_rows(&o, &perm);
         let y_att = ops::linear::matmul(&o, &w("o", WIDTH, hd));
         let x_front = x.on(!text);
         let out = Value::merge(vec![ops::elemwise::add(&x_front, &x_front), y_att]);

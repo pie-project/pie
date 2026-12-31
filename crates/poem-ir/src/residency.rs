@@ -52,8 +52,9 @@ pub struct ExpertAtom {
 pub struct RowAtom {
     /// The table's rows (axis 0).
     pub rows: u64,
-    /// The ids per token the gathers read: 1 for a token's own id, the
-    /// width of its n-gram ids for a hashed table read side by side.
+    /// The ids per token the gathers read, each a row of the table: 1 for a
+    /// token's own id, the routes of a token for a table of a row an expert,
+    /// the width of its n-gram ids for a hashed table read side by side.
     pub ids_per_token: u32,
     /// Whether every gather reads it through hashed n-gram ids
     /// ([`Gather::NgramIds`]) rather than a token's id itself.
@@ -76,6 +77,74 @@ enum Role {
     Other,
     Expert { top_k: u32, routes: ValueId },
     Rows { ids_per_token: u32, hashed: bool },
+}
+
+/// The routed planes of `trace` a weight cache streams (Vulkan's and WebGPU's): every plane of the
+/// checkpoint the residency census reads an expert at a time, where every
+/// op that reads it is a routed select (its bank or its expert bias) or a
+/// routed bias sum, the ops whose kernels read an expert table. A bank's
+/// companions (scales, zero points) stream with it.
+#[must_use]
+pub fn streamed(trace: &Trace) -> Vec<usize> {
+    let classes = residency(trace);
+    let lead = leads(trace);
+    let weight = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        Some(Def::Weight(w)) => Some(*w as usize),
+        _ => None,
+    };
+    let mut leads_read = vec![false; trace.params.len()];
+    let mut refused = vec![false; trace.params.len()];
+    let mut inputs = Vec::new();
+    for node in &trace.nodes {
+        inputs.clear();
+        node.op.inputs(&mut inputs);
+        let tabled: Vec<ValueId> = match &node.op {
+            Operation::Linear(Linear::IndexedMatmul {
+                bank,
+                bias,
+                quant: None,
+                ..
+            }) => std::iter::once(*bank).chain(*bias).collect(),
+            Operation::Gather(Gather::Embed {
+                ids,
+                weights: Some(_),
+                table: bias,
+                scales: None,
+                concat: false,
+                ..
+            }) if matches!(
+                trace.values.get(ids.0 as usize).map(|d| &d.def),
+                Some(Def::Op(n))
+                    if matches!(
+                        trace.nodes.get(*n as usize).map(|n| &n.op),
+                        Some(Operation::Linear(Linear::MoeRoute { .. }))
+                    )
+            ) =>
+            {
+                vec![*bias]
+            }
+            _ => Vec::new(),
+        };
+        for v in &inputs {
+            let Some(at) = weight(*v) else {
+                continue;
+            };
+            if tabled.contains(v) {
+                leads_read[at] = true;
+            } else {
+                refused[at] = true;
+            }
+        }
+    }
+    (0..trace.params.len())
+        .filter(|&at| {
+            let p = lead[at];
+            matches!(classes[at], Residency::Expert(_))
+                && trace.params[at].shape.len() >= 2
+                && leads_read[p]
+                && !refused[p]
+        })
+        .collect()
 }
 
 /// Each param's [`Residency`], indexed as `trace.params`.
@@ -367,15 +436,10 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
             weights: None,
             table,
             scales,
-            concat,
             ..
         }) => {
             let role = Role::Rows {
-                ids_per_token: if *concat {
-                    width(trace, *ids).max(1)
-                } else {
-                    1
-                },
+                ids_per_token: width(trace, *ids).max(1),
                 hashed: hashed(trace, *ids),
             };
             for v in [Some(*table), *scales].into_iter().flatten() {

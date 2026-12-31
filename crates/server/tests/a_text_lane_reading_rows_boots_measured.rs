@@ -15,16 +15,14 @@ const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")
 
 def forward(s, all):
-    positions = all.input("positions", dtype.f32, "row", 2)
+    positions = all.input("positions", "row", 2, dtype.f32)
     y = s.embed(all.tokens())
     q, k, v = ops.gather.split_qkv(s.attn_qkv(y), 16, 16)
     turn = lambda x: ops.elemwise.rope_axes(x, positions, [8, 8, 0, 0], [10000.0] * 4, "split", 16, 16)
     q, k = turn(q), turn(k)
-    pages = all.kv(s.kv)
-    ops.attn.kv_append(k, v, pages, all.write_page(s.kv), all.write_offset(s.kv))
-    plan = ops.attn.plan(all, 1, 1, 16, None)
-    a = ops.attn.paged(q, plan, pages, None, 16, 1, f32(0.25))
-    x = ops.gather.rows(ops.elemwise.add(s.attn_o(a), y), all.readout_rows())
+    k, v = s.kv.append(k, v)
+    a = ops.attention(q, k, v, 16, f32(0.25))
+    x = ops.elemwise.add(s.attn_o(a), y).read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def checkpoints(b, s):
@@ -49,7 +47,16 @@ def model():
 /// The program's checkpoint: its four matrices, zeros.
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
-    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    // Its config names the .poem in its place.
+    let pointers = checkpoint::file::serve::Pointers {
+        poem: Some(checkpoint::file::serve::PoemPointer {
+            file: "named.poem".into(),
+            args: Vec::new(),
+        }),
+        driver: None,
+    };
+    let records = checkpoint::layout::Records::canonical();
+    let mut writer = checkpoint::file::write::Writer::create_serving(path, &pointers, records)?;
     let matrices = [
         ("attn_o", 16),
         ("attn_qkv", 48),
@@ -67,11 +74,6 @@ fn artifact_at(path: &Path) -> Result<()> {
         };
         writer.add_tensor(&decl, &vec![0u8; rows as usize * 16 * 2])?;
     }
-    writer.add_profiled(
-        ztensor::vocab::CONFIG,
-        server::weights::CONFIG_OBJECT,
-        b"{}",
-    )?;
     writer.finish()?;
     Ok(())
 }

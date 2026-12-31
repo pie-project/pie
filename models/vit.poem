@@ -4,25 +4,23 @@
 # classification head, read from Hugging Face `ViTForImageClassification`
 # safetensors.
 #
-# Its weights state no dtype but the stem's: the deployment's precisions hold
-# them. The encoder's projections are the group `proj`; the classifier is
-# the group `head`, held at the compute dtype whatever the import's target.
-# It sees a picture in one reading: given its pixels in [-1, 1], which is
-# the release's normalization exactly (mean and std 0.5 each channel), it
-# writes the CLS row after the final LayerNorm (`embeddings`, the row the
-# release's classifier reads) and the class logits. Its `meta` states the
-# size a picture is read at and the filter it is resampled by, as the
-# release's processor sizes it.
+# It sees a picture in one reading: given its pixels in [-1, 1], which is the
+# release's normalization exactly (mean and std 0.5 each channel), it writes
+# the CLS row after the final LayerNorm (`embeddings`, the row the release's
+# classifier reads) and the class logits. Its `meta` states the size a picture
+# is read at and the filter it is resampled by, as the release's processor
+# sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/imagenet.poem", "CLASSES_1K")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/positions.poem", "table_start")
 load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
     s = struct(
-        proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
+        proj = conv3d(3, c.hidden, c.patch * c.patch, bias = dtype.f32),
     )
 
     def forward(s, x, grid):
@@ -36,29 +34,19 @@ def vit_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, bias = True, group = "proj"),
-        k = linear(dim, dim, bias = True, group = "proj"),
-        v = linear(dim, dim, bias = True, group = "proj"),
-        o = linear(dim, dim, bias = True, group = "proj"),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         norm2 = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, dim, bias = True, group = "proj"),
+        fc1 = linear(dim, c.inter, bias = True),
+        fc2 = linear(c.inter, dim, bias = True),
     )
 
-    def forward(s, y, g):
+    def forward(s, y):
         n = s.norm1(y)
         q, k, v = s.q(n), s.k(n), s.v(n)
-        a = ops.attn.ragged(
-            ops.gather.pack_rows(q, g.perm),
-            ops.gather.pack_rows(k, g.perm),
-            ops.gather.pack_rows(v, g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            unmasked(),
-        )
-        a = ops.gather.unpack_rows(a, g.perm)
+        a = ops.attention(q, k, v, hd, sm_scale, within = "stream")
         y = residual_add(s.o(a), y)
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
@@ -71,29 +59,23 @@ def vit_encoder(c, layers):
         pos_embed = weight([max_pos, c.hidden]),
         layers = [vit_layer(c) for _ in range(layers)],
         layernorm = layernorm(c.hidden, eps = c.eps),
-        classifier = linear(c.hidden, c.num_classes, bias = True, group = "head"),
+        classifier = linear(c.hidden, c.num_classes, bias = True),
     )
 
     def forward(s, arm, y, tgrid):
-        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-
-        # The lane's rows are its picture's patches, in order, then the CLS
-        # row, at the table's first position (each patch at its own past
-        # it).
+        # The lane's rows are its picture's patches, in order, each at its
+        # own position past the table's first, then the CLS row at that.
         cells = ops.conv.cells(tgrid, arm.positions(), 0)
-        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
-        is_patch = gh.ge(1.0)
-        cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        y = is_patch.select(y.cast(dtype.f32), cls_row.cast(dtype.f32)).cast(y.dtype)
-        pos = is_patch.select(row * gw + col + 1.0, fill_like(row, 0.0)).cast(dtype.i32)
-        y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y)
+        _, row, col, _, _, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        cls_row = residual_add(table_start(s.pos_embed, max_pos, row), (fill_like(y, 0.0) + s.cls_token).cast(y.dtype))
+        pos = (row * gw + col + 1.0).cast(dtype.i32)
+        y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y).append([cls_row])
         for layer in s.layers:
-            y = layer(y, g)
+            y = layer(y)
         h = s.layernorm(y)
 
         # A lane's vector is its CLS row: its last.
-        rows = ops.gather.pack_rows(h, g.perm)
-        cls = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
+        cls = h.pool("last").cast(h.dtype)
         output("embeddings", cls)
         output("logits", s.classifier(cls))
         return cls
@@ -118,12 +100,9 @@ def vit(c, layers = None):
         patches = c.grid_side * c.grid_side
         side = c.grid_side * c.patch
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1, patches = patches), grid = [side, side])
+        x = arm.input("pixels", "voxel", 3, grid = [side, side])
         v, vgrid = s.stem(x, arm.grid())
         s.encoder(arm, ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid), tgrid)
-
-    def precisions(target):
-        return {"head": compute(target)}
 
     # How a picture is sized: stretched to the release's square, bilinear
     # (`ViTImageProcessor`'s defaults, which every size's processor keeps);
@@ -148,7 +127,6 @@ def vit(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         meta = meta,
     )
 
@@ -180,29 +158,16 @@ SIZES = {
         num_classes = 1000,
         eps = 1e-12,
     ),
-    # vit-huge-patch14-224: the release's dimensions.
-    "huge": struct(
-        layers = 32,
-        hidden = 1280,
-        heads = 16,
-        head_dim = 80,
-        inter = 5120,
-        patch = 14,
-        image_size = 224,
-        grid_side = 16,
-        num_classes = 1000,
-        eps = 1e-12,
-    ),
 }
 
 def config(size = "base", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("vit", SIZES, size, layers = layers, overrides = overrides)
 
 def model(size = "base", layers = None, **overrides):
-    """The vit model at the size `size` names (`base`, `large`, `huge`,
-    `mini`), `layers` deep where it is given (a miniature reading its
+    """The vit model at the size `size` names (`base` or
+    `large`), `layers` deep where it is given (a miniature reading its
     checkpoint's first layers)."""
     return vit(config(size = size, layers = layers, **overrides), layers)

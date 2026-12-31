@@ -16,6 +16,7 @@ use wasmtime_wasi::WasiView;
 /// A wait its guest gives up leaves the process idle no more.
 pub(super) async fn idle_while<T>(
     pid: crate::inferlet::ProcessId,
+    waits: &process::GuestWaits,
     wait: impl Future<Output = T>,
 ) -> T {
     struct Idle(crate::inferlet::ProcessId);
@@ -34,7 +35,7 @@ pub(super) async fn idle_while<T>(
     }
     let idle = Idle(pid);
     idle.set(true);
-    process::away_while(pid, wait).await
+    waits.outside(wait).await
 }
 
 impl ProcessCtx {
@@ -134,13 +135,13 @@ impl pie::inferlet::session::Host for ProcessCtx {
     }
 
     async fn send(&mut self, message: String) -> Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         deliver(self, &ProcessEvent::Message(message), "session.send").await;
         Ok(())
     }
 
     async fn send_file(&mut self, data: Resource<Blob>, name: Option<String>) -> Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         let data = self.ctx().table.get(&data)?.data.clone();
         let process_id = self.id();
         if let Some(client_id) = resolve_client_id(self).await {
@@ -157,7 +158,7 @@ impl pie::inferlet::session::Host for ProcessCtx {
         sound: Option<Resource<Pcm>>,
         name: String,
     ) -> Result<Result<(), String>> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         let table = &self.ctx().table;
         let sound = match &sound {
             Some(pcm) => Some(table.get(pcm)?),
@@ -178,7 +179,7 @@ impl pie::inferlet::session::Host for ProcessCtx {
         format: AudioFormat,
         name: String,
     ) -> Result<Result<(), String>> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         let encoded = self.ctx().table.get(&p)?.encode(format);
         let name = suggested_name(&name, audio_extension(format));
         stream_out(self, encoded, name).await?;
@@ -237,9 +238,10 @@ impl pie::inferlet::session::Host for ProcessCtx {
     }
 
     async fn receive_blocking(&mut self) -> Result<Option<String>> {
-        let process_id = self.id();
+        let (process_id, waits) = (self.id(), self.guest_waits());
         let message = idle_while(
             process_id,
+            &waits,
             crate::server::inbox::receive(process_id.to_string()),
         )
         .await;
@@ -249,15 +251,13 @@ impl pie::inferlet::session::Host for ProcessCtx {
     }
 
     async fn receive_file_blocking(&mut self) -> Result<Option<Resource<Blob>>> {
-        let process_id = self.id();
+        let (process_id, waits) = (self.id(), self.guest_waits());
         let Some(client_id) = process::get_client_id(process_id).await.ok().flatten() else {
             return Ok(None);
         };
-        match process::away_while(
-            process_id,
-            crate::server::receive_file(client_id, process_id),
-        )
-        .await
+        match waits
+            .outside(crate::server::receive_file(client_id, process_id))
+            .await
         {
             Ok(data) => Ok(Some(self.ctx().table.push(Blob::new(data, ""))?)),
             Err(error) => {
@@ -275,9 +275,13 @@ impl pie::inferlet::session::Host for ProcessCtx {
 
 impl pie::inferlet::session::HostWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
     async fn receive(accessor: &Accessor<ProcessCtx, Self>) -> Result<Option<String>> {
-        let process_id = accessor.with(|mut access| access.get().id());
+        let (process_id, waits) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.id(), ctx.guest_waits())
+        });
         let message = idle_while(
             process_id,
+            &waits,
             crate::server::inbox::receive(process_id.to_string()),
         )
         .await;
@@ -287,15 +291,16 @@ impl pie::inferlet::session::HostWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
     }
 
     async fn receive_file(accessor: &Accessor<ProcessCtx, Self>) -> Result<Option<Resource<Blob>>> {
-        let process_id = accessor.with(|mut access| access.get().id());
+        let (process_id, waits) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.id(), ctx.guest_waits())
+        });
         let Some(client_id) = process::get_client_id(process_id).await.ok().flatten() else {
             return Ok(None);
         };
-        match process::away_while(
-            process_id,
-            crate::server::receive_file(client_id, process_id),
-        )
-        .await
+        match waits
+            .outside(crate::server::receive_file(client_id, process_id))
+            .await
         {
             Ok(data) => Ok(Some(accessor.with(|mut access| {
                 access.get().ctx().table.push(Blob::new(data, ""))

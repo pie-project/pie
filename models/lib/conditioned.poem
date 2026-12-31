@@ -19,14 +19,8 @@ def modulating_lanes(rows, text, target, pictured):
     own, but a row of `text` (a fact) that is `pictured` (a row's flag) the
     lane of its group's `target` (the arm of the latents denoised), whose
     modulation is a picture's at the target's timestep."""
-    column = lambda lanes: ops.gather.reshape(lanes.cast(dtype.f32) + 0.0, [1])
-    own = rows.request_of_token()
-    targets = ops.gather.group_first(
-        ops.gather.pack_rows(column(target.request_of_token()), target.row_permutation()),
-        target.group_indptr(),
-        rows.group_of_lane(),
-        own,
-    )
-    lane = column(own)
+    column = lambda arm: ops.gather.reshape(arm.lane().cast(dtype.f32) + 0.0, [1])
+    targets = column(target).first(to = rows)
+    lane = column(rows)
     lane = merge([pictured.select(targets.on(text), lane.on(text)), lane.on(~text)])
     return lane.cast(dtype.i32)

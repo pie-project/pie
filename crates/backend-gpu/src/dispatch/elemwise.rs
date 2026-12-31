@@ -1,6 +1,6 @@
 use crate::kernels_slang::{Error, Tensor};
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, MropeForm, Operands};
+use poem_ir::{Elemwise, MropeForm, Operands, Operation};
 use poem_ir::{NormAxis, NormWeight};
 
 use crate::backend::GpuApi;
@@ -8,32 +8,12 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchElemwise for Run<'_, B> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
-        if matches!(op, Elemwise::Peer { .. }) {
-            return self.elemwise(op).map_err(crate::error::kernel);
-        }
-        self.op_in_runs(op, |run| run.elemwise(op))
+        self.op_in_pieces(
+            op,
+            || Operation::Elemwise(op.clone()),
+            |run| run.elemwise(op),
+        )
     }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn yarn_ramp_bounds(
-    dim: u32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: u32,
-) -> (f32, f32) {
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        dim as f32 * (original_max_position as f32 / (rot * core::f32::consts::TAU)).ln()
-            / (2.0 * ln_theta)
-    };
-    let low_dim = corr_dim(beta_fast).floor().max(0.0);
-    let high_dim = corr_dim(beta_slow)
-        .ceil()
-        .min((dim / 2) as f32 - 1.0)
-        .max(low_dim);
-    (low_dim, high_dim)
 }
 
 impl<B: GpuApi> Run<'_, B> {
@@ -188,7 +168,12 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::elemwise::pointwise::unary_op(self.ctx, code, xt, yt)
+                crate::kernels_slang::elemwise::pointwise::unary_op(
+                    self.ctx,
+                    code,
+                    self.placed(*x),
+                    self.placed(*y),
+                )
             }
             Elemwise::Binary {
                 x,
@@ -233,9 +218,15 @@ impl<B: GpuApi> Run<'_, B> {
                     && xt.dtype == poem_ir::Dtype::Bf16
                     && yt.dtype == poem_ir::Dtype::Bf16
                     && zt.dtype == poem_ir::Dtype::Bf16
+                    // (a result laid over the scalar: the copy would land on it)
+                    && !self.handles().same_place(yt.buf, zt.buf)
                 {
-                    self.copy_into(xt, zt)?;
-                    return crate::kernels_slang::elemwise::pointwise::scale(self.ctx, yt, zt);
+                    self.taken_in_place(*x, *z)?;
+                    return crate::kernels_slang::elemwise::pointwise::scale(
+                        self.ctx,
+                        self.placed(*y),
+                        self.placed(*z),
+                    );
                 }
                 let (name, code) = match binary {
                     poem_ir::BinaryOp::Add => ("add", 0u32),
@@ -296,11 +287,25 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                 {
                     return crate::kernels_slang::elemwise::pointwise::binary(
-                        self.ctx, bop, xt, yt, zt,
+                        self.ctx,
+                        bop,
+                        self.placed(*x),
+                        self.placed(*y),
+                        self.placed(*z),
                     );
                 }
                 crate::kernels_slang::elemwise::pointwise::binary_broadcast(
-                    self.ctx, code, xt, xr, xw, x_is_w, yt, yr, yw, y_is_w, zt,
+                    self.ctx,
+                    code,
+                    self.placed(*x),
+                    xr,
+                    xw,
+                    x_is_w,
+                    self.placed(*y),
+                    yr,
+                    yw,
+                    y_is_w,
+                    self.placed(*z),
                 )
             }
             Elemwise::Cast { x, y } => {
@@ -310,86 +315,38 @@ impl<B: GpuApi> Run<'_, B> {
                 if src.dtype == dst.dtype && self.handles().same_place(src.buf, dst.buf) {
                     return Ok(());
                 }
-                // The bf16 side of an f32 and bf16 cast as it binds by halves:
-                // a window that starts mid-word (a one-wide value past an odd
-                // row) from the word below, which the manifest's kernels,
-                // bound by whole words, do not take.
-                let halves = match (src.dtype, dst.dtype) {
-                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => Some(self.halves(*y, dst)),
-                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => Some(self.halves(*x, src)),
-                    _ => None,
-                };
-                let ctx = self.ctx;
-                let fires_halves = |run: &Self, (side, lead): (Tensor, u32)| {
-                    if src.dtype == poem_ir::Dtype::F32 {
-                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
-                            run.ctx, src, side, lead,
-                        )
-                    } else {
-                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
-                            run.ctx, side, dst, lead,
-                        )
-                    }
-                };
-                // The load names either way: a fire's window picks one.
-                if let (Some(names), Some(halved)) = (ctx.naming(), halves) {
-                    names.fork();
-                    let named = self.try_elemwise_primitive(
-                        "elemwise.cast",
-                        vec![Some(*x)],
-                        vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(true)],
-                    );
-                    names.or();
-                    let halved = fires_halves(self, halved);
-                    names.join();
-                    named?;
-                    return halved;
-                }
-                // A load's bind walk builds the form by halves as well, of
-                // rows another fire starts inside a word: behind an odd count
-                // of another class's, which the walk's own may never lay.
-                if let Some((side, 0)) = halves
-                    && ctx.binds_only()
-                    && !side.width.is_multiple_of(2)
-                    && (self.handles().get(side.buf)).is_some_and(|rows| rows.late())
-                {
-                    fires_halves(self, (side, 1))?;
-                }
-                if let Some(halved @ (_, 1)) = halves {
-                    return fires_halves(self, halved);
-                }
                 if self.try_elemwise_primitive(
                     "elemwise.cast",
                     vec![Some(*x)],
                     vec![Some(*y)],
-                    vec![poem_ir::BoundAttr::Bool(true)],
+                    vec![],
                 )? {
                     return Ok(());
                 }
-                if let Some(halved) = halves {
-                    return fires_halves(self, halved);
+                if src.dtype != dst.dtype {
+                    return crate::kernels_slang::elemwise::pointwise::cast(
+                        self.ctx,
+                        self.placed(*x),
+                        self.placed(*y),
+                    );
                 }
-                match (src.dtype, dst.dtype) {
-                    (a, b) if a == b => self.copy_into(src, dst),
-                    (poem_ir::Dtype::I32, poem_ir::Dtype::F32) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_i32_to_f32(
-                            self.ctx, src, dst,
-                        )
-                    }
-                    (poem_ir::Dtype::F32, poem_ir::Dtype::I32) => {
-                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_i32(
-                            self.ctx, src, dst,
-                        )
-                    }
-                    _ => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                if (src.rows, src.width) == (dst.rows, dst.width) {
+                    return self.taken_in_place(*x, *y).map(|_| ());
                 }
+                // (a weight's values one a row, what is made of it a row of
+                // them: the same values in the same order)
+                let count = |t: Tensor| u64::from(t.rows) * u64::from(t.width);
+                let src = if count(src) == count(dst) {
+                    Tensor::new(src.buf, dst.rows, dst.width, src.dtype)
+                } else {
+                    src
+                };
+                self.copy_into(src, dst)
             }
             Elemwise::Select { cond, a, b, y } => {
                 let ct = self.tensor(*cond);
                 let at = self.tensor(*a);
                 let bt = self.tensor(*b);
-                let yt = self.tensor(*y);
                 let a_eq_c = at == ct;
                 let b_eq_c = bt == ct;
                 let b_eq_a = !b_eq_c && bt == at;
@@ -406,7 +363,11 @@ impl<B: GpuApi> Run<'_, B> {
                     return Ok(());
                 }
                 crate::kernels_slang::elemwise::pointwise::select_broadcast(
-                    self.ctx, ct, at, bt, yt,
+                    self.ctx,
+                    self.placed(*cond),
+                    self.placed(*a),
+                    self.placed(*b),
+                    self.placed(*y),
                 )
             }
             Elemwise::Reduce {
@@ -442,8 +403,8 @@ impl<B: GpuApi> Run<'_, B> {
                     op_code,
                     axis_kind,
                     axis_param,
-                    self.tensor(*x),
-                    self.tensor(*y),
+                    self.placed(*x),
+                    self.placed(*y),
                 )
             }
             Elemwise::Fill {
@@ -463,7 +424,7 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::elemwise::pointwise::fill(self.ctx, *value, self.tensor(*y))
+                crate::kernels_slang::elemwise::pointwise::fill(self.ctx, *value, self.placed(*y))
             }
             Elemwise::Iota { like, width, y } => {
                 if self.try_elemwise_primitive(
@@ -474,7 +435,7 @@ impl<B: GpuApi> Run<'_, B> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_slang::elemwise::pointwise::iota(self.ctx, self.tensor(*y))
+                crate::kernels_slang::elemwise::pointwise::iota(self.ctx, self.placed(*y))
             }
             Elemwise::Peer { x, at, y } => {
                 if self.try_elemwise_primitive(
@@ -487,13 +448,10 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::elemwise::pointwise::peer_gather(
                     self.ctx,
-                    self.tensor(*x),
-                    self.tensor(*at),
-                    self.tensor(*y),
+                    self.placed(*x),
+                    self.placed(*at),
+                    self.placed(*y),
                 )
-            }
-            Elemwise::BitUnpack { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Elemwise::RopeAxes {
                 x,
@@ -714,7 +672,7 @@ impl<B: GpuApi> Run<'_, B> {
                     MropeForm::Sections => "mrope_sections",
                 };
                 let ([q_t, k_t], window) = self.windowed([*q, *k]);
-                let (positions_t, pos0, _) = self.rowed(*positions);
+                let (positions_t, pos0, triples) = self.rowed(*positions);
                 if window.row0 == 0
                     && pos0 == 0
                     && self.try_elemwise_rope(
@@ -743,7 +701,10 @@ impl<B: GpuApi> Run<'_, B> {
                     k_t,
                     positions_t,
                     window,
-                    pos0,
+                    crate::kernels_slang::ssm::RowSpan {
+                        row0: pos0,
+                        rows: triples,
+                    },
                     *sections,
                     *rotary_dim,
                     *head_dim,
@@ -823,13 +784,7 @@ impl<B: GpuApi> Run<'_, B> {
                 if window.row0 == 0 && pos0 == 0 && ramp_ok {
                     let (factor, low_dim, high_dim) = match yarn {
                         Some(y) => {
-                            let (lo, hi) = yarn_ramp_bounds(
-                                *rotary_dim,
-                                *theta,
-                                y.beta_fast,
-                                y.beta_slow,
-                                y.original_max_position,
-                            );
+                            let (lo, hi) = y.ramp(*rotary_dim, *theta);
                             (y.factor, lo, hi)
                         }
                         None => (1.0, 0.0, 0.0),
@@ -865,12 +820,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *theta,
                     *interleaved,
                     *inverse,
-                    yarn.map(|y| crate::kernels_slang::elemwise::rope::Yarn {
-                        factor: y.factor,
-                        beta_fast: y.beta_fast,
-                        beta_slow: y.beta_slow,
-                        original_max_position: y.original_max_position,
-                    }),
+                    *yarn,
                 )
             }
             Elemwise::Rope {
@@ -883,14 +833,7 @@ impl<B: GpuApi> Run<'_, B> {
                 k_out: _,
                 turn:
                     poem_ir::Turn::Yarn {
-                        yarn:
-                            poem_ir::Yarn {
-                                factor,
-                                beta_fast,
-                                beta_slow,
-                                original_max_position,
-                                ..
-                            },
+                        yarn,
                         attention_factor,
                         interleaved,
                         ..
@@ -899,14 +842,9 @@ impl<B: GpuApi> Run<'_, B> {
             } => {
                 let ([q_t, k_t], window) = self.windowed([*q, *k]);
                 let (positions_t, pos0, _) = self.rowed(*positions);
-                if window.row0 == 0 && pos0 == 0 && *original_max_position > 0 && *head_dim > 0 {
-                    let (low_dim, high_dim) = yarn_ramp_bounds(
-                        *head_dim,
-                        *theta,
-                        *beta_fast,
-                        *beta_slow,
-                        *original_max_position,
-                    );
+                if window.row0 == 0 && pos0 == 0 && yarn.original_max_position > 0 && *head_dim > 0
+                {
+                    let (low_dim, high_dim) = yarn.ramp(*head_dim, *theta);
                     if self.try_elemwise_rope(
                         *q,
                         Some(*k),
@@ -919,7 +857,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *interleaved,
                         false,
                         [0, 0, 0],
-                        *factor,
+                        yarn.factor,
                         low_dim,
                         high_dim,
                         *attention_factor,
@@ -936,11 +874,8 @@ impl<B: GpuApi> Run<'_, B> {
                     pos0,
                     *head_dim,
                     *theta,
-                    *factor,
-                    *beta_fast,
-                    *beta_slow,
+                    *yarn,
                     *attention_factor,
-                    *original_max_position,
                     *interleaved,
                 )
             }
@@ -1085,12 +1020,19 @@ impl<B: GpuApi> Run<'_, B> {
         &self,
         m: &poem_ir::ResBlendMatch,
     ) -> Result<(), crate::kernels_slang::Error> {
-        let (y, prefix) = (self.tensor(m.y), self.tensor(m.prefix));
+        let (y, prefix) = (self.placed(m.y), self.placed(m.prefix));
         let (weight, proj) = (self.tensor(m.weight), self.tensor(m.proj));
+        // (a stack is cut out of several values, so it starts at its binding)
         let blocks: Vec<Tensor> = m.blocks.iter().map(|b| self.tensor(*b)).collect();
         let stacked = |blocks: &[Tensor]| {
             crate::kernels_slang::elemwise::norm::res_blend(
-                self.ctx, prefix, blocks, weight, m.eps, proj, y,
+                self.ctx,
+                prefix,
+                (blocks, 0),
+                weight,
+                m.eps,
+                proj,
+                y,
             )
         };
         let scattered = || {
@@ -1104,14 +1046,24 @@ impl<B: GpuApi> Run<'_, B> {
                         y.rows, y.width
                     ),
                 })?;
-            let mut cands = blocks.clone();
+            let mut cands: Vec<_> = m.blocks.iter().map(|b| self.placed(*b)).collect();
             cands.push(prefix);
             crate::kernels_slang::elemwise::blend::scattered(
                 self.ctx, &cands, weight, m.eps, proj, run, y,
             )
         };
-        if blocks.len() < 2 {
-            return stacked(&blocks);
+        if let [] | [_] = m.blocks[..] {
+            let block = m.blocks.first().map(|b| self.placed(*b));
+            let (blocks, first) = (block.map(|b| b.of), block.map_or(0, |b| b.at));
+            return crate::kernels_slang::elemwise::norm::res_blend(
+                self.ctx,
+                prefix,
+                (blocks.as_slice(), first),
+                weight,
+                m.eps,
+                proj,
+                y,
+            );
         }
         // Where the blocks lie is each rung's own: a naming sink is told both.
         if let Some(names) = self.ctx.naming() {
@@ -1122,7 +1074,7 @@ impl<B: GpuApi> Run<'_, B> {
             names.join();
             return Ok(());
         }
-        match self.stacked_blocks(&blocks, y)? {
+        match self.stacked_blocks(&blocks, *y)? {
             Some(blocks) => stacked(&blocks),
             None => scattered(),
         }

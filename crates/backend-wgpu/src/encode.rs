@@ -166,7 +166,7 @@ fn label(name: &'static str, fire: Fire, args: &[ArgValue]) -> std::borrow::Cow<
             ArgValue::U32(v) => v.to_string(),
             ArgValue::F32(v) => format!("{v}"),
             ArgValue::Zeros(words) => format!("0x{words}"),
-            ArgValue::Buffer(_) | ArgValue::BufferMut(_) => continue,
+            ArgValue::Buffer(..) | ArgValue::BufferMut(..) => continue,
         };
         let _ = write!(key, "{}{scalar}", if first { " s=" } else { "," });
         first = false;
@@ -268,7 +268,7 @@ impl Encode for Sink<'_> {
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
-        Ok(ArgValue::Buffer(NIL))
+        Ok(ArgValue::Buffer(NIL, None))
     }
 
     fn target(&self) -> Target {
@@ -311,6 +311,7 @@ impl Sink<'_> {
                     format!("not instantiated at the {} tier", fire.tier.name()),
                 )
             })?;
+        backend_gpu::kernels_slang::reads(fire, pipeline.elements, args)?;
         let core = self.device.core();
         let limits = &core.limits;
         let groups = backend_gpu::workgroups(
@@ -342,24 +343,15 @@ impl Sink<'_> {
         let mut words: Vec<u8> = Vec::with_capacity(64);
         for arg in args {
             match *arg {
-                ArgValue::Buffer(handle) | ArgValue::BufferMut(handle) => {
-                    let mutable = matches!(arg, ArgValue::BufferMut(_));
+                ArgValue::Buffer(handle, _) | ArgValue::BufferMut(handle, _) => {
+                    let mutable = matches!(arg, ArgValue::BufferMut(..));
                     if handle == NIL {
                         views.push(self.dummy_view(exact_views, &mut nils));
                         writes.push(false);
                         continue;
                     }
-                    let binding = self.handles.get(handle).ok_or_else(|| {
-                        Sink::refuse(
-                            fire,
-                            Fault::Unbound {
-                                what: format!(
-                                    "handle {handle} at argument {}, which no row answers",
-                                    views.len()
-                                ),
-                            },
-                        )
-                    })?;
+                    let binding =
+                        (self.handles.bound(handle)).map_err(|fault| Sink::refuse(fire, fault))?;
                     let remaining = binding.extent().min(binding.remaining());
                     if remaining == 0 {
                         if mutable {
@@ -693,7 +685,7 @@ impl Encode for Sink<'_> {
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
-        Ok(ArgValue::Buffer(NIL))
+        Ok(ArgValue::Buffer(NIL, None))
     }
 
     fn target(&self) -> Target {

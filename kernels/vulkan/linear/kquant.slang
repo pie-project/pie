@@ -157,6 +157,9 @@ float2 strip_sum(float2 v, uint lane, uint slice) {
 #endif
 }
 
+#if defined(PIE_SUBGROUP)
+[Lanes(LANES)]
+#endif
 [numthreads(32, PIE_SLICES, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint lane = local.x;

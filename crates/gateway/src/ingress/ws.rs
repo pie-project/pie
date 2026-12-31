@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     extract::{
         State,
@@ -8,10 +10,10 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 
-use crate::GatewayState;
-use crate::ingress::identity;
+use crate::ingress::{identity, stream::unanswered};
 use crate::session::{Identity, SessionError, TokenRx, TurnInput};
 use crate::worker::{MAX_CLIENT_FRAME_BYTES, MAX_CLIENT_FRAME_RECV_BYTES};
+use crate::{Beat, GatewayState};
 use client::ClientMessage;
 use fabric::gateway::{Priority, Tokens};
 
@@ -118,7 +120,54 @@ impl LiveTurns {
     }
 }
 
-type Tx = futures::stream::SplitSink<WebSocket, Message>;
+/// What a client is told by, one that reads nothing for a beat's while taken
+/// for gone.
+struct Tx {
+    to: futures::stream::SplitSink<WebSocket, Message>,
+    within: Duration,
+}
+
+impl Tx {
+    /// Whether it went out.
+    async fn send(&mut self, message: Message) -> bool {
+        let sent = tokio::time::timeout(self.within, self.to.send(message)).await;
+        matches!(sent, Ok(Ok(())))
+    }
+}
+
+/// The pings a client has not answered. They are counted, not timed: while a
+/// turn is handed on, nobody listens and none is sent.
+struct Asked {
+    ping: tokio::time::Interval,
+    most: u32,
+    unanswered: u32,
+}
+
+impl Asked {
+    fn new(beat: Beat) -> Asked {
+        let mut ping = tokio::time::interval(beat.every);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let most = beat.within.div_duration_f32(beat.every).ceil() as u32;
+        Asked {
+            ping,
+            most,
+            unanswered: 0,
+        }
+    }
+
+    /// Any frame says the client is there.
+    fn heard<T>(&mut self, frame: T) -> T {
+        self.unanswered = 0;
+        frame
+    }
+
+    /// A ping is due; `false`: as many went unanswered as may.
+    async fn due(&mut self) -> bool {
+        self.ping.tick().await;
+        self.unanswered += 1;
+        self.unanswered <= self.most
+    }
+}
 
 /// Says `why` to the request `corr` names and goes on serving. A failure
 /// with no request to say it to ends the socket instead: nothing the client
@@ -128,7 +177,7 @@ async fn answer(tx: &mut Tx, corr: Option<u32>, why: &str) -> bool {
         end(tx, None, why).await;
         return false;
     }
-    tx.send(refusal(corr, why)).await.is_ok()
+    tx.send(refusal(corr, why)).await
 }
 
 /// Ends the socket over `why`, answered under `corr` where there is one and
@@ -136,24 +185,43 @@ async fn answer(tx: &mut Tx, corr: Option<u32>, why: &str) -> bool {
 /// close hears why, and so does the server log.
 async fn end(tx: &mut Tx, corr: Option<u32>, why: &str) {
     tracing::warn!("closing a client socket: {why}");
-    let _ = tx.send(refusal(corr, why)).await;
+    tx.send(refusal(corr, why)).await;
     // A close frame's reason is at most 123 bytes.
     let mut cut = why.len().min(123);
     while !why.is_char_boundary(cut) {
         cut -= 1;
     }
-    let _ = tx
-        .send(Message::Close(Some(CloseFrame {
-            code: close_code::POLICY,
-            reason: why[..cut].into(),
-        })))
-        .await;
+    tx.send(Message::Close(Some(CloseFrame {
+        code: close_code::POLICY,
+        reason: why[..cut].into(),
+    })))
+    .await;
 }
 
 async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
-    let (mut tx, mut rx_ws) = socket.split();
+    let (to, mut rx_ws) = socket.split();
+    let within = state.beat.within;
+    let (mut tx, mut asked) = (Tx { to, within }, Asked::new(state.beat));
+    let gone = unanswered(state.beat);
 
-    let first = match read_first_turn(&mut rx_ws).await {
+    let first = loop {
+        tokio::select! {
+            frame = rx_ws.next() => {
+                if let Some(first) = first_turn(asked.heard(frame)) {
+                    break first;
+                }
+            }
+            there = asked.due() => {
+                if !there {
+                    break Err(Some((None, gone.clone())));
+                }
+                if !tx.send(Message::Ping(Default::default())).await {
+                    break Err(None);
+                }
+            }
+        }
+    };
+    let first = match first {
         Ok(req) => req,
         Err(Some((corr, why))) => return end(&mut tx, corr, &why).await,
         Err(None) => return,
@@ -214,7 +282,7 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
                 TurnEvent::Item(Tokens::Chunk(msg)) => {
                     match encode(&msg) {
                         Some(bytes) => {
-                            if tx.send(Message::Binary(bytes.into())).await.is_err() {
+                            if !tx.send(Message::Binary(bytes.into())).await {
                                 break;
                             }
                         }
@@ -222,11 +290,7 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
                     }
                 }
                 TurnEvent::Item(Tokens::Eos) => {
-                    if tx
-                        .send(Message::Text(turn_done_json().into()))
-                        .await
-                        .is_err()
-                    {
+                    if !tx.send(Message::Text(turn_done_json().into())).await {
                         break;
                     }
                 }
@@ -240,7 +304,17 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
                 }
             },
 
-            incoming = rx_ws.next() => match incoming {
+            there = asked.due() => {
+                if !there {
+                    end(&mut tx, None, &gone).await;
+                    break;
+                }
+                if !tx.send(Message::Ping(Default::default())).await {
+                    break;
+                }
+            },
+
+            incoming = rx_ws.next() => match asked.heard(incoming) {
                 Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => match read(&frame) {
                     Ok(Incoming::Turn(req)) if req.message.uses_handles() => {
                         let corr = req.message.corr_id();
@@ -286,19 +360,20 @@ fn is_launch(req: &TurnInput) -> bool {
     req.message.starts_work()
 }
 
-async fn read_first_turn(
-    rx_ws: &mut futures::stream::SplitStream<WebSocket>,
-) -> Result<TurnInput, Option<(Option<u32>, String)>> {
-    loop {
-        match rx_ws.next().await {
-            Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => match read(&frame) {
-                Ok(Incoming::Turn(req)) => return Ok(*req),
-                Ok(Incoming::Cancel) => continue,
-                Err(why) => return Err(Some((corr_of(&frame), why))),
-            },
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Err(None),
-            Some(Ok(_)) => continue,
-        }
+/// The turn a session begins with, or why there is none; `None` where
+/// `frame` says nothing of it.
+#[allow(clippy::type_complexity)]
+fn first_turn(
+    frame: Option<Result<Message, axum::Error>>,
+) -> Option<Result<TurnInput, Option<(Option<u32>, String)>>> {
+    match frame {
+        Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => match read(&frame) {
+            Ok(Incoming::Turn(req)) => Some(Ok(*req)),
+            Ok(Incoming::Cancel) => None,
+            Err(why) => Some(Err(Some((corr_of(&frame), why)))),
+        },
+        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => Some(Err(None)),
+        Some(Ok(_)) => None,
     }
 }
 

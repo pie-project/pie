@@ -1,12 +1,9 @@
-# Kyutai's Mimi codec (`load("//lib/mimi.poem", ...)`): the SEANet encoder
-# and decoder, the frame-rate down- and upsampling, the encoder's and
-# decoder's transformers and the split residual quantizer, each a reading of
-# its own, as Transformers' `MimiModel` computes them. A program serving the
-# codec alone and one carrying it beside a speech model both build it here.
-# Its transformers' projections are the group `proj`, its quantizer's tables
-# and projections `dense`.
+# Kyutai's Mimi codec (`load("//lib/mimi.poem", ...)`): the SEANet encoder and
+# decoder, the frame-rate down- and upsampling, the encoder's and decoder's
+# transformers and the split residual quantizer, each a reading of its own, as
+# Transformers' `MimiModel` computes them. A program serving the codec alone
+# and one carrying it beside a speech model both build it here.
 
-load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "elu", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 
@@ -52,7 +49,9 @@ def seanet_resblock(ch, compress, kernel):
 
     return module(s, forward)
 
-def seanet_encoder(c, reads):
+def seanet_encoder(c, clips):
+    """The encoder of the audio `clips` states (`most(...)`, `made_for(...)`
+    of `mimi_clip`)."""
     enc_ratios = list(reversed(c.ratios))
     s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
     s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
@@ -74,18 +73,18 @@ def seanet_encoder(c, reads):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch, rows = reads.audio)
+        x = arm.input("audio", "voxel", c.audio_ch, rows = clips)
         x = s.first(x, grid, s_first)[0]
         for blk, down, r in zip(s.blocks, s.downs, enc_ratios):
             x = elu(blk(x, grid))
             x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [r, 0, 0], time_pad = "causal zero"))
         x = s.last(elu(x), grid, s_last)[0]
-        output("features", x, grid = grid)
+        output("fine", x, grid = grid)
         return x
 
     return module(s, forward)
 
-def seanet_decoder(c, reads):
+def seanet_decoder(c):
     s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
     s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
     k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
@@ -112,7 +111,7 @@ def seanet_decoder(c, reads):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.fine)
+        x = arm.input("fine", "voxel", c.hidden)
         x = s.first(x, grid, s_first)[0]
         for up, blk, r in zip(s.ups, s.blocks, c.ratios):
             x = up(elu(x), grid, k2_up)[0]
@@ -124,7 +123,7 @@ def seanet_decoder(c, reads):
 
     return module(s, forward)
 
-def frame_downsample(c, reads):
+def frame_downsample(c):
     k = 2 * c.down_stride
     # The release pads the front of time with the first frame, not zeros.
     s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], time_pad = "causal replicate")
@@ -134,14 +133,14 @@ def frame_downsample(c, reads):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.fine)
+        x = arm.input("fine", "voxel", c.hidden)
         x, grid = s.conv(x, grid, s_down)
-        output("features", x, grid = grid)
+        output("coarse", x, grid = grid)
         return x
 
     return module(s, forward)
 
-def frame_upsample(c, reads):
+def frame_upsample(c):
     # Depthwise ConvTranspose1d (groups = hidden, stride = 2, k = 4) realized as
     # two causal depthwise 2-tap convs (one per output phase) + interleave +
     # 2x temporal pixel_shuffle.
@@ -153,14 +152,14 @@ def frame_upsample(c, reads):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.coarse)
+        x = arm.input("coarse", "voxel", c.hidden)
         parts = [p(x, grid, k2_dw)[0] for p in s.phases]
         packed = ops.gather.concat_cols(parts)
         cols = iota_like(packed, r * c.hidden)
         at = (cols % r) * c.hidden + (cols // r)
         interleaved = packed.gather_cols(at)
         y, grid = ops.conv.pixel_shuffle(interleaved, grid, [r, 1, 1])
-        output("features", y, grid = grid)
+        output("fine", y, grid = grid)
         return y
 
     return module(s, forward)
@@ -174,28 +173,24 @@ def mimi_tf_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = layernorm(dim, eps = c.eps),
-        q = linear(dim, c.heads * hd, group = "proj"),
-        k = linear(dim, c.kv_heads * hd, group = "proj"),
-        v = linear(dim, c.kv_heads * hd, group = "proj"),
-        o = linear(c.heads * hd, dim, group = "proj"),
+        q = linear(dim, c.heads * hd),
+        k = linear(dim, c.kv_heads * hd),
+        v = linear(dim, c.kv_heads * hd),
+        o = linear(c.heads * hd, dim),
         attn_scale = weight([dim], dtype.f32),
         mlp_norm = layernorm(dim, eps = c.eps),
-        fc1 = linear(dim, c.inter, group = "proj"),
-        fc2 = linear(c.inter, dim, group = "proj"),
+        fc1 = linear(dim, c.inter),
+        fc2 = linear(c.inter, dim),
         mlp_scale = weight([dim], dtype.f32),
         kv = state([tokens, 2, c.kv_heads, hd]),
     )
 
-    def forward(s, y, arm, positions):
+    def forward(s, y, positions):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        if ahead == None:
-            o = attend(q, arm, s.kv, c.heads, c.kv_heads, hd, sm_scale, window = c.window)
-        else:
-            plan = ops.attn.plan(arm, c.heads, c.kv_heads, hd, c.window)
-            o = ops.attn.paged(q, plan, arm.kv(s.kv), c.window, hd, c.kv_heads, sm_scale, causal = False, ahead = ahead)
+        k, v = s.kv.append(k, v)
+        o = ops.attention(q, k, v, hd, sm_scale, window = c.window, causal = ahead == None, ahead = ahead)
         ao = (s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype)
         y = residual_add(ao, y)
         m = s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False))
@@ -204,19 +199,107 @@ def mimi_tf_layer(c):
 
     return module(s, forward)
 
-def mimi_transformer(c):
+def codec_dims(layers, hidden, heads, inter, window, ahead = None):
+    """A codec stage's transformer (`codec_stage`): rotary over every head, its keys those of
+    the last `window` rows and of the `ahead` after it."""
+    return struct(
+        layers = layers,
+        hidden = hidden,
+        heads = heads,
+        kv_heads = heads,
+        head_dim = hidden // heads,
+        inter = inter,
+        window = window,
+        ahead = ahead,
+        theta = 10000.0,
+        eps = 1e-5,
+    )
+
+def codec_stage(d, width_in, width_out):
+    """One of the transformers (`mimi_tf_layer`) a codec of stages runs, of
+    dimensions `d` (`codec_dims`), between its projections, or one that reads
+    or leaves its rows as they come (`width_in`, `width_out` none). A row's
+    columns are the rows of the next stage's, the earlier first, where that
+    one runs at a higher rate."""
+    s = struct(
+        input = linear(width_in, d.hidden) if width_in != None else None,
+        layers = [mimi_tf_layer(d) for _ in range(d.layers)],
+        output = linear(d.hidden, width_out) if width_out != None else None,
+    )
+
+    def forward(s, x, arm):
+        positions = arm.positions()
+        if s.input != None:
+            x = s.input(x)
+        for layer in s.layers:
+            x = layer(x, positions)
+        return s.output(x) if s.output != None else x
+
+    return module(s, forward)
+
+def rows_input(arm, width, default = None):
+    """The rows a stage reads of the one before it, named by their width: an
+    input is one width under a name. `default` of them at the default
+    length."""
+    return arm.input("frames.{}".format(width), "row", width, default = default)
+
+def mimi_transformer(c, name = "frames"):
+    """The transformer over a clip's frames, its input named `name`."""
     s = struct(
         layers = [mimi_tf_layer(c) for _ in range(c.layers)],
     )
 
     def forward(s, arm):
         positions = arm.positions()
-        y = arm.input("frames", dtype.bf16, "row", c.hidden)
+        y = arm.input(name, "row", c.hidden)
         for layer in s.layers:
-            y = layer(y, arm, positions)
-        y = ops.gather.rows(y, arm.readout_rows())
+            y = layer(y, positions)
+        # (every frame's row, read where it lies)
         output("hidden", y)
         return y
+
+    return module(s, forward)
+
+def nearest_codes(left, books, norms):
+    """The codes `books` hold of `left` (f32) in turn: a book's nearest to what
+    the books before it left (the largest `2 x.c - |c|^2`, `norms` each code's
+    `|c|^2`), its row taken off."""
+    found = []
+    for book, norm in zip(books, norms):
+        near = ops.linear.matmul_f32(left, book) * 2.0 - norm
+        code = ops.sampling.argmax([near])
+        found.append(code)
+        left = left - book(code).cast(dtype.f32)
+    return found
+
+def mimi_listener(c, clips):
+    """The codec's half that hears, of dimensions `c`, the audio `clips` states
+    ([`seanet_encoder`]): its encoder, that one's transformer, the downsampling
+    and the first books' codes of a frame, `c.semantic_books` and
+    `c.acoustic_books` of them. Its rows are named `heard`, not `frames`, which
+    a model that carries it may name its own decoder's."""
+    n = c.semantic_books + c.acoustic_books
+    s = struct(
+        encoder = seanet_encoder(c, clips),
+        enc_tf = mimi_transformer(c, "heard"),
+        downsample = frame_downsample(c),
+        quantizer = struct(
+            sem_in = linear(c.hidden, c.codebook_dim),
+            ac_in = linear(c.hidden, c.codebook_dim),
+            books = [embed(c.codebook_size, c.codebook_dim) for _ in range(n)],
+            norms = [weight([c.codebook_size], dtype.f32) for _ in range(n)],
+        ),
+    )
+
+    def forward(s, encode, enc_tf, downsample, quantize):
+        s.encoder(encode)
+        s.enc_tf(enc_tf)
+        s.downsample(downsample)
+        q, first = s.quantizer, c.semantic_books
+        e = quantize.input("heard", "row", c.hidden)
+        found = nearest_codes(q.sem_in(e).read().cast(dtype.f32), q.books[:first], q.norms[:first])
+        found += nearest_codes(q.ac_in(e).read().cast(dtype.f32), q.books[first:], q.norms[first:])
+        output("codes", ops.gather.concat_cols(found))
 
     return module(s, forward)
 
@@ -224,12 +307,12 @@ def mimi_quantizer(c):
     n_books = c.semantic_books + c.acoustic_books
     size = c.codebook_size
     s = struct(
-        sem_in = linear(c.hidden, c.codebook_dim, group = "dense"),
-        ac_in = linear(c.hidden, c.codebook_dim, group = "dense"),
+        sem_in = linear(c.hidden, c.codebook_dim),
+        ac_in = linear(c.hidden, c.codebook_dim),
         # Each book's codes, and each code's squared norm of its row as held.
-        books = [embed(size, c.codebook_dim, group = "dense") for _ in range(n_books)],
+        books = [embed(size, c.codebook_dim) for _ in range(n_books)],
         norms = [weight([size], dtype.f32) for _ in range(n_books)],
-        out_proj = linear(c.codebook_dim, 2 * c.hidden, group = "dense"),
+        out_proj = linear(c.codebook_dim, 2 * c.hidden),
     )
 
     def forward(s, enc_arm, dec_arm):
@@ -237,17 +320,13 @@ def mimi_quantizer(c):
         # quantized by its books in turn: a book's nearest code to what the
         # books before it left (the largest `2 x.c - |c|^2`), its row taken
         # off. `codes` is each frame's code of every book, within its book.
-        e = enc_arm.input("frames", dtype.bf16, "row", c.hidden)
+        e = enc_arm.input("frames", "row", c.hidden)
         found = []
         book = 0
         for proj, books in [(s.sem_in, c.semantic_books), (s.ac_in, c.acoustic_books)]:
-            left = ops.gather.rows(proj(e), enc_arm.readout_rows()).cast(dtype.f32)
-            for _ in range(books):
-                near = ops.linear.matmul_f32(left, s.books[book]) * 2.0 - s.norms[book]
-                code = ops.sampling.argmax([near])
-                found.append(code)
-                left = left - s.books[book](code).cast(dtype.f32)
-                book += 1
+            left = proj(e).read().cast(dtype.f32)
+            found += nearest_codes(left, s.books[book:book + books], s.norms[book:book + books])
+            book += books
         output("codes", ops.gather.concat_cols(found))
 
         # Decoder codebook lookup of each code (`book * size` past its own
@@ -260,39 +339,24 @@ def mimi_quantizer(c):
             held = at.ge(first) * at.lt(first + size)
             row = s.books[book](within.cast(dtype.i32)).cast(dtype.f32) * held
             e = row if e == None else e + row
-        e = e.cast(dtype.bf16)
-        output("hidden", ops.gather.rows(s.out_proj(e), dec_arm.readout_rows()))
+        e = e.cast()
+        output("hidden", s.out_proj(e).read())
 
     return module(s, forward)
 
-def mimi_reads(c, frames):
-    """The most a lane of each of the codec's voxel inputs reads, of a clip
-    of at most `frames` code frames: the encoder's audio its samples, the
-    downsampler's and the decoder's frames its transformers' frames
-    (`down_stride` a code frame), the upsampler's its code frames. `frames`
-    None, where its release bounds no clip, says so of each
-    (`unbounded()`)."""
-    if frames == None:
-        return struct(audio = unbounded(), fine = unbounded(), coarse = unbounded())
-    return struct(
-        audio = most(frames * mimi_frame_samples(c)),
-        fine = most(frames * c.down_stride),
-        coarse = most(frames),
-    )
-
-def mimi_fields(c, frames):
+def mimi_fields(c, clips):
     """The codec's parts of dimensions `c` (`MIMI_24KHZ`), by field: the
     state a program holds them in, flat or as a module of its own, its
-    clips of at most `frames` code frames ([`mimi_reads`])."""
-    reads = mimi_reads(c, frames)
+    audio as `clips` states it ([`seanet_encoder`]); what each later part
+    reads follows of it."""
     return dict(
-        encoder = seanet_encoder(c, reads),
+        encoder = seanet_encoder(c, clips),
         enc_tf = mimi_transformer(c),
-        downsample = frame_downsample(c, reads),
+        downsample = frame_downsample(c),
         quantizer = mimi_quantizer(c),
-        upsample = frame_upsample(c, reads),
+        upsample = frame_upsample(c),
         dec_tf = mimi_transformer(c),
-        decoder = seanet_decoder(c, reads),
+        decoder = seanet_decoder(c),
     )
 
 def mimi_forward(s, encode, enc_tf, downsample, q_encode, q_decode, upsample, dec_tf, decode):
@@ -309,9 +373,8 @@ def mimi_forward(s, encode, enc_tf, downsample, q_encode, q_decode, upsample, de
 
 def mimi_codec(c, frames):
     """The codec of dimensions `c` as a module of its own, its forward
-    `mimi_forward`'s, its clips of at most `frames` code frames
-    (`mimi_reads`)."""
-    return module(struct(**mimi_fields(c, frames)), mimi_forward)
+    `mimi_forward`'s, its clips of at most `frames` code frames."""
+    return module(struct(**mimi_fields(c, most(mimi_clip(c, frames)))), mimi_forward)
 
 def mimi_frame_samples(c):
     """The audio samples one code frame of `c` spans."""
@@ -319,3 +382,7 @@ def mimi_frame_samples(c):
     for r in c.ratios:
         hop = hop * r
     return hop
+
+def mimi_clip(c, frames):
+    """The audio of `frames` code frames, as a clip."""
+    return [frames * mimi_frame_samples(c), 1, 1]

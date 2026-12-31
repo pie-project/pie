@@ -29,14 +29,15 @@ struct Arenas {
 
 impl<B: GpuApi> Run<'_, B> {
     /// Where byte `at` of handle `handle`'s binding lies among `arenas`: its
-    /// arena buffer (bound whole, the first two a fire names) and its word.
+    /// arena buffer (bound whole, the first two a fire names) and its 16-bit
+    /// value there.
     fn arena_place(
         &self,
         op: &'static str,
         arenas: &mut Arenas,
         (handle, at): (u32, u64),
         bytes: u64,
-    ) -> Result<(crate::kernels_slang::gather::rows::Space, u32), Error> {
+    ) -> Result<(crate::kernels_slang::gather::rows::Space, u64), Error> {
         use crate::kernels_slang::gather::rows::Space;
         let (buffer, base) = {
             let binding = self.handles().get(handle).ok_or_else(|| Error::Backend {
@@ -56,16 +57,12 @@ impl<B: GpuApi> Run<'_, B> {
             (binding.buffer().clone(), binding.offset())
         };
         let first = base + at;
-        if !first.is_multiple_of(4) {
+        if !first.is_multiple_of(2) {
             return Err(Error::Backend {
                 op,
-                detail: format!("a run at byte {first}, which is not a whole word"),
+                detail: format!("a run at byte {first}, inside a 16-bit value"),
             });
         }
-        let word = u32::try_from(first / 4).map_err(|_| Error::Backend {
-            op,
-            detail: format!("a run at byte {first}, past what a word offset addresses"),
-        })?;
         let slab = buffer.slab_id();
         let place = match arenas.bound.iter().position(|(id, _)| *id == slab) {
             Some(at) => at,
@@ -95,7 +92,7 @@ impl<B: GpuApi> Run<'_, B> {
             } else {
                 Space::ArenaB
             },
-            word,
+            first / 2,
         ))
     }
 
@@ -125,35 +122,28 @@ impl<B: GpuApi> Run<'_, B> {
             let bytes = u64::from(take) * row_bytes;
             let rows_at = u64::from(row0 + done) * row_bytes;
             let arena = self.arena_place(op, arenas, (rect.buf, rows_at), bytes)?;
-            if !at.is_multiple_of(4) || !bytes.is_multiple_of(4) {
-                return Err(Error::Backend {
-                    op,
-                    detail: format!("a pool run of {bytes} bytes at {at}, not whole words"),
-                });
-            }
-            let pool = (
-                Space::Segment(segment),
-                u32::try_from(at / 4).unwrap_or(u32::MAX),
-            );
-            let words = u32::try_from(bytes / 4).unwrap_or(u32::MAX);
+            let pool = (Space::Segment(segment), at / 2);
             let (from, to) = if into_slab {
                 (arena, pool)
             } else {
                 (pool, arena)
             };
-            runs.push(CopyRun { from, to, words });
+            let halves = bytes / 2;
+            runs.push(CopyRun { from, to, halves });
             done += take;
         }
         Ok(())
     }
 
-    /// Moves `runs` in one dispatch a [`crate::kernels_slang::gather::rows::COPY_RUNS`].
+    /// Moves `runs`, of rows of `row_bytes`, in one dispatch a [`crate::kernels_slang::gather::rows::COPY_RUNS`].
     fn rs_flush(
         &self,
         seat: &Seat,
         arenas: &Arenas,
         runs: &[crate::kernels_slang::gather::rows::CopyRun],
+        row_bytes: u64,
     ) -> Result<(), Error> {
+        let halves = !row_bytes.is_multiple_of(4);
         // A fire moving no run still dispatches its copies, empty, beside
         // the arena its planes lie in: its commands are its family's.
         use crate::kernels_slang::gather::rows::Space;
@@ -192,7 +182,7 @@ impl<B: GpuApi> Run<'_, B> {
                 .map(|run| crate::kernels_slang::gather::rows::CopyRun {
                     from: (remap(run.from.0), run.from.1),
                     to: (remap(run.to.0), run.to.1),
-                    words: run.words,
+                    halves: run.halves,
                 })
                 .collect();
             let a = if in_pool(first) { nil } else { a };
@@ -207,7 +197,8 @@ impl<B: GpuApi> Run<'_, B> {
                 b,
                 seat.pool_whole,
                 &runs,
-                seat.run_most,
+                seat.laid,
+                halves,
             );
         }
         // The arenas in their buffers' order, whatever run named one first:
@@ -223,7 +214,7 @@ impl<B: GpuApi> Run<'_, B> {
                 .map(|run| crate::kernels_slang::gather::rows::CopyRun {
                     from: (swap(run.from.0), run.from.1),
                     to: (swap(run.to.0), run.to.1),
-                    words: run.words,
+                    halves: run.halves,
                 })
                 .collect();
             return crate::kernels_slang::gather::rows::copy_runs(
@@ -232,7 +223,8 @@ impl<B: GpuApi> Run<'_, B> {
                 a,
                 seat.pool_whole,
                 &runs,
-                seat.run_most,
+                seat.laid,
+                halves,
             );
         }
         crate::kernels_slang::gather::rows::copy_runs(
@@ -241,7 +233,8 @@ impl<B: GpuApi> Run<'_, B> {
             b,
             seat.pool_whole,
             runs,
-            seat.run_most,
+            seat.laid,
+            halves,
         )
     }
 
@@ -315,7 +308,7 @@ impl<B: GpuApi> Run<'_, B> {
                 runs.push(crate::kernels_slang::gather::rows::CopyRun {
                     from,
                     to,
-                    words: u32::try_from(bytes / 4).unwrap_or(u32::MAX),
+                    halves: bytes / 2,
                 });
             }
             if let Some(run) = &plan.scatter {
@@ -335,7 +328,7 @@ impl<B: GpuApi> Run<'_, B> {
         }
         // Every lane's runs in one dispatch: however its rows lie in the
         // pool, the fire's commands are the same.
-        self.rs_flush(seat, &arenas, &runs)?;
+        self.rs_flush(seat, &arenas, &runs, row_bytes)?;
         Ok(ext)
     }
 
@@ -426,9 +419,9 @@ impl<B: GpuApi> Run<'_, B> {
             runs.push(crate::kernels_slang::gather::rows::CopyRun {
                 from,
                 to,
-                words: u32::try_from(bytes / 4).unwrap_or(u32::MAX),
+                halves: bytes / 2,
             });
         }
-        self.rs_flush(seat, &arenas, &runs)
+        self.rs_flush(seat, &arenas, &runs, row_bytes)
     }
 }

@@ -23,7 +23,7 @@ pub fn causal_conv1d_dilated(
     causal_conv1d_epilogue(x, weight, bias, state, conv_width, dilation, ConvOut::Silu)
 }
 
-pub(crate) fn causal_conv1d_epilogue(
+pub fn causal_conv1d_epilogue(
     x: &Value,
     weight: &Weight,
     bias: Option<&Weight>,
@@ -119,7 +119,6 @@ pub fn dyn_conv(
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta(
     qkv: &Value,
-    z: &Value,
     gates: &Value,
     state: ValueId,
     k_heads: u32,
@@ -127,14 +126,13 @@ pub fn gated_delta(
     k_dim: u32,
     v_dim: u32,
 ) -> Value {
-    gated_delta_product(qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, 1)
+    gated_delta_product(qkv, gates, state, k_heads, v_heads, k_dim, v_dim, 1)
 }
 
 /// [`gated_delta`] of `householder` updates a row (Gated DeltaProduct).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product(
     qkv: &Value,
-    z: &Value,
     gates: &Value,
     state: ValueId,
     k_heads: u32,
@@ -149,7 +147,6 @@ pub fn gated_delta_product(
     r.push(
         Ssm::GatedDelta {
             qkv: qkv.id(),
-            z: z.id(),
             gates: gates.id(),
             state,
             k_heads,
@@ -159,7 +156,7 @@ pub fn gated_delta_product(
             householder,
             y: y.id(),
         },
-        &[qkv, z, gates],
+        &[qkv, gates],
     );
     y
 }
@@ -200,7 +197,7 @@ pub fn kda(
 }
 
 /// Mamba-2's scan over the convolved `xbc` rows, gated by `silu(z)` and
-/// RMS-normed a group; bf16 rows `z` wide.
+/// RMS-normed a group; rows as wide as `z`, at its dtype.
 #[allow(clippy::too_many_arguments)]
 pub fn mamba2(
     xbc: &Value,
@@ -217,7 +214,7 @@ pub fn mamba2(
     state_dim: u32,
 ) -> Value {
     let r = xbc.rec();
-    let y = r.fresh(tensor(xbc.rows(), z.width(), Dtype::Bf16));
+    let y = r.fresh(tensor(xbc.rows(), z.width(), z.dtype()));
     r.push(
         Ssm::Mamba2 {
             xbc: xbc.id(),

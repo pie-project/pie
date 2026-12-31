@@ -6,7 +6,7 @@
 // Three passes over a scratch of two `[2·reach − 1, C]` f32 tables, `reach` the
 // farthest a key lies from its query (a clip's rows, or a chunked window's):
 //   1. `sinusoids`: P(r), r = rows − 1 − t, interleaved [sin(r·f_m), cos(r·f_m)];
-//   2. `project`:   R(r) = rel_k · P(r) (rel_k bf16 `[C, C]`, out by in);
+//   2. `project`:   R(r) = rel_k · P(r) (rel_k `[C, C]`, out by in);
 //   3. `attention`: one warp a (row, head), scoring key j as
 //      ((q_i + u)·k_j + (q_i + v)·R(i − j)) · sm_scale, online softmax.
 
@@ -37,9 +37,10 @@ __global__ void sinusoids(float* __restrict__ pe, int span, int c, float base)
 constexpr int TILE = 64;
 constexpr int KT = 16;
 
+template <class W>
 __global__ __launch_bounds__(256) void project(
     const float* __restrict__ pe,
-    const bf16* __restrict__ w,
+    const W* __restrict__ w,
     float* __restrict__ out,
     int span,
     int c)
@@ -59,7 +60,7 @@ __global__ __launch_bounds__(256) void project(
             const int o = o0 + rr;
             const int k = k0 + kk;
             a_s[kk][rr] = (t < span && k < c) ? pe[static_cast<size_t>(t) * c + k] : 0.f;
-            b_s[kk][rr] = (o < c && k < c) ? bf16_to_f32(w[static_cast<size_t>(o) * c + k]) : 0.f;
+            b_s[kk][rr] = (o < c && k < c) ? Elem<W>::to_f32(w[static_cast<size_t>(o) * c + k]) : 0.f;
         }
         __syncthreads();
 #pragma unroll
@@ -91,16 +92,16 @@ __global__ __launch_bounds__(256) void project(
 
 // One warp a (row, head): lane l holds the head's columns l, l + 32, ….
 // `rel` is `project`'s table, its zero distance at row `reach − 1`.
-template <int DPL>
+template <int DPL, class T>
 __global__ __launch_bounds__(128) void attention(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ k,
-    const bf16* __restrict__ v,
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
     const int* __restrict__ grid,
     const float* __restrict__ bias_u,
     const float* __restrict__ bias_v,
     const float* __restrict__ rel,
-    bf16* __restrict__ y,
+    T* __restrict__ y,
     int lanes,
     int rows,
     int reach,
@@ -117,12 +118,12 @@ __global__ __launch_bounds__(128) void attention(
     const int h = static_cast<int>(blockIdx.y);
     if (r >= rows || h >= heads) return;
     const int col = h * D + lane;
-    bf16* yo = y + static_cast<size_t>(r) * c + col;
+    T* yo = y + static_cast<size_t>(r) * c + col;
 
     Lane box;
     if (lane_of(grid, lanes, r + base, box) < 0) {
 #pragma unroll
-        for (int e = 0; e < DPL; ++e) yo[32 * e] = f32_to_bf16(0.f);
+        for (int e = 0; e < DPL; ++e) yo[32 * e] = Elem<T>::from_f32(0.f);
         return;
     }
     box.off -= base;
@@ -138,10 +139,10 @@ __global__ __launch_bounds__(128) void attention(
     end += box.off;
 
     float qu[DPL], qv[DPL], acc[DPL];
-    const bf16* qr = q + static_cast<size_t>(r) * c + col;
+    const T* qr = q + static_cast<size_t>(r) * c + col;
 #pragma unroll
     for (int e = 0; e < DPL; ++e) {
-        const float x = bf16_to_f32(qr[32 * e]);
+        const float x = Elem<T>::to_f32(qr[32 * e]);
         qu[e] = (x + bias_u[col + 32 * e]) * scale_log2;
         qv[e] = (x + bias_v[col + 32 * e]) * scale_log2;
         acc[e] = 0.f;
@@ -149,12 +150,12 @@ __global__ __launch_bounds__(128) void attention(
     float m = neg_inf();
     float l = 0.f;
     for (int j = begin; j < end; ++j) {
-        const bf16* kr = k + static_cast<size_t>(j) * c + col;
+        const T* kr = k + static_cast<size_t>(j) * c + col;
         const float* pr = rel + static_cast<size_t>(reach - 1 - (r - j)) * c + col;
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < DPL; ++e) {
-            s = fmaf(qu[e], bf16_to_f32(kr[32 * e]), s);
+            s = fmaf(qu[e], Elem<T>::to_f32(kr[32 * e]), s);
             s = fmaf(qv[e], pr[32 * e], s);
         }
         s = warp_sum(s);
@@ -163,13 +164,13 @@ __global__ __launch_bounds__(128) void attention(
         const float p = exp2f(s - m_new);
         l = l * rescale + p;
         m = m_new;
-        const bf16* vr = v + static_cast<size_t>(j) * c + col;
+        const T* vr = v + static_cast<size_t>(j) * c + col;
 #pragma unroll
-        for (int e = 0; e < DPL; ++e) acc[e] = fmaf(p, bf16_to_f32(vr[32 * e]), acc[e] * rescale);
+        for (int e = 0; e < DPL; ++e) acc[e] = fmaf(p, Elem<T>::to_f32(vr[32 * e]), acc[e] * rescale);
     }
     const float inv = l > 0.f ? 1.f / l : 0.f;
 #pragma unroll
-    for (int e = 0; e < DPL; ++e) yo[32 * e] = f32_to_bf16(acc[e] * inv);
+    for (int e = 0; e < DPL; ++e) yo[32 * e] = Elem<T>::from_f32(acc[e] * inv);
 }
 
 }

@@ -140,9 +140,12 @@ impl Run<'_> {
                     *sm_scale,
                     *chunks,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
+            }),
+            Attn::VoxelWindow { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
+                op: "attn.voxel_window",
             }),
             Attn::Channel {
                 q,
@@ -165,7 +168,7 @@ impl Run<'_> {
                     grid_v,
                     *head_dim,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
             }),
@@ -192,7 +195,7 @@ impl Run<'_> {
                     *how,
                     *sm_scale,
                     o_y.landing(),
-                    self.grid_base(*grid, *q),
+                    self.grid_base(*grid, *q)?,
                 )?;
                 l.land(o_y, v)
             }),
@@ -364,7 +367,7 @@ impl Run<'_> {
                     self.ctx(),
                     self.tensor(*request_of_token),
                     &pool,
-                    last_page_len,
+                    poem_exec::fire::reach::ByFireLane::whole(last_page_len),
                     self.tensor(*ends),
                 )
             }
@@ -482,7 +485,10 @@ impl Run<'_> {
                 self.tensor(*q),
                 self.tensor(*k),
                 self.tensor(*v),
-                self.tensor(*segments),
+                (
+                    self.tensor(*segments),
+                    self.segments_base("attn.dense", *segments, *q)?,
+                ),
                 *head_dim,
                 *sm_scale,
                 self.tensor(*o),
@@ -514,8 +520,8 @@ impl Run<'_> {
                         return Err(crate::lower::stablehlo::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model states \
-                                     none on: only an attention the model text spells \
-                                     `stated_group_mask()` reads a lane's mask"
+                                     none on: only an attention its text gives \
+                                     `mask = True` reads a lane's mask"
                                 .to_string(),
                         });
                     }
@@ -552,8 +558,14 @@ impl Run<'_> {
                     self.tensor(*q),
                     self.tensor(*k),
                     self.tensor(*v),
-                    self.tensor(*q_indptr),
-                    self.tensor(*kv_indptr),
+                    (
+                        self.tensor(*q_indptr),
+                        self.segments_base("attn.ragged", *q_indptr, *q)?,
+                    ),
+                    (
+                        self.tensor(*kv_indptr),
+                        self.segments_base("attn.ragged", *kv_indptr, *k)?,
+                    ),
                     *head_dim,
                     *kv_heads,
                     *sm_scale,
@@ -1157,9 +1169,6 @@ impl Run<'_> {
                 ratio,
                 entries,
             } => {
-                // The pool append that files these entries bounds its rows
-                // by the ratio they closed at.
-                self.boundaries.push((*boundary_pos, *ratio));
                 let Some(([state_kv, state_score], state_maps)) = self.pool_state(*pages) else {
                     return Err(crate::lower::stablehlo::Error::Unsupported {
                         op: "attn.pool_gather",
@@ -1213,18 +1222,15 @@ impl Run<'_> {
                 boundary_pos,
                 boundary_req,
                 pool: into,
-                write_page: _,
-                write_offset: _,
+                ratio,
+                ..
             } => crate::lower::attn::pool::kv_append(
                 self.ctx(),
                 self.tensor(*entries),
                 self.tensor(*boundary_pos),
                 self.tensor(*boundary_req),
                 self.pool(*into),
-                self.boundaries
-                    .iter()
-                    .find(|(v, _)| v == boundary_pos)
-                    .map(|&(_, r)| r),
+                *ratio,
             ),
             Attn::PoolLse {
                 q,

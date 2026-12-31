@@ -132,6 +132,22 @@ pub fn shipped_tree() -> Tree {
     shipped().tree.clone()
 }
 
+/// The name the file at `path` is shipped with pie by, where it is one of
+/// those (`share/pie/models/<name>`) and no overlaid file is served in its
+/// place.
+#[must_use]
+pub(crate) fn shipped_as(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let at = shipped().dir.as_ref()?.join(name);
+    let one = at.canonicalize().ok()? == path.canonicalize().ok()?;
+    let overlaid = (OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref())
+    .is_some_and(|over| over.files.iter().any(|(file, _)| file == name));
+    (one && !overlaid).then(|| name.to_string())
+}
+
 /// The directory currently overlaid onto the shipped catalog, if any.
 #[must_use]
 pub fn overlay_path() -> Option<PathBuf> {
@@ -349,10 +365,11 @@ pub fn identify_entry(
             }
         }
     });
-    let found = poem_compiler::identify::identify_entry(programs, source, metadata, |program| {
-        crate::tokenizers::refuses(program, checkpoint)
-    })
-    .map_err(|why| unread(why, &shut))?;
+    let held = |file: &str| checkpoint.join(file).is_file();
+    let ruled_out = |program: &_| crate::tokenizers::refuses(program, checkpoint);
+    let found =
+        poem_compiler::identify::identify_entry(programs, source, metadata, held, ruled_out)
+            .map_err(|why| unread(why, &shut))?;
     for (part, whole) in &found.within {
         tracing::debug!(
             "`{part}` reads {checkpoint:?} too, and only a piece of what `{whole}` reads: left out"
@@ -361,10 +378,10 @@ pub fn identify_entry(
     Ok(found.served)
 }
 
-pub use poem_compiler::identify::whole;
+pub use poem_compiler::identify::{files_tell, head_left, told_from_by_template, whole};
 
 /// The arguments `program`, its size or a form of it untold by its own, reads
-/// the checkpoint at `checkpoint` under
+/// the checkpoint at `checkpoint` under, by an import that `recodes` or not
 /// ([`poem_compiler::identify::args_told`]).
 ///
 /// # Errors
@@ -375,12 +392,13 @@ pub fn args_told(
     checkpoint: &Path,
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
+    recodes: bool,
 ) -> Result<Option<poem::Args>, Unidentified> {
     let entry = program.entry();
     let entry = entry.strip_suffix(".poem").unwrap_or(entry);
-    poem_compiler::identify::args_told(entry, program, source, metadata, |program| {
-        crate::tokenizers::refuses(program, checkpoint)
-    })
+    let held = |file: &str| checkpoint.join(file).is_file();
+    let ruled_out = |program: &_| crate::tokenizers::refuses(program, checkpoint);
+    poem_compiler::identify::args_told(entry, program, source, metadata, recodes, held, ruled_out)
 }
 
 /// `why` no entry was found, with those of `shut` that did not open: the one
@@ -485,24 +503,6 @@ fn importers() -> Vec<PathBuf> {
         .collect()
 }
 
-/// That the artifact at `artifact` was imported by other rules than the
-/// importer of `arch` holds now, said; None where they are the same, where it
-/// records none, and where there is no importer to compare with.
-#[must_use]
-pub fn rules_changed(arch: &crate::arch::Arch, artifact: &Path) -> Option<String> {
-    use checkpoint::file::{serve::RULES_KEY, zt::read_attributes};
-    let importer = arch.open().ok()?.importer()?;
-    let recorded = read_attributes(artifact).ok()?.remove(RULES_KEY)?;
-    let now = poem::star::rules::digest(&importer).ok()?;
-    (recorded != now).then(|| {
-        format!(
-            "it was imported by other rules than `{}` holds now, and its weights may be laid \
-             otherwise than this program reads them: import it again",
-            importer.display()
-        )
-    })
-}
-
 /// Serves the architecture `arch` names under its arguments over the
 /// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
 /// own: the deployment every lookup by its name finds from now on. A `.zt`
@@ -510,16 +510,23 @@ pub fn rules_changed(arch: &crate::arch::Arch, artifact: &Path) -> Option<String
 /// `platform` at load: arguments that read fewer of them (fewer layers)
 /// serve, and a tensor the program reads and the file lacks is refused by
 /// name; a weight stored at a format in `unread`, which the serving engine
-/// has no kernel for as stored, is held widened. A release is read through
-/// the program's own import.
+/// has no kernel for as stored, is held widened, and a program that computes
+/// in f16 where no argument says so computes in bf16 on a platform with no f16
+/// kernels, or where its f16 products read codes, which a line says. A
+/// release is read through the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
-    unread: &[poem::Dtype],
+    unread: &[poem::Unread],
 ) -> Result<Deployment, Refused> {
     let kv = arch.kv()?;
-    let program = arch.open()?;
+    let mut program = arch.open()?;
+    if let Some(platform) = platform
+        && checkpoint::file::serve::is_artifact(checkpoint)
+    {
+        program = without_f16(program, arch, platform)?;
+    }
     // Named by its entry and its arguments, as an import spells it.
     let stem = Path::new(program.entry())
         .file_stem()
@@ -527,12 +534,9 @@ pub fn serve_program(
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
     // A release is read as its import reads it: the files it names alone.
-    let src = checkpoint::file::snapshot::open_read(checkpoint, program.checkpoint_files())
+    let src = checkpoint::file::snapshot::open_read(checkpoint, program.files_read_at(checkpoint))
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
-        if let Some(changed) = rules_changed(arch, checkpoint) {
-            tracing::warn!("{}: {changed}", checkpoint.display());
-        }
         let formats = checkpoint::file::formats::artifact_formats(&src)
             .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
         let platform = platform.ok_or_else(|| {
@@ -541,9 +545,26 @@ pub fn serve_program(
                  the boot names none"
             ))
         })?;
+        let halves = poem_compiler::catalog::f16_by_default(&program);
         let served = Deployment::of_canonical(
             program, &name, &src, &formats, None, kv, 1, 1, platform, unread,
         )?;
+        let args = served.served.program.args();
+        let halves: Vec<String> = (halves.iter())
+            .filter(|arg| args.get(arg).is_some())
+            .map(|arg| format!("{arg}=bf16"))
+            .collect();
+        if !halves.is_empty() {
+            tracing::warn!(
+                "{}: its weights are stored in codes, which no engine reads in f16: `{name}` \
+                 computes in bf16, as `{}` states",
+                checkpoint.display(),
+                halves.join(" ")
+            );
+        }
+        for widened in served.widened(&src, &formats) {
+            tracing::warn!("{}: {widened}", checkpoint.display());
+        }
         if let Some(apart) = served.held_apart(&src) {
             tracing::warn!("{}: {apart}", checkpoint.display());
         }
@@ -551,8 +572,38 @@ pub fn serve_program(
     } else {
         Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };
+    let held = &deployment.served;
+    let plain = (held.program).computes_plain(&src, &held.knobs.precisions);
+    for line in held.program.warns().into_iter().chain(plain) {
+        tracing::warn!("{line}");
+    }
     serve(deployment.clone());
     Ok(deployment)
+}
+
+/// `program`, `arch` opened, as `platform` computes it: in bf16 where it
+/// computes in f16 unstated and the platform has no f16 kernels.
+fn without_f16(
+    program: poem::star::Program,
+    arch: &crate::arch::Arch,
+    platform: poem::Platform,
+) -> Result<poem::star::Program, Refused> {
+    let unstated = poem_compiler::catalog::f16_unstated(&program, platform);
+    if unstated.is_empty() {
+        return Ok(program);
+    }
+    let mut arch = arch.clone();
+    for name in &unstated {
+        arch.args.set(name, poem::Arg::Str("bf16".into()));
+    }
+    let stated: Vec<String> = unstated.iter().map(|name| format!("{name}=bf16")).collect();
+    tracing::warn!(
+        "`{}` computes in f16 as released, and {platform:?} has no f16 kernels: it computes in \
+         bf16 here, as `{}` states",
+        program.entry(),
+        stated.join(" ")
+    );
+    arch.open()
 }
 
 /// Serves `deployment`, a program's, in place of the one served: what a

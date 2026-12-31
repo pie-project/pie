@@ -137,9 +137,20 @@ fn layout_of(
     plan: &LaunchStagePlan,
     regions: &[Region],
     descriptors: &[ValueDesc],
-) -> std::result::Result<Layout, String> {
-    let launches = launches(plan, regions, descriptors).map_err(|why| why.to_string())?;
-    lay_out_launches(plan, &launches, descriptors).map_err(|why: TooLarge| format!("{why:?}"))
+) -> Result<Layout> {
+    let launches = launches(plan, regions, descriptors)
+        .map_err(|why| Fault::program("program::launch", why.to_string()))?;
+    lay_out_launches(plan, &launches, descriptors).map_err(|why| match why {
+        TooLarge::Bound { bytes, limit } => Fault::Ceiling {
+            what: "bytes in one piece for a step of a guest's program",
+            need: bytes,
+            have: limit,
+        },
+        why @ TooLarge::Overflow => Fault::program(
+            "program::launch",
+            format!("a stage's scratch does not fit: {why}"),
+        ),
+    })
 }
 
 /// The layout [`layout_of`] takes, over `run`: a view's offset its
@@ -722,12 +733,7 @@ impl Grouped {
         let row_indices =
             tables.take(u64::from(indexed_rows(plan, rows_bound)) * size_of::<u32>() as u64)?;
 
-        let scratch_layout = layout_of(plan, regions, descriptors).map_err(|why| {
-            Fault::program(
-                "program::launch",
-                format!("this fire's scratch does not fit: {why}"),
-            )
-        })?;
+        let scratch_layout = layout_of(plan, regions, descriptors)?;
         // Zero descriptor, parameter, and channel strides share each table across lanes.
         let base = GroupLayout {
             lane_count: GROUPED_LANES,
@@ -1241,14 +1247,7 @@ impl Prepared {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let total = layout_of(plan, regions, &descriptors)
-            .map_err(|why| {
-                Fault::program(
-                    "program::launch",
-                    format!("a stage's scratch does not fit: {why}"),
-                )
-            })?
-            .total;
+        let total = layout_of(plan, regions, &descriptors)?.total;
         lane_word(LANE_SCRATCH, total)
     }
 
@@ -1312,12 +1311,7 @@ impl Prepared {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let scratch_layout = layout_of(plan, regions, &descriptors).map_err(|why| {
-            Fault::program(
-                "program::launch",
-                format!("this fire's scratch does not fit: {why}"),
-            )
-        })?;
+        let scratch_layout = layout_of(plan, regions, &descriptors)?;
         let scratch_stride = lane_word(LANE_SCRATCH, scratch_layout.total)?;
         let temporary_offset = lane_word(LANE_TEMPORARY, scratch_layout.temporary)?;
 

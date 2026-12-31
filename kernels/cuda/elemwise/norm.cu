@@ -1,5 +1,6 @@
 #include "elemwise/row.cuh"
 #include "prim/voxels.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
 
@@ -15,10 +16,12 @@ __global__ void rmsnorm(
     int y_row_stride,
     float eps,
     int heads,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    rmsnorm_row<T, BLOCK, false>(
-        x, weight, y, hidden, x_row_stride, y_row_stride, eps, heads, win);
+    windowed<&rmsnorm_row<T, BLOCK, false>>(
+        win, by_rows(x, x_row_stride * heads), weight,
+        by_rows(y, y_row_stride * heads), hidden, x_row_stride,
+        y_row_stride, eps, heads);
 }
 
 template <class T, int BLOCK = 256>
@@ -31,25 +34,23 @@ __global__ void rmsnorm_plus_one(
     int y_row_stride,
     float eps,
     int heads,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    rmsnorm_row<T, BLOCK, true>(
-        x, weight, y, hidden, x_row_stride, y_row_stride, eps, heads, win);
+    windowed<&rmsnorm_row<T, BLOCK, true>>(
+        win, by_rows(x, x_row_stride * heads), weight,
+        by_rows(y, y_row_stride * heads), hidden, x_row_stride,
+        y_row_stride, eps, heads);
 }
 
 // Each row's sum of squares, f32: one rank's term of a row norm whose row
 // the ranks split, summed across them before `rmsnorm_by` reads it.
 template <class T, int BLOCK = 256>
-__global__ void sum_squares(
-    const T* __restrict__ x,
-    float* __restrict__ ss,
-    int width,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void sum_squares_rows(Live live, const T* __restrict__ x,
+                                                 float* __restrict__ ss, int width)
 {
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
-    const T* xr = x + static_cast<long long>(plane_row) * width;
+    if (live.past<int>(row)) return;
+    const T* xr = x + static_cast<long long>(row) * width;
     float local = 0.f;
     for (int i = threadIdx.x; i < width; i += BLOCK) {
         const float v = Elem<T>::to_f32(xr[i]);
@@ -57,29 +58,30 @@ __global__ void sum_squares(
     }
     __shared__ float buf[BLOCK];
     const float sum = block_reduce_sum_fast<BLOCK>(local, buf);
-    if (threadIdx.x == 0) ss[plane_row] = sum;
+    if (threadIdx.x == 0) ss[row] = sum;
+}
+
+template <class T, int BLOCK = 256>
+__global__ void sum_squares(const T* __restrict__ x, float* __restrict__ ss, int width,
+                            FireWindow win)
+{
+    windowed<&sum_squares_rows<T, BLOCK>>(win, by_rows(x, width), by_rows(ss, 1), width);
 }
 
 // `x / sqrt(ss / whole + eps)` times the weight (`WEIGHT` 0: none, 1: the
 // weight, 2: one plus it): a row norm over a share `width` wide of a row
 // `whole` wide, its sum of squares `ss` stated a row.
 template <class T, int WEIGHT, int BLOCK = 256>
-__global__ void rmsnorm_by(
-    const T* __restrict__ x,
-    const float* __restrict__ ss,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    int width,
-    float whole,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_by_rows(Live live, const T* __restrict__ x,
+                                                const float* __restrict__ ss,
+                                                const T* __restrict__ weight, T* __restrict__ y,
+                                                int width, float whole, float eps)
 {
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
-    const T* xr = x + static_cast<long long>(plane_row) * width;
-    T* yr = y + static_cast<long long>(plane_row) * width;
-    const float inv_rms = rsqrtf(ss[plane_row] / whole + eps);
+    if (live.past<int>(row)) return;
+    const T* xr = x + static_cast<long long>(row) * width;
+    T* yr = y + static_cast<long long>(row) * width;
+    const float inv_rms = rsqrtf(ss[row] / whole + eps);
     for (int i = threadIdx.x; i < width; i += BLOCK) {
         float w = 1.f;
         if constexpr (WEIGHT == 1) w = Elem<T>::to_f32(weight[i]);
@@ -88,30 +90,33 @@ __global__ void rmsnorm_by(
     }
 }
 
+template <class T, int WEIGHT, int BLOCK = 256>
+__global__ void rmsnorm_by(const T* __restrict__ x, const float* __restrict__ ss,
+                           const T* __restrict__ weight, T* __restrict__ y, int width, float whole,
+                           float eps, FireWindow win)
+{
+    windowed<&rmsnorm_by_rows<T, WEIGHT, BLOCK>>(win, by_rows(x, width), by_rows(ss, 1), weight,
+                                                 by_rows(y, width), width, whole, eps);
+}
+
 // A wide row's RMS norm (its width a whole number of eights, at most
 // `256 * 8 * kRuns`) a block a row: each thread's 16-byte runs loaded at
 // once and held through the block's sum, so the row is read once.
 template <class T, int kRuns, bool WEIGHT_PLUS_ONE>
-__global__ void __launch_bounds__(256) rmsnorm_runs(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    int hidden,
-    int x_row_stride,
-    int y_row_stride,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_runs_rows(Live live, const T* __restrict__ x,
+                                                  const T* __restrict__ weight, T* __restrict__ y,
+                                                  int hidden, int x_row_stride, int y_row_stride,
+                                                  float eps)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
     pdl_wait();
     pdl_launch();
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
+    if (live.past<int>(row)) return;
     const int tid = threadIdx.x;
-    const T* xr = x + static_cast<long long>(plane_row) * x_row_stride;
-    T* yr = y + static_cast<long long>(plane_row) * y_row_stride;
+    const T* xr = x + static_cast<long long>(row) * x_row_stride;
+    T* yr = y + static_cast<long long>(row) * y_row_stride;
     const int runs = hidden >> 3;
     uint4 v[kRuns];
 #pragma unroll
@@ -151,23 +156,29 @@ __global__ void __launch_bounds__(256) rmsnorm_runs(
     }
 }
 
+template <class T, int kRuns, bool WEIGHT_PLUS_ONE>
+__global__ void __launch_bounds__(256) rmsnorm_runs(const T* __restrict__ x, const T* __restrict__ weight,
+                             T* __restrict__ y, int hidden, int x_row_stride, int y_row_stride,
+                             float eps, FireWindow win)
+{
+    windowed<&rmsnorm_runs_rows<T, kRuns, WEIGHT_PLUS_ONE>>(
+    win, by_rows(x, x_row_stride), weight, by_rows(y, y_row_stride), hidden, x_row_stride,
+    y_row_stride, eps);
+}
+
 template <int kRuns, bool WEIGHT_PLUS_ONE>
-__global__ void __launch_bounds__(256) residual_rmsnorm_runs(
-    bf16* __restrict__ y,
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ weight,
-    bf16* __restrict__ out,
-    int hidden,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void residual_rmsnorm_runs_rows(Live live, bf16* __restrict__ y,
+                                                           const bf16* __restrict__ x,
+                                                           const bf16* __restrict__ weight,
+                                                           bf16* __restrict__ out, int hidden,
+                                                           float eps)
 {
     pdl_wait();
     pdl_launch();
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
+    if (live.past<int>(row)) return;
     const int tid = threadIdx.x;
-    const long long base = static_cast<long long>(plane_row) * hidden;
+    const long long base = static_cast<long long>(row) * hidden;
     bf16* yr = y + base;
     const bf16* xr = x + base;
     const int runs = hidden >> 3;
@@ -225,26 +236,31 @@ __global__ void __launch_bounds__(256) residual_rmsnorm_runs(
     }
 }
 
+template <int kRuns, bool WEIGHT_PLUS_ONE>
+__global__ void __launch_bounds__(256) residual_rmsnorm_runs(bf16* __restrict__ y, const bf16* __restrict__ x,
+                                      const bf16* __restrict__ weight, bf16* __restrict__ out,
+                                      int hidden, float eps, FireWindow win)
+{
+    windowed<&residual_rmsnorm_runs_rows<kRuns, WEIGHT_PLUS_ONE>>(
+    win, by_rows(y, hidden), by_rows(x, hidden), weight, by_rows(out, hidden), hidden, eps);
+}
+
 // `rmsnorm` (`rmsnorm_plus_one` under PLUS_ONE) of a whole row of `256 *
 // PER`, landing its bits: each thread's values (its elements `t`, `t + 256`,
 // ...) and their weights loaded at once and held, the squares summed in the
 // same order, not read twice in a loop each.
 template <class T, int PER, bool PLUS_ONE>
-__global__ void __launch_bounds__(256) rmsnorm_held(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_held_rows(Live live, const T* __restrict__ x,
+                                                  const T* __restrict__ weight, T* __restrict__ y,
+                                                  float eps)
 {
     constexpr int BLOCK = 256;
     constexpr int hidden = BLOCK * PER;
     const int row = blockIdx.x;
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
+    if (live.past<int>(row)) return;
     const int tid = threadIdx.x;
-    const T* xr = x + static_cast<long long>(plane_row) * hidden;
-    T* yr = y + static_cast<long long>(plane_row) * hidden;
+    const T* xr = x + static_cast<long long>(row) * hidden;
+    T* yr = y + static_cast<long long>(row) * hidden;
     float v[PER], w[PER];
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
@@ -264,6 +280,14 @@ __global__ void __launch_bounds__(256) rmsnorm_held(
     }
 }
 
+template <class T, int PER, bool PLUS_ONE>
+__global__ void __launch_bounds__(256) rmsnorm_held(const T* __restrict__ x, const T* __restrict__ weight,
+                             T* __restrict__ y, float eps, FireWindow win)
+{
+    windowed<&rmsnorm_held_rows<T, PER, PLUS_ONE>>(win, by_rows(x, 256 * PER), weight,
+                                                   by_rows(y, 256 * PER), eps);
+}
+
 template <int PER> struct LaneRun { using type = uint4; };
 template <> struct LaneRun<4> { using type = uint2; };
 
@@ -272,24 +296,19 @@ template <> struct LaneRun<4> { using type = uint2; };
 // is one butterfly and no block barrier; a block is eight such units.
 // `units` counts (row, head) pairs; the rows are dense.
 template <class T, int PER, bool WEIGHT_PLUS_ONE>
-__global__ void __launch_bounds__(256) rmsnorm_in_warp(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    int units,
-    float eps,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_in_warp_rows(Live live, const T* __restrict__ x,
+                                                     const T* __restrict__ weight,
+                                                     T* __restrict__ y, int units, float eps,
+                                                     int heads)
 {
     static_assert(PER == 4 || PER == 8, "a lane's run is one 8- or 16-byte load");
     constexpr int hidden = 32 * PER;
     using Run = typename LaneRun<PER>::type;
     const int unit = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
     if (unit >= units) return;
-    if (win != nullptr && unit / heads >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? unit + static_cast<int>(win[1]) * heads : unit;
+    if (live.past<int>(unit, heads)) return;
     const int lane = threadIdx.x & 31;
-    const long long at = static_cast<long long>(plane_row) * hidden + lane * PER;
+    const long long at = static_cast<long long>(unit) * hidden + lane * PER;
 
     T xv[PER];
     T wv[PER];
@@ -315,29 +334,31 @@ __global__ void __launch_bounds__(256) rmsnorm_in_warp(
     *reinterpret_cast<Run*>(y + at) = *reinterpret_cast<const Run*>(out);
 }
 
+template <class T, int PER, bool WEIGHT_PLUS_ONE>
+__global__ void __launch_bounds__(256) rmsnorm_in_warp(const T* __restrict__ x, const T* __restrict__ weight,
+                                T* __restrict__ y, int units, float eps, int heads, FireWindow win)
+{
+    windowed<&rmsnorm_in_warp_rows<T, PER, WEIGHT_PLUS_ONE>>(
+    win, by_rows(x, 32 * PER * heads), weight, by_rows(y, 32 * PER * heads), units, eps, heads);
+}
+
 // Each `group`-wide run of a row RMS-normed and scaled by its own weights,
 // plus one under `PLUS_ONE`.
 template <class T, int BLOCK, bool PLUS_ONE>
-__global__ void rmsnorm_grouped(
-    const T* __restrict__ x,
-    const T* __restrict__ weight,
-    T* __restrict__ y,
-    int group,
-    int groups,
-    float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_grouped_rows(Live live, const T* __restrict__ x,
+                                                     const T* __restrict__ weight,
+                                                     T* __restrict__ y, int group, int groups,
+                                                     float eps)
 {
     const int b = blockIdx.x;
 
-    if (win != nullptr && b / groups >= static_cast<int>(win[0])) return;
-
-    const int gb = win != nullptr ? b + static_cast<int>(win[1]) * groups : b;
+    if (live.past<int>(b, groups)) return;
 
     const int tid = threadIdx.x;
 
-    const T* xr = x + static_cast<long long>(gb) * group;
+    const T* xr = x + static_cast<long long>(b) * group;
     const T* wr = weight + static_cast<long long>(b % groups) * group;
-    T* yr = y + static_cast<long long>(gb) * group;
+    T* yr = y + static_cast<long long>(b) * group;
 
     float local = 0.f;
     for (int i = tid; i < group; i += BLOCK) {
@@ -356,26 +377,28 @@ __global__ void rmsnorm_grouped(
     }
 }
 
+template <class T, int BLOCK, bool PLUS_ONE>
+__global__ void rmsnorm_grouped(const T* __restrict__ x, const T* __restrict__ weight,
+                                T* __restrict__ y, int group, int groups, float eps, FireWindow win)
+{
+    windowed<&rmsnorm_grouped_rows<T, BLOCK, PLUS_ONE>>(win, by_rows(x, group * groups), weight,
+                                                        by_rows(y, group * groups), group, groups,
+                                                        eps);
+}
+
 template <class T, int BLOCK = 256>
-__global__ void rmsnorm_no_scale(
-    const T* __restrict__ x,
-    T* __restrict__ y,
-    int hidden,
-    float eps,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_no_scale_rows(Live live, const T* __restrict__ x,
+                                                      T* __restrict__ y, int hidden, float eps,
+                                                      int heads)
 {
     const int row = blockIdx.x;
 
-    if (win != nullptr && row / heads >= static_cast<int>(win[0])) return;
-
-    const int plane_row =
-        win != nullptr ? row + static_cast<int>(win[1]) * heads : row;
+    if (live.past<int>(row, heads)) return;
 
     const int tid = threadIdx.x;
 
-    const T* xr = x + static_cast<long long>(plane_row) * hidden;
-    T* yr = y + static_cast<long long>(plane_row) * hidden;
+    const T* xr = x + static_cast<long long>(row) * hidden;
+    T* yr = y + static_cast<long long>(row) * hidden;
 
     float local = 0.f;
     for (int i = tid; i < hidden; i += BLOCK) {
@@ -392,6 +415,14 @@ __global__ void rmsnorm_no_scale(
     }
 }
 
+template <class T, int BLOCK = 256>
+__global__ void rmsnorm_no_scale(const T* __restrict__ x, T* __restrict__ y, int hidden, float eps,
+                                 int heads, FireWindow win)
+{
+    windowed<&rmsnorm_no_scale_rows<T, BLOCK>>(win, by_rows(x, hidden * heads),
+                                               by_rows(y, hidden * heads), hidden, eps, heads);
+}
+
 // `rmsnorm_no_scale` a warp a (row, head) unit, landing what the 256-thread
 // block form lands bit for bit: lane `l` takes the sums of the block's
 // threads `l`, `l + 32`, ... (each its elements `t`, `t + 256`, ... in
@@ -399,22 +430,17 @@ __global__ void rmsnorm_no_scale(
 // first warp folds them. A 512-wide head (DeepSeek-V4's q) is a warp where
 // a block of 256 threads walked it two elements a thread.
 template <class T, int RUNS>
-__global__ void __launch_bounds__(256) rmsnorm_no_scale_warp(
-    const T* __restrict__ x,
-    T* __restrict__ y,
-    int units,
-    float eps,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_no_scale_warp_rows(Live live, const T* __restrict__ x,
+                                                           T* __restrict__ y, int units, float eps,
+                                                           int heads)
 {
     constexpr int hidden = 256 * RUNS;
     const int unit = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
     if (unit >= units) return;
-    if (win != nullptr && unit / heads >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? unit + static_cast<int>(win[1]) * heads : unit;
+    if (live.past<int>(unit, heads)) return;
     const int lane = threadIdx.x & 31;
-    const T* xr = x + static_cast<long long>(plane_row) * hidden;
-    T* yr = y + static_cast<long long>(plane_row) * hidden;
+    const T* xr = x + static_cast<long long>(unit) * hidden;
+    T* yr = y + static_cast<long long>(unit) * hidden;
     float v[8][RUNS];
     float block = 0.f;
 #pragma unroll
@@ -437,34 +463,38 @@ __global__ void __launch_bounds__(256) rmsnorm_no_scale_warp(
             yr[w * 32 + lane + r * 256] = Elem<T>::from_f32(v[w][r] * inv_rms);
 }
 
+template <class T, int RUNS>
+__global__ void __launch_bounds__(256) rmsnorm_no_scale_warp(const T* __restrict__ x, T* __restrict__ y, int units,
+                                      float eps, int heads, FireWindow win)
+{
+    windowed<&rmsnorm_no_scale_warp_rows<T, RUNS>>(win, by_rows(x, 256 * RUNS * heads),
+                                                   by_rows(y, 256 * RUNS * heads), units, eps,
+                                                   heads);
+}
+
 // `rmsnorm_no_scale` `LANES` lanes a (row, head) unit over 16-byte runs:
 // lane `l` loads the head's runs `l`, `l + LANES`, ... (eight elements each),
 // so a 512-wide head (DeepSeek-V4's q) is two loads a lane of 32 and a
 // 64-wide one (Muse Spark's) one a lane of 8. Its sum folds in a different
 // order from the block form's, so it lands within rounding of it.
 template <class T, int RUNS, int LANES = 32>
-__global__ void __launch_bounds__(256) rmsnorm_no_scale_vec(
-    const T* __restrict__ x,
-    T* __restrict__ y,
-    int units,
-    float eps,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_no_scale_vec_rows(Live live, const T* __restrict__ x,
+                                                          T* __restrict__ y, int units, float eps,
+                                                          int heads)
 {
     constexpr int hidden = 8 * LANES * RUNS;
     const int unit = static_cast<int>(blockIdx.x) * (256 / LANES) + static_cast<int>(threadIdx.x) / LANES;
     if (LANES == 32 && unit >= units) return;
     // A unit shares its warp's shuffles with its neighbours, so a dead one
     // runs them on zeros.
-    const bool live = unit < units && (win == nullptr || unit / heads < static_cast<int>(win[0]));
-    const int plane_row = win != nullptr ? unit + static_cast<int>(win[1]) * heads : unit;
+    const bool here = unit < units && !live.past<int>(unit, heads);
     const int lane = threadIdx.x % LANES;
-    const T* xr = x + static_cast<long long>(plane_row) * hidden + lane * 8;
-    T* yr = y + static_cast<long long>(plane_row) * hidden + lane * 8;
+    const T* xr = x + static_cast<long long>(unit) * hidden + lane * 8;
+    T* yr = y + static_cast<long long>(unit) * hidden + lane * 8;
     T v[RUNS][8];
 #pragma unroll
     for (int r = 0; r < RUNS; ++r)
-        *reinterpret_cast<uint4*>(v[r]) = live ? *reinterpret_cast<const uint4*>(xr + r * 8 * LANES) : uint4{};
+        *reinterpret_cast<uint4*>(v[r]) = here ? *reinterpret_cast<const uint4*>(xr + r * 8 * LANES) : uint4{};
     float local = 0.f;
 #pragma unroll
     for (int r = 0; r < RUNS; ++r)
@@ -475,7 +505,7 @@ __global__ void __launch_bounds__(256) rmsnorm_no_scale_vec(
         }
 #pragma unroll
     for (int off = LANES / 2; off > 0; off >>= 1) local += __shfl_xor_sync(0xffffffffu, local, off);
-    if (!live) return;
+    if (!here) return;
     const float inv_rms = rsqrtf(local / static_cast<float>(hidden) + eps);
 #pragma unroll
     for (int r = 0; r < RUNS; ++r) {
@@ -486,31 +516,32 @@ __global__ void __launch_bounds__(256) rmsnorm_no_scale_vec(
     }
 }
 
+template <class T, int RUNS, int LANES = 32>
+__global__ void __launch_bounds__(256) rmsnorm_no_scale_vec(const T* __restrict__ x, T* __restrict__ y, int units,
+                                     float eps, int heads, FireWindow win)
+{
+    windowed<&rmsnorm_no_scale_vec_rows<T, RUNS, LANES>>(win, by_rows(x, 8 * LANES * RUNS * heads),
+                                                         by_rows(y, 8 * LANES * RUNS * heads),
+                                                         units, eps, heads);
+}
+
 // The gated norm over an f32 accumulator, or one landed in bf16 (`X`).
 template <class X, class T, int BLOCK = 256>
-__global__ void rmsnorm_gated_in(
-    const X* __restrict__ x,
-    const T* __restrict__ gate,
-    const float* __restrict__ weight,
-    T* __restrict__ y,
-    int hidden,
-    float eps,
-    int sigmoid_gate,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_gated_in_rows(Live live, const X* __restrict__ x,
+                                                      const T* __restrict__ gate,
+                                                      const float* __restrict__ weight,
+                                                      T* __restrict__ y, int hidden, float eps,
+                                                      int sigmoid_gate, int heads)
 {
     const int row = blockIdx.x;
 
-    if (win != nullptr && row / heads >= static_cast<int>(win[0])) return;
-
-    const int plane_row =
-        win != nullptr ? row + static_cast<int>(win[1]) * heads : row;
+    if (live.past<int>(row, heads)) return;
 
     const int tid = threadIdx.x;
 
-    const X* xr = x + static_cast<long long>(plane_row) * hidden;
-    const T* gr = gate + static_cast<long long>(plane_row) * hidden;
-    T* yr = y + static_cast<long long>(plane_row) * hidden;
+    const X* xr = x + static_cast<long long>(row) * hidden;
+    const T* gr = gate + static_cast<long long>(row) * hidden;
+    T* yr = y + static_cast<long long>(row) * hidden;
 
     float local = 0.f;
     for (int i = tid; i < hidden; i += BLOCK) {
@@ -533,21 +564,27 @@ __global__ void rmsnorm_gated_in(
     }
 }
 
+template <class X, class T, int BLOCK = 256>
+__global__ void rmsnorm_gated_in(const X* __restrict__ x, const T* __restrict__ gate,
+                                 const float* __restrict__ weight, T* __restrict__ y, int hidden,
+                                 float eps, int sigmoid_gate, int heads, FireWindow win)
+{
+    windowed<&rmsnorm_gated_in_rows<X, T, BLOCK>>(win, by_rows(x, hidden * heads),
+                                                  by_rows(gate, hidden * heads), weight,
+                                                  by_rows(y, hidden * heads), hidden, eps,
+                                                  sigmoid_gate, heads);
+}
+
 // The gated norm `LANES` lanes per (row, head) when the normed width is
 // `LANES * PER`: a lane carries `PER` consecutive values, so the sum of
 // squares is one butterfly and no block barrier; a block is `256 / LANES`
 // such rows. No weight: scaleless.
 template <class X, class T, int PER, int LANES = 32>
-__global__ void __launch_bounds__(256) rmsnorm_gated_in_warp(
-    const X* __restrict__ x,
-    const T* __restrict__ gate,
-    const float* __restrict__ weight,
-    T* __restrict__ y,
-    int units,
-    float eps,
-    int sigmoid_gate,
-    int heads,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_gated_in_warp_rows(Live live, const X* __restrict__ x,
+                                                           const T* __restrict__ gate,
+                                                           const float* __restrict__ weight,
+                                                           T* __restrict__ y, int units, float eps,
+                                                           int sigmoid_gate, int heads)
 {
     static_assert(PER == 4 || PER == 8, "a lane's gate run is one 8- or 16-byte load");
     constexpr int hidden = LANES * PER;
@@ -555,10 +592,9 @@ __global__ void __launch_bounds__(256) rmsnorm_gated_in_warp(
     if (LANES == 32 && unit >= units) return;
     // A unit shares its warp's shuffles with its neighbours: a dead one runs
     // them on zeros, reading and landing nothing.
-    const bool live = unit < units && (win == nullptr || unit / heads < static_cast<int>(win[0]));
-    const int plane_row = win != nullptr ? unit + static_cast<int>(win[1]) * heads : unit;
+    const bool here = unit < units && !live.past<int>(unit, heads);
     const int lane = threadIdx.x % LANES;
-    const long long at = live ? static_cast<long long>(plane_row) * hidden + lane * PER : 0;
+    const long long at = here ? static_cast<long long>(unit) * hidden + lane * PER : 0;
 
     float xv[PER];
     float wv[PER];
@@ -597,7 +633,7 @@ __global__ void __launch_bounds__(256) rmsnorm_gated_in_warp(
     for (int u = 0; u < PER; ++u) local += xv[u] * xv[u];
     #pragma unroll
     for (int off = LANES / 2; off > 0; off >>= 1) local += __shfl_xor_sync(0xffffffffu, local, off);
-    if (!live) return;
+    if (!here) return;
     const float inv_rms = rsqrtf(local / static_cast<float>(hidden) + eps);
 
     T out[PER];
@@ -613,6 +649,17 @@ __global__ void __launch_bounds__(256) rmsnorm_gated_in_warp(
     } else {
         *reinterpret_cast<uint4*>(y + at) = *reinterpret_cast<const uint4*>(out);
     }
+}
+
+template <class X, class T, int PER, int LANES = 32>
+__global__ void __launch_bounds__(256) rmsnorm_gated_in_warp(const X* __restrict__ x, const T* __restrict__ gate,
+                                      const float* __restrict__ weight, T* __restrict__ y,
+                                      int units, float eps, int sigmoid_gate, int heads,
+                                      FireWindow win)
+{
+    windowed<&rmsnorm_gated_in_warp_rows<X, T, PER, LANES>>(
+    win, by_rows(x, LANES * PER * heads), by_rows(gate, LANES * PER * heads), weight,
+    by_rows(y, LANES * PER * heads), units, eps, sigmoid_gate, heads);
 }
 
 template <class T>
@@ -635,13 +682,11 @@ __global__ void standardize(
 // `D / 32` of them, held across the norm. At 128 dims a warp's pairs load
 // at once.
 template <class ElemT, int kP>
-__global__ void __launch_bounds__(256) rmsnorm_gated_by(
-    const float* __restrict__ o,
-    const ElemT* __restrict__ g,
-    const float* __restrict__ weight,
-    ElemT* __restrict__ out,
-    int rows, int H, int D, float eps,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rmsnorm_gated_by_rows(Live live, const float* __restrict__ o,
+                                                      const ElemT* __restrict__ g,
+                                                      const float* __restrict__ weight,
+                                                      ElemT* __restrict__ out, int rows, int H,
+                                                      int D, float eps)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
     // producer is done; its own dependents may launch from here.
@@ -649,12 +694,10 @@ __global__ void __launch_bounds__(256) rmsnorm_gated_by(
     pdl_launch();
     const long long first = (static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * kP;
     const int lane = threadIdx.x & 31;
-    const int live = win != nullptr ? min(static_cast<int>(win[0]), rows) : rows;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int live_rows = static_cast<int>(live.rows(rows));
     auto base_of = [&](long long pair, bool& in) {
-        const int t = static_cast<int>(pair / H);
-        in = t < live;
-        return (static_cast<long long>(t + row0) * H + pair % H) * D;
+        in = pair / H < live_rows;
+        return pair * D;
     };
     auto sigmoid = [](float x) { return 1.f / (1.f + __expf(-x)); };
     const int per = D / 32;
@@ -714,26 +757,37 @@ __global__ void __launch_bounds__(256) rmsnorm_gated_by(
     }
 }
 
+template <class ElemT, int kP>
+__global__ void __launch_bounds__(256) rmsnorm_gated_by(const float* __restrict__ o, const ElemT* __restrict__ g,
+                                 const float* __restrict__ weight, ElemT* __restrict__ out,
+                                 int rows, int H, int D, float eps, FireWindow win)
+{
+    windowed<&rmsnorm_gated_by_rows<ElemT, kP>>(win,
+                                                by_rows(o, H * D),
+                                                by_rows(g, H * D),
+                                                weight,
+                                                by_rows(out, H * D),
+                                                rows, H, D, eps);
+}
+
 template <class T, int BLOCK, bool AFFINE>
 __device__ __forceinline__ void layernorm_row(
+    Live live,
     const T* __restrict__ x,
     const T* __restrict__ weight,
     const T* __restrict__ bias,
     T* __restrict__ y,
     int hidden,
-    float eps,
-    const u32* __restrict__ win)
+    float eps)
 {
     const int row = blockIdx.x;
 
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
-
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
+    if (live.past<int>(row)) return;
 
     const int tid = threadIdx.x;
 
-    const T* xr = x + static_cast<long long>(plane_row) * hidden;
-    T* yr = y + static_cast<long long>(plane_row) * hidden;
+    const T* xr = x + static_cast<long long>(row) * hidden;
+    T* yr = y + static_cast<long long>(row) * hidden;
 
     __shared__ float buf[BLOCK];
 
@@ -772,9 +826,11 @@ __global__ void layernorm_no_scale(
     T* __restrict__ y,
     int hidden,
     float eps,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    layernorm_row<T, BLOCK, false>(x, nullptr, nullptr, y, hidden, eps, win);
+    const T* none = nullptr;
+    windowed<&layernorm_row<T, BLOCK, false>>(win, by_rows(x, hidden), none, none,
+                                              by_rows(y, hidden), hidden, eps);
 }
 
 template <class T, int BLOCK = 256>
@@ -785,9 +841,10 @@ __global__ void layernorm(
     T* __restrict__ y,
     int hidden,
     float eps,
-    const u32* __restrict__ win)
+    FireWindow win)
 {
-    layernorm_row<T, BLOCK, true>(x, weight, bias, y, hidden, eps, win);
+    windowed<&layernorm_row<T, BLOCK, true>>(win, by_rows(x, hidden), weight, bias,
+                                             by_rows(y, hidden), hidden, eps);
 }
 
 using namespace ::pie::voxels;
@@ -809,9 +866,9 @@ __device__ __forceinline__ void welford_merge(
     cnt = n;
 }
 
-template <int BLOCK>
+template <class T, int BLOCK>
 __device__ __forceinline__ void group_norm_stats_impl(
-    const bf16* __restrict__ x,
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     float4* __restrict__ partials,
     int c,
@@ -850,9 +907,9 @@ __device__ __forceinline__ void group_norm_stats_impl(
         // `base`: the row `grid` addresses `x`'s row 0 at.
         const long long row0 = static_cast<long long>(g.off - base + begin);
         for (int ch = ch_lo + sub; ch < ch_hi; ch += t_per_group) {
-            const bf16* at = x + row0 * c + ch;
+            const T* at = x + row0 * c + ch;
             for (int v = begin; v < end; ++v, at += c) {
-                const float val = bf16_to_f32(ldg(at));
+                const float val = Elem<T>::to_f32(ldg(at));
                 cnt += 1.f;
                 const float d = val - mean;
                 mean += d / cnt;
@@ -879,9 +936,9 @@ __device__ __forceinline__ void group_norm_stats_impl(
     }
 }
 
-template <int BLOCK>
+template <class T, int BLOCK>
 __global__ __launch_bounds__(BLOCK) void group_norm_stats(
-    const bf16* __restrict__ x,
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     float4* __restrict__ partials,
     int c,
@@ -889,7 +946,7 @@ __global__ __launch_bounds__(BLOCK) void group_norm_stats(
     int splits,
     int base)
 {
-    group_norm_stats_impl<BLOCK>(x, grid, partials, c, groups, splits, base);
+    group_norm_stats_impl<T, BLOCK>(x, grid, partials, c, groups, splits, base);
 }
 
 __device__ __forceinline__ void group_norm_finalize_impl(
@@ -932,14 +989,14 @@ __global__ __launch_bounds__(32) void group_norm_finalize(
     group_norm_finalize_impl(partials, stats, groups, splits, eps);
 }
 
-template <bool SILU>
+template <class T, bool SILU>
 __device__ __forceinline__ void group_norm_apply_impl(
-    const bf16* __restrict__ x,
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     const float2* __restrict__ stats,
     const float* __restrict__ weight,
     const float* __restrict__ bias,
-    bf16* __restrict__ y,
+    T* __restrict__ y,
     int c,
     int groups,
     int lanes,
@@ -956,34 +1013,35 @@ __device__ __forceinline__ void group_norm_apply_impl(
     if (l < 0) return;
     const int group = col / (c / groups);
     const float2 st = stats[l * groups + group];
-    float v = fmaf((bf16_to_f32(ldg(x + e)) - st.x) * st.y, __ldg(weight + col), __ldg(bias + col));
+    float v = fmaf((Elem<T>::to_f32(ldg(x + e)) - st.x) * st.y, __ldg(weight + col), __ldg(bias + col));
     if constexpr (SILU) {
         v = v / (1.f + __expf(-v));
     }
-    y[e] = f32_to_bf16(v);
+    y[e] = Elem<T>::from_f32(v);
 }
 
-template <bool SILU>
+template <class T, bool SILU>
 __global__ __launch_bounds__(256) void group_norm_apply(
-    const bf16* __restrict__ x,
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     const float2* __restrict__ stats,
     const float* __restrict__ weight,
     const float* __restrict__ bias,
-    bf16* __restrict__ y,
+    T* __restrict__ y,
     int c,
     int groups,
     int lanes,
     int base,
     long long total)
 {
-    group_norm_apply_impl<SILU>(x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
+    group_norm_apply_impl<T, SILU>(x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
 }
 
-}
-
-extern "C" __global__ __launch_bounds__(1024) void pie_group_norm_stats(
-    const ::pie::bf16* __restrict__ x,
+// As the manifest launches them: the partials, then the statistics, in one
+// scratch.
+template <class T>
+__global__ __launch_bounds__(1024) void group_norm_stats_flat(
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     void* __restrict__ scratch,
     int c,
@@ -991,11 +1049,11 @@ extern "C" __global__ __launch_bounds__(1024) void pie_group_norm_stats(
     int splits,
     int base)
 {
-    ::pie::elemwise::group_norm_stats_impl<1024>(
+    group_norm_stats_impl<T, 1024>(
         x, grid, reinterpret_cast<float4*>(scratch), c, groups, splits, base);
 }
 
-extern "C" __global__ __launch_bounds__(32) void pie_group_norm_finalize(
+__global__ __launch_bounds__(32) void group_norm_finalize_flat(
     void* __restrict__ scratch,
     int lanes,
     int groups,
@@ -1006,16 +1064,17 @@ extern "C" __global__ __launch_bounds__(32) void pie_group_norm_finalize(
     const auto* partials = reinterpret_cast<const float4*>(bytes);
     auto* stats = reinterpret_cast<float2*>(
         bytes + static_cast<size_t>(lanes) * static_cast<size_t>(splits) * static_cast<size_t>(groups) * sizeof(float4));
-    ::pie::elemwise::group_norm_finalize_impl(partials, stats, groups, splits, eps);
+    group_norm_finalize_impl(partials, stats, groups, splits, eps);
 }
 
-extern "C" __global__ __launch_bounds__(256) void pie_group_norm_apply(
-    const ::pie::bf16* __restrict__ x,
+template <class T>
+__global__ __launch_bounds__(256) void group_norm_apply_flat(
+    const T* __restrict__ x,
     const int* __restrict__ grid,
     const void* __restrict__ scratch,
     const float* __restrict__ weight,
     const float* __restrict__ bias,
-    ::pie::bf16* __restrict__ y,
+    T* __restrict__ y,
     int c,
     int groups,
     int lanes,
@@ -1028,10 +1087,12 @@ extern "C" __global__ __launch_bounds__(256) void pie_group_norm_apply(
     const auto* stats = reinterpret_cast<const float2*>(
         bytes + static_cast<size_t>(lanes) * static_cast<size_t>(splits) * static_cast<size_t>(groups) * sizeof(float4));
     if (silu) {
-        ::pie::elemwise::group_norm_apply_impl<true>(
+        group_norm_apply_impl<T, true>(
             x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
     } else {
-        ::pie::elemwise::group_norm_apply_impl<false>(
+        group_norm_apply_impl<T, false>(
             x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
     }
+}
+
 }

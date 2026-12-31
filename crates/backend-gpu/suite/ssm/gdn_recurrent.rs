@@ -395,7 +395,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                 page_tokens: 16,
                 stride_words: 0,
             };
-            let unlanded = backend_gpu::kernels_slang::ssm::CarryPlane { at: 0, row: 0 };
+            let unlanded = backend_gpu::kernels_slang::ssm::CarryPlane { at: 0, halves: 0 };
             let work = 5 * slab;
             // The window's 4 lanes in one dispatch, and in dispatches of a
             // work plane holding 2 and 1 of them.

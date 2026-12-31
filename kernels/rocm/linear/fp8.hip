@@ -13,6 +13,7 @@
 // of one activation row.
 
 #include "linear/moe_kit.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -81,7 +82,13 @@ __device__ __forceinline__ fp8_f4 mma_fp8(u32 a0, u32 a1, u32 b0, u32 b1, fp8_f4
 // of LDS at `lds` (a wave-uniform LDS address), hand-issued: the compiler
 // would wait on it before every read of LDS, and the tile waits it itself.
 __device__ __forceinline__ void lds_dma4(const void* base, u32 voff, u32 lds) {
+#if defined(__gfx90a__)
+    // MI200 loads through a register.
+    const u32 word = *reinterpret_cast<const u32*>(static_cast<const char*>(base) + voff);
+    reinterpret_cast<__attribute__((address_space(3))) u32*>(lds)[lane()] = word;
+#else
     asm volatile("s_mov_b32 m0, %2\n\tglobal_load_lds_dword %0, %1" ::"v"(voff), "s"(base), "s"(lds) : "memory", "m0");
+#endif
 }
 __device__ __forceinline__ u32 lds_address(const void* p) {
     return __builtin_amdgcn_readfirstlane(static_cast<u32>(reinterpret_cast<size_t>(p)));
@@ -701,21 +708,21 @@ __device__ __forceinline__ void fp8_prefill_tile(const u8* __restrict__ act, con
 // XCD runs a contiguous range). A slice's f32 partial lands in `part`; the
 // last slice of a tile to finish (its ticket in `tickets`, zero between
 // launches) sums them in slice order and lands the tile.
-template <int SB, int NB, int WN, int WM, int NS, int MS, int OCC, int FR = 128>
-__global__ __launch_bounds__(64 * WN * WM) __attribute__((amdgpu_waves_per_eu(OCC, OCC))) void dense_fp8_tiles(
-    const u8* __restrict__ act, const u8* __restrict__ act_scales, const u8* __restrict__ codes,
-    const u8* __restrict__ factors, bf16* __restrict__ y, float* __restrict__ part, u32* __restrict__ tickets, int m,
-    int n, int k, int rem, int splits, int per, const u32* __restrict__ win) {
+template <int SB, int NB, int WN, int WM, int NS, int MS, int OCC, int FR>
+__device__ __forceinline__ void dense_fp8_tiles_rows(
+    Live live, const u8* __restrict__ act, const u8* __restrict__ act_scales,
+    const u8* __restrict__ codes, const u8* __restrict__ factors, bf16* __restrict__ y,
+    float* __restrict__ part, u32* __restrict__ tickets, int m, int n, int k, int rem, int splits,
+    int per) {
     constexpr int TMR = WM * MS * 16, TNR = WN * NS * 16, TS = TMR * TNR, T = 64 * WN * WM;
     // The tiles over the stated rows, as the launch dealt them; a staged
     // window's rows bound what lands, its tiles past them idle (every slice
     // of such a tile alike, so none waits on a ticket).
     const int tms = (m + TMR - 1) / TMR, tns = (n + TNR - 1) / TNR, tiles = tms * tns, dp = tiles - rem;
-    if (win != nullptr) m = min(m, static_cast<int>(win[0]));
-    const long long first = win != nullptr ? Window{win}.plane(0) : 0;
-    const int live = dp + rem * splits;
+    m = static_cast<int>(live.rows(m));
+    const int lands = dp + rem * splits;
     const int b = static_cast<int>(blockIdx.x);
-    if (b >= live) return;
+    if (b >= lands) return;
     // The whole tiles renumbered so that an XCD runs a contiguous range; the
     // slices after them as dealt, round the XCDs.
     int at = b;
@@ -726,9 +733,6 @@ __global__ __launch_bounds__(64 * WN * WM) __attribute__((amdgpu_waves_per_eu(OC
     const int t = at < dp ? at : dp + (at - dp) / splits, split = at < dp ? 0 : (at - dp) % splits;
     const int stages = k / 128, tm = t % tms, tn = t / tms;
     if (tm * TMR >= m) return;
-    act += first * k;
-    act_scales += first * (k / 32);
-    y += first * n;
     float* mine = at < dp ? nullptr : part + (static_cast<long long>(t - dp) * splits + split) * TS;
     fp8_prefill_tile<SB, NB, WN, WM, NS, MS, FR>(act, act_scales, codes, factors, y, m, n, k, tm, tn,
                                              at < dp ? 0 : split * per, at < dp ? stages : min((split + 1) * per, stages),
@@ -765,6 +769,16 @@ __global__ __launch_bounds__(64 * WN * WM) __attribute__((amdgpu_waves_per_eu(OC
         *reinterpret_cast<moe_u2*>(y + static_cast<long long>(r0 + r) * n + c0 + c) = __builtin_bit_cast(moe_u2, o);
     }
     if (threadIdx.x == 0) __hip_atomic_store(&tickets[t - dp], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+template <int SB, int NB, int WN, int WM, int NS, int MS, int OCC, int FR = 128>
+__global__ __launch_bounds__(64 * WN * WM) __attribute__((amdgpu_waves_per_eu(OCC, OCC))) void dense_fp8_tiles(
+        const u8* __restrict__ act, const u8* __restrict__ act_scales, const u8* __restrict__ codes,
+        const u8* __restrict__ factors, bf16* __restrict__ y, float* __restrict__ part,
+        u32* __restrict__ tickets, int m, int n, int k, int rem, int splits, int per, FireWindow win) {
+    windowed<&dense_fp8_tiles_rows<SB, NB, WN, WM, NS, MS, OCC, FR>>(
+        win, by_rows(act, k), by_rows(act_scales, 1ull * (k / 32)), codes, factors, by_rows(y, n),
+        part, tickets, m, n, k, rem, splits, per);
 }
 
 // An MXFP4 bank in its lane order (`mxfp4_lanes`) on the bf16 matrix core:
@@ -970,20 +984,29 @@ __global__ __launch_bounds__(256) void mxfp4_lanes(const u8* __restrict__ codes,
 // its own item of one row against expert routes[r], unordered (grid
 // (routes, ⌈n / (16·TN·NW)⌉)).
 template <int NW, int TN, int NB>
-__global__ __launch_bounds__(NW * 64) void moe_mxfp4_route(const bf16* __restrict__ act, const i32* __restrict__ routes,
-                                                           const u8* __restrict__ codes, const u8* __restrict__ scales,
-                                                           bf16* __restrict__ out, int act_div, int n, int k,
-                                                           int num_experts, const u64* __restrict__ expert_table,
-                                                           unsigned int* __restrict__ expert_hits, int top,
-                                                           const u32* __restrict__ win) {
-    const Window window{win};
-    if (!window.live(blockIdx.x, top)) return;
-    const int r = static_cast<int>(window.plane(blockIdx.x, top)), e = routes[r];
+__device__ __forceinline__ void moe_mxfp4_route_rows(
+    Live live, const bf16* __restrict__ act, const i32* __restrict__ routes,
+    const u8* __restrict__ codes, const u8* __restrict__ scales, bf16* __restrict__ out,
+    int act_div, int n, int k, int num_experts, const u64* __restrict__ expert_table,
+    unsigned int* __restrict__ expert_hits, int top) {
+    if (live.past<long long>(blockIdx.x, top)) return;
+    const int r = static_cast<int>(blockIdx.x), e = routes[r];
     if (e < 0 || e >= num_experts) return;
     if (blockIdx.y == 0 && threadIdx.x == 0) expert_note(expert_hits, e, 1u);
     fp4_group_tile<NW, TN, 1, NB>(act, nullptr, r, 1, expert_plane(codes, 1LL * n * (k / 2), expert_table, 2, 0, e),
                                  expert_plane(scales, 1LL * n * (k / 32), expert_table, 2, 1, e), out, act_div, n, k,
                                  blockIdx.y);
+}
+
+template <int NW, int TN, int NB>
+__global__ __launch_bounds__(NW * 64) void moe_mxfp4_route(
+        const bf16* __restrict__ act, const i32* __restrict__ routes, const u8* __restrict__ codes,
+        const u8* __restrict__ scales, bf16* __restrict__ out, int act_div, int n, int k,
+        int num_experts, const u64* __restrict__ expert_table,
+        unsigned int* __restrict__ expert_hits, int top, FireWindow win) {
+    windowed<&moe_mxfp4_route_rows<NW, TN, NB>>(
+        win, by_rows(act, 1ull * (top / act_div) * k), by_rows(routes, top), codes, scales,
+        by_rows(out, 1ull * top * n), act_div, n, k, num_experts, expert_table, expert_hits, top);
 }
 
 // An MXFP4 bank's routed select on the bf16 matrix core: one work item of up
@@ -1065,25 +1088,34 @@ constexpr int kFp8MfmaDepth = 3;
 // XCDs). Under splits a slice's f32 partial lands in `part` ([splits, rows,
 // n]) for `fp8_mfma_finalize`. A staged window bounds the rows, which the
 // planes hold from its first.
-template <int MT, int NB, int SB = 0, int FR = 128>
-__global__ __launch_bounds__(256) void dense_fp8_mfma(const u8* __restrict__ act, const float* __restrict__ act_scales,
-                                                      const u8* __restrict__ codes,
-                                                      const float* __restrict__ factors, bf16* __restrict__ y,
-                                                      float* __restrict__ part, int m, int n, int k, int items,
-                                                      int tiles, int splits, int per, const u32* __restrict__ win) {
+template <int MT, int NB, int SB, int FR>
+__device__ __forceinline__ void dense_fp8_mfma_rows(
+    Live live, const u8* __restrict__ act, const float* __restrict__ act_scales,
+    const u8* __restrict__ codes, const float* __restrict__ factors, bf16* __restrict__ y,
+    float* __restrict__ part, int m, int n, int k, int items, int tiles, int splits, int per) {
     const int b = blockIdx.x, xcd = b % 8, slot = b / 8;
     const int item = slot % items, rest = slot / items, split = rest % splits;
     const int tile = rest / splits * 8 + xcd;
     if (tile >= tiles) return;
     const int rows = m;
-    if (win != nullptr) m = min(m, static_cast<int>(win[0]));
+    m = static_cast<int>(live.rows(m));
     const int begin = item * MT;
     if (begin >= m) return;
-    const long long first = win != nullptr ? Window{win}.plane(0) : 0;
-    fp8_tile<MT, kFp8MfmaDepth, NB, SB, FR>(act + first * k, act_scales + first * (k / 128), nullptr, begin, min(MT, m - begin),
-                                codes, factors, y + first * n,
+    fp8_tile<MT, kFp8MfmaDepth, NB, SB, FR>(act, act_scales, nullptr, begin, min(MT, m - begin),
+                                codes, factors, y,
                                 splits > 1 ? part + static_cast<long long>(split) * rows * n : nullptr, 1, n, k, tile,
                                 split * per, (split + 1) * per);
+}
+
+template <int MT, int NB, int SB = 0, int FR = 128>
+__global__ __launch_bounds__(256) void dense_fp8_mfma(
+        const u8* __restrict__ act, const float* __restrict__ act_scales,
+        const u8* __restrict__ codes, const float* __restrict__ factors, bf16* __restrict__ y,
+        float* __restrict__ part, int m, int n, int k, int items, int tiles, int splits, int per,
+        FireWindow win) {
+    windowed<&dense_fp8_mfma_rows<MT, NB, SB, FR>>(
+        win, by_rows(act, k), by_rows(act_scales, 1ull * (k / 128)), codes, factors, by_rows(y, n),
+        part, m, n, k, items, tiles, splits, per);
 }
 
 // An `e4m3tile128` bank's routed select at decode batches: one
@@ -1112,16 +1144,15 @@ __global__ __launch_bounds__(256) void moe_fp8_mfma(const u8* __restrict__ act, 
 // a ue8m0 scale a 32-wide block, 2^ceil(log2(max(amax, 1e-4) / 448))) into
 // e4m3 codes as the matrix core reads them (zero 0x00) beside each block's
 // exponent byte. A thread eight elements, four a block.
-__global__ __launch_bounds__(256) void act_quant_e4m3_e8m0(const bf16* __restrict__ x, u8* __restrict__ codes,
-                                                           u8* __restrict__ exps, i32 rows, i32 k,
-                                                           const u32* __restrict__ win) {
-    const Window window{win};
+__device__ __forceinline__ void act_quant_e4m3_e8m0_rows(
+    Live live, const bf16* __restrict__ x, u8* __restrict__ codes, u8* __restrict__ exps, i32 rows,
+    i32 k) {
     const long long t = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int per = k / 8;
     if (t >= static_cast<long long>(rows) * per) return;
     const long long r = t / per;
-    if (!window.live(r)) return;
-    const long long row = window.plane(r);
+    if (live.past<long long>(r)) return;
+    const long long row = r;
     const long long at = row * k + (t % per) * 8;
     const Pack8<bf16> in = *reinterpret_cast<const Pack8<bf16>*>(x + at);
     float v[8];
@@ -1144,24 +1175,30 @@ __global__ __launch_bounds__(256) void act_quant_e4m3_e8m0(const bf16* __restric
     if (t % 4 == 0) exps[at / 32] = static_cast<u8>(e + 127);
 }
 
+__global__ __launch_bounds__(256) void act_quant_e4m3_e8m0(
+        const bf16* __restrict__ x, u8* __restrict__ codes, u8* __restrict__ exps, i32 rows, i32 k,
+        FireWindow win) {
+    windowed<&act_quant_e4m3_e8m0_rows>(
+        win, by_rows(x, k), by_rows(codes, k), by_rows(exps, 1ull * (k / 32)), rows, k);
+}
+
 // x's rows as e4m3 codes under an f32 scale a GRAN-wide block: amax / 448,
 // or (POW2, DeepSeek's recipe as `act_quant_e4m3_values` keeps it)
 // 2^ceil(log2(max(amax, 1e-4) / 448)). A thread eight elements, GRAN / 8
 // threads a block.
 template <int GRAN, bool POW2>
-__global__ __launch_bounds__(256) void act_quant_e4m3_codes(const bf16* __restrict__ x, u8* __restrict__ codes,
-                                                            float* __restrict__ scales, i32 rows, i32 k, i32 fan,
-                                                            const u32* __restrict__ win) {
+__device__ __forceinline__ void act_quant_e4m3_codes_rows(
+    Live live, const bf16* __restrict__ x, u8* __restrict__ codes, float* __restrict__ scales,
+    i32 rows, i32 k, i32 fan) {
     constexpr int LANES = GRAN / 8;
     static_assert(LANES <= kWave && (LANES & (LANES - 1)) == 0, "a block's lanes are a power of two in a wavefront");
-    const Window window{win};
     // The launch's threads fit 32 bits (the launcher's check).
     const u32 per = static_cast<u32>(k) / 8;
     const u32 t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= static_cast<u32>(rows) * per) return;
     const u32 r = t / per;
-    if (!window.live(r, fan)) return;
-    const long long at = window.plane(r, fan) * k + (t - r * per) * 8;
+    if (live.past<long long>(r, fan)) return;
+    const long long at = static_cast<long long>(r) * k + (t - r * per) * 8;
     const Pack8<bf16> in = *reinterpret_cast<const Pack8<bf16>*>(x + at);
     float v[8];
     float amax = 0.f;
@@ -1191,20 +1228,34 @@ __global__ __launch_bounds__(256) void act_quant_e4m3_codes(const bf16* __restri
     if (t % LANES == 0) scales[at / GRAN] = sc;
 }
 
+template <int GRAN, bool POW2>
+__global__ __launch_bounds__(256) void act_quant_e4m3_codes(
+        const bf16* __restrict__ x, u8* __restrict__ codes, float* __restrict__ scales, i32 rows,
+        i32 k, i32 fan, FireWindow win) {
+    windowed<&act_quant_e4m3_codes_rows<GRAN, POW2>>(
+        win, by_rows(x, 1ull * fan * k), by_rows(codes, 1ull * fan * k),
+        by_rows(scales, 1ull * fan * (k / GRAN)), rows, k, fan);
+}
+
 // The slices' f32 partials of `dense_fp8_mfma` summed in slice order and
 // rounded into y's live rows.
-__global__ __launch_bounds__(256) void fp8_mfma_finalize(const float* __restrict__ part, bf16* __restrict__ y, int m,
-                                                         int n, int splits, const u32* __restrict__ win) {
+__device__ __forceinline__ void fp8_mfma_finalize_rows(
+    Live live, const float* __restrict__ part, bf16* __restrict__ y, int m, int n, int splits) {
     const int rows = m;
-    if (win != nullptr) m = min(m, static_cast<int>(win[0]));
-    const long long first = win != nullptr ? Window{win}.plane(0) : 0;
+    m = static_cast<int>(live.rows(m));
     const long long total = static_cast<long long>(m) * n;
     for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
          i += static_cast<long long>(gridDim.x) * blockDim.x) {
         float v = 0.f;
         for (int s = 0; s < splits; ++s) v += part[static_cast<long long>(s) * rows * n + i];
-        y[first * n + i] = from_f32<bf16>(v);
+        y[i] = from_f32<bf16>(v);
     }
+}
+
+__global__ __launch_bounds__(256) void fp8_mfma_finalize(
+        const float* __restrict__ part, bf16* __restrict__ y, int m, int n, int splits,
+        FireWindow win) {
+    windowed<&fp8_mfma_finalize_rows>(win, part, by_rows(y, n), m, n, splits);
 }
 
 }  // namespace pie::linear

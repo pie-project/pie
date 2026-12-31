@@ -13,6 +13,7 @@ mod a_guest_reading_no_plane_is_refused_at_registration;
 mod a_head_mix_lowers;
 mod a_kv_row_of_no_whole_pool_rows_lays_padded;
 mod a_lane_that_keeps_no_state_names_no_record;
+mod a_lane_whose_group_mask_passes_the_slab_is_refused_alone;
 mod a_load_stages_the_largest_media_it_admits;
 mod a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes;
 mod a_readout_lands_in_one_plane_shape;
@@ -21,21 +22,34 @@ mod a_readout_program_seats_what_a_cut_cover_elides;
 mod a_record_holds_state_beside_the_rings;
 mod a_registered_channel_carries_one_cell_across_its_instances;
 mod a_relative_bias_attention_states_its_cache_s_heads;
+mod a_release_in_codes_loads_and_answers;
 mod a_rotation_at_its_stated_frequencies_lowers;
 mod a_row_reads_its_position_in_a_fire_of_no_clips;
 mod a_rung_past_the_context_is_laid_over_lanes_it_holds;
 mod a_sink_xla_does_not_run_is_refused_at_registration;
 mod a_stale_trace_record_is_traced_again;
+mod a_stated_mask_no_attention_reads_refuses_its_lane;
 mod a_video_program_s_readings_fire;
 mod a_windowed_program_loads_with_few_lanes;
 mod an_adapter_lies_in_its_slots;
 mod an_output_less_run_fences_the_slot_it_read;
+#[path = "../../../backend-gpu/suite/coded.rs"]
+mod coded;
 mod common;
 mod common_dit;
 mod common_llm;
+mod every_op_behind_another_classs_rows_answers_as_alone;
+#[path = "../../../backend-gpu/suite/folds.rs"]
+mod folds;
+#[path = "../../../backend-gpu/suite/forks.rs"]
+mod forks;
 mod independent_hyper_connection_gates_lower;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+#[path = "../../../backend-gpu/suite/pageless.rs"]
+mod pageless;
+#[path = "../../../backend-gpu/suite/paired.rs"]
+mod paired;
 
 mod a_device_open_keeps_the_process_signal_handlers;
 mod a_double_block_fires_two_streams_through_the_engine;

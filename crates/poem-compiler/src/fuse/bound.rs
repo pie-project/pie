@@ -49,21 +49,15 @@ fn glu_attrs(act: GluAct, limit: Option<f32>, inter: u32) -> [BoundAttr; 5] {
     ]
 }
 
-fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>) {
-    match yarn {
-        Some(y) => {
-            attrs.push(BoundAttr::F32(y.factor));
-            attrs.push(BoundAttr::F32(y.beta_fast));
-            attrs.push(BoundAttr::F32(y.beta_slow));
-            attrs.push(BoundAttr::U32(y.original_max_position));
-        }
-        None => {
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-        }
-    }
+/// A tail turn's YaRN as the packs read it: its factor and the pairs its ramp
+/// runs between ([`Yarn::ramp`]); none where it stretches nothing.
+fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>, dim: u32, theta: f32) {
+    let ramp = yarn
+        .filter(|y| y.factor > 1.0)
+        .map(|y| (y.factor, y.ramp(dim, theta)));
+    attrs.push(opt_f32(ramp.map(|(factor, _)| factor)));
+    attrs.push(opt_f32(ramp.map(|(_, (low, _))| low)));
+    attrs.push(opt_f32(ramp.map(|(_, (_, high))| high)));
 }
 
 /// The first RMSNorm in `nodes`, its axis read with the weight's shape: a
@@ -1255,7 +1249,6 @@ fn try_bind_builtin(
             let Operation::Linear(Linear::MoeRoute {
                 bias,
                 scale,
-                hint,
                 experts,
                 top_k,
                 score,
@@ -1289,13 +1282,7 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![
-                    Some(m.value("act")),
-                    Some(m.value("w")),
-                    *bias,
-                    *scale,
-                    *hint,
-                ],
+                vec![Some(m.value("act")), Some(m.value("w")), *bias, *scale],
                 vec![Some(m.value("routes")), Some(m.value("weights"))],
                 vec![
                     BoundAttr::U32(*experts),
@@ -1908,7 +1895,7 @@ fn try_bind_builtin(
                     BoundAttr::Bool(interleaved),
                     BoundAttr::Bool(inverse),
                 ];
-                push_yarn(&mut v, yarn);
+                push_yarn(&mut v, yarn, rot, theta);
                 return Some(build(
                     sym,
                     alt,
@@ -1921,7 +1908,7 @@ fn try_bind_builtin(
                     v,
                 ));
             };
-            push_yarn(&mut attrs, None);
+            push_yarn(&mut attrs, None, 0, 0.0);
             build(
                 sym,
                 alt,
@@ -1948,7 +1935,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -1976,7 +1963,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -2013,7 +2000,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(inverse),
                 BoundAttr::Str(score_kind.into()),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -2039,7 +2026,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -2089,7 +2076,12 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(
+                &mut attrs,
+                yarn,
+                rotary.unwrap_or_default(),
+                theta.unwrap_or_default(),
+            );
             build(
                 sym,
                 alt,

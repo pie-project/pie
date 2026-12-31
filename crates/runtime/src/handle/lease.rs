@@ -10,6 +10,7 @@ use super::held::{Held, Parts};
 use super::table::{Landing, Slot};
 use crate::inferlet::host::frames::{Frames, Pcm};
 use crate::inferlet::host::grammar::{self, Matcher};
+use crate::inferlet::host::reading::{Who, reading};
 use crate::inferlet::host::working_set::{self, WorkingSet};
 use crate::inferlet::process::ProcessResidency;
 use crate::inferlet::{ProcessCtx, ProcessId};
@@ -60,14 +61,16 @@ impl Lease {
     /// Does what can fail on what a client wrote before anything moves: a
     /// grammar that does not compile, or bytes that decode to nothing, is
     /// lost for that reason, and the rest go back as they came.
-    pub(crate) fn prepare(&mut self) -> Result<(), String> {
+    pub(crate) async fn prepare(&mut self, who: Who) -> Result<(), String> {
         for Bound { slot, handle, .. } in &mut self.bound {
             let made = match handle {
                 Slot::Unborn(HandleKind::Matcher(source)) => grammar::compile_matcher(source)
                     .map(|matcher| Slot::Matcher(Box::new(Mutex::new(matcher))))
                     .map_err(|error| error.to_string()),
                 Slot::Unborn(HandleKind::Frames(bytes)) => {
-                    Frames::decode(bytes).map(|frames| Slot::Frames(Box::new(frames)))
+                    let bytes = bytes.clone();
+                    let read = reading(who.clone(), move |gone| Frames::decode(&bytes, gone));
+                    read.await.map(|frames| Slot::Frames(Box::new(frames)))
                 }
                 _ => continue,
             };

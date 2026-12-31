@@ -109,6 +109,20 @@ pub struct EmbeddingRequest {
     pub outputs: Vec<Output>,
 }
 
+impl EmbeddingRequest {
+    /// `inputs`' vectors, whole and alone.
+    #[must_use]
+    pub fn of(inputs: Vec<Input>) -> Self {
+        Self {
+            inputs,
+            encoding: Encoding::Float,
+            dimensions: None,
+            prefix: None,
+            outputs: Vec::new(),
+        }
+    }
+}
+
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
 }

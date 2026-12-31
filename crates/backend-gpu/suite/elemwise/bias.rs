@@ -5,7 +5,7 @@
 use crate::gpu::{Gpu, close, noise};
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::elemwise::pointwise::add_bias;
-use backend_gpu::kernels_slang::gather::rows::copy_halves;
+use backend_gpu::kernels_slang::gather::rows::concat_cols;
 use poem_ir::Dtype;
 
 #[test]
@@ -30,7 +30,7 @@ fn a_bias_lands_on_its_own_column() {
             let n = rows * width;
             let (out, held) = gpu.up(&noise(11, (n + 1).next_multiple_of(2)));
             let at = |b, r: usize, of| Tensor::new(b, r as u32, width as u32, of);
-            gpu.run(|c| add_bias(c, at(bias, 1, of), at(out, rows, Dtype::Bf16), 0));
+            gpu.run(|c| add_bias(c, at(bias, 1, of), at(out, rows, Dtype::Bf16)));
             let got = gpu.down(out, n + 1);
             let want: Vec<f64> = (0..n)
                 .map(|i| f64::from(held[i]) + f64::from(columns[i % width]))
@@ -78,9 +78,9 @@ fn rows_from_inside_a_word_take_their_bias() {
             let from = 1 - lead;
             let x = window(&mut gpu, source, from, rows, width);
             if beside {
-                gpu.run(|c| copy_halves(c, x, y));
+                gpu.run(|c| concat_cols(c, &[x], y));
             }
-            gpu.run(|c| add_bias(c, bias, y.0, y.1));
+            gpu.run(|c| add_bias(c, bias, y));
             let got = gpu.down(out, size);
             assert!(got.iter().all(|v| v.is_finite()));
             let ours = lead..lead + n;

@@ -1,8 +1,8 @@
 //! dots3's template: turns `<|{role}|>…<|endof{role}|>`, a system turn
 //! always, each call in a block of its own.
 
-use crate::{ChatRequest, Message, Role, Thinking};
-use inferlet::pieces::Pieces;
+use crate::{ChatRequest, Message, Part, Role, Thinking};
+use inferlet::pieces::{Pieces, Span};
 
 use super::calls::{Shape, arguments, definition, spelled};
 
@@ -22,7 +22,13 @@ const EMPTY_THINK: &str = "<think>\n\n</think>\n\n";
 /// What ends a user's turn the model is not to think about.
 const NO_THINK: &str = "<no_think>";
 
-pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
+/// The conversation and the cue, `spans` each message's pictures and `sounds`
+/// its clips.
+pub fn write(
+    req: &ChatRequest,
+    spans: &[Vec<Span>],
+    sounds: &[Vec<Span>],
+) -> Result<Pieces, String> {
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
     let (system, rest) = super::split_system(req);
@@ -39,28 +45,33 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
         p.control(TOOLS_TAIL);
     }
     p.control("<|endofsystem|>").close();
+    let before = req.messages.len() - rest.len();
+    if (req.messages[..before].iter()).any(|m| !m.images.is_empty() || !m.clips.is_empty()) {
+        return Err("this model takes no pictures or clips in its system message".into());
+    }
     for (at, m) in rest.iter().enumerate() {
+        let of = |spans: &'_ [Vec<Span>]| spans.get(before + at).cloned().unwrap_or_default();
+        let (seen, heard) = (of(spans), of(sounds));
         match m.role {
             Role::User | Role::System => {
                 p.control("<|user|>");
-                if m.role == Role::User {
-                    p.user(&m.content, &[NO_THINK]);
-                } else {
-                    p.data(&m.content);
-                }
+                content(&mut p, m, &seen, &heard);
                 if m.role == Role::User && off && !m.content.ends_with(NO_THINK) {
                     p.control(NO_THINK);
                 }
                 p.control("<|endofuser|>").close();
+            }
+            Role::Assistant if !seen.is_empty() || !heard.is_empty() => {
+                return Err("this model takes no pictures or clips in its own turns".into());
             }
             Role::Assistant => assistant(&mut p, m, off)?,
             Role::Tool => {
                 if at == 0 || rest[at - 1].role != Role::Tool {
                     p.control("<|user|>");
                 }
-                p.control("\n<dots_function_response>\n")
-                    .data(&m.content)
-                    .control("\n</dots_function_response>");
+                p.control("\n<dots_function_response>\n");
+                content(&mut p, m, &seen, &heard);
+                p.control("\n</dots_function_response>");
                 if rest.get(at + 1).is_none_or(|next| next.role != Role::Tool) {
                     p.control("<|endofuser|>").close();
                 }
@@ -72,6 +83,42 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
         p.control(EMPTY_THINK);
     }
     Ok(p)
+}
+
+/// The content of `m`: its text, or where it holds a picture or a clip its
+/// parts, each of those on a line of its own past the first part.
+fn content(p: &mut Pieces, m: &Message, seen: &[Span], heard: &[Span]) {
+    let text = |p: &mut Pieces, text: &str| {
+        if m.role == Role::User {
+            p.user(text, &[NO_THINK]);
+        } else {
+            p.data(text);
+        }
+    };
+    if seen.is_empty() && heard.is_empty() {
+        return text(p, &m.content);
+    }
+    for (at, part) in m.parts.iter().enumerate() {
+        let span = match part {
+            Part::Text(said) => {
+                text(p, said);
+                continue;
+            }
+            Part::Said(mark, said) => {
+                p.push(*mark, said);
+                continue;
+            }
+            Part::Video(_) => continue,
+            Part::Image(i) => seen.get(*i),
+            Part::Audio(i) => heard.get(*i),
+        };
+        if at > 0 {
+            p.control("\n");
+        }
+        if let Some(span) = span {
+            p.span(span.clone());
+        }
+    }
 }
 
 fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {

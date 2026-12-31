@@ -44,12 +44,6 @@ impl LoadedCerebrasPacks {
         &self.specs
     }
 
-    /// Deterministic 32-byte BLAKE3 consensus digest of the Cerebras kernel catalog.
-    #[must_use]
-    pub fn catalog_digest(&self) -> [u8; 32] {
-        poem_compiler::kernels::catalog_consensus_digest("cerebras", &self.specs)
-    }
-
     /// Evaluates the `PoemConfigure` spec for `symbol` with `(call, dev)` and caches
     /// the resulting [`ConcreteLaunchPlan`].
     pub fn resolve_plan(
@@ -122,7 +116,6 @@ mod tests {
     #[test]
     fn cerebras_poem_configure_loader_resolves_every_csl_stamp_and_symbol() {
         let packs = LoadedCerebrasPacks::builtin();
-        assert_ne!(packs.catalog_digest(), [0u8; 32]);
         assert!(
             packs.specs().len() >= 8,
             "expected >= 8 Cerebras PoemConfigure specs, got {}",

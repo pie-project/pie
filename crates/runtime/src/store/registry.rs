@@ -248,8 +248,9 @@ pub(crate) fn reset() {
 }
 
 /// The stores of an engine whose pool is `shared`: kv pages are the list
-/// shape's slot refs, the rs store's state slots its records, as many
-/// seats as records. Below
+/// shape's slot refs, the rs store's state slots its records. Its seats take
+/// no memory and are as many as a stateless model's: each lane that keeps a
+/// state names its record, which the pool holds or does not. Below
 /// it `tiers`: the host tier's slots of the same shapes, and kv list slots
 /// on disk, every move between them the engine's `copy_slots`
 /// (CONTRACT-BC 22).
@@ -298,7 +299,7 @@ pub fn shared_stores(
     Stores {
         kv: Arc::clone(&kv),
         rs: Arc::new(Mutex::new(rs)),
-        seats: Arc::new(Mutex::new(Seats::new(records))),
+        seats: Arc::new(Mutex::new(Seats::new(0))),
         kv_page_size,
         context: max_context as u64,
         // A kv list of no bytes (a load windowed in every kv row) is paged

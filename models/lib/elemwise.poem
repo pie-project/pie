@@ -6,10 +6,6 @@ def residual_add(x, y):
     xf, yf = x.cast(dtype.f32), y.cast(dtype.f32)
     return (yf + xf).cast(y.dtype)
 
-def copy(x):
-    """Materialized copy of `x` preserving its dtype."""
-    return x.cast(x.dtype)
-
 def add_bias(bias, out):
     """Adds a 1D `bias` weight to `out` in F32 and rounds back to `out`'s dtype."""
     xf = out.cast(dtype.f32)
@@ -74,7 +70,7 @@ def gate_sigmoid_mul_heads(x, gate, head_dim, scale):
     if gate.width != x.width // head_dim:
         fail("gate_sigmoid_mul_heads: expected {} head gates, got {}".format(x.width // head_dim, gate.width))
     xf, gf = x.cast(dtype.f32), gate.cast(dtype.f32)
-    return (xf * (gf.sigmoid() * scale)).cast(x.dtype)
+    return (xf * (gf.sigmoid() * scale).spread(head_dim)).cast(x.dtype)
 
 def ple_gate(key, query, value, streams):
     """Per-layer-embedding stream gate over `streams` copies of `value`."""
@@ -83,12 +79,17 @@ def ple_gate(key, query, value, streams):
     d = dot * (1.0 / sqrt(h))
     g = (d.sign() * d.abs().max(1e-6).sqrt()).sigmoid()
     v_rep = value.gather_cols(iota_like(key, h * streams) % h)
-    return (v_rep.cast(dtype.f32) * g).cast(value.dtype)
+    return (v_rep.cast(dtype.f32) * g.spread(h)).cast(value.dtype)
 
-def modulate(x, m, lane_of_row, form):
+def _at(m, x, of):
+    """`m` at `x`'s rows: each row's request's, or that of the lane `of` names."""
+    return m.expand_as(x) if of == None else ops.gather.rows(m, of)
+
+def modulate(x, m, form, of = None):
     """AdaLN modulation (`"scale_shift"`, `"shift_scale"`, `"scale"`, or
-    `"tanh_gate"`): the two halved forms name the order `m` holds its halves in."""
-    m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m
+    `"tanh_gate"`): the two halved forms name the order `m` holds its halves in.
+    `of`, where given, is the lane each row takes its own from."""
+    m_rows = _at(m, x, of)
     xf = x.cast(dtype.f32)
     if form == "scale_shift" or form == "shift_scale":
         sc, sh = ops.gather.split_cols(m_rows, x.width)
@@ -104,9 +105,10 @@ def modulate(x, m, lane_of_row, form):
         fail("modulate: unknown form `{}`".format(form))
     return out.cast(x.dtype)
 
-def gated_residual_add(r_in, g, y, lane_of_row):
-    """Gated residual sum `r_in + g * y` (with optional per-lane broadcast of `g`)."""
-    g_rows = ops.gather.rows(g, lane_of_row) if lane_of_row != None else g
+def gated_residual_add(r_in, g, y, of = None):
+    """Gated residual sum `r_in + g * y`, `g` a request's (`of` as `modulate`
+    takes it) or a row's own."""
+    g_rows = _at(g, r_in, of)
     rf, gf, yf = r_in.cast(dtype.f32), g_rows.cast(dtype.f32), y.cast(dtype.f32)
     return (rf + gf * yf).cast(r_in.dtype)
 

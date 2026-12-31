@@ -17,6 +17,7 @@
 #define PIE_FA2_CASCADE_CUH_
 
 #include "attn/fa2/cp_async.cuh"
+#include "window.cuh"
 #include "attn/fa2/math.cuh"
 #include "attn/fa2/utils.cuh"
 #include "attn/fa2/state.cuh"
@@ -150,21 +151,31 @@ __device__ __forceinline__ void PersistentVariableLengthMergeStatesDevice(
 
 template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages, typename DTypeIn,
           typename DTypeO, typename IdType>
-__global__ void PersistentVariableLengthMergeStatesKernel(
-    DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr, DTypeO* __restrict__ v_merged,
-    float* __restrict__ s_merged, uint32_t max_seq_len, uint32_t* __restrict__ seq_len_ptr,
-    uint32_t num_heads, const uint32_t* __restrict__ win) {
+__device__ __forceinline__ void PersistentVariableLengthMergeStatesKernel_rows(
+    Live live, DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr,
+    DTypeO* __restrict__ v_merged, float* __restrict__ s_merged, uint32_t max_seq_len,
+    uint32_t* __restrict__ seq_len_ptr, uint32_t num_heads) {
   // pie: the staged lengths are read only once the producer is done
   // (`kernel.pdl`).
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const uint32_t staged = seq_len_ptr ? *seq_len_ptr : max_seq_len;
-  const uint32_t seq_len = (win != nullptr && win[0] < staged) ? win[0] : staged;
-  const uint32_t row_base = win != nullptr ? win[1] : 0;
+  const uint32_t seq_len = live.rows(staged);
   PersistentVariableLengthMergeStatesDevice<vec_size, bdx, bdy, num_smem_stages, DTypeIn, DTypeO,
                                             IdType>(V, S, indptr, v_merged, s_merged, seq_len,
-                                                    row_base, num_heads);
+                                                    0u, num_heads);
+}
+
+template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages, typename DTypeIn,
+          typename DTypeO, typename IdType>
+__global__ void PersistentVariableLengthMergeStatesKernel(
+        DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr,
+        DTypeO* __restrict__ v_merged, float* __restrict__ s_merged, uint32_t max_seq_len,
+        uint32_t* __restrict__ seq_len_ptr, uint32_t num_heads, FireWindow win) {
+    windowed<&PersistentVariableLengthMergeStatesKernel_rows<vec_size, bdx, bdy, num_smem_stages, DTypeIn, DTypeO, IdType>>(
+        win, V, S, indptr, by_rows(v_merged, 1ull * num_heads * vec_size * bdx),
+        by_rows(s_merged, num_heads), max_seq_len, seq_len_ptr, num_heads);
 }
 
 }

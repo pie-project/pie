@@ -17,8 +17,11 @@ struct Params {
     uint axis;
     uint width;
     uint rows;
-    // `y`'s row 0 in `tgrid`'s fire-wide rows: a segmented fire's window starts later.
+    // The launch's first row in `tgrid`'s fire-wide rows: a segmented fire's window starts later.
     uint base;
+    // That row in `positions` and `y`, and the launch's first clip in `tgrid`: each bound whole.
+    uint row0;
+    uint clip0;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 #elif defined(PIE_GROUP_FIRST)
@@ -33,6 +36,9 @@ struct Params {
     uint lane_count;
     uint group_count;
     uint rows;
+    // The first element of the window's rows in `lanes` and `y`, each bound whole.
+    uint lanes0;
+    uint y0;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 #else
@@ -45,6 +51,9 @@ struct Params {
     uint lane_count;
     uint group_count;
     uint rows;
+    // The first element of the window's rows in `lanes` and `y`, each bound whole.
+    uint lanes0;
+    uint y0;
 };
 PIE_PARAMS_FIRED(4, Params, params);
 #endif
@@ -57,14 +66,15 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
 #if defined(PIE_CELLS)
-    uint at = params.width * row;
+    uint held = PIE_FIRE(row0) + row;
+    uint at = params.width * held;
     for (uint c = 0u; c < params.width; ++c) {
         y[at + c] = 0.0;
     }
     Clip g;
     int fire_row = int(row) + int(PIE_FIRE(base));
-    if (clip_of(tgrid, int(PIE_FIRE(clips)), fire_row, g) < 0) {
-        y[at + params.axis] = float(positions[row]);
+    if (clip_from(tgrid, int(PIE_FIRE(clip0)), int(PIE_FIRE(clips)), fire_row, g) < 0) {
+        y[at + params.axis] = float(positions[held]);
         return;
     }
     Voxel v = unravel(g, fire_row - g.off);
@@ -75,17 +85,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
     y[at + params.width - 2u] = float(g.h);
     y[at + params.width - 1u] = float(g.w);
 #elif defined(PIE_GROUP_FIRST)
-    int l = lanes[row];
+    int l = lanes[PIE_FIRE(lanes0) + row];
     int g = (l >= 0 && uint(l) < PIE_FIRE(lane_count)) ? groups[l] : -1;
     int first = (g >= 0 && uint(g) < PIE_FIRE(group_count) && csr[g + 1] > csr[g]) ? csr[g] : -1;
-    uint at = params.width * row;
+    uint at = PIE_FIRE(y0) + params.width * row;
     for (uint c = 0u; c < params.width; ++c) {
         y[at + c] = first >= 0 ? x[params.width * uint(first) + c] : 0.0;
     }
 #else
-    int l = lanes[row];
+    int l = lanes[PIE_FIRE(lanes0) + row];
     int g = (l >= 0 && uint(l) < PIE_FIRE(lane_count)) ? groups[l] : -1;
-    y[row] = (g >= 0 && uint(g) < PIE_FIRE(group_count)) ? float(csr[g + 1] - csr[g]) : 0.0;
+    y[PIE_FIRE(y0) + row] = (g >= 0 && uint(g) < PIE_FIRE(group_count)) ? float(csr[g + 1] - csr[g]) : 0.0;
 #endif
 }
 

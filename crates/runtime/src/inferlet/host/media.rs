@@ -5,7 +5,7 @@ use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use anyhow::Result;
 use media::front::{EncodedSpan, Fault, Rgb8};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wasmtime::component::Resource;
 use wasmtime_wasi::WasiView;
 
@@ -25,6 +25,8 @@ pub struct Audio {
     pub seconds: f64,
     pub samples: Arc<Vec<f32>>,
     pub hearing: Hearing,
+    /// Its [`Audio::digest`], taken once: a pass names it for every run.
+    digest: Arc<OnceLock<[u8; 32]>>,
 }
 
 /// What a model hears a clip as, as its program's `meta.audio` states it.
@@ -49,8 +51,12 @@ pub struct Hearing {
 /// The bound model's hearing, as its program's `meta.audio` states it:
 /// `{"rate", "mels", "n_fft", "hop"}` for Whisper's log-mel, and past those
 /// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`,
-/// `"zeros"` or `"within"`), `"trim"` and `"scale"` (`"peak"`, `"floored"`
-/// at `"floor"`, `"ln"` or `"normalized"`) for another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
+/// `"zeros"`, `"within"` or `"before"`), `"trim"`, `"spectrum"` (`"power"`,
+/// or `"magnitude"` of powers no lower than `"spectrum_least"`), `"bank"`
+/// (`"slaney"` or `"htk"`) and `"scale"` (`"peak"`, `"floored"` at
+/// `"floor"`, `"ln"` of a band and `"offset"`, `"log10"` of a band no lower
+/// than `"least"`, or `"normalized"`) for another ([`media::mel::Spec`]); or
+/// `{"rate", "features": "samples"}`,
 /// and `"scale": "normalized"` where it hears them normalized over the
 /// clip. A scale `"normalized"` states its form, its release's:
 /// `"normalize": {"eps", "eps_on": "variance" | "deviation", "unbiased"}`.
@@ -69,6 +75,17 @@ fn hearing() -> Result<Hearing, String> {
     hearing_of(audio)
 }
 
+/// Refuses a `meta` whose `audio` states a hearing this host does not know;
+/// one that states none (what a model writes, say) passes.
+pub(crate) fn hears(meta: &serde_json::Value) -> Result<(), String> {
+    match meta.get("audio") {
+        Some(audio) if audio.get("n_fft").or(audio.get("features")).is_some() => {
+            hearing_of(audio).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
     let stated = |key: &str| audio.get(key).filter(|v| !v.is_null());
     let figure = |key: &str| {
@@ -76,6 +93,12 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
             .and_then(serde_json::Value::as_u64)
             .filter(|&n| n > 0)
             .ok_or_else(|| format!("the model's `meta.audio` states no `{key}`"))
+    };
+    // A number of 0 or more, `default` where it is not stated.
+    let number = |key: &str, default: Option<f64>| match stated(key) {
+        None => default.ok_or_else(|| format!("the model's `meta.audio` states no `{key}`")),
+        Some(v) => (v.as_f64().filter(|n| *n >= 0.0))
+            .ok_or_else(|| format!("the model's `meta.audio.{key}` is no number of 0 or more")),
     };
     let word = |key: &str, default: &'static str| match stated(key) {
         None => Ok(default.to_string()),
@@ -130,10 +153,32 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
                 "reflect" => media::mel::Edge::Reflect,
                 "zeros" => media::mel::Edge::Zeros,
                 "within" => media::mel::Edge::Within,
+                "before" => media::mel::Edge::Before,
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.edge` `{other}` is none of `reflect`, `zeros` \
-                         and `within`"
+                        "the model's `meta.audio.edge` `{other}` is none of `reflect`, `zeros`, \
+                         `within` and `before`"
+                    ));
+                }
+            };
+            let spectrum = match word("spectrum", "power")?.as_str() {
+                "power" => media::mel::Spectrum::Power,
+                "magnitude" => media::mel::Spectrum::Magnitude {
+                    least: number("spectrum_least", Some(0.0))?,
+                },
+                other => {
+                    return Err(format!(
+                        "the model's `meta.audio.spectrum` `{other}` is neither `power` nor \
+                         `magnitude`"
+                    ));
+                }
+            };
+            let bank = match word("bank", "slaney")?.as_str() {
+                "slaney" => media::mel::Bank::Slaney,
+                "htk" => media::mel::Bank::Htk,
+                other => {
+                    return Err(format!(
+                        "the model's `meta.audio.bank` `{other}` is neither `slaney` nor `htk`"
                     ));
                 }
             };
@@ -145,12 +190,17 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
                         .ok_or("the model's `meta.audio.scale` `floored` states no `floor`")?
                         as f32,
                 ),
-                "ln" => media::mel::Scale::Ln,
+                "ln" => media::mel::Scale::Ln {
+                    offset: number("offset", Some(media::mel::LN_OFFSET))?,
+                },
+                "log10" => media::mel::Scale::Log10 {
+                    least: number("least", None)?,
+                },
                 "normalized" => media::mel::Scale::Normalized(normalization(audio)?),
                 other => {
                     return Err(format!(
                         "the model's `meta.audio.scale` `{other}` is none of `peak`, `floored`, \
-                         `ln` and `normalized`"
+                         `ln`, `log10` and `normalized`"
                     ));
                 }
             };
@@ -165,6 +215,8 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
                     .unwrap_or(false),
                 preemphasis,
                 edge,
+                spectrum,
+                bank,
                 scale,
                 trim: match stated("trim") {
                     None => 0,
@@ -234,12 +286,11 @@ fn normalization(audio: &serde_json::Value) -> Result<media::mel::Normalization,
 
 /// `bytes`, a WAV file, as `hearing` hears it.
 pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
-    let (sent, from) = media::clip::wav_as_sent(bytes).map_err(|f| f.to_string())?;
-    let filter = match hearing.resample {
+    let filter = |from: u32| match hearing.resample {
         None => media::clip::Filter::HANN,
         Some(by) => by.between(from, hearing.rate),
     };
-    let samples = media::clip::resample_by(&sent, from, hearing.rate, filter);
+    let samples = media::clip::at_rate(bytes, hearing.rate, filter).map_err(|f| f.to_string())?;
     hear_samples(Arc::new(samples), hearing)
 }
 
@@ -265,6 +316,7 @@ fn hear_samples(clip: Arc<Vec<f32>>, hearing: Hearing) -> Result<Audio, String> 
             seconds,
             samples: clip,
             hearing,
+            digest: Arc::default(),
         });
     };
     let (mel, frames) = media::mel::log_mel(&samples, spec);
@@ -283,6 +335,7 @@ fn hear_samples(clip: Arc<Vec<f32>>, hearing: Hearing) -> Result<Audio, String> 
         seconds,
         samples: clip,
         hearing,
+        digest: Arc::default(),
     })
 }
 
@@ -356,14 +409,20 @@ impl Audio {
 
     #[must_use]
     pub fn digest(&self) -> Vec<u8> {
-        let mut h = blake3::Hasher::new();
-        h.update(b"pie:media-audio:v1");
-        h.update(&self.mels.to_le_bytes());
-        h.update(&self.frames.to_le_bytes());
-        for v in self.mel.iter() {
-            h.update(&v.to_le_bytes());
-        }
-        h.finalize().as_bytes().to_vec()
+        let taken = self.digest.get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"pie:media-audio:v1");
+            h.update(&self.mels.to_le_bytes());
+            h.update(&self.frames.to_le_bytes());
+            let mut bytes = Vec::new();
+            for some in self.mel.chunks(1 << 14) {
+                bytes.clear();
+                bytes.extend(some.iter().flat_map(|v| v.to_le_bytes()));
+                h.update(&bytes);
+            }
+            *h.finalize().as_bytes()
+        });
+        taken.to_vec()
     }
 }
 
@@ -406,8 +465,9 @@ pub(crate) fn picture_blocks() -> Result<u32, String> {
     })
 }
 
-/// A still `rgb` cut as this model cuts it, at the size it arrives.
-fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
+/// A still, or the frames of a clip its patches hold together, cut as this
+/// model cuts them, at the size they arrive.
+fn cut(frames: &[Rgb8]) -> Result<EncodedSpan, String> {
     let m = crate::model::model();
     let Some(spec) = m.image() else {
         return Err(Fault::NoVisionFrontEnd {
@@ -418,17 +478,23 @@ fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
     picture_blocks()?;
     media::front::Image {
         patch: spec.patch,
+        frames: spec.frames,
         block: spec.block,
         mrope: spec.mrope,
         row_end: spec.row_end,
         end: spec.end,
     }
-    .cut(rgb)
+    .cut_frames(frames)
     .map_err(|fault| fault.to_string())
 }
 
+/// What the span is, hashed: once, for as long as the span is held.
 #[must_use]
 pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
+    span.digest.get_or_init(|| hashed(span)).to_vec()
+}
+
+fn hashed(span: &EncodedSpan) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"pie:media-span:v1");
     for n in [
@@ -455,7 +521,7 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
     for p in &span.positions {
         h.update(&p.to_le_bytes());
     }
-    h.finalize().as_bytes().to_vec()
+    *h.finalize().as_bytes()
 }
 
 /// The cut still `image` names.
@@ -486,15 +552,22 @@ pub(crate) fn stated(
                     col: place.col,
                 },
             },
+            time: laid.time,
         });
     }
-    Ok(Run::stated(run.rows, stills, &run.row_ends, &run.ends))
+    Ok(Run::stated(
+        run.rows,
+        stills,
+        &run.row_ends,
+        &run.ends,
+        &run.text,
+    ))
 }
 
 impl pie::inferlet::media::Host for ProcessCtx {
     async fn stills_digest(&mut self, run: pie::inferlet::media::StillsRun) -> Result<Vec<u8>> {
         let mut h = blake3::Hasher::new();
-        h.update(b"pie:media-run:v1");
+        h.update(b"pie:media-run:v2");
         h.update(&run.rows.to_le_bytes());
         for laid in &run.stills {
             let span = still(self, &laid.still)?;
@@ -511,10 +584,11 @@ impl pie::inferlet::media::Host for ProcessCtx {
                     h.update(&place.col.to_le_bytes());
                 }
             }
+            h.update(&laid.time.to_le_bytes());
         }
-        for marks in [&run.row_ends, &run.ends] {
-            h.update(&(marks.len() as u64).to_le_bytes());
-            for row in marks {
+        for of in [&run.row_ends, &run.ends, &run.text] {
+            h.update(&(of.len() as u64).to_le_bytes());
+            for row in of {
                 h.update(&row.to_le_bytes());
             }
         }
@@ -528,20 +602,14 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
         f: Resource<crate::inferlet::host::frames::Frames>,
     ) -> Result<Result<Resource<Image>, String>> {
         let frames = self.ctx().table.get(&f)?;
-        if frames.count != 1 {
-            return Ok(Err(format!(
-                "image.from-frames: {} frames are not a still",
-                frames.count
-            )));
-        }
         let (height, width) = (frames.height, frames.width);
-        let rgb = match frames.rgb8() {
-            Ok(rgb) => rgb.to_vec(),
-            Err(why) => return Ok(Err(why)),
-        };
-        let span = Rgb8::new(height, width, rgb)
-            .map_err(|fault| fault.to_string())
-            .and_then(|rgb| cut(&rgb));
+        let one = height as usize * width as usize * 3;
+        let span = frames.rgb8().and_then(|rgb| {
+            let each = rgb.chunks_exact(one);
+            let each = each.map(|rgb| Rgb8::new(height, width, rgb.to_vec()));
+            let each = each.collect::<std::result::Result<Vec<_>, _>>();
+            cut(&each.map_err(|fault| fault.to_string())?)
+        });
         Ok(match span {
             Ok(span) => Ok(self.ctx().table.push(Image {
                 span: Arc::new(span),
@@ -580,7 +648,8 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
 impl pie::inferlet::media::HostAudio for ProcessCtx {
     async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Audio>, String>> {
         let bytes = self.ctx().table.get(&b)?.data.clone();
-        let heard = hearing().and_then(|spec| hear(&bytes, spec));
+        let heard =
+            super::reading::reading(self.reads_as(), move |_| hear(&bytes, hearing()?)).await;
         Ok(match heard {
             Ok(audio) => Ok(self.ctx().table.push(audio)?),
             Err(why) => Err(why),
@@ -713,7 +782,9 @@ mod tests {
             serde_json::json!({"rate": 16000, "mels": 8, "n_fft": 400, "hop": 160, "scale": "ln"});
         assert_eq!(
             hearing_of(&ln).unwrap().mel.unwrap().scale,
-            media::mel::Scale::Ln
+            media::mel::Scale::Ln {
+                offset: media::mel::LN_OFFSET
+            }
         );
         let peak = serde_json::json!({"rate": 16000, "features": "samples", "scale": "peak"});
         assert!(hearing_of(&peak).is_err());
@@ -740,6 +811,11 @@ mod tests {
             })
         );
         assert!(hearing_of(&serde_json::json!({"rate": 16000, "features": "pitch"})).is_err());
+
+        let unknown = serde_json::json!({"audio": {"rate": 16000, "mels": 8, "n_fft": 512,
+            "hop": 160, "bank": "bark"}});
+        assert!(hears(&unknown).unwrap_err().contains("`bark`"));
+        assert!(hears(&serde_json::json!({"audio": {"sample_rate": 44100}})).is_ok());
     }
 
     /// Whisper's log-mel of `mels` bands.
@@ -753,6 +829,8 @@ mod tests {
             symmetric: false,
             preemphasis: None,
             edge: media::mel::Edge::Reflect,
+            spectrum: media::mel::Spectrum::Power,
+            bank: media::mel::Bank::Slaney,
             scale: media::mel::Scale::Peak,
             trim: 0,
         }
@@ -792,6 +870,7 @@ mod tests {
             seconds: 0.0,
             samples: Arc::new(Vec::new()),
             hearing: SPEC,
+            digest: Arc::default(),
         };
         // Band 0 is 0..6, band 1 is 6..12: two runs of 2 from frame 1.
         assert_eq!(

@@ -14,8 +14,9 @@
 use compat::error::ApiError;
 use compat::images::ImageRequest;
 use inferlet::frames::ImageFormat;
+use inferlet::lane::{Clip, Held, Lane};
 use inferlet::latent::prelude::*;
-use inferlet::media::{Filter, Frames};
+use inferlet::media::{Clip as Sent, Filter, Frames};
 use serde_json::Value;
 
 use crate::audio::AudioRequest;
@@ -222,9 +223,16 @@ fn skipped(steps: u32, strength: f64, up: bool) -> Option<usize> {
     (left_out < steps).then_some(left_out as usize)
 }
 
+/// The frames `range` of `frames`.
+fn part(frames: &Frames, range: std::ops::Range<u32>) -> std::result::Result<Frames, String> {
+    let part = range.map(|i| frames.frame(i));
+    let part = part.collect::<std::result::Result<Vec<_>, _>>()?;
+    Frames::concat(&part.iter().collect::<Vec<_>>())
+}
+
 /// The clip a drawing starts from, and how much is drawn anew.
 pub struct Reel {
-    pub frames: Frames,
+    pub clip: Sent,
     pub over: Over,
 }
 
@@ -254,25 +262,19 @@ impl Reel {
         let over = Over::of(stated, req.strength)?;
         let none = inferlet::serve::Blob::from_bytes(&[], "");
         let bytes = reference::fetched(clip, &none).await;
-        let frames = bytes.and_then(|bytes| Frames::decode(&bytes));
-        let frames = frames.map_err(|why| refused(format!("the video: {why}"), "video"))?;
-        Ok(Some(Reel { frames, over }))
+        let clip = bytes.and_then(|bytes| Sent::open(&bytes));
+        let clip = clip.map_err(|why| refused(format!("the video: {why}"), "video"))?;
+        Ok(Some(Reel { clip, over }))
     }
 
-    /// Its frames `range`, at `width` x `height`.
-    fn part(
+    /// Its first `count` frames, at `width` x `height`.
+    fn opening(
         &self,
-        range: std::ops::Range<u32>,
+        count: u32,
         (width, height): (u32, u32),
     ) -> std::result::Result<Frames, String> {
-        let part: Vec<Frames> = range
-            .map(|i| self.frames.frame(i))
-            .collect::<std::result::Result<_, _>>()?;
-        stretched(
-            &Frames::concat(&part.iter().collect::<Vec<_>>())?,
-            width,
-            height,
-        )
+        let at: Vec<u32> = (0..count).collect();
+        self.clip.frames(&at, width, height, Filter::Lanczos)
     }
 
     /// Its first frames as the latent `[frames, height, width, channels]`,
@@ -285,7 +287,6 @@ impl Reel {
         grid: FrameGrid,
         lat: [u32; 4],
         sc: u32,
-        meta: &Value,
     ) -> std::result::Result<Channel, Failed> {
         if (grid.first_latents, grid.latent_period) != (1, 1) {
             return Err("a clip is encoded a latent frame a period of its frames".into());
@@ -294,7 +295,7 @@ impl Reel {
         if vae.state {
             self.by_frame(pipe, grid, lat, sc)
         } else {
-            self.by_runs(pipe, grid, lat, sc, meta).await
+            self.by_runs(pipe, grid, lat, sc).await
         }
     }
 
@@ -307,13 +308,14 @@ impl Reel {
     ) -> std::result::Result<Channel, Failed> {
         let (set, cells) = (WorkingSet::new(), lh * lw);
         let latent = Channel::new([lt, lh, lw, c], dtype::f32).queued();
+        let frames = self.opening(grid.at(lt - 1).0, (lw * sc, lh * sc))?;
         let mut from = 0;
         for j in 0..lt {
             let to = grid.at(j).0;
             let pass = ForwardPass::new();
             on(&pass, 0, "vae.encode", "latents")?;
             pass.state(&[&set], StateGeometry::default())?;
-            let part = self.part(from..to, (lw * sc, lh * sc))?;
+            let part = part(&frames, from..to)?;
             let pixels = Channel::seeded([to - from, lh * sc, lw * sc, 3], dtype::f32);
             pixels.set_frames(&part)?;
             pass.input(0, "pixels", &pixels)?;
@@ -339,17 +341,10 @@ impl Reel {
         grid: FrameGrid,
         [lt, lh, lw, c]: [u32; 4],
         sc: u32,
-        meta: &Value,
     ) -> std::result::Result<Channel, Failed> {
         let (most, tiling) = reference::encode_seat(&lane("vae.encode", "latents")?, sc)?;
         let period = grid.frame_period;
-        let per = tiling.map_or(lh * lw, |t| t.latents()) * sc * sc;
-        // (a run's pixel frames, a latent frame's worth counted for its first)
-        let runs = tile::ClipTiling::first_seated(
-            &tile::ClipTiling::stated(meta, period)?,
-            most,
-            per * period,
-        );
+        let runs = tile::ClipTiling::stated(&tile::args(), period)?;
         let all = |n| vec![(0, n)];
         let mut out = tile::Pixels {
             frames: lt as usize,
@@ -358,10 +353,11 @@ impl Reel {
             colours: c as usize,
             values: vec![0.0; (lt * lh * lw * c) as usize],
         };
+        let frames = self.opening(grid.at(lt - 1).0, (lw * sc, lh * sc))?;
         let mut before: Option<tile::Pixels> = None;
         for (at, n) in runs.map_or_else(|| all(lt), |runs| runs.runs(lt)) {
             let (first, count) = (at * period, grid.at(n - 1).0);
-            let part = self.part(first..first + count, (lw * sc, lh * sc))?;
+            let part = part(&frames, first..first + count)?;
             let mut run = encoded_run(pipe, &part, [n, lh, lw, c], sc, (most, tiling)).await?;
             let (mut to, mut kept) = (0, runs.map_or(lt, |runs| runs.stride + 1));
             if at > 0 {
@@ -454,9 +450,18 @@ impl Sound {
         (self.samples.len() as u32 / self.channels) as f32 / self.rate as f32
     }
 
+    /// Refused where this deployment encodes no sound of `samples` a channel,
+    /// not even in pieces.
+    pub fn read_at(&self, samples: u32) -> std::result::Result<(), ApiError> {
+        let cut = Lane::on("vae.encode", Some("latents"))
+            .and_then(|vae| vae.cut("audio", "latents", [samples, 1, 1], 0));
+        cut.map(drop)
+            .map_err(|why| ApiError::openai(why.trim_start_matches("[never_fits] "), Some("audio")))
+    }
+
     /// Its latent, `[frames, width]` of `hop` samples a frame, by the model's
     /// `vae.encode`: cut to them, or silence past its end.
-    pub fn encoded(
+    pub async fn encoded(
         &self,
         pipe: &Pipeline,
         [frames, width]: [u32; 2],
@@ -465,23 +470,19 @@ impl Sound {
         let n = frames * hop;
         let mut samples = self.samples.clone();
         samples.resize((n * self.channels) as usize, 0.0);
-        let wave = Channel::from_shaped([n, 1, 1, self.channels], samples);
-        let vae = lane("vae.encode", "latents")?;
-        // (a distribution's mean, before its spread)
-        let made = (vae.outputs.iter().find(|o| o.name == "latent"))
-            .ok_or("`vae.encode` reads out no `latent`")?
-            .width;
-        let pass = ForwardPass::new();
-        on(&pass, 0, "vae.encode", "latents")?;
-        pass.input(0, "audio", &wave)?;
-        let latent = Channel::new([frames, width], dtype::f32).queued();
-        pass.epilogue(move || {
-            let out = transpose(intrinsics::output_rows(0, "latent", frames));
-            let mean = gather(reshape(out, [made, frames]), iota(width));
-            latent.put(transpose(mean));
-        });
-        pass.submit(pipe)?;
-        Ok(latent)
+        let clip = Clip {
+            rows: Held::Host(&samples),
+            extent: [n, 1, 1],
+            made: 0,
+        };
+        let vae = Lane::on("vae.encode", Some("latents"))?;
+        let mut latent = Vec::<f32>::with_capacity((frames * width) as usize);
+        vae.read("audio", clip, "latents", pipe, |part| {
+            latent.extend(part.values);
+            Ok(())
+        })
+        .await?;
+        Ok(Channel::from_shaped([frames, width], latent))
     }
 }
 

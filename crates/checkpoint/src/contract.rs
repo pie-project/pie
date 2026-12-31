@@ -340,6 +340,26 @@ impl ModelContract {
         }
     }
 
+    /// The checkpoint's planes the tensor `name` is read of, through those the
+    /// contract computes between: a joined weight's legs', where it holds them
+    /// apart.
+    #[must_use]
+    pub fn read_of<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        let (mut planes, mut under, mut seen) = (Vec::new(), vec![name], Vec::new());
+        while let Some(name) = under.pop() {
+            let Some(tensor) = self.tensors.iter().find(|tensor| tensor.name == name) else {
+                continue;
+            };
+            if seen.contains(&name) {
+                continue;
+            }
+            seen.push(name);
+            planes.extend(tensor.expr.sources());
+            under.extend(tensor.expr.outputs());
+        }
+        planes
+    }
+
     /// Whether the tensor `name` reads its plane's bytes as stored, whole or
     /// a run of them ([`Expr::reads_as_stored`]); one the contract declares
     /// nothing of does.

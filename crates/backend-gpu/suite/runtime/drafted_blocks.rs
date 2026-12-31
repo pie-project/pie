@@ -141,7 +141,7 @@ fn two_classes_convolve_and_end_on_their_own_rows_wherever_the_other_s_lie() {
     let shell = engine.shell_mut().expect("loaded");
     let counts = |shell: &mut crate::backend::Shell| {
         [
-            shell.walked_for_window_serving(),
+            shell.walked_for_window_serving() + shell.walked_for_mix_serving(),
             shell.unkept_serving(),
             shell.filled_serving(),
             shell.eager_serving(),

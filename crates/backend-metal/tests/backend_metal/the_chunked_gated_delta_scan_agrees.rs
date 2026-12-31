@@ -184,7 +184,6 @@ fn scan(
                 data: qkv_t,
                 indptr,
             },
-            qkv_t,
             gates_t,
             &pool,
             kh,

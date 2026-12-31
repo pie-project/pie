@@ -112,6 +112,8 @@ pub struct StateGeometry<'a> {
     /// Per row, the RoPE position.
     pub positions: Option<&'a Channel>,
     /// Per row, the slot it writes; a lane's rows write consecutive slots.
+    /// Writing a slot again replaces it for every lane of the set: one whose
+    /// mask still shows the slot reads the new row.
     pub slots: Option<&'a Channel>,
     /// Per lane, how many slots the lane reads.
     pub kv_len: Option<&'a Channel>,

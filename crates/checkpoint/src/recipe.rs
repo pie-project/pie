@@ -1,7 +1,7 @@
 //! Orthogonal weight layout: `TensorRecipe` resolves `(tensor, Split, Layout)`
 //! against a `.zt` mmap into either zero-copy strided mmap slices (`0` extra
 //! bytes) or a deterministic on-arrival transform cached in
-//! `$PIE_HOME/cache/blobs/<xxh3>` ([`crate::blobs::BlobStore`]).
+//! `<cache_dir>/blobs/<xxh3>` ([`crate::blobs::BlobStore`]).
 
 use std::borrow::Cow;
 
@@ -118,7 +118,7 @@ pub struct SourceTensorDesc {
     pub file_offset: u64,
     /// Exact byte length of this tensor plane inside the `.zt` mmap.
     pub byte_len: u64,
-    /// Content digest of the source artifact / tensor (used to key `$PIE_HOME/cache/blobs/<xxh3>`).
+    /// Content digest of the source artifact / tensor (used to key `<cache_dir>/blobs/<xxh3>`).
     pub source_digest: u128,
 }
 
@@ -213,7 +213,7 @@ pub enum RecipePlan {
         out_shape: [u64; 2],
         out_layout: Layout,
     },
-    /// On-arrival transform path, cached in `$PIE_HOME/cache/blobs/<xxh3>`.
+    /// On-arrival transform path, cached in `<cache_dir>/blobs/<xxh3>`.
     Transform {
         kind: TransformKind,
         source_span: SliceSpan,
@@ -273,7 +273,7 @@ pub enum Materialized<'a> {
         slices: Vec<&'a [u8]>,
         total_bytes: usize,
     },
-    /// Transformed bytes (either freshly computed or loaded from `$PIE_HOME/cache/blobs/<xxh3>`).
+    /// Transformed bytes (either freshly computed or loaded from `<cache_dir>/blobs/<xxh3>`).
     Transformed {
         bytes: Vec<u8>,
         cache_hit: bool,
@@ -291,7 +291,7 @@ impl<'a> Materialized<'a> {
         }
     }
 
-    /// Whether the bytes were served from `$PIE_HOME/cache/blobs/<xxh3>`.
+    /// Whether the bytes were served from `<cache_dir>/blobs/<xxh3>`.
     #[must_use]
     pub const fn cache_hit(&self) -> bool {
         match self {
@@ -631,7 +631,7 @@ impl TensorRecipe {
     }
 
     /// Materializes `plan` against `mmap` (the `.zt` backing bytes) and an
-    /// optional [`BlobStore`] (`$PIE_HOME/cache/blobs/<xxh3>`).
+    /// optional [`BlobStore`] (`<cache_dir>/blobs/<xxh3>`).
     pub fn materialize<'a>(
         plan: &RecipePlan,
         mmap: &'a [u8],
@@ -976,10 +976,121 @@ pub fn transpose_elems(bytes: &[u8], rows: usize, cols: usize, elem_bytes: usize
     dst
 }
 
+/// The bytes of a repack one thread is worth starting for.
+const BAND_SHARE: usize = 256 << 10;
+
+/// The threads a repack of `bytes` lands on: the host's cores (a container's
+/// quota, where it states one) but two, left to what reads and uploads beside
+/// it, and no more than there are [`BAND_SHARE`]s.
+fn repack_workers(bytes: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .saturating_sub(2)
+        .min(bytes / BAND_SHARE)
+        .max(1)
+}
+
+/// Lays `out`, bands of `band_bytes` each, by `lay(band, its bytes)`: each band
+/// is laid from the source alone, so `workers` threads take a run of them each
+/// and `out` is what one would lay.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope"
+)]
+fn lay_bands(
+    out: &mut [u8],
+    band_bytes: usize,
+    workers: usize,
+    lay: impl Fn(usize, &mut [u8]) + Sync,
+) {
+    if out.is_empty() || band_bytes == 0 {
+        return;
+    }
+    let bands = out.len().div_ceil(band_bytes);
+    if workers <= 1 || bands <= 1 {
+        for (band, slot) in out.chunks_mut(band_bytes).enumerate() {
+            lay(band, slot);
+        }
+        return;
+    }
+    let per = bands.div_ceil(workers);
+    let lay = &lay;
+    std::thread::scope(|scope| {
+        for (run, slots) in out.chunks_mut(per * band_bytes).enumerate() {
+            scope.spawn(move || {
+                for (at, slot) in slots.chunks_mut(band_bytes).enumerate() {
+                    lay(run * per + at, slot);
+                }
+            });
+        }
+    });
+}
+
+/// Packs an affine u4 weight's two-byte factors (scales or biases), row-major
+/// `[rows, groups]`, as [`pack_u4g64_tiled`]'s kernel reads them beside its
+/// codes, into `target_rows` rows (whole bands): a band's groups in turn, each
+/// the factor of the band's every row. Bitwise-identical to
+/// `RepackLayout::TiledAffineFactor`.
+pub fn pack_tiled_factor(
+    bytes: &[u8],
+    rows: usize,
+    groups: usize,
+    target_rows: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut out = vec![0u8; target_rows * groups * FACTOR];
+    let workers = repack_workers(out.len());
+    pack_tiled_factor_into(&mut out, bytes, rows, groups, workers)?;
+    Ok(out)
+}
+
+/// The bytes of one factor.
+const FACTOR: usize = 2;
+
+fn pack_tiled_factor_into(
+    out: &mut [u8],
+    bytes: &[u8],
+    rows: usize,
+    groups: usize,
+    workers: usize,
+) -> Result<(), Error> {
+    if bytes.len() < rows * groups * FACTOR {
+        return Err(Error::Contract(format!(
+            "TiledAffineFactor Repack reads {rows} rows of {groups} two-byte factors from a \
+             {}-byte operand",
+            bytes.len()
+        )));
+    }
+    let band = TILED_BAND as usize;
+    lay_bands(out, band * groups * FACTOR, workers, |b, out| {
+        for (at, slot) in out.as_chunks_mut::<FACTOR>().0.iter_mut().enumerate() {
+            let row = b * band + at % band;
+            if row < rows {
+                let from = (row * groups + at / band) * FACTOR;
+                slot.copy_from_slice(&bytes[from..from + FACTOR]);
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Packs row-major 4-bit `U4g64` `[rows, cols]` into matrix-core `U4g64Tiled`
 /// (`TILED_BAND = 16`, `TILED_STEP = 64`), bitwise-identical to
 /// `RepackLayout::TiledAffineU4Weight`.
 pub fn pack_u4g64_tiled(bytes: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, Error> {
+    let target_rows = rows.next_multiple_of(TILED_BAND as usize);
+    let mut out = vec![0u8; target_rows * (cols / 2)];
+    let workers = repack_workers(out.len());
+    pack_u4g64_tiled_into(&mut out, bytes, rows, cols, workers)?;
+    Ok(out)
+}
+
+fn pack_u4g64_tiled_into(
+    out: &mut [u8],
+    bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    workers: usize,
+) -> Result<(), Error> {
     let band = TILED_BAND as usize;
     let step = TILED_STEP as usize;
     let quad = step / band;
@@ -996,16 +1107,12 @@ pub fn pack_u4g64_tiled(bytes: &[u8], rows: usize, cols: usize) -> Result<Vec<u8
             bytes.len()
         )));
     }
-    let target_rows = rows.div_ceil(band) * band;
-    let bands = target_rows / band;
-    let k_tiles = cols / band;
-    let quads = k_tiles / quad;
-    let mut out = vec![0u8; target_rows * row_bytes];
-    let mut at = 0usize;
-    for b in 0..bands {
+    let quads = cols / band / quad;
+    lay_bands(out, band * row_bytes, workers, |b, out| {
+        let mut words = out.as_chunks_mut::<4>().0.iter_mut();
         for kq in 0..quads {
             for lane in 0..32usize {
-                for word in 0..quad {
+                for (word, slot) in (0..quad).zip(&mut words) {
                     let kt = kq * quad + word;
                     let col_of = lane / 4;
                     let k_base = kt * band + 2 * (lane % 4);
@@ -1027,13 +1134,12 @@ pub fn pack_u4g64_tiled(bytes: &[u8], rows: usize, cols: usize) -> Result<Vec<u8
                             res |= code << (4 * (s + 4 * h));
                         }
                     }
-                    out[at * 4..at * 4 + 4].copy_from_slice(&res.to_le_bytes());
-                    at += 1;
+                    *slot = res.to_le_bytes();
                 }
             }
         }
-    }
-    Ok(out)
+    });
+    Ok(())
 }
 
 /// Exact inverse of [`pack_u4g64_tiled`]: untiles `U4g64Tiled` back to
@@ -1107,6 +1213,42 @@ mod tests {
         (0..rows * row_bytes)
             .map(|i| ((i * 37 + 13) % 251) as u8)
             .collect()
+    }
+
+    /// The planes of one u4g64 weight, its codes and its factors, of rows that
+    /// end inside a band: the bytes one thread lays, whatever the threads, and
+    /// the bytes the layout has always had (each hash is of the plane a boot
+    /// packed before its bands were shared out).
+    #[test]
+    fn a_plane_of_each_kind_packs_to_the_same_bytes_on_any_threads() {
+        let (rows, cols) = (200usize, 1024usize);
+        let whole = rows.next_multiple_of(TILED_BAND as usize);
+        let codes = synthetic_u4_natural(rows, cols);
+        let factors = synthetic_u4_natural(rows, cols / 64 * FACTOR * 2);
+        let laid = |workers: usize| {
+            let mut w = vec![0u8; whole * cols / 2];
+            pack_u4g64_tiled_into(&mut w, &codes, rows, cols, workers).expect("codes");
+            let mut f = vec![0u8; whole * (cols / 64) * FACTOR];
+            pack_tiled_factor_into(&mut f, &factors, rows, cols / 64, workers).expect("factors");
+            (w, f)
+        };
+        let one = laid(1);
+        assert_eq!(
+            xxhash_rust::xxh3::xxh3_128(&one.0),
+            0x39a8f568df3a0be0dbd26cb09149f8e3
+        );
+        assert_eq!(
+            xxhash_rust::xxh3::xxh3_128(&one.1),
+            0xd0b2dea3f4203cbbcfdf83298aba1409
+        );
+        for workers in [2, 3, 5, 13, 64] {
+            assert!(laid(workers) == one, "{workers} threads lay other bytes");
+        }
+        assert_eq!(pack_u4g64_tiled(&codes, rows, cols).expect("codes"), one.0);
+        assert_eq!(
+            pack_tiled_factor(&factors, rows, cols / 64, whole).expect("factors"),
+            one.1
+        );
     }
 
     /// M7 Gate 1: `tp=1/2/4` cuts (both row-split and col-split) of a tiled

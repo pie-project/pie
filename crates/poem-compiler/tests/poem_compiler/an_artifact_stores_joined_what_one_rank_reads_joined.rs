@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use checkpoint::executor::Execution;
 use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve::JOINED_KEY;
 use checkpoint::plan::{StorageTarget, compile_streaming};
 use checkpoint::types::BackendKind;
 use poem::{Join, Platform, Weight};
@@ -76,16 +75,11 @@ fn write(dir: &Path, weights: &[Weight], joins: &[Join]) {
     let mut writer = ztensor::Writer::create(dir.join("model.zt")).expect("the file opens");
     for (name, (w, planes)) in &held {
         let term = ztensor::Term::parse(w.dtype.term()).expect("its format is a type");
-        let join = joins.iter().find(|join| join.name == *name);
-        let stated = ztensor::format::cbor::map(
-            join.map(|join| (JOINED_KEY, poem::import::stating_join(join))),
-        );
         writer
             .object(name, |o| {
                 o.shape(w.shape.clone())
                     .term(term)
                     .planes(planes.iter().map(Vec::as_slice))
-                    .attributes(stated)
             })
             .unwrap_or_else(|why| panic!("`{name}` lands: {why}"));
     }
@@ -97,7 +91,7 @@ fn landed(d: &Deployment, dir: &Path, rank: u32) -> Result<BTreeMap<String, Vec<
     let src = ztensor::Source::open(dir.join("model.zt")).expect("the artifact opens");
     let (s, tp) = (d.program(), d.deploy.tp);
     let lowering = d.lowering(Platform::Cuda);
-    let stored = poem::import::stated_joins(&src);
+    let stored = poem::import::joins_in(&d.stored_joins(), &src);
     let contract = (s.program)
         .import_own(&src, Platform::Cuda, &s.knobs, &lowering, &stored, tp)
         .map_err(|why| why.to_string())?;
@@ -163,7 +157,7 @@ fn every_rank_lands_of_a_joined_artifact_what_it_lands_of_the_legs() {
 /// where they lie.
 #[test]
 fn a_join_of_mixed_formats_is_read_as_it_lies() {
-    let mix = format!("{QWEN}-bf16-u4g32-u8g64-kv-bf16@proj=u4g32,.attn.v=u8g64");
+    let mix = format!("{QWEN}-bf16-u4g32-u8g64-kv-bf16@layers.**=u4g32,layers.*.attn.v=u8g64");
     let made = deployment(&mix);
     let s = made.program();
     let joins = made.stored_joins();

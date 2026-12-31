@@ -1,0 +1,17 @@
+# Qwen3-VL's miniature, the tests' own: narrow, two layers deep, its tower
+# two blocks, the first of them read by the text's first layer.
+SIZES["mini"] = struct(
+    vocab = 96,
+    hidden = 64,
+    layers = 2,
+    q_heads = 2,
+    kv_heads = 1,
+    head_dim = 32,
+    inter = 64,
+    tied = True,
+    routed = False,
+    theta = 10000.0,
+    eps = 1e-6,
+    mrope_sections = [6, 5, 5],
+    vision = struct(depth = 2, hidden = 32, heads = 2, inter = 32, grid_side = 6, deepstack = [0], eps = 1e-6),
+)

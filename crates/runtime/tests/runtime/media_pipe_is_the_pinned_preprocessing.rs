@@ -33,6 +33,7 @@ impl Front {
         let still = decode::resized(&rgb, (h, w), Filter::Bicubic);
         Image {
             patch: self.spec.patch,
+            frames: self.spec.frames,
             block: self.spec.block,
             mrope: self.spec.mrope,
             row_end: self.spec.row_end,
@@ -154,8 +155,8 @@ mod qwen {
         assert!(span.uses_mrope, "qwen's trunk rotates on the triple");
         assert_eq!(
             span.payload.len(),
-            span.rows as usize * 3 * 16 * 16,
-            "the payload is `rows · 3 · P²` bytes"
+            span.rows as usize * 2 * 3 * 16 * 16,
+            "the payload is `rows · 2 · 3 · P²` bytes, a still held for both frames"
         );
         assert_eq!(span.positions.len(), span.rows as usize * 2);
         let first = span.payload[0];

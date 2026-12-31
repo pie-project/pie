@@ -82,43 +82,63 @@ fn read_seat(
 }
 
 struct Landing {
-    seq: u64,
-    arm: usize,
+    settle: Settle,
     layout: Vec<ReadSpan>,
     seat: Buffer,
     pixels: Vec<Pixels>,
     read: Result<Rows, String>,
     guests: Option<Guests>,
+}
+
+/// Who a landed step is told to: the engine's mailbox, the step's sink and
+/// what waits on its fed ids. Dropped untold (its landing panicked), it
+/// tells the step lost, so none of them waits on.
+struct Settle {
+    seq: u64,
+    arm: usize,
     mailbox: Mailbox,
     counts: Airborne,
     done: Option<Done>,
     fed: Option<backend_gpu::settle::FedCheck>,
+    told: bool,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if !self.told {
+            self.tell(Err("its landing panicked".to_string()), Vec::new());
+        }
+    }
 }
 
 impl Landing {
     /// Runs the step's guest passes, each on its own: the lanes of each
     /// pass that faulted.
-    fn run_guests(&mut self, worker: &Worker) -> Vec<engine::LaneFault> {
+    fn run_guests(&mut self, worker: &Worker) -> Result<Vec<engine::LaneFault>, String> {
         let Some(guests) = self.guests.take() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if self.read.is_err() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         #[cfg(feature = "wgpu")]
         {
             let jobs = guests.jobs(&self.seat, &self.layout, &self.pixels);
-            tracing::debug!(seq = self.seq, guests = jobs.len(), "landing: guests run");
+            tracing::debug!(
+                seq = self.settle.seq,
+                guests = jobs.len(),
+                "landing: guests run"
+            );
             let mut faulted = engine::StepOutcome::committed();
             for crate::program::Faulted {
                 lanes,
                 instance,
                 refusal,
-            } in worker.run_all(jobs)
+            } in worker.run_all(jobs)?
             {
                 faulted.fault_lanes(lanes, Some(instance), &refusal.to_string());
             }
-            faulted.faulted
+            Ok(faulted.faulted)
         }
         #[cfg(not(feature = "wgpu"))]
         {
@@ -129,19 +149,20 @@ impl Landing {
 
     fn finish(self, guest_faults: Vec<engine::LaneFault>) {
         let Landing {
-            seq,
-            arm,
-            read,
-            mailbox,
-            counts,
-            done,
-            fed,
-            ..
+            mut settle, read, ..
         } = self;
+        settle.tell(read, guest_faults);
+    }
+}
+
+impl Settle {
+    fn tell(&mut self, read: Result<Rows, String>, guest_faults: Vec<engine::LaneFault>) {
+        self.told = true;
+        let (seq, arm) = (self.seq, self.arm);
         tracing::debug!(seq, arm, ok = read.is_ok(), "landing: rows back");
         // What the fire embedded is read back before the step is posted:
         // its arm may be taken again then.
-        if let Some(fed) = &fed {
+        if let Some(fed) = &self.fed {
             fed.landed(read.is_ok());
         }
         let (rows, refused, failed) = match read {
@@ -155,7 +176,7 @@ impl Landing {
             tracing::warn!(seq, arm, lane = fault.lane, why = %fault.reason, "landing: a guest pass faulted its lane");
         }
         let parked = {
-            let mut post = mailbox.lock().expect("mailbox lock poisoned");
+            let mut post = self.mailbox.lock().expect("mailbox lock poisoned");
             post.landed.push(Landed {
                 seq,
                 arm,
@@ -167,13 +188,13 @@ impl Landing {
         if let Some(waker) = parked {
             waker.wake();
         }
-        counts.leave();
+        self.counts.leave();
         tracing::debug!(
             seq,
-            has_sink = done.is_some(),
+            has_sink = self.done.is_some(),
             "landing: posted to the mailbox"
         );
-        if let Some(done) = done {
+        if let Some(done) = self.done.take() {
             match refused {
                 Some(why) => done.tell(Some(why), "wgpu command buffer"),
                 None => (done.sink)(done.at, merged(done.settled(), guest_faults)),
@@ -215,7 +236,8 @@ impl Runners {
                     let (tx, rx) = crate::device::host::channel::unbounded::<Runnable>();
                     crate::device::host::thread::spawn(format!("wgpu guest {at}"), move || {
                         while let Ok(run) = rx.recv() {
-                            run();
+                            // (its step hears of a panic: `Worker::run_all`)
+                            let _ = crate::device::host::caught(run);
                         }
                     })
                     .expect("spawn a guest runner");
@@ -262,10 +284,15 @@ impl Worker {
         worker
     }
 
+    /// Runs a step's guest passes: those that faulted, or why the step is
+    /// lost, where one panicked.
     #[cfg(feature = "wgpu")]
-    fn run_all(&self, mut jobs: Vec<crate::program::Job>) -> Vec<crate::program::Faulted> {
+    fn run_all(
+        &self,
+        mut jobs: Vec<crate::program::Job>,
+    ) -> Result<Vec<crate::program::Faulted>, String> {
         if jobs.len() == 1 {
-            return jobs.pop().expect("one job")().err().into_iter().collect();
+            return Ok(jobs.pop().expect("one job")().err().into_iter().collect());
         }
         let (tx, rx) = crate::device::host::channel::unbounded();
         let expected = jobs.len();
@@ -286,10 +313,10 @@ impl Worker {
             match rx.recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(fault)) => faulted.push(fault),
-                Err(_) => break,
+                Err(_) => return Err("a guest pass of it panicked".to_string()),
             }
         }
-        faulted
+        Ok(faulted)
     }
 
     #[cfg(feature = "wgpu")]
@@ -320,8 +347,12 @@ impl Worker {
         let worker = self.clone();
         crate::device::host::thread::spawn("wgpu landing".into(), move || {
             while let Ok(mut landing) = rx.recv() {
-                let fault = landing.run_guests(&worker);
-                landing.finish(fault);
+                let ran = crate::device::host::caught(|| landing.run_guests(&worker));
+                let faults = ran.and_then(|ran| ran).unwrap_or_else(|why| {
+                    landing.read = Err(why);
+                    Vec::new()
+                });
+                landing.finish(faults);
                 worker.inner.lock().expect("lock poisoned").queued -= 1;
             }
         })
@@ -353,22 +384,27 @@ pub(crate) fn on_done(
         .clone()
         .filter(backend_gpu::settle::FedCheck::reads_beams);
     let verdict = mirror.clone();
-    let land = move |read: Result<Rows, String>| {
-        worker.land(Landing {
+    Box::new(move |refused: Option<String>| {
+        // Told from here on, however the reads below end.
+        let settle = Settle {
             seq,
             arm,
-            layout,
-            seat,
-            pixels,
-            read,
-            guests,
             mailbox,
             counts,
             done,
             fed,
-        });
-    };
-    Box::new(move |refused: Option<String>| {
+            told: false,
+        };
+        let land = move |read: Result<Rows, String>| {
+            worker.land(Landing {
+                settle,
+                layout,
+                seat,
+                pixels,
+                read,
+                guests,
+            });
+        };
         tracing::debug!(seq, refused = refused.is_some(), "landing: work done");
         match refused {
             Some(why) => land(Err(why)),
@@ -431,7 +467,7 @@ mod tests {
                 job
             })
             .collect();
-        let mut faulted = Worker::new().run_all(jobs);
+        let mut faulted = Worker::new().run_all(jobs).expect("none panicked");
         faulted.sort_by_key(|fault| fault.lanes.start);
         assert_eq!(
             ran.load(std::sync::atomic::Ordering::Acquire),
@@ -443,5 +479,23 @@ mod tests {
             .map(|fault| (fault.lanes.start, fault.instance.0))
             .collect();
         assert_eq!(told, [(1, 101), (3, 103)]);
+    }
+
+    /// A guest pass that panics loses its step, and the runners run on.
+    #[test]
+    fn a_guest_pass_that_panics_loses_its_step_alone() {
+        let worker = Worker::new();
+        let jobs = |panics: bool| -> Vec<Job> {
+            (0..2 * super::runners().get())
+                .map(|at| -> Job {
+                    Box::new(move || {
+                        assert!(!panics || at != 1, "a pass's own");
+                        Ok(())
+                    })
+                })
+                .collect()
+        };
+        assert!(worker.run_all(jobs(true)).is_err(), "lost");
+        assert!(worker.run_all(jobs(false)).is_ok(), "the next step runs");
     }
 }

@@ -1,0 +1,30 @@
+# How a release's ECAPA-TDNN speaker encoder is read onto
+# `models/lib/ecapa.poem`'s.
+
+load("./codec.poem", "flattened", "read_expr", "read_tensor")
+
+def read_ecapa(b, s, p, part):
+    """The encoder `s` from the tensors under `p`, of the part `part`."""
+
+    def conv(x, name):
+        stem = p + name + ".conv"
+        read_expr(b, x.w, stem + ".weight", lambda: flattened(stem + ".weight", x.w.shape), part = part)
+        read_tensor(b, x.bias, stem + ".bias", part = part)
+
+    def bare(x, name):
+        read_expr(b, x.w, p + name + ".weight", lambda: flattened(p + name + ".weight", x.w.shape), part = part)
+        read_tensor(b, x.bias, p + name + ".bias", part = part)
+
+    conv(s.first.conv, "blocks.0")
+    for i, block in enumerate(s.blocks):
+        at = "blocks.{}.".format(i + 1)
+        conv(block.first, at + "tdnn1")
+        for j, x in enumerate(block.parts):
+            conv(x.conv, "{}res2net_block.blocks.{}".format(at, j))
+        conv(block.last, at + "tdnn2")
+        bare(block.squeeze, at + "se_block.conv1")
+        bare(block.excite, at + "se_block.conv2")
+    conv(s.mix, "mfa")
+    conv(s.score1, "asp.tdnn")
+    bare(s.score2, "asp.conv")
+    bare(s.voice, "fc")

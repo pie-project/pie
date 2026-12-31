@@ -5,7 +5,6 @@
 //! has read this one's. The host still reads each layer's own: a fire of
 //! experts already seated reads nothing of the serving file.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use checkpoint::file::emit::{self, Object, Payload};
@@ -48,7 +47,6 @@ impl ForwardHybrid for Routed {
                 EXPERTS,
                 2,
                 RouteScore::Softmax,
-                None,
                 None,
                 None,
                 None,
@@ -117,7 +115,7 @@ fn a_held_fill_reads_its_own_routes() {
     emit::write(
         &path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -134,7 +132,6 @@ fn a_held_fill_reads_its_own_routes() {
                 max_lanes: 1,
                 max_tokens: 1,
                 buckets: vec![1],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -173,7 +170,7 @@ fn a_held_fill_reads_its_own_routes() {
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the fire runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");
         (

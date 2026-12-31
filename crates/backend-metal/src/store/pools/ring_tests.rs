@@ -190,7 +190,7 @@ fn a_damaged_expert_is_refused_where_a_slot_is_first_filled_from_it() {
     emit::write(
         &path,
         &checkpoint::layout::Records::canonical(),
-        &std::collections::BTreeMap::new(),
+        &Default::default(),
         EXPERT,
         &[Object::leaf(
             "bank",

@@ -1,6 +1,6 @@
 [package]
 name = "muse"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The muse driver: Muse Glimmer 1.5 chat, its messages addressed to the model itself, the user or a tool, its atem tool calls and its pictures, over OpenAI, Anthropic and Gemini."
 

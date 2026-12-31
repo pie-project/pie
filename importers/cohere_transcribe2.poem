@@ -1,9 +1,8 @@
 # How a release of the Cohere Transcribe 2 family is read onto the program
 # `models/cohere_transcribe2.poem` makes: its safetensors under NeMo's names.
 
-load("../models/cohere_transcribe2.poem", "config")
 load("./cohere_transcribe.poem", "NAMES")
-load("./lib/codec.poem", "read_expr", "told")
+load("./lib/codec.poem", "read_expr")
 load("./lib/conformer.poem", "read_biased", "read_bn_rstd", "read_conv", "read_pointwise", "read_subsampler")
 
 def read_glu(b, mlp, stem, biased = False):
@@ -78,20 +77,27 @@ def read_heads(b, s, words_layer):
         read_pointwise(b, block.out, p + "pw", biased = True)
     read_pointwise(b, s.edges.out, at + "out", biased = True)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     b.read_tokenizer(s.words_tokenizer, ["alignment_tokenizer/tokenizer.json"])
 
     def read(b, s):
         read_hf(b, s)
-        read_heads(b, s, config(**m.args).words_layer)
+        read_heads(b, s, c.words_layer)
 
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("transf_decoder._decoder.encoder_bridge.weight") and has("aux_ctc.boundary_head.sub"),
             extra = read,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"edges.**": compute(target)}
+
+# The file that answers for it.
+serves = "asr.wasm"

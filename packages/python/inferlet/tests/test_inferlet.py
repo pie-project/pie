@@ -39,6 +39,7 @@ class TestPackageSurface:
             "media",
             "model",
             "session",
+            "system",
             "tokenizer",
         }
 
@@ -203,6 +204,14 @@ class TestSession:
 
         with pytest.raises(RuntimeError):
             asyncio.run(session.receive())
+
+    def test_a_shared_file_is_there_or_not_or_failed(self):
+        from inferlet import system
+
+        assert asyncio.run(system.shared("words")) == b"read"
+        assert asyncio.run(system.shared("others")) is None
+        with pytest.raises(OSError, match="not a path"):
+            asyncio.run(system.shared("../words"))
 
     def test_a_handle_is_taken_by_its_kind_and_given_back(self):
         from wit_world.imports import session as wit

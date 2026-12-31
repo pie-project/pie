@@ -13,8 +13,7 @@
 # exponents with it. Hy4.1-flash is read as it lies: its program turns the
 # pairs where they are.
 
-load("../models/hunyuan4.poem", "config")
-load("./lib/codec.poem", "cuts_experts", "flattened", "kept", "land", "mx_widened", "read_cut", "read_expr", "read_stacked_bank", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "cuts_experts", "flattened", "kept", "land", "mx_widened", "read_cut", "read_expr", "read_from", "read_stacked_bank", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def halved(width):
@@ -50,13 +49,15 @@ def read_mx(b, w, name, rows = None, part = None):
     and `w` is held otherwise, each code times its block's exponent first
     (the importer's own read of the codes would leave the exponents behind)."""
     scale = name[:-len(".weight")] + ".weight_scale" if name.endswith(".weight") else name + "_scale"
-    if not b.reads_weights or kept(w) or not has(scale):
-        read_weight(b, w, [name], rows = rows, quantized = "read", part = part)
-        return
-    if w == None:
-        return
-    wide = mx_widened(b, name)
-    land(b, w, wide.gather(0, rows) if rows != None else wide)
+
+    def widened():
+        wide = mx_widened(b, name)
+        land(b, w, wide.gather(0, rows) if rows != None else wide)
+
+    if kept(w) or not has(scale):
+        read_weight(b, w, [name], rows = rows, part = part)
+    else:
+        read_from(b, [(w, name)], widened, part = part)
 
 def read_attention(b, a, at, c, part):
     read_mx(b, a.q_a_proj, at("self_attn.q_a_proj.weight"), part = part)
@@ -65,16 +66,16 @@ def read_attention(b, a, at, c, part):
     read_mx(b, a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight"), rows = kv_a_rows(c), part = part)
     read_tensor(b, a.kv_a_norm.w, at("self_attn.kv_a_layernorm.weight"), part = part)
     kv_b = at("self_attn.kv_b_proj.weight")
-    if not b.reads_weights:
-        # No latent product reads a release's MXFP8: served as stored, held
-        # bf16 whichever release stores it.
-        b.reads_leaf(a.kv_b_proj, kv_b, yields = dtype.bf16)
-        if part != None:
-            b.reads_part(part, kv_b)
-    elif a.kv_b_proj != None and has(at("self_attn.kv_b_proj.weight_scale")):
-        land(b, a.kv_b_proj, mx_widened(b, kv_b))
-    else:
-        read_tensor(b, a.kv_b_proj, kv_b, part = part)
+
+    def latent():
+        if has(at("self_attn.kv_b_proj.weight_scale")):
+            land(b, a.kv_b_proj, mx_widened(b, kv_b))
+        else:
+            read_tensor(b, a.kv_b_proj, kv_b)
+
+    # No latent product reads a release's MXFP8: served as stored, held bf16
+    # whichever release stores it.
+    read_from(b, [(a.kv_b_proj, kv_b)], latent, held = dtype.bf16, part = part)
     read_tensor(b, a.gate, at("self_attn.linear_gate.weight"), part = part)
     read_mx(b, a.o_proj, at("self_attn.o_proj.weight"), part = part)
     read_tensor(b, a.sink, at("self_attn.learnable_sink_param"), part = part)
@@ -183,11 +184,10 @@ def read_moe(b, f, at, part):
     read_tensor(b, f.router, at("mlp.gate.weight"), part = part)
     read_tensor(b, f.bias, at("mlp.gate.e_score_correction_bias"), part = part)
     for w, name in [(f.gate_up, at("mlp.experts.gate_up_proj")), (f.down, at("mlp.experts.down_proj"))]:
-        if b.reads_weights and kept(w):
+        if kept(w):
             read_stacked_bank(b, w, name, part = part)
-        elif b.reads_weights and has(name + "_scale"):
-            if w != None:
-                land(b, w, mx_widened(b, name))
+        elif has(name + "_scale"):
+            read_from(b, [(w, name)], lambda: land(b, w, mx_widened(b, name)), part = part)
         else:
             read_tensor(b, w, name, part = part)
     for leg in ["gate", "up", "down"]:
@@ -231,17 +231,15 @@ def read_hf(b, s, c, cut):
         read_tower(b, s.tower, c.vision)
         # What the release holds none of: the window's one tap, on its first
         # row.
-        if b.reads_weights:
-            w = s.starts.taps
-            F32, BF16 = raw(dtype.f32), raw(dtype.bf16)
-            channels, width = w.shape
-            b.push(tensor(w.name + ".one", fill(0.0, [channels, 1], F32).bias(1.0), F32, shape = [channels, 1], internal = True))
-            b.push(tensor(w.name + ".f32", concat(1, [out(w.name + ".one"), fill(0.0, [channels, width - 1], F32)]), F32, internal = True))
-            b.push(tensor(w.name, out(w.name + ".f32").cast(BF16), BF16, shape = w.shape))
+        w = s.starts.taps
+        F32, BF16 = raw(dtype.f32), raw(dtype.bf16)
+        channels, width = w.shape
+        b.push(tensor(w.name + ".one", fill(0.0, [channels, 1], F32).bias(1.0), F32, shape = [channels, 1], internal = True))
+        b.push(tensor(w.name + ".f32", concat(1, [out(w.name + ".one"), fill(0.0, [channels, width - 1], F32)]), F32, internal = True))
+        b.push(tensor(w.name, out(w.name + ".f32").cast(BF16), BF16, shape = w.shape))
 
 def read_dfly(b, m, c):
-    """The block drafter `m`, the part `dfly`, under `model.dfly_layers.`; its
-    confidence head, which says how many of a block to verify, is not read."""
+    """The block drafter `m`, the part `dfly`, under `model.dfly_layers.`."""
     part = "dfly"
     one = lambda w, name: read_tensor(b, w, "model.dfly_layers." + name, part = part)
     one(m.fuse_token.w if m != None else None, "mtp_fusion.enorm.weight")
@@ -269,10 +267,12 @@ def read_dfly(b, m, c):
         (m.fix_scale, "slot_scale"),
     ]:
         one(w, "logit_correction." + leaf)
+    one(m.sure.w, "confidence_head.proj.weight")
+    one(m.sure.bias, "confidence_head.proj.bias")
 
 def read_tower(b, t, v):
     """The tower `t`, the part `vision`, under `vit.`; None where it is
-    probed with the part cut."""
+    read with the part cut."""
     part = "vision"
     one = lambda w, name: read_tensor(b, w, "vit." + name, part = part)
     pe = "vit.embeddings.patch_embedding.weight"
@@ -322,20 +322,35 @@ def read_mtp(b, mtp, c):
     read_attention(b, mtp.attn, at, c, part)
     read_moe(b, mtp.mlp, at, part)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.leaves_out("the head that drafts its next tokens", ["model.dfly_layers."])
     states = computes(c.theta, c.norm_eps)
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             # Its hyper-connections' head is its own.
             recognizes = lambda ckpt: has("model.hc_head.hc_head_fn"),
             # A miniature's memories hash into a table's first rows.
-            extra = lambda b, s: read_hf(b, s, c, struct(experts = cuts_experts(m), table = "engram_base_vocab" in m.args)),
+            extra = lambda b, s: read_hf(b, s, c, struct(experts = cuts_experts(c), table = "engram_base_vocab" in c.args)),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    rules = {"embed": target, "head": target}
+    for l in c.engram_layers or []:
+        # Its rows are 96 wide: no whole groups of 64.
+        rules["layers.{}.engram.table".format(l)] = dtype.u4g32 if target in [dtype.u4g64, dtype.u4g32] else compute(target)
+    if target == dtype.u4g64 and c.args.get("size") == "preview":
+        # The preview's 4-bit conversion holds its experts in 2 bits.
+        for l in range(c.dense_layers, c.layers):
+            for name in ["gate_up", "down"]:
+                rules["layers.{}.mlp.{}".format(l, name)] = dtype.u2g64
+    return rules
+
+# The file that answers for it.
+serves = "hunyuan.wasm"

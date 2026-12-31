@@ -3,37 +3,75 @@
 # conditioning rows (the voice's speaker row, a Perceiver's 32 rows over the
 # voice's prompt tokens, and its exaggeration row), drawn under classifier-
 # free guidance; S3Gen turns the tokens, behind the voice's prompt tokens,
-# into a mel by a Conformer encoder and a causal UNet-Transformer flow-matching
-# estimator, and HiFT, a neural-source-filter vocoder, turns the mel into
-# audio. Each stage is its own reading; the voice a release ships
-# (`conds.pt`) is held as model data and read out by `voice`. Each clip input
-# comes at its own dtype: S3Gen's codes as i32, its features as f32. T3's
-# projections state no dtype: the deployment's precisions hold them.
+# into a mel by a Conformer encoder and a causal UNet-Transformer
+# flow-matching estimator, and HiFT, a neural-source-filter vocoder, turns the
+# mel into audio. Each stage is its own reading; the voice a release ships
+# (`conds.pt`) is held as model data and read out by `voice`; a clip's is what
+# the part `clip` hears of one. Each clip input comes at its own dtype: S3Gen's
+# codes as i32, its features as f32.
 
 load("./lib/attn.poem", "attend")
+load("./lib/campplus.poem", "campplus", "voice_of")
+load("./lib/cangjie.poem", "CODES", "FIRST")
+load("./lib/conformer.poem", "lstm_cell")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "cosine_times")
+load("./lib/s3_tokenizer.poem", "s3_tokenizer")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/vocoder.poem", "conv1d", "conv_transpose1d", "harmonic_merge", "istft_head")
 
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
 # so no role is stated; the release's model code puts `[START]` before the
 # text's ids and `[STOP]` after them, which its caller must do.
-TOKENIZER = tokenizer.char_bpe(
-    vocab = 704,
-    split = r"\w+|[^\w\s]+",
-    unk_id = 1,
-    space_as = "[SPACE]",
-    specials = {
-        "[STOP]": 0,
-        "[UNK]": 1,
-        "[SPACE]": 2,
-        "[START]": 255,
-    },
-)
+def tokenizer_of(vocab, marks):
+    return tokenizer.char_bpe(
+        vocab = vocab,
+        split = r"\w+|[^\w\s]+",
+        unk_id = 1,
+        space_as = "[SPACE]",
+        specials = {
+            "[STOP]": 0,
+            "[UNK]": 1,
+            "[SPACE]": 2,
+            "[START]": 255,
+        } | marks,
+    )
+
+# The languages the multilingual models are told, each by its tag
+# (`SUPPORTED_LANGUAGES`), and what a text of one is not given here, where
+# that is heard.
+LANGUAGES = {
+    "ar": {"name": "arabic"},
+    "da": {"name": "danish"},
+    "de": {"name": "german"},
+    "el": {"name": "greek"},
+    "en": {"name": "english"},
+    "es": {"name": "spanish"},
+    "fi": {"name": "finnish"},
+    "fr": {"name": "french"},
+    "he": {"name": "hebrew", "undone": "vowel points are not added, as its release does not add them either, and without them the speech comes out broken: write them"},
+    "hi": {"name": "hindi"},
+    "it": {"name": "italian"},
+    "ja": {"name": "japanese", "kana": True},
+    "ko": {"name": "korean"},
+    "ms": {"name": "malay"},
+    "nl": {"name": "dutch"},
+    "no": {"name": "norwegian"},
+    "pl": {"name": "polish"},
+    "pt": {"name": "portuguese"},
+    "ru": {"name": "russian", "undone": "stresses are not marked: put an acute after a stressed vowel to mark one (its release does so only with a package it does not install)"},
+    "sv": {"name": "swedish"},
+    "sw": {"name": "swahili"},
+    "tr": {"name": "turkish"},
+    "zh": {"name": "chinese", "spelled": True},
+}
+
+# The key a character's code is spelled by.
+def key(k):
+    return "[cj_{}]".format(k)
 
 # The most codes a clip speaks: its release's `generate` stops at
 # `max_new_tokens=1000`.
@@ -42,10 +80,10 @@ MAX_CODES = 1000
 # The mel frames a code makes (S3Gen's `token_mel_ratio`).
 FRAMES_PER_CODE = 2
 
-def flow_frames(c):
-    """The most mel frames a clip decodes to: its voice's prompt's codes and
-    the most it speaks, `FRAMES_PER_CODE` each."""
-    return FRAMES_PER_CODE * (c.gen_prompt + MAX_CODES)
+def flow_codes(c, hears):
+    """The most codes a clip decodes: its voice's prompt's, a clip's of
+    `CLIP_SECONDS` where the program `hears` one, and the most it speaks."""
+    return (max(c.gen_prompt, 25 * CLIP_SECONDS) if hears else c.gen_prompt) + MAX_CODES
 
 def frame_samples(c):
     """The samples a mel frame makes: HiFT's upsamples and its iSTFT hop."""
@@ -97,19 +135,74 @@ def voice(c):
         """Row `index` of each table (its last past its end): the prompts,
         and the voice's T3 speaker and exaggeration rows and its S3Gen
         speaker row, projected."""
-        index = arm.input("index", dtype.i32, "row", 1).cast(dtype.f32)
+        index = arm.input("index", "row", 1, dtype.i32).cast(dtype.f32)
         row = lambda w, n: ops.gather.rows(w, index.min(float(n - 1)).cast(dtype.i32))
         output("lm_tokens", row(s.t3_tokens, c.t3_prompt))
         output("flow_tokens", row(s.gen_tokens, c.gen_prompt))
         output("prompt_mel", row(s.prompt_mel, 2 * c.gen_prompt))
-        output("speaker", cond_enc.spkr_enc(row(s.t3_speaker, 1).cast(dtype.bf16)))
-        output("emotion", cond_enc.emotion_adv(row(s.emotion, 1).cast(dtype.bf16)))
+        output("speaker", cond_enc.spkr_enc(row(s.t3_speaker, 1).cast()))
+        output("emotion", cond_enc.emotion_adv(row(s.emotion, 1).cast()))
         # S3Gen's speaker: the x-vector at unit length, projected.
         xv = row(s.xvector, 1)
-        unit = xv * ((xv * xv).sum_row() + 1e-24).rsqrt()
-        output("flow_speaker", spk_affine(unit.cast(dtype.bf16)))
+        output("flow_speaker", spk_affine(unit(xv).cast()))
 
     return module(s, forward)
+
+# What hears a clip (the part `clip`): S3Gen's own tokenizer and speaker
+# encoder, and T3's voice encoder, an LSTM over partials of the clip.
+
+CLIP_SECONDS = 10
+
+TOKENIZES = struct(mels = 128, hidden = 1280, heads = 20, layers = 6, taps = 31, eps = 1e-5, seconds = CLIP_SECONDS)
+
+SPEAKS = struct(mels = 80, planes = 32, first = 128, growth = 32, bottleneck = 4, blocks = [(12, 1), (24, 2), (16, 2)], embed = 192, seconds = CLIP_SECONDS)
+
+# T3's voice encoder: its bands, an LSTM's width and layers.
+VOICE = struct(mels = 40, hidden = 256, layers = 3)
+
+def voice_encoder(c):
+    """A step of the LSTM over partials side by side, a row each (`x`, its
+    states `h` and `c`), and each partial's voice as it stands."""
+    n = VOICE.hidden
+    s = struct(
+        cells = [lstm_cell(n, VOICE.mels if i == 0 else n) for i in range(VOICE.layers)],
+        proj = linear(n, c.t3_spk_dim, bias = True),
+    )
+
+    def forward(s, step):
+        state = lambda kind, i: step.input("{}{}".format(kind, i), "row", n, dtype.f32).cast()
+        x = step.input("x", "row", VOICE.mels)
+        for i, cell in enumerate(s.cells):
+            x, held = cell(x, state("h", i), state("c", i))
+            output("h{}".format(i), x.cast(dtype.f32))
+            output("c{}".format(i), held.cast(dtype.f32))
+        v = s.proj(x).cast(dtype.f32).max(0.0)
+        output("partial", v * (v * v).sum_row().rsqrt())
+
+    return module(s, forward)
+
+def clip_encoder(c):
+    s = struct(
+        tokenizer = s3_tokenizer(TOKENIZES),
+        speaker = campplus(SPEAKS),
+        voice = voice_encoder(c),
+    )
+
+    def forward(s, reading, cond_enc, spk_affine):
+        s.tokenizer(reading("clip.mel"), reading("clip.codes"))
+        s.speaker(reading("clip.speaker"))
+        s.voice(reading("clip.step"))
+        # The clip's voice as T3 and S3Gen read one, as `voice` reads the
+        # release's.
+        arm = reading("clip.voice")
+        output("speaker", cond_enc.spkr_enc(arm.input("voice", "row", c.t3_spk_dim, dtype.f32).cast()))
+        pooled = arm.input("pooled", "row", s.speaker.dense.shape[1], dtype.f32)
+        output("flow_speaker", spk_affine(unit(voice_of(s.speaker, pooled)).cast()))
+
+    return module(s, forward)
+
+def unit(xv):
+    return xv * ((xv * xv).sum_row() + 1e-24).rsqrt()
 
 # T3: its conditioning encoder (the speaker and exaggeration projections,
 # and the Perceiver over the voice's prompt speech), and the Llama.
@@ -119,14 +212,14 @@ def t3_cond_enc(c):
     hd = dim // c.perceiver_heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        spkr_enc = linear(c.t3_spk_dim, dim, dtype.bf16, bias = True),
-        emotion_adv = linear(1, dim, dtype.bf16),
-        pre_query = weight([c.perceiver_queries, dim], dtype.bf16),
-        norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        to_q = linear(dim, dim, dtype.bf16, bias = True),
-        to_k = linear(dim, dim, dtype.bf16, bias = True),
-        to_v = linear(dim, dim, dtype.bf16, bias = True),
-        proj_out = linear(dim, dim, dtype.bf16, bias = True),
+        spkr_enc = linear(c.t3_spk_dim, dim, bias = True),
+        emotion_adv = linear(1, dim),
+        pre_query = weight([c.perceiver_queries, dim]),
+        norm = layernorm(dim, eps = c.eps),
+        to_q = linear(dim, dim, bias = True),
+        to_k = linear(dim, dim, bias = True),
+        to_v = linear(dim, dim, bias = True),
+        proj_out = linear(dim, dim, bias = True),
     )
 
     def forward(s, arm, t3):
@@ -137,29 +230,19 @@ def t3_cond_enc(c):
         is_ctx = fact.switch("stream", "context")
         ctx_arm, q_arm = arm.on(is_ctx), arm.on(~is_ctx)
         ctx = residual_add(
-            t3.speech_emb(ctx_arm.tokens(lanes = 2)),
-            ops.gather.embed(ctx_arm.input("prompt_at", dtype.i32, "row", 1), t3.speech_pos, c.speech_max_pos),
+            # (one pass holds the queries beside them)
+            t3.speech_emb(ctx_arm.tokens(most = c.t3_prompt + c.perceiver_queries)),
+            ops.gather.embed(ctx_arm.input("prompt_at", "row", 1, dtype.i32), t3.speech_pos, c.speech_max_pos),
         )
-        q_in = ops.gather.embed(q_arm.input("query", dtype.i32, "row", 1), s.pre_query, c.perceiver_queries)
-        ctx_g = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
-        q_g = struct(perm = q_arm.row_permutation(), csr = q_arm.group_indptr())
+        q_in = ops.gather.embed(q_arm.input("query", "row", 1, dtype.i32, rows = most(c.perceiver_queries)), s.pre_query, c.perceiver_queries)
 
-        def block(x1, x2, g1, g2):
+        def block(x1, x2):
             n1, n2 = s.norm(x1), s.norm(x2)
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(s.to_q(n1), g1.perm),
-                ops.gather.pack_rows(s.to_k(n2), g2.perm),
-                ops.gather.pack_rows(s.to_v(n2), g2.perm),
-                g1.csr,
-                g2.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return residual_add(s.proj_out(ops.gather.unpack_rows(o, g1.perm)), x1)
+            o = ops.attention(s.to_q(n1), s.to_k(n2), s.to_v(n2), hd, sm_scale)
+            return residual_add(s.proj_out(o), x1)
 
-        pre = block(q_in, ctx, q_g, ctx_g)
-        output("perceived", block(pre, pre, q_g, q_g))
+        pre = block(q_in, ctx)
+        output("perceived", block(pre, pre))
 
     return module(s, forward)
 
@@ -177,12 +260,12 @@ def llama_layer(c, dt, kv_dt):
         kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
     )
 
-    def forward(s, y, arm, positions, scaling):
+    def forward(s, y, positions, scaling):
         x = s.attn_norm(y)
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, mask = True)
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -190,13 +273,13 @@ def llama_layer(c, dt, kv_dt):
 
 def t3_backbone(c, dt, kv_dt):
     s = struct(
-        text_emb = embed(c.text_vocab, c.hidden, dtype.bf16),
-        text_pos = weight([c.text_max_pos, c.hidden], dtype.bf16),
-        speech_emb = embed(c.vocab, c.hidden, dtype.bf16),
-        speech_pos = weight([c.speech_max_pos, c.hidden], dtype.bf16),
+        text_emb = embed(c.text_vocab, c.hidden),
+        text_pos = weight([c.text_max_pos, c.hidden]),
+        speech_emb = embed(c.vocab, c.hidden),
+        speech_pos = weight([c.speech_max_pos, c.hidden]),
         layers = [llama_layer(c, dt, kv_dt) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        speech_head = linear(c.hidden, c.vocab, dtype.bf16),
+        speech_head = linear(c.hidden, c.vocab),
     )
 
     def forward(s, arm):
@@ -217,19 +300,19 @@ def t3_backbone(c, dt, kv_dt):
         is_text = fact.switch("stream", "text")
         ctx_arm, tok_arm = arm.on(is_ctx), arm.on(~is_ctx)
         txt_arm, sp_arm = tok_arm.on(is_text), tok_arm.on(~is_text)
-        keep = txt_arm.input("keep", dtype.f32, "row", 1)
+        keep = txt_arm.input("keep", "row", 1, dtype.f32)
         t_y = residual_add(
-            (s.text_emb(txt_arm.tokens()).cast(dtype.f32) * keep).cast(dtype.bf16),
-            ops.gather.embed(txt_arm.input("text_at", dtype.i32, "row", 1), s.text_pos, c.text_max_pos),
+            (s.text_emb(txt_arm.tokens()).cast(dtype.f32) * keep).cast(),
+            ops.gather.embed(txt_arm.input("text_at", "row", 1, dtype.i32), s.text_pos, c.text_max_pos),
         )
         s_y = residual_add(
             s.speech_emb(sp_arm.tokens()),
-            ops.gather.embed(sp_arm.input("speech_at", dtype.i32, "row", 1), s.speech_pos, c.speech_max_pos),
+            ops.gather.embed(sp_arm.input("speech_at", "row", 1, dtype.i32), s.speech_pos, c.speech_max_pos),
         )
-        y = merge([ctx_arm.input("rows", dtype.bf16, "row", c.hidden), merge([t_y, s_y])])
+        y = merge([ctx_arm.input("rows", "row", c.hidden), merge([t_y, s_y])])
         for layer in s.layers:
-            y = layer(y, arm, positions, scaling)
-        x = ops.gather.rows(s.norm(y), arm.readout_rows())
+            y = layer(y, positions, scaling)
+        x = s.norm(y).read()
         output("logits", ops.linear.lm_head(x, s.speech_head))
 
     return module(s, forward)
@@ -242,17 +325,17 @@ def flow_enc_layer(c):
     dim = c.flow_enc_dim
     hd = dim // c.flow_enc_heads
     s = struct(
-        norm_mha = layernorm(dim, dtype.bf16, eps = 1e-12),
-        q = linear(dim, dim, dtype.bf16, bias = True),
-        k = linear(dim, dim, dtype.bf16, bias = True),
-        v = linear(dim, dim, dtype.bf16, bias = True),
-        out = linear(dim, dim, dtype.bf16, bias = True),
-        rel_k = linear(dim, dim, dtype.bf16),
+        norm_mha = layernorm(dim, eps = 1e-12),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        out = linear(dim, dim, bias = True),
+        rel_k = linear(dim, dim),
         bias_u = weight([c.flow_enc_heads, hd], dtype.f32),
         bias_v = weight([c.flow_enc_heads, hd], dtype.f32),
-        norm_ff = layernorm(dim, dtype.bf16, eps = 1e-12),
-        w1 = linear(dim, c.flow_enc_ffn, dtype.bf16, bias = True),
-        w2 = linear(c.flow_enc_ffn, dim, dtype.bf16, bias = True),
+        norm_ff = layernorm(dim, eps = 1e-12),
+        w1 = linear(dim, c.flow_enc_ffn, bias = True),
+        w2 = linear(c.flow_enc_ffn, dim, bias = True),
     )
 
     def forward(s, y, grid):
@@ -267,25 +350,25 @@ def s3gen_encoder(c):
     dim = c.flow_enc_dim
     xscale = f32(sqrt(dim))
     s = struct(
-        input_embed = embed(c.s3_vocab, dim, dtype.bf16),
-        embed_lin = linear(dim, dim, dtype.bf16, bias = True),
-        embed_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        pre_conv1 = conv3d(dim, dim, c.lookahead + 1, dtype.bf16, bias = dtype.f32),
-        pre_conv2 = conv3d(dim, dim, 3, dtype.bf16, bias = dtype.f32),
+        input_embed = embed(c.s3_vocab, dim),
+        embed_lin = linear(dim, dim, bias = True),
+        embed_norm = layernorm(dim, eps = c.eps),
+        pre_conv1 = conv3d(dim, dim, c.lookahead + 1, bias = dtype.f32),
+        pre_conv2 = conv3d(dim, dim, 3, bias = dtype.f32),
         encoders = [flow_enc_layer(c) for _ in range(c.flow_enc_layers)],
-        up_conv = conv3d(dim, dim, 5, dtype.bf16, bias = dtype.f32),
-        up_lin = linear(dim, dim, dtype.bf16, bias = True),
-        up_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        up_conv = conv3d(dim, dim, 5, bias = dtype.f32),
+        up_lin = linear(dim, dim, bias = True),
+        up_norm = layernorm(dim, eps = c.eps),
         up_encoders = [flow_enc_layer(c) for _ in range(c.flow_up_layers)],
-        after_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        encoder_proj = linear(dim, c.mel_bins, dtype.bf16, bias = True),
+        after_norm = layernorm(dim, eps = c.eps),
+        encoder_proj = linear(dim, c.mel_bins, bias = True),
     )
 
-    def forward(s, arm):
-        """The clip of `tokens`, the voice's prompt's first, to its mel's
-        `mu`, two rows a token."""
+    def forward(s, arm, codes):
+        """The clip of `tokens`, the voice's prompt's first, at most `codes`,
+        to its mel's `mu`, two rows a token."""
         grid = arm.grid()
-        x = s.input_embed(arm.input("tokens", dtype.i32, "voxel", 1, rows = most(c.gen_prompt + MAX_CODES)))
+        x = s.input_embed(arm.input("tokens", "voxel", 1, dtype.i32, rows = most([codes, 1, 1])))
         x = ops.elemwise.scale(xscale, s.embed_norm(s.embed_lin(x)))
         h = leaky_relu(s.pre_conv1(x, grid, conv1d(c.lookahead + 1, 0, c.lookahead))[0], 0.01)
         x = residual_add(s.pre_conv2(h, grid, conv1d(3, 2, 0))[0], x)
@@ -306,8 +389,8 @@ def s3gen_encoder(c):
 
 def causal_block(in_ch, out_ch):
     s = struct(
-        conv = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
-        norm = layernorm(out_ch, dtype.bf16, eps = 1e-5),
+        conv = conv3d(in_ch, out_ch, 3, bias = dtype.f32),
+        norm = layernorm(out_ch, eps = 1e-5),
     )
 
     def forward(s, x, grid):
@@ -318,9 +401,9 @@ def causal_block(in_ch, out_ch):
 def cfm_resblock(in_ch, out_ch, time_dim):
     s = struct(
         block1 = causal_block(in_ch, out_ch),
-        time_mlp = linear(time_dim, out_ch, dtype.bf16, bias = True),
+        time_mlp = linear(time_dim, out_ch, bias = True),
         block2 = causal_block(out_ch, out_ch),
-        res_conv = conv3d(in_ch, out_ch, 1, dtype.bf16, bias = dtype.f32),
+        res_conv = conv3d(in_ch, out_ch, 1, bias = dtype.f32),
     )
 
     def forward(s, x, temb, grid):
@@ -334,14 +417,14 @@ def cfm_tf_block(c):
     dim = c.cfm_dim
     inner = c.cfm_heads * c.cfm_head_dim
     s = struct(
-        norm1 = layernorm(dim, dtype.bf16, eps = 1e-5),
-        q = linear(dim, inner, dtype.bf16),
-        k = linear(dim, inner, dtype.bf16),
-        v = linear(dim, inner, dtype.bf16),
-        out = linear(inner, dim, dtype.bf16, bias = True),
-        norm3 = layernorm(dim, dtype.bf16, eps = 1e-5),
-        ff1 = linear(dim, c.cfm_ffn, dtype.bf16, bias = True),
-        ff2 = linear(c.cfm_ffn, dim, dtype.bf16, bias = True),
+        norm1 = layernorm(dim, eps = 1e-5),
+        q = linear(dim, inner),
+        k = linear(dim, inner),
+        v = linear(dim, inner),
+        out = linear(inner, dim, bias = True),
+        norm3 = layernorm(dim, eps = 1e-5),
+        ff1 = linear(dim, c.cfm_ffn, bias = True),
+        ff2 = linear(c.cfm_ffn, dim, bias = True),
     )
 
     def forward(s, y, grid):
@@ -379,29 +462,29 @@ def timestep_embedding(t, dim, scale):
 def s3gen_cfm(c):
     mel = c.mel_bins
     s = struct(
-        spk_affine = linear(c.flow_spk_dim, mel, dtype.bf16, bias = True),
-        time_fc1 = linear(c.cfm_time_in, c.cfm_time_dim, dtype.bf16, bias = True),
-        time_fc2 = linear(c.cfm_time_dim, c.cfm_time_dim, dtype.bf16, bias = True),
+        spk_affine = linear(c.flow_spk_dim, mel, bias = True),
+        time_fc1 = linear(c.cfm_time_in, c.cfm_time_dim, bias = True),
+        time_fc2 = linear(c.cfm_time_dim, c.cfm_time_dim, bias = True),
         down = cfm_stage(4 * mel, c),
-        down_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
+        down_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, bias = dtype.f32),
         mids = [cfm_stage(c.cfm_dim, c) for _ in range(c.cfm_mid_blocks)],
         up = cfm_stage(2 * c.cfm_dim, c),
-        up_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
+        up_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, bias = dtype.f32),
         final_block = causal_block(c.cfm_dim, c.cfm_dim),
-        final_proj = conv3d(c.cfm_dim, mel, 1, dtype.bf16, bias = dtype.f32),
+        final_proj = conv3d(c.cfm_dim, mel, 1, bias = dtype.f32),
     )
 
     def forward(s, arm):
-        """The velocity at a clip's `features`: each frame's state `x`, its
-        `mu`, the speaker row, the prompt's mel (0 past it) and the time,
-        the release's order."""
+        """The velocity at a clip's frames: each one's state (`mel`), its
+        `mu`, the `speaker` row, the prompt's mel (`prompt`, 0 past it), in
+        the release's order, and the `time`."""
         grid = arm.grid()
         k3 = conv1d(3, 2, 0)
-        packed = arm.input("features", dtype.f32, "voxel", 4 * mel + 1, rows = most(flow_frames(c)))
-        x, t = ops.gather.split_cols(packed, 4 * mel)
-        temb = timestep_embedding(t, c.cfm_time_in, 1000.0).cast(dtype.bf16)
+        x = ops.gather.concat_cols([arm.input(name, "voxel", mel, dtype.f32) for name in ["mel", "mu", "speaker", "prompt"]])
+        t = arm.input("time", "voxel", 1, dtype.f32)
+        temb = timestep_embedding(t, c.cfm_time_in, 1000.0).cast()
         temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(temb)))
-        skip = s.down(x.cast(dtype.bf16), temb, grid)
+        skip = s.down(x.cast(), temb, grid)
         x = s.down_conv(skip, grid, k3)[0]
         for mid in s.mids:
             x = mid(x, temb, grid)
@@ -429,9 +512,9 @@ def hift_resblock(ch, kernel, dilations):
     each pair a residual."""
     s = struct(
         act1 = [snake1d(ch) for _ in dilations],
-        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs1 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
         act2 = [snake1d(ch) for _ in dilations],
-        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, bias = dtype.f32) for _ in dilations],
     )
 
     def forward(s, x, grid):
@@ -448,17 +531,17 @@ def hift_f0(c):
     """HiFT's F0 predictor: each mel frame's F0 (Hz), its convolutions ELU'd
     and a linear's magnitude."""
     s = struct(
-        convs = [conv3d(c.mel_bins if i == 0 else c.f0_ch, c.f0_ch, 3, dtype.bf16, bias = dtype.f32) for i in range(c.f0_layers)],
-        classifier = linear(c.f0_ch, 1, dtype.bf16, bias = True),
+        convs = [conv3d(c.mel_bins if i == 0 else c.f0_ch, c.f0_ch, 3, bias = dtype.f32) for i in range(c.f0_layers)],
+        classifier = linear(c.f0_ch, 1, bias = True),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.f32, "voxel", c.mel_bins, rows = most(flow_frames(c))).cast(dtype.bf16)
+        x = arm.input("mel", "voxel", c.mel_bins, dtype.f32).cast()
         for cv in s.convs:
             h = cv(x, grid, conv1d(3, 1, 1))[0].cast(dtype.f32)
             x = h.max(fill_like(h, 0.0)) + (h.min(fill_like(h, 0.0)).exp() - 1.0)
-            x = x.cast(dtype.bf16)
+            x = x.cast()
         f0 = s.classifier(x).cast(dtype.f32)
         output("f0", f0.max(f0 * -1.0), grid = grid)
 
@@ -466,17 +549,17 @@ def hift_f0(c):
 
 def hift_source(c):
     """The harmonic source's excitation, a sample's sines merged to one."""
-    s = struct(m_source = harmonic_merge(c.hift_harmonics + 1, dtype.bf16))
+    s = struct(m_source = harmonic_merge(c.hift_harmonics + 1))
 
-    def forward(s, arm):
+    def forward(s, arm, codes):
         grid = arm.grid()
-        output("excitation", s.m_source(arm.input("sines", dtype.f32, "voxel", c.hift_harmonics + 1, rows = most(flow_frames(c) * frame_samples(c))).cast(dtype.bf16)), grid = grid)
+        output("excitation", s.m_source(arm.input("sines", "voxel", c.hift_harmonics + 1, dtype.f32, rows = most(FRAMES_PER_CODE * codes * frame_samples(c))).cast()), grid = grid)
 
     return module(s, forward)
 
 def hift_vocoder(c):
-    """HiFT's decoder over the mel's frames: each frame's row packs its mel
-    and its source's STFT frames (`120` a frame, real then imaginary bins,
+    """HiFT's decoder over the mel's frames, each beside its `source`'s STFT
+    frames (`120` a frame, real then imaginary bins,
     channel-major: torch's frames 1..T, frame 0 left to the host); it writes
     each STFT frame's bins (`magnitude`, `phase`) of frames 1..T for the
     host to invert."""
@@ -492,36 +575,36 @@ def hift_vocoder(c):
     ch = c.hift_ch
     for i, (r, k) in enumerate(zip(c.hift_rates, c.hift_kernels)):
         c_out = ch // 2
-        ups.append(conv_transpose1d(ch, c_out, k, r, (k - r) // 2, dtype.bf16, dtype.f32))
+        ups.append(conv_transpose1d(ch, c_out, k, r, (k - r) // 2, bias = dtype.f32))
         resblocks.append([hift_resblock(c_out, rk, c.hift_res_dilations) for rk in c.hift_res_kernels])
         stride = 1
         for later in c.hift_rates[i + 1:]:
             stride *= later
         if stride == 1:
-            downs.append(conv3d(n_bins, c_out, 1, dtype.bf16, bias = dtype.f32))
+            downs.append(conv3d(n_bins, c_out, 1, bias = dtype.f32))
             down_shapes.append(conv1d(1, 0, 0))
         else:
             # torch's frame 0 is not among the source's rows: one frame
             # more of front padding stands for it
             pad = stride // 2
-            downs.append(conv3d(n_bins, c_out, 2 * stride, dtype.bf16, bias = dtype.f32))
+            downs.append(conv3d(n_bins, c_out, 2 * stride, bias = dtype.f32))
             down_shapes.append(conv([2 * stride, 1, 1], [stride, 1, 1], [pad + 1, 0, 0], pad_back = [stride - pad - 1, 0, 0]))
         src_res.append(hift_resblock(c_out, c.hift_src_kernels[i], c.hift_res_dilations))
         ch = c_out
 
     s = struct(
-        conv_pre = conv3d(c.mel_bins, c.hift_ch, 7, dtype.bf16, bias = dtype.f32),
+        conv_pre = conv3d(c.mel_bins, c.hift_ch, 7, bias = dtype.f32),
         ups = ups,
         source_downs = downs,
         source_resblocks = src_res,
         resblocks = resblocks,
-        conv_post = conv3d(ch, n_bins, 7, dtype.bf16, bias = dtype.f32),
+        conv_post = conv3d(ch, n_bins, 7, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.f32, "voxel", c.mel_bins + src_frames * n_bins, rows = most(flow_frames(c))).cast(dtype.bf16)
-        mel, har = ops.gather.split_cols(packed, c.mel_bins)
+        mel = arm.input("mel", "voxel", c.mel_bins, dtype.f32).cast()
+        har = arm.input("source", "voxel", src_frames * n_bins, dtype.f32).cast()
         har, har_grid = ops.conv.pixel_shuffle(har, grid, [src_frames, 1, 1])
         x = s.conv_pre(mel, grid, conv1d(7, 3, 3))[0]
         for i in range(len(c.hift_rates)):
@@ -542,11 +625,9 @@ def hift_vocoder(c):
 def chatterbox(c, kv_dt = None):
     """The model of dimensions `c`, T3's kv rows kept at `kv_dt`, the
     deployment's kv dtype where None."""
-    # The weights stating no dtype the deployment's precisions hold; its kv
-    # rows are kept at its kv dtype.
     dt = None
     s = struct(
-        tokenizer = TOKENIZER,
+        tokenizer = tokenizer_of(c.text_vocab, c.marks),
         voice = voice(c),
         s3_enc = s3gen_encoder(c),
         s3_cfm = s3gen_cfm(c),
@@ -555,12 +636,14 @@ def chatterbox(c, kv_dt = None):
         vocoder = hift_vocoder(c),
         cond_enc = t3_cond_enc(c),
         t3 = t3_backbone(c, dt, kv_dt),
+        clip = clip_encoder(c),
     )
 
     def forward(s, inputs):
         # The default reading is the voice's: T3 decodes only as its caller
         # feeds its positions, so no lane decodes text at the defaults.
-        switch("reading", ["voice", "t3", "t3.cond", "s3gen.encode", "s3gen.cfm", "s3gen.f0", "s3gen.source", "s3gen.vocoder", "schedule"])
+        hears = ["clip.mel", "clip.codes", "clip.speaker", "clip.step", "clip.voice"] if s.clip != None else []
+        switch("reading", ["voice", "t3", "t3.cond", "s3gen.encode", "s3gen.cfm", "s3gen.f0", "s3gen.source", "s3gen.vocoder", "schedule"] + hears)
         switch("stream", ["speech", "text", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The S3Gen CFM's cosine times, `SCHEDULE_WIDTH` wide.
@@ -568,11 +651,14 @@ def chatterbox(c, kv_dt = None):
         s.voice(reading("voice"), s.cond_enc, s.s3_cfm.spk_affine)
         s.cond_enc(reading("t3.cond"), s.t3)
         s.t3(reading("t3"))
-        s.s3_enc(reading("s3gen.encode"))
+        codes = flow_codes(c, s.clip != None)
+        s.s3_enc(reading("s3gen.encode"), codes)
         s.s3_cfm(reading("s3gen.cfm"))
         s.f0(reading("s3gen.f0"))
-        s.source(reading("s3gen.source"))
+        s.source(reading("s3gen.source"), codes)
         s.vocoder(reading("s3gen.vocoder"))
+        if s.clip != None:
+            s.clip(reading, s.cond_enc, s.s3_cfm.spk_affine)
 
     # What the guest that speaks through it reads. `speech`: the readings of
     # the speech LM and its conditioning, its start and stop codes (those
@@ -598,6 +684,8 @@ def chatterbox(c, kv_dt = None):
     for r in c.hift_rates:
         src_frames *= r
     meta = {
+        # The longest text and speech its position tables hold.
+        "context": c.text_max_pos + c.speech_max_pos,
         "speech": {
             "lm": "t3",
             "cond": "t3.cond",
@@ -624,12 +712,14 @@ def chatterbox(c, kv_dt = None):
                         ["’", "'"],
                     ],
                     "capitalize": True,
-                    "end": {"with": ".", "unless": [".", "!", "?", "-", ","]},
-                },
+                    "end": {"with": ".", "unless": [".", "!", "?", "-", ","] + (["、", "，", "。", "？", "！"] if c.languages else [])},
+                } | ({"lowercase": True, "decompose": True} if c.languages else {}),
             },
             "guidance": 0.5,
             "form": "push",
             "max_codes": MAX_CODES,
+            # (the multilingual release's cut: a clip's last code is noise)
+            "unheard": 1 if c.languages else 0,
             "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
         },
         "voice": {
@@ -666,7 +756,49 @@ def chatterbox(c, kv_dt = None):
         "rate": 24000,
         "fade_in": 960,
     }
-    return program(s, forward, meta = meta)
+    if c.languages:
+        # Each language's tag stands before a text of it; a character of one
+        # `spelled` is its code's keys, then their end.
+        meta["languages"] = c.languages
+        meta["spelling"] = {"first": FIRST, "codes": CODES, "key": key("{}"), "end": key(".")}
+    if s.clip != None:
+        # How a clip is heard, as `prepare_conditionals` hears one: the first
+        # `flow_seconds` as S3Gen's prompt (its codes, its mel and its
+        # speaker, Kaldi's bank its frames' own), the first `lm_seconds` as
+        # T3's codes; and T3's voice of the whole of it but the quiet at its
+        # ends (`quiet_db` under its peak): partials of `frames` every `step`
+        # of its mel, one short of its end where `least` of it is there.
+        meta["clip"] = {
+            "rate": 16000,
+            "codes": {"mel": "clip.mel", "codes": "clip.codes", "bins": TOKENIZES.mels, "n_fft": 400, "hop": 160},
+            "speaker": {
+                "reading": "clip.speaker",
+                "mel": {
+                    "rate": 16000,
+                    "bins": SPEAKS.mels,
+                    "window": 400,
+                    "hop": 160,
+                    "n_fft": 512,
+                    "preemphasis": 0.97,
+                    "low": 20.0,
+                    "scale": 1.0,
+                    "taper": "povey",
+                },
+            },
+            "voice": {
+                "step": "clip.step",
+                "mel": {"rate": 16000, "bins": VOICE.mels, "n_fft": 400, "hop": 160, "pad": 200, "high": 8000.0, "power": 2},
+                "quiet_db": 20.0,
+                "frames": 160,
+                "step_frames": 77,
+                "least": 0.8,
+            },
+            "reading": "clip.voice",
+            "prompt_mel": {"rate": 24000, "bins": c.mel_bins, "n_fft": 1920, "hop": 480, "pad": 720, "high": 8000.0, "power": 1, "floor": 1e-5},
+            "flow_seconds": CLIP_SECONDS,
+            "lm_seconds": 6,
+        }
+    return program(s, forward, parts = {"clip": "clip"}, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -723,12 +855,54 @@ SIZES = {
         hift_harmonics = 8,
         n_fft = 16,
         istft_hop = 4,
+        languages = None,
+        marks = {},
     ),
 }
 
+# The ids of the multilingual vocabularies' language tags and a character's
+# keys, its end's last.
+TAGS = {
+    "ar": 721,
+    "da": 715,
+    "de": 636,
+    "el": 711,
+    "en": 708,
+    "es": 635,
+    "fi": 2107,
+    "fr": 634,
+    "he": 2110,
+    "hi": 722,
+    "it": 637,
+    "ja": 723,
+    "ko": 724,
+    "ms": 2109,
+    "nl": 709,
+    "no": 714,
+    "pl": 717,
+    "pt": 710,
+    "ru": 716,
+    "sv": 713,
+    "sw": 730,
+    "tr": 712,
+    "zh": 725,
+}
+KEYS = list(range(733, 762)) + [2052, 2053, 2059, 2060, 2061, 2062, 2063, 2064]
+
+def multilingual(vocab):
+    """A multilingual T3 of `vocab` text ids, S3Gen and the voice the same."""
+    keys = {key(k): id for k, id in zip("abcdefghijklmnopqrstuvwxyz0123456789.".elems(), KEYS)}
+    tags = {"[{}]".format(tag): id for tag, id in TAGS.items()}
+    return amended(SIZES["0p5b"], text_vocab = vocab, languages = LANGUAGES, marks = keys | tags)
+
+# Its T3s of 23 languages, by the file each is (`t3_mtl23ls_v3.safetensors`,
+# `t3_mtl23ls_v2.safetensors` and the older `t3_23lang.safetensors`).
+SIZES |= {"mtl_v3": multilingual(2454), "mtl_v2": multilingual(2454), "mtl": multilingual(2352)}
+
+
 def config(size = "0p5b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Chatterbox", SIZES, size, overrides = overrides)
 

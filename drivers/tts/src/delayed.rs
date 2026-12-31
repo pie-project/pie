@@ -11,6 +11,7 @@ use crate::clip::{self, Heard};
 use crate::codec::{self, Decoder};
 use crate::kv::{Kv, Rows};
 use crate::sample::{CodeSampling, Rng};
+use compat::clean::{Step, clean};
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Mark, encode_marked};
@@ -173,28 +174,6 @@ impl Voices for Meta {
     }
 }
 
-/// `text` with each run of whitespace that holds more than spaces made one
-/// space, as the release reads a line's end.
-fn one_line(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(char::is_whitespace) {
-        let (word, tail) = rest.split_at(at);
-        let next = tail
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(tail.len());
-        let (gap, tail) = tail.split_at(next);
-        out.push_str(word);
-        out.push_str(if gap.chars().all(|c| c == ' ') {
-            gap
-        } else {
-            " "
-        });
-        rest = tail;
-    }
-    out + rest
-}
-
 /// `text` in pieces, each `marks` names cut out of it as the marker it
 /// stands for.
 fn marked<'t>(text: &'t str, marks: &'t BTreeMap<String, String>) -> Vec<(Mark, &'t str)> {
@@ -217,7 +196,7 @@ fn marked<'t>(text: &'t str, marks: &'t BTreeMap<String, String>) -> Vec<(Mark, 
 
 /// `frames` (a frame's codes after another's) laid over `rows` rows, book
 /// `j` a row behind book `j - 1`, `pad` where a row has no frame of a book.
-fn sheared(frames: &[u32], books: usize, rows: usize, pad: u32) -> Vec<u32> {
+pub(crate) fn sheared(frames: &[u32], books: usize, rows: usize, pad: u32) -> Vec<u32> {
     let mut out = vec![pad; rows * books];
     for (f, frame) in frames.chunks(books).enumerate() {
         for (j, &code) in frame.iter().enumerate().filter(|(j, _)| f + j < rows) {
@@ -244,12 +223,12 @@ impl Prompt {
 
 /// The frames of `rows` (a row's codes after another's) whose every book is
 /// said, but those from `end` on.
-fn complete(rows: usize, books: usize, end: usize) -> usize {
+pub(crate) fn complete(rows: usize, books: usize, end: usize) -> usize {
     (rows + 1).saturating_sub(books).min(end)
 }
 
 /// Frame `f` of `rows`, each book's code a row below the one before.
-fn frame(rows: &[u32], books: usize, f: usize) -> impl Iterator<Item = u32> + '_ {
+pub(crate) fn frame(rows: &[u32], books: usize, f: usize) -> impl Iterator<Item = u32> + '_ {
     (0..books).map(move |j| rows[(f + j) * books + j])
 }
 
@@ -309,8 +288,7 @@ impl<'a> Talker<'a> {
         instructions: Option<&str>,
     ) -> Result<Prompt> {
         let p = &self.meta.delayed;
-        let text = one_line(text);
-        let said = marked(&text, &self.meta.marks);
+        let said = marked(text, &self.meta.marks);
         if encode_marked(&said)?.is_empty() {
             return Err("nothing to say".into());
         }
@@ -332,7 +310,7 @@ impl<'a> Talker<'a> {
             }
         };
         // What is said beside the text follows its marker by a space.
-        let beside = |text: &str| match one_line(text.trim()) {
+        let beside = |text: &str| match clean(text.trim(), &[Step::Lines]) {
             text if text.is_empty() => Ok(Vec::new()),
             text => encode_marked(&[(Mark::Data, &format!(" {text}"))]),
         };
@@ -444,6 +422,7 @@ impl<'a> Talker<'a> {
         let out = Channel::new([width], dtype::f32);
         pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [width])));
         pass.submit(pipe).context("the speech model's fire")?;
+        pass.release_on_drop();
         out.take_host::<Vec<f32>>().await
     }
 
@@ -476,11 +455,6 @@ impl<'a> Talker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_line_break_is_a_space_and_spaces_are_kept() {
-        assert_eq!(one_line("One  two \r\n three\tfour"), "One  two three four");
-    }
 
     #[test]
     fn a_mark_is_cut_out_of_the_text_it_is_written_in() {

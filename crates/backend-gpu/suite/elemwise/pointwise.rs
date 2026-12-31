@@ -76,9 +76,7 @@ fn the_pointwise_kernels_answer_the_reference() {
         // The cast rounds each f32 to the nearest bf16, ties to even.
         let x = gpu.up_f32(&xv);
         let (o, _) = gpu.up(&vec![7.0; n + 1]);
-        gpu.run(|k| {
-            backend_gpu::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(k, ft(x), bt(o), 0)
-        });
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::cast(k, ft(x), bt(o)));
         let want = keep(xr.iter().map(|v| f64::from(*v)).collect(), 7.0);
         close(
             &gpu.down(o, n + 1),

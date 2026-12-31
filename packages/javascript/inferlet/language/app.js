@@ -17,18 +17,18 @@
 import * as inferlet from '@pie-project/inferlet';
 import { describeError, evaluateModule } from './transform.js';
 
-import * as witModel from 'pie:inferlet/model@0.3.0';
-import * as witTokenizer from 'pie:inferlet/tokenizer@0.3.0';
-import * as witPipeline from 'pie:inferlet/pipeline@0.3.0';
-import * as witWorkingSet from 'pie:inferlet/working-set@0.3.0';
-import * as witChannel from 'pie:inferlet/channel@0.3.0';
-import * as witForward from 'pie:inferlet/forward@0.3.0';
-import * as witGrammar from 'pie:inferlet/grammar@0.3.0';
-import * as witMedia from 'pie:inferlet/media@0.3.0';
-import * as witFrames from 'pie:inferlet/frames@0.3.0';
-import * as witBlob from 'pie:inferlet/blob@0.3.0';
-import * as witSession from 'pie:inferlet/session@0.3.0';
-import * as witSystem from 'pie:inferlet/system@0.3.0';
+import * as witModel from 'pie:inferlet/model@0.7.0';
+import * as witTokenizer from 'pie:inferlet/tokenizer@0.7.0';
+import * as witPipeline from 'pie:inferlet/pipeline@0.7.0';
+import * as witWorkingSet from 'pie:inferlet/working-set@0.7.0';
+import * as witChannel from 'pie:inferlet/channel@0.7.0';
+import * as witForward from 'pie:inferlet/forward@0.7.0';
+import * as witGrammar from 'pie:inferlet/grammar@0.7.0';
+import * as witMedia from 'pie:inferlet/media@0.7.0';
+import * as witFrames from 'pie:inferlet/frames@0.7.0';
+import * as witBlob from 'pie:inferlet/blob@0.7.0';
+import * as witSession from 'pie:inferlet/session@0.7.0';
+import * as witSystem from 'pie:inferlet/system@0.7.0';
 
 // Intl polyfill for the wasm engine: minimal DateTimeFormat for the chat
 // template library.

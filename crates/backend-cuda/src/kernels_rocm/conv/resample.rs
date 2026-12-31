@@ -10,7 +10,7 @@ const FILE: &str = "conv/resample.hip";
 const BLOCK: u32 = 256;
 
 fn element(op: &'static str, dtype: dtype::Dtype) -> Result<&'static str, Error> {
-    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" }))
+    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" }))
 }
 
 /// `bases`: the rows `grid` and `o_grid` address `x`'s and `o`'s row 0 at (`[x, o]`).

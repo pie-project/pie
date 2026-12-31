@@ -77,6 +77,32 @@ pub struct StepOutcome {
     /// follows behind its earlier work.
     #[serde(default)]
     pub outbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
+    /// Where the step was lost whole, by whose failure.
+    #[serde(default)]
+    pub lost: Option<LostBy>,
+}
+
+/// Whose failure lost a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LostBy {
+    /// The step's own: what it asked was refused, or its handling failed,
+    /// and the device stands.
+    Request,
+    /// The device of a peer it works with.
+    Peer,
+    /// The device it ran on.
+    Device,
+}
+
+impl LostBy {
+    /// Whose failure refused a step with `error`.
+    #[must_use]
+    pub fn of(error: &crate::Error) -> LostBy {
+        match error {
+            crate::Error::Device(_) => LostBy::Device,
+            _ => LostBy::Request,
+        }
+    }
 }
 
 /// A lane of a step that faulted: lane `lane` of the step's
@@ -105,20 +131,22 @@ impl StepOutcome {
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: None,
         }
     }
 
-    /// The step was lost on the device after its submit returned (a
-    /// command buffer refused, the device gone): every one of its `lanes`
-    /// faulted, for `reason`.
+    /// The step was lost whole, by `by`'s failure (a command buffer
+    /// refused, the device gone): every one of its `lanes` faulted, for
+    /// `reason`.
     #[must_use]
-    pub fn lost(lanes: u32, reason: impl Into<String>) -> StepOutcome {
+    pub fn lost(lanes: u32, by: LostBy, reason: impl Into<String>) -> StepOutcome {
         StepOutcome {
             wrote: Vec::new(),
             faulted: every_lane(lanes, reason.into()),
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: Some(by),
         }
     }
 
@@ -188,8 +216,30 @@ pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + 
 /// Where an engine reports a fault of its device that no step will ever
 /// settle past (a CUDA context killed by an illegal address): once, with what
 /// the device said. The shard turns it into its fatal fault, which fails the
-/// steps in flight and ends the process in the structured fatal exit.
+/// steps in flight and ends the process in the structured fatal exit: at once,
+/// from whatever thread calls it, with a step in flight or none, and past every
+/// count of lost steps.
 pub type DeviceFaultSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+/// What a device asked to run nothing answers ([`Completion::ask_device`]):
+/// `None` where that landed, else why not.
+pub type DeviceAnswer = Box<dyn FnOnce(Option<String>) + Send>;
+
+static DEVICE_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A device of this process is beyond help: lost, or given up as silent
+/// ([`device_ended`]).
+pub fn note_device_ended() {
+    DEVICE_ENDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a device of this process is beyond help. A driver's clean-up at
+/// an ordinary exit may wait for such a device for good, so a process that
+/// serves leaves without it.
+#[must_use]
+pub fn device_ended() -> bool {
+    DEVICE_ENDED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
@@ -320,7 +370,7 @@ pub trait Engine: Send {
     /// Deterministic 32-byte BLAKE3 kernel catalog consensus digest once
     /// loaded (`poem_compiler::kernels::catalog_consensus_digest`). Multi-rank
     /// groups compare this across ranks in `ShardGroup::open` to catch
-    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
+    /// mismatched `<kernels_dir>/` overlays or mutated kernel assets
     /// before launching collectives.
     fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
         None
@@ -328,7 +378,7 @@ pub trait Engine: Send {
 
     /// The host covers committed for this engine's device
     /// (`<device>.covers.json` beside its committed measured profile,
-    /// written by `pie tune export`): each file's text, a JSON list of the
+    /// written by `pie-tune export`): each file's text, a JSON list of the
     /// cover cache's own entries (`key`, `cover`, `frame_us`,
     /// `turnaround_us`). A boot whose cover key matches one takes it where
     /// the home's own cache holds none. Every engine states its own (none
@@ -579,6 +629,15 @@ pub trait Completion: Engine {
     /// Where a fault of the device itself goes ([`DeviceFaultSink`]). An
     /// engine whose device cannot die under it (the host's) needs nothing.
     fn on_device_fault(&mut self, _sink: DeviceFaultSink) {}
+
+    /// Submits work that does nothing, behind what is in flight, and has
+    /// `told` hear whether it landed: how a device that lost several steps
+    /// in a row is asked whether it stands. It does not wait. An engine that
+    /// cannot ask answers `Unsupported`, and its device is not given up for
+    /// the steps it lost.
+    fn ask_device(&mut self, _told: DeviceAnswer) -> Result<()> {
+        Err(crate::Error::unsupported("engine", "ask_device"))
+    }
 
     /// Whether a step lands after [`Engine::submit`] returns, told through
     /// [`Self::on_complete`] (`true`), or settles inside `submit`, which
@@ -1064,19 +1123,21 @@ pub trait Peers: Engine {
         Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
     }
 
-    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie-pool`
-    /// without routing raw KV bytes through the Runtime process.
+    /// Exports local KV pages directly from shard(s) to a TCP `pie-pool`
+    /// without routing raw KV bytes through the Runtime process, and `record`
+    /// with them ([`crate::wire::ShardMutation::ExportKvToPool`]).
     fn export_kv_to_pool(
         &mut self,
         pool_addr: &str,
         logical_keys: &[[u8; 32]],
         pages: &[u32],
+        record: Option<u32>,
     ) -> Result<(u64, Vec<state::ShardLayout>)> {
-        let _ = (pool_addr, logical_keys, pages);
+        let _ = (pool_addr, logical_keys, pages, record);
         Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
     }
 
-    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
+    /// Imports and reshards KV pages directly from a TCP `pie-pool` into
     /// shard(s) without routing raw KV bytes through the Runtime process.
     fn import_kv_from_pool(
         &mut self,
@@ -1084,8 +1145,9 @@ pub trait Peers: Engine {
         src_layouts: &[state::ShardLayout],
         logical_keys: &[[u8; 32]],
         local_pages: &[u32],
+        record: Option<u32>,
     ) -> Result<u64> {
-        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+        let _ = (pool_addr, src_layouts, logical_keys, local_pages, record);
         Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
     }
 }

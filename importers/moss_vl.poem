@@ -1,0 +1,92 @@
+# How a release of MOSS-VL is read onto the program `models/moss_vl.poem`
+# makes: Hugging Face safetensors, the trunk under `model.language_model.`
+# (its self and its cross layers numbered together), the tower under
+# `model.visual.`.
+
+load("./lib/chat.poem", "UNTHINKING", "templated")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/rope.poem", "computes")
+
+ATTENTION = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj", "q_norm": "q_norm", "k_norm": "k_norm"}
+MLP = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}
+
+def pick(m, f):
+    return getattr(m, f) if m != None else None
+
+def read_layer(b, w, stem, attention, part = None):
+    norm = lambda m, name: read_tensor(b, pick(m, "w"), stem + name + ".weight", part = part)
+    norm(pick(w, "attn_norm"), "input_layernorm")
+    norm(pick(w, "mlp_norm"), "post_attention_layernorm")
+    for of, names, under in [("attn", ATTENTION, attention), ("mlp", MLP, "mlp")]:
+        for field, name in names.items():
+            m, path = pick(pick(w, of), field), under + "." + name
+            if field.endswith("_norm"):
+                norm(m, path)
+            else:
+                read_weight(b, m, stem + path + ".weight", part = part)
+
+def read_tower(b, t):
+    visual = "model.visual."
+
+    def biased(m, stem, read = read_weight):
+        read(b, pick(m, "w"), visual + stem + ".weight", part = "vision")
+        read_tensor(b, pick(m, "bias"), visual + stem + ".bias", part = "vision")
+
+    patch, pe = visual + "patch_embed.proj.weight", pick(pick(t, "patch_embed"), "w")
+    read_expr(b, pe, patch, lambda: flattened(patch, pe.shape), part = "vision")
+    read_tensor(b, pick(pick(t, "patch_embed"), "bias"), visual + "patch_embed.proj.bias", part = "vision")
+    read_tensor(b, pick(t, "pos_embed"), visual + "pos_embed.weight", part = "vision")
+    read_tensor(b, pick(t, "separator"), "model.separator_token", part = "vision")
+    for i, block in enumerate(t.blocks if t != None else []):
+        n = "blocks.{}.".format(i)
+        biased(block.norm1, n + "norm1", read_tensor)
+        biased(block.qkv, n + "attn.qkv")
+        biased(block.proj, n + "attn.proj")
+        biased(block.norm2, n + "norm2", read_tensor)
+        biased(block.fc1, n + "mlp.linear_fc1")
+        biased(block.fc2, n + "mlp.linear_fc2")
+    for i, norm in enumerate(t.norms if t != None else []):
+        biased(norm, "merger.norms.{}".format(i), read_tensor)
+    biased(pick(t, "fc1"), "merger.linear_fc1")
+    biased(pick(t, "fc2"), "merger.linear_fc2")
+
+def read(b, s, c):
+    lm = "model.language_model."
+    read_weight(b, s.embed, lm + "embed_tokens.weight")
+    read_weight(b, s.head, "lm_head.weight")
+    b.read(s.final_norm.w, lm + "norm.weight")
+    selfs, crosses = list(s.layers), list(s.crosses or [])
+    for l in range(c.layers):
+        stem = "{}layers.{}.".format(lm, l)
+        if l % c.cross_every != c.cross_from:
+            read_layer(b, selfs.pop(0), stem, "self_attn")
+            continue
+        layer = crosses.pop(0) if crosses else None
+        read_layer(b, layer, stem, "cross_attn", part = "vision")
+        read_tensor(b, pick(layer, "attn_gate"), stem + "cross_attn_attn_gate", part = "vision")
+        read_tensor(b, pick(layer, "mlp_gate"), stem + "cross_attn_mlp_gate", part = "vision")
+    read_tower(b, s.tower)
+
+def checkpoints(b, s, c):
+    """The format a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [checkpoint(
+        "hf",
+        recognizes = lambda ckpt: has("model.language_model.layers.2.cross_attn.q_norm.weight") and has("model.separator_token"),
+        # (what tells the releases of one shape apart: the pixels a message's
+        # pictures share)
+        states = dict(computes(c.theta, c.eps), **dict(
+            {"preprocessor_config.multi_image_max_pixels": c.picture["budget"]},
+            **templated(c, {"qwen3_vl": UNTHINKING}),
+        )),
+        extra = lambda b, s: read(b, s, c),
+    )]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    ends = target if target == dtype.u4g64 else compute(target)
+    return {"embed": ends, "head": ends}
+
+# The file that answers for it.
+serves = "chatml.wasm"

@@ -1,9 +1,9 @@
 [package]
 name = "policy"
-version = "0.2.0"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Unified Pie policy guest SDK (default) and Wasmtime host (`host` feature) for pie:policy@0.2.0"
+description = "Unified Pie policy guest SDK (default) and Wasmtime host (`host` feature) for pie:policy@0.7.0"
 
 [features]
 default = ["guest"]

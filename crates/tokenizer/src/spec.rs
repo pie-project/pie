@@ -14,7 +14,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{char_map, gguf, huggingface, tekken, tiktoken, vocab_list, vocab_merges};
+use crate::loader::{
+    char_map, gguf, huggingface, sentencepiece, tekken, tiktoken, vocab_list, vocab_merges,
+};
 use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 /// What a model states about one of its tokenizers.
@@ -29,7 +31,8 @@ pub struct TokenizerSpec {
     pub specials: BTreeMap<String, u32>,
     /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`):
     /// an open set the host gives no meaning to, resolved to ids at load
-    /// ([`crate::contract::roles`]) and answered to a guest by name.
+    /// ([`crate::contract::roles`]) and answered to a guest by name. One of
+    /// several tokens names the later ones `start.1`, `start.2`.
     #[serde(default)]
     pub roles: BTreeMap<String, String>,
     /// The added tokens that are ordinary text to the release (`"<b>"`,
@@ -215,6 +218,9 @@ pub enum Source<'a> {
     /// A Tekken file (`tekken.json`): it states its split and its
     /// specials, which sit below its ranks.
     Tekken(&'a [u8]),
+    /// A SentencePiece model (`tokenizer.model`): it states its pieces and
+    /// how a text is normalized.
+    SentencePiece(&'a [u8]),
     /// The tokenizer tables of a GGUF file.
     Gguf(gguf::Tables<'a>),
     /// A vocabulary list (`vocab.txt`): one token a line, its id the line's
@@ -440,6 +446,7 @@ impl Kind {
             normalizers: Vec::new(),
             split_markers: false,
             split_cjk: false,
+            squeeze_spaces: false,
         })
     }
 
@@ -681,7 +688,7 @@ impl Kind {
                         DummyPrefix::EverySegment | DummyPrefix::EveryUnmarkedSegment => {
                             Prepend::Always
                         }
-                        DummyPrefix::FirstSegment => Prepend::First,
+                        DummyPrefix::FirstSegment | DummyPrefix::Input => Prepend::First,
                     };
                     same("prepend", prepend, &file_prepend)?;
                 }
@@ -826,6 +833,11 @@ impl Tokenizer {
                 spec.kind.check(&tokenizer.pipeline)?;
                 tokenizer
             }
+            Source::SentencePiece(model) => {
+                let tokenizer = sentencepiece::from_slice(model)?;
+                spec.kind.check(&tokenizer.pipeline)?;
+                tokenizer
+            }
             Source::Gguf(tables) => gguf::from_spec(spec, &tables)?,
             Source::VocabList(bytes) => {
                 let text = std::str::from_utf8(bytes).context("a vocabulary list is text")?;
@@ -844,8 +856,8 @@ impl Tokenizer {
     }
 
     /// [`Tokenizer::from_spec`] over a file: a tiktoken rank file (with the
-    /// `tokenizer_config.json` beside it, if any) or a `tekken.json` by its
-    /// name, otherwise a `tokenizer.json`.
+    /// `tokenizer_config.json` beside it, if any), a `tekken.json` or a
+    /// SentencePiece model (`*.model`) by its name, otherwise a `tokenizer.json`.
     pub fn from_spec_file(spec: &TokenizerSpec, path: &Path) -> Result<Self> {
         let read = |path: &Path| {
             std::fs::read(path).with_context(|| format!("reading {}", path.display()))
@@ -867,6 +879,8 @@ impl Tokenizer {
             )
         } else if tekken::is_tekken_path(path) {
             Self::from_spec(spec, Source::Tekken(&bytes))
+        } else if sentencepiece::is_sentencepiece_path(path) {
+            Self::from_spec(spec, Source::SentencePiece(&bytes))
         } else if vocab_list::is_vocab_list_path(path) {
             Self::from_spec(spec, Source::VocabList(&bytes))
         } else {

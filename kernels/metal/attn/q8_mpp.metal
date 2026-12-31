@@ -76,9 +76,6 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
   matmul2d<pvh_acc, execution_simdgroups<SG>> pvhaccop;
   auto acc = pvop.template get_destination_cooperative_tensor<decltype(p), decltype(v0), float>();
   const ulong valid = mpp_valid_mask(acc);
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i)
-    acc[i] = 0;
   int sub = 0;
   while (sub < M && row0 + sub < rows) {
     const int req = owners[row0 + sub];
@@ -91,6 +88,11 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       last = max(last, (enabled[row0 + r] & 3u) == 2 ? int(ptr[req + 1] - ptr[req]) * P - 1 : pos);
       first = min(first, window > 0 ? max(0, pos - window + 1) : 0);
     }
+    // Each run sums from zero and lands its own rows, so a row's
+    // answer is its own run's alone.
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+      acc[i] = 0;
     for (int base = (first / N) * N; base <= last; base += N) {
       // The tile's pages: a half wholly past the last key read takes the first page's
       // address, so no lane reads a page the request does not hold (its keys are masked).
@@ -179,6 +181,13 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       });
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    mpp_for_each(acc, valid, [&](ushort i) __attribute__((always_inline)) {
+      auto ix = acc.get_multidimensional_index(i);
+      const int r = ix[1];
+      if (r >= sub && r < end)
+        out[(ulong(row0 + r) * heads + head) * D + ix[0]] =
+            bfloat(totals[r] > 0 ? acc[i] / totals[r] : 0);
+    });
     sub = end;
   }
   // The log-sum-exp in base 2 of each row's scaled scores, as the simdgroup kernel publishes it.
@@ -187,12 +196,6 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       if (row0 + int(r) < rows)
         lse[ulong(row0 + r) * heads + head] =
             totals[r] > 0 ? maxima[r] * 1.44269504088896340736f + log2(totals[r]) : -INFINITY;
-  mpp_for_each(acc, valid, [&](ushort i) __attribute__((always_inline)) {
-    auto ix = acc.get_multidimensional_index(i);
-    if (row0 + ix[1] < rows)
-      out[(ulong(row0 + ix[1]) * heads + head) * D + ix[0]] =
-          bfloat(totals[ix[1]] > 0 ? acc[i] / totals[ix[1]] : 0);
-  });
 }
 
 #define Q8_MPP_PAGE(DIM, DIRECT, KV, LSE, PAGE, NAME)                                              \

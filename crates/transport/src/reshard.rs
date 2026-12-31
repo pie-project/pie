@@ -79,6 +79,53 @@ pub fn shard_page_key(logical_key: Key, shard_id: u32) -> Key {
     *hasher.finalize().as_bytes()
 }
 
+/// The key the record of a run of pages lies under, beside them: what a
+/// sequence holds beyond its pages (a recurrent state, a window's rows) where
+/// the run ends, named for its last page. `None` for no pages.
+#[must_use]
+pub fn record_key(logical_keys: &[Key]) -> Option<Key> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pie-run-record-v1");
+    hasher.update(logical_keys.last()?);
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// `pieces` as one run of bytes, each piece's length ahead of them all.
+#[must_use]
+pub fn packed(pieces: &[Vec<u8>]) -> Vec<u8> {
+    let lengths = pieces.iter().map(|piece| piece.len() as u64);
+    (std::iter::once(pieces.len() as u64).chain(lengths))
+        .flat_map(u64::to_le_bytes)
+        .chain(pieces.iter().flatten().copied())
+        .collect()
+}
+
+/// The pieces [`packed`] made `bytes` of; `None` where it did not.
+#[must_use]
+pub fn unpacked(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    fn count(bytes: &mut &[u8]) -> Option<usize> {
+        let (head, rest) = bytes.split_first_chunk::<8>()?;
+        *bytes = rest;
+        usize::try_from(u64::from_le_bytes(*head)).ok()
+    }
+    let mut rest = bytes;
+    let pieces = count(&mut rest)?;
+    if pieces > rest.len() / 8 {
+        return None;
+    }
+    let lengths: Vec<usize> = (0..pieces)
+        .map(|_| count(&mut rest))
+        .collect::<Option<_>>()?;
+    let made = (lengths.into_iter())
+        .map(|length| {
+            let (piece, after) = rest.split_at_checked(length)?;
+            rest = after;
+            Some(piece.to_vec())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    rest.is_empty().then_some(made)
+}
+
 /// Byte width of one `(head, token)` vector row for `layer`.
 #[must_use]
 pub fn token_head_vec_bytes(layer: &LayerLayout) -> usize {
@@ -641,6 +688,16 @@ pub fn fetch_resharded_from_pool_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_pieces_come_back_as_they_were_or_not_at_all() {
+        let pieces = vec![vec![1u8, 2, 3], Vec::new(), vec![4]];
+        let whole = packed(&pieces);
+        assert_eq!(unpacked(&whole), Some(pieces));
+        assert_eq!(unpacked(&whole[..whole.len() - 1]), None);
+        assert_eq!(unpacked(&[&whole[..], &[0]].concat()), None);
+        assert_eq!(unpacked(&u64::MAX.to_le_bytes()), None);
+    }
 
     #[tokio::test]
     async fn fetch_resharded_handles_empty_dst_layouts_without_panicking() {

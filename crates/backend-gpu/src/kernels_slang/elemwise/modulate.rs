@@ -8,7 +8,7 @@ use crate::kernels_slang::encode::{
     Arg, ArgValue, Ctx, Fire, Grid, elementwise_rows, nonzero, refuse,
 };
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const MODULATE: &str = "elemwise/modulate.slang";
 
@@ -46,11 +46,11 @@ impl Form {
 fn lane_map(
     ctx: &Ctx<'_>,
     op: &'static str,
-    lanes: Option<Tensor>,
+    lanes: Option<Placed>,
     rows: u32,
-) -> Result<(ArgValue, u32), Error> {
+) -> Result<(ArgValue, u32, u32), Error> {
     let Some(map) = lanes else {
-        return Ok((ctx.absent()?, 0));
+        return Ok((ctx.absent()?, 0, 0));
     };
     if map.dtype != Dtype::I32 || u64::from(map.rows) * u64::from(map.width) < u64::from(rows) {
         return Err(refuse(
@@ -61,11 +61,11 @@ fn lane_map(
             ),
         ));
     }
-    Ok((map.arg(), 1))
+    Ok((map.arg(), 1, map.at))
 }
 
 /// The row and modulation elements, as the entry suffix that pairs them.
-fn stamp(op: &'static str, x: Dtype, m: Tensor, width: u32, needs: u32) -> Result<usize, Error> {
+fn stamp(op: &'static str, x: Dtype, m: Placed, width: u32, needs: u32) -> Result<usize, Error> {
     let at = match (x, m.dtype) {
         (Dtype::Bf16, Dtype::Bf16) => 0,
         (Dtype::Bf16, Dtype::F32) => 1,
@@ -97,10 +97,10 @@ fn stamp(op: &'static str, x: Dtype, m: Tensor, width: u32, needs: u32) -> Resul
 pub fn modulate(
     ctx: &Ctx<'_>,
     form: Form,
-    x: Tensor,
-    m: Tensor,
-    lane_of_row: Option<Tensor>,
-    o: Tensor,
+    x: Placed,
+    m: Placed,
+    lane_of_row: Option<Placed>,
+    o: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.modulate";
     let width = nonzero(OP, "the modulated width", o.width)?;
@@ -117,7 +117,7 @@ pub fn modulate(
             format!("{} modulation vectors for {rows} rows", m.rows),
         ));
     }
-    let (map, has_lanes) = lane_map(ctx, OP, lane_of_row, rows)?;
+    let (map, has_lanes, lanes_from) = lane_map(ctx, OP, lane_of_row, rows)?;
     ctx.fire(
         Fire::at(MODULATE, entry).apply(Grid::of(
             elementwise_rows(OP, width.div_ceil(2), rows)?,
@@ -132,6 +132,10 @@ pub fn modulate(
             m_width.arg(),
             form.word().arg(),
             has_lanes.arg(),
+            x.at.arg(),
+            m.at.arg(),
+            lanes_from.arg(),
+            o.at.arg(),
         ],
     )
 }
@@ -140,10 +144,10 @@ pub fn modulate(
 /// `lane_of_row[i]`.
 pub fn gated_residual_add(
     ctx: &Ctx<'_>,
-    r: Tensor,
-    g: Tensor,
-    y: Tensor,
-    lane_of_row: Option<Tensor>,
+    r: Placed,
+    g: Placed,
+    y: Placed,
+    lane_of_row: Option<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.residual_add";
     let width = nonzero(OP, "the folded width", r.width)?;
@@ -156,7 +160,7 @@ pub fn gated_residual_add(
     if lane_of_row.is_none() && g.rows < rows {
         return Err(refuse(OP, format!("{} gates for {rows} rows", g.rows)));
     }
-    let (map, has_lanes) = lane_map(ctx, OP, lane_of_row, rows)?;
+    let (map, has_lanes, lanes_from) = lane_map(ctx, OP, lane_of_row, rows)?;
     ctx.fire(
         Fire::at(MODULATE, entry).apply(Grid::of(
             elementwise_rows(OP, width.div_ceil(2), rows)?,
@@ -169,6 +173,10 @@ pub fn gated_residual_add(
             map,
             width.arg(),
             has_lanes.arg(),
+            r.at.arg(),
+            g.at.arg(),
+            y.at.arg(),
+            lanes_from.arg(),
         ],
     )
 }

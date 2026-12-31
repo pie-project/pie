@@ -178,14 +178,6 @@ pub struct AttnQkvRowsFrom(pub u32);
 #[decision(id = "kernel.moe.w4a4_fused_layout", flag, default = false, tune = search)]
 pub struct MoeW4a4FusedLayout;
 
-/// Whether a KDA prefill walks its chunks on the tensor cores (a chunk's
-/// update directions in parallel, then the state chunk by chunk) instead of
-/// a row at a time. Off but where a chip's profile turns it on (B200's): it
-/// asks a block for 219 KiB of shared memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.ssm.kda_chunked", flag, default = false, tune = search)]
-pub struct SsmKdaChunked;
-
 /// Whether a KDA decode step reads its packed rows itself (a block a row,
 /// head and slice of the state's value rows normalizing its query and key
 /// and forming its gates) instead of staging them in two launches first.
@@ -614,13 +606,6 @@ pub struct SdpaIndexFp4Tc5;
 #[decision(id = "kernel.elemwise.norm_emit", flag, default = false, tune = search)]
 pub struct ElemwiseNormEmit;
 
-/// Whether a pooled index (`attention.index_topk`) finds its best blocks by
-/// a radix select (four histogram passes, then a block scan) rather than
-/// forty bisection passes and a one-thread walk. Off bisects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.sdpa.index_radix", flag, default = false, tune = search)]
-pub struct SdpaIndexRadix;
-
 /// The most rows a scored index's radix ranking spreads each row's keys
 /// over a group of CTAs for (`attn/index/select.cu`, arch-generic), its
 /// picks the block-a-row ranking's; more rows rank a block a row. 0 never.
@@ -733,10 +718,11 @@ pub struct MoeAffineGrouped;
 #[decision(id = "kernel.moe.affine_wmma", flag, default = true, tune = search)]
 pub struct MoeAffineWmma;
 
-/// The fewest routes an affine routed matmul groups at.
+/// Routes per expert above which affine routed matmuls group: LFM2 8B's
+/// decode on an A40 runs level at 4, and a third faster grouped at 8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.moe.affine_grouped_from", constant(range(1..=65_536)), default = 16, tune = search)]
-pub struct MoeAffineGroupedFrom(pub u32);
+#[decision(id = "kernel.moe.affine_grouped_reuse", constant(range(0..=64)), default = 4, tune = search)]
+pub struct MoeAffineGroupedReuse(pub u32);
 
 /// Whether a 128-wide gated delta prefill runs the two-launch tensor-core
 /// scan (its scan block holds about 123 KiB of shared memory) rather than
@@ -978,7 +964,7 @@ pub fn register(registry: &mut Registry) {
         .add::<MoeMxfp4GroupedReuse>()
         .add::<MoeAffineGrouped>()
         .add::<MoeAffineWmma>()
-        .add::<MoeAffineGroupedFrom>()
+        .add::<MoeAffineGroupedReuse>()
         .add::<MoeTc5>()
         .add::<MoeTc5From>()
         .add::<GemmSplitRowsFrom>()
@@ -1039,7 +1025,6 @@ pub fn register(registry: &mut Registry) {
         .add::<GemmFp8Mx>()
         .add::<GemmFp8MmaGemvUntil>()
         .add::<GemmFp8MmaKUntil>()
-        .add::<SsmKdaChunked>()
         .add::<MoeW4a4FusedLayout>()
         .add::<MoeEvenWavesFrom>()
         .add::<MoeRoutesSized>()
@@ -1079,7 +1064,6 @@ pub fn register(registry: &mut Registry) {
         .add::<SdpaIndexTc5>()
         .add::<SdpaIndexFp4Tc5>()
         .add::<ElemwiseNormEmit>()
-        .add::<SdpaIndexRadix>()
         .add::<SdpaIndexSplitUntil>()
         .add::<SdpaPoolMma>()
         .add::<SdpaCompressedPrefillFrom>()
@@ -1098,7 +1082,7 @@ pub fn register(registry: &mut Registry) {
 /// D::V` whether a choice decision picks `V`. Each field has an accessor of
 /// its name that records the decision as read on the profile it came from:
 /// a decision counts as read only where a dispatch consults it for the
-/// loaded model's shapes, so `pie tune` times it only on models it can move.
+/// loaded model's shapes, so `pie-tune` times it only on models it can move.
 macro_rules! tuning {
     ($($(#[$doc:meta])* $field:ident: $ty:ty = $default:expr, $how:ident $($decision:ident)::+;)*) => {
         /// The kernel decisions one load runs under, resolved once from its
@@ -1182,7 +1166,7 @@ impl Eq for Reads {}
 /// square width. A load's are its profile's `[rates]`, every one stated
 /// before it fires (`engine::rates::rates_at_load`). Each distinct set is
 /// kept once for the process (a load's tuning is copied onto every stream it
-/// opens, and `pie tune` builds one a candidate).
+/// opens, and `pie-tune` builds one a candidate).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Roof(Option<&'static RoofRates>);
 
@@ -1288,7 +1272,7 @@ tuning! {
     mxfp4_grouped_reuse: u32 = 2, get MoeMxfp4GroupedReuse;
     affine_grouped: bool = true, on MoeAffineGrouped;
     affine_wmma: bool = true, on MoeAffineWmma;
-    affine_grouped_from: u32 = 16, get MoeAffineGroupedFrom;
+    affine_grouped_reuse: u32 = 4, get MoeAffineGroupedReuse;
     moe_tc5: bool = false, on MoeTc5;
     moe_tc5_from: u32 = 16, get MoeTc5From;
     gemm_split_rows_from: u32 = 256, get GemmSplitRowsFrom;
@@ -1349,7 +1333,6 @@ tuning! {
     gemm_fp8_mx: bool = false, on GemmFp8Mx;
     gemm_fp8_mma_gemv_until: u32 = 0, get GemmFp8MmaGemvUntil;
     gemm_fp8_mma_k_until: u32 = 0, get GemmFp8MmaKUntil;
-    ssm_kda_chunked: bool = false, on SsmKdaChunked;
     moe_w4a4_fused_layout: bool = false, on MoeW4a4FusedLayout;
     moe_even_waves_from: u32 = 0, get MoeEvenWavesFrom;
     moe_routes_sized: bool = false, on MoeRoutesSized;
@@ -1389,7 +1372,6 @@ tuning! {
     index_tc5: bool = false, on SdpaIndexTc5;
     index_fp4_tc5: bool = false, on SdpaIndexFp4Tc5;
     norm_emit: bool = false, on ElemwiseNormEmit;
-    index_radix: bool = false, on SdpaIndexRadix;
     index_split_until: u32 = 256, get SdpaIndexSplitUntil;
     pool_mma: bool = false, on SdpaPoolMma;
     compressed_prefill_from: u32 = 0, get SdpaCompressedPrefillFrom;

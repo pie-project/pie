@@ -101,6 +101,10 @@ pub fn lane_sampler(kind: RegionKind) -> bool {
     )
 }
 
+/// What a lane's tables hold a row its program reads out where it lies: its
+/// address.
+pub const ROW_BYTES: u64 = size_of::<u64>() as u64;
+
 pub const INTRINSIC_STORAGE_F32: u32 = 0;
 
 pub const INTRINSIC_STORAGE_RAW_BF16: u32 = 1;
@@ -304,6 +308,9 @@ pub struct Held {
     /// The bytes of each ring that is an item of its own; `None` for the
     /// channels above.
     pub ring_bytes: Vec<Option<u64>>,
+    /// The channels every put of which lies in one native cell: the host
+    /// alone reads them, off their mirror.
+    pub once: Vec<bool>,
     /// Where a reader of captured scores keeps a capturing lane's rows in
     /// the instance's item (`crate::scores`); `None` for any other program.
     pub score_at: Option<u64>,
@@ -332,7 +339,11 @@ impl Held {
     pub fn of(
         channels: &[eta_compiler::codegen::launch::LaunchChannel],
         sink_planes: &[usize],
+        once: &dyn Fn(u32) -> bool,
     ) -> Held {
+        let once: Vec<bool> = (0..channels.len())
+            .map(|channel| u32::try_from(channel).is_ok_and(once))
+            .collect();
         let mut at = registry_bytes(channels.len()).next_multiple_of(CELL_ALIGN);
         let mut native_at = Vec::with_capacity(channels.len());
         let mut ring_bytes = Vec::with_capacity(channels.len());
@@ -347,7 +358,8 @@ impl Held {
                 continue;
             }
             let shape = ChannelShape::of(declared);
-            let bytes = shape.cell_bytes() as u64 * shape.ring();
+            let cells = if once[idx] { 1 } else { shape.ring() };
+            let bytes = shape.cell_bytes() as u64 * cells;
             if declared.host_role == HostRole::None {
                 native_at.push(None);
                 ring_bytes.push(Some(bytes));
@@ -361,6 +373,7 @@ impl Held {
             instance_bytes: at,
             native_at,
             ring_bytes,
+            once,
             score_at: None,
             beam: None,
         }
@@ -602,9 +615,30 @@ impl Rings {
         self.shapes.get(channel).copied()
     }
 
+    /// Where sequence `sequence` of `channel` lies past its native cells'
+    /// base.
+    fn native_offset(&self, channel: usize, shape: ChannelShape, sequence: u64) -> u64 {
+        match self.held.once.get(channel) {
+            Some(true) => 0,
+            _ => (sequence % shape.ring()) * shape.cell_bytes() as u64,
+        }
+    }
+
+    /// The base a ticket putting `tail` states of `channel`'s native cells:
+    /// the control kernels step it by the cell of the mirror's ring, so one
+    /// native cell's is stated as many cells below it.
+    pub fn ticket_cells(&self, channel: usize, tail: u64) -> Result<u64> {
+        let shape = self.shape_of(channel)?;
+        let base = self.cell_address(channel, 0)?;
+        Ok(match self.held.once.get(channel) {
+            Some(true) => base.wrapping_sub((tail % shape.ring()) * shape.cell_bytes() as u64),
+            _ => base,
+        })
+    }
+
     pub fn cell_address(&self, channel: usize, sequence: u64) -> Result<u64> {
         let shape = self.shape_of(channel)?;
-        let at = (sequence % shape.ring()) * shape.cell_bytes() as u64;
+        let at = self.native_offset(channel, shape, sequence);
         match self.shared_slab(channel) {
             Some(base) => Ok(base + at),
             None => Ok(self.cells[channel] + at),
@@ -724,7 +758,7 @@ impl Rings {
             }
             return Ok(());
         }
-        let at = (sequence % shape.ring()) * shape.cell_bytes() as u64;
+        let at = self.native_offset(channel, shape, sequence);
         if self.cells[channel] == 0 {
             return Err(Fault::program(
                 "program::launch",
@@ -752,7 +786,7 @@ impl Rings {
         if let Some(endpoint) = self.endpoint(channel) {
             return wire_to_native(shape.dtype, shape.numel, &endpoint.read_cell(sequence));
         }
-        let at = (sequence % shape.ring()) * shape.cell_bytes() as u64;
+        let at = self.native_offset(channel, shape, sequence);
         if self.cells[channel] == 0 {
             return Err(Fault::program(
                 "program::launch",
@@ -1120,10 +1154,17 @@ fn lay_out(plan: &LaunchStagePlan, descriptors: &[ValueDesc]) -> Result<Layout> 
     let blocks = region_blocks(plan, descriptors);
     let temporary = temporary_bytes(plan, descriptors, &blocks);
     eta_exec::lay_out(plan, descriptors, &launches(plan, &blocks, temporary)).map_err(|why| {
-        Fault::program(
-            "program::launch",
-            format!("this fire's scratch does not fit: {why:?}"),
-        )
+        match why {
+            eta_exec::TooLarge::Bound { bytes, limit } => Fault::Ceiling {
+                what: "bytes in one piece for a step of a guest's program",
+                need: bytes,
+                have: limit,
+            },
+            why @ eta_exec::TooLarge::Overflow => Fault::program(
+                "program::launch",
+                format!("this fire's scratch does not fit: {why}"),
+            ),
+        }
     })
 }
 

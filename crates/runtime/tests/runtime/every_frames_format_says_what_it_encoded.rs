@@ -37,7 +37,7 @@ fn a_sound_beside_a_format_that_carries_none_is_refused_by_name() {
     ] {
         let err = frames.encode(format, Some(&sound)).unwrap_err();
         assert!(
-            err.contains(word) && err.contains("no sound track") && err.contains("mp4-h264"),
+            err.contains(word) && err.contains("no sound track") && err.contains("mp4"),
             "{err}"
         );
     }

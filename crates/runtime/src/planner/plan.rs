@@ -1697,6 +1697,13 @@ impl ResidencyPlanner {
                             continue;
                         }
                     }
+                    // State takes whole chunks, and kv pages of requests gone
+                    // leave holes between those that stay: the shard packs
+                    // them for the state it places, so the count does first,
+                    // before anything moves or waits.
+                    if as_pages > 0 && self.port.pack_kv() > 0 {
+                        continue;
+                    }
                     if self.wait_on_grow(
                         no_grow,
                         Demand {

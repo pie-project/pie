@@ -1,0 +1,172 @@
+# MOSS-SoundEffect v2 as a program: `model(size)` is the model of the size
+# `size` names (`SIZES`). Wan's DiT over a sound's latent frames, one axis in
+# place of a clip's three, a Qwen3 text encoder and a DAC VAE. Its readings:
+# `text`, `denoise`, `vae.decode` and `schedule`, a flow schedule at a static
+# shift. `importers/moss_sound2.poem` reads a release onto it.
+
+load("./lib/nn.poem", "conv3d")
+load("./lib/qwen3.poem", "qwen3_stack")
+load("./lib/schedules.poem", "TRAIN_STEPS", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "published", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./omnivoice.poem", "dac_block", "snake1d")
+load("./wan2.poem", "prompt_rows", "read_head", "told", "tower")
+
+K7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+
+def text_encoder(c):
+    """Qwen3, read after its last norm."""
+    s = struct(
+        embed = embed(c.te_vocab, c.text_dim),
+        body = qwen3_stack(c.te_layers, c.text_dim, c.te_q_heads, c.te_kv_heads, c.te_head_dim, c.te_inter, c.te_theta, c.te_eps),
+    )
+
+    def forward(s, arm):
+        output("hidden", s.body(arm, s.embed(arm.tokens())))
+
+    return module(s, forward)
+
+def sound_tower(c):
+    """Wan's DiT over the latent frames of a sound, a row each."""
+    return tower(c, c.channels, c.channels, rope_dims = [c.head_dim, 0, 0, 0])
+
+def frames_of(arm):
+    """The latent frame each row of a sound is, `[1]`."""
+    return ops.gather.reshape(arm.positions().cast(dtype.f32) + 0.0, [1])
+
+def denoiser(c):
+    def forward(s, arm):
+        context = fact.switch("stream", "context")
+        ctx, lat = arm.on(context), arm.on(~context)
+        by = told(s, c, lat, lambda: prompt_rows(c, ctx))
+        x = s.patch_embed(lat.input("latents", "row", c.channels, default = c.window))
+        at = struct(positions = frames_of(lat))
+        for block in s.blocks:
+            x = block(x, by.ctx, by.proj, at)
+        output("velocity", read_head(s, x, by.head))
+
+    return module(sound_tower(c), forward)
+
+def dac_decoder(c, longest, named = "latents"):
+    """A latent's frames (the input `named`, a lane's rows `longest`) to a
+    waveform within [-1, 1]."""
+    chs = [c.vae_top >> i for i in range(len(c.vae_rates) + 1)]
+    s = struct(
+        post_quant = linear(c.channels, c.channels, bias = True),
+        first = conv3d(c.channels, chs[0], 7, bias = dtype.f32),
+        blocks = [dac_block(chs[i], chs[i + 1], rate) for i, rate in enumerate(reversed(c.vae_rates))],
+        snake = snake1d(chs[-1]),
+        last = conv3d(chs[-1], 1, 7, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        z = arm.input(named, "voxel", c.channels, rows = longest)
+        x = s.first(s.post_quant(z), grid, K7)[0]
+        for block in s.blocks:
+            x, grid = block(x, grid)
+        return (s.last(s.snake(x), grid, K7)[0].cast(dtype.f32).tanh(), grid)
+
+    return module(s, forward)
+
+def moss_sound2(c):
+    """The model of dimensions `c`."""
+    s = struct(
+        tokenizer = QWEN3_TEXT_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(c),
+        # (its release refuses a sound past the window it denoises:
+        # pipeline_moss_soundeffect.py, `max_inference_seconds`)
+        vae_dec = dac_decoder(c, most([c.window, 1, 1])),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "vae.decode", "schedule"])
+        switch("stream", ["latents", "context"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        # (256 wide: its card samples in 100 steps)
+        shifted_flow_sigmas(reading("schedule"), 256, c.shift, TRAIN_STEPS)
+        s.te(reading("text"))
+        s.dit(reading("denoise"))
+        wave, grid = s.vae_dec(reading("vae.decode"))
+        output("audio", wave, grid = grid)
+
+    longest = c.window * c.hop
+    return program(
+        s,
+        forward,
+        meta = published(c, {
+            # Its release cleans a prompt, cuts it at 512 tokens, masks its pads
+            # in the encoder and zeroes their rows (OpenMOSS/MOSS-TTS
+            # moss_soundeffect_v2/diffsynth/prompters/wan_prompter.py,
+            # `encode_prompt`), and tells the sound's length at its end, not at
+            # its negative's (pipeline_moss_soundeffect.py, `_format`).
+            "text": {
+                "reading": "text",
+                "clean": ["ftfy", "unescape", "spaces", "strip"],
+                "max_tokens": 512,
+                "cut": "end",
+                "pad": "none",
+                "seconds": " duration: {}s",
+            },
+            "latent": {
+                "channels": c.channels,
+                "spatial_compression": 1,
+                "temporal_compression": c.hop,
+                "first_frames": c.hop,
+                "guidance": "cfg",
+                # (the empty negative is pads alone, every row zeroed)
+                "negative": "zeros",
+            },
+            # It denoises 30 seconds whatever is asked, and cuts the sound from
+            # their start.
+            "audio": {"sample_rate": c.sample_rate, "channels": 1, "longest": longest, "window": longest},
+            "sampling": c.sampling,
+        }),
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # MOSS-SoundEffect-v2.0.
+    "1p3b": struct(
+        dim = 1536,
+        heads = 12,
+        head_dim = 128,
+        ffn = 8960,
+        dit_layers = 30,
+        channels = 128,
+        text_dim = 2048,
+        freq_dim = 256,
+        shift = 5.0,
+        # Its text encoder, Qwen3-1.7B's.
+        te_vocab = 151936,
+        te_layers = 28,
+        te_q_heads = 16,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 6144,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        # Its VAE's decoder: its first width, the samples a stage spreads (the
+        # last stage first), and those of a latent frame.
+        vae_top = 2048,
+        vae_rates = [2, 3, 4, 5, 8],
+        hop = 960,
+        sample_rate = 48000,
+        # The latent frames it denoises: 30 seconds.
+        window = 1500,
+        # Its card's.
+        sampling = {"steps": 100, "guidance": 4.0, "solver": "euler"},
+    ),
+}
+
+def config(size = "1p3b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`dit_layers = 2`)."""
+    # (its text encoder's: the 512 tokens its release cuts a prompt at)
+    return sized("MOSS-SoundEffect v2", SIZES, size, overrides = overrides, format = "plain", context = 512)
+
+def model(size = "1p3b", **overrides):
+    """MOSS-SoundEffect v2 of the size `size` names (`SIZES`)."""
+    return moss_sound2(config(size = size, **overrides))

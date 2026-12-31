@@ -78,6 +78,20 @@ pub enum Fault {
         consumed: String,
     },
 
+    /// More of `what` than the load keeps for one fire: the lane that asks
+    /// for the most of it, and whether it asks for more than that `alone`.
+    LaneRoom {
+        lane: u32,
+
+        what: &'static str,
+
+        need: u64,
+
+        have: u64,
+
+        alone: bool,
+    },
+
     Mask {
         lane: u32,
 
@@ -189,6 +203,7 @@ impl Fault {
     pub fn lane(&self) -> Option<u32> {
         match self {
             Self::PatchPayload { lane, .. }
+            | Self::LaneRoom { lane, .. }
             | Self::Mask { lane, .. }
             | Self::Maskless { lane, .. }
             | Self::MaskRows { lane, .. }
@@ -202,13 +217,15 @@ impl Fault {
     }
 
     /// Whether the fault is a number its lane's request states: a mask of
-    /// rows its pass does not hold, or a fire fault the request's own
+    /// rows its pass does not hold, more than a fire of it alone has room
+    /// for, or a fire fault the request's own
     /// ([`poem_exec::Error::requests_own`]). Every other lane fault is this
     /// load's.
     #[must_use]
     pub fn requests_own(&self) -> bool {
         match self {
             Self::MaskRows { .. } => true,
+            Self::LaneRoom { alone, .. } => *alone,
             Self::Fire(error) => error.requests_own(),
             _ => false,
         }
@@ -242,6 +259,31 @@ impl fmt::Display for Fault {
             Self::Ceiling { what, need, have } => write!(
                 f,
                 "this fire asks for {need} {what} and the load reserved {have}"
+            ),
+            // (worded as every pool short of room just now: sent again, the
+            // request may land)
+            Self::LaneRoom {
+                lane,
+                what,
+                need,
+                have,
+                alone: false,
+            } => write!(
+                f,
+                "room for {what} exhausted: a step's lanes ask for {need} together, lane {lane} \
+                 for the most of them, and the load keeps {have} for all a fire stages; each may be served \
+                 apart"
+            ),
+            Self::LaneRoom {
+                lane,
+                what,
+                need,
+                have,
+                ..
+            } => write!(
+                f,
+                "lane {lane} asks the most of a step's {need} {what}, and the load keeps \
+                 {have} for all a fire stages: ask for fewer"
             ),
             Self::PatchPayload {
                 lane,
@@ -389,6 +431,20 @@ impl fmt::Display for Fault {
 }
 
 impl std::error::Error for Fault {}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::Program {
+                at: "serve::prepare",
+                why,
+            },
+            Refused::Held(fault) => fault.into(),
+        }
+    }
+}
 
 impl From<poem_compiler::Error> for Fault {
     fn from(refusal: poem_compiler::Error) -> Self {

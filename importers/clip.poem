@@ -4,7 +4,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   vit_base_patch32  openai/clip-vit-base-patch32@3d74acf9 pytorch_model.bin
 
-load("./lib/codec.poem", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 def read_encoder_layers(b, layers, prefix):
     for l, w in enumerate(layers):
@@ -28,28 +28,23 @@ def read_hf(b, s):
     read_encoder_layers(b, t.layers, "text_model")
     read_wb(b, t.final_ln, "text_model.final_layer_norm")
     b.read(t.text_proj, "text_projection.weight")
+    b.read_expr(t.logit_scale, flattened("logit_scale", [1]))
     pw = "vision_model.embeddings.patch_embedding.weight"
     b.read_expr(s.vision.stem.proj.w, src(pw).transmute(s.vision.stem.proj.w.shape, stored(pw)))
     v = s.vision
     b.read(v.class_embed, "vision_model.embeddings.class_embedding")
     b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
-    # While probed, both: the checkpoint holds one.
-    probing = not b.reads_weights
     misspelled = has("vision_model.pre_layrnorm.weight")
-    if probing or misspelled:
-        read_wb(b, v.pre_ln, "vision_model.pre_layrnorm")
-    if probing or not misspelled:
-        read_wb(b, v.pre_ln, "vision_model.pre_layernorm")
+    read_wb(b, v.pre_ln, "vision_model.pre_layrnorm" if misspelled else "vision_model.pre_layernorm")
     read_encoder_layers(b, v.layers, "vision_model")
     read_wb(b, v.post_ln, "vision_model.post_layernorm")
     b.read(v.visual_proj, "visual_projection.weight")
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("vision_model.embeddings.class_embedding")
                 and has("visual_projection.weight")
@@ -58,3 +53,6 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "embed.wasm"
