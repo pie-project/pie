@@ -797,6 +797,82 @@ impl ResidencyPlanner {
         self.pass_landed.store(landed, Ordering::Release);
         let moved = self.with_inner(|inner| inner.moves_ended);
         self.pass_moved.store(moved, Ordering::Release);
+        self.let_back_beside();
+    }
+
+    /// Finds the processes put out for one that goes on in its request beside
+    /// which there is room for them again: all they had, and a step's growth
+    /// for each that runs, idle cache counted as room. Held till that one
+    /// ended, a chat stopped for as long as another's answer took, with
+    /// nearly the whole pool free. Once beside the same one: put out for it
+    /// again, they wait.
+    fn let_back_beside(&self) {
+        let waits =
+            |inner: &super::inner::Inner| -> Vec<(ProcessId, u32, crate::store::rs::RsUnits)> {
+                let restores = inner.queue.values().filter(|waiter| waiter.is_unmet());
+                restores
+                    .filter(|waiter| matches!(waiter.kind, WaitKind::Restore { .. }))
+                    .filter(|waiter| {
+                        inner.procs.get(&waiter.pid).is_some_and(|proc| {
+                            let head = proc.evicted_for;
+                            head.is_some_and(|head| !proc.back_beside.contains(&head))
+                        })
+                    })
+                    .map(|waiter| (waiter.pid, waiter.kv_need(), waiter.rs_need()))
+                    .collect()
+            };
+        // (none: no store is read, as in nearly every pass)
+        let (waits, asked, running) = self.with_inner(|inner| {
+            // (one on its way back keeps it: read as it lands)
+            for proc in inner.procs.values_mut() {
+                proc.fits_beside &= proc.state == super::proc::Residency::Restoring;
+            }
+            let waits = waits(inner);
+            if waits.is_empty() {
+                return (waits, 0, 0);
+            }
+            let others = inner.queue.values().filter(|waiter| {
+                waiter.is_unmet() && !matches!(waiter.kind, WaitKind::Restore { .. })
+            });
+            let asked: u32 = others.map(super::wait::Waiter::kv_need).sum();
+            let running = inner
+                .procs
+                .values()
+                .filter(|proc| super::inner::Inner::in_request(proc));
+            (waits, asked, running.count() as u32)
+        });
+        if waits.is_empty() {
+            return;
+        }
+        // What is free and what idle cache frees; no more than the pool's
+        // total leaves, where more is out than the card has now.
+        let (idle, (free, total)) = (self.port.reclaimable_idle(), self.port.device_stats());
+        let held = (self.port.device_out()).saturating_sub(idle);
+        let mut room = (free.saturating_add(idle))
+            .min(total.saturating_sub(held))
+            .saturating_sub(asked.saturating_add(running));
+        for (pid, kv, rs) in waits {
+            let bind = self.with_inner(|inner| {
+                let bind = inner.procs.get(&pid)?.bind_room?;
+                Some(
+                    bind.run
+                        .saturating_mul(bind.pieces)
+                        .saturating_add(bind.singles),
+                )
+            });
+            let needs = kv
+                .saturating_add(self.port.rs_as_pages(rs))
+                .saturating_add(self.port.chunks_as_pages(bind.unwrap_or(0)));
+            if needs > room {
+                continue;
+            }
+            room -= needs;
+            self.with_inner(|inner| {
+                if let Some(proc) = inner.procs.get_mut(&pid) {
+                    proc.fits_beside = true;
+                }
+            });
+        }
     }
 
     /// Records where a plan pass stopped for the queue's head short of the

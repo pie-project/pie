@@ -2227,3 +2227,112 @@ async fn a_move_that_ends_under_a_pass_was_in_flight() {
     assert_eq!(said(&|| planner.eviction_failed(moves)), 0);
     assert_eq!(said(&|| {}), 1, "nothing was in flight at all");
 }
+
+/// A chat put out for another and what it had, with the other's answer going
+/// on: a fire of its always ahead of the last.
+struct Pair {
+    planner: Arc<ResidencyPlanner>,
+    lane: crate::scheduler::worker::test_lane::TestLane,
+    runs: (ProcessId, Arc<Mutex<ProcessResidency>>),
+    out: (ProcessId, Arc<Mutex<ProcessResidency>>),
+    ahead: Option<crate::planner::FireInFlight>,
+    _record: Option<Acquired>,
+}
+
+impl Pair {
+    /// On `room` chunks, a record of one more than `record` of them held there.
+    fn new(room: u32, record: Option<u32>) -> Pair {
+        let lane = crate::scheduler::worker::test_lane::TestLane::install(0);
+        let tracker = Arc::new(VmTracker::new(64));
+        let model = budgeted_model(&tracker, record);
+        let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+        tracker.on_capacity(stated(room));
+        let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+        planner.arm_drain_task();
+        let runs = kv_holder(&planner, model, u64::from(2 * LIST));
+        let out = kv_holder(&planner, model, u64::from(2 * LIST));
+        let ahead = Some(planner.fire_in_flight(runs.0));
+        let record = record.map(|_| {
+            let taken = planner.acquire(runs.0, runs.0, one_record()).now_or_never();
+            taken.expect("room for it").expect("granted")
+        });
+        Pair {
+            planner,
+            lane,
+            runs,
+            out,
+            ahead,
+            _record: record,
+        }
+    }
+
+    fn put_out(&self) {
+        assert_eq!(self.planner.preempt_for_pin_debt(2 * LIST), [self.out.0]);
+        self.planner.with_inner(|inner| {
+            inner.procs.get_mut(&self.out.0).unwrap().evicted_for = Some(self.runs.0);
+        });
+    }
+
+    /// Whether it is back within `looks`, the other's steps landing.
+    async fn is_back(&mut self, looks: usize) -> bool {
+        for _ in 0..looks {
+            self.lane.take();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let state = |pid| self.planner.with_inner(|inner| inner.procs[&pid].state);
+            if state(self.out.0) == crate::planner::proc::Residency::Resident {
+                return true;
+            }
+            let next = self.planner.fire_in_flight(self.runs.0);
+            drop(self.ahead.replace(next));
+            self.planner.tick();
+        }
+        false
+    }
+}
+
+/// A chat put out for another comes back once there is room for both, though
+/// the other's answer goes on; put out for the same one again, it waits till
+/// that has ended, so the two swap once. Without room for both it waits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_chat_put_out_comes_back_beside_a_long_answer_once() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut pair = Pair::new(24, None);
+    pair.put_out();
+    assert!(pair.is_back(5).await, "with room for both and more");
+    // It runs, and is put out for the same one again.
+    drop(pair.planner.fire_in_flight(pair.out.0));
+    pair.put_out();
+    assert!(!pair.is_back(200).await, "a pair swaps once");
+    pair.ahead = None;
+    pair.planner.set_idle(pair.runs.0, true);
+    pair.planner.pages_freed();
+    assert!(pair.is_back(5).await, "the other's answer has ended");
+    // The other's next answer: once again beside it, and once only.
+    pair.planner.set_idle(pair.runs.0, false);
+    for once in [true, false] {
+        pair.ahead = Some(pair.planner.fire_in_flight(pair.runs.0));
+        drop(pair.planner.fire_in_flight(pair.out.0));
+        pair.put_out();
+        assert_eq!(pair.is_back(50).await, once, "a swap for each answer");
+    }
+    let (out, runs) = (pair.out.0, pair.runs.0);
+    let noted = || (pair.planner).with_inner(|inner| inner.procs[&out].back_beside.clone());
+    assert_eq!(noted(), [runs]);
+    pair.planner.unregister(runs);
+    assert!(noted().is_empty(), "the other gone, it is not kept");
+    (pair.planner).with_inner(|inner| inner.procs.get_mut(&out).unwrap().back_beside = vec![runs]);
+    pair.planner.set_idle(out, true);
+    assert!(noted().is_empty(), "nor past its own answer");
+
+    // Room for what it had, and not for the other's next step: a small card,
+    // or a record that takes the rest of a larger one.
+    for (room, record) in [(4, None), (24, Some(19))] {
+        let mut pair = Pair::new(room, record);
+        pair.put_out();
+        assert!(!pair.is_back(50).await, "no room for both");
+        let fits = (pair.planner).with_inner(|inner| inner.procs[&pair.out.0].fits_beside);
+        assert!(!fits, "{room} chunks, a record of {record:?}");
+    }
+}

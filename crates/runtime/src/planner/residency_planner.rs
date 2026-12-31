@@ -1458,8 +1458,10 @@ impl ResidencyPlanner {
     /// parked process queues its restore, ahead of its next fire.
     pub fn set_idle(self: &Arc<Self>, pid: ProcessId, idle: bool) {
         self.with_inner(|inner| {
-            // A new request: it arrives.
-            if !idle {
+            // Its request ended, or a new one: it arrives.
+            if idle {
+                inner.request_ended(pid);
+            } else {
                 inner.arrived(pid);
             }
             let Some(proc) = inner.procs.get_mut(&pid) else {
@@ -1811,6 +1813,7 @@ impl ResidencyPlanner {
             inner.handed.remove(&pid);
             let departed = inner.procs.remove(&pid);
             inner.arrived(pid);
+            inner.request_ended(pid);
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }
