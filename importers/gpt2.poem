@@ -4,8 +4,7 @@
 # `transformer.` names. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("../models/gpt2.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
 
 def read_conv1d(b, proj, stem):
     """A Conv1D projection, stored `[in, out]`, read turned to `[out, in]`."""
@@ -27,23 +26,20 @@ def read_hf(b, s, pfx):
         read_conv1d(b, w.mlp.c_fc, n("mlp.c_fc"))
         read_conv1d(b, w.mlp.c_proj, n("mlp.c_proj"))
 
-def checkpoints(b, s, m):
-    """Hugging Face's safetensors, bare or under `transformer.`, onto the
-    model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """Hugging Face's safetensors, bare or under `transformer.`, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     states = {"layer_norm_epsilon": c.eps}
     return [
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("wte.weight") and has("wpe.weight") and has("h.0.attn.c_attn.weight"),
             extra = lambda b, s: read_hf(b, s, ""),
         ),
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: (
                 has("transformer.wte.weight") and has("transformer.wpe.weight") and
@@ -52,3 +48,6 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, "transformer."),
         ),
     ]
+
+# The file that answers for it.
+serves = "turns.wasm"

@@ -6,8 +6,7 @@
 #   mini_thinker   fishaudio/realtime1-mini-thinker@ef956067
 #   mini_atd       fishaudio/realtime1-mini-atd@3fd38d6f
 
-load("../models/fish_realtime.poem", "config")
-load("./lib/codec.poem", "mapped", "read_expr", "told")
+load("./lib/codec.poem", "mapped", "read_expr")
 load("./qwen35.poem", "read_safetensors")
 
 TOWER = "audio_encoder."
@@ -49,16 +48,28 @@ def read_release(b, s, c):
     read_safetensors(b, s, "model.language_model.", "lm_head.weight", False)
     read_encoder(b, s, c)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has(TOWER + "conv_out.weight") and has("model.language_model.layers.0.linear_attn.norm.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    scores = dtype.u8g64 if target == dtype.u4g64 else target
+    return {
+        "embed": target,
+        "head": target,
+        "layers.*.mlp.router": scores,
+        "layers.*.mlp.shared_gate": scores,
+        "encoder.**": compute(target),
+    }
+
+# The file that answers for it.
+serves = "chatml.wasm"

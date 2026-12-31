@@ -15,6 +15,8 @@ use poem::star::{Deploy, Program, Source};
 use poem::{Dtype, Platform};
 use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
+#[cfg(feature = "cuda")]
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 use super::{contract_of, fnv};
@@ -33,7 +35,8 @@ impl Drop for Scratch {
     }
 }
 
-/// `entry`'s trace under `deploy`, its family's file `family` restated as
+/// `entry`'s trace under `deploy`, the file `family` its program is stated in
+/// (its family's, or one of `lib/`) restated as
 /// `restated` says (each `from` it states once, read as `to`).
 pub fn traced(family: &str, entry: &str, restated: &[(&str, &str)], deploy: Deploy) -> Trace {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
@@ -119,6 +122,17 @@ pub fn load_with(
     slots: u32,
     knobs: backend_cuda::Knobs,
 ) -> (Shell, Scratch) {
+    load_placed(trace, tag, slots, knobs, 0)
+}
+
+/// [`load_with`] with `off` hashed tables off the device, room or not.
+pub fn load_placed(
+    trace: &Trace,
+    tag: &str,
+    slots: u32,
+    knobs: backend_cuda::Knobs,
+    off: usize,
+) -> (Shell, Scratch) {
     let dir = std::env::temp_dir().join(format!("pie-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the scratch directory is made");
     let scratch = Scratch(dir);
@@ -138,9 +152,11 @@ pub fn load_with(
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect = backend_cuda::weights::prospect(trace, &contract, &artifact, target)
         .unwrap_or_else(|why| panic!("{why}"));
+    let mut residency = backend_cuda::experts::Plan::cut(&prospect.ranking);
+    residency.leave_tables(off);
     let shell = Shell::load(backend_cuda::Boot {
         patches: backend_cuda::tune::patches(trace, slots),
-        residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
+        residency,
         kv_budget: None,
         knobs,
         ..super::boot(
@@ -191,11 +207,7 @@ pub fn finite(out: &[Vec<f32>]) {
 pub fn drift(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len(), "one row of logits each");
     let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
-    got.iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max)
-        / scale
+    testing::worst(got, want) / scale
 }
 
 /// The decoded tokens a lane steps through: none a prompt holds.
@@ -382,6 +394,50 @@ pub fn speculates(shell: &mut Shell, trace: &Trace, tolerance: f32) {
         &out[0],
         &joined(&[&prompt, &drafts[..2], &next, &[617, 733]]),
     );
+}
+
+/// A lane on slot 0 whose rows stand unfolded in its buffer from a pass of
+/// one of `readings`, then goes on in another: each answer a fresh
+/// prefill's (on slot 3).
+#[cfg(feature = "cuda")]
+pub fn changes_reading(shell: &mut Shell, trace: &Trace, readings: [&str; 2], tolerance: f32) {
+    let pages: Vec<u32> = (0..CONTEXT / PAGE).collect();
+    for (n, [first, then]) in [[0, 0], [0, 1], [1, 0]].into_iter().enumerate() {
+        // (rows of its own each time: what an earlier lane left in the pages
+        // must not pass for them)
+        let n = n as u32 * 101;
+        let prompt: Vec<u32> = (0..37).map(|t| (t * 23 + 9 + n) % 1000).collect();
+        let (held, next, last) = ([7 + n, 36 + n, 65 + n], [411 + n, 523 + n], [617 + n]);
+        let p = prompt.len() as u32;
+        let rows = joined(&[&prompt, &held, &next, &last]);
+        let [first, then] = [first, then].map(|at: usize| readings[at]);
+        shell.open(0).expect("the slot opens");
+        // The prompt folds, three rows buffer, two replay them and fold
+        // them, a decode folds the two and itself.
+        for (reading, tokens, at) in [
+            (first, &prompt[..], None),
+            (first, &held[..], Some((p, p, p, 0))),
+            (then, &next[..], Some((p + 3, p, p, 3))),
+            (then, &last[..], Some((p + 5, p, p + 3, 3))),
+        ] {
+            let mut lane = match at {
+                None => seat(trace, 0, &pages, 0, tokens),
+                Some(at) => buffered(trace, 0, &pages, at, tokens),
+            };
+            let request = Request::new(tokens.len() as u32, false).switched("reading", reading);
+            lane.lane.word = trace.facts.word(&request);
+            let out = shell.fire_media(&[lane], &[], &[]).expect("a pass fires");
+            finite(&out);
+            let end = at.map_or(0, |(held, ..)| held as usize) + tokens.len();
+            let d = drift(&out[0], &fresh(shell, trace, 3, &rows[..end]));
+            eprintln!("{first} then {then}, {end} rows: drift {d}");
+            assert!(
+                d <= tolerance,
+                "a lane that went from `{first}` to `{then}` answers {d} away from a fresh \
+                 prefill of its {end} rows"
+            );
+        }
+    }
 }
 
 /// A lane forked from slot 0's two-page prefix onto slot 1, each branch

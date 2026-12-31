@@ -14,7 +14,8 @@ use eta_compiler::codegen::{steps, wgsl, wgsl_analysis, wgsl_rows};
 use eta_ir::op::tags;
 
 use crate::{
-    Extents, Keeps, Launch, Launches, OpParams, SELECT_RESERVE, ValueDesc, describe, lay_out,
+    Extents, Keeps, Launch, Launches, OpParams, SELECT_RESERVE, TooLarge, ValueDesc, describe,
+    lay_out,
 };
 
 pub const DESC_WORDS: usize = 9;
@@ -291,8 +292,37 @@ pub struct StageTables {
     pub tables: [Vec<u8>; 4],
 }
 
+/// Why a stage is not laid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unlaid {
+    /// Its scratch is larger than a lane addresses.
+    Past {
+        bytes: u64,
+        limit: u64,
+    },
+    Other(String),
+}
+
+impl From<String> for Unlaid {
+    fn from(why: String) -> Unlaid {
+        Unlaid::Other(why)
+    }
+}
+
+impl std::fmt::Display for Unlaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unlaid::Past { bytes, limit } => write!(
+                f,
+                "a guest pass's scratch of {bytes} bytes is past the {limit} a lane addresses"
+            ),
+            Unlaid::Other(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Resolves `plan` against `extents`.
-pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTables, String> {
+pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTables, Unlaid> {
     let descriptors = plan
         .value_types
         .iter()
@@ -304,8 +334,10 @@ pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTa
         .collect::<Result<Vec<_>, _>>()?;
     let stepping = Stepping::of(plan);
     let launches = stepping.launches(&descriptors);
-    let mut scratch = lay_out(plan, &descriptors, &launches)
-        .map_err(|why| format!("a guest pass's scratch does not fit: {why:?}"))?;
+    let mut scratch = lay_out(plan, &descriptors, &launches).map_err(|why| match why {
+        TooLarge::Bound { bytes, limit } => Unlaid::Past { bytes, limit },
+        why @ TooLarge::Overflow => format!("a guest pass's scratch does not fit: {why}").into(),
+    })?;
     alias_reshapes(plan, &mut scratch.values);
 
     let sizes = table_sizes(plan);
@@ -394,7 +426,7 @@ mod tests {
     use eta_ir::registry::{EngineCaps, Stage};
     use eta_ir::types::{Dtype, Shape};
 
-    use super::stage_tables;
+    use super::{Unlaid, stage_tables};
     use crate::Extents;
 
     /// A stage whose values lie past a u32 word of scratch is refused by the
@@ -435,8 +467,7 @@ mod tests {
             .find_map(Result::err)
             .expect("a stage past a word of scratch is refused");
         assert!(
-            refused.starts_with("a guest pass's scratch does not fit: Bound")
-                && refused.contains(&format!("limit: {}", crate::scratch::MAX_BYTES)),
+            matches!(refused, Unlaid::Past { limit, .. } if limit == crate::scratch::MAX_BYTES),
             "{refused}"
         );
     }

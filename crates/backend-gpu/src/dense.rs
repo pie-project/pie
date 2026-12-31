@@ -197,6 +197,7 @@ fn tier_code(tier: crate::kernels_slang::Tier) -> u32 {
         crate::kernels_slang::Tier::Subgroup => 1,
         crate::kernels_slang::Tier::Fp16 => 2,
         crate::kernels_slang::Tier::Coopmat => 3,
+        crate::kernels_slang::Tier::Bf16Matrix => 4,
     }
 }
 
@@ -302,6 +303,7 @@ pub fn settle_pick(samples: &[Vec<f64>]) -> Option<usize> {
 pub(crate) fn name(tactic: &Tactic) -> String {
     match (tactic.vector, tactic.tier, tactic.wide) {
         (0, crate::kernels_slang::Tier::Coopmat, _) => "coopmat".to_owned(),
+        (0, crate::kernels_slang::Tier::Bf16Matrix, _) => "bf16 coopmat".to_owned(),
         (0, _, false) => "tiled".to_owned(),
         (0, _, true) => "wide tiled".to_owned(),
         (rows, ..) => format!("gemv x{rows}"),
@@ -396,7 +398,7 @@ fn rows_a_workgroup(target: Target, tactic: &Tactic) -> u32 {
 /// under SPIR-V's cooperative-matrix tier, else the narrow and the wide.
 #[must_use]
 pub fn tiled_kernels(target: Target, base: Tactic) -> Vec<Tactic> {
-    if target == Target::Spirv && base.tier == crate::kernels_slang::Tier::Coopmat {
+    if target == Target::Spirv && base.tier.multiplies() {
         vec![Tactic { vector: 0, ..base }]
     } else {
         [false, true]
@@ -475,8 +477,7 @@ pub fn plane_ns(
     rows: u32,
 ) -> Option<f64> {
     let curves = rates.kernel_curves.as_deref()?;
-    let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-    let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
+    let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
     let (&(first, _), &(most, last)) = (found.curve.first()?, found.curve.last()?);
     let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
     if rows > most {
@@ -501,8 +502,7 @@ pub fn slower_by(
 ) -> Option<f64> {
     let curves = rates.kernel_curves.as_deref()?;
     let time = |tactic: Tactic, n: u32, k: u32| -> Option<f64> {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
+        let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
         let (&(first, _), &(most, _)) = (found.curve.first()?, found.curve.last()?);
         if rows > most {
             return None;
@@ -662,8 +662,7 @@ fn pick(
     // cheaper than where it was last timed). `None` where no point was
     // timed at the plane.
     let timed_at = |tactic: Tactic, n: u32, k: u32, rows: u32| -> Option<(f64, bool)> {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
+        let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
         let curve = &found.curve;
         let (&(first, _), &(most, last)) = (curve.first()?, curve.last()?);
         let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
@@ -706,11 +705,9 @@ fn pick(
     // `rows` (`KernelCurve::BEATEN`): shown slower there than a tile.
     let beaten_by = |tactic: Tactic, rows: u32| -> bool {
         planes.iter().any(|&(n, k, ..)| {
-            let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-            curves.iter().any(|c| {
-                c.id() == (kind, key, n, k)
-                    && matches!(c.stop, Some((at, why))
-                        if why == profile::curves::KernelCurve::BEATEN && rows >= at)
+            crate::rates::curve_at(target, tactic, n, k, curves).is_some_and(|c| {
+                matches!(c.stop, Some((at, why))
+                    if why == profile::curves::KernelCurve::BEATEN && rows >= at)
             })
         })
     };
@@ -718,10 +715,7 @@ fn pick(
     // repeats, `(max - min) / median`, between its points in log rows): 0
     // where none was measured.
     let spread_at = |tactic: Tactic, n: u32, k: u32, rows: u32| -> f64 {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        curves
-            .iter()
-            .find(|c| c.id() == (kind, key, n, k))
+        crate::rates::curve_at(target, tactic, n, k, curves)
             .and_then(|c| profile::curves::interpolate(&c.spread, f64::from(rows)))
             .unwrap_or(0.0)
     };

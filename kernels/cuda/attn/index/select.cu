@@ -1,9 +1,10 @@
 #include "attn/index/index.cuh"
+#include "window.cuh"
 #include "prim/smem.cuh"
 
 // The ranking of a scored index's rows with a row's keys spread over a
 // cluster of CTAs (a decode's few rows, each thousands to tens of thousands
-// of blocks): the picks `select_top_radix` makes, bit for bit, in its order
+// of blocks): the picks `select_top` makes, bit for bit, in its order
 // (every score above the k-th largest's order bits, then the first of its
 // ties by index; ascending). FlashInfer's and DeepSeek's multi-CTA radix
 // top-k, rewritten:
@@ -61,7 +62,7 @@ struct SplitParams {
     const u32* page_indptr;
     const u32* last_page_lens;
     const float* scores;  // [rows][score_stride]
-    const u32* win;
+    FireWindow win;
     int requests;
     int page_size;
     int score_stride;
@@ -69,6 +70,9 @@ struct SplitParams {
     int ratio;
     int rows;
     int ranks;            // CTAs a row, a cluster of them
+
+    // Its scores lie by the launch's rows, not the fire's.
+    __device__ __forceinline__ SplitParams cut(const Cut&) const { return *this; }
 };
 
 // A shared address's twin in CTA `rank` of the cluster, and what reads and
@@ -168,7 +172,7 @@ __device__ __forceinline__ void find_digit(const int (&c)[4], int top, int need,
     whole = found[2] != 0;
 }
 
-__device__ __forceinline__ void index_select_split_body(const SplitParams& p,
+__device__ __forceinline__ void index_select_split_body(Live live, const SplitParams& p,
                                                         i32* __restrict__ selection) {
     using namespace split;
     // All of it dynamic, so a launch past 48 KB opts in whatever the split.
@@ -193,15 +197,12 @@ __device__ __forceinline__ void index_select_split_body(const SplitParams& p,
     // writes is read before it has finished.
     pdl_wait();
     pdl_launch();
-    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
     // A row's CTAs leave together: none waits on a barrier another skips.
-    if (t >= live) return;
-    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
-    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
-                                                                               : p.requests;
+    if (live.past(t) || t >= p.rows) return;
+    const int R = static_cast<int>(live.lanes(p.requests));
     const RowInfo ri = row_info(p, t, R);
     const int nkeys = ri.nkeys;
-    i32* srow = selection + static_cast<long long>(base_row + t) * p.top_k;
+    i32* srow = selection + static_cast<long long>(t) * p.top_k;
     if (nkeys <= p.top_k) {
         for (int k = c * kThreads + tid; k < p.top_k; k += ranks * kThreads) srow[k] = (k < nkeys) ? k : -1;
         return;
@@ -291,7 +292,7 @@ __device__ __forceinline__ void index_select_split_body(const SplitParams& p,
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const u32 m = e[i] & mask;
-                const bool in = 4 * q + i < n;
+                const bool in = 4 * q + i < n && e[i] != 0u;
                 gt |= (in && m > prefix) ? 1u << i : 0u;
                 tie |= (in && m == prefix) ? 1u << i : 0u;
             }
@@ -447,12 +448,18 @@ __device__ __forceinline__ void index_select_split_body(const SplitParams& p,
             __syncthreads();
         }
     }
+    // Fewer than the budget are taken where NaN leaves fewer ordered: the
+    // last chunk, which knows every one's counts, names none past them.
+    if (c == ranks - 1) {
+        const int taken = gt_before + gt + min(need, tie_before + tie);
+        for (int k = taken + tid; k < p.top_k; k += kThreads) srow[k] = -1;
+    }
     if (cluster) ranks_wait();
 }
 
 __global__ void __launch_bounds__(split::kThreads, 1) index_select_split(const SplitParams p,
                                                                        i32* __restrict__ selection) {
-    index_select_split_body(p, selection);
+    windowed<&index_select_split_body>(p.win, p, by_rows(selection, p.top_k));
 }
 
 __global__ void __launch_bounds__(split::kThreads, 1) pie_index_select_split(
@@ -460,7 +467,7 @@ __global__ void __launch_bounds__(split::kThreads, 1) pie_index_select_split(
     const u32* __restrict__ page_indptr,
     const u32* __restrict__ last_page_lens,
     const float* __restrict__ scores,
-    const u32* __restrict__ win,
+    FireWindow win,
     int requests,
     int page_size,
     int score_stride,
@@ -482,16 +489,31 @@ __global__ void __launch_bounds__(split::kThreads, 1) pie_index_select_split(
     p.ratio = ratio;
     p.rows = rows;
     p.ranks = ranks;
-    index_select_split_body(p, selection);
+    windowed<&index_select_split_body>(p.win, p, by_rows(selection, p.top_k));
 }
 
-template <bool kRadix>
+__device__ __forceinline__ void index_select_rows_body(Live live, const SplitParams& p,
+                                                       i32* __restrict__ selection) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (live.past(t) || t >= p.rows) return;
+    const int R = static_cast<int>(live.lanes(p.requests));
+    const RowInfo ri = row_info(p, t, R);
+    const int tid = static_cast<int>(threadIdx.x);
+    i32* srow = selection + static_cast<long long>(t) * p.top_k;
+    if (ri.nkeys <= p.top_k) {
+        for (int n = tid; n < p.top_k; n += kBlock) srow[n] = (n < ri.nkeys) ? n : -1;
+        return;
+    }
+    const float* frow = p.scores + static_cast<long long>(t) * p.score_stride;
+    select_top(frow, ri.nkeys, p.top_k, srow, tid);
+}
+
 __global__ void __launch_bounds__(kBlock) pie_index_select_rows(
     const u32* __restrict__ qo_indptr,
     const u32* __restrict__ page_indptr,
     const u32* __restrict__ last_page_lens,
     const float* __restrict__ scores,
-    const u32* __restrict__ win,
+    FireWindow win,
     int requests,
     int page_size,
     int score_stride,
@@ -512,25 +534,7 @@ __global__ void __launch_bounds__(kBlock) pie_index_select_rows(
     p.ratio = ratio;
     p.rows = rows;
     p.ranks = 1;
-    const int t = static_cast<int>(blockIdx.x);
-    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
-    if (t >= live) return;
-    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
-    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
-                                                                               : p.requests;
-    const RowInfo ri = row_info(p, t, R);
-    const int tid = static_cast<int>(threadIdx.x);
-    i32* srow = selection + static_cast<long long>(base_row + t) * p.top_k;
-    if (ri.nkeys <= p.top_k) {
-        for (int n = tid; n < p.top_k; n += kBlock) srow[n] = (n < ri.nkeys) ? n : -1;
-        return;
-    }
-    const float* frow = p.scores + static_cast<long long>(t) * p.score_stride;
-    if constexpr (kRadix) {
-        select_top_radix(frow, ri.nkeys, p.top_k, srow, tid);
-    } else {
-        select_top(frow, ri.nkeys, p.top_k, srow, tid);
-    }
+    windowed<&index_select_rows_body>(p.win, p, by_rows(selection, p.top_k));
 }
 
 }  // namespace pie::attn::index

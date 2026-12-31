@@ -6,7 +6,14 @@ use engine::error::Error;
 use engine::wire::{
     Backend, FrameAck, FramePacket, ShardEvent, WireError, WireRequest, WireResponse,
 };
-use engine::{StepDone, StepOutcome};
+use engine::{LostBy, StepDone, StepOutcome};
+
+/// `call` of the shard's engine, a panic in it an error: the worker lives to
+/// answer, where the other side of the wire waits with no deadline.
+fn answered<T>(what: &str, call: impl FnOnce() -> T) -> engine::error::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .map_err(|_| Error::Invalid(format!("the shard's engine panicked in {what}")))
+}
 
 /// Executes a synchronous `WireRequest` decoded from `buf` against `backend`.
 /// Returns `(response, opened_ok)` so remote servers can arm fatal-disconnect
@@ -14,15 +21,27 @@ use engine::{StepDone, StepOutcome};
 pub(crate) fn dispatch_sync(backend: &mut dyn Backend, buf: &[u8]) -> (WireResponse, bool) {
     match rmp_serde::from_slice::<WireRequest>(buf) {
         Ok(WireRequest::Open(plan)) => {
-            let res = backend.open(*plan).map(Box::new).map_err(WireError::from);
+            let res = answered("its load", || backend.open(*plan))
+                .flatten()
+                .map(Box::new)
+                .map_err(WireError::from);
             let ok = res.is_ok();
             (WireResponse::Opened(res), ok)
         }
         Ok(WireRequest::Apply(mutations)) => (
-            WireResponse::Applied(backend.apply(mutations).map_err(WireError::from)),
+            WireResponse::Applied(
+                answered("an apply", || backend.apply(mutations))
+                    .flatten()
+                    .map_err(WireError::from),
+            ),
             false,
         ),
-        Ok(WireRequest::DrainEvents) => (WireResponse::Events(backend.drain_events()), false),
+        Ok(WireRequest::DrainEvents) => (
+            WireResponse::Events(
+                answered("a drain", || backend.drain_events()).unwrap_or_default(),
+            ),
+            false,
+        ),
         Err(err) => (
             WireResponse::Applied(Err(WireError::Invalid(format!(
                 "shard wire decode failed: {err}"
@@ -38,7 +57,9 @@ pub(crate) fn dispatch_sync_fire(
     buf: &[u8],
 ) -> std::result::Result<FrameAck, WireError> {
     match rmp_serde::from_slice::<FramePacket>(buf) {
-        Ok(packet) => backend.fire(packet).map_err(WireError::from),
+        Ok(packet) => answered("a fire", || backend.fire(packet))
+            .flatten()
+            .map_err(WireError::from),
         Err(err) => Err(WireError::Invalid(format!(
             "shard fire decode failed: {err}"
         ))),
@@ -68,7 +89,10 @@ where
     F: FnMut(ShardEvent),
 {
     let failed = match rmp_serde::from_slice::<Vec<engine::wire::ShardMutation>>(buf) {
-        Ok(mutations) => backend.apply(mutations).err().map(|err| err.to_string()),
+        Ok(mutations) => answered("a posted apply", || backend.apply(mutations))
+            .flatten()
+            .err()
+            .map(|err| err.to_string()),
         Err(err) => Some(format!("posted apply decode failed: {err}")),
     };
     if let Some(reason) = failed {
@@ -99,10 +123,16 @@ where
         .iter()
         .map(|s| u32::try_from(s.step.lanes.len()).unwrap_or(u32::MAX))
         .collect();
-    let fired = match backend.fire(packet) {
-        Ok(ack) => ack,
-        Err(err) => {
+    let fired = match answered("a posted fire", || backend.fire(packet)) {
+        Ok(Ok(ack)) => ack,
+        Ok(Err(err)) => {
             settle_failed(frame_id, &step_lanes, &err, &mut emit);
+            return;
+        }
+        // What the engine holds after it is not to be fired on again.
+        Err(panicked) => {
+            settle_failed(frame_id, &step_lanes, &panicked, &mut emit);
+            emit(ShardEvent::Fault(panicked.to_string()));
             return;
         }
     };
@@ -115,6 +145,7 @@ where
         for (step_idx, &lanes) in step_lanes.iter().enumerate().skip(at) {
             let mut outcome = StepOutcome::lost(
                 lanes,
+                LostBy::Request,
                 format!(
                     "step {step_idx} of frame {} never ran: a lane before it was refused",
                     frame_id.0
@@ -157,8 +188,9 @@ where
                     beam_common: Vec::new(),
                     next_tokens: Vec::new(),
                     outbound_cells: Vec::new(),
+                    lost: None,
                 },
-                _ => StepOutcome::lost(lanes, reason.clone()),
+                _ => StepOutcome::lost(lanes, LostBy::of(err), reason.clone()),
             };
             emit(ShardEvent::StepSettled {
                 done: StepDone {
@@ -206,6 +238,44 @@ mod tests {
         }
     }
 
+    /// Panics in every fire.
+    struct Panicking;
+    impl Backend for Panicking {
+        fn kind(&self) -> &str {
+            "cpu"
+        }
+        fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+            Err(Error::unsupported("cpu", "panicking_open"))
+        }
+        fn apply(&mut self, _mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+            Ok(ApplyAck::default())
+        }
+        fn fire(&mut self, _p: FramePacket) -> Result<FrameAck> {
+            panic!("a fire that panics")
+        }
+    }
+
+    /// A posted fire's panic settles its steps and faults the shard: no one
+    /// waits on a posted fire's answer, only on its steps.
+    #[test]
+    fn a_posted_fire_that_panics_settles_its_steps() {
+        let packet = FramePacket {
+            frame_id: FrameId(7),
+            wave_slot: Default::default(),
+            steps: vec![step(2), step(1)],
+            barrier: false,
+            cleared: engine::fire::TOP_RUNG,
+        };
+        let buf = rmp_serde::to_vec(&packet).unwrap();
+        let (mut settled, mut faults) = (0, 0);
+        dispatch_async_fire(&mut Panicking, &buf, |ev| match ev {
+            ShardEvent::StepSettled { .. } => settled += 1,
+            ShardEvent::Fault(_) => faults += 1,
+            _ => {}
+        });
+        assert_eq!((settled, faults), (2, 1));
+    }
+
     fn step(lanes: usize) -> StepPacket {
         let step = engine::Step {
             lanes: vec![Default::default(); lanes],
@@ -225,6 +295,7 @@ mod tests {
             wave_slot: Default::default(),
             steps: vec![step(2), step(3), step(2)],
             barrier: false,
+            cleared: engine::fire::TOP_RUNG,
         };
         let buf = rmp_serde::to_vec(&packet).unwrap();
         let mut settled = Vec::new();

@@ -9,8 +9,7 @@
 # Each weight is read under its canonical name, the path of its field in
 # the model's state.
 
-load("../models/stable_audio.poem", "config")
-load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "read_expr", "read_from", "read_tensor", "read_wb", "shared_table")
 
 F32 = raw(dtype.f32)
 
@@ -39,47 +38,45 @@ def read_kernel(b, w, stem, laid = None):
     where in that shape the leading axis went (as the shape of one factor
     per leading index)."""
     v, g = kernel_legs(stem)
-    if not b.reads_weights:
-        notes_leaf(b, w, [n for n in [v, g] if n != None])
-        return
-    held = shape(v)
-    if laid == None:
-        laid = lambda e, enc: (e, held, [held[0]] + [1 for _ in held[1:]])
-    if g == None:
-        e, _, _ = laid(src(v), stored(v))
-        b.read_expr(w, e.transmute(w.shape, stored(v)))
-        return
-    ones = [held[0]] + [1 for _ in held[1:]]
-    f32_of = lambda e, enc: e if enc == F32 else e.cast(F32)
-    k = w.name + ".normed"
-    # The factor `g / ‖v‖` of each leading index, laid where it goes.
-    b.push(tensor(k + ".v", f32_of(src(v), stored(v)), F32, shape = held, internal = True))
-    mag = f32_of(src(g), stored(g))
-    b.push(tensor(k + ".g", mag if shape(g) == ones else mag.transmute(ones, F32), F32, shape = ones, internal = True))
-    b.push(tensor(k + ".sq", out(k + ".v").unary("square"), F32, shape = held, internal = True))
-    b.push(tensor(k + ".ss", out(k + ".sq").sum([i for i in range(1, len(held))]), F32, shape = ones, internal = True))
-    b.push(tensor(k + ".rnorm", out(k + ".ss").unary("rsqrt"), F32, shape = ones, internal = True))
-    e, at, factor = laid(src(v), stored(v))
-    b.push(tensor(k + ".laid", f32_of(e, stored(v)), F32, shape = at, internal = True))
+    def lay():
+        held = shape(v)
+        shaped = laid if laid != None else lambda e, enc: (e, held, [held[0]] + [1 for _ in held[1:]])
+        if g == None:
+            e, _, _ = shaped(src(v), stored(v))
+            b.read_expr(w, e.transmute(w.shape, stored(v)))
+            return
+        ones = [held[0]] + [1 for _ in held[1:]]
+        f32_of = lambda e, enc: e if enc == F32 else e.cast(F32)
+        k = w.name + ".normed"
+        # The factor `g / ‖v‖` of each leading index, laid where it goes.
+        b.push(tensor(k + ".v", f32_of(src(v), stored(v)), F32, shape = held, internal = True))
+        mag = f32_of(src(g), stored(g))
+        b.push(tensor(k + ".g", mag if shape(g) == ones else mag.transmute(ones, F32), F32, shape = ones, internal = True))
+        b.push(tensor(k + ".sq", out(k + ".v").unary("square"), F32, shape = held, internal = True))
+        b.push(tensor(k + ".ss", out(k + ".sq").sum([i for i in range(1, len(held))]), F32, shape = ones, internal = True))
+        b.push(tensor(k + ".rnorm", out(k + ".ss").unary("rsqrt"), F32, shape = ones, internal = True))
+        e, at, factor = shaped(src(v), stored(v))
+        b.push(tensor(k + ".laid", f32_of(e, stored(v)), F32, shape = at, internal = True))
 
-    def laid_out(name):
-        if factor == ones:
-            return out(name)
-        b.push(tensor(name + ".laid", out(name).transmute(factor, F32), F32, shape = factor, internal = True))
-        return out(name + ".laid")
+        def laid_out(name):
+            if factor == ones:
+                return out(name)
+            b.push(tensor(name + ".laid", out(name).transmute(factor, F32), F32, shape = factor, internal = True))
+            return out(name + ".laid")
 
-    want = encoding(w.dtype)
-    b.push(tensor(k + ".unit", out(k + ".laid").scale_by(laid_out(k + ".rnorm")), F32, shape = at, internal = True))
-    b.push(tensor(k, out(k + ".unit").scale_by(laid_out(k + ".g")), F32, shape = at, internal = True))
-    if want != F32:
-        b.push(tensor(k + ".cast", out(k).cast(want), want, shape = at, internal = True))
-        k = k + ".cast"
-    b.push(tensor(w.name, out(k) if at == w.shape else out(k).transmute(w.shape, want), want, shape = w.shape))
+        want = encoding(w.dtype)
+        b.push(tensor(k + ".unit", out(k + ".laid").scale_by(laid_out(k + ".rnorm")), F32, shape = at, internal = True))
+        b.push(tensor(k, out(k + ".unit").scale_by(laid_out(k + ".g")), F32, shape = at, internal = True))
+        if want != F32:
+            b.push(tensor(k + ".cast", out(k).cast(want), want, shape = at, internal = True))
+            k = k + ".cast"
+        b.push(tensor(w.name, out(k) if at == w.shape else out(k).transmute(w.shape, want), want, shape = w.shape))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+    read_from(b, [(w, [n for n in [v, g] if n != None])], lay)
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "tokenizer.json"])
 
     def read_ln(reads, ln, stem, w, bias):
@@ -120,7 +117,7 @@ def checkpoints(b, s, m):
         read_expr(reads, up.bias, bias, lambda: src(bias).gather(0, [o // r for o in range(r * c_out)]))
 
     def read_t5(reads, te, p):
-        read_tensor(reads, te.embed, p + "shared.weight")
+        read_tensor(reads, te.embed, shared_table(p))
         read_tensor(reads, te.rel_bias, p + "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
         for l, w in enumerate(te.layers):
             attn = "{}encoder.block.{}.layer.0.".format(p, l)
@@ -143,9 +140,6 @@ def checkpoints(b, s, m):
         read_expr(reads, w, name, lambda: src(name).transmute(want, stored(name)))
 
     def joined(reads, w, names):
-        if not reads.reads_weights:
-            notes_leaf(reads, w, names)
-            return
         reads.read_concat(w, names)
 
     # stable-audio-tools' single file.
@@ -214,7 +208,7 @@ def checkpoints(b, s, m):
                 read_conv(reads, u.conv2, up + "3")
         read_snake(reads, dec.snake, dp + "{}".format(len(dec.blocks) + 1))
         read_conv(reads, dec.last, dp + "{}".format(len(dec.blocks) + 2), biased = False)
-        read_t5(reads, m.te, "te." if has("te.shared.weight") else "")
+        read_t5(reads, m.te, "te." if has(shared_table("te.")) else "")
 
     # The diffusers pipeline.
     def read_diffusers(reads, m):
@@ -285,14 +279,19 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda chk: has("dit.transformer_blocks.0.attn1.to_q.weight") and has("projection_model.start_number_conditioner.time_positional_embedding.0.weights"),
             extra = lambda b, s: read_diffusers(b, s),
         ),
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and has_prefix("pretransform.model.decoder."),
             extra = lambda b, s: read_tools(b, s),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"te.embed": target}
+
+# The file that answers for it.
+serves = "latent.wasm"

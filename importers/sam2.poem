@@ -2,8 +2,7 @@
 # `models/sam2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/sam2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 def read_conv(b, cv, stem):
     w = stem + ".weight"
@@ -32,10 +31,11 @@ def read_tw_attn(b, a, stem):
 def read_pos_embed(b, table, stem, dim, side, window):
     """Hiera's position embedding at a `side x side` stage-0 grid: its
     background (`pos_embed`) resized bicubically to it, plus its window's
-    (`pos_embed_window`, `window x window`) tiled over it, a row a cell
-    (`[side * side, C]`). The tiling is a per-block bias: the grid read as
-    `[C, side / window, window, side / window, window]`, the window's `[C, 1,
-    window, 1, window]` addends each block one cell of every window."""
+    (`pos_embed_window`, `window x window`) tiled over it, a row a 4 x 4
+    block of cells, each channel's together (`[(side / 4) ** 2, 16 C]`). The
+    tiling is a per-block bias: the grid read as `[C, side / window, window,
+    side / window, window]`, the window's `[C, 1, window, 1, window]` addends
+    each block one cell of every window."""
     win = stem + "pos_embed_window"
     n = side // window
     f32 = raw(dtype.f32)
@@ -43,8 +43,9 @@ def read_pos_embed(b, table, stem, dim, side, window):
     b.push(tensor(resized, src(stem + "pos_embed").resize_bicubic([side, side]), f32, internal = True))
     b.push(tensor(tiled, src(win).transmute([dim, 1, window, 1, window], stored(win)), stored(win), internal = True))
     b.push(tensor(summed, out(resized).transmute([dim, n, window, n, window], f32).bias_by(out(tiled)), f32, internal = True))
-    b.push(tensor(rows, out(summed).transmute([dim, side * side], f32).permute([dim, side * side], [1, 0], f32), f32, internal = True))
-    flat = out(rows)
+    cells = [dim, side // 4, 4, side // 4, 4]
+    b.push(tensor(rows, out(summed).permute(cells, [1, 3, 0, 2, 4], f32), f32, internal = True))
+    flat = out(rows).transmute(table.shape, f32)
     want = encoding(table.dtype)
     b.push(tensor(table.name, flat if table.dtype == dtype.f32 else flat.cast(want), want, shape = table.shape))
 
@@ -126,6 +127,10 @@ def read_hf(b, s, c):
         read_wb(b, l.linear1, lp + "linear1")
         read_wb(b, l.linear2, lp + "linear2")
     read_wb(b, ma.norm, "memory_attention.layer_norm")
+    b.read_expr(ma.ages, flattened("memory_temporal_positional_encoding", [c.mem_frames, c.mem_kv_dim]))
+    read_wb(b, ma.pointer_age, "temporal_positional_encoding_projection_layer")
+    b.read_expr(ma.absent_cell, flattened("occlusion_spatial_embedding_parameter", [c.mem_kv_dim]))
+    b.read_expr(ma.absent_pointer, flattened("no_object_pointer", [c.mem_dim // c.mem_kv_dim, c.mem_kv_dim]))
 
     me = s.mem_enc
     for i in range(4):
@@ -142,14 +147,13 @@ def read_hf(b, s, c):
         b.read(fb.scale, fp + "scale")
     read_conv(b, me.out_proj, "memory_encoder.projection")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.leaves_out("what a rough mask is read as a prompt with", ["prompt_encoder.mask_embed."])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("vision_encoder.backbone.patch_embed.projection.weight")
                 and has("mask_decoder.transformer.final_attn_token_to_image.q_proj.weight")
@@ -158,3 +162,23 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is; a stage's
+    # first block reads the stage before it.
+    dims = c.dims
+    rules = {
+        "mask_dec.final_t2i.**": target,
+        "mask_dec.hyper_mlps.**": compute(target),
+        # The scores of one object's masks lie nearer than codes tell apart.
+        "mask_dec.iou_head.**": compute(target),
+        "mem_enc.fuser.**": compute(target),
+    }
+    for i, dim in enumerate(dims):
+        if dim % 64 != 0:
+            rules["vision.stages.{}.**".format(i)] = compute(target)
+        if i > 0 and dims[i - 1] % 64 != 0:
+            for name in ["proj", "qkv"]:
+                rules["vision.stages.{}.0.{}.w".format(i, name)] = compute(target)
+    return rules

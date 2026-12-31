@@ -58,6 +58,86 @@ fn flux() {
     reads_spelled("flux.poem", &["size=dev"], flux_spelled);
 }
 
+/// An import to 4 bits lays the layers of a text encoder over 2 GiB at 8 bits,
+/// and codes none of its embedding, its norms and what stands once; one to
+/// bf16 codes nothing.
+#[test]
+fn a_text_encoder_s_layers_lie_at_8_bits() {
+    use poem::Dtype::{Bf16, U4g64, U8g64};
+    for (arch, size, encoder, layers) in [
+        ("wan2.poem", "size=t2v_1p3b", "te", 24),
+        ("wan2.poem", "size=t2v_a14b", "te", 24),
+        ("flux2.poem", "size=klein_4b", "te", 27),
+        ("flux2.poem", "size=klein_9b", "te", 27),
+        ("hunyuan_video.poem", "size=13b", "te", 30),
+        ("sd35.poem", "size=large", "te3", 24),
+        ("sd35.poem", "size=medium", "te3", 24),
+        ("qwen_image.poem", "size=2p1", "te", 36),
+        ("krea2.poem", "size=12b", "te", 35),
+        ("flux.poem", "size=dev", "te", 24),
+        ("flux.poem", "size=schnell", "te", 24),
+    ] {
+        let program = crate::common::program(arch, &[size]);
+        let laid = |target| {
+            let laid = program.laid(target, &Knobs::default());
+            let mut laid = laid.unwrap_or_else(|why| panic!("{arch} {size}: {why:#}"));
+            laid.retain(|path, _| path.starts_with(&format!("{encoder}.")));
+            laid
+        };
+        let coded = laid(U4g64);
+        // Its attention's four and its gated FFN's three.
+        assert_eq!(coded.len(), 7 * layers, "{arch} {size}: {:?}", coded.keys());
+        for (path, at) in &coded {
+            assert_eq!(at.dtype, U8g64, "{arch}: {path}");
+            assert!(
+                path.starts_with(&format!("{encoder}.layers.")),
+                "{arch}: {path}"
+            );
+            assert!(
+                !path.contains("norm") && !path.contains("rel_bias"),
+                "{arch}: {path}"
+            );
+        }
+        assert!(laid(Bf16).is_empty(), "{arch} {size}");
+    }
+}
+
+/// Wan 2.1's 1.3B codes nothing of its denoiser, whatever codes it is asked
+/// for, and the import is told its weight; the larger sizes take the target.
+#[test]
+fn wan_2_1_s_1p3b_denoiser_lies_in_bf16() {
+    use poem::Dtype::{Bf16, U4g64, U8g64};
+    let denoiser = |size: &str, target| {
+        let program = crate::common::program("wan2.poem", &[size]);
+        let laid = program.laid(target, &Knobs::default());
+        let laid = laid.unwrap_or_else(|why| panic!("{size}: {why:#}"));
+        let mut coded = laid.clone();
+        coded.retain(|path, at| {
+            path.starts_with("dit") && poem::compute_dtype(at.dtype) != Some(at.dtype)
+        });
+        let knobs = Knobs {
+            precisions: laid,
+            ..Knobs::default()
+        };
+        (coded, program.plain_denoiser(target, &knobs).unwrap())
+    };
+    for target in [U4g64, U8g64] {
+        let (coded, kept) = denoiser("size=t2v_1p3b", target);
+        assert!(coded.is_empty(), "{:?}", coded.keys());
+        let (at, bytes) = kept.expect("its denoiser is kept in floats");
+        assert_eq!(at, Bf16);
+        // Its 1.42 billion weights, at two bytes and few at four.
+        assert!((2_830_000_000..2_870_000_000).contains(&bytes), "{bytes}");
+        for size in ["size=t2v_a14b", "size=ti2v_5b"] {
+            let (coded, kept) = denoiser(size, target);
+            assert!(!coded.is_empty(), "{size}");
+            assert!(coded.values().all(|at| at.dtype == target), "{size}");
+            assert_eq!(kept, None, "{size}");
+        }
+    }
+    assert_eq!(denoiser("size=t2v_1p3b", Bf16).1, None);
+}
+
 /// A release's tensors spelled from a deployment's weights: `names` gives,
 /// for each weight (its path and shape), the tensors the release stores it
 /// in (none for a weight no checkpoint holds: a constant), each at its

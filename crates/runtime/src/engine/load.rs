@@ -42,6 +42,9 @@ pub struct Overrides {
     /// Slots each expert rank holds past its share of a layer's experts,
     /// for replicas of the busiest.
     pub expert_replicas: Option<u32>,
+    /// Whether rows may be taken back from every state (`[runtime]
+    /// retraction`): `poem_ir::Facts::retracts`.
+    pub retraction: bool,
 }
 
 /// The trunk layer count the deployment `deployment_name` states, which a
@@ -100,7 +103,7 @@ pub fn deploy_of(name: &str) -> Option<poem::star::Deploy> {
 
 /// The checkpoint at `checkpoint`, of a release directory the files `files`
 /// a program's import names alone, where it names them.
-pub fn open_source(checkpoint: &Path, files: Option<&[String]>) -> Result<ztensor::Source> {
+pub fn open_source(checkpoint: &Path, files: Option<&[Vec<String>]>) -> Result<ztensor::Source> {
     checkpoint::file::snapshot::open_read(checkpoint, files)
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
@@ -160,6 +163,8 @@ pub fn contract_for(
                 trace.name
             )
         })?;
+        poem::import::expert_tables_name_experts(checkpoint, &contract, trace)
+            .map_err(|why| format!("{checkpoint:?} is not served: {why}"))?;
         if stage {
             let read: Vec<String> = trace.params.iter().map(|p| p.name.clone()).collect();
             poem::import::prune(&mut contract, &read);
@@ -226,7 +231,7 @@ fn request_inner(
     checkpoint: &Path,
     platform: Platform,
     budgets: Budgets,
-    residency: Residency,
+    mut residency: Residency,
     ordinal: i32,
     frames_in_flight: u8,
     lower: bool,
@@ -257,12 +262,21 @@ fn request_inner(
                  it: its clips are served silent"
             );
         }
-        let trace = if lower {
+        let mut trace = if lower {
             served.try_trace(platform)
         } else {
             served.recorded(platform)
         }
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
+        if let Some(why) = served.lacks_f16(platform, &trace) {
+            return Err(anyhow!(
+                "`{}` does not serve on {platform:?}: {why}",
+                served.name
+            ));
+        }
+        crate::inferlet::passes::stated_at_load(&mut trace, &served.meta())?;
+        trace.facts.retracts = overrides.retraction;
+        residency.adapters = adapters_of(&served, platform)?;
         (trace, served.meta())
     } else {
         return Err(refuse_an_artifact_no_program_serves(checkpoint));
@@ -283,6 +297,47 @@ fn request_inner(
             ..::engine::StepRules::runtime()
         },
         contract: None,
+    })
+}
+
+/// The adapters served beside `served`: each one's planes at the banks of its
+/// program, whole, in their dtype; a bank an adapter leaves alone, none.
+fn adapters_of(served: &Deployment, platform: Platform) -> Result<::engine::Adapters> {
+    let adapters = crate::adapters::served();
+    let places = &served.program().knobs.adapters;
+    if places.is_empty() {
+        return Ok(::engine::Adapters::default());
+    }
+    let recorded = served.recorded(platform).map_err(|why| anyhow!("{why}"))?;
+    let plane = |fitted: &crate::adapters::Fitted, bank: &poem_ir::BankDecl| {
+        let shape: Vec<usize> = bank.shape.iter().map(|&n| n as usize).collect();
+        let values = fitted.plane(&bank.name, &shape)?;
+        let bytes = match bank.dtype {
+            poem_ir::Dtype::F32 => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            poem_ir::Dtype::F16 => (values.iter())
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect(),
+            _ => (values.iter())
+                .flat_map(|x| half::bf16::from_f32(*x).to_le_bytes())
+                .collect(),
+        };
+        Some(::engine::AdapterPlane {
+            bank: bank.name.clone(),
+            bytes,
+        })
+    };
+    let banks = || recorded.banks.iter();
+    let served = (adapters.iter().enumerate())
+        .map(|(id, adapter)| ::engine::AdapterRegistration {
+            id: id as u32,
+            planes: banks()
+                .filter_map(|bank| plane(&adapter.fitted, bank))
+                .collect(),
+        })
+        .collect();
+    Ok(::engine::Adapters {
+        served,
+        brought: crate::adapters::brought(),
     })
 }
 
@@ -350,15 +405,19 @@ mod tests {
     /// lane of another reading is longer than the table's. Each one's driver
     /// states its lanes' positions from the host, or none, so admission holds
     /// a lane to the table it reads (`admit_pass_positions`).
-    const HOST_POSITIONS: [&str; 8] = [
+    const HOST_POSITIONS: [&str; 11] = [
+        "bart",          // its decoder's tokens counted past a memory of up to 1024
         "flito",         // its cube's cells and its latents; its picture reads none
+        "florence2",     // its decoder's tokens counted past its picture and prompt
         "flux",          // CLIP's 77 beside T5, which reads no table
         "hunyuan_video", // CLIP's 77 beside its LLaMA
         "kokoro",        // PLBERT's 512; its text convolutions read none
         "ltx2",          // its connectors' 1024 registers beside its Gemma
-        "sam2",          // its picture's cells; its prompt's tokens read none
-        "sd35",          // two CLIPs' 77 beside T5
-        "whisper",       // its decoder's 448 beside a memory of 1500
+        // its encoder's 1500, a fire for each 30 seconds of a clip, padded to them
+        "moss_transcribe_diarize",
+        "sam2",    // its picture's cells; its prompt's tokens read none
+        "sd35",    // two CLIPs' 77 beside T5
+        "whisper", // its decoder's 448 beside a memory of 1500
     ];
 
     /// Every program with a learned position table serves no context past it,

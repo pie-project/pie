@@ -5,7 +5,7 @@
 // other functions answer for the model's only tokenizer, and trap for a model
 // of none or of several.
 
-import * as _tokenizer from 'pie:inferlet/tokenizer@0.3.0';
+import * as _tokenizer from 'pie:inferlet/tokenizer@0.7.0';
 
 /** A piece of a prompt, marked by who wrote it: `control` or `data`. */
 export type Piece = _tokenizer.Piece;

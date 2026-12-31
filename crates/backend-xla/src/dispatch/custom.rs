@@ -431,14 +431,12 @@ impl DispatchFused for Run<'_> {
                     } else {
                         let (x_t, y_t, out_t) =
                             (self.tensor(x), self.tensor(y), self.tensor(y_out));
-                        let (y_t, out_t) = if x_t.rows < y_t.rows {
-                            (
-                                self.handles().cut(y_t, 0, x_t.rows),
-                                self.handles().cut(out_t, 0, x_t.rows),
-                            )
-                        } else {
-                            (y_t, out_t)
-                        };
+                        // Two voxel values over the same clips may be laid at
+                        // different ceilings (a stride halves no more than its
+                        // clip's rows): past the shorter, neither holds a row.
+                        let rows = x_t.rows.min(y_t.rows);
+                        let [x_t, y_t, out_t] =
+                            [x_t, y_t, out_t].map(|t| self.handles().cut(t, 0, rows));
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(x_t)?;
                             let y_v = l.read(y_t)?;
@@ -1011,20 +1009,19 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The refusal of a convolution's frame cache, whose place no kernel here
-    /// is told yet: a clip is staged the slot of its record's first piece,
-    /// whichever piece its cache lies in, and a slot of several pool rows is
-    /// read as one.
+    /// The fire's clip slot table, or a refusal naming `op`.
     fn clip_slot_table(
         &self,
         op: &'static str,
+        state: poem_ir::ValueId,
     ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
-        Err(crate::lower::stablehlo::Error::Backend {
-            op,
-            detail: "a convolution's frame cache (a streamed decode): XLA does not seat a clip's \
-                     own cache yet"
-                .to_string(),
-        })
+        self.clip_slots(state)
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+                op,
+                detail:
+                    "a frame cache needs the fire's clip slot table, which no lane of it staged"
+                        .to_string(),
+            })
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
@@ -1036,7 +1033,13 @@ impl Run<'_> {
             Conv::Grid { grid, rule: how, y } => crate::lower::lower(self.ctx(), |l| {
                 let grid_v = l.read(self.tensor(*grid))?;
                 let o_y = self.tensor(*y);
-                let v = conv::rule::derive_grid(l.f(), grid_v, rule(*how), o_y.landing())?;
+                let v = conv::rule::derive_grid(
+                    l.f(),
+                    grid_v,
+                    rule(*how),
+                    o_y.landing(),
+                    self.grid_base(*y, *y)?,
+                )?;
                 l.land(o_y, v)
             }),
             Conv::Conv3d {
@@ -1066,7 +1069,7 @@ impl Run<'_> {
                     dilation: *dilation,
                     depthwise: *depthwise,
                 };
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let x = self.tensor(*x);
                 let grid = self.tensor(*grid);
                 let bias = bias.map(|b| self.tensor(b));
@@ -1102,7 +1105,7 @@ impl Run<'_> {
                 let frames = conv.pad[0];
                 let slab_pool = self.recurrent(*state);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.conv3d")?;
+                let slot_ids = self.clip_slot_table("conv.conv3d", *state)?;
                 let frame_cache = self.temp(x.rows.saturating_mul(frames), x.width, x.dtype);
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(grid)?;
@@ -1112,6 +1115,7 @@ impl Run<'_> {
                     let v = conv::cache::cache_gather(
                         l.f(),
                         slab_v,
+                        slab_pool.per,
                         slot_ids_v,
                         grid_v,
                         frames,
@@ -1156,6 +1160,7 @@ impl Run<'_> {
                         grid_v,
                         frames,
                         slab_v,
+                        slab_pool.per,
                         bases[0],
                     )?;
                     l.land(o_slab, v)
@@ -1186,7 +1191,7 @@ impl Run<'_> {
                     *eps,
                     *silu,
                     o_y.landing(),
-                    self.grid_base(*grid, *x),
+                    self.grid_base(*grid, *x)?,
                 )?;
                 l.land(o_y, v)
             }),
@@ -1210,7 +1215,7 @@ impl Run<'_> {
                     *keep_first_frame,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1234,7 +1239,7 @@ impl Run<'_> {
                     *trim_t,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1256,7 +1261,7 @@ impl Run<'_> {
                     *r,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1280,7 +1285,7 @@ impl Run<'_> {
                     *group,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1291,11 +1296,11 @@ impl Run<'_> {
                 cache,
                 x_out: _,
             } => {
-                let base = self.grid_base(*grid, *x);
+                let base = self.grid_base(*grid, *x)?;
                 let x = self.tensor(*x);
                 let slab_pool = self.recurrent(*cache);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.cache_store")?;
+                let slot_ids = self.clip_slot_table("conv.cache_store", *cache)?;
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(self.tensor(*grid))?;
                     let slot_ids_v = l.read_slots(slot_ids, slab_pool.map)?;
@@ -1311,6 +1316,7 @@ impl Run<'_> {
                         grid_v,
                         *frames,
                         slab_v,
+                        slab_pool.per,
                         base,
                     )?;
                     l.land(o_slab, v)
@@ -1327,7 +1333,7 @@ impl Run<'_> {
                 let grid_v = l.read(self.tensor(*grid))?;
                 let x_v = l.read(self.tensor(*x))?;
                 let o_y = self.tensor(*y);
-                let bases = [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)];
+                let bases = [self.grid_base(*grid, *x)?, self.grid_base(*tgrid, *y)?];
                 let v = conv::resample::patchify(
                     l.f(),
                     x_v,
@@ -1350,7 +1356,7 @@ impl Run<'_> {
                 let grid_v = l.read(self.tensor(*tgrid))?;
                 let x_v = l.read(self.tensor(*x))?;
                 let o_y = self.tensor(*y);
-                let bases = [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)];
+                let bases = [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?];
                 let v = conv::resample::unpatchify(
                     l.f(),
                     x_v,
@@ -1371,7 +1377,7 @@ impl Run<'_> {
                 let tgrid_v = l.read(self.tensor(*tgrid))?;
                 let positions_v = l.read(self.tensor(*positions))?;
                 let o_y = self.tensor(*y);
-                let base = self.grid_base(*tgrid, *y);
+                let base = self.grid_base(*tgrid, *y)?;
                 let v = conv::rule::cells(l.f(), tgrid_v, positions_v, *axis, o_y.landing(), base)?;
                 l.land(o_y, v)
             }),
@@ -1393,7 +1399,7 @@ impl Run<'_> {
                     *align_corners,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1415,7 +1421,7 @@ impl Run<'_> {
                     *factor,
                     o_y.landing(),
                     y_grid_v,
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )?;
                 l.land(o_y, v)
             }),
@@ -1425,50 +1431,36 @@ impl Run<'_> {
                 tiling,
                 y,
                 indptr,
-            } => {
-                // (window-major rows start at the first clip's: a cut of them
-                // is no window of a fire-wide grid's)
-                if self.grid_base(*grid, *y) != 0 || self.grid_base(*grid, *indptr) != 0 {
-                    return Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" });
-                }
-                crate::lower::lower(self.ctx(), |l| {
-                    let grid_v = l.read(self.tensor(*grid))?;
-                    let x_v = l.read(self.tensor(*x))?;
-                    let (o_y, o_indptr) = (self.tensor(*y), self.tensor(*indptr));
-                    let (rows, bounds) = conv::windows::windows(
-                        l.f(),
-                        x_v,
-                        grid_v,
-                        tiling.size,
-                        o_y.landing(),
-                        o_indptr.landing(),
-                        self.grid_base(*grid, *x),
-                    )?;
-                    l.land(o_y, rows)?;
-                    l.land(o_indptr, bounds)
-                })
-            }
-            Conv::Unwindows { x, grid, tiling, y } => {
-                if self.grid_base(*grid, *x) != 0 {
-                    return Err(crate::lower::stablehlo::Error::Unsupported {
-                        op: "conv.unwindows",
-                    });
-                }
-                crate::lower::lower(self.ctx(), |l| {
-                    let grid_v = l.read(self.tensor(*grid))?;
-                    let x_v = l.read(self.tensor(*x))?;
-                    let o_y = self.tensor(*y);
-                    let v = conv::windows::unwindows(
-                        l.f(),
-                        x_v,
-                        grid_v,
-                        tiling.size,
-                        o_y.landing(),
-                        self.grid_base(*grid, *y),
-                    )?;
-                    l.land(o_y, v)
-                })
-            }
+            } => crate::lower::lower(self.ctx(), |l| {
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let (o_y, o_indptr) = (self.tensor(*y), self.tensor(*indptr));
+                let (rows, bounds) = conv::windows::windows(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    tiling.size,
+                    o_y.landing(),
+                    o_indptr.landing(),
+                    self.grid_base(*grid, *x)?,
+                )?;
+                l.land(o_y, rows)?;
+                l.land(o_indptr, bounds)
+            }),
+            Conv::Unwindows { x, grid, tiling, y } => crate::lower::lower(self.ctx(), |l| {
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = conv::windows::unwindows(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    tiling.size,
+                    o_y.landing(),
+                    self.grid_base(*grid, *y)?,
+                )?;
+                l.land(o_y, v)
+            }),
         }
     }
 }

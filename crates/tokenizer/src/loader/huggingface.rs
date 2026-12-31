@@ -673,6 +673,7 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             normalizers: before_marker,
             split_markers: false,
             split_cjk: false,
+            squeeze_spaces: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -759,6 +760,7 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true),
             split_cjk: false,
+            squeeze_spaces: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -1178,6 +1180,7 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             normalizers: Vec::new(),
             split_markers: false,
             split_cjk: false,
+            squeeze_spaces: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,

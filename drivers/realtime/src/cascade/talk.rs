@@ -25,8 +25,8 @@ const STUCK: f64 = 12.0;
 /// The bytes of history a chat request carries at most, the user's audio
 /// nearly all of them: past it the oldest turns are forgotten down to
 /// `KEPT` of it, so what a chat model keeps of the rest serves the turns
-/// after. (A chat route here takes 64 MiB: at 24 kHz, a quarter of an hour of
-/// the user's own speech.)
+/// after. (At 24 kHz, a quarter of an hour of the user's own speech; a chat
+/// route takes `[server] max_upload` in all.)
 const MOST: usize = 56 << 20;
 const KEPT: f64 = 0.8;
 

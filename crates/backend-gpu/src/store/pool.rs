@@ -61,12 +61,31 @@ fn binding_chunks(chunk_bytes: u64, binding: u64) -> u32 {
 
 /// The most segments a pool of `total_chunks` is cut into with its top
 /// `span` whole in the last ([`segment_chunks`]), of the `segs` the
-/// kernels bind.
+/// kernels bind; none where the pool is shorter than the span.
 fn spanned_segments(total_chunks: u32, span: u32, segs: u32) -> u32 {
     if span == 0 {
         segs
     } else {
-        (total_chunks / (span + segs - 1)).min(segs)
+        (1..=segs)
+            .rev()
+            .find(|&n| total_chunks.saturating_sub((n - 1) * total_chunks.div_ceil(n)) >= span)
+            .unwrap_or(0)
+    }
+}
+
+/// The most of `total_chunks` that `segments` of at most `fits` chunks hold,
+/// each but the last as long as the first, with the top `span` whole in the
+/// last; 0 where none do.
+fn spanned_chunks(total_chunks: u32, span: u32, segments: u32, fits: u32) -> u32 {
+    let each = total_chunks.div_ceil(segments).min(fits);
+    let ahead = (segments - 1) * each;
+    let last = total_chunks.saturating_sub(ahead).min(each);
+    if last >= span {
+        (ahead + last).min(total_chunks)
+    } else if each > span {
+        segments * (each - 1)
+    } else {
+        0
     }
 }
 
@@ -74,10 +93,8 @@ fn spanned_segments(total_chunks: u32, span: u32, segs: u32) -> u32 {
 /// lie in its last segment: the pool cut into as many segments as it may
 /// be (the kernels bind `segs`: [`SEGMENTS`], or one where the device
 /// binds a stage too few storage buffers for four), so commits stay fine,
-/// with each segment within one binding and the last at least the span. Cut
-/// into `n` segments of `ceil(total / n)`, the last holds at least
-/// `total / n - (n - 1)`, so `n <= total / (span + segs - 1)` keeps the span
-/// whole. `None`: no count of segments does both (the load is refused).
+/// with each segment within one binding and the last, what the others leave of
+/// the pool, at least the span. `None`: no count of segments does both (the load is refused).
 #[must_use]
 pub fn segment_chunks(
     chunk_bytes: u64,
@@ -130,30 +147,48 @@ pub fn sized(
     // State lies within that index; the span past it is the fire's
     // alone (bound by offset, never indexed), at every rung.
     let total = total.min(binds).min(words.saturating_add(act));
-    // As many segments as hold the span whole in the last, each within one
-    // binding: chunks past what those bind are not laid. A span near a
-    // binding cuts the pool into few segments, and a pool between whole
-    // counts of them binds only the lower count's.
-    let total = total
-        .min(spanned_segments(total, act, segs).saturating_mul(binding_chunks(chunk, binding)));
-    let span_short = || {
+    // The most chunks that segments within one binding hold with the span
+    // whole in the last: those past them are not laid.
+    let fits = binding_chunks(chunk, binding);
+    let held = (1..=segs)
+        .map(|n| spanned_chunks(total, act, n, fits))
+        .max();
+    let total = match held.unwrap_or(0) {
+        // (a span past one binding: refused below, by the segments it takes)
+        0 => total.min(spanned_segments(total, act, segs).saturating_mul(fits)),
+        held => held,
+    };
+    let segment_chunks = segment_chunks(chunk, total, binding, act, segs).ok_or_else(|| {
         Fault::Residency(format!(
-            "one working set takes {least_chunks} chunks of {chunk} bytes beside a fire's \
-             {act}, and this device binds {} of {} MiB",
-            match segs {
+            "a pool of {total} chunks of {chunk} bytes takes {} segments of at most {} MiB, and \
+             no more than {} hold a fire's {act} whole in the last",
+            total.div_ceil(binding_chunks(chunk, binding)),
+            binding >> 20,
+            spanned_segments(total, act, segs)
+        ))
+    })?;
+    if total < least_chunks + act {
+        // What the pool stops at: the kernels' index, or what they bind.
+        let limit = if total == words.saturating_add(act) {
+            format!("the kernels index {words} of state")
+        } else {
+            let bound = match segs {
                 1 if cfg!(target_arch = "wasm32") => {
                     "one segment (the tab's pool is always one)".to_string()
                 }
                 1 => "one segment (its stage binds too few storage buffers for four)".to_string(),
                 4 => "four segments".to_string(),
                 n => format!("{n} segments"),
-            },
-            binding >> 20
-        ))
-    };
-    let segment_chunks = segment_chunks(chunk, total, binding, act, segs).ok_or_else(span_short)?;
-    if total < least_chunks + act {
-        return Err(span_short());
+            };
+            format!(
+                "this device binds {total} in all, in {bound} of {} MiB",
+                binding >> 20
+            )
+        };
+        return Err(Fault::Residency(format!(
+            "one working set takes {least_chunks} chunks of {chunk} bytes beside a fire's \
+             {act}, and {limit}"
+        )));
     }
     Ok(Sized {
         room,
@@ -161,6 +196,20 @@ pub fn sized(
         segment_chunks,
         words,
     })
+}
+
+/// What stands in for a segment the pool does not back.
+const STAND_IN: u64 = 16;
+
+/// What the stand-ins of a pool's segments take beside it, laid with it: of
+/// the room it is sized to.
+pub const STAND_INS: u64 = STAND_IN * SEGMENTS as u64;
+
+/// The most bytes of state a pool holds: what its kernels index (a bf16 at a
+/// time, in u32) and what `segs` segments of one `binding` each bind.
+#[must_use]
+pub fn reach(binding: u64, segs: u32) -> u64 {
+    (2 * u64::from(u32::MAX)).min(binding.saturating_mul(u64::from(segs)))
 }
 
 /// Why a rung is no rung of this device: one of its reservations (the span,
@@ -213,6 +262,62 @@ pub fn infeasible(
         Some(PAST_THE_POOL)
     } else {
         None
+    }
+}
+
+/// What a load of `weights` bytes leaves a pool of the `room` a device has,
+/// beside what a rung takes of it, `[model, fire]`: in whole chunks a class of
+/// `ledger`, as the pool is sized.
+#[must_use]
+pub fn left(
+    ledger: &engine::memory::Ledger,
+    room: u64,
+    weights: u64,
+    [model, fire]: [u64; 2],
+) -> u64 {
+    use engine::memory::Class;
+    let chunked = ledger.room_beside(&[
+        (Class::Model, weights.min(room).saturating_add(model)),
+        (Class::Fire, fire),
+    ]);
+    (room.saturating_sub(weights))
+        .saturating_sub(fire.saturating_add(model))
+        .min(chunked)
+}
+
+/// How a load's weights were weighed that left no rung a pool.
+#[derive(Debug, Clone)]
+pub struct Weighed {
+    /// The device's books before them, and what it had left.
+    pub ledger: engine::memory::Ledger,
+    pub left: u64,
+    /// Each rung, and what it takes beside them ([`left`]).
+    pub rungs: Vec<(Rung, [u64; 2])>,
+    /// The params the load streams.
+    pub streamed: Vec<usize>,
+    pub kv_budget: Option<u64>,
+    pub chunk_bytes: u64,
+    pub least_chunks: u32,
+    pub binding: u64,
+    pub segs: u32,
+}
+
+impl Weighed {
+    /// Whether some rung can be a load's top beside `weights` bytes of them.
+    #[must_use]
+    pub fn holds(&self, weights: u64) -> bool {
+        self.rungs.iter().any(|&(rung, beside)| {
+            let left = left(&self.ledger, self.left, weights, beside);
+            infeasible(
+                &Rung { left, ..rung },
+                self.kv_budget,
+                self.chunk_bytes,
+                self.least_chunks,
+                self.binding,
+                self.segs,
+            )
+            .is_none()
+        })
     }
 }
 
@@ -511,7 +616,7 @@ impl<B: GpuApi> Pool<B> {
         }
         if self.stand_ins.is_empty() {
             self.stand_ins = (0..max)
-                .map(|_| B::Buffer::zeroed(device, 16, crate::books::owners::DUMMY))
+                .map(|_| B::Buffer::zeroed(device, STAND_IN, crate::books::owners::DUMMY))
                 .collect::<Result<Vec<_>>>()?;
         }
         for segment in (0..segments).chain(self.top..max) {
@@ -701,13 +806,82 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             Fault::Residency(
-                "one working set takes 257 chunks of 2425856 bytes beside a fire's 2693, and \
-                 this device binds four segments of 4095 MiB"
+                "a pool of 3540 chunks of 2425856 bytes takes 2 segments of at most 4095 MiB, \
+                 and no more than 1 hold a fire's 2693 whole in the last"
                     .to_string()
             )
             .to_string()
         );
         // No rung at all lies in a binding narrower than the least span.
         assert_eq!(crate::arena::bound_top(&spans, 8 * MIB), None);
+    }
+
+    /// Mixtral 8x22B at bf16, a chunk an expert: a binding of 2047 MiB holds
+    /// three, and its one working set and a fire take four. Four segments hold
+    /// twelve, a fire's one in the last.
+    #[test]
+    fn a_pool_of_few_chunks_is_cut_by_what_its_segments_hold() {
+        let binding = (1 << 31) - 4;
+        let pool = super::sized(1 << 42, None, 605_721_600, 1, 3, binding, 4)
+            .expect("twelve chunks lie in four segments");
+        assert_eq!((pool.total, pool.segment_chunks), (12, 3));
+    }
+
+    /// Whatever a binding holds of the pool's chunks and a fire takes of them,
+    /// the pool is the most that some count of segments holds.
+    #[test]
+    fn a_pool_takes_every_chunk_its_segments_hold() {
+        let lies = |total: u32, span: u32, fits: u32, n: u32| {
+            let each = total.div_ceil(n);
+            each <= fits && total >= (n - 1) * each + span
+        };
+        let chunk = 1 << 20;
+        for segs in [1, 4] {
+            for (fits, span) in (1..12).flat_map(|fits| (1..=fits).map(move |span| (fits, span))) {
+                for total in span + 1..50 {
+                    let most = (1..=total)
+                        .rfind(|&held| (1..=segs).any(|n| lies(held, span, fits, n)))
+                        .expect("a span within a binding");
+                    let binding = u64::from(fits) * chunk;
+                    let pool = super::sized(
+                        u64::from(total) * chunk,
+                        None,
+                        chunk,
+                        span,
+                        0,
+                        binding,
+                        segs,
+                    )
+                    .unwrap_or_else(|why| panic!("{total}, {span}, {fits}: {why}"));
+                    assert_eq!(pool.total, most, "{total}, {span}, {fits}, {segs}");
+                    let n = most.div_ceil(pool.segment_chunks);
+                    assert!(lies(most, span, fits, n), "{pool:?}: {span}, {fits}");
+                }
+            }
+        }
+        // (a binding of one chunk: a span of one in the last of four)
+        let pool = super::sized(1 << 30, None, 4_177_920, 1, 1, 4 << 20, 4).expect("four chunks");
+        assert_eq!((pool.total, pool.segment_chunks), (4, 1));
+    }
+
+    /// A working set past the pool is refused by what the pool stops at: the
+    /// kernels' index where the bindings hold more, else the bindings.
+    #[test]
+    fn a_working_set_past_the_pool_names_what_bounds_it() {
+        let refused = |binding| {
+            super::sized(1 << 42, None, 41_944_064, 1, 257, binding, 4)
+                .expect_err("257 chunks and a fire's")
+                .to_string()
+        };
+        let indexed = refused(u64::from(u32::MAX));
+        assert!(
+            indexed.contains("the kernels index 204 of state"),
+            "{indexed}"
+        );
+        let bound = refused((1 << 31) - 4);
+        assert!(
+            bound.contains("this device binds 204 in all, in four segments of 2047 MiB"),
+            "{bound}"
+        );
     }
 }

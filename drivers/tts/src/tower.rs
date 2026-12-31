@@ -13,7 +13,7 @@ use crate::kv::{Kv, Rows};
 use crate::sample::{Rng, Within};
 use crate::speech::{Pacing, stated};
 use inferlet::eta::prelude::*;
-use inferlet::lane::Lane;
+use inferlet::lane::{Lane, most_read};
 use inferlet::pieces::{Pieces, encode_marked};
 use serde::Deserialize;
 use serde_json::Value;
@@ -141,8 +141,8 @@ pub struct Talker<'a> {
     steps: Vec<Lane>,
 }
 
-/// The rows of a prompt the trunk hands the tower a fire: each is a row it
-/// reads out.
+/// The most rows of a prompt the trunk hands the tower a fire: each is a row
+/// it reads out, and a load may read out fewer.
 const HANDED: usize = 64;
 
 impl<'a> Talker<'a> {
@@ -218,10 +218,14 @@ impl<'a> Talker<'a> {
         let mut kv = Kv::new(self.trunk.clone(), 0)?;
         let mut tower = Kv::new(self.rows.clone(), 0)?;
         let mut frames = Kv::new(Lane::of(CODEC[0])?, 0)?;
-        let mut hearing = Hearing::new(meta.pacing.context, meta.frame_samples)?;
+        let mut hearing = Hearing::new()?;
         let (last, ahead) = turn.split_last().ok_or("nothing to say")?;
-        for (i, part) in ahead.chunks(HANDED).enumerate() {
-            self.hand(&mut kv, &mut tower, part, (i * HANDED) as u32, &pipe)?;
+        let handed = match most_read(&self.trunk.decl) {
+            0 => HANDED,
+            most => HANDED.min(most as usize),
+        };
+        for (i, part) in ahead.chunks(handed).enumerate() {
+            self.hand(&mut kv, &mut tower, part, (i * handed) as u32, &pipe)?;
         }
         let mut row = Rows::new(1);
         row.words(&[*last]);
@@ -231,7 +235,7 @@ impl<'a> Talker<'a> {
         let mut firsts = Vec::new();
         let (mut said, mut taken) = (0, 0);
         loop {
-            let (logits, hidden) = self.read(&mut kv, &row, at, &pipe).await?;
+            let (logits, hidden, _pass) = self.read(&mut kv, &row, at, &pipe).await?;
             let first = self.first(&logits, &firsts, by, &mut rng);
             let ended = first.is_none();
             if let Some(first) = first {
@@ -293,26 +297,30 @@ impl<'a> Talker<'a> {
         let mut rows = Rows::new(1);
         rows.words(tokens);
         let hidden = Channel::new([n, width], dtype::f32).queued();
-        let pass = kv.read(&self.trunk, &rows, at, &[], &Channel::from_iter(0..n))?;
-        pass.epilogue(move || {
+        let trunk = kv.read(&self.trunk, &rows, at, &[], &Channel::from_iter(0..n))?;
+        trunk.epilogue(move || {
             hidden.put(reshape(intrinsics::output(0, "hidden"), [n, width]));
         });
-        pass.submit(pipe).context("the prompt")?;
+        trunk.submit(pipe).context("the prompt")?;
         let given = [("tower", &hidden)];
         let last = Channel::from([n - 1]);
         let pass = tower.read(&self.rows, &rows, at, &given, &last)?;
-        pass.submit(pipe).context("the prompt's tower")
+        pass.submit(pipe).context("the prompt's tower")?;
+        trunk.release_on_drop();
+        pass.release_on_drop();
+        Ok(())
     }
 
     /// The trunk over `rows` from row `at` on: the last one's logits, from
-    /// the token that ends speech to the last frame's, and its hidden.
+    /// the token that ends speech to the last frame's, and its hidden, a
+    /// channel that goes with the pass.
     async fn read(
         &self,
         kv: &mut Kv,
         rows: &Rows,
         at: u32,
         pipe: &Pipeline,
-    ) -> Result<(Vec<f32>, Channel)> {
+    ) -> Result<(Vec<f32>, Channel, ForwardPass)> {
         let last = Channel::from([rows.len() as u32 - 1]);
         let pass = kv.read(&self.trunk, rows, at, &[], &last)?;
         let vocab = self.trunk.width("logits")?;
@@ -327,7 +335,8 @@ impl<'a> Talker<'a> {
             hidden.put(reshape(intrinsics::output(0, "hidden"), [1, width]));
         });
         pass.submit(pipe).context("the trunk")?;
-        Ok((out.take_host::<Vec<f32>>().await?, hidden))
+        pass.release_on_drop();
+        Ok((out.take_host::<Vec<f32>>().await?, hidden, pass))
     }
 
     /// A frame's first code off the trunk's logits (`end`'s first, then the
@@ -373,6 +382,8 @@ impl<'a> Talker<'a> {
         );
         tower.grow(at + 1)?;
         let mut frame = vec![first];
+        // (held until the frame is drawn: each reads what the one before made)
+        let mut passes = Vec::new();
         for lane in &self.steps {
             let said = frame[frame.len() - 1];
             let code = Channel::from_shaped([1, 1], &[said as i32][..]);
@@ -399,6 +410,8 @@ impl<'a> Talker<'a> {
                 }
             });
             pass.submit(pipe).context("the tower")?;
+            pass.release_on_drop();
+            passes.push(pass);
             frame.push(by.draw(&out.take_host::<Vec<f32>>().await?, rng.unit()));
             hidden = next;
         }
@@ -413,7 +426,7 @@ mod tests {
     /// `models/fish_drama3.poem`'s meta.
     const DRAMA3: &str = r#"{
         "rate": 44100, "frame_samples": 2048,
-        "pacing": {"context": 10, "first": 12, "every": 24},
+        "pacing": {"first": 12, "every": 24},
         "turn": {"open": "<|im_start|>system\n", "close": "<|voice|>"},
         "speakers": {"tag": "<|speaker:{}|>", "count": 16}, "default_speaker": 0,
         "frame_token": 248099, "max_frames": 2048, "end": {"code": 248046},

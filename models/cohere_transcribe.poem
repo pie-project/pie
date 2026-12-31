@@ -15,13 +15,8 @@
 # kernel, stride and padding over the frames), and the decoder's prompt, as
 # the release's `build_prompt` writes it with punctuation and no inverse
 # normalization.
-#
-# The encoder's and decoder's projections are the group `proj`; the
-# subsampler's and the encoder's own projections, the token table and the
-# head `dense`, which an import to a quantized target keeps at the compute
-# dtype.
 
-load("./lib/attn.poem", "attend")
+load("./lib/attn.poem", "attend_memory", "attend_tokens", "memory_rows", "token_positions")
 load(
     "./lib/conformer.poem",
     "conformer_encoder",
@@ -95,43 +90,32 @@ def decoder_layer(c):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ln1 = layernorm(dim, eps = c.eps),
-        self_q = linear(dim, dim, bias = True, group = "proj"),
-        self_k = linear(dim, dim, bias = True, group = "proj"),
-        self_v = linear(dim, dim, bias = True, group = "proj"),
-        self_o = linear(dim, dim, bias = True, group = "proj"),
+        self_q = linear(dim, dim, bias = True),
+        self_k = linear(dim, dim, bias = True),
+        self_v = linear(dim, dim, bias = True),
+        self_o = linear(dim, dim, bias = True),
         kv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps),
-        cross_q = linear(dim, dim, bias = True, group = "proj"),
-        cross_k = linear(dim, dim, bias = True, group = "proj"),
-        cross_v = linear(dim, dim, bias = True, group = "proj"),
-        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_q = linear(dim, dim, bias = True),
+        cross_k = linear(dim, dim, bias = True),
+        cross_v = linear(dim, dim, bias = True),
+        cross_o = linear(dim, dim, bias = True),
         ln3 = layernorm(dim, eps = c.eps),
-        ff1 = linear(dim, c.dec_ffn, bias = True, group = "proj"),
-        ff2 = linear(c.dec_ffn, dim, bias = True, group = "proj"),
+        ff1 = linear(dim, c.dec_ffn, bias = True),
+        ff2 = linear(c.dec_ffn, dim, bias = True),
     )
 
-    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+    def forward(s, y, mem, first, last):
+        # The memory's cross keys and values, once, at the lane's first slots.
+        s.kv.append(s.cross_k(mem), s.cross_v(mem))
+
         n1 = s.ln1(y)
-        pages = dec_arm.kv(s.kv)
-        ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
-        so = attend(s.self_q(n1), dec_arm, s.kv, c.dec_heads, c.dec_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(s.self_k(n1), s.self_v(n1))
+        so = attend_tokens(s.self_q(n1), k, v, hd, sm_scale, first)
         y = residual_add(s.self_o(so), y)
 
-        n2 = s.ln2(y)
-        cq = s.cross_q(n2)
-        ck = s.cross_k(mem)
-        cv = s.cross_v(mem)
-        co = ops.attn.ragged(
-            ops.gather.pack_rows(cq, dec_g.perm),
-            ops.gather.pack_rows(ck, mem_g.perm),
-            ops.gather.pack_rows(cv, mem_g.perm),
-            dec_g.csr,
-            mem_g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+        co = attend_memory(s.cross_q(s.ln2(y)), k, v, hd, sm_scale, first, last)
+        y = residual_add(s.cross_o(co), y)
 
         f = s.ff1(s.ln3(y))
         return residual_add(s.ff2(f.cast(dtype.f32).max(fill_like(f, 0.0)).cast(f.dtype)), y)
@@ -141,27 +125,26 @@ def decoder_layer(c):
 def decoder(c):
     dim = c.dec_dim
     s = struct(
-        tok_embed = embed(c.vocab, dim, group = "dense"),
+        tok_embed = embed(c.vocab, dim),
         pos_embed = weight([c.max_pos, dim]),
         emb_norm = layernorm(dim, eps = c.eps),
         layers = [decoder_layer(c) for _ in range(c.dec_layers)],
         final_norm = layernorm(dim, eps = c.eps),
-        head = linear(dim, c.vocab, bias = True, group = "dense"),
+        head = linear(dim, c.vocab, bias = True),
     )
 
     def forward(s, arm):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dtype.bf16, "row", dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        mem = mem_arm.input("memory", "row", dim)
+        first, last = memory_rows(dec_arm)
 
         y = s.tok_embed(dec_arm.tokens())
-        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_pos)
+        pos = ops.gather.embed(token_positions(dec_arm, first), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
-            y = layer(y, dec_arm, mem, dec_g, mem_g)
-        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+            y = layer(y, mem, first, last)
+        x = s.final_norm(y).read()
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
 
     return module(s, forward)
@@ -172,7 +155,7 @@ def cohere_transcribe(c):
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
         conv = subsampler(c, names = NAMES, seconds = c.largest),
-        encoder = conformer_encoder(c, c.dec_dim, biased = True, seconds = c.largest),
+        encoder = conformer_encoder(c, c.dec_dim, biased = True, out = "memory"),
         decoder = decoder(c),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
@@ -184,9 +167,6 @@ def cohere_transcribe(c):
         s.conv(reading("audio.conv"))
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
-
-    def precisions(target):
-        return {"dense": compute(target)}
 
     prompt = [
         "<|startofcontext|>",
@@ -204,13 +184,13 @@ def cohere_transcribe(c):
     # `max_new_tokens=256` a segment.
     cap = 256
 
-    # The context it serves: the encoder's rows (the memory, one every
-    # 80 ms of its longest clip) and the decoder's tokens (its prompt, the
-    # transcript its release caps, and the stop) each fill a set of their
-    # own, and the context holds the larger. Its config's `max_seq_len`
-    # (1024) bounds the tokens its decoder's positions index alone.
+    # The context it serves: a lane holds the encoder's rows (the memory,
+    # one every 80 ms of its longest clip) and then the decoder's tokens (its
+    # prompt, the transcript its release caps, and the stop). Its config's
+    # `max_seq_len` (1024) bounds the tokens its decoder's positions index
+    # alone.
     meta = {
-        "context": max(subsampled(c.largest * FRAMES_A_SECOND), len(prompt) + cap + 1),
+        "context": subsampled(c.largest * FRAMES_A_SECOND) + len(prompt) + cap + 1,
         "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
         "transcribe": {
             "prompt": prompt,
@@ -223,7 +203,7 @@ def cohere_transcribe(c):
             "default_language": "en",
         },
     }
-    return program(s, forward, precisions = precisions, meta = meta)
+    return program(s, forward, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -254,7 +234,7 @@ SIZES = {
 
 def config(size = "2b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Cohere Transcribe", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 

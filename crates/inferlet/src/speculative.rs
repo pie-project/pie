@@ -23,9 +23,10 @@
 //!
 //! The distributions are the ones the target *samples* from — after
 //! temperature, penalties, masks and truncation — not raw logits: the rule
-//! preserves whichever distribution it is given. `verify_point_rows` is the
-//! point-mass rule over what a device can land without reading back a
-//! vocabulary row: each row's chance of its proposal and a residual draw.
+//! preserves whichever distribution it is given. Over a point mass it is also
+//! what drawing every row and keeping the proposals that equal their row's
+//! draw does, which a device lands as one token a row
+//! ([`crate::sampler::says`]).
 
 /// A source of uniform draws in `[0, 1)`.
 pub trait Uniform {
@@ -153,75 +154,6 @@ pub fn verify_point<T: AsRef<[f32]>>(
         kept: proposals.len(),
         next: draw(last.len(), |v| f64::from(last[v]), last, uniform),
     }
-}
-
-/// [`verify_point`] over what a verify fire can land per row instead of the
-/// rows themselves: `chances[j]`, the target's probability of proposal `j`;
-/// `residuals[j]`, a draw from row `j` with proposal `j` struck out; and
-/// `bonus`, a draw from the row past the last proposal. The draws must be
-/// independent of each other and of `uniform`, as a Gumbel-max draw per row
-/// under its own noise is.
-///
-/// # Panics
-/// If there are fewer chances or residual draws than proposals.
-pub fn verify_point_rows(
-    chances: &[f32],
-    residuals: &[u32],
-    bonus: u32,
-    uniform: &mut impl Uniform,
-) -> Verdict {
-    let k = chances.len();
-    assert!(
-        residuals.len() >= k,
-        "every proposal needs its residual draw"
-    );
-    for (j, &c) in chances.iter().enumerate() {
-        if uniform.uniform() >= f64::from(c) {
-            return Verdict {
-                kept: j,
-                next: residuals[j],
-            };
-        }
-    }
-    Verdict {
-        kept: k,
-        next: bonus,
-    }
-}
-
-/// What [`verify_point_rows`] reads, traced into a verify fire's epilogue
-/// so no vocabulary row leaves the device: for `rows` verify rows of
-/// `sampling` (`[rows, vocab]`, the logits the target samples from, after
-/// temperature, penalties and masks), row `j`'s `proposals[j]` (`[rows]`,
-/// i32 or u32), and a Gumbel-max `noise` state, it returns `chances` (`[rows]` f32,
-/// each row's probability of its proposal) and `draws` (`[rows]` i32, each
-/// row's draw with its proposal struck out). The last row has no proposal:
-/// whatever `proposals` holds there is ignored, and its draw is the plain
-/// one past the last proposal, so `draws[rows - 1]` is the bonus.
-pub fn point_rows(
-    sampling: &eta_dsl::Tensor,
-    proposals: &eta_dsl::Tensor,
-    rows: u32,
-    vocab: u32,
-    noise: &eta_dsl::Tensor,
-) -> (eta_dsl::Tensor, eta_dsl::Tensor) {
-    use eta_dsl::prelude::*;
-    let probs = softmax(sampling);
-    let chances = scalar_gather(&probs, cast(proposals, dtype::u32));
-    let proposals = cast(proposals, dtype::i32);
-    let ids = broadcast(
-        reshape(cast(iota(vocab), dtype::i32), [1, vocab]),
-        [rows, vocab],
-    );
-    let proposed = eq(&ids, broadcast(&proposals, [rows, vocab]));
-    let has_proposal = lt(iota(rows), broadcast(rows - 1, [rows]));
-    let struck = and(&proposed, broadcast(&has_proposal, [rows, vocab]));
-    let residual = select(
-        &struck,
-        broadcast(f32::NEG_INFINITY, [rows, vocab]),
-        sampling,
-    );
-    (chances, gumbel_max(&residual, noise))
 }
 
 /// `row[token]`, or nothing for a token past the row.
@@ -382,26 +314,28 @@ mod tests {
         assert!(gap < TOLERANCE, "{gap}");
     }
 
-    /// The interpreter's run of `point_rows` over fixed logits: each step's
-    /// chances, and each row's draw, over `steps` steps of one Gumbel stream.
-    fn landed(logits: &[f32], proposals: [i32; 3], steps: usize) -> (Vec<f32>, Vec<[u32; 3]>) {
+    /// The interpreter, a fire a call: `rows` rows of logits in, the token
+    /// `draw` says of each out, under noise no two fires share.
+    fn device(
+        rows: u32,
+        vocab: u32,
+        draw: impl Fn(&eta_dsl::Tensor) -> eta_dsl::Tensor + 'static,
+    ) -> impl FnMut(Vec<f32>) -> Vec<i32> {
         use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
         use eta_dsl::eta::registry::{Axis, EngineCaps, OutputDecl};
         use eta_dsl::eta::validate::bind;
         use eta_dsl::prelude::*;
-        const ROWS: u32 = 3;
-        let vocab = (logits.len() / ROWS as usize) as u32;
         let leak = |c: Channel| -> &'static Channel { Box::leak(Box::new(c)) };
-        let tok = leak(Channel::new([ROWS], dtype::i32));
-        let indptr = leak(Channel::from([0u32, ROWS]));
-        let kv_len = leak(Channel::from([ROWS]));
-        let positions = leak(Channel::from([0u32, 1, 2]));
-        let readout = leak(Channel::from([0u32, 1, 2]));
-        let props = leak(Channel::from(proposals));
+        let at: Vec<u32> = (0..rows).collect();
+        let ids = vec![0i32; rows as usize];
+        let tok = leak(Channel::new([rows], dtype::i32));
+        let indptr = leak(Channel::from([0u32, rows]));
+        let kv_len = leak(Channel::from([rows]));
+        let positions = leak(Channel::from(at.clone()));
+        let readout = leak(Channel::from(at.clone()));
         let rng = leak(Channel::from([9u32, 0]));
-        let chances = leak(Channel::new([ROWS], dtype::f32));
-        let draws = leak(Channel::new([ROWS], dtype::i32));
-        tok.put(proposals);
+        let out = leak(Channel::new([rows], dtype::i32));
+        tok.put(ids.clone());
         let decl = OutputDecl {
             name: "logits".into(),
             axis: Axis::Row,
@@ -421,14 +355,10 @@ mod tests {
             tok.put(tok.take());
             positions.put(positions.take());
             let r = rng.take();
-            let logits = reshape(intrinsics::output(0, "logits"), [ROWS, vocab]);
-            let (c, d) = point_rows(&logits, &props.read(), ROWS, vocab, &r);
-            chances.put(c);
-            draws.put(d);
-            rng.put(&r + Tensor::constant([0u32, 1u32]));
+            out.put(draw(&r));
+            rng.put(&r + Tensor::constant([0u32, rows]));
         });
-        chances.note_host_take();
-        draws.note_host_take();
+        out.note_host_take();
         let traced = b.build().expect("the epilogue traces");
         let bound = bind(
             traced.container().clone(),
@@ -437,73 +367,101 @@ mod tests {
         )
         .expect("the trace binds");
         let order = traced.channel_order();
-        let at = |ch: &Channel| order.iter().position(|&gid| gid == ch.gid()).unwrap() as u32;
+        let place = |ch: &Channel| order.iter().position(|&gid| gid == ch.gid()).unwrap() as u32;
         let seeds = [
-            (at(tok), Value::I32(proposals.to_vec())),
-            (at(indptr), Value::U32(vec![0, ROWS])),
-            (at(kv_len), Value::U32(vec![ROWS])),
-            (at(positions), Value::U32(vec![0, 1, 2])),
-            (at(readout), Value::U32(vec![0, 1, 2])),
-            (at(props), Value::I32(proposals.to_vec())),
-            (at(rng), Value::U32(vec![9, 0])),
+            (place(tok), Value::I32(ids)),
+            (place(indptr), Value::U32(vec![0, rows])),
+            (place(kv_len), Value::U32(vec![rows])),
+            (place(positions), Value::U32(at.clone())),
+            (place(readout), Value::U32(at)),
+            (place(rng), Value::U32(vec![9, 0])),
         ];
+        let out = place(out);
         let mut instance = Instance::new(&bound, &seeds).expect("the trace instantiates");
-        let inputs = PassInputs {
-            outputs: vec![("logits".into(), 0, Value::F32(logits.to_vec()))],
-        };
-        let (mut first, mut out) = (Vec::new(), Vec::new());
-        for _ in 0..steps {
-            instance
-                .step(&bound, &inputs, &mut NoKernels)
-                .expect("a step runs");
-            let Value::F32(c) = instance.host_take(&bound, at(chances)).unwrap() else {
-                panic!("chances are f32");
+        move |logits| {
+            let inputs = PassInputs {
+                outputs: vec![("logits".into(), 0, Value::F32(logits))],
             };
-            let Value::I32(d) = instance.host_take(&bound, at(draws)).unwrap() else {
-                panic!("draws are i32");
+            (instance.step(&bound, &inputs, &mut NoKernels)).expect("a step runs");
+            let Value::I32(said) = instance.host_take(&bound, out).unwrap() else {
+                panic!("tokens are i32");
             };
-            if first.is_empty() {
-                first = c;
-            }
-            out.push([d[0] as u32, d[1] as u32, d[2] as u32]);
+            said
         }
-        (first, out)
     }
 
+    /// Two tokens a text, at a temperature cut by top-k and top-p: drafted,
+    /// each fire's tokens those of its rows and a draft kept where it is its
+    /// row's, against the plain sampler's a fire. The two counts of every pair
+    /// are one distribution's by a chi-square, and a pair one never writes the
+    /// other does not.
     #[test]
-    fn a_verify_fire_lands_each_rows_chance_and_its_struck_out_draw() {
-        const STEPS: usize = 20_000;
-        const LOOSE: f64 = 0.02;
-        let logits: [f32; 12] = [
-            0.0, 1.0, 2.0, -1.0, //
-            1.5, 0.5, 0.0, 0.25, //
-            -0.5, 0.0, 0.5, 1.0,
-        ];
-        let proposals = [2, 0, 3];
-        let softmax = |row: &[f32]| -> Vec<f64> {
-            let total: f64 = row.iter().map(|&v| f64::from(v).exp()).sum();
-            row.iter().map(|&v| f64::from(v).exp() / total).collect()
+    fn a_drafted_text_is_distributed_as_the_plain_sampler_s() {
+        use crate::sampler::{Knobs, LogprobsMode, sample, says};
+        use eta_dsl::Tensor;
+        const TEXTS: usize = 20_000;
+        const V: usize = VOCAB;
+        let logits = |prev: usize| -> Vec<f32> {
+            target(prev as u32)
+                .iter()
+                .map(|p| p.ln() * 1.5 + 2.0)
+                .collect()
         };
-        let (chances, draws) = landed(&logits, proposals, STEPS);
-        for row in 0..3 {
-            let p = softmax(&logits[row * 4..row * 4 + 4]);
-            let x = proposals[row] as usize;
-            assert!((f64::from(chances[row]) - p[x]).abs() < 1e-5, "{chances:?}");
-            // The last row strikes nothing: its draw is the plain one.
-            let struck = if row < 2 { p[x] } else { 0.0 };
-            for (v, &pv) in p.iter().enumerate() {
-                let want = if row < 2 && v == x {
-                    0.0
-                } else {
-                    pv / (1.0 - struck)
-                };
-                let got =
-                    draws.iter().filter(|d| d[row] as usize == v).count() as f64 / STEPS as f64;
-                assert!(
-                    (got - want).abs() < LOOSE,
-                    "row {row} token {v}: {got} vs {want}"
-                );
+        let drafts = |prev: usize| if prev.is_multiple_of(2) { 3 } else { 1 };
+        let knobs = || Knobs {
+            temperature: Some(Tensor::constant(1.25f32)),
+            top_p: Some(Tensor::constant(0.92f32)),
+            top_k: Some(Tensor::constant(4u32)),
+            min_p: None,
+            repetition: None,
+            frequency: None,
+            presence: None,
+            logprobs: None,
+        };
+        let read = |rows: u32| {
+            use eta_dsl::prelude::*;
+            reshape(intrinsics::output(0, "logits"), [rows, V as u32])
+        };
+        let mut plain = device(1, V as u32, move |r| {
+            let (token, ..) = sample(V as u32, &knobs(), LogprobsMode::RawLogprobs, r, None, None);
+            eta_dsl::prelude::reshape(token, [1])
+        });
+        let mut verify = device(2, V as u32, move |r| {
+            says(&read(2), 2, V as u32, &knobs(), Some(r))
+        });
+        let (mut wrote, mut drew) = ([0f64; V * V], [0f64; V * V]);
+        let mut kept = 0;
+        for _ in 0..TEXTS {
+            let a = plain(logits(0))[0] as usize;
+            let b = plain(logits(a))[0] as usize;
+            drew[a * V + b] += 1.0;
+
+            let mut text = vec![0];
+            while text.len() < 3 {
+                let last = text[text.len() - 1];
+                let proposed = drafts(last);
+                let said = verify([logits(last), logits(proposed)].concat());
+                text.push(said[0] as usize);
+                if said[0] as usize == proposed {
+                    text.push(said[1] as usize);
+                    kept += 1;
+                }
             }
+            wrote[text[1] * V + text[2]] += 1.0;
         }
+        assert!(kept > TEXTS / 20, "the drafts are tried: {kept} kept");
+        let cells = (wrote.iter().zip(&drew)).filter(|(a, b)| **a + **b > 0.0);
+        let (mut chi, mut free) = (0.0, -1.0);
+        for (a, b) in cells {
+            chi += (a - b) * (a - b) / (a + b);
+            free += 1.0;
+        }
+        assert!(free > 5.0, "the cut leaves pairs to tell apart: {free}");
+        // (past five deviations: one run in some ten thousand by chance)
+        let most = free + 5.0 * f64::sqrt(2.0 * free);
+        assert!(
+            chi < most,
+            "chi-square {chi:.1} over {free} degrees, {most:.1} at most"
+        );
     }
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// The precision a product quantizes its bf16 activations to before reading
@@ -49,8 +50,6 @@ pub enum RouteScore {
     SigmoidSink { sink: u32, scaling: f32 },
     /// `sqrt(softplus(x))` scores (DeepSeek-V4).
     SqrtSoftplus { renormalize: bool, scaling: f32 },
-    /// The routes a biased pick predicts; its weights are not read.
-    Predict,
     /// Experts looked up by token id in `table` (`vocab` rows), weighted by
     /// their scores of `logits`.
     Hash {
@@ -117,11 +116,11 @@ pub enum Linear {
         y: ValueId,
     },
     /// A token's `top_k` of `experts`: each expert's score of `logits`
-    /// (`bias` added before the pick where given, `scale` the per-expert gain
-    /// or post-scale, `hint` an earlier pick to keep, `groups` the groups the
-    /// pick is limited to), the picked experts in `routes` and their weights;
-    /// a hashed route reads its experts from `table` at the token's id
-    /// instead.
+    /// (`bias` added before the pick where given, `groups` the groups the pick
+    /// is limited to), the picked experts in `routes` and their weights, each
+    /// times its expert's `scale` where given (Gemma 4's `per_expert_scale`; a
+    /// sink's is one for them all); a hashed route reads its experts from
+    /// `table` at the token's id instead.
     MoeRoute {
         #[input(I32)]
         ids: Option<ValueId>,
@@ -133,8 +132,6 @@ pub enum Linear {
         bias: Option<ValueId>,
         #[input]
         scale: Option<ValueId>,
-        #[input]
-        hint: Option<ValueId>,
         experts: u32,
         top_k: u32,
         score: RouteScore,
@@ -144,11 +141,16 @@ pub enum Linear {
         #[output(F32)]
         weights: ValueId,
     },
+    /// What [`Linear::MatmulGrouped`] reads its planes by: for every row,
+    /// each of `groups` groups its own number.
     GroupRoutes {
         groups: u32,
         #[output(I32)]
         routes: ValueId,
     },
+    /// A block-diagonal product (DeepSeek-V4's `DeepseekV4GroupedLinear`):
+    /// `x` and the rows of `w` fall into `groups` equal runs, and run `g` of
+    /// `y` is run `g` of `w`'s rows times run `g` of `x`.
     MatmulGrouped {
         #[input]
         x: ValueId,
@@ -226,4 +228,76 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
+}
+
+impl Linear {
+    /// What a row of the output reads of each input.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Unrowed, Whole};
+        match self {
+            Linear::Matmul {
+                act,
+                w,
+                input_scales,
+                scales,
+                ..
+            } => {
+                list(sink, Own, [*act]);
+                list(sink, Unrowed, [*w]);
+                list(sink, Unrowed, input_scales.iter().chain(scales).copied());
+            }
+            Linear::RelBias { x, w, .. } => {
+                list(sink, Own, [*x]);
+                list(sink, Unrowed, [*w]);
+            }
+            Linear::MoeRoute {
+                ids,
+                table,
+                logits,
+                bias,
+                scale,
+                ..
+            } => {
+                list(sink, Own, [*logits]);
+                list(sink, Own, *ids);
+                list(
+                    sink,
+                    Unrowed,
+                    [table, bias, scale].into_iter().copied().flatten(),
+                );
+            }
+            Linear::GroupRoutes { .. } => {}
+            Linear::MatmulGrouped { x, w, routes, .. } => {
+                list(sink, Own, [*x, *routes]);
+                list(sink, Unrowed, [*w]);
+            }
+            // A routed row stands under its token's, or is folded into it, by
+            // a number of routes the op does not state.
+            Linear::IndexedMatmul {
+                x,
+                bank,
+                bias,
+                routes,
+                input_scales,
+                ..
+            } => {
+                list(sink, Whole, [*x, *routes]);
+                list(sink, Unrowed, [*bank]);
+                list(sink, Unrowed, bias.iter().chain(input_scales).copied());
+            }
+            Linear::WeightedSum {
+                routed,
+                weights,
+                shared,
+                ..
+            } => {
+                list(sink, Whole, [*routed]);
+                list(sink, Own, weights.iter().chain(shared).copied());
+            }
+            Linear::BatchedMatmul { act, w, .. } | Linear::MixHeads { act, w, .. } => {
+                list(sink, Own, [*act]);
+                list(sink, Unrowed, [*w]);
+            }
+        }
+    }
 }

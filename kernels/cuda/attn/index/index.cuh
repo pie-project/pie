@@ -10,65 +10,26 @@ namespace pie::attn::index {
 
 constexpr int kBlock = 256;
 
-// The `topk` best of a row's `nkeys` scores, ascending, `-1` past the end:
-// the threshold the counts bisect to, then the scores at or above it in order.
-__device__ __forceinline__ void select_top(const float* __restrict__ frow, int nkeys, int topk,
-                                           i32* __restrict__ srow, int tid)
-{
-    __shared__ float red[kBlock];
-    float lo_l = pos_inf(), hi_l = -pos_inf();
-    for (int j = tid; j < nkeys; j += kBlock) {
-        lo_l = fminf(lo_l, frow[j]);
-        hi_l = fmaxf(hi_l, frow[j]);
-    }
-    red[tid] = lo_l; __syncthreads();
-    for (int o = kBlock / 2; o > 0; o >>= 1) { if (tid < o) red[tid] = fminf(red[tid], red[tid + o]); __syncthreads(); }
-    float lo = red[0];
-    __syncthreads();
-    red[tid] = hi_l; __syncthreads();
-    for (int o = kBlock / 2; o > 0; o >>= 1) { if (tid < o) red[tid] = fmaxf(red[tid], red[tid + o]); __syncthreads(); }
-    float hi = red[0];
-    __syncthreads();
-
-    __shared__ int cnt_s;
-    float thr = hi;
-    for (int it = 0; it < 40; ++it) {
-        const float mid = 0.5f * (lo + hi);
-        if (tid == 0) cnt_s = 0;
-        __syncthreads();
-        int c = 0;
-        for (int j = tid; j < nkeys; j += kBlock) if (frow[j] >= mid) c++;
-        atomicAdd(&cnt_s, c);
-        __syncthreads();
-        const int cnt = cnt_s;
-        if (cnt > topk) lo = mid; else hi = mid;
-        __syncthreads();
-        thr = hi;
-    }
-
-    if (tid == 0) {
-        int n = 0;
-        for (int j = 0; j < nkeys && n < topk; ++j) {
-            if (frow[j] >= thr) srow[n++] = j;
-        }
-        for (; n < topk; ++n) srow[n] = -1;
-    }
-}
-
-// `select_top` by radix: the `topk` largest of `nkeys` scores, ascending by
-// index, `-1` past the end. The k-th largest score's bits are found a byte a
-// pass (a 256-bin histogram of the survivors, most significant byte first),
-// then every score above it and the first ties at it (in index order) take
-// their places by a block scan. Four passes over the scores, where the
-// bisection walks forty.
-__device__ __forceinline__ u32 order_bits(float v) {
-    const u32 b = __float_as_uint(v);
+// A score's order key from its bits: the sign bit flipped where it is not
+// negative, every bit where it is; both zeros one key (they are equal), and
+// an unordered score (NaN) 0, below every other, never taken. The k-th
+// largest key is the cut: every key above it, then the earliest of its
+// equals until `topk` are taken.
+__device__ __forceinline__ u32 order_of(u32 b) {
+    const u32 mag = b & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0u;
+    if (mag == 0u) b = 0u;
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
-// `order_bits` of a score read as its bits: read as a float into the split
-// ranking's registers, +NaN's order bits came out unflipped (below +inf).
-__device__ __forceinline__ u32 order_of(u32 b) { return (b & 0x80000000u) ? ~b : (b | 0x80000000u); }
+__device__ __forceinline__ u32 order_bits(float v) { return order_of(__float_as_uint(v)); }
+
+// The `topk` largest of a row's `nkeys` scores, ascending by
+// index, `-1` past the end. The k-th largest score's bits are found a byte a
+// pass (a 256-bin histogram of the survivors, most significant byte first),
+// then every score above it and the first ties at it (in index order) take
+// their places by a block scan, -1 past those taken.
+
 
 // Block-wide exclusive prefix of `flag`, and the block's total.
 __device__ __forceinline__ int block_prefix(bool flag, int tid, int* warp_sums, int& total) {
@@ -89,7 +50,7 @@ __device__ __forceinline__ int block_prefix(bool flag, int tid, int* warp_sums, 
     return base + before;
 }
 
-__device__ __forceinline__ void select_top_radix(const float* __restrict__ frow, int nkeys,
+__device__ __forceinline__ void select_top(const float* __restrict__ frow, int nkeys,
                                                  int topk, i32* __restrict__ srow, int tid)
 {
     __shared__ int hist[256];
@@ -160,7 +121,7 @@ __device__ __forceinline__ void select_top_radix(const float* __restrict__ frow,
         int ties;
         const int tie_rank = ties_seen + block_prefix(tie, tid, warp_sums, ties);
         ties_seen += ties;
-        const bool take = j < nkeys && (u > prefix || (tie && tie_rank < need));
+        const bool take = j < nkeys && u != 0u && (u > prefix || (tie && tie_rank < need));
         int took;
         const int at = written + block_prefix(take, tid, warp_sums, took);
         if (take) srow[at] = j;

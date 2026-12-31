@@ -10,12 +10,12 @@
 // reads through the host's blocking twins (`take-blocking` / `read-blocking`)
 // and the guest's task simply blocks until the cell fills.
 
-import * as witChannel from 'pie:inferlet/channel@0.3.0';
-import * as witForward from 'pie:inferlet/forward@0.3.0';
-import * as witModel from 'pie:inferlet/model@0.3.0';
-import * as witPipeline from 'pie:inferlet/pipeline@0.3.0';
-import * as witWs from 'pie:inferlet/working-set@0.3.0';
-import * as witSession from 'pie:inferlet/session@0.3.0';
+import * as witChannel from 'pie:inferlet/channel@0.7.0';
+import * as witForward from 'pie:inferlet/forward@0.7.0';
+import * as witModel from 'pie:inferlet/model@0.7.0';
+import * as witPipeline from 'pie:inferlet/pipeline@0.7.0';
+import * as witWs from 'pie:inferlet/working-set@0.7.0';
+import * as witSession from 'pie:inferlet/session@0.7.0';
 
 import { Audio, Image } from '../media.js';
 import { Builder, DslChannel } from './builder.js';

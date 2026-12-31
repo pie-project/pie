@@ -1,7 +1,7 @@
 //! `attn.dense` over one stream's lanes, where another stream's lane comes
-//! first in the fire: the selection's lane bounds count the fire's rows, so
-//! its rows are read from where the bounds count them, not the window its
-//! own rows start at. An image lane, then two text lanes, each text lane's
+//! first in the fire: the selection's lane bounds count its rows packed, so
+//! its rows are packed, read between them, and laid back where the fire has
+//! them. An image lane, then two text lanes, each text lane's
 //! rows attending its own (q, k and v its embedded rows): against the
 //! host, and bit for bit the same whatever the lane in front holds, the
 //! lane behind it holds, or the fire before it held. A backend with no
@@ -36,7 +36,10 @@ impl ForwardHybrid for Attending {
         let table = Weight::sym("embed", [u64::from(VOCAB), u64::from(WIDTH)], Dtype::Bf16);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
         let x_txt = x.on(text.clone());
-        let o = ops::attn::dense(&x_txt, &x_txt, &x_txt, &txt.lane_indptr(), WIDTH, SCALE);
+        let perm = txt.row_permutation();
+        let packed = ops::gather::pack_rows(&x_txt, &perm);
+        let o = ops::attn::dense(&packed, &packed, &packed, &txt.lane_indptr(), WIDTH, SCALE);
+        let o = ops::gather::unpack_rows(&o, &perm);
         let x_img = ops::elemwise::cast(&x.on(!text), Dtype::F32);
         let out = Value::merge(vec![
             ops::elemwise::cast(&o, Dtype::F32),
@@ -85,7 +88,7 @@ fn a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s() 
             shape: None,
         };
         engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .and_then(|mut ticket| engine.settle_frame(&mut ticket).map(|()| ticket))
             .map(|ticket| {
                 ticket.steps[0]

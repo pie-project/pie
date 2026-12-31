@@ -5,8 +5,9 @@
 use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::ops::{attn, elemwise};
+use poem::ops::{attn, elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
+use poem_compiler::testing;
 use poem_ir::InputAxis;
 
 const HEADS: usize = 2;
@@ -27,6 +28,8 @@ impl ForwardHybrid for Gated {
     fn forward(&self, inputs: Input) {
         let x = inputs.input("x", Dtype::Bf16, InputAxis::Row, C as u32, None);
         let gate = inputs.input("gate", Dtype::F32, InputAxis::Row, HEADS as u32, None);
+        let perm = inputs.row_permutation();
+        let x = gather::pack_rows(&x, &perm);
         let table = elemwise::relative_bucket_bias(
             inputs.recorder(),
             &Weight::sym("bias", [BUCKETS as u64, HEADS as u64], Dtype::F32),
@@ -38,7 +41,7 @@ impl ForwardHybrid for Gated {
         let at = inputs.lane_indptr();
         let mask = attn::relative_bias(&table, MAX_LEN as u32, Some(&gate)).unwrap();
         let o = attn::ragged(&x, &x, &x, &at, &at, D as u32, 0.5, mask).unwrap();
-        poem::output("y", &o, None);
+        poem::output("y", &gather::unpack_rows(&o, &perm), None);
     }
 }
 
@@ -102,8 +105,7 @@ fn a_gate_scales_a_rows_relative_bias() {
             }
         }
     }
-    assert_eq!(got.len(), want.len());
-    let worst = (got.iter().zip(&want)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let worst = testing::worst(got, &want);
     // (bf16 rows: the attention's output rounds)
     assert!(worst < 1e-2, "max |delta| {worst}");
 }

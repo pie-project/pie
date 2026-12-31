@@ -24,6 +24,7 @@ pub fn gdn_device(ctx: &Ctx) -> GdnDevice {
         fused: tuning.ssm_gdn_fused_scan(),
         smem_optin: ctx.smem_per_block_optin(),
         scan_until: tuning.ssm_gdn_scan_until(),
+        wide: false,
     }
 }
 
@@ -380,7 +381,7 @@ fn gated_delta_chunked_split(
         op,
         Fire::at(kernel(
             GDN_CHUNK_SM80,
-            "::pie::ssm::gdn_chunk_h<::pie::ssm::state_bf16, 128, 128, 16>",
+            "::pie::ssm::gdn_chunk_h<128, 128, 16>",
         ))
         .apply(Launch::grid(
             [lanes * v_heads * (v_dim / BVT), 1, 1],
@@ -435,7 +436,6 @@ fn gated_delta_chunked_split(
 pub fn gated_delta_chunked_serial(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -445,7 +445,7 @@ pub fn gated_delta_chunked_serial(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     SERIAL_SCAN.with(|flag| flag.set(true));
-    let out = gated_delta_chunked(ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y);
+    let out = gated_delta_chunked(ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y);
     SERIAL_SCAN.with(|flag| flag.set(false));
     out
 }
@@ -458,7 +458,6 @@ thread_local! {
 pub fn gated_delta_chunked(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -468,21 +467,19 @@ pub fn gated_delta_chunked(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     gated_delta_chunked_inner(
-        ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y, false,
+        ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y, false,
     )
 }
 
 /// Runs `gated_delta_chunked` for a committed prefix `state` and optional
-/// speculative `tail`. When both run on the short serial `FP32_STATE` path over
+/// speculative `tail`. When both run on the short serial path over
 /// the same split boundary (`tail.begin_at == state.commit_len`), executes them
 /// in a single `EVAL_TAIL = true` kernel launch so speculative rows see the
-/// exact FP32 carried state (`S_{t-1}_bf16 + delta_{t-1}_fp32`) that `w=1`
-/// `gdn_step_carried` computes, while cutting GDN kernel launches in half.
+/// state as `gdn_step_carried` carries it, while cutting GDN kernel launches in half.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_chunked_with_tail(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     tail: Option<&RecurrentPool>,
@@ -497,7 +494,6 @@ pub fn gated_delta_chunked_with_tail(
         y.rows <= ctx.tuning().ssm_gdn_scan_until() || SERIAL_SCAN.with(core::cell::Cell::get);
     if let Some(t) = tail
         && scan
-        && state.fused_decay
         && k_dim <= BK_MAX_FLA
         && v_dim.is_multiple_of(32)
         && state.begin_at.is_absent()
@@ -510,16 +506,14 @@ pub fn gated_delta_chunked_with_tail(
         && t.slot_ids.ptr == state.slot_ids.ptr
     {
         return gated_delta_chunked_inner(
-            ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y, true,
+            ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y, true,
         );
     }
     gated_delta_chunked_inner(
-        ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, y, false,
+        ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, y, false,
     )?;
     if let Some(t) = tail {
-        gated_delta_chunked_inner(
-            ctx, qkv, z, gates, t, k_heads, v_heads, k_dim, v_dim, y, false,
-        )?;
+        gated_delta_chunked_inner(ctx, qkv, gates, t, k_heads, v_heads, k_dim, v_dim, y, false)?;
     }
     Ok(())
 }
@@ -528,7 +522,6 @@ pub fn gated_delta_chunked_with_tail(
 fn gated_delta_chunked_inner(
     ctx: &Ctx,
     qkv: RaggedTensor,
-    z: Tensor,
     gates: Tensor,
     state: &RecurrentPool,
     k_heads: u32,
@@ -542,17 +535,18 @@ fn gated_delta_chunked_inner(
 
     const BK_MAX_FLA: u32 = 128;
 
-    const BV_FLA: u32 = 128;
+    const BV_FLA: u32 = 32;
 
     const WARP_TILED_K_MAX: u32 = 256;
 
     const SCAN_WARPS: u32 = 4;
 
-    let _ = z;
-    dtype_dispatch!(OP, qkv.data.dtype, { Bf16 => () });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     // A short fire (a verify, a fold) scans its rows in order instead.
-    let device = gdn_device(ctx);
+    let device = GdnDevice {
+        wide: qkv.data.dtype == Dtype::F32,
+        ..gdn_device(ctx)
+    };
     let scanned = eval_tail || SERIAL_SCAN.with(core::cell::Cell::get);
     let (fire_rows, snapshots) = (y.rows, state.snapshots.count > 0);
     let walk_of = |device: GdnDevice| {
@@ -585,7 +579,7 @@ fn gated_delta_chunked_inner(
         let plane_at = plane(ctx, OP, "attn.ssm_gdn_wide_out", 2 * y.elements())?;
         let mut wide = Tensor::new(plane_at, y.rows, y.width, Dtype::F32);
         gated_delta_chunked_inner(
-            ctx, qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, &mut wide, eval_tail,
+            ctx, qkv, gates, state, k_heads, v_heads, k_dim, v_dim, &mut wide, eval_tail,
         )?;
         let width = stated(OP, y.width)?;
         let rows = nonzero(OP, "rows", y.rows)?;
@@ -601,6 +595,7 @@ fn gated_delta_chunked_inner(
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv.data, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = requests(OP, qkv)?;
+    f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
     let walk = match walk_of(device) {
         #[cfg(feature = "cuda")]
@@ -627,54 +622,16 @@ fn gated_delta_chunked_inner(
     if walk == GdnWalk::Split {
         return gated_delta_chunked_split(ctx, OP, &shape, &staged, qkv, state, y);
     }
-    if k_dim <= BK_MAX_FLA && v_dim.is_multiple_of(32) && state.fused_decay {
-        const BV_FAST: u32 = 32;
+    if k_dim <= BK_MAX_FLA && v_dim.is_multiple_of(BV_FLA) {
         seated(OP, state, "gdn_chunked_fla", true, true, true)?;
         let entry = if eval_tail {
-            "::pie::ssm::gdn_chunked_fla<::pie::ssm::state_bf16, 32, 128, true, true>"
+            "::pie::ssm::gdn_chunked_fla<true>"
         } else {
-            "::pie::ssm::gdn_chunked_fla<::pie::ssm::state_bf16, 32, 128, true, false>"
+            "::pie::ssm::gdn_chunked_fla<false>"
         };
         return ctx.fire(
             OP,
             Fire::at(kernel(GDN_CHUNK, entry)).apply(
-                Launch::grid([v_dim / BV_FAST, lanes, v_heads], [BV_FAST, 1, 1])
-                    .smem(2 * BK_MAX_FLA * FLOAT),
-            ),
-            &[
-                ArgValue::Ptr(staged.q_norm),
-                ArgValue::Ptr(staged.k_norm),
-                ArgValue::Ptr(staged.v),
-                ArgValue::Ptr(staged.g_log),
-                ArgValue::Ptr(staged.beta),
-                rows.arg(),
-                qkv.indptr.arg(),
-                y.arg(),
-                stated(OP, k_heads)?.arg(),
-                stated(OP, v_heads)?.arg(),
-                stated(OP, k_dim)?.arg(),
-                stated(OP, v_dim)?.arg(),
-                state.write_state.arg(),
-                state.commit_len.arg(),
-                state.write_state_mask.arg(),
-                state.begin_at.arg(),
-                state.fused_decay.arg(),
-                snap,
-                snap_rows,
-                snap_slots,
-                ctx.stage(),
-            ],
-        );
-    }
-    if k_dim <= BK_MAX_FLA && v_dim.is_multiple_of(BV_FLA) {
-        seated(OP, state, "gdn_chunked_fla", true, true, true)?;
-        return ctx.fire(
-            OP,
-            Fire::at(kernel(
-                GDN_CHUNK,
-                "::pie::ssm::gdn_chunked_fla<::pie::ssm::state_bf16, 128, 128>",
-            ))
-            .apply(
                 Launch::grid([v_dim / BV_FLA, lanes, v_heads], [BV_FLA, 1, 1])
                     .smem(2 * BK_MAX_FLA * FLOAT),
             ),
@@ -695,7 +652,6 @@ fn gated_delta_chunked_inner(
                 state.commit_len.arg(),
                 state.write_state_mask.arg(),
                 state.begin_at.arg(),
-                state.fused_decay.arg(),
                 snap,
                 snap_rows,
                 snap_slots,
@@ -714,11 +670,7 @@ fn gated_delta_chunked_inner(
         seated(OP, state, "gdn_chunked_warp_tiled", true, true, true)?;
         return ctx.fire(
             OP,
-            Fire::at(kernel(
-                GDN_CHUNK,
-                "::pie::ssm::gdn_chunked_warp_tiled<::pie::ssm::state_bf16, false>",
-            ))
-            .apply(Launch::grid(
+            Fire::at(kernel(GDN_CHUNK, "::pie::ssm::gdn_chunked_warp_tiled")).apply(Launch::grid(
                 [lanes, v_heads, v_dim.div_ceil(SCAN_WARPS)],
                 [SCAN_WARPS * WARP, 1, 1],
             )),
@@ -774,11 +726,8 @@ fn gated_delta_chunked_inner(
     };
     ctx.fire(
         OP,
-        Fire::at(kernel(
-            GDN_CHUNK,
-            "::pie::ssm::gdn_chunked<::pie::ssm::state_bf16, false>",
-        ))
-        .apply(Launch::grid([lanes, v_heads, 1], [GDN_BLOCK, 1, 1]).smem(2 * k_dim * FLOAT)),
+        Fire::at(kernel(GDN_CHUNK, "::pie::ssm::gdn_chunked"))
+            .apply(Launch::grid([lanes, v_heads, 1], [GDN_BLOCK, 1, 1]).smem(2 * k_dim * FLOAT)),
         &[
             ArgValue::Ptr(q_norm),
             ArgValue::Ptr(k_norm),
@@ -888,7 +837,7 @@ pub(crate) fn stated_scratch(
     if short > 0 {
         planes.extend(walked(GdnWalk::Staged, short));
     }
-    if !shape.steps_fused() {
+    if device.wide || !shape.steps_fused() {
         planes.extend(staged(StagePlanes::Step, u64::from(n.min(lanes))));
     }
     // each name at the most any fire asks of it
@@ -943,7 +892,7 @@ mod tests {
                     0,
                     lanes,
                     shape.v_heads * shape.k_dim * shape.v_dim,
-                    Dtype::Bf16,
+                    Dtype::F32,
                 ),
                 slot_ids: Tensor::new(0, lanes, 1, Dtype::I32),
                 slot_stride_elems: i64::from(shape.v_heads * shape.k_dim * shape.v_dim),
@@ -953,7 +902,6 @@ mod tests {
                 write_state_mask: Tensor::ABSENT,
                 commit_len: Tensor::ABSENT,
                 begin_at: Tensor::ABSENT,
-                fused_decay: false,
                 segments: crate::kernels_cuda::Segments::ONE,
                 snapshots: crate::kernels_cuda::Snapshots::NONE,
             };
@@ -964,7 +912,6 @@ mod tests {
                     data: Tensor::new(0, rows, conv, Dtype::Bf16),
                     indptr: Tensor::new(0, lanes + 1, 1, Dtype::I32),
                 },
-                Tensor::ABSENT,
                 Tensor::new(0, rows, 2 * shape.v_heads, Dtype::F32),
                 &pool,
                 shape.k_heads,

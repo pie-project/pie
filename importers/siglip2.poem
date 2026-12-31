@@ -4,8 +4,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   base_patch16_224  google/siglip2-base-patch16-224@75de2d55
 
-load("../models/siglip2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
+load("./lib/codec.poem", "flattened", "read_wb")
 
 def read_encoder_layers(b, layers, prefix):
     for l, w in enumerate(layers):
@@ -28,6 +27,8 @@ def read_hf(b, s, c):
     read_encoder_layers(b, t.layers, "text_model")
     read_wb(b, t.final_ln, "text_model.final_layer_norm")
     read_wb(b, t.head, "text_model.head")
+    b.read_expr(t.logit_scale, flattened("logit_scale", [1]))
+    b.read_expr(t.logit_bias, flattened("logit_bias", [1]))
     v = s.vision
     b.read_expr(v.patch_embed.w, flattened("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
     b.read(v.patch_embed.bias, "vision_model.embeddings.patch_embedding.bias")
@@ -50,15 +51,13 @@ def read_hf(b, s, c):
     read_wb(b, h.fc1, "vision_model.head.mlp.fc1")
     read_wb(b, h.fc2, "vision_model.head.mlp.fc2")
 
-def checkpoints(b, s, m):
-    """Transformers' `SiglipModel` checkpoint, read onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """Transformers' `SiglipModel` checkpoint, read onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("vision_model.head.probe")
                 and has("vision_model.embeddings.patch_embedding.weight")
@@ -67,3 +66,15 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is.
+    return {
+        "{}.layers.*.fc*.w".format(tower): compute(target)
+        for tower, inter in [("text", c.t_inter), ("vision", c.v_inter)]
+        if inter % 64 != 0
+    }
+
+# The file that answers for it.
+serves = "embed.wasm"

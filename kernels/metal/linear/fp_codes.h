@@ -34,6 +34,25 @@ inline float4 fp_e4m3x4(uint word) {
                 fp_e4m3((word >> 16) & 0xffu), fp_e4m3(word >> 24));
 }
 
+// The block formats a kernel takes as a number (1 to 4 as the routed tiles
+// count them): e2m1 codes under e8m0 exponents (MXFP4) or e4m3 scales
+// (NVFP4), and e4m3 codes under e8m0 exponents (MXFP8 a row's 32, or a 128-
+// or 32-square block) or f32 factors (a 128-square block, or a row's 128).
+constant constexpr int FP_MXFP4 = 1, FP_NVFP4 = 2, FP_MXFP8 = 3, FP_TILE = 4, FP_ROW = 7,
+                       FP_B128 = 8, FP_B32 = 9;
+
+// The columns and the rows one scale covers, and its bytes.
+constexpr int fp_scale_columns(int format) {
+  return format == FP_NVFP4 ? 16
+         : format == FP_MXFP4 || format == FP_MXFP8 || format == FP_B32 ? 32
+                                                                       : 128;
+}
+constexpr int fp_scale_rows(int format) {
+  return format == FP_TILE || format == FP_B128 ? 128 : format == FP_B32 ? 32 : 1;
+}
+constexpr int fp_scale_bytes(int format) { return format == FP_TILE || format == FP_ROW ? 4 : 1; }
+constexpr bool fp_bytes(int format) { return format == FP_MXFP8 || format == FP_TILE || format >= FP_ROW; }
+
 inline float fp_e8m0(uint code) {
   return code == 0xffu ? NAN : as_type<float>(code == 0u ? 0x00400000u : code << 23);
 }

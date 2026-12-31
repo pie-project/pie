@@ -136,11 +136,7 @@ impl Model {
         Ok(Opened {
             prompt,
             guide,
-            read: Plain::new(
-                req,
-                |token| inferlet::model::token_bytes(&[token]).concat(),
-                self.think,
-            ),
+            read: Plain::new(req, inferlet::tokenizer::said, self.think),
         })
     }
 }

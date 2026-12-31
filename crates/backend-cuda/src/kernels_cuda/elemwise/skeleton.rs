@@ -28,7 +28,7 @@ pub const MAX_WIDTH: u32 = BLOCK * VEC_WIDTH * MAX_PER;
 
 /// `pie::elemwise::Plane`, field for field: a plane's first element, how
 /// far apart its rows sit, in elements, the ids its rows are picked by
-/// (0: each row its own), the vectors of 8 it repeats every (0: as wide as
+/// (0: each row its own), the elements it repeats every (0: as wide as
 /// the row), and its rows, the ids' bound (an id past them picks row 0, as
 /// the gather kernels pick it).
 #[repr(C)]
@@ -159,7 +159,7 @@ impl Plane {
             base: t.ptr,
             row_stride: 0,
             ids: 0,
-            period: t.rows.saturating_mul(t.width) / VEC_WIDTH,
+            period: t.rows.saturating_mul(t.width),
             bound: 0,
             store: Store::WHOLE,
         }
@@ -486,6 +486,14 @@ pub(crate) fn fire(
         );
     if !rowed.all(|(p, wide)| aligned16(p.base) && p.row_stride % if wide { 4 } else { 8 } == 0) {
         return Err(refuse(op, "a plane is not 16-byte aligned at every row"));
+    }
+    let within =
+        |(k, p): (u32, &Plane)| (ones >> k) & 1 == 0 && !p.period.is_multiple_of(VEC_WIDTH);
+    if (0u32..).zip(ins).any(within) {
+        return Err(refuse(
+            op,
+            format!("a weight repeats within a vector of {VEC_WIDTH}"),
+        ));
     }
     // `pie::elemwise::Planes<IN, OUT>`: the planes, then the width and the
     // skeleton's rows, the parts and the table's floats, two to an 8-byte

@@ -46,11 +46,7 @@ impl<'v> StarlarkValue<'v> for DtypeValue {
     }
 }
 
-/// The name a dtype is spelled by.
-#[must_use]
-pub fn word(dtype: Dtype) -> String {
-    format!("{dtype:?}").to_lowercase()
-}
+pub use crate::args::word;
 
 /// The name a precision is spelled by: its dtype's, then what it quantizes
 /// its activations to (`nvfp4a4`).
@@ -220,6 +216,17 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         })
     }
 
+    /// The weight's row beside one `n` times as wide, over and over
+    /// (`a b a b`).
+    fn tiled(
+        this: &WeightValue,
+        #[starlark(require = pos)] n: u32,
+    ) -> anyhow::Result<crate::star::forward::ValueHandle> {
+        let w = crate::star::forward::lift_weight(&this.0)?;
+        crate::star::forward::dsl("tiled", || crate::ops::rows::tiled(&w, n))
+            .map(crate::star::forward::hold)
+    }
+
     /// The weight is cut along its last axis between ranks.
     fn rows(this: &WeightValue) -> anyhow::Result<WeightValue> {
         crate::star::forward::dsl("rows", || WeightValue::new(this.0.clone().rows()))
@@ -281,12 +288,13 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             },
         ))
     }
-    /// Cast this weight into a trace value of `dtype` during forward tracing.
+    /// Cast this weight into a trace value of `dtype` during forward tracing,
+    /// the one the program computes in where none is stated.
     fn cast(
         this: &WeightValue,
-        #[starlark(require = pos)] to: &DtypeValue,
+        #[starlark(require = pos)] to: Option<Value<'_>>,
     ) -> anyhow::Result<crate::star::forward::ValueHandle> {
-        crate::star::forward::weight_cast(&this.0, to.0)
+        crate::star::forward::weight_cast(&this.0, crate::star::forward::cast_to(to)?)
     }
 
     /// Reuse this weight as a callable linear projection (`matmul`) sharing

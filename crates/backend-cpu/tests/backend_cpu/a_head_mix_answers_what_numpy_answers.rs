@@ -9,7 +9,7 @@ use poem_ir::{Linear, Operation, Platform, Request};
 
 const ENTRY: &str = r#"
 def forward(s, inputs):
-    x = ops.gather.reshape(inputs.input("x", dtype.bf16, "row", 6), [3, 2])
+    x = ops.gather.reshape(inputs.input("x", "row", 6, dtype.bf16), [3, 2])
     output("nh", ops.gather.reshape(ops.linear.einsum("mhd,nh->mnd", x, s.nh), [8]))
     output("hn", ops.gather.reshape(ops.linear.einsum("mhd,hn->mnd", x, s.hn), [8]))
 

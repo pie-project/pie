@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <math_constants.h>
+#include "window.cuh"
 
 // The paged latent attention on Hopper's wgmma (`kernel.sdpa.mla_wgmma`):
 // `mla_mma_paged_kernel`'s rows, selections, causal bound, windows and
@@ -104,24 +105,15 @@ __device__ __forceinline__ int at_of(int r, int c) {
 
 /// Arguments and grid as `mla_mma_paged_kernel` takes them, but a CTA 64
 /// heads (`blockIdx.x` a group of 64) and 256 threads.
-__global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
-    const __nv_bfloat16* __restrict__ q_nope,
-    const __nv_bfloat16* __restrict__ q_pe,
-    const __nv_bfloat16* __restrict__ ckv_pages,
-    const __nv_bfloat16* __restrict__ kpe_pages,
-    const std::uint32_t* __restrict__ qo_indptr,
-    const std::uint32_t* __restrict__ kv_page_indices,
+__device__ __forceinline__ void mla_wgmma_paged_kernel_rows(
+    Live live, const __nv_bfloat16* __restrict__ q_nope, const __nv_bfloat16* __restrict__ q_pe,
+    const __nv_bfloat16* __restrict__ ckv_pages, const __nv_bfloat16* __restrict__ kpe_pages,
+    const std::uint32_t* __restrict__ qo_indptr, const std::uint32_t* __restrict__ kv_page_indices,
     const std::uint32_t* __restrict__ kv_page_indptr,
-    const std::uint32_t* __restrict__ kv_last_page_lens,
-    __nv_bfloat16* __restrict__ o,
-    float* __restrict__ lse,
-    __nv_bfloat16* __restrict__ part_o,
-    float* __restrict__ part_lse,
-    const std::int32_t* __restrict__ selection, int top_k, int dense,
-    int R, int H, int page_size, long long ckv_stride, long long kpe_stride,
-    float sm_scale, bool causal,
-    const std::uint32_t* __restrict__ win)
-{
+    const std::uint32_t* __restrict__ kv_last_page_lens, __nv_bfloat16* __restrict__ o,
+    float* __restrict__ lse, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_lse,
+    const std::int32_t* __restrict__ selection, int top_k, int dense, int R, int H, int page_size,
+    long long ckv_stride, long long kpe_stride, float sm_scale, bool causal) {
     extern __shared__ __align__(16) unsigned char wg_smem_raw[];
     unsigned char* smem = reinterpret_cast<unsigned char*>(
         (reinterpret_cast<unsigned long long>(wg_smem_raw) + 1023) & ~1023ull);
@@ -144,9 +136,8 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
     // The rows last first: a causal prefill's late rows read the most tiles,
     // and the light early ones then fill the last wave.
     const int t = static_cast<int>(gridDim.y - 1 - blockIdx.y);
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    if (live.past(t)) return;
+    R = static_cast<int>(live.lanes(R));
     const int h0 = blockIdx.x * kH;
 
     if (tid == 0) { s_misc[0] = 0; s_misc[1] = 0; }
@@ -165,7 +156,7 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
     const int abs_q = kv_len - new_tokens + (t - qo_lo);
     const int j_end = causal ? (abs_q + 1) : kv_len;
     const std::int32_t* srow =
-        selection != nullptr ? selection + static_cast<long long>(t_row) * top_k : nullptr;
+        selection != nullptr ? selection + static_cast<long long>(t) * top_k : nullptr;
     if (srow != nullptr && dense != 0 && j_end <= top_k) srow = nullptr;
     if (srow != nullptr) {
         int last = 0;
@@ -185,7 +176,7 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
     for (int i = tid; i < kH * (kD / 8); i += kThreads) {
         const int row = i / (kD / 8);
         const int ch = i % (kD / 8);
-        const long long qh = static_cast<long long>(t_row) * H + h0 + row;
+        const long long qh = static_cast<long long>(t) * H + h0 + row;
         const void* src = ch < kCkv / 8
             ? static_cast<const void*>(q_nope + qh * kCkv + ch * 8)
             : static_cast<const void*>(q_pe + qh * kKpe + (ch - kCkv / 8) * 8);
@@ -224,13 +215,13 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
             const int row = i / (kD / 8);
             const int ch = i % (kD / 8);
             const long long slot = slots[row];
-            const bool live = slot >= 0;
-            const long long page = live ? slot >> 16 : 0;
-            const long long cell = live ? slot & 0xffff : 0;
+            const bool lands = slot >= 0;
+            const long long page = lands ? slot >> 16 : 0;
+            const long long cell = lands ? slot & 0xffff : 0;
             const void* src = ch < kCkv / 8
                 ? static_cast<const void*>(ckv_pages + page * ckv_stride + cell * kCkv + ch * 8)
                 : static_cast<const void*>(kpe_pages + page * kpe_stride + cell * kKpe + (ch - kCkv / 8) * 8);
-            cp16(dst + at_of(row, ch), src, live);
+            cp16(dst + at_of(row, ch), src, lands);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -386,7 +377,7 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
     float* lse_at = split ? part_lse : lse;
     __nv_bfloat16* o_at = split ? part_o : o;
     const long long unit =
-        split ? static_cast<long long>(t_row) * splits + blockIdx.z : static_cast<long long>(t_row);
+        split ? static_cast<long long>(t) * splits + blockIdx.z : static_cast<long long>(t);
     if (lse_at != nullptr && wg == 0 && c == 0) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -405,6 +396,24 @@ __global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
             *reinterpret_cast<__nv_bfloat162*>(orow + 8 * j + 2 * c) = v;
         }
     }
+}
+
+__global__ __launch_bounds__(kThreads, 1) void mla_wgmma_paged_kernel(
+        const __nv_bfloat16* __restrict__ q_nope, const __nv_bfloat16* __restrict__ q_pe,
+        const __nv_bfloat16* __restrict__ ckv_pages, const __nv_bfloat16* __restrict__ kpe_pages,
+        const std::uint32_t* __restrict__ qo_indptr,
+        const std::uint32_t* __restrict__ kv_page_indices,
+        const std::uint32_t* __restrict__ kv_page_indptr,
+        const std::uint32_t* __restrict__ kv_last_page_lens, __nv_bfloat16* __restrict__ o,
+        float* __restrict__ lse, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_lse,
+        const std::int32_t* __restrict__ selection, int top_k, int dense, int R, int H,
+        int page_size, long long ckv_stride, long long kpe_stride, float sm_scale, bool causal,
+        FireWindow win) {
+    windowed<&mla_wgmma_paged_kernel_rows>(
+        win, by_rows(q_nope, 1ull * H * kCkv), by_rows(q_pe, 1ull * H * kKpe), ckv_pages, kpe_pages,
+        qo_indptr, kv_page_indices, kv_page_indptr, kv_last_page_lens, by_rows(o, 1ull * H * kCkv),
+        by_rows(lse, H), part_o, part_lse, by_rows(selection, top_k), top_k, dense, R, H, page_size,
+        ckv_stride, kpe_stride, sm_scale, causal);
 }
 
 }

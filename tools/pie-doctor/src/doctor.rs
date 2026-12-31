@@ -315,28 +315,21 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    let arch = match worker.model.arch() {
-        Ok(arch) => match arch.open() {
-            Ok(program) => {
-                out.push(("arch".into(), program.identity(), Status::Pass));
-                Some(arch)
-            }
-            Err(why) => {
-                out.push(("arch".into(), why.0, Status::Fail));
-                None
-            }
-        },
-        Err(why) => {
-            out.push(("arch".into(), format!("{why:#}"), Status::Fail));
-            None
+    let stated = worker.model.stated().ok();
+    match server::weights::resolve(&worker.model.weights, stated.as_ref()) {
+        Ok(resolved) => {
+            out.push((
+                "weights".into(),
+                format!("artifact {}", crate::ui::short_path(resolved.path())),
+                Status::Pass,
+            ));
+            let opened = (worker.model.arch(resolved.path()))
+                .and_then(|(arch, _)| arch.open().map_err(|why| anyhow::anyhow!(why.0)));
+            out.push(match opened {
+                Ok(program) => ("arch".into(), program.identity(), Status::Pass),
+                Err(why) => ("arch".into(), format!("{why:#}"), Status::Fail),
+            });
         }
-    };
-    match server::weights::resolve(&worker.model.weights, arch.as_ref()) {
-        Ok(resolved) => out.push((
-            "weights".into(),
-            format!("artifact {}", crate::ui::short_path(resolved.path())),
-            Status::Pass,
-        )),
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),
     }
     let kind = worker.engine.kind.as_str();

@@ -123,20 +123,22 @@ pub fn worker_metrics() -> String {
     )
 }
 
+/// [`exit_code`], as `main` answers it.
+pub fn exit_status(error: &anyhow::Error) -> ExitCode {
+    ExitCode::from(exit_code(error))
+}
+
 /// Exit status for a failed worker daemon: `3` when the device budget does not
 /// hold the model (`engine::Error::DoesNotFit`), else `1`.
-pub fn exit_status(error: &anyhow::Error) -> ExitCode {
+#[must_use]
+pub fn exit_code(error: &anyhow::Error) -> u8 {
     let does_not_fit = error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<engine::Error>(),
             Some(engine::Error::DoesNotFit { .. })
         )
     });
-    if does_not_fit {
-        ExitCode::from(3)
-    } else {
-        ExitCode::FAILURE
-    }
+    if does_not_fit { 3 } else { 1 }
 }
 
 /// Default engine kind compiled into this binary.

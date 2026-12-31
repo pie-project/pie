@@ -4,8 +4,9 @@
 // over `pie:inferlet/model` — there is no model handle to load or pass
 // around.
 
-import * as _model from 'pie:inferlet/model@0.3.0';
-import type { LaneDecl, SwitchDecl } from 'pie:inferlet/model@0.3.0';
+import * as _forward from 'pie:inferlet/forward@0.7.0';
+import * as _model from 'pie:inferlet/model@0.7.0';
+import type { LaneDecl, SwitchDecl } from 'pie:inferlet/model@0.7.0';
 
 // The tokenizer surface lives in the sibling `tokenizer` module and is
 // re-exported here, so `model.encode`/`model.decode` read off `model` the way
@@ -107,6 +108,20 @@ export function rsStateSize(): number {
 
 // -- lanes and what a model publishes -----------------------------------------
 
+/** The adapters served beside the model, by the names `adapter` takes. */
+export function adapters(): string[] {
+  return _model.adapters();
+}
+
+/**
+ * Compute every working set made from here on, and every pass binding none, with the
+ * served adapter `name`; with none, by the model alone. Throws where none of the name
+ * is served.
+ */
+export function adapter(name?: string): void {
+  _forward.adapter(name);
+}
+
 /** Every switch the bound model declares; each value list's first is its default. */
 export function switches(): SwitchDecl[] {
   return _model.switches();
@@ -194,6 +209,11 @@ export function maxPassClips(): number {
   return _model.maxPassClips();
 }
 
+/** The voxel rows one pass of lanes of these `[name, value]` switches binds, across all its clips; 0 for a lane that reads none. */
+export function maxPassVoxels(switches: Array<[string, string]>): number {
+  return _model.maxPassVoxels(switches);
+}
+
 export type {
   InputAxis,
   InputDecl,
@@ -201,4 +221,4 @@ export type {
   OutputDecl,
   RowCount,
   SwitchDecl,
-} from 'pie:inferlet/model@0.3.0';
+} from 'pie:inferlet/model@0.7.0';

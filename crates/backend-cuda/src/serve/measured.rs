@@ -304,8 +304,8 @@ pub(crate) fn conclude(
     )))
 }
 
-/// The records under `cache_dir` (`$PIE_HOME/cache`) this build made,
-/// copied into `out`'s `bodies/` for a build to carry (`pie tune export
+/// The records under `cache_dir` (`<cache_dir>`) this build made,
+/// copied into `out`'s `bodies/` for a build to carry (`pie-tune export
 /// --engine cuda`): the names copied. A record another build made keys no
 /// load of this one, and is left.
 pub(crate) fn export(cache_dir: &Path, out: &Path) -> std::io::Result<Vec<String>> {

@@ -12,6 +12,7 @@ use checkpoint::contract::ModelContract;
 use engine::chunk::Evacuation;
 use poem::{Dtype, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::Trace;
 
 pub const PAGE: u32 = 16;
@@ -78,6 +79,9 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
         .collect();
     planes.retain(|param| !made.contains(&param.name));
     planes.sort_by(|a, b| a.name.cmp(&b.name));
+    let routed: std::collections::BTreeMap<&str, u32> = (trace.expert_tables().into_iter())
+        .map(|(param, experts)| (trace.params[param as usize].name.as_str(), experts))
+        .collect();
     for param in planes {
         let shape = poem::Weight::of_plane(param).shape;
         let count = shape.iter().product::<u64>() as usize;
@@ -108,9 +112,20 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
                     .flat_map(|_| value(next()).to_le_bytes())
                     .collect(),
             ),
-            // Ids (a hash router's token-to-expert table): all 0, an id
-            // every table holds.
-            Dtype::I64 => (ztensor::Leaf::I(64), vec![0u8; 8 * count]),
+            // Ids: a hash router's token-to-expert table's of the model's own
+            // experts, sixteen at most, a row's all apart; an n-gram memory's
+            // map's of the first sixteen.
+            Dtype::I64 => {
+                let ids = routed.get(param.name.as_str()).map_or(16, |&n| n.min(16));
+                let ids = u64::from(ids.max(1));
+                let step = if ids % 5 == 0 { 1 } else { 5 };
+                (
+                    ztensor::Leaf::I(64),
+                    (0..count as u64)
+                        .flat_map(|at| (at * step % ids).to_le_bytes())
+                        .collect(),
+                )
+            }
             Dtype::I32 => (ztensor::Leaf::I(32), vec![0u8; 4 * count]),
             // e4m3 codes of a small magnitude, each finite.
             Dtype::E4m3 => (
@@ -177,6 +192,7 @@ def model():
             tied = True,
             theta = 1000000.0,
             norm_eps = 1e-6,
+            dtype = None,
         ),
         drafters = [],
     )
@@ -232,7 +248,6 @@ pub fn fixture_deployed(
     let trace = match program {
         Some(program) => {
             let knobs = poem::star::Knobs {
-                weights: Some(Dtype::Bf16),
                 kv: Some(deploy.kv),
                 layers: deploy.layers,
                 ..poem::star::Knobs::default()
@@ -245,6 +260,30 @@ pub fn fixture_deployed(
             .map_err(|why| why.0),
     }
     .unwrap_or_else(|why| panic!("`{model}` traces: {why}"));
+    fixture_of(trace, model, variant)
+}
+
+/// [`DENSE`] with a place for an adapter's correction at each of its `linear`s:
+/// a lane that brings one runs them, over rows that start past those of the
+/// lanes that bring none.
+pub fn corrected() -> Fixture {
+    let program = dense();
+    let knobs = poem::star::Knobs {
+        kv: Some(Dtype::Bf16),
+        ..poem::star::Knobs::default()
+    };
+    let places = (program.linears(backend::PLATFORM, &knobs)).expect("its linears are named");
+    let knobs = poem::star::Knobs {
+        adapters: places.into_iter().map(|path| (path, 16)).collect(),
+        ..knobs
+    };
+    let trace = (program.trace(DENSE, backend::PLATFORM, &knobs))
+        .unwrap_or_else(|why| panic!("`{DENSE}` traces: {why:#}"));
+    fixture_of(trace, DENSE, "-corrected")
+}
+
+/// The fixture of `trace`, `model`'s ([`fixture_deployed`]).
+pub fn fixture_of(trace: Trace, model: &str, variant: &str) -> Fixture {
     // The written checkpoints are the same bits every time (written from the
     // trace alone), so every run shares one directory: a copy per process or per
     // test would be gigabytes each. `$PIE_VK_FIXTURES` (`$PIE_WGPU_FIXTURES`) names
@@ -260,7 +299,16 @@ pub fn fixture_deployed(
             Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
         )
     });
-    let stem = format!("{model}{variant}-{}", deploy.layers.unwrap_or(0));
+    // Named by the planes it holds: a program that changes them reads no file
+    // an earlier one left.
+    let planes: Vec<_> = trace.params.iter().map(|p| (p, p.format)).collect();
+    let mut held = format!("{planes:?}");
+    // (and by the experts its ids are of)
+    let routed = trace.expert_tables();
+    if !routed.is_empty() {
+        held += &format!("{routed:?}");
+    }
+    let stem = format!("{model}{variant}-{:016x}", fnv(&held));
     let container = dir.join(if encoded {
         format!("{stem}.serving.zt")
     } else {
@@ -343,6 +391,8 @@ static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     reason = "the lock guards no state, so a holder that panicked left none half-written"
 )]
 fn loading() -> std::sync::MutexGuard<'static, ()> {
+    // (the rates first: they are timed before the test holds a device)
+    crate::gpu::profiles();
     crate::gpu::share();
     LOADING
         .lock()
@@ -458,6 +508,7 @@ fn boot<'a>(
         profile: None,
         page_size: page,
         context,
+        declared: None,
         slots: SEATS,
         runahead: engine::runahead::Runahead::F1,
         device,
@@ -599,6 +650,147 @@ fn seats(model: &str, layers: Option<u32>) {
 #[test]
 fn a_dense_miniature_serves_two_lanes() {
     seats(DENSE, None);
+}
+
+/// A quantized head of an odd count of columns, whose rows share words, lands
+/// what the head of one column more does in the columns both have: of one row
+/// and of two lanes', its rows laid from inside a word. 1031 columns leave
+/// seven past the whole 256s, 263 seven past the first.
+#[test]
+fn a_quantized_head_of_an_odd_width_answers_as_an_even_one_does() {
+    let deploy = poem_compiler::catalog::one_rank(Dtype::U4g64, Dtype::Bf16);
+    for odd in [263u32, 1031] {
+        let mut answers = Vec::new();
+        for vocab in [odd, odd + 1] {
+            let model = format!(
+                "falcon(size=11b,layers=1,vocab={vocab},hidden=256,q_heads=2,kv_heads=1,inter=512)"
+            );
+            let fixture = fixture_deployed(None, &model, &deploy, "");
+            let head = fixture.trace.params.iter().find(|p| p.name == "head");
+            assert_eq!(head.map(|head| head.dtype), Some(Dtype::U4g64));
+            let Some(mut shell) = load(&fixture, CONTEXT) else {
+                return;
+            };
+            let trace = &fixture.trace;
+            let mut rows = Vec::new();
+            for slot in [0, 1] {
+                shell.open(slot).expect("the slot opens");
+                let prompt = [7, 11, 13].map(|token| token + slot);
+                let got = shell.fire_seated(&[seat(trace, slot, 0, &prompt)]);
+                rows.extend(got.expect("the prompt lands"));
+            }
+            for held in 3..6 {
+                let token = [held * 5];
+                let lanes = [0, 1].map(|slot| seat(trace, slot, held, &token));
+                rows.extend(shell.fire_seated(&lanes).expect("the step lands"));
+            }
+            answers.push(rows);
+        }
+        let [got, want] = &answers[..] else {
+            unreachable!()
+        };
+        for (at, (got, want)) in got.iter().zip(want).enumerate() {
+            assert_eq!((got.len(), want.len()), (odd as usize, odd as usize + 1));
+            let top = want.iter().fold(0.0f32, |top, v| top.max(v.abs()));
+            for (column, (a, b)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    top > 0.0 && (a - b).abs() <= top / 64.0,
+                    "{odd} columns, row {at}, column {column}: {a} against {b}"
+                );
+            }
+        }
+    }
+}
+
+/// The fires of two lanes, the first past a 32-row ring from its prompt on
+/// and round it again, the second behind it: prompts alone, steps together,
+/// and a prompt's rows beside a step.
+pub fn past_the_ring() -> Vec<Vec<(u32, Vec<u32>)>> {
+    let mut at = [0u32; 2];
+    let mut run = |slot: u32, rows: u32| {
+        let from = at[slot as usize];
+        at[slot as usize] += rows;
+        let token = |t: u32| (t * 37 + 11 + slot * 101) % 2000;
+        (slot, (from..from + rows).map(token).collect::<Vec<u32>>())
+    };
+    let mut fires = vec![vec![run(0, 64)], vec![run(0, 26)], vec![run(1, 20)]];
+    fires.extend((0..6).map(|_| vec![run(0, 1), run(1, 1)]));
+    fires.push(vec![run(0, 1), run(1, 30)]);
+    fires.extend((0..40).map(|_| vec![run(0, 1), run(1, 1)]));
+    fires
+}
+
+/// A family that keeps several kv rows a windowed layer, cut and narrowed:
+/// every expert taken so no rounding tips a route, its window 32 rows and a
+/// block pooled over no more.
+pub const RINGED: (&str, &str) = (
+    "ernie5",
+    "size=flash,layers=8,experts=16,top_k=16,window=32,pool_ratio=32,hidden=1024,vocab=2048,\
+     dense_inter=1024,moe_latent=256,moe_inter=256,shared_inter=256",
+);
+
+/// `family` of the arguments `args` spells (`k=v,k=v`).
+pub fn cut_to(family: &str, args: &str) -> poem::star::Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let args = args.split(',').fold(poem::Args::new(), |args, arg| {
+        let (key, value) = arg.trim().split_once('=').expect("an argument");
+        let value = (value.parse()).map_or_else(|_| poem::Arg::Str(value.into()), poem::Arg::Int);
+        args.with(key, value)
+    });
+    poem::star::Program::open(&poem::star::Source::dir(&models), &format!("{family}.poem"))
+        .and_then(|program| program.with_args(&args))
+        .unwrap_or_else(|why| panic!("`{family}` opens: {why:#}"))
+}
+
+/// A windowed layer's ring holds each of its kv rows apart, and a lane past
+/// the ring's length answers what one whose rows are all kept does.
+#[test]
+fn a_ring_of_several_kv_rows_answers_as_the_full_rows_do() {
+    let (family, args) = RINGED;
+    let tag = format!("{family}-ringed");
+    let mut fixture = fixture_in(Some(&cut_to(family, args)), &tag, None, "");
+    let mut answers = Vec::new();
+    for full in [false, true] {
+        if full {
+            for row in &mut fixture.trace.caches {
+                if let poem_ir::CacheRow::Kv { window, .. } = row {
+                    assert!(window.is_none_or(|w| w <= 32), "{family}: {window:?}");
+                    *window = None;
+                }
+            }
+        }
+        let Some(mut shell) = load(&fixture, CONTEXT) else {
+            return;
+        };
+        shell.open(0).expect("the slot opens");
+        shell.open(1).expect("the slot opens");
+        let mut rows = Vec::new();
+        let mut at = [0u32; 2];
+        for fire in past_the_ring() {
+            let lanes: Vec<Seated<'_>> = (fire.iter())
+                .map(|(slot, tokens)| {
+                    let from = &mut at[*slot as usize];
+                    let lane = seat(&fixture.trace, *slot, *from, tokens);
+                    *from += tokens.len() as u32;
+                    lane
+                })
+                .collect();
+            rows.extend(shell.fire_seated(&lanes).expect("the fire lands"));
+        }
+        dump(&format!("{tag}{}", if full { "-full" } else { "" }), &rows);
+        answers.push(rows);
+    }
+    let [ringed, full] = &answers[..] else {
+        unreachable!("two loads")
+    };
+    for (at, (got, want)) in ringed.iter().zip(full).enumerate() {
+        let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+        let off = (got.iter().zip(want)).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
+        assert!(
+            off <= 0.03,
+            "{family}: row {at} stands {off} from the full rows'"
+        );
+    }
 }
 
 /// Every fire is served from what the load built: on each family, at every
@@ -844,6 +1036,26 @@ fn serve_refs(
     rows
 }
 
+/// A lane that names no record (ref 0 a piece) of a class that reads
+/// recurrent state is refused by name, never served as one that holds none.
+#[test]
+fn a_lane_that_reads_state_and_names_none_is_refused() {
+    let fixture = fixture("qwen35", Some(4));
+    let Some(mut shell) = load(&fixture, CONTEXT) else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let none = vec![0; shell.pools().pieces() as usize];
+    let refused = shell
+        .fire_seated(&[Seated {
+            refs: true,
+            record: Some(&none),
+            ..seat(&fixture.trace, 0, 0, &[1, 2, 3])
+        }])
+        .expect_err("the lane is refused");
+    assert!(refused.to_string().contains("null record"), "{refused}");
+}
+
 /// A model served out of the chunk pool lands the same logits, bit for bit,
 /// wherever its slots sit: in the seats' own runs, or scattered over chunks
 /// the runtime names by slot refs in a segment of their own, those chunks
@@ -961,10 +1173,7 @@ pub fn near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
     for (at, (got, want)) in got.iter().zip(want).enumerate() {
         assert_eq!(got.len(), want.len(), "{what}: row {at}'s logits");
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
-        let err = got
-            .iter()
-            .zip(want)
-            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let err = testing::worst(got, want);
         worst = worst.max(err / scale);
         assert!(
             err <= scale / 64.0,
@@ -1062,7 +1271,7 @@ fn dense_rows(fixture: &Fixture, page: u32, prompt: &[u32], tokens: &[u32]) -> V
 /// into fires (bf16 rounding through its random weights, F77).
 #[test]
 fn a_windowed_layer_answers_what_one_dense_fire_does() {
-    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
+    const MODEL: &str = "gemma4(audio=false,layers=1,size=e4b,vision=false)";
     let fixture = narrowed(MODEL, None, "64 if win != None else win", "-window64");
     let prompt = windowed_prompt();
     let Some((rows, tokens)) = windowed_rows(&fixture, PAGE, None, &prompt, 16, None) else {
@@ -1112,6 +1321,79 @@ fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
         .unwrap_or_else(|why| panic!("`{model}` opens: {why:#}"))
 }
 
+/// A load of a declared context past its boot's lays a fire's page tables for
+/// its lanes at the boot's: a step that fills them, one lane near the whole
+/// context beside seven short ones, answers bit for bit as a load of that
+/// context stated, whose tables hold every lane at it. Of a model that keeps
+/// every row, and of one read through a window shorter than either, whose
+/// lanes page their buffers too.
+#[test]
+fn a_step_that_fills_a_declared_contexts_tables_answers_as_a_stated_ones() {
+    const LANES: u32 = 8;
+    const LONG: u32 = 1024;
+    const ROWS: u32 = 20;
+    const SLIDING: &str = "gemma4(audio=false,layers=1,size=e4b,vision=false)";
+    // (63, 10, 10 and five times 9 pages: the 8 lanes' 16 each)
+    let held = [980, 136, 136, 120, 120, 120, 120, 120];
+    let pages: u32 = held.iter().map(|&held| (held + ROWS).div_ceil(PAGE)).sum();
+    assert_eq!(pages, LANES * CONTEXT / PAGE);
+    let sliding = narrowed(SLIDING, None, "64 if win != None else win", "-declared64");
+    for (name, fixture) in [(DENSE, fixture(DENSE, None)), (SLIDING, sliding)] {
+        let served = |context: u32, declared: Option<u32>| {
+            let alone = loading();
+            let device = crate::gpu::device_boot();
+            let residency = allowed(&device, engine::load::Residency::default())?;
+            let boot = Boot {
+                declared,
+                budget: Budget::new(LANES, 256),
+                slots: LANES,
+                ..boot(&fixture, PAGE, context, &device, residency)
+            };
+            let mut shell = Shell::load(boot).unwrap_or_else(|why| panic!("{name} loads: {why}"));
+            drop(alone);
+            assert_eq!(shell.paging().context(), LONG, "{name}, {declared:?}");
+            let token = |slot: u32, at: u32| (at * 37 + slot * 11 + 5) % 256;
+            for (slot, &held) in (0..).zip(&held) {
+                let prompt: Vec<u32> = (0..held).map(|at| token(slot, at)).collect();
+                let mut have = 0;
+                for piece in prompt.chunks(64) {
+                    (shell.fire_seated(&[seat(&fixture.trace, slot, have, piece)]))
+                        .unwrap_or_else(|why| panic!("{name}, lane {slot} at {have}: {why}"));
+                    have += piece.len() as u32;
+                }
+            }
+            let next: Vec<Vec<u32>> = (0..LANES)
+                .map(|slot| (0..ROWS).map(|at| token(slot, 2000 + at)).collect())
+                .collect();
+            let step: Vec<Seated<'_>> = (0..LANES)
+                .map(|slot| {
+                    seat(
+                        &fixture.trace,
+                        slot,
+                        held[slot as usize],
+                        &next[slot as usize],
+                    )
+                })
+                .collect();
+            Some(
+                shell
+                    .fire_seated(&step)
+                    .unwrap_or_else(|why| panic!("{name}, the step: {why}")),
+            )
+        };
+        let Some(declared) = served(CONTEXT, Some(LONG)) else {
+            return;
+        };
+        let stated = served(LONG, None).expect("the device came up before");
+        assert_eq!(declared.len(), LANES as usize, "{name}");
+        same(
+            &format!("{name}, declared against stated"),
+            &declared,
+            &stated,
+        );
+    }
+}
+
 /// A masked fire after a partial fold: a lane's mask speaks of the keys from
 /// its committed boundary on (`KvDelta::folded`). Past a boundary at 100 of
 /// a 150-key prompt, a mask over the buffer and the fire's own rows lands
@@ -1121,25 +1403,148 @@ fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
 /// is refused for that extent.
 #[test]
 fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
+    let [prompt, _] = prompts();
+    masked_past_a_fold::<4, 100>(CONTEXT, &prompt);
+}
+
+/// The same of a prompt so long that the whole mask lies past the room a
+/// fire's inputs keep for one: laid apart, it reads as the short one does.
+#[test]
+fn a_mask_past_the_inputs_room_reads_as_the_folded_lanes() {
+    let prompt: Vec<u32> = (0..4300).map(|at| (at * 37 + 11) % 256).collect();
+    masked_past_a_fold::<250, 4200>(4608, &prompt);
+}
+
+/// The sizes of the case below: a mask, a byte a row and key, is past one
+/// binding, where four of them hold the state of its lanes.
+mod no_room {
+    pub const BINDING: u64 = 12 << 20;
+    pub const KEYS: u32 = 12 * 1024;
+    pub const ROWS: u32 = 1000;
+    /// The rows of the widest fire.
+    pub const FIRE: u32 = 1024;
+    pub const LANES: u32 = 2;
+}
+
+/// A long mask the device has no room for refuses its lane by name and holds
+/// nothing: the load serves the next fire as it did the one before.
+#[test]
+fn a_mask_with_no_room_refuses_its_lane_and_the_load_goes_on() {
+    use no_room::{BINDING, FIRE, KEYS, LANES, ROWS};
+    let device = DeviceBoot {
+        max_buffer: Some(BINDING),
+        ..crate::gpu::device_boot()
+    };
     let fixture = fixture(DENSE, None);
-    let Some(mut shell) = load(&fixture, CONTEXT) else {
+    let alone = loading();
+    let Some(residency) = allowed(&device, engine::load::Residency::default()) else {
         return;
     };
-    let [prompt, _] = prompts();
-    let have = prompt.len() as u32;
-    shell
-        .fire_seated(&[Seated {
-            held: Some(0),
-            ..Seated::of(Lane {
-                slot: 0,
-                word: word(&fixture.trace, have),
-                tokens: &prompt,
-            })
-        }])
-        .expect("the prefill lands");
+    let mut shell = Shell::load(Boot {
+        budget: Budget::new(LANES, FIRE),
+        slots: LANES,
+        check: Some(backend_gpu::serve::CheckRungs::To(FIRE)),
+        ..boot(&fixture, PAGE, KEYS + FIRE, &device, residency)
+    })
+    .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    drop(alone);
+    let prompt: Vec<u32> = (0..KEYS).map(|at| (at * 37 + 11) % 256).collect();
+    let mut have = 0;
+    for piece in prompt.chunks(256) {
+        (shell.fire_seated(&[seat(&fixture.trace, 0, have, piece)])).expect("the prefill lands");
+        have += piece.len() as u32;
+    }
+    let tokens: Vec<u32> = (0..ROWS).map(|at| (at * 29 + 3) % 256).collect();
+    let short = [7u32, 8, 9];
+    let total = u64::from(KEYS + ROWS);
+    let all = engine::fire::Masking::Extent(engine::fire::Mask::new(
+        vec![0, u32::try_from(total).expect("in u32")],
+        total,
+    ));
+    let long = || Seated {
+        held: Some(have),
+        mask: Some(&all),
+        ..Seated::of(Lane {
+            slot: 0,
+            word: fixture.trace.facts.word(&Request::new(ROWS, true)),
+            tokens: &tokens,
+        })
+    };
+    let beside = |slot| seat(&fixture.trace, slot, 0, &short);
+    let before = shell.fire_seated(&[beside(1)]).expect("a short lane lands");
+    for _ in 0..3 {
+        let refused = (shell.fire_seated(&[beside(1), long()])).expect_err("no room for it");
+        assert!(
+            matches!(refused, backend_gpu::error::Fault::LongMask { lane: 1, .. }),
+            "{refused}"
+        );
+        let after = shell.fire_seated(&[beside(1)]).expect("the load goes on");
+        same("a lane past a refused one", &after, &before);
+    }
+}
 
-    const ROWS: u32 = 4;
-    const FOLDED: u32 = 100;
+/// What a load of `lanes` lanes, a seat each, and fires of `rows` rows seats
+/// at `context` on a stated device of `binding` bytes a buffer: none is
+/// opened.
+fn seats_dry(binding: u64, context: u32, lanes: u32, rows: u32) -> backend_gpu::serve::Seats {
+    use backend_gpu::named::{Facts, Named};
+    use backend_gpu::serve::{Boot, CheckRungs, Shell};
+    let fixture = fixture(DENSE, None);
+    let device = DeviceBoot::default();
+    let boot = Boot {
+        trace: fixture.trace.clone(),
+        contract: &fixture.contract,
+        checkpoint: &fixture.container,
+        budget: Budget::new(lanes, rows),
+        patches: None,
+        voxels: None,
+        profile: None,
+        page_size: PAGE,
+        context,
+        declared: None,
+        slots: lanes,
+        runahead: engine::runahead::Runahead::F1,
+        device: &device,
+        residency: engine::load::Residency::default(),
+        handed: None,
+        check: Some(CheckRungs::To(rows)),
+        places_programs: false,
+    };
+    let facts = Facts::roomy().of_capacity(1 << 30).of_binding(binding);
+    Shell::<Named<backend::Api>>::seats_on(boot, facts, backend::tuning())
+        .unwrap_or_else(|why| panic!("{binding} bytes a buffer, {context} tokens: {why}"))
+}
+
+/// A buffer that holds one chunk of the pool: the load takes as many as the
+/// kernels bind, a fire's one the last.
+#[test]
+fn a_pool_whose_buffers_hold_a_chunk_each_takes_them_all() {
+    let seats = seats_dry(4 << 20, 4096, 1, 256);
+    assert_eq!((seats.context, seats.top), (4096, 256));
+    assert_eq!(seats.pool.total_chunks, 4, "{:?}", seats.pool);
+}
+
+#[test]
+fn the_load_of_a_mask_with_no_room_stands() {
+    use no_room::{BINDING, FIRE, KEYS, LANES, ROWS};
+    assert!(u64::from(ROWS) * u64::from(KEYS + ROWS) > BINDING);
+    let seats = seats_dry(BINDING, KEYS + FIRE, LANES, FIRE);
+    assert_eq!((seats.context, seats.top), (KEYS + FIRE, FIRE));
+}
+
+fn masked_past_a_fold<const ROWS: u32, const FOLDED: u32>(context: u32, prompt: &[u32]) {
+    let fixture = fixture(DENSE, None);
+    let Some(mut shell) = load(&fixture, context) else {
+        return;
+    };
+    let mut have = 0;
+    for piece in prompt.chunks(256) {
+        shell
+            .fire_seated(&[seat(&fixture.trace, 0, have, piece)])
+            .expect("the prefill lands");
+        have += piece.len() as u32;
+    }
+
     let tokens: Vec<u32> = (0..ROWS).map(|at| (at * 29 + 3) % 256).collect();
     let masked = fixture.trace.facts.word(&Request::new(ROWS, true));
     let buffer = u64::from(have - FOLDED);

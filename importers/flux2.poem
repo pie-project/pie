@@ -3,15 +3,102 @@
 # modulation its double-stream blocks share. Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "told")
-load("../models/flux2.poem", "config")
 load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "text_encoder")
+
+def read_biased(reads, proj, stem):
+    reads.read(proj.w, stem + ".weight")
+    reads.read(proj.bias, stem + ".bias")
+
+def read_conv(reads, cv, stem):
+    name = stem + ".weight"
+    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
+    reads.read(cv.bias, stem + ".bias")
+
+def conv_head(reads, cv, stem, rows_stored):
+    kernel = stem + ".weight"
+    natural = list(cv.w.shape)
+    natural[0] = rows_stored
+    rows = cv.w.shape[0]
+    reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
+    bias = stem + ".bias"
+    held = stored(bias)
+    want = encoding(cv.bias.dtype)
+    head = cv.bias.name + ".head"
+    reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
+    reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape), cv.bias, names = bias)
+
+def read_group_norm(reads, n, stem):
+    reads.read(n.w, stem + ".weight")
+    reads.read(n.bias, stem + ".bias")
+
+def read_resnet(reads, r, stem):
+    read_group_norm(reads, r.norm1, stem + ".norm1")
+    read_conv(reads, r.conv1, stem + ".conv1")
+    read_group_norm(reads, r.norm2, stem + ".norm2")
+    read_conv(reads, r.conv2, stem + ".conv2")
+    if r.shortcut != None:
+        read_conv(reads, r.shortcut, stem + ".conv_shortcut")
+
+def read_mid(reads, mid, stem):
+    read_resnet(reads, mid.res0, stem + ".resnets.0")
+    a = mid.attn
+    n = lambda s: stem + ".attentions.0." + s
+    read_group_norm(reads, a.norm, n("group_norm"))
+    read_biased(reads, a.q, n("to_q"))
+    read_biased(reads, a.k, n("to_k"))
+    read_biased(reads, a.v, n("to_v"))
+    read_biased(reads, a.out, n("to_out.0"))
+    read_resnet(reads, mid.res1, stem + ".resnets.1")
+
+def batch_norm(reads, v, mean, var):
+    def lay():
+        bn_eps = 1e-4
+        held = stored(var)
+        shape = v.bn_scale.shape
+        var_eps = v.bn_scale.name + ".var_eps"
+        reads.push(tensor(var_eps, src(var).bias(bn_eps), held, shape = shape, internal = True))
+        for plane, op in [(v.bn_scale, "sqrt"), (v.bn_rscale, "rsqrt")]:
+            root = plane.name + ".of_var"
+            reads.push(tensor(root, out(var_eps).unary(op), held, shape = shape, internal = True))
+            want = encoding(plane.dtype)
+            reads.push(tensor(plane.name, out(root) if want == held else out(root).cast(want), want, shape = shape))
+        reads.read(v.bn_mean, mean)
+        want = encoding(v.bn_zero.dtype)
+        shape = v.bn_zero.shape
+        reads.push(tensor(v.bn_zero.name, fill(0.0, shape, raw(want.raw)), want, shape = shape))
+
+    reads.read_from([(v.bn_scale, var), (v.bn_rscale, var), (v.bn_mean, mean), (v.bn_zero, [])], lay)
+
+def read_vae(reads, v):
+    batch_norm(reads, v, "vae.bn.running_mean", "vae.bn.running_var")
+    read_conv(reads, v.post_quant_conv, "vae.post_quant_conv")
+    conv_head(reads, v.quant_conv, "vae.quant_conv", 64)
+
+    at = lambda tail: "vae." + tail
+    d = v.decoder
+    read_conv(reads, d.conv_in, at("decoder.conv_in"))
+    read_mid(reads, d.mid, at("decoder.mid_block"))
+    for i, up in enumerate(d.up):
+        for r, block in enumerate(up.resnets):
+            read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
+        if up.upsample != None:
+            read_conv(reads, up.upsample, at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)))
+    read_group_norm(reads, d.norm_out, at("decoder.conv_norm_out"))
+    read_conv(reads, d.conv_out, at("decoder.conv_out"))
+
+    e = v.encoder
+    read_conv(reads, e.conv_in, at("encoder.conv_in"))
+    for i, down in enumerate(e.down):
+        for r, block in enumerate(down.resnets):
+            read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
+        if down.downsample != None:
+            read_conv(reads, down.downsample, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+    read_mid(reads, e.mid, at("encoder.mid_block"))
+    read_group_norm(reads, e.norm_out, at("encoder.conv_norm_out"))
+    read_conv(reads, e.conv_out, at("encoder.conv_out"))
 
 def checkpoints_of(c):
-    def read_biased(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
     def adaln_order(slices):
         return {
             3: [1, 0, 2],
@@ -101,96 +188,6 @@ def checkpoints_of(c):
         for i, w in enumerate(te.proj or []):
             column_block(reads, w, "dit.context_embedder.weight", c.te_hidden * i, c.te_hidden)
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
-
-    def read_group_norm(reads, n, stem):
-        reads.read(n.w, stem + ".weight")
-        reads.read(n.bias, stem + ".bias")
-
-    def read_resnet(reads, r, stem):
-        read_group_norm(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_group_norm(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
-
-    def read_mid(reads, mid, stem):
-        read_resnet(reads, mid.res0, stem + ".resnets.0")
-        a = mid.attn
-        n = lambda s: stem + ".attentions.0." + s
-        read_group_norm(reads, a.norm, n("group_norm"))
-        read_biased(reads, a.q, n("to_q"))
-        read_biased(reads, a.k, n("to_k"))
-        read_biased(reads, a.v, n("to_v"))
-        read_biased(reads, a.out, n("to_out.0"))
-        read_resnet(reads, mid.res1, stem + ".resnets.1")
-
-    def batch_norm(reads, v, mean, var):
-        if reads.probing:
-            reads.note(v.bn_scale, var)
-            reads.note(v.bn_rscale, var)
-            reads.note(v.bn_mean, mean)
-            return
-        bn_eps = 1e-4
-        held = stored(var)
-        shape = v.bn_scale.shape
-        var_eps = v.bn_scale.name + ".var_eps"
-        reads.push(tensor(var_eps, src(var).bias(bn_eps), held, shape = shape, internal = True))
-        for plane, op in [(v.bn_scale, "sqrt"), (v.bn_rscale, "rsqrt")]:
-            root = plane.name + ".of_var"
-            reads.push(tensor(root, out(var_eps).unary(op), held, shape = shape, internal = True))
-            want = encoding(plane.dtype)
-            reads.push(tensor(plane.name, out(root) if want == held else out(root).cast(want), want, shape = shape))
-        reads.read(v.bn_mean, mean)
-        want = encoding(v.bn_zero.dtype)
-        shape = v.bn_zero.shape
-        reads.push(tensor(v.bn_zero.name, fill(0.0, shape, raw(want.raw)), want, shape = shape))
-
-    def read_vae(reads, v):
-        batch_norm(reads, v, "vae.bn.running_mean", "vae.bn.running_var")
-        read_conv(reads, v.post_quant_conv, "vae.post_quant_conv")
-        conv_head(reads, v.quant_conv, "vae.quant_conv", 64)
-
-        at = lambda tail: "vae." + tail
-        d = v.decoder
-        read_conv(reads, d.conv_in, at("decoder.conv_in"))
-        read_mid(reads, d.mid, at("decoder.mid_block"))
-        for i, up in enumerate(d.up):
-            for r, block in enumerate(up.resnets):
-                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
-            if up.upsample != None:
-                read_conv(reads, up.upsample, at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)))
-        read_group_norm(reads, d.norm_out, at("decoder.conv_norm_out"))
-        read_conv(reads, d.conv_out, at("decoder.conv_out"))
-
-        e = v.encoder
-        read_conv(reads, e.conv_in, at("encoder.conv_in"))
-        for i, down in enumerate(e.down):
-            for r, block in enumerate(down.resnets):
-                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if down.downsample != None:
-                read_conv(reads, down.downsample, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
-        read_mid(reads, e.mid, at("encoder.mid_block"))
-        read_group_norm(reads, e.norm_out, at("encoder.conv_norm_out"))
-        read_conv(reads, e.conv_out, at("encoder.conv_out"))
-
     def read(reads, m):
         read_dit(reads, m.dit, "dit.")
         read_te(reads, m.te)
@@ -199,7 +196,6 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            told = told,
             # The modulation its double-stream blocks share: any pipeline
             # holds tensors under `dit.`.
             recognizes = lambda checkpoint: has("dit.double_stream_modulation_img.linear.weight"),
@@ -207,10 +203,21 @@ def checkpoints_of(c):
         ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release is read in, onto the model `m` (`config(**m.args)` its
-    dimensions)."""
+def checkpoints(b, s, c):
+    """The formats a release is read in, onto the model of
+    dimensions `c`."""
     # The text encoder is read up to the last hidden state the denoiser takes.
     b.passes_over("te.")
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
-    return checkpoints_of(config(**m.args))
+    return checkpoints_of(c)
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    # What a release leaves wide in its blocks and encoder: [klein] its text
+    # encoder, [dev] the text's own attention.
+    if not c.te_qk_norm:
+        return {"te.proj.**": compute(target), "dit.double.*.txt.attn.**": compute(target)}
+    return {"te.**": text_encoder(target), "te.proj.**": compute(target)}
+
+# The file that answers for it.
+serves = "latent.wasm"

@@ -583,6 +583,7 @@ fn serve(
                 windows,
                 ring: rings[lane as usize].as_deref(),
                 window: place.fold(have, tokens.len() as u32),
+                folded: have,
                 held: Some(have),
                 record: refs.then(|| records[lane as usize].as_slice()),
                 refs,
@@ -912,8 +913,16 @@ fn a_refused_evacuation_moves_nothing() {
             &mut |shell| {
                 let before = shell.chunk_table().clone();
                 let moves = (0..held).map(|at| (first + at, low + at)).collect();
+                let evacuation = Evacuation { moves };
+                // Copies that did not land first, then a rebind refused.
+                backend_metal::device::fail_next_frame();
+                let unlanded = shell.evacuate(&evacuation);
+                assert!(
+                    unlanded.is_err() && shell.chunk_table() == &before,
+                    "{model}: an evacuation whose copies did not land moves nothing"
+                );
                 backend_metal::serve::fail_next_repoint();
-                let refused = shell.evacuate(&Evacuation { moves });
+                let refused = shell.evacuate(&evacuation);
                 assert!(
                     refused.is_err(),
                     "{model}: the injected refusal is answered"

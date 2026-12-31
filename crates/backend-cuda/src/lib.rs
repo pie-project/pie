@@ -91,12 +91,29 @@ pub const KERNEL_TARGET: &str = "rocm";
 
 /// The stored formats this build's kernels read only widened, though CUDA's
 /// platform, which it lowers for, reads them as stored: ROCm has no PTQ1_0
-/// ternary products. A deployment for this engine holds such a weight at
+/// ternary products and no dense MXFP4 one (its routed ones it has), and its
+/// FP8 matrix core takes a row of block FP8 whole blocks at a time. A deployment for this engine holds such a weight at
 /// the model's own precision.
 #[cfg(not(feature = "rocm"))]
-pub const UNREAD_STORED: &[poem_ir::Dtype] = &[];
+pub const UNREAD_STORED: &[poem_ir::Unread] = &[];
 #[cfg(feature = "rocm")]
-pub const UNREAD_STORED: &[poem_ir::Dtype] = &[poem_ir::Dtype::Ptq1_0];
+pub const UNREAD_STORED: &[poem_ir::Unread] = &[
+    poem_ir::Unread {
+        dtype: poem_ir::Dtype::Ptq1_0,
+        step: None,
+        dense: false,
+    },
+    poem_ir::Unread {
+        dtype: poem_ir::Dtype::Mxfp4,
+        step: None,
+        dense: true,
+    },
+    poem_ir::Unread {
+        dtype: poem_ir::Dtype::E4m3tile128,
+        step: Some(128),
+        dense: false,
+    },
+];
 
 /// Built-in [`poem_ir::KernelSpec`]s compiled from `kernels/{cuda,rocm}/optim.star`.
 #[must_use]
@@ -105,7 +122,7 @@ pub fn specs() -> &'static [poem_ir::KernelSpec] {
 }
 
 /// Loads the compiled kernel catalog for this backend (built-in static specs +
-/// optional `$PIE_HOME/kernels/` native overlay).
+/// optional `<kernels_dir>/` native overlay).
 #[must_use]
 pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog(KERNEL_TARGET)
@@ -150,17 +167,12 @@ pub fn retired_forms() -> &'static [(&'static str, &'static str)] {
 
 /// What `op` reads of a seat's rows: the seat table's entry for its name,
 /// but a gated unit of routed rows (each times its route's weight) reads
-/// routed rows, none of the seat's, a predicted route only the prediction's,
-/// an expert product that quantizes its activations its own staging, and a
+/// routed rows, none of the seat's, an expert product that quantizes its activations its own staging, and a
 /// combine that adds a shared row none of the seat's.
 fn reads(op: &poem_ir::Operation) -> Reads {
     match op {
         poem_ir::Operation::Linear(
-            poem_ir::Linear::MoeRoute {
-                score: poem_ir::RouteScore::Predict,
-                ..
-            }
-            | poem_ir::Linear::IndexedMatmul { quant: Some(_), .. }
+            poem_ir::Linear::IndexedMatmul { quant: Some(_), .. }
             | poem_ir::Linear::WeightedSum {
                 shared: Some(_), ..
             },

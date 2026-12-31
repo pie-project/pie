@@ -10,6 +10,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Trace, Weight, fact,
     ops, trace_hybrid,
 };
+use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
 
@@ -52,7 +53,9 @@ impl ForwardHybrid for Micro {
         let k = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("k", HEAD_DIM, WIDTH)), &perm);
         let v = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("v", HEAD_DIM, WIDTH)), &perm);
         let kv_bounds = context.group_indptr();
-        let bounds = latents.group_indptr();
+        let grid = latents.grid();
+        // (voxel rows lie by their clips, no token's row among them)
+        let bounds = latents.group_indptr_at(&grid);
         let bounds = if self.made {
             let mut f = ops::elemwise::cast(&bounds, Dtype::F32);
             for at in 0..12 {
@@ -67,7 +70,6 @@ impl ForwardHybrid for Micro {
             bounds
         };
 
-        let grid = latents.grid();
         let cells = latents.token_grid([1, 1, 1]);
         let rows = ops::gather::embed(&latents.tokens(), &table, VOCAB);
         let x = ops::elemwise::add(
@@ -171,11 +173,7 @@ fn a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes() {
         want.iter().any(|x| x.abs() > 1e-3),
         "the stood bounds attend the context"
     );
-    let off = want
-        .iter()
-        .zip(&got)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
+    let off = testing::worst(&want, &got);
     assert!(
         off <= 1e-3,
         "the made bounds answer {off} away from the bounds they are made of"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prim/device.hip"
+#include "prim/e4m3.hip"
 
 namespace pie {
 
@@ -47,23 +48,6 @@ __device__ __forceinline__ long long store_row(const Store& s, long long r, long
     const long long pages = s.page_stride != 0 ? static_cast<long long>(s.page_stride)
                                                : static_cast<long long>(s.page_size) * row_stride;
     return static_cast<long long>(page) * pages + slot * row_stride;
-}
-
-// The OCP e4m3fn code nearest `q`, ties to even, saturated to ±448 (as
-// CUDA's `__nv_fp8_e4m3` rounds a value, `satfinite`); zero is 0x00 whatever
-// its sign. gfx942's own conversion is fnuz, so the code is made here.
-__device__ __forceinline__ u8 e4m3fn_code(float q) {
-    const float a = fminf(fabsf(q), 448.f);
-    u32 bits;
-    if (a < 0.015625f) {
-        bits = static_cast<u32>(rintf(a * 512.f));
-    } else {
-        const int e = static_cast<int>((__float_as_uint(a) >> 23) & 0xFFu) - 127;
-        // a / 2^(e-3), an exact product: 8 .. 16
-        const u32 mant = static_cast<u32>(rintf(a * __uint_as_float(static_cast<u32>(127 + 3 - e) << 23)));
-        bits = mant == 16u ? static_cast<u32>(e + 8) << 3 : (static_cast<u32>(e + 7) << 3) | (mant - 8u);
-    }
-    return static_cast<u8>(bits != 0u && q < 0.f ? bits | 0x80u : bits);
 }
 
 // Eight bf16 (one vector) to `plane`'s element `at` and on, as the store

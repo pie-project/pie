@@ -48,7 +48,7 @@ def _wgpu_gather_rows(call, dev):
         entry = "gather_rows_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
-        args = [IN_WIDE("x"), OUT("y"), IN("rows"), pitch, count],
+        args = [IN_WIDE("x"), OUT("y"), IN("rows"), pitch, count, WINDOW],
     )
 
 kernel(
@@ -88,7 +88,7 @@ def _wgpu_gather_slice(call, dev):
         entry = "gather_rows_select_words",
         grid = [(slice_w + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [IN("x"), OUT("y"), stride_w, start_w, slice_w],
+        args = [IN("x"), OUT("y"), stride_w, start_w, slice_w, WINDOW],
     )
 
 kernel(
@@ -131,18 +131,20 @@ def _wgpu_split_heads(call, dev):
             entry = "gather_rows_split_q_gate_words",
             grid = [(head_w + 255) // 256, heads, rows],
             block = [256, 1, 1],
-            args = [IN("x"), OUT("left"), OUT("right"), head_w, packed_w, q_w],
+            args = [IN("x"), OUT("left"), OUT("right"), head_w, packed_w, q_w, WINDOW],
         )
     total = rows * heads * (left_dim + right_dim)
     if total > 2147483647:
         return None
     lanes = (total + 1) // 2
+    # (lanes past 65535 workgroups ride y, `PIE_FLAT_LANE`)
+    grid = [(lanes + 255) // 256, 1, 1] if lanes <= 65535 * 256 else [32768, (lanes + 32768 * 256 - 1) // (32768 * 256), 1]
     return launch(
         source = "attn/mla.slang",
         entry = "attn_mla_split_q_b_bf16",
-        grid = [(lanes + 255) // 256, 1, 1],
+        grid = grid,
         block = [256, 1, 1],
-        args = [IN("x"), OUT("left"), OUT("right"), i32_val(total), i32_val(heads), i32_val(left_dim), i32_val(right_dim)],
+        args = [IN("x"), OUT("left"), OUT("right"), i32_val(total), i32_val(heads), i32_val(left_dim), i32_val(right_dim), WINDOW],
     )
 
 kernel(
@@ -180,7 +182,7 @@ def _wgpu_pool_rows(call, dev):
         entry = "gather_rows_pool_bf16",
         grid = [(pitch + 255) // 256, out_rows, 1],
         block = [256, 1, 1],
-        args = [IN("x"), OUT("y"), pitch, block, out_rows],
+        args = [IN("x"), OUT("y"), pitch, block, out_rows, FIRST("x"), FIRST("y")],
     )
 
 kernel(
@@ -216,10 +218,11 @@ def _wgpu_merge_rows(call, dev):
     total = (merged // 2) * out_rows
     if total <= 0 or total > 2147483647:
         return None
+    grid = [(total + 255) // 256, 1, 1] if total <= 65535 * 256 else [32768, (total + 32768 * 256 - 1) // (32768 * 256), 1]
     return launch(
         source = "gather/rows.slang",
         entry = "gather_rows_copy_words",
-        grid = [(total + 255) // 256, 1, 1],
+        grid = grid,
         block = [256, 1, 1],
         args = [IN("x"), OUT("y"), i32_val(total), 0, 0],
     )
@@ -255,7 +258,7 @@ def _wgpu_scatter_live_rows(call, dev):
         entry = "gather_rows_scatter_live_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
-        args = [IN("src"), OUT_WIDE("y"), IN("routes"), pitch, count],
+        args = [IN("src"), OUT_WIDE("y"), IN("routes"), pitch, count, WINDOW],
     )
 
 kernel(
@@ -276,7 +279,12 @@ kernel(
 def _wgpu_pixels(call, dev):
     if not _wgpu_ok(dev, 2, 0):
         return None
-    if call.dtype("x") != dtype.u8 or call.dtype("y") != dtype.bf16:
+    # (a lane: two bf16 columns, or one of f32)
+    entry, lane = {
+        dtype.bf16: ("gather_pixels_bf16", 2),
+        dtype.f32: ("gather_pixels_f32", 1),
+    }.get(call.dtype("y"), (None, 1))
+    if call.dtype("x") != dtype.u8 or entry == None:
         return None
     patch = call.attr("patch", 0)
     order = call.attr("order", 0)
@@ -289,15 +297,15 @@ def _wgpu_pixels(call, dev):
     in_width = 3 * patch * patch
     y_width = temporal * in_width
     rows = call.rows("x")
-    if rows <= 0 or y_width <= 0 or y_width % 2 != 0:
+    if rows <= 0 or y_width <= 0 or y_width % lane != 0:
         return None
     if call.cols("x") != in_width or call.cols("y") != y_width or call.rows("y") < rows:
         return None
-    words = y_width // 2
+    lanes = y_width // lane
     return launch(
         source = "gather/pixels.slang",
-        entry = "gather_pixels_bf16",
-        grid = [(words + 255) // 256, rows, 1],
+        entry = entry,
+        grid = [(lanes + 255) // 256, rows, 1],
         block = [256, 1, 1],
         args = [
             IN("x"),
@@ -312,6 +320,8 @@ def _wgpu_pixels(call, dev):
             ATTR("std1"),
             ATTR("std2"),
             i32_val(rows),
+            FIRST("x"),
+            FIRST("y"),
         ],
     )
 
@@ -352,7 +362,7 @@ def _wgpu_embed(call, dev):
             entry = "gather_embed_weighted_bf16",
             grid = [(words + 255) // 256, y_rows, 1],
             block = [256, 1, 1],
-            args = [IN("ids"), IN("weights"), IN("table", offset = False), OUT("y"), i32_val(y_width), i32_val(vocab), i32_val(taps), i32_val(y_rows)],
+            args = [IN("ids"), IN("weights"), IN("table", offset = False), OUT("y"), i32_val(y_width), i32_val(vocab), i32_val(taps), i32_val(y_rows), WINDOW],
         )
     if mode == 2:
         if not _wgpu_ok(dev, 5, 0):
@@ -368,10 +378,10 @@ def _wgpu_embed(call, dev):
             if heads <= 0 or y_width % heads != 0:
                 return None
             row_width = y_width // heads
-            slices = y_rows * heads
         else:
+            heads = 1
             row_width = y_width
-            slices = y_rows
+        slices = y_rows * heads
         if row_width <= 0 or row_width % 2 != 0 or row_width % group != 0:
             return None
         words = row_width // 2
@@ -389,6 +399,8 @@ def _wgpu_embed(call, dev):
                 i32_val(row_width),
                 i32_val(vocab),
                 i32_val(first),
+                WINDOW,
+                i32_val(heads),
             ],
         )
     if not _wgpu_ok(dev, 3, 0) or mode != 0 or call.dtype("table") != dtype.bf16:
@@ -398,12 +410,12 @@ def _wgpu_embed(call, dev):
         if heads <= 0 or y_width % heads != 0:
             return None
         row_width = y_width // heads
-        slices = y_rows * heads
         entry = "gather_embed_concat_bf16"
     else:
+        heads = 1
         row_width = y_width
-        slices = y_rows
         entry = "gather_embed_bf16"
+    slices = y_rows * heads
     if row_width <= 0 or row_width % 2 != 0:
         return None
     words = row_width // 2
@@ -412,7 +424,7 @@ def _wgpu_embed(call, dev):
         entry = entry,
         grid = [(words + 255) // 256, slices, 1],
         block = [256, 1, 1],
-        args = [IN("ids"), IN("table", offset = False), OUT("y"), i32_val(row_width), i32_val(vocab)],
+        args = [IN("ids"), IN("table", offset = False), OUT("y"), i32_val(row_width), i32_val(vocab), WINDOW, i32_val(heads)],
     )
 
 kernel(
@@ -456,7 +468,7 @@ def _wgpu_split_cols(call, dev):
             entry = "gather_rows_split_qkv_words",
             grid = [(qw + 2 * kvw + 255) // 256, rows, 1],
             block = [256, 1, 1],
-            args = [IN("x"), OUT("o0"), OUT("o1"), OUT("o2"), qw, kvw],
+            args = [IN("x"), OUT("o0"), OUT("o1"), OUT("o2"), qw, kvw, WINDOW],
         )
     if not _wgpu_ok(dev, 3, 0):
         return None
@@ -471,7 +483,7 @@ def _wgpu_split_cols(call, dev):
         entry = "gather_rows_split_words",
         grid = [(lw + rw + 255) // 256, rows, 1],
         block = [256, 1, 1],
-        args = [IN("x"), OUT("o0"), OUT("o1"), lw, rw],
+        args = [IN("x"), OUT("o0"), OUT("o1"), lw, rw, WINDOW],
     )
 
 kernel(
@@ -518,6 +530,11 @@ def _wgpu_grid_taps(call, dev):
             i32_val(side),
             i32_val(images),
             i32_val(rows),
+            FIRST("positions"),
+            FIRST("grids"),
+            FIRST("segments"),
+            FIRST("ids"),
+            FIRST("weights"),
         ],
     )
 
@@ -550,7 +567,7 @@ def _wgpu_pack_rows(call, dev):
         entry = "gather_rows_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
-        args = [IN_WIDE("x"), OUT("y"), IN("perm"), pitch, count],
+        args = [IN_WIDE("x"), OUT("y"), IN("perm"), pitch, count, WINDOW],
     )
 
 kernel(
@@ -586,7 +603,7 @@ def _wgpu_unpack_rows(call, dev):
         entry = "gather_rows_scatter_words",
         grid = [(pitch + 255) // 256, count, 1],
         block = [256, 1, 1],
-        args = [IN("x"), OUT_WIDE("y"), IN("perm"), pitch, count],
+        args = [IN("x"), OUT_WIDE("y"), IN("perm"), pitch, count, WINDOW],
     )
 
 kernel(
@@ -621,7 +638,7 @@ def _wgpu_group_first(call, dev):
         entry = "conv_cells_group_first",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
-        args = [IN_WIDE("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("groups"), csr_rows - 1, y_rows],
+        args = [IN_WIDE("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("groups"), csr_rows - 1, y_rows, FIRST("lanes"), FIRST("y")],
     )
 
 kernel(
@@ -651,7 +668,7 @@ def _wgpu_group_rows(call, dev):
         entry = "conv_cells_group_rows",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
-        args = [IN("csr"), IN("groups"), IN("lanes"), OUT("y"), call.rows("groups"), csr_rows - 1, y_rows],
+        args = [IN("csr"), IN("groups"), IN("lanes"), OUT("y"), call.rows("groups"), csr_rows - 1, y_rows, FIRST("lanes"), FIRST("y")],
     )
 
 kernel(

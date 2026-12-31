@@ -2,7 +2,7 @@ api = 1
 
 # The stored measurements of AMD Instinct MI300X VF, each under its key: what a load of this device
 # takes where the user's own file stores none under a matching key. Written by
-# `pie tune export`; not edited by hand.
+# `pie-tune export`; not edited by hand.
 [rates]
 cached_gbps = 32937.1
 product_ns = [
@@ -22,4 +22,4 @@ measured_by = [
 ]
 
 [provenance]
-rates = "pie tune export: AMD Instinct MI300X VF's stored measurements, each under its key"
+rates = "pie-tune export: AMD Instinct MI300X VF's stored measurements, each under its key"

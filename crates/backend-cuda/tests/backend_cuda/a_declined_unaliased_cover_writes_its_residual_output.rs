@@ -14,6 +14,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{Binding, BindingId, Cover, ExecCapability, Realization, RealizeGuard, Trace};
 
 const CEILING: u32 = 256;
@@ -193,11 +194,7 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     let want = fire_logits(&base_trace, &container, &prompt);
     let got = fire_logits(&unaliased_trace, &container, &prompt);
 
-    assert_eq!(got.len(), want.len());
-    let max_diff = got
-        .iter()
-        .zip(&want)
-        .fold(0f32, |m, (&g, &w)| m.max((g - w).abs()));
+    let max_diff = testing::worst(&got, &want);
     assert!(
         max_diff == 0.0,
         "declined unaliased ResidualAdd cover diverged from baseline by {max_diff} \

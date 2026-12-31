@@ -12,6 +12,7 @@ use engine::frame::Shell as FrameShell;
 use poem::star::{Program, Source};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -29,10 +30,10 @@ fn trace() -> poem::Trace {
 def forward(s, inputs):
     switch("reading", ["text", "float"])
     text = inputs.on(fact.switch("reading", "text"))
-    heard = ops.ssm.causal_conv1d(s.embed(text.tokens()), s.conv, text.state(s.state), 4)
-    output("logits", ops.linear.lm_head(ops.gather.rows(heard, text.readout_rows()), s.head))
+    heard = ops.ssm.causal_conv1d(s.embed(text.tokens()), s.conv, s.state, 4)
+    output("logits", ops.linear.lm_head(heard.read(), s.head))
     float = inputs.on(fact.switch("reading", "float"))
-    rows = ops.gather.rows(s.embed(float.tokens()), float.readout_rows())
+    rows = s.embed(float.tokens()).read()
     output("float", ops.linear.lm_head(rows, s.head))
 
 def model():
@@ -79,6 +80,7 @@ fn fire(shell: &mut Shell, lanes: &[Seated<'_>]) -> Vec<Vec<f32>> {
         shell,
         StepView {
             lanes,
+            cleared: engine::fire::TOP_RUNG,
             attachments: &[],
             media: &[],
             voxels: &[],
@@ -91,14 +93,6 @@ fn fire(shell: &mut Shell, lanes: &[Seated<'_>]) -> Vec<Vec<f32>> {
     let mut settled = shell.settle_step(enqueued, None).expect("the step settles");
     shell.read_out(&mut settled).expect("the step reads out");
     std::mem::take(&mut settled.logits)
-}
-
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
 }
 
 /// How far the seated lane's decode beside a kv-less lane lands from its
@@ -135,7 +129,10 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
     let beside = fire(&mut shell, &[seated(0, &STEP, PROMPT), kv_less]);
     let alone = fire(&mut shell, &[seated(1, &STEP, PROMPT)]);
     let unheard = fire(&mut shell, &[seated(2, &STEP, 0)]);
-    (worst(&beside[0], &alone[0]), worst(&unheard[0], &alone[0]))
+    (
+        testing::worst(&beside[0], &alone[0]),
+        testing::worst(&unheard[0], &alone[0]),
+    )
 }
 
 #[test]

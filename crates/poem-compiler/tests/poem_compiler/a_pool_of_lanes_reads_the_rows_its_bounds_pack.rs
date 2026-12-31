@@ -24,7 +24,7 @@ fn a_pool_of_lanes_reads_the_rows_its_bounds_pack() {
                 .into_string()
                 .expect("utf-8")
         })
-        .filter(|file| text(&format!("lib/{file}")).contains("segment_pool"))
+        .filter(|file| text(&format!("lib/{file}")).contains(".pool("))
         .map(|file| format!("lib/{file}\""))
         .collect();
     let mut shelf = Shelf::over(Source::dir(models.clone()));
@@ -32,7 +32,7 @@ fn a_pool_of_lanes_reads_the_rows_its_bounds_pack() {
     for stem in poem_compiler::catalog::entries() {
         let entry = format!("{stem}.poem");
         let own = text(&entry);
-        if !own.contains("segment_pool") && !shared.iter().any(|file| own.contains(file)) {
+        if !own.contains(".pool(") && !shared.iter().any(|file| own.contains(file)) {
             continue;
         }
         let trace = (shelf.open(&entry).expect("opens"))
@@ -71,8 +71,12 @@ fn packed_by(trace: &Trace, x: ValueId, seen: &mut HashSet<u32>) -> Option<Selec
     if !seen.insert(x.0) {
         return None;
     }
-    let Def::Op(node) = &trace.values[x.0 as usize].def else {
-        return None;
+    let node = match &trace.values[x.0 as usize].def {
+        Def::Op(node) => node,
+        // The packing itself, read as values: the number of the row in each
+        // place, which lies there as packed (`inputs.reversed()`).
+        Def::Input(RuntimeInput::RowPermutation { select }) => return Some(*select),
+        _ => return None,
     };
     match &trace.nodes[*node as usize].op {
         Operation::Gather(Gather::PackRows { perm, .. }) => {

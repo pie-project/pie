@@ -1,15 +1,20 @@
 //! Dense attention over segments (`attn.dense`, `attn.ragged`) from
-//! `kernels/attn/dense.slang` and, for the common bf16 head widths of the
-//! ragged form, `kernels/attn/dense_tiled.slang`.
+//! `kernels/attn/dense.slang` and, at the common bf16 head widths,
+//! `kernels/attn/dense_tiled.slang`.
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
+use crate::kernels_slang::conv::row_grid;
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, Target, Tier, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
+use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::Tensor;
 
 const DENSE: &str = "attn/dense.slang";
 const DENSE_TILED: &str = "attn/dense_tiled.slang";
+const DENSE_BLOCK: &str = "attn/dense_block.slang";
 
 /// The workgroup width of the scalar kernel: four strips of 32.
 const THREADS: u32 = 128;
@@ -47,39 +52,35 @@ fn heads(op: &'static str, what: &str, width: u32, head_dim: u32) -> Result<u32,
     Ok(width / head_dim)
 }
 
-/// Each patch row attends every row of its image, the images split by the
-/// i32 boundaries `segments`.
+/// Each patch row of `window` attends every row of its image, the images
+/// split by the `bounds` of the i32 boundaries `segments`, which count the
+/// window's first row at `seg_base`.
 #[allow(clippy::too_many_arguments)]
 pub fn bidirectional(
     ctx: &Ctx<'_>,
+    tier: Tier,
     q: Tensor,
     k: Tensor,
     v: Tensor,
     segments: Tensor,
+    bounds: RowSpan,
     seg_base: u32,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "attn.dense";
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     nonzero(OP, "the head width this attention states", head_dim)?;
     super::pairs(OP, head_dim)?;
-    let at = stamp_for(OP, head_dim)?;
-    let entry = match q.dtype {
-        Dtype::Bf16 => [
-            "attn_dense_bf16_d_64",
-            "attn_dense_bf16_d_128",
-            "attn_dense_bf16_d_256",
-        ][at],
-        other => {
-            return Err(Error::DtypeUnsupported {
-                op: OP,
-                dtype: other,
-            });
-        }
-    };
+    if q.dtype != Dtype::Bf16 {
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: q.dtype,
+        });
+    }
     let num_q_heads = heads(OP, "query", q.width, head_dim)?;
     let num_kv_heads = heads(OP, "key", k.width, head_dim)?;
     if !num_q_heads.is_multiple_of(num_kv_heads) {
@@ -98,30 +99,115 @@ pub fn bidirectional(
             ),
         ));
     }
-    let images = segments.rows.saturating_sub(1);
+    let images = bounds.rows.saturating_sub(1);
     if images == 0 {
         return Err(refuse(
             OP,
             "the patch window's segment list spells no images",
         ));
     }
-    let rows = nonzero(OP, "the patch rows this attention answers", q.rows)?;
-    ctx.fire(
-        Fire::at(DENSE, entry).apply(Grid::of([num_q_heads * THREADS, rows, 1], [THREADS, 1, 1])),
-        &[
-            q.arg(),
-            k.arg(),
-            v.arg(),
-            o.arg_mut(),
-            segments.arg(),
+    let rows = nonzero(OP, "the patch rows this attention answers", window.rows)?;
+    let args = |keys: &[ArgValue]| -> Result<Vec<ArgValue>, Error> {
+        let mut args = vec![q.arg(), k.arg(), v.arg(), o.arg_mut(), segments.arg()];
+        args.extend_from_slice(keys);
+        args.extend([
             stated(OP, images)?.arg(),
             stated(OP, num_q_heads)?.arg(),
             stated(OP, num_kv_heads)?.arg(),
             stated(OP, head_dim)?.arg(),
             sm_scale.arg(),
-            0u32.arg(),
+            u32::from(!keys.is_empty()).arg(),
             stated(OP, seg_base)?.arg(),
-        ],
+            window.row0.arg(),
+            window.rows.arg(),
+            bounds.row0.arg(),
+        ]);
+        Ok(args)
+    };
+    let fire = block(ctx.target(), tier, head_dim, images, rows, rows)
+        .map(|fire| fire.apply(tiled_grid(num_q_heads, rows)))
+        .or_else(|| {
+            Some(tiled_fire(
+                tiled(head_dim)?,
+                tier,
+                head_dim,
+                num_q_heads,
+                rows,
+            ))
+        });
+    if let Some(fire) = fire {
+        return ctx.fire(fire, &args(&[ctx.absent()?])?);
+    }
+    let entry = [
+        "attn_dense_bf16_d_64",
+        "attn_dense_bf16_d_128",
+        "attn_dense_bf16_d_256",
+    ][stamp_for(OP, head_dim)?];
+    ctx.fire(
+        Fire::at(DENSE, entry).apply(row_grid(num_q_heads * THREADS, rows, THREADS).0),
+        &args(&[])?,
+    )
+}
+
+/// The block kernel (WGSL, folding by subgroups of 32) over `rows` in
+/// `segments`, against `keys`, at a head width it is stamped for, where a
+/// segment holds the rows and keys in the mean from which it is ahead of the
+/// tiled one: it answers a workgroup's segments one after another.
+/// `kernels/wgpu/attn/attn.poem` states the same.
+fn block(
+    target: Target,
+    tier: Tier,
+    head_dim: u32,
+    segments: u32,
+    rows: u32,
+    keys: u32,
+) -> Option<Fire> {
+    let (entry, least) = match head_dim {
+        64 => ("attn_dense_block_bf16_d_64", 32),
+        128 => ("attn_dense_block_bf16_d_128", 12),
+        _ => return None,
+    };
+    let folds = target == Target::Wgsl && tier == Tier::Subgroup;
+    let held = rows.min(keys) >= segments.saturating_mul(least);
+    (folds && held).then(|| Fire::at(DENSE_BLOCK, entry).tier(tier))
+}
+
+/// The tiled kernel at a head width it is stamped for.
+fn tiled(head_dim: u32) -> Option<&'static str> {
+    Some(match head_dim {
+        64 => "attn_dense_tiled_ragged_bf16_d_64",
+        72 => "attn_dense_tiled_ragged_bf16_d_72",
+        80 => "attn_dense_tiled_ragged_bf16_d_80",
+        96 => "attn_dense_tiled_ragged_bf16_d_96",
+        128 => "attn_dense_tiled_ragged_bf16_d_128",
+        _ => return None,
+    })
+}
+
+/// The head widths the tiled kernel is stamped for in cooperative matrices.
+const MATRIX_HEADS: [u32; 2] = [64, 128];
+
+/// The workgroup memory its cooperative matrices take at the widest, bytes: a device of
+/// less runs it without them.
+pub const MATRIX_SHARED: u32 = 41_120;
+
+/// `entry` over `rows` rows: in cooperative matrices where `tier` is theirs
+/// and the head is one they are stamped for.
+fn tiled_fire(entry: &'static str, tier: Tier, head_dim: u32, q_heads: u32, rows: u32) -> Fire {
+    let fire = Fire::at(DENSE_TILED, entry);
+    if tier == Tier::Bf16Matrix && MATRIX_HEADS.contains(&head_dim) {
+        return fire.tier(tier).apply(Grid::of(
+            [q_heads * 32, rows.div_ceil(TILED_ROWS) * 4, 1],
+            [32, 4, 1],
+        ));
+    }
+    fire.apply(tiled_grid(q_heads, rows))
+}
+
+fn tiled_grid(q_heads: u32, rows: u32) -> Grid {
+    Grid::of(
+        [q_heads * TILED_THREADS, rows.div_ceil(TILED_ROWS), 1],
+        [TILED_THREADS, 1, 1],
     )
 }
 
@@ -154,6 +240,7 @@ pub enum RaggedMask {
 #[allow(clippy::too_many_arguments)]
 pub fn ragged(
     ctx: &Ctx<'_>,
+    tier: Tier,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -226,21 +313,23 @@ pub fn ragged(
     }
     let custom = matches!(mask, RaggedMask::Custom(_));
     let biased = matches!(mask, RaggedMask::Biased(_));
-    let (file, entry, grid) = match (q.dtype, head_dim) {
-        (Dtype::Bf16, 64 | 128) if !biased => (
-            DENSE_TILED,
-            match (head_dim, custom) {
-                (64, false) => "attn_dense_tiled_ragged_bf16_d_64",
-                (64, true) => "attn_dense_tiled_ragged_custom_bf16_d_64",
-                (_, false) => "attn_dense_tiled_ragged_bf16_d_128",
-                (_, true) => "attn_dense_tiled_ragged_custom_bf16_d_128",
-            },
-            Grid::of(
-                [q_heads * TILED_THREADS, rows.div_ceil(TILED_ROWS), 1],
-                [TILED_THREADS, 1, 1],
-            ),
-        ),
-        (dtype, _) => {
+    let tile = match (q.dtype, mask) {
+        (Dtype::Bf16, RaggedMask::Segments) => tiled(head_dim),
+        (Dtype::Bf16, RaggedMask::Custom(_)) => match head_dim {
+            64 => Some("attn_dense_tiled_ragged_custom_bf16_d_64"),
+            128 => Some("attn_dense_tiled_ragged_custom_bf16_d_128"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let whole = matches!((q.dtype, mask), (Dtype::Bf16, RaggedMask::Segments));
+    let blocks = (whole.then(|| block(ctx.target(), tier, head_dim, segments, rows, k.rows)))
+        .flatten()
+        .map(|fire| fire.apply(tiled_grid(q_heads, rows)));
+    let fire = match (tile, q.dtype) {
+        _ if blocks.is_some() => blocks.expect("just asked"),
+        (Some(entry), _) => tiled_fire(entry, tier, head_dim, q_heads, rows),
+        (None, dtype) => {
             let at = stamp_for(OP, head_dim)?;
             let entry = match (dtype, custom) {
                 (Dtype::Bf16, _) if biased => [
@@ -280,11 +369,7 @@ pub fn ragged(
                     });
                 }
             };
-            (
-                DENSE,
-                entry,
-                Grid::of([q_heads * THREADS, rows, 1], [THREADS, 1, 1]),
-            )
+            Fire::at(DENSE, entry).apply(row_grid(q_heads * THREADS, rows, THREADS).0)
         }
     };
     // One CSR for both (self-attention) binds once: WebGPU refuses two
@@ -317,14 +402,15 @@ pub fn ragged(
         stated(OP, head_dim)?.arg(),
         sm_scale.arg(),
         u32::from(self_kv).arg(),
-    ]);
-    if file == DENSE {
         // (the query CSR counts `q`'s rows: the ragged binds them whole)
-        args.push(0u32.arg());
-    }
+        0u32.arg(),
+        0u32.arg(),
+        rows.arg(),
+        0u32.arg(),
+    ]);
     if let RaggedMask::Biased(bias) = mask {
         args.push(stated(OP, bias.max_len)?.arg());
         args.push(u32::from(bias.gate.is_some()).arg());
     }
-    ctx.fire(Fire::at(file, entry).apply(grid), &args)
+    ctx.fire(fire, &args)
 }

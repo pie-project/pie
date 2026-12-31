@@ -2,7 +2,7 @@
 //! round.
 //!
 //! ```text
-//! draft    [anchor, MASK x block-1]      one fire, `block_draft = on`
+//! draft    [anchor, MASK x block-1]      one fire, `reading = draft`
 //!          -> d[0..block-1]              d[j] proposes position held+j+1
 //! verify   [anchor, d[0] .. d[w-2]]      one fire, the trunk, plainly causal
 //!          -> t[i] = argmax(row i)       the target's own token for held+i+1
@@ -520,7 +520,7 @@ async fn main(input: Input) -> Result<Output> {
         .outputs
         .iter()
         .any(|output| output.name == "mtp.drafts")
-        || model::lane_of(&[("block_draft", "on")]).is_ok_and(|lane| {
+        || model::lane_of(&[("reading", "draft")]).is_ok_and(|lane| {
             lane.outputs
                 .iter()
                 .any(|output| output.name == "mtp.drafts")
@@ -726,7 +726,7 @@ async fn main(input: Input) -> Result<Output> {
             let fwd = ForwardPass::new();
             // The verify writes these draft slots again (CONTRACT-BC 25).
             fwd.retractable()?;
-            fwd.switch(0, "block_draft", "on")
+            fwd.switch(0, "reading", "draft")
                 .map_err(|why| format!("stating the draft block: {why}"))?;
             fwd.embed(&toks, &indptr)?;
             fwd.readout(&readout)?;

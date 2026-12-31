@@ -2,7 +2,7 @@
 
 //! Zero-rebuild `.star` drop-in kernel overlay & live-GPU execution gate (`N6.0`):
 //! 1. Evaluates a drop-in user `patterns/*.star` + `cuda/optim.star` folder via
-//!    [`poem_compiler::kernels::overlay_user_dir`] (the exact loader `$PIE_HOME/kernels/`
+//!    [`poem_compiler::kernels::overlay_user_dir`] (the exact loader `<kernels_dir>/`
 //!    runs at native startup, with zero `.piepack` binary format and zero Rust rebuilds).
 //! 2. Verifies Pattern-by-Tracing binds canonical `BoundCall` covers on `qwen3(layers=2,size=0p6b)`,
 //!    infers `ExecCapability::CaptureSafe` vs `ExecCapability::EagerOnly` from `abi`,
@@ -18,6 +18,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
+use poem_compiler::testing;
 use poem_ir::{ExecCapability, Trace, plan_consensus_digest};
 
 const CEILING: u32 = 256;
@@ -268,13 +269,8 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         armed_count > 0,
         "CUDA graphs must arm with CaptureSafe .star covers"
     );
-    assert_eq!(base_logits.len(), star_logits.len());
 
-    let max_diff = base_logits
-        .iter()
-        .zip(&star_logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = testing::worst(&base_logits, &star_logits);
     assert!(
         max_diff <= 5e-2,
         "logits from .star catalog diverged: max_diff={max_diff} (star_covers={star_covers})"

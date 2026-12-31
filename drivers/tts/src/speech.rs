@@ -9,11 +9,14 @@
 //! control codes, speakers, languages, turn and pacing are its meta's
 //! ([`Meta`]).
 
+use crate::clip;
+use crate::depth::Encoder;
 use crate::hear::Hearing;
 use crate::kv::{Kv, embed};
 use crate::sample::Rng;
+use crate::stages::Staged;
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one, prefill_cuts};
+use inferlet::lane::{Lane, most_read, one, prefill_cuts};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -32,14 +35,11 @@ pub struct Codec {
     pub think_eos: u32,
 }
 
-/// How a stream is cut into pieces, in frames: the frames already decoded a
-/// decode reads ahead of its new ones (the decoder's causal reach), a
-/// stream's first piece, and every piece after it (shorter pieces spend more
+/// How a stream is cut into pieces, in frames: a stream's first piece, and every piece after it (shorter pieces spend more
 /// on the frames they decode again than the audio they add). The last piece
 /// is what is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Pacing {
-    pub context: usize,
     pub first: usize,
     pub every: usize,
 }
@@ -88,6 +88,10 @@ pub struct Prompt {
     pub pad: String,
     pub text_bos: String,
     pub text_eos: String,
+    /// The turn a request's instructions are read in, before and after
+    /// them, for a model that follows any.
+    #[serde(default)]
+    pub instruct: Option<[String; 2]>,
 }
 
 /// How a code is drawn off its logits.
@@ -110,7 +114,8 @@ pub struct Sampling {
 /// in, its turn, the most frames a clip speaks (the release's
 /// `max_new_tokens`), how the talker draws a frame's first code
 /// (`sampling`) and how the code predictor draws its later books
-/// (`book_sampling`).
+/// (`book_sampling`); and how it reads the speaker of a clip, for a model that
+/// speaks in the voice of one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub codec: Codec,
@@ -124,6 +129,7 @@ pub struct Meta {
     pub max_frames: usize,
     pub sampling: Sampling,
     pub book_sampling: Sampling,
+    pub clip: Option<Staged>,
 }
 
 /// The key `key` of `meta`, refused by name where it is missing or unreadable.
@@ -155,6 +161,10 @@ impl Meta {
             max_frames: stated(meta, "max_frames")?,
             sampling: stated(meta, "sampling")?,
             book_sampling: stated(meta, "book_sampling")?,
+            clip: match meta.get("clip") {
+                Some(_) => Some(stated(meta, "clip")?),
+                None => None,
+            },
         };
         for (key, by) in [
             ("sampling", meta.sampling),
@@ -238,8 +248,7 @@ impl Books {
 }
 
 /// The codec turning frames into audio as they come: each frame's latent and
-/// prenet row once, then the decoder over the frames not yet heard behind
-/// `context` already decoded.
+/// prenet row once, then the decoder over the frames not yet heard.
 struct Voice {
     books: Books,
     quantize: Lane,
@@ -249,13 +258,13 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(books: Books, context: usize, frame_samples: u32) -> Result<Voice> {
+    fn new(books: Books) -> Result<Voice> {
         Ok(Voice {
             books,
             quantize: Lane::of("codec.quantize")?,
             prenet: Kv::new(Lane::of("codec.prenet")?, 0)?,
             latents: Vec::new(),
-            hearing: Hearing::new(context, frame_samples)?,
+            hearing: Hearing::new()?,
         })
     }
 
@@ -310,13 +319,18 @@ impl Voice {
             }
         }
         self.prenet.grow((from + t) as u32)?;
-        let taps = Channel::from_shaped([t as u32, (n_taps * lat) as u32], taps.as_slice());
-        let hidden = self
-            .prenet
-            .fire(&vec![0; t], from as u32, &[("taps", &taps)], pipe)?
-            .all()
-            .await?;
-        self.hearing.take(hidden);
+        // (its every row is read out)
+        for cut in prefill_cuts(t as u32, most_read(&self.prenet.lane.decl)) {
+            let (at, n) = (cut.start as usize, cut.len());
+            let taps = &taps[at * n_taps * lat..(at + n) * n_taps * lat];
+            let taps = Channel::from_shaped([n as u32, (n_taps * lat) as u32], taps);
+            let hidden = self
+                .prenet
+                .fire(&vec![0; n], (from + at) as u32, &[("taps", &taps)], pipe)?
+                .all()
+                .await?;
+            self.hearing.take(hidden);
+        }
         Ok(())
     }
 
@@ -356,8 +370,9 @@ struct Links {
     /// The first code, and the later books'.
     first: Channel,
     rest: Channel,
-    /// The KV the frame's predictor passes write, held until they land.
-    predicted: Option<Kv>,
+    /// The KV the frame's predictor passes write, held until they land, and
+    /// those passes, whose channels go with them.
+    predicted: Option<(Kv, [ForwardPass; 2])>,
 }
 
 impl Links {
@@ -373,7 +388,7 @@ impl Links {
     }
 
     /// The frame's `books` codes, or none at the end of speech (`eos`).
-    async fn collect(&self, eos: u32, books: usize) -> Result<Option<Vec<u32>>> {
+    async fn collect(self, eos: u32, books: usize) -> Result<Option<Vec<u32>>> {
         let first = *self
             .first
             .take_host::<Vec<i32>>()
@@ -390,6 +405,7 @@ impl Links {
                 .first()
                 .unwrap_or(&0) as u32;
         }
+        self.first.release();
         Ok((first != eos).then_some(frame))
     }
 }
@@ -410,9 +426,10 @@ struct Talk {
 }
 
 impl Talk {
-    /// The draw after `pass`; the prefill's (`fresh`, the sampler's seed)
-    /// starts the penalty and the random stream the later ones carry on.
-    fn draw(&self, pass: &ForwardPass, rows: u32, frame: usize, links: &Links, fresh: Option<u32>) {
+    /// The draw after `pass`, off the one row it reads out; the prefill's
+    /// (`fresh`, the sampler's seed) starts the penalty and the random stream
+    /// the later ones carry on.
+    fn draw(&self, pass: &ForwardPass, frame: usize, links: &Links, fresh: Option<u32>) {
         let (width, hidden, by, eos) = (self.width, self.hidden, self.by, self.eos);
         let Books {
             codes, books, book, ..
@@ -422,8 +439,7 @@ impl Talk {
         let (seen, rng) = (self.seen, self.rng);
         let (token, seed, joined, first) = (links.token, links.seed, links.joined, links.first);
         pass.epilogue(move || {
-            let all = reshape(intrinsics::output(0, "hidden"), [rows * width]);
-            let last = gather(&all, iota(width) + (rows - 1) * width);
+            let last = reshape(intrinsics::output(0, "hidden"), [width]);
             let logits = gather(&last, iota(codes));
             let state = gather(&last, iota(hidden) + codes);
             let said = match fresh {
@@ -550,12 +566,31 @@ fn draw_books(
     Ok((first, pass))
 }
 
+/// Whom a text is spoken as: a speaker by its codec id, a clip heard, or the
+/// voice the instructions describe or the draws find.
+#[derive(Clone, Copy)]
+pub enum As<'a> {
+    Speaker(u32),
+    Clip(&'a Heard),
+    Drawn,
+}
+
+/// A clip heard: its speaker, a row of the talker's; and, where what it says
+/// is told, that as the text's tokens and the clip as frames' codes.
+pub struct Heard {
+    speaker: Vec<f32>,
+    said: Vec<u32>,
+    frames: Vec<u32>,
+    /// The rows it prefills beside a text's, at most.
+    pub rows: usize,
+}
+
 /// What to say, and how.
 pub struct Speech<'a> {
     /// The text's turn, as [`Talker::turn`] encodes it.
     pub turn: &'a Turn,
-    /// The speaker's codec id.
-    pub speaker: u32,
+    /// Whom it is spoken as.
+    pub speaker: As<'a>,
     /// The language id, none for the model to find.
     pub language: Option<u32>,
     pub max_frames: usize,
@@ -566,18 +601,20 @@ pub struct Speech<'a> {
     pub book_sampling: Sampling,
 }
 
-/// A turn's tokens: the role's that open it, and the text's.
+/// A turn's tokens: the instructions' turn ahead of it (none where none are
+/// said), the role's that open it, and the text's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turn {
+    pub instruct: Vec<u32>,
     pub role: Vec<u32>,
     pub text: Vec<u32>,
 }
 
 impl Turn {
-    /// The rows it prefills, at most: the role's and the text's, beside the
+    /// The rows it prefills, at most: its tokens', beside the
     /// codec's prefix of up to six rows and the text's two markers.
     pub const fn rows(&self) -> usize {
-        self.role.len() + self.text.len() + 8
+        self.instruct.len() + self.role.len() + self.text.len() + 8
     }
 }
 
@@ -592,7 +629,6 @@ pub struct Talker {
     codec: Codec,
     pacing: Pacing,
     rate: u32,
-    frame_samples: u32,
 }
 
 impl Talker {
@@ -653,7 +689,7 @@ impl Talker {
                 ));
             }
         }
-        Voice::new(books, meta.pacing.context, meta.frame_samples)?;
+        Voice::new(books)?;
         let p = &meta.prompt;
         Ok(Talker {
             talker,
@@ -664,7 +700,6 @@ impl Talker {
             codec: c,
             pacing: meta.pacing,
             rate: meta.rate,
-            frame_samples: meta.frame_samples,
         })
     }
 
@@ -674,12 +709,13 @@ impl Talker {
     }
 
     /// `text` as the turn the talker reads, every character of it text: a
-    /// request spelling a marker says it, and never steers the model by it.
+    /// request spelling a marker says it, and never steers the model by it;
+    /// `instructions`, how it is to be said, in a turn of their own before it.
     ///
     /// # Errors
     ///
     /// A model of no one tokenizer, or nothing to say.
-    pub fn turn(&self, text: &str) -> Result<Turn> {
+    pub fn turn(&self, text: &str, instructions: Option<&str>) -> Result<Turn> {
         let control = |s: &str| encode_marked(&[(Mark::Control, s)]);
         let (role, tail) = (
             control(&self.prompt.open)?.len(),
@@ -693,9 +729,61 @@ impl Talker {
         if ids.len() <= role + tail {
             return Err("nothing to say".into());
         }
+        let instruct = match (&self.prompt.instruct, instructions) {
+            (Some([before, after]), Some(said)) => {
+                let mut turn = Pieces::new();
+                turn.control(before).data(said).control(after);
+                turn.try_encode(encode_marked)?.tokens
+            }
+            _ => Vec::new(),
+        };
         Ok(Turn {
+            instruct,
             role: ids[..role].to_vec(),
             text: ids[role..ids.len() - tail].to_vec(),
+        })
+    }
+
+    /// Why a clip of `samples`, `told` what it says or not, is none this
+    /// deployment hears.
+    ///
+    /// # Errors
+    ///
+    /// A reading the model has not.
+    pub fn refusal(&self, by: &Staged, samples: usize, told: bool) -> Result<Option<String>> {
+        clip::too_long(samples, by.mel.rate, |samples| {
+            Ok(by.holds(samples)? && (!told || Encoder::bind()?.holds(samples)?))
+        })
+    }
+
+    /// The clip `samples`, at the rate it is heard at, read as its speaker,
+    /// and, `told` what it says, as speech to go on from.
+    ///
+    /// # Errors
+    ///
+    /// A clip too short, or a fire the runtime refuses.
+    pub async fn hear(
+        &self,
+        by: &Staged,
+        samples: &[f32],
+        frame_samples: u32,
+        told: &str,
+    ) -> Result<Heard> {
+        let pipe = Pipeline::new();
+        let speaker = by.hear(samples, &pipe).await?;
+        let (mut said, mut frames) = (Vec::new(), Vec::new());
+        if !told.is_empty() {
+            said = self.turn(told, None)?.text;
+            frames = (Encoder::bind()?)
+                .codes(samples, frame_samples, &pipe)
+                .await?;
+        }
+        pipe.close();
+        Ok(Heard {
+            rows: said.len() + frames.len() / self.books.books,
+            speaker,
+            said,
+            frames,
         })
     }
 
@@ -710,33 +798,56 @@ impl Talker {
         sink: &mut dyn FnMut(&[f32]) -> Result<()>,
     ) -> Result<usize> {
         let pipe = Pipeline::new();
-        let (spk, lang) = (speech.speaker, speech.language);
+        let lang = speech.language;
+        let (spk, heard) = match speech.speaker {
+            As::Speaker(id) => (Some(id), None),
+            // (its row is given: no code of the table's)
+            As::Clip(heard) => (Some(self.codec.pad), Some(heard)),
+            As::Drawn => (None, None),
+        };
         let (role, text) = (&speech.turn.role, &speech.turn.text);
         let [tts_pad, tts_bos, tts_eos] = self.markers;
         let c = self.codec;
         let g = self.books;
         let n_books = g.books;
 
-        // The prefill: the role's text alone, then the codec prefix under
-        // pads, tts_bos, the text, tts_eos, each beside codec_pad, and
-        // tts_pad beside codec_bos.
+        // The prefill: the instructions' and the role's text alone, then the
+        // codec prefix under pads and tts_bos. After it, in a voice of its
+        // own, the text and tts_eos, each beside codec_pad, and tts_pad beside
+        // codec_bos; in a clip's, codec_bos and the clip's frames, each under
+        // the next token of what the clip says, the text and tts_eos, those
+        // left over a frame spoken each.
         let mut prefix = match lang {
             Some(l) => vec![c.think, c.think_bos, l, c.think_eos],
             None => vec![c.no_think, c.think_bos, c.think_eos],
         };
-        prefix.extend([spk, c.pad]);
-        let mut tokens: Vec<u32> = role.clone();
-        let mut codec: Vec<Option<u32>> = vec![None; role.len()];
+        prefix.extend(spk);
+        prefix.push(c.pad);
+        let mut tokens = [speech.turn.instruct.as_slice(), role].concat();
+        let mut codec: Vec<Option<u32>> = vec![None; tokens.len()];
         tokens.extend(std::iter::repeat_n(tts_pad, prefix.len() - 1));
         tokens.push(tts_bos);
         codec.extend(prefix.iter().map(|&c| Some(c)));
-        tokens.extend_from_slice(text);
-        tokens.push(tts_eos);
-        codec.extend(std::iter::repeat_n(Some(c.pad), text.len() + 1));
-        tokens.push(tts_pad);
-        codec.push(Some(c.bos));
+        let given = tokens.len() as u32 - 2;
+        let mut after = Vec::new().into_iter();
+        let mut before: &[u32] = &[];
+        if let Some(heard) = heard {
+            before = &heard.frames;
+            let said = [&heard.said, text, &[tts_eos][..]].concat();
+            after = said.into_iter();
+            let beside = 1 + before.len() / n_books;
+            tokens.extend((0..beside).map(|_| after.next().unwrap_or(tts_pad)));
+            codec.push(Some(c.bos));
+        } else {
+            tokens.extend_from_slice(text);
+            tokens.push(tts_eos);
+            codec.extend(std::iter::repeat_n(Some(c.pad), text.len() + 1));
+            tokens.push(tts_pad);
+            codec.push(Some(c.bos));
+        }
 
-        // A row's codec part: its one code, or none.
+        // A row's codec part: its one code, or none; a clip's frame, all its
+        // codes, each the row of the table its book's are at.
         let mut codes = vec![0i32; tokens.len() * n_books];
         let mut weights = vec![0f32; tokens.len() * n_books];
         for (row, code) in codec.iter().enumerate() {
@@ -746,9 +857,23 @@ impl Talker {
             }
         }
 
+        let first = codec.len() * n_books;
+        for (at, &code) in before.iter().enumerate() {
+            let book = (at % n_books) as u32;
+            let base = book.checked_sub(1).map_or(0, |b| g.codes + b * g.book);
+            codes[first + at] = (base + code) as i32;
+            weights[first + at] = 1.0;
+        }
+
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.talker.clone(), n)?;
-        let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
+        let mut voice = Voice::new(g)?;
+        // (as many a fire as a frame's codes are read in)
+        for frames in before.chunks(32 * n_books) {
+            voice.take(frames, &pipe).await?;
+        }
+        voice.hearing.skip();
+        let lead = voice.frames();
         // The seeds of the device's draws.
         let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
@@ -768,13 +893,39 @@ impl Talker {
         };
         let books = n_books as u32;
         let mut links = Links::new(talk_out.hidden, books);
-        // The prefill a fire at a time, each but the last its last row read
-        // out and dropped: the last's last row draws the first frame.
-        let cuts = prefill_cuts(n, inferlet::model::max_pass_rows());
+        // The prefill a fire at a time, each its last row alone read out (a
+        // load may hold fewer readouts than a fire's rows): the last's draws
+        // the first frame.
+        // A clip's speaker is a fire of its own.
+        #[allow(clippy::single_range_in_vec_init)] // (one run of rows, not its rows)
+        let runs = match heard {
+            Some(_) => vec![0..given, given..given + 1, given + 1..n],
+            None => vec![0..n],
+        };
+        let most = inferlet::model::max_pass_rows();
+        let cuts: Vec<core::ops::Range<u32>> = (runs.into_iter())
+            .flat_map(|run| {
+                let from = run.start;
+                let cuts = prefill_cuts(run.len() as u32, most).into_iter();
+                cuts.map(move |cut| from + cut.start..from + cut.end)
+            })
+            .collect();
         let (last, before) = cuts.split_last().ok_or("nothing to prefill")?;
         let piece = |cut: &core::ops::Range<u32>, readout: &Channel| {
             let (from, to) = (cut.start as usize, cut.end as usize);
             let count = cut.len() as u32;
+            if let Some(heard) = heard.filter(|_| cut.start == given) {
+                let speaker = [1, heard.speaker.len() as u32];
+                let speaker = Channel::from_shaped(speaker, heard.speaker.as_slice());
+                return talk.pass_of(
+                    &Lane::on("talker", Some("speaker"))?,
+                    &Channel::from([tts_pad as i32]),
+                    count,
+                    cut.start,
+                    &[("speaker", &speaker)],
+                    readout,
+                );
+            }
             let (codes, weights) = (
                 &codes[from * n_books..to * n_books],
                 &weights[from * n_books..to * n_books],
@@ -794,23 +945,18 @@ impl Talker {
                 readout,
             )
         };
+        let ending =
+            |cut: &core::ops::Range<u32>| piece(cut, &Channel::from([cut.len() as u32 - 1]));
         for cut in before {
-            let pass = piece(cut, &Channel::from([cut.len() as u32 - 1]))?;
+            let pass = ending(cut)?;
             let done = Channel::new([1], dtype::u32);
             pass.epilogue(move || done.put(iota(1)));
             pass.submit(&pipe).context("the talker's prefill")?;
         }
-        let rows = last.len() as u32;
-        let prefill = piece(last, &Channel::from_iter(0..rows))?;
+        let prefill = ending(last)?;
         // A frame's row sums all its codes.
         let summed = Channel::from_shaped([1, books], vec![1f32; n_books].as_slice());
-        talk_out.draw(
-            &prefill,
-            rows,
-            0,
-            &links,
-            Some(sampler.unit().to_bits() as u32),
-        );
+        talk_out.draw(&prefill, 0, &links, Some(sampler.unit().to_bits() as u32));
         prefill.submit(&pipe).context("the talker's prefill")?;
         let mut inflight: std::collections::VecDeque<Links> = std::collections::VecDeque::new();
         let mut ended = false;
@@ -826,12 +972,12 @@ impl Talker {
             let next = Links::new(talk_out.hidden, books);
             talk.grow(at + 1)?;
             let step = talk.pass(
-                &Channel::from([tts_pad as i32]),
+                &Channel::from([after.next().unwrap_or(tts_pad) as i32]),
                 1,
                 at,
                 &[("codes", &links.joined), ("code_weights", &summed)],
             )?;
-            talk_out.draw(&step, 1, f + 1, &next, None);
+            talk_out.draw(&step, f + 1, &next, None);
             // The frame's passes in order, as many to a submitted frame as
             // the runtime takes: the seed, a draw a later book, the talker.
             let passes: Vec<Option<&ForwardPass>> = std::iter::once(&seed)
@@ -842,7 +988,9 @@ impl Talker {
             for slots in passes.chunks(frame_size()) {
                 submit_frame(&pipe, slots).context("a frame's passes")?;
             }
-            links.predicted = Some(predict);
+            let passes = [seed, chain];
+            passes.iter().for_each(ForwardPass::release_on_drop);
+            links.predicted = Some((predict, passes));
             inflight.push_back(std::mem::replace(&mut links, next));
             while inflight.len() > LOOKAHEAD || (f + 1 == speech.max_frames && !inflight.is_empty())
             {
@@ -853,8 +1001,8 @@ impl Talker {
                 };
                 frames.extend(frame);
                 let said = frames.len() / n_books;
-                while let Some(end) = self.pacing.cut(said, voice.frames()) {
-                    let taken = voice.frames();
+                while let Some(end) = self.pacing.cut(said, voice.frames() - lead) {
+                    let taken = voice.frames() - lead;
                     voice
                         .take(&frames[taken * n_books..end * n_books], &pipe)
                         .await?;
@@ -867,7 +1015,7 @@ impl Talker {
         }
         stopped(frames.len() / n_books);
         voice
-            .take(&frames[voice.frames() * n_books..], &pipe)
+            .take(&frames[(voice.frames() - lead) * n_books..], &pipe)
             .await?;
         let piece = voice.hear(&pipe).await?;
         pipe.close();
@@ -888,7 +1036,7 @@ pub(crate) mod tests {
             "think_bos": 2156, "think_eos": 2157},
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "every": 20},
+        "pacing": {"first": 18, "every": 20},
         "speakers": {
             "serena": {"id": 3066}, "vivian": {"id": 3065}, "uncle_fu": {"id": 3010},
             "ryan": {"id": 3061}, "aiden": {"id": 2861}, "ono_anna": {"id": 2873},
@@ -938,7 +1086,6 @@ pub(crate) mod tests {
     #[test]
     fn a_clip_is_cut_the_same_however_fast_its_frames_come() {
         let pacing = Pacing {
-            context: 10,
             first: 18,
             every: 20,
         };

@@ -63,6 +63,7 @@ impl Raw {
         {
             usage |= wgpu::BufferUsages::UNIFORM;
         }
+        core.poller.destroys_done()?;
         let buffer = core.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -70,6 +71,8 @@ impl Raw {
             mapped_at_creation: false,
         });
         if let Err(fault) = core.take_error("create_buffer") {
+            // (said now: what ends for it may take the driver seconds)
+            tracing::warn!(bytes = size, %fault, "the device refused a reservation");
             return Err(match fault {
                 Fault::Wgpu { why, .. } if why.contains("emory") => Fault::Ceiling {
                     what: "device memory",
@@ -174,10 +177,9 @@ impl Raw {
         if self.kind == Memory::Readback {
             let mapped = self.buffer.clone();
             let core = Arc::clone(core);
-            self.buffer
-                .slice(start..end)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let _poke = crate::device::host::Poke;
+            self.core
+                .poller
+                .map(self.buffer.slice(start..end), move |result| {
                     let read = result
                         .map_err(|e| core.fault("map_async", e))
                         .and_then(|()| {
@@ -190,7 +192,6 @@ impl Raw {
                     mapped.unmap();
                     on_read(read);
                 });
-            self.core.kick();
             return;
         }
         core.destroy_spent();
@@ -209,24 +210,20 @@ impl Raw {
         core.submit(encoder.finish());
         let mapped = staging.clone();
         let core = Arc::clone(core);
-        staging
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _poke = crate::device::host::Poke;
-                let read = result
-                    .map_err(|e| core.fault("map_async", e))
-                    .and_then(|()| {
-                        let view = mapped
-                            .slice(..)
-                            .get_mapped_range()
-                            .map_err(|e| core.fault("get_mapped_range", e))?;
-                        Ok(view[skip..skip + take].to_vec())
-                    });
-                mapped.unmap();
-                core.spend(mapped);
-                on_read(read);
-            });
-        self.core.kick();
+        self.core.poller.map(staging.slice(..), move |result| {
+            let read = result
+                .map_err(|e| core.fault("map_async", e))
+                .and_then(|()| {
+                    let view = mapped
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|e| core.fault("get_mapped_range", e))?;
+                    Ok(view[skip..skip + take].to_vec())
+                });
+            mapped.unmap();
+            core.spend(mapped);
+            on_read(read);
+        });
     }
 
     pub(crate) fn zero(&self, offset: u64, len: u64) -> Result<()> {
@@ -254,7 +251,7 @@ impl Drop for Raw {
             self.core.books.give(owner, self.size);
         }
         // A browser frees the memory only when the JS wrapper is collected.
-        self.buffer.destroy();
+        self.core.poller.destroy(&self.buffer);
     }
 }
 

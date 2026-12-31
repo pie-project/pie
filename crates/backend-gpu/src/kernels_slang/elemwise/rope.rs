@@ -16,13 +16,7 @@ use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::Tensor;
 use dtype::Dtype;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Yarn {
-    pub factor: f32,
-    pub beta_fast: f32,
-    pub beta_slow: f32,
-    pub original_max_position: u32,
-}
+pub use poem_ir::Yarn;
 
 const ROPE: &str = "elemwise/rope.slang";
 
@@ -66,15 +60,17 @@ fn rope_grid(
     Ok([rotary / 2, width / head_dim, rows])
 }
 
-fn positions_stream(op: &'static str, positions: Tensor, x: Tensor) {
+/// The window's `rows` of the stream lie in it from `first` on, the rotated
+/// rows and the stream each bound whole: a fire may hold more of one.
+fn positions_stream(op: &'static str, positions: Tensor, first: u32, rows: u32) {
     debug_assert_eq!(
         positions.dtype,
         Dtype::I32,
         "`{op}` reads an i32 position stream"
     );
-    debug_assert_eq!(
-        positions.rows, x.rows,
-        "the position stream is one entry per rotated row"
+    debug_assert!(
+        u64::from(first) + u64::from(rows) <= u64::from(positions.rows),
+        "the position stream holds an entry per rotated row"
     );
 }
 
@@ -93,8 +89,8 @@ fn rotate(
     span: u32,
 ) -> Result<(), Error> {
     let entry = dtype_dispatch!(op, x.dtype, { Bf16 => "elemwise_rope_neox_bf16" });
-    positions_stream(op, positions, x);
     let rows = window.held(op, x)?;
+    positions_stream(op, positions, pos0, rows);
     let lanes = rope_grid(op, rotary, x.width, head_dim, rows)?;
     if !span.is_multiple_of(2) {
         return Err(refuse(
@@ -322,24 +318,17 @@ pub fn partial_last(
         ));
     }
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_tail_bf16" });
-    positions_stream(OP, positions, q);
     let rows = window.held(OP, q)?;
+    positions_stream(OP, positions, pos0, rows);
     let lanes = rope_grid(OP, rotary_dim, q.width, head_dim, rows)?;
     let (factor, low, high) = match yarn {
         Some(y) => {
-            let max_position = nonzero(
+            nonzero(
                 OP,
                 "the position span this layer's YaRN ramp states",
                 y.original_max_position,
             )?;
-            let rotated = stated(OP, rotary_dim)?;
-            let (low, high) = ramp_bounds(
-                rotated,
-                theta,
-                y.beta_fast,
-                y.beta_slow,
-                stated(OP, max_position)?,
-            );
+            let (low, high) = y.ramp(rotary_dim, theta);
             (y.factor, low, high)
         }
         None => (1.0, 0.0, 0.0),
@@ -364,27 +353,6 @@ pub fn partial_last(
     )
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn ramp_bounds(
-    head_dim: i32,
-    theta: f32,
-    beta_fast: f32,
-    beta_slow: f32,
-    original_max_position: i32,
-) -> (f32, f32) {
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    let ln_theta = theta.ln();
-    let corr_dim = |rot: f32| -> f32 {
-        head_dim as f32 * (original_max_position as f32 / (rot * TWO_PI)).ln() / (2.0 * ln_theta)
-    };
-    let low_dim = corr_dim(beta_fast).floor().max(0.0);
-    let high_dim = corr_dim(beta_slow)
-        .ceil()
-        .min((head_dim / 2) as f32 - 1.0)
-        .max(low_dim);
-    (low_dim, high_dim)
-}
-
 fn rotate_ramped(
     ctx: &Ctx<'_>,
     op: &'static str,
@@ -401,8 +369,8 @@ fn rotate_ramped(
     interleaved: bool,
 ) -> Result<(), Error> {
     let entry = dtype_dispatch!(op, x.dtype, { Bf16 => "elemwise_rope_yarn_bf16" });
-    positions_stream(op, positions, x);
     let rows = window.held(op, x)?;
+    positions_stream(op, positions, pos0, rows);
     let lanes = rope_grid(op, head_dim, x.width, head_dim, rows)?;
     ctx.fire(
         Fire::at(ROPE, entry).apply(Grid::of(pairs(lanes), [GROUP, 1, 1])),
@@ -433,28 +401,19 @@ pub fn yarn(
     pos0: u32,
     head_dim: u32,
     theta: f32,
-    factor: f32,
-    beta_fast: f32,
-    beta_slow: f32,
+    yarn: Yarn,
     attention_factor: f32,
-    original_max_position: u32,
     interleaved: bool,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
-    let max_position = stated(
+    nonzero(
         OP,
-        nonzero(
-            OP,
-            "the position span this checkpoint's YaRN block states",
-            original_max_position,
-        )?,
+        "the position span this checkpoint's YaRN block states",
+        yarn.original_max_position,
     )?;
-    let width = stated(
-        OP,
-        nonzero(OP, "the head width this rotation states", head_dim)?,
-    )?;
-    let (low_dim, high_dim) = ramp_bounds(width, theta, beta_fast, beta_slow, max_position);
+    nonzero(OP, "the head width this rotation states", head_dim)?;
+    let (low_dim, high_dim) = yarn.ramp(head_dim, theta);
     let base = theta.log2();
     for x in [q, k] {
         rotate_ramped(
@@ -466,7 +425,7 @@ pub fn yarn(
             pos0,
             base,
             head_dim,
-            factor,
+            yarn.factor,
             low_dim,
             high_dim,
             attention_factor,
@@ -530,11 +489,16 @@ struct Heads {
     num_kv_heads: u32,
 }
 
+/// The window's `rows` rows of `q` and `k` turn by its triples, those `placed`
+/// says of the stream, one a row: the rows and the stream are each bound
+/// whole, and a fire may hold more of one.
 fn sections_fit(
     op: &'static str,
     q: Tensor,
     k: Tensor,
     positions: Tensor,
+    placed: RowSpan,
+    rows: u32,
     sections: [u32; MROPE_AXES as usize],
     rotary_dim: u32,
     head_dim: u32,
@@ -572,13 +536,14 @@ fn sections_fit(
             ),
         ));
     }
-    if positions.width != MROPE_AXES || positions.rows != q.rows {
+    let end = u64::from(placed.row0) + u64::from(placed.rows);
+    if positions.width != MROPE_AXES || placed.rows != rows || end > u64::from(positions.rows) {
         return Err(refuse(
             op,
             format!(
-                "the position stream is {} x {}, and this rotation reads one (t, h, w) triple per \
-                 one of {} rotated rows",
-                positions.rows, positions.width, q.rows
+                "the window holds rows {}..{end} of a position stream {} x {}, and this rotation \
+                 reads one (t, h, w) triple per one of {rows} rotated rows",
+                placed.row0, positions.rows, positions.width
             ),
         ));
     }
@@ -592,7 +557,6 @@ fn sections_fit(
             ),
         ));
     }
-    nonzero(op, "rows", q.rows)?;
     Ok(Heads {
         num_q_heads,
         num_kv_heads,
@@ -668,7 +632,7 @@ pub fn mrope_interleaved(
     k: Tensor,
     positions: Tensor,
     window: RowSpan,
-    pos0: u32,
+    placed: RowSpan,
     sections: [u32; MROPE_AXES as usize],
     rotary_dim: u32,
     head_dim: u32,
@@ -676,7 +640,10 @@ pub fn mrope_interleaved(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_mrope_interleaved_bf16" });
-    let geom = sections_fit(OP, q, k, positions, sections, rotary_dim, head_dim)?;
+    let rows = window.held(OP, q)?;
+    let geom = sections_fit(
+        OP, q, k, positions, placed, rows, sections, rotary_dim, head_dim,
+    )?;
     sections_both(
         ctx,
         OP,
@@ -685,7 +652,7 @@ pub fn mrope_interleaved(
         k,
         positions,
         window,
-        pos0,
+        placed.row0,
         sections,
         rotary_dim / 2,
         head_dim,
@@ -700,7 +667,7 @@ pub fn mrope_blocked(
     k: Tensor,
     positions: Tensor,
     window: RowSpan,
-    pos0: u32,
+    placed: RowSpan,
     sections: [u32; MROPE_AXES as usize],
     rotary_dim: u32,
     head_dim: u32,
@@ -708,10 +675,25 @@ pub fn mrope_blocked(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_mrope_blocked_bf16" });
-    let geom = sections_fit(OP, q, k, positions, sections, rotary_dim, head_dim)?;
+    let rows = window.held(OP, q)?;
+    let geom = sections_fit(
+        OP, q, k, positions, placed, rows, sections, rotary_dim, head_dim,
+    )?;
     let pairs = blocked_pairs(OP, sections, rotary_dim)?;
     sections_both(
-        ctx, OP, entry, q, k, positions, window, pos0, sections, pairs, head_dim, theta, geom,
+        ctx,
+        OP,
+        entry,
+        q,
+        k,
+        positions,
+        window,
+        placed.row0,
+        sections,
+        pairs,
+        head_dim,
+        theta,
+        geom,
     )
 }
 
@@ -724,7 +706,7 @@ pub fn mrope_sections(
     k: Tensor,
     positions: Tensor,
     window: RowSpan,
-    pos0: u32,
+    placed: RowSpan,
     sections: [u32; MROPE_AXES as usize],
     rotary_dim: u32,
     head_dim: u32,
@@ -732,7 +714,10 @@ pub fn mrope_sections(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_mrope_sections_bf16" });
-    let geom = sections_fit(OP, q, k, positions, sections, rotary_dim, head_dim)?;
+    let rows = window.held(OP, q)?;
+    let geom = sections_fit(
+        OP, q, k, positions, placed, rows, sections, rotary_dim, head_dim,
+    )?;
     sections_both(
         ctx,
         OP,
@@ -741,7 +726,7 @@ pub fn mrope_sections(
         k,
         positions,
         window,
-        pos0,
+        placed.row0,
         sections,
         rotary_dim / 2,
         head_dim,
@@ -756,7 +741,7 @@ pub fn mrope_split(
     k: Tensor,
     positions: Tensor,
     window: RowSpan,
-    pos0: u32,
+    placed: RowSpan,
     sections: [u32; MROPE_AXES as usize],
     rotary_dim: u32,
     head_dim: u32,
@@ -764,10 +749,25 @@ pub fn mrope_split(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
     let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_mrope_split_bf16" });
-    let geom = sections_fit(OP, q, k, positions, sections, rotary_dim, head_dim)?;
+    let rows = window.held(OP, q)?;
+    let geom = sections_fit(
+        OP, q, k, positions, placed, rows, sections, rotary_dim, head_dim,
+    )?;
     let pairs = blocked_pairs(OP, sections, rotary_dim)?;
     sections_both(
-        ctx, OP, entry, q, k, positions, window, pos0, sections, pairs, head_dim, theta, geom,
+        ctx,
+        OP,
+        entry,
+        q,
+        k,
+        positions,
+        window,
+        placed.row0,
+        sections,
+        pairs,
+        head_dim,
+        theta,
+        geom,
     )
 }
 
@@ -785,6 +785,9 @@ pub enum RopeForm {
     Split,
     /// Axes cycling over every head's rotated channels after a centred pad.
     SplitLadder,
+    /// Adjacent channels, channel `k` of an axis at the angle of `k` modulo
+    /// half the axis's block.
+    InterleavedTiled,
 }
 
 impl RopeForm {
@@ -794,6 +797,7 @@ impl RopeForm {
             Self::Neox => 1,
             Self::Split => 2,
             Self::SplitLadder => 3,
+            Self::InterleavedTiled => 4,
         }
     }
 }

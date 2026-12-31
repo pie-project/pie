@@ -6,6 +6,7 @@
 #include <cuda_pipeline.h>
 #include <math_constants.h>
 #include "prim/device.cuh"
+#include "window.cuh"
 #include "prim/rope.cuh"
 #include "attn/fa2/mla.cuh"
 #include "attn/fa2/mla_params.cuh"
@@ -21,32 +22,22 @@ constexpr int kMlaNaiveWarps = kMlaNaiveBlock / 32;
 constexpr int kMlaNaiveMaxPePer = 4;
 
 // `MaxPer` latent elements a lane holds: 16 for a 512-wide latent, 32 for
-// a 1024-wide one.
-template <int MaxPer>
-__global__ void mla_naive_paged_kernel(
-    const __nv_bfloat16* __restrict__ q_nope,
-    const __nv_bfloat16* __restrict__ q_pe,
-    const __nv_bfloat16* __restrict__ ckv_pages,
-    const __nv_bfloat16* __restrict__ kpe_pages,
-    const std::uint32_t* __restrict__ qo_indptr,
-    const std::uint32_t* __restrict__ kv_page_indices,
+// a 1024-wide one. The rows are `T`s, the cache's `KV`s.
+template <int MaxPer, class T, class KV>
+__device__ __forceinline__ void mla_naive_paged_kernel_rows(
+    Live live, const T* __restrict__ q_nope, const T* __restrict__ q_pe,
+    const KV* __restrict__ ckv_pages, const KV* __restrict__ kpe_pages,
+    const std::uint32_t* __restrict__ qo_indptr, const std::uint32_t* __restrict__ kv_page_indices,
     const std::uint32_t* __restrict__ kv_page_indptr,
-    const std::uint32_t* __restrict__ kv_last_page_lens,
-    __nv_bfloat16* __restrict__ o,
-    float* __restrict__ lse,
-    const std::int32_t* __restrict__ selection, int top_k,
-    int R, int H, int CKV, int KPE, int page_size, long long ckv_stride, long long kpe_stride,
-    float sm_scale, bool causal,
-    int G, int window,
-    const u32* __restrict__ win)
-{
+    const std::uint32_t* __restrict__ kv_last_page_lens, T* __restrict__ o,
+    float* __restrict__ lse, const std::int32_t* __restrict__ selection, int top_k, int R, int H,
+    int CKV, int KPE, int page_size, long long ckv_stride, long long kpe_stride, float sm_scale,
+    bool causal, int G, int window) {
     const int t = blockIdx.x;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    R = static_cast<int>(live.lanes(R));
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -58,7 +49,7 @@ __global__ void mla_naive_paged_kernel(
     const int pper = KPE / 32;
 
     const std::int32_t* srow =
-        (selection != nullptr) ? selection + static_cast<long long>(t_row) * top_k : nullptr;
+        (selection != nullptr) ? selection + static_cast<long long>(t) * top_k : nullptr;
 
     int lo = 0, hi = R - 1;
     while (lo < hi) {
@@ -82,14 +73,14 @@ __global__ void mla_naive_paged_kernel(
     float* wm    = wacc + kMlaNaiveWarps * CKV;
     float* wl    = wm + kMlaNaiveWarps;
 
-    const __nv_bfloat16* qn =
-        q_nope + (static_cast<long long>(t_row) * H + h) * CKV;
-    const __nv_bfloat16* qp =
-        q_pe + (static_cast<long long>(t_row) * H + h) * KPE;
+    const T* qn =
+        q_nope + (static_cast<long long>(t) * H + h) * CKV;
+    const T* qp =
+        q_pe + (static_cast<long long>(t) * H + h) * KPE;
     float qn_r[MaxPer];
     float qp_r[kMlaNaiveMaxPePer];
-    for (int i = 0; i < per; ++i) qn_r[i] = __bfloat162float(qn[lane + i * 32]);
-    for (int i = 0; i < pper; ++i) qp_r[i] = __bfloat162float(qp[lane + i * 32]);
+    for (int i = 0; i < per; ++i) qn_r[i] = Elem<T>::to_f32(qn[lane + i * 32]);
+    for (int i = 0; i < pper; ++i) qp_r[i] = Elem<T>::to_f32(qp[lane + i * 32]);
 
     float acc[MaxPer];
     for (int i = 0; i < per; ++i) acc[i] = 0.f;
@@ -105,19 +96,19 @@ __global__ void mla_naive_paged_kernel(
         const int page =
             static_cast<int>(kv_page_indices[pages_first + j / page_size]);
         const int off = j % page_size;
-        const __nv_bfloat16* ckv_j =
+        const KV* ckv_j =
             ckv_pages + static_cast<long long>(page) * ckv_stride + static_cast<long long>(off) * CKV;
-        const __nv_bfloat16* kpe_j =
+        const KV* kpe_j =
             kpe_pages + static_cast<long long>(page) * kpe_stride + static_cast<long long>(off) * KPE;
 
         float kv[MaxPer];
         float pd = 0.f;
         for (int i = 0; i < per; ++i) {
-            kv[i] = __bfloat162float(ckv_j[lane + i * 32]);
+            kv[i] = Elem<KV>::to_f32(ckv_j[lane + i * 32]);
             pd += qn_r[i] * kv[i];
         }
         for (int i = 0; i < pper; ++i) {
-            pd += qp_r[i] * __bfloat162float(kpe_j[lane + i * 32]);
+            pd += qp_r[i] * Elem<KV>::to_f32(kpe_j[lane + i * 32]);
         }
         pd = ::pie::warp_sum(pd);
         const float score = pd * sm_scale;
@@ -153,13 +144,31 @@ __global__ void mla_naive_paged_kernel(
             }
         }
         const float inv = (l_all > 0.f) ? (1.f / l_all) : 0.f;
-        o[(static_cast<long long>(t_row) * H + blockIdx.y * G + gg) * CKV + d] =
-            __float2bfloat16(v * inv);
+        o[(static_cast<long long>(t) * H + blockIdx.y * G + gg) * CKV + d] =
+            Elem<T>::from_f32(v * inv);
         if (lse != nullptr && d == 0) {
-            lse[static_cast<long long>(t_row) * H + blockIdx.y * G + gg] =
+            lse[static_cast<long long>(t) * H + blockIdx.y * G + gg] =
                 (l_all > 0.f) ? (m_all + logf(l_all)) * 1.4426950408889634f : -CUDART_INF_F;
         }
     }
+}
+
+template <int MaxPer, class T = ::pie::bf16, class KV = ::pie::bf16>
+__global__ void mla_naive_paged_kernel(
+        const T* __restrict__ q_nope, const T* __restrict__ q_pe,
+        const KV* __restrict__ ckv_pages, const KV* __restrict__ kpe_pages,
+        const std::uint32_t* __restrict__ qo_indptr,
+        const std::uint32_t* __restrict__ kv_page_indices,
+        const std::uint32_t* __restrict__ kv_page_indptr,
+        const std::uint32_t* __restrict__ kv_last_page_lens, T* __restrict__ o,
+        float* __restrict__ lse, const std::int32_t* __restrict__ selection, int top_k, int R,
+        int H, int CKV, int KPE, int page_size, long long ckv_stride, long long kpe_stride,
+        float sm_scale, bool causal, int G, int window, FireWindow win) {
+    windowed<&mla_naive_paged_kernel_rows<MaxPer, T, KV>>(
+        win, by_rows(q_nope, 1ull * H * CKV), by_rows(q_pe, 1ull * H * KPE), ckv_pages, kpe_pages,
+        qo_indptr, kv_page_indices, kv_page_indptr, kv_last_page_lens, by_rows(o, 1ull * H * CKV),
+        by_rows(lse, H), by_rows(selection, top_k), top_k, R, H, CKV, KPE, page_size, ckv_stride,
+        kpe_stride, sm_scale, causal, G, window);
 }
 
 namespace mma_detail {
@@ -188,25 +197,16 @@ static_assert(kBK % 16 == 0, "kBK must be a multiple of the mma k step");
 //
 // A row of a `window` (0: none) reads its last `window` keys, itself among
 // them; a selection states its own.
-template <int KPE, bool kFp8 = false>
-__global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
-    const __nv_bfloat16* __restrict__ q_nope,
-    const __nv_bfloat16* __restrict__ q_pe,
-    const __nv_bfloat16* __restrict__ ckv_pages,
-    const __nv_bfloat16* __restrict__ kpe_pages,
-    const std::uint32_t* __restrict__ qo_indptr,
-    const std::uint32_t* __restrict__ kv_page_indices,
+template <int KPE, bool kFp8>
+__device__ __forceinline__ void mla_mma_paged_kernel_rows(
+    Live live, const __nv_bfloat16* __restrict__ q_nope, const __nv_bfloat16* __restrict__ q_pe,
+    const __nv_bfloat16* __restrict__ ckv_pages, const __nv_bfloat16* __restrict__ kpe_pages,
+    const std::uint32_t* __restrict__ qo_indptr, const std::uint32_t* __restrict__ kv_page_indices,
     const std::uint32_t* __restrict__ kv_page_indptr,
-    const std::uint32_t* __restrict__ kv_last_page_lens,
-    __nv_bfloat16* __restrict__ o,
-    float* __restrict__ lse,
-    __nv_bfloat16* __restrict__ part_o,
-    float* __restrict__ part_lse,
-    const std::int32_t* __restrict__ selection, int top_k, int dense,
-    int R, int H, int page_size, long long ckv_stride, long long kpe_stride,
-    float sm_scale, bool causal, int window,
-    const u32* __restrict__ win)
-{
+    const std::uint32_t* __restrict__ kv_last_page_lens, __nv_bfloat16* __restrict__ o,
+    float* __restrict__ lse, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_lse,
+    const std::int32_t* __restrict__ selection, int top_k, int dense, int R, int H, int page_size,
+    long long ckv_stride, long long kpe_stride, float sm_scale, bool causal, int window) {
     // `KPE` is the rope width: 64 with a rotated part, 0 for NoPE latents
     // (GLM-5.3-Flash's DSA). The `d < kCkv` loads already skip the pe part
     // when it is absent; q_pe/kpe_pages are then unread.
@@ -228,11 +228,9 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
 
     const int t = blockIdx.y;
 
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
+    if (live.past(t)) return;
 
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    R = static_cast<int>(live.lanes(R));
     const int h0 = blockIdx.x * kBM;
 
     __shared__ int s_req;
@@ -262,7 +260,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     // that sees no more keys than its selection holds reads them all in
     // order where `dense` says, as its index (which ranks all of them) kept.
     const std::int32_t* srow =
-        selection != nullptr ? selection + static_cast<long long>(t_row) * top_k : nullptr;
+        selection != nullptr ? selection + static_cast<long long>(t) * top_k : nullptr;
     if (srow != nullptr && dense != 0 && j_end <= top_k) srow = nullptr;
     __shared__ int s_entries;
     if (srow != nullptr) {
@@ -289,7 +287,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     for (int c = tid; c < kBM * kChunksPerRow; c += kThreads) {
         const int row = c / kChunksPerRow;
         const int d = (c % kChunksPerRow) * 8;
-        const long long qh = (static_cast<long long>(t_row) * H + h0 + row);
+        const long long qh = (static_cast<long long>(t) * H + h0 + row);
         const int4 v = (d < kCkv)
             ? *reinterpret_cast<const int4*>(q_nope + qh * kCkv + d)
             : *reinterpret_cast<const int4*>(q_pe + qh * kKpe + (d - kCkv));
@@ -484,7 +482,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     float* lse_at = split ? part_lse : lse;
     __nv_bfloat16* o_at = split ? part_o : o;
     const long long unit =
-        split ? static_cast<long long>(t_row) * splits + blockIdx.z : static_cast<long long>(t_row);
+        split ? static_cast<long long>(t) * splits + blockIdx.z : static_cast<long long>(t);
     if (lse_at != nullptr && tid < kBM) {
         const float l = sL[tid];
         lse_at[unit * H + h0 + tid] =
@@ -505,20 +503,36 @@ __global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
     }
 }
 
+template <int KPE, bool kFp8 = false>
+__global__ __launch_bounds__(kThreads, kMinBlocks) void mla_mma_paged_kernel(
+        const __nv_bfloat16* __restrict__ q_nope, const __nv_bfloat16* __restrict__ q_pe,
+        const __nv_bfloat16* __restrict__ ckv_pages, const __nv_bfloat16* __restrict__ kpe_pages,
+        const std::uint32_t* __restrict__ qo_indptr,
+        const std::uint32_t* __restrict__ kv_page_indices,
+        const std::uint32_t* __restrict__ kv_page_indptr,
+        const std::uint32_t* __restrict__ kv_last_page_lens, __nv_bfloat16* __restrict__ o,
+        float* __restrict__ lse, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_lse,
+        const std::int32_t* __restrict__ selection, int top_k, int dense, int R, int H,
+        int page_size, long long ckv_stride, long long kpe_stride, float sm_scale, bool causal,
+        int window, FireWindow win) {
+    windowed<&mla_mma_paged_kernel_rows<KPE, kFp8>>(
+        win, by_rows(q_nope, 1ull * H * kCkv), by_rows(q_pe, 1ull * H * KPE), ckv_pages, kpe_pages,
+        qo_indptr, kv_page_indices, kv_page_indptr, kv_last_page_lens, by_rows(o, 1ull * H * kCkv),
+        by_rows(lse, H), part_o, part_lse, by_rows(selection, top_k), top_k, dense, R, H, page_size,
+        ckv_stride, kpe_stride, sm_scale, causal, window);
+}
+
 // `mla_mma_paged_kernel`'s split units of each row folded: a block a (row,
 // head), the units' outputs weighted by 2^(lse - max) over their sum (at
 // most 32 units, a lane each), the row's output and base-2 log-sum-exp (where
 // asked) landed.
-__global__ __launch_bounds__(128) void mla_mma_fold(
-    const __nv_bfloat16* __restrict__ part_o, const float* __restrict__ part_lse,
-    __nv_bfloat16* __restrict__ o, float* __restrict__ lse, int splits, int H,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void mla_mma_fold_rows(
+    Live live, const __nv_bfloat16* __restrict__ part_o, const float* __restrict__ part_lse,
+    __nv_bfloat16* __restrict__ o, float* __restrict__ lse, int splits, int H) {
     const int t = static_cast<int>(blockIdx.x);
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
+    if (live.past(t)) return;
     const int h = static_cast<int>(blockIdx.y);
-    const long long unit0 = static_cast<long long>(t_row) * splits;
+    const long long unit0 = static_cast<long long>(t) * splits;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const float mine = lane < splits ? part_lse[(unit0 + lane) * H + h] : -CUDART_INF_F;
     float top = mine;
@@ -536,12 +550,19 @@ __global__ __launch_bounds__(128) void mla_mma_fold(
         #pragma unroll
         for (int i = 0; i < 4; ++i) acc[i] = fmaf(w, __bfloat162float(src[i]), acc[i]);
     }
-    __nv_bfloat16* dst = o + (static_cast<long long>(t_row) * H + h) * kCkv + d;
+    __nv_bfloat16* dst = o + (static_cast<long long>(t) * H + h) * kCkv + d;
     #pragma unroll
     for (int i = 0; i < 4; ++i) dst[i] = __float2bfloat16(acc[i]);
     if (lse != nullptr && threadIdx.x == 0) {
-        lse[static_cast<long long>(t_row) * H + h] = sum > 0.f ? top + __log2f(sum) : -CUDART_INF_F;
+        lse[static_cast<long long>(t) * H + h] = sum > 0.f ? top + __log2f(sum) : -CUDART_INF_F;
     }
+}
+
+__global__ __launch_bounds__(128) void mla_mma_fold(
+        const __nv_bfloat16* __restrict__ part_o, const float* __restrict__ part_lse,
+        __nv_bfloat16* __restrict__ o, float* __restrict__ lse, int splits, int H, FireWindow win) {
+    windowed<&mla_mma_fold_rows>(
+        win, part_o, part_lse, by_rows(o, 1ull * H * kCkv), by_rows(lse, H), splits, H);
 }
 
 }

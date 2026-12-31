@@ -104,15 +104,17 @@ __global__ __launch_bounds__(256) void cache_store(const T* __restrict__ x, cons
     cache_store_impl<T>(x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
 }
 
-}  // namespace pie::conv
-
-extern "C" __global__ __launch_bounds__(256) void pie_cache_store(
-    const ::pie::bf16* __restrict__ x, const ::pie::bf16* __restrict__ cache,
-    ::pie::StateRows rows, const int* __restrict__ grid,
-    ::pie::u32 clip_lanes_lo, ::pie::u32 clip_lanes_hi, int lane_base, int lanes,
+// The pack's entry (`conv.poem`): the lane table's address in two halves.
+template <class T>
+__global__ __launch_bounds__(256) void store(
+    const T* __restrict__ x, const T* __restrict__ cache,
+    StateRows rows, const int* __restrict__ grid,
+    u32 clip_lanes_lo, u32 clip_lanes_hi, int lane_base, int lanes,
     int frames, int c, long long row_elems, int x_base, long long total) {
     const int* clip_lanes = reinterpret_cast<const int*>(
-        (static_cast<::pie::u64>(clip_lanes_hi) << 32) | static_cast<::pie::u64>(clip_lanes_lo));
-    ::pie::conv::cache_store_impl<::pie::bf16>(
+        (static_cast<u64>(clip_lanes_hi) << 32) | static_cast<u64>(clip_lanes_lo));
+    cache_store_impl<T>(
         x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
 }
+
+}  // namespace pie::conv

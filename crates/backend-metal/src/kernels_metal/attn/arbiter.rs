@@ -114,12 +114,13 @@ fn mma(
     plan: &PrefillPlan,
     mask: Tensor,
     window: Option<u32>,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
     lse: Option<Tensor>,
 ) -> Result<(), Error> {
-    let shape = Paged::of(op, q, pool, window, Front::Causal, head_dim)?;
+    let shape = Paged::of(op, q, pool, window, front, head_dim)?;
     let (threads, plain, with_lse) = match MMA_WIDE.iter().find(|w| w.0 == head_dim) {
         Some(&(width, plain, with_lse)) => (width, plain, with_lse),
         None => (MMA_THREADS, MMA_ENTRY, MMA_LSE_ENTRY),
@@ -247,9 +248,9 @@ fn arbitrate(
             tuning.sdpa_mpp_rows(),
         );
     }
-    if front.causal() && should_mma(head_dim, tuning) {
+    if should_mma(head_dim, tuning) {
         return mma(
-            ctx, op, q, pool, plan, mask, window, head_dim, sm_scale, o, lse,
+            ctx, op, q, pool, plan, mask, window, front, head_dim, sm_scale, o, lse,
         );
     }
     tiled(

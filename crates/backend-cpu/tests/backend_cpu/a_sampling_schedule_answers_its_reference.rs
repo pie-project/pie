@@ -25,8 +25,6 @@ def model(which = "epss"):
             epss_sway_times(inputs, 64)
         elif which == "falling":
             falling_sway_times(inputs, 64)
-        elif which == "falling_bf16":
-            falling_sway_times(inputs, 64, dtype.bf16)
         elif which == "cosine":
             cosine_times(inputs, 64)
         else:
@@ -151,11 +149,7 @@ fn voxcpm2_s_times_are_its_release_s_bf16_row() {
         0.188_476_56,
         0.0,
     ];
-    let outs = fire(
-        &source(),
-        "falling_bf16",
-        vec![("steps", 10.0), ("sway", 1.0)],
-    );
+    let outs = fire(&source(), "falling", vec![("steps", 10.0), ("sway", 1.0)]);
     let got = row(&outs, "t");
     for (i, w) in want.iter().enumerate() {
         assert_eq!(got[i], *w, "column {i}: {got:?}");

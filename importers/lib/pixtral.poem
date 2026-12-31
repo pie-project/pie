@@ -1,0 +1,16 @@
+# What the importers of Pixtral's tower (`models/lib/pixtral.poem`) share.
+
+load("./codec.poem", "affine_values", "land", "read_expr", "read_from")
+
+def read_merger(b, w, name, channels, merge):
+    """The patch merger `w` of the part `vision` from `name`, over `channels`
+    a patch. The release folds a block of patches channel by channel, each
+    channel's `merge` x `merge` patches together; the program, patch by
+    patch."""
+    patches = merge * merge
+    turned = lambda value: value.gather(1, [d * patches + p for p in range(patches) for d in range(channels)])
+    if has(scales_name(name[:-len(".weight")])):
+        # No group of its codes holds its columns in that order.
+        read_from(b, [(w, name)], lambda: land(b, w, turned(affine_values(b, name))), part = "vision")
+    else:
+        read_expr(b, w, name, lambda: turned(src(name)), part = "vision")

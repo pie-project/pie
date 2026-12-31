@@ -1,4 +1,5 @@
 #include "prim/device.cuh"
+#include "window.cuh"
 #include "prim/state_rows.cuh"
 
 // Bounded replay's floors (DeepSeek-V4.1's Causal Encoder-Decoder): a
@@ -9,33 +10,33 @@
 // its state zeroed where it began).
 namespace pie::attn {
 
-__global__ void replay_floor(
-    const int* __restrict__ positions,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    int* __restrict__ floors,
-    int mark,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void replay_floor_rows(
+    Live live, const int* __restrict__ positions, StateRows rows, const u32* __restrict__ qo_indptr,
+    int* __restrict__ floors, int mark, bool write_state, const u8* __restrict__ write_state_mask) {
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[2])) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const int t0 = static_cast<int>(qo_indptr[r]) + row0;
+    if (live.past_lane(r)) return;
+    const int t0 = static_cast<int>(qo_indptr[r]);
     const int n = static_cast<int>(qo_indptr[r + 1]) - static_cast<int>(qo_indptr[r]);
     if (n <= 0) return;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     int* state = rid[0] >= 0 ? rows.piece<int>(rid, 0) : nullptr;
     const int floor = mark ? positions[t0 + n - 1] + 1 : (state != nullptr ? state[0] : 0);
     for (int t = static_cast<int>(threadIdx.x); t < n; t += static_cast<int>(blockDim.x)) {
         floors[t0 + t] = floor;
     }
     if (mark && state != nullptr && write_state &&
-        (write_state_mask == nullptr || write_state_mask[rl] != 0) && threadIdx.x == 0) {
+        (write_state_mask == nullptr || write_state_mask[r] != 0) && threadIdx.x == 0) {
         state[0] = floor;
     }
+}
+
+__global__ void replay_floor(
+        const int* __restrict__ positions, StateRows rows, const u32* __restrict__ qo_indptr,
+        int* __restrict__ floors, int mark, bool write_state,
+        const u8* __restrict__ write_state_mask, FireWindow win) {
+    windowed<&replay_floor_rows>(
+        win, by_rows(positions, 1), rows, qo_indptr, by_rows(floors, 1), mark, write_state,
+        by_lanes(write_state_mask, 1));
 }
 
 // Each row's lane's last key position: its kv extent (the lane's pages,

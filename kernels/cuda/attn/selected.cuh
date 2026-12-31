@@ -9,6 +9,7 @@
 #include <math_constants.h>
 
 #include "prim/device.cuh"
+#include "window.cuh"
 
 namespace pie::attn::selected {
 
@@ -42,21 +43,14 @@ struct Shape {
 // With `kRanks` above one, a cluster of that many blocks reads a (row, kv
 // head), each block a slice of its key chunks, and the cluster folds the
 // slices through distributed shared memory (as `decode_gqa_sm80.cu`'s do).
-template <int D, int W = kWarps, int kRanks = 1>
-__global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
-    const __nv_bfloat16* __restrict__ queries,
-    const __nv_bfloat16* __restrict__ k_pages,
-    const __nv_bfloat16* __restrict__ v_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const i32* __restrict__ selection,
-    __nv_bfloat16* __restrict__ o,
-    i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page, float sm_scale,
-    i32 top_k, i32 ratio, i32 per_head,
-    const u32* __restrict__ win)
-{
+template <int D, int W, int kRanks>
+__device__ __forceinline__ void sdpa_paged_selected_mma_kernel_rows(
+    Live live, const __nv_bfloat16* __restrict__ queries, const __nv_bfloat16* __restrict__ k_pages,
+    const __nv_bfloat16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const i32* __restrict__ selection,
+    __nv_bfloat16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page,
+    float sm_scale, i32 top_k, i32 ratio, i32 per_head) {
     using S = Shape<D, W>;
     constexpr int kWarps = W;
     constexpr int kThreads = W * 32;
@@ -65,9 +59,11 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
     constexpr int kChunks = D / 8;
     const int t = static_cast<int>(blockIdx.x) / kRanks;
     const int rank = static_cast<int>(blockIdx.x) % kRanks;
-    if (win != nullptr && t >= static_cast<int>(win[0])) return;
-    const int t_row = win != nullptr ? t + static_cast<int>(win[1]) : t;
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    if (live.past(t)) return;
+    R = static_cast<int>(live.lanes(R));
+    // The tables are the fire's, from the window's first lane on: they count
+    // rows from that lane's first.
+    const int qo_base = static_cast<int>(qo_indptr[0]);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -86,11 +82,11 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
     int lo = 0, hi = R - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (t < static_cast<int>(qo_indptr[mid + 1])) hi = mid; else lo = mid + 1;
+        if (t < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid; else lo = mid + 1;
     }
     const int r = lo;
-    const int qo_lo = static_cast<int>(qo_indptr[r]);
-    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_lo;
+    const int qo_lo = static_cast<int>(qo_indptr[r]) - qo_base;
+    const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_base - qo_lo;
     const int pages_first = static_cast<int>(kv_page_indptr[r]);
     const int num_pages = static_cast<int>(kv_page_indptr[r + 1]) - pages_first;
     const int kv_len = (num_pages - 1) * page_size + static_cast<int>(kv_last_page_lens[r]);
@@ -98,8 +94,8 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
     const int nblocks = (ratio > 0) ? j_end / ratio : 0;
     const int blocks = min(top_k, nblocks);
     const i32* srow = per_head
-        ? selection + (static_cast<long long>(t_row) * KVH + kv_head) * top_k
-        : selection + static_cast<long long>(t_row) * top_k;
+        ? selection + (static_cast<long long>(t) * KVH + kv_head) * top_k
+        : selection + static_cast<long long>(t) * top_k;
     const int steps = blocks * ratio + (ratio - 1);
 
     // The kv head's `G` query heads; the rest of the 16 rows zero.
@@ -109,7 +105,7 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
         int4 v = make_int4(0, 0, 0, 0);
         if (row < G) {
             v = *reinterpret_cast<const int4*>(
-                queries + (static_cast<long long>(t_row) * H + kv_head * G + row) * D + d);
+                queries + (static_cast<long long>(t) * H + kv_head * G + row) * D + d);
         }
         *reinterpret_cast<int4*>(sQ + row * kLd + d) = v;
     }
@@ -179,9 +175,9 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const bool live = s_slot[warp][nt * 8 + p + i] >= 0;
-                sacc[nt][i] = live ? sacc[nt][i] * sm_scale : -CUDART_INF_F;
-                sacc[nt][2 + i] = live ? sacc[nt][2 + i] * sm_scale : -CUDART_INF_F;
+                const bool lands = s_slot[warp][nt * 8 + p + i] >= 0;
+                sacc[nt][i] = lands ? sacc[nt][i] * sm_scale : -CUDART_INF_F;
+                sacc[nt][2 + i] = lands ? sacc[nt][2 + i] * sm_scale : -CUDART_INF_F;
                 mx_lo = fmaxf(mx_lo, sacc[nt][i]);
                 mx_hi = fmaxf(mx_hi, sacc[nt][2 + i]);
             }
@@ -271,7 +267,7 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
             sF[row * D + d] = v * inv;
             if (d == 0) sF[16 * D + row] = l_all > 0.f ? m_all + __logf(l_all) : -CUDART_INF_F;
         } else {
-            o[(static_cast<long long>(t_row) * H + kv_head * G + row) * D + d] =
+            o[(static_cast<long long>(t) * H + kv_head * G + row) * D + d] =
                 __float2bfloat16(v * inv);
         }
     }
@@ -300,12 +296,27 @@ __global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
                     v += e * out[r];
                 }
             }
-            o[(static_cast<long long>(t_row) * H + kv_head * G + row) * D + d] =
+            o[(static_cast<long long>(t) * H + kv_head * G + row) * D + d] =
                 __float2bfloat16(l > 0.f ? v / l : 0.f);
         }
         // No block leaves while another may still read its shared memory.
         sync_cluster();
     }
+}
+
+template <int D, int W = kWarps, int kRanks = 1>
+__global__ __launch_bounds__(W * 32) void sdpa_paged_selected_mma_kernel(
+        const __nv_bfloat16* __restrict__ queries, const __nv_bfloat16* __restrict__ k_pages,
+        const __nv_bfloat16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        const u32* __restrict__ kv_last_page_lens, const i32* __restrict__ selection,
+        __nv_bfloat16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page,
+        float sm_scale, i32 top_k, i32 ratio, i32 per_head, FireWindow win) {
+    windowed<&sdpa_paged_selected_mma_kernel_rows<D, W, kRanks>>(
+        win, by_rows(queries, 1ull * H * D), k_pages, v_pages, by_lanes(qo_indptr, 1),
+        kv_page_indices, by_lanes(kv_page_indptr, 1), by_lanes(kv_last_page_lens, 1),
+        by_rows(selection, (per_head ? 1ull * KVH : 1ull) * top_k), by_rows(o, 1ull * H * D), R, H,
+        KVH, page_size, stride_page, sm_scale, top_k, ratio, per_head);
 }
 
 // Rows that share their keys: a block serves `kTileRows` consecutive query
@@ -332,20 +343,13 @@ struct Tile {
 };
 
 template <int D>
-__global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_kernel(
-    const __nv_bfloat16* __restrict__ queries,
-    const __nv_bfloat16* __restrict__ k_pages,
-    const __nv_bfloat16* __restrict__ v_pages,
-    const u32* __restrict__ qo_indptr,
-    const u32* __restrict__ kv_page_indices,
-    const u32* __restrict__ kv_page_indptr,
-    const u32* __restrict__ kv_last_page_lens,
-    const i32* __restrict__ selection,
-    __nv_bfloat16* __restrict__ o,
-    i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page, float sm_scale,
-    i32 top_k, i32 ratio, i32 per_head, i32 tokens,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void sdpa_paged_selected_tile_kernel_rows(
+    Live live, const __nv_bfloat16* __restrict__ queries, const __nv_bfloat16* __restrict__ k_pages,
+    const __nv_bfloat16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+    const u32* __restrict__ kv_last_page_lens, const i32* __restrict__ selection,
+    __nv_bfloat16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page,
+    float sm_scale, i32 top_k, i32 ratio, i32 per_head, i32 tokens) {
     using S = Tile<D>;
     constexpr int kLd = S::kLd;
     constexpr int kNTiles = S::kNTiles;
@@ -355,12 +359,14 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
     const int warp = tid >> 5;
     const int kv_head = static_cast<int>(blockIdx.y);
     const int G = H / KVH;
-    const int live = win != nullptr ? min(tokens, static_cast<int>(win[0])) : tokens;
-    const int shift = win != nullptr ? static_cast<int>(win[1]) : 0;
-    if (win != nullptr && static_cast<int>(win[2]) < R) R = static_cast<int>(win[2]);
+    const int lands = static_cast<int>(live.rows(tokens));
+    R = static_cast<int>(live.lanes(R));
+    // The tables are the fire's, from the window's first lane on: they count
+    // rows from that lane's first.
+    const int qo_base = static_cast<int>(qo_indptr[0]);
     const int t_first = static_cast<int>(blockIdx.x) * S::kRows;
-    if (t_first >= live) return;
-    const int t_last = min(t_first + S::kRows, live);
+    if (t_first >= lands) return;
+    const int t_last = min(t_first + S::kRows, lands);
 
     extern __shared__ __align__(16) char smem_raw[];
     __nv_bfloat16* sQ = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -382,15 +388,15 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
             int lo = 0, hi = R - 1;
             while (lo < hi) {
                 const int mid = (lo + hi) >> 1;
-                if (t0 < static_cast<int>(qo_indptr[mid + 1])) hi = mid; else lo = mid + 1;
+                if (t0 < static_cast<int>(qo_indptr[mid + 1]) - qo_base) hi = mid; else lo = mid + 1;
             }
             g_req = lo;
-            g_end = min(t_last, static_cast<int>(qo_indptr[lo + 1]));
+            g_end = min(t_last, static_cast<int>(qo_indptr[lo + 1]) - qo_base);
         }
         __syncthreads();
         const int r = g_req, t1 = g_end, nrows = t1 - t0;
-        const int qo_lo = static_cast<int>(qo_indptr[r]);
-        const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_lo;
+        const int qo_lo = static_cast<int>(qo_indptr[r]) - qo_base;
+        const int new_tokens = static_cast<int>(qo_indptr[r + 1]) - qo_base - qo_lo;
         const int pages_first = static_cast<int>(kv_page_indptr[r]);
         const int num_pages = static_cast<int>(kv_page_indptr[r + 1]) - pages_first;
         const int kv_len = (num_pages - 1) * page_size + static_cast<int>(kv_last_page_lens[r]);
@@ -400,13 +406,12 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
         __syncthreads();
         for (int rr = warp; rr < nrows; rr += S::kWarps) {
             const int t = t0 + rr;
-            const int t_row = t + shift;
             const int j_end = kv_len - new_tokens + (t - qo_lo) + 1;
             const int nblocks = j_end / ratio;
             const int blocks = min(top_k, nblocks);
             const i32* srow = per_head
-                ? selection + (static_cast<long long>(t_row) * KVH + kv_head) * top_k
-                : selection + static_cast<long long>(t_row) * top_k;
+                ? selection + (static_cast<long long>(t) * KVH + kv_head) * top_k
+                : selection + static_cast<long long>(t) * top_k;
             for (int n = lane; n < blocks; n += 32) {
                 const int c = srow[n];
                 if (c >= 0 && c < nblocks) atomicOr(&rowbits[rr][c >> 5], 1u << (c & 31));
@@ -450,7 +455,7 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
             if (v < nrows * G) {
                 const int rr = v / G, h = v % G;
                 q = *reinterpret_cast<const int4*>(
-                    queries + (static_cast<long long>(t0 + rr + shift) * H + kv_head * G + h) * D + d);
+                    queries + (static_cast<long long>(t0 + rr) * H + kv_head * G + h) * D + d);
             }
             *reinterpret_cast<int4*>(sQ + v * kLd + d) = q;
         }
@@ -592,11 +597,11 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
         }
         const float inv_lo = l_lo > 0.f ? 1.f / l_lo : 0.f;
         const float inv_hi = l_hi > 0.f ? 1.f / l_hi : 0.f;
-        auto out_row = [&](int v) {
-            return o + (static_cast<long long>(t0 + v / G + shift) * H + kv_head * G + v % G) * D;
+        auto out = [&](int v) {
+            return o + (static_cast<long long>(t0 + v / G) * H + kv_head * G + v % G) * D;
         };
         if (row_lo >= 0) {
-            __nv_bfloat16* dst = out_row(v_lo);
+            __nv_bfloat16* dst = out(v_lo);
 #pragma unroll
             for (int n = 0; n < kNTiles; ++n) {
                 dst[n * 8 + p] = __float2bfloat16(oacc[n][0] * inv_lo);
@@ -604,7 +609,7 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
             }
         }
         if (row_hi >= 0) {
-            __nv_bfloat16* dst = out_row(v_hi);
+            __nv_bfloat16* dst = out(v_hi);
 #pragma unroll
             for (int n = 0; n < kNTiles; ++n) {
                 dst[n * 8 + p] = __float2bfloat16(oacc[n][2] * inv_hi);
@@ -614,6 +619,21 @@ __global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_ke
         __syncthreads();
         t0 = t1;
     }
+}
+
+template <int D>
+__global__ __launch_bounds__(Tile<D>::kThreads) void sdpa_paged_selected_tile_kernel(
+        const __nv_bfloat16* __restrict__ queries, const __nv_bfloat16* __restrict__ k_pages,
+        const __nv_bfloat16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ kv_page_indices, const u32* __restrict__ kv_page_indptr,
+        const u32* __restrict__ kv_last_page_lens, const i32* __restrict__ selection,
+        __nv_bfloat16* __restrict__ o, i32 R, i32 H, i32 KVH, i32 page_size, i64 stride_page,
+        float sm_scale, i32 top_k, i32 ratio, i32 per_head, i32 tokens, FireWindow win) {
+    windowed<&sdpa_paged_selected_tile_kernel_rows<D>>(
+        win, by_rows(queries, 1ull * H * D), k_pages, v_pages, by_lanes(qo_indptr, 1),
+        kv_page_indices, by_lanes(kv_page_indptr, 1), by_lanes(kv_last_page_lens, 1),
+        by_rows(selection, (per_head ? 1ull * KVH : 1ull) * top_k), by_rows(o, 1ull * H * D), R, H,
+        KVH, page_size, stride_page, sm_scale, top_k, ratio, per_head, tokens);
 }
 
 }

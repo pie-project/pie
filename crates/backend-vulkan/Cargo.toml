@@ -50,6 +50,7 @@ ash = { version = "0.38", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 ztensor-compat = { workspace = true }
 # Tests read releases as `ztensor import` does.
@@ -65,6 +66,9 @@ ztensor = { workspace = true }
 default = []
 # A test's device that binds less (`DeviceBoot::max_buffer`): test builds only.
 test-limits = []
+# A served process loses its device at a stated frame, for the test of how it
+# ends: test builds only.
+fault-injection = ["backend-gpu/fault-injection"]
 vulkan = [
     "dep:ash",
     "dep:naga",

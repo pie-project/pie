@@ -2,8 +2,7 @@
 # `models/nanbeige4.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/nanbeige4.poem", "config")
-load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/codec.poem", "plain_decoder", "read_weight")
 load("./lib/rope.poem", "computes")
 
 # How a Nanbeige 4.3 checkpoint is laid out: Transformers' safetensors under
@@ -25,14 +24,13 @@ def read_hf(b, s):
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
 
-def checkpoints(b, s, m):
-    """The formats a Nanbeige 4.3 release is read in, onto the model `m`."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a Nanbeige 4.3 release is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             # A Llama stores the same names: its configuration tells it, the
             # rope's turn under the key of Transformers 4 and that of 5.
@@ -40,3 +38,13 @@ def checkpoints(b, s, m):
             extra = read_hf,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "embed": target,
+        "head": target,
+    }
+
+# The file that answers for it.
+serves = "chatml.wasm"

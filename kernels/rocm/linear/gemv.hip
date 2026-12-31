@@ -5,6 +5,7 @@
 // loaded 16 bytes per lane; f32 accumulation.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -481,103 +482,95 @@ __global__ __launch_bounds__(1024) void skinny_bf16(const bf16* __restrict__ wei
 
 // Flat-arg Tier-1 `.poem` wrappers for fused residual_add + rmsnorm + skinny GEMV
 // (with optional SwiGLU epilogue) and plain/SwiGLU skinny GEMV under `PieWindow`.
+template <int ROWS, int YT, int UNRL, int EPI>
+__device__ __forceinline__ void pie_skinny_norm_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ x,
+    const bf16* __restrict__ y, const bf16* __restrict__ norm_w, bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out, bf16* __restrict__ out, u32 host_live_rows, int N, int K,
+    int waves, float eps, int plus_one, int out_uses_win) {
+    const int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
+    skinny_bf16_body<ROWS, YT, UNRL, EPI, false, true, true>(
+        weight, nullptr, out, N, K, waves, 0.f,
+        x, y, norm_w,
+        y_out,
+        norm_out,
+        eps, plus_one, lands);
+}
+
 template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore>
 __global__ __launch_bounds__(1024) void pie_skinny_norm_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ y,
-    const bf16* __restrict__ norm_w,
-    bf16* __restrict__ y_out,
-    bf16* __restrict__ norm_out,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    int waves,
-    float eps,
-    int plus_one,
-    int out_uses_win
-) {
-    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = row_off * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
-    skinny_bf16_body<ROWS, YT, UNRL, EPI, false, true, true>(
-        weight, nullptr, out + n_off, N, K, waves, 0.f,
-        x + k_off, y + k_off, norm_w,
-        (y_out != nullptr) ? (y_out + k_off) : nullptr,
-        (norm_out != nullptr) ? (norm_out + k_off) : nullptr,
-        eps, plus_one, live);
+        const bf16* __restrict__ weight, const bf16* __restrict__ x, const bf16* __restrict__ y,
+        const bf16* __restrict__ norm_w, bf16* __restrict__ y_out, bf16* __restrict__ norm_out,
+        bf16* __restrict__ out, FireWindow win, u32 host_live_rows, int N, int K, int waves,
+        float eps, int plus_one, int out_uses_win) {
+    windowed<&pie_skinny_norm_bf16_rows<ROWS, YT, UNRL, EPI>>(
+        win, weight, by_rows(x, K), by_rows(y, K), norm_w, by_rows(y_out, K), by_rows(norm_out, K),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, waves, eps,
+        plus_one, out_uses_win);
 }
 
 // `pie_skinny_norm_bf16` with `x` RMSNormed ahead of the residual add (by
 // `pre_w`, `pre_eps`, `pre_plus_one`; the normed rows landed in `t_out` by
 // the first block where given): one to four rows of an MLP's gate_up behind
 // a post-norm residual.
-template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore>
-__global__ __launch_bounds__(1024) void pie_skinny_prenorm_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ y,
-    const bf16* __restrict__ pre_w,
-    const bf16* __restrict__ norm_w,
-    bf16* __restrict__ t_out,
-    bf16* __restrict__ y_out,
-    bf16* __restrict__ norm_out,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    int waves,
-    float pre_eps,
-    int pre_plus_one,
-    float eps,
-    int plus_one,
-    int out_uses_win
-) {
-    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = row_off * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+template <int ROWS, int YT, int UNRL, int EPI>
+__device__ __forceinline__ void pie_skinny_prenorm_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ x,
+    const bf16* __restrict__ y, const bf16* __restrict__ pre_w, const bf16* __restrict__ norm_w,
+    bf16* __restrict__ t_out, bf16* __restrict__ y_out, bf16* __restrict__ norm_out,
+    bf16* __restrict__ out, u32 host_live_rows, int N, int K, int waves, float pre_eps,
+    int pre_plus_one, float eps, int plus_one, int out_uses_win) {
+    const int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
     SkinnyNorm pre{};
     pre.pre_w = pre_w;
-    pre.t_out = (t_out != nullptr) ? (t_out + k_off) : nullptr;
+    pre.t_out = t_out;
     pre.pre_eps = pre_eps;
     pre.pre_plus_one = pre_plus_one;
     skinny_bf16_body<ROWS, YT, UNRL, EPI, false, true, true, true>(
-        weight, nullptr, out + n_off, N, K, waves, 0.f,
-        x + k_off, y + k_off, norm_w,
-        (y_out != nullptr) ? (y_out + k_off) : nullptr,
-        (norm_out != nullptr) ? (norm_out + k_off) : nullptr,
-        eps, plus_one, live, pre);
+        weight, nullptr, out, N, K, waves, 0.f,
+        x, y, norm_w,
+        y_out,
+        norm_out,
+        eps, plus_one, lands, pre);
+}
+
+template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore>
+__global__ __launch_bounds__(1024) void pie_skinny_prenorm_bf16(
+        const bf16* __restrict__ weight, const bf16* __restrict__ x, const bf16* __restrict__ y,
+        const bf16* __restrict__ pre_w, const bf16* __restrict__ norm_w, bf16* __restrict__ t_out,
+        bf16* __restrict__ y_out, bf16* __restrict__ norm_out, bf16* __restrict__ out,
+        FireWindow win, u32 host_live_rows, int N, int K, int waves, float pre_eps,
+        int pre_plus_one, float eps, int plus_one, int out_uses_win) {
+    windowed<&pie_skinny_prenorm_bf16_rows<ROWS, YT, UNRL, EPI>>(
+        win, weight, by_rows(x, K), by_rows(y, K), pre_w, norm_w, by_rows(t_out, K),
+        by_rows(y_out, K), by_rows(norm_out, K),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, waves, pre_eps,
+        pre_plus_one, eps, plus_one, out_uses_win);
+}
+
+template <int ROWS, int YT, int UNRL, int EPI, bool ACT_G>
+__device__ __forceinline__ void pie_skinny_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ act,
+    bf16* __restrict__ out, u32 host_live_rows, int N, int K, int waves, float cap,
+    int act_uses_win, int out_uses_win) {
+    const int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
+    skinny_bf16_body<ROWS, YT, UNRL, EPI, ACT_G, false, true>(
+        weight, act, out, N, K, waves, cap,
+        nullptr, nullptr, nullptr, nullptr, nullptr, 0.f, 0, lands);
 }
 
 template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false>
 __global__ __launch_bounds__(1024) void pie_skinny_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ act,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    int waves,
-    float cap,
-    int act_uses_win,
-    int out_uses_win
-) {
-    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
-    skinny_bf16_body<ROWS, YT, UNRL, EPI, ACT_G, false, true>(
-        weight, act + k_off, out + n_off, N, K, waves, cap,
-        nullptr, nullptr, nullptr, nullptr, nullptr, 0.f, 0, live);
+        const bf16* __restrict__ weight, const bf16* __restrict__ act, bf16* __restrict__ out,
+        FireWindow win, u32 host_live_rows, int N, int K, int waves, float cap, int act_uses_win,
+        int out_uses_win) {
+    windowed<&pie_skinny_bf16_rows<ROWS, YT, UNRL, EPI, ACT_G>>(
+        win, weight, by_rows(act, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, waves, cap,
+        act_uses_win, out_uses_win);
 }
 
 // ------------------------------------------------------------ skinny4 --
@@ -769,60 +762,56 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
 // The `.poem` wrapper: the whole-product kernel under `PieWindow`, the
 // window's live rows read and stored (past four rows, where the diagonal
 // kernel's registers hold one round).
+template <int ROWS, int G, int UNRL, int EPI, bool ACT_G, int KS>
+__device__ __forceinline__ void pie_skinny4_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ act,
+    bf16* __restrict__ out, u32 host_live_rows, int N, int K, int waves, float cap,
+    int act_uses_win, int out_uses_win) {
+    int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
+    if (lands > ROWS) lands = ROWS;
+    skinny4_bf16_body<ROWS, G, UNRL, EPI, ACT_G, KS>(weight, act, out, N, K, waves, cap, lands);
+}
+
 template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1>
 __global__ __launch_bounds__(1024) void pie_skinny4_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ act,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    int waves,
-    float cap,
-    int act_uses_win,
-    int out_uses_win
-) {
-    int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    if (live > ROWS) live = ROWS;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
-    skinny4_bf16_body<ROWS, G, UNRL, EPI, ACT_G, KS>(weight, act + k_off, out + n_off, N, K, waves, cap, live);
+        const bf16* __restrict__ weight, const bf16* __restrict__ act, bf16* __restrict__ out,
+        FireWindow win, u32 host_live_rows, int N, int K, int waves, float cap, int act_uses_win,
+        int out_uses_win) {
+    windowed<&pie_skinny4_bf16_rows<ROWS, G, UNRL, EPI, ACT_G, KS>>(
+        win, weight, by_rows(act, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, waves, cap,
+        act_uses_win, out_uses_win);
 }
 
 // The `.poem` wrapper with the residual add and RMSNorm ahead of the
 // product (`x + y` stored to `y_out`, the normed rows to `norm_out`, each
 // when given, by the first block): five to eight rows of a normed MLP's
 // gate_up, its gating in the store.
+template <int ROWS, int G, int UNRL, int EPI, int KS>
+__device__ __forceinline__ void pie_skinny4_norm_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ x,
+    const bf16* __restrict__ y, const bf16* __restrict__ norm_w, bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out, bf16* __restrict__ out, u32 host_live_rows, int N, int K,
+    int waves, float eps, int plus_one, int out_uses_win) {
+    int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
+    if (lands > ROWS) lands = ROWS;
+    const SkinnyNorm norm{x, y, norm_w, y_out,
+                          norm_out, eps, plus_one};
+    skinny4_bf16_body<ROWS, G, UNRL, EPI, false, KS, true>(weight, nullptr, out, N, K, waves, 0.f, lands, norm);
+}
+
 template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, int KS = 1>
 __global__ __launch_bounds__(1024) void pie_skinny4_norm_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ y,
-    const bf16* __restrict__ norm_w,
-    bf16* __restrict__ y_out,
-    bf16* __restrict__ norm_out,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    int waves,
-    float eps,
-    int plus_one,
-    int out_uses_win
-) {
-    int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    if (live > ROWS) live = ROWS;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = row_off * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
-    const SkinnyNorm norm{x + k_off, y + k_off, norm_w, (y_out != nullptr) ? (y_out + k_off) : nullptr,
-                          (norm_out != nullptr) ? (norm_out + k_off) : nullptr, eps, plus_one};
-    skinny4_bf16_body<ROWS, G, UNRL, EPI, false, KS, true>(weight, nullptr, out + n_off, N, K, waves, 0.f, live, norm);
+        const bf16* __restrict__ weight, const bf16* __restrict__ x, const bf16* __restrict__ y,
+        const bf16* __restrict__ norm_w, bf16* __restrict__ y_out, bf16* __restrict__ norm_out,
+        bf16* __restrict__ out, FireWindow win, u32 host_live_rows, int N, int K, int waves,
+        float eps, int plus_one, int out_uses_win) {
+    windowed<&pie_skinny4_norm_bf16_rows<ROWS, G, UNRL, EPI, KS>>(
+        win, weight, by_rows(x, K), by_rows(y, K), norm_w, by_rows(y_out, K), by_rows(norm_out, K),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, waves, eps,
+        plus_one, out_uses_win);
 }
 
 // A post-norm residual's rows ahead of a product, one block a row: `x`
@@ -831,36 +820,23 @@ __global__ __launch_bounds__(1024) void pie_skinny4_norm_bf16(
 // given, and in `rows`, packed from row 0 for the product to read), each
 // rounded to bf16 as the unfused ops land them. PPT packs a thread.
 template <int BLOCK, int PPT>
-__global__ __launch_bounds__(BLOCK) void pie_prenorm_rows_bf16(
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ y,
-    const bf16* __restrict__ pre_w,
-    const bf16* __restrict__ norm_w,
-    bf16* __restrict__ t_out,
-    bf16* __restrict__ y_out,
-    bf16* __restrict__ norm_out,
-    bf16* __restrict__ rows,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int K,
-    float pre_eps,
-    int pre_plus_one,
-    float eps,
-    int plus_one
-) {
+__device__ __forceinline__ void pie_prenorm_rows_bf16_rows(
+    Live live, const bf16* __restrict__ x, const bf16* __restrict__ y,
+    const bf16* __restrict__ pre_w, const bf16* __restrict__ norm_w, bf16* __restrict__ t_out,
+    bf16* __restrict__ y_out, bf16* __restrict__ norm_out, bf16* __restrict__ rows,
+    u32 host_live_rows, int K, float pre_eps, int pre_plus_one, float eps, int plus_one) {
     __shared__ float part[2][BLOCK / kWave];
-    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    const int lands = static_cast<int>(live.rows_or(host_live_rows));
     const int r = static_cast<int>(blockIdx.x);
     const int packs = K / 8, tid = static_cast<int>(threadIdx.x), w = tid / kWave;
-    if (r >= live) {
-        // A row past the live ones reads as zeros to a product that streams
+    if (r >= lands) {
+        // A row past the lands ones reads as zeros to a product that streams
         // its activation from memory.
         b128* zero = reinterpret_cast<b128*>(rows) + static_cast<long long>(r) * packs;
         for (int i = tid; i < packs; i += BLOCK) zero[i] = b128{};
         return;
     }
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long at = (row_off + r) * static_cast<long long>(packs);
+    const long long at = static_cast<long long>(r) * packs;
     const b128* xg = reinterpret_cast<const b128*>(x) + at;
     const b128* yg = reinterpret_cast<const b128*>(y) + at;
     auto block_sum = [&](float v, int slot) {
@@ -929,6 +905,17 @@ __global__ __launch_bounds__(BLOCK) void pie_prenorm_rows_bf16(
             reinterpret_cast<b128*>(rows)[static_cast<long long>(r) * packs + i] = held[p];
         }
     }
+}
+
+template <int BLOCK, int PPT>
+__global__ __launch_bounds__(BLOCK) void pie_prenorm_rows_bf16(
+        const bf16* __restrict__ x, const bf16* __restrict__ y, const bf16* __restrict__ pre_w,
+        const bf16* __restrict__ norm_w, bf16* __restrict__ t_out, bf16* __restrict__ y_out,
+        bf16* __restrict__ norm_out, bf16* __restrict__ rows, FireWindow win, u32 host_live_rows,
+        int K, float pre_eps, int pre_plus_one, float eps, int plus_one) {
+    windowed<&pie_prenorm_rows_bf16_rows<BLOCK, PPT>>(
+        win, by_rows(x, K), by_rows(y, K), pre_w, norm_w, by_rows(t_out, K), by_rows(y_out, K),
+        by_rows(norm_out, K), rows, host_live_rows, K, pre_eps, pre_plus_one, eps, plus_one);
 }
 
 // ------------------------------------------------------------ skinnyt --
@@ -1103,42 +1090,42 @@ __global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict
 // Flat-arg Tier-1 `.poem` wrapper of the turned kernel under `PieWindow`:
 // under NORM the rows are residual_add + rmsnorm'd where they stage (`x` +
 // `y` landed in `y_out`, the normed rows in `norm_out`; `act` unread), else
-// `act` is read. `win` (or `host_live_rows`) bounds the live rows and their
+// `act` is read. The window (or `host_live_rows`) bounds the live rows and their
 // offset; the activation planes and `out` take the offset as stated.
-template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false>
-__global__ __launch_bounds__(kWave* KS) void pie_skinnyt_bf16(
-    const bf16* __restrict__ weight,
-    const bf16* __restrict__ act,
-    const bf16* __restrict__ x,
-    const bf16* __restrict__ y,
-    const bf16* __restrict__ norm_w,
-    bf16* __restrict__ y_out,
-    bf16* __restrict__ norm_out,
-    bf16* __restrict__ out,
-    const u32* __restrict__ win,
-    u32 host_live_rows,
-    int N,
-    int K,
-    float cap,
-    float eps,
-    int plus_one,
-    int act_uses_win,
-    int out_uses_win
-) {
-    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
-    if (live <= 0) return;
-    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
-    const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
-    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+template <int M, int R, int KS, int EPI, bool NORM>
+__device__ __forceinline__ void pie_skinnyt_bf16_rows(
+    Live live, const bf16* __restrict__ weight, const bf16* __restrict__ act,
+    const bf16* __restrict__ x, const bf16* __restrict__ y, const bf16* __restrict__ norm_w,
+    bf16* __restrict__ y_out, bf16* __restrict__ norm_out, bf16* __restrict__ out,
+    u32 host_live_rows, int N, int K, float cap, float eps, int plus_one, int act_uses_win,
+    int out_uses_win) {
+    const int lands = static_cast<int>(live.rows_or(host_live_rows));
+    if (lands <= 0) return;
     if constexpr (NORM) {
         skinnyt_bf16_body<M, R, KS, EPI, true, true>(
-            weight, nullptr, out + n_off, N, K, cap, x + k_off, y + k_off, norm_w,
-            (y_out != nullptr) ? (y_out + k_off) : nullptr, (norm_out != nullptr) ? (norm_out + k_off) : nullptr, eps,
-            plus_one, live);
+            weight, nullptr, out, N, K, cap, x, y, norm_w,
+            y_out, norm_out, eps,
+            plus_one, lands);
     } else {
-        skinnyt_bf16_body<M, R, KS, EPI, false, true>(weight, act + k_off, out + n_off, N, K, cap, nullptr, nullptr,
-                                                      nullptr, nullptr, nullptr, 0.f, 0, live);
+        skinnyt_bf16_body<M, R, KS, EPI, false, true>(weight, act, out, N, K, cap, nullptr, nullptr,
+                                                      nullptr, nullptr, nullptr, 0.f, 0, lands);
     }
+}
+
+template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false>
+__global__ __launch_bounds__(kWave* KS) void pie_skinnyt_bf16(
+        const bf16* __restrict__ weight, const bf16* __restrict__ act, const bf16* __restrict__ x,
+        const bf16* __restrict__ y, const bf16* __restrict__ norm_w, bf16* __restrict__ y_out,
+        bf16* __restrict__ norm_out, bf16* __restrict__ out, FireWindow win, u32 host_live_rows,
+        int N, int K, float cap, float eps, int plus_one, int act_uses_win, int out_uses_win) {
+    windowed<&pie_skinnyt_bf16_rows<M, R, KS, EPI, NORM>>(
+        win, weight, by_rows(act, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(x, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(y, (act_uses_win != 0 ? 1ull * K : 0ull)), norm_w,
+        by_rows(y_out, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(norm_out, (act_uses_win != 0 ? 1ull * K : 0ull)),
+        by_rows(out, (out_uses_win != 0 ? 1ull * N : 0ull)), host_live_rows, N, K, cap, eps,
+        plus_one, act_uses_win, out_uses_win);
 }
 
 // The rates step's probe of the on-chip read rate a normed skinny kernel's

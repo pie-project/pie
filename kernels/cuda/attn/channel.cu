@@ -15,9 +15,10 @@ using namespace ::pie::voxels;
 
 constexpr int kMaxGroup = 256;
 
+template <class T>
 __global__ void scores(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ k,
+    const T* __restrict__ q,
+    const T* __restrict__ k,
     const int* __restrict__ grid,
     float* __restrict__ weights,
     int lanes,
@@ -39,7 +40,7 @@ __global__ void scores(
     const int key = i / d * d + j;
     for (int r = first; r < last; ++r) {
         const size_t at = static_cast<size_t>(r) * c;
-        s = fmaf(bf16_to_f32(q[at + i]), bf16_to_f32(k[at + key]), s);
+        s = fmaf(Elem<T>::to_f32(q[at + i]), Elem<T>::to_f32(k[at + key]), s);
     }
     s *= n > 0 ? 1.f / sqrtf(static_cast<float>(n)) : 0.f;
     row[j] = s;
@@ -52,11 +53,12 @@ __global__ void scores(
     weights[(static_cast<size_t>(l) * c + i) * d + j] = expf(s - most) / sum;
 }
 
+template <class T>
 __global__ void mix(
-    const bf16* __restrict__ v,
+    const T* __restrict__ v,
     const int* __restrict__ grid,
     const float* __restrict__ weights,
-    bf16* __restrict__ o,
+    T* __restrict__ o,
     int lanes,
     int rows,
     int c,
@@ -72,10 +74,10 @@ __global__ void mix(
     float acc = 0.f;
     if (l >= 0) {
         const float* w = weights + (static_cast<size_t>(l) * c + i) * d;
-        const bf16* x = v + static_cast<size_t>(r) * c + i / d * d;
-        for (int j = 0; j < d; ++j) acc = fmaf(w[j], bf16_to_f32(x[j]), acc);
+        const T* x = v + static_cast<size_t>(r) * c + i / d * d;
+        for (int j = 0; j < d; ++j) acc = fmaf(w[j], Elem<T>::to_f32(x[j]), acc);
     }
-    o[e] = f32_to_bf16(acc);
+    o[e] = Elem<T>::from_f32(acc);
 }
 
 }

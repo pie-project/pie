@@ -1,4 +1,6 @@
 interface system {
+    use types.{error};
+    use blob.{blob};
 
     // Returns a unique identifier for the running instance
     instance-id: func() -> string;
@@ -20,4 +22,16 @@ interface system {
     // becomes the queue head, and the head is never chosen as a victim.
     declare-restartable: func();
 
+    /// A file this program ships: the bytes of `name` in the folder beside
+    /// its module named after it (`tts.wasm`'s is `tts.share/`), read when
+    /// asked. None where it ships none of that name; an error where it does
+    /// and the file is not to be read (a link out of the folder, more than
+    /// 64 MiB, a disk or a fetch that failed). `name` is one file's name, no
+    /// path. Only a driver a route mounts has a module that lies anywhere: a
+    /// program a client installed or sent ships none.
+    shared: async func(name: string) -> result<option<blob>, error>;
+
+    /// `shared` for a guest that cannot lower an `async func` (see
+    /// `channel.take-blocking`): the guest's task blocks until it is read.
+    shared-blocking: func(name: string) -> result<option<blob>, error>;
 }

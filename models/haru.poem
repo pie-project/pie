@@ -1,18 +1,12 @@
-# Haru as a program: `model(size, layers)` is Haru of a size (`SIZES`), `haru(c)`
-# the model of dimensions `c`; importers/haru.poem reads its releases. Higurashi-AI's full-duplex
-# audio-text model: a 3:1 Gated DeltaNet + gated GQA Qwen3.5 trunk
-# (`lm.*`); where `c.audio` states one, the part `audio`: user/model
-# continuous audio projectors, an AdaLN flow-matching audio head (`head`)
-# and a ConvNeXt audio codec (`codec`). Without the audio part, each layer
-# keeps a residual adapter. Its weights state no dtype: the deployment's
-# precisions hold them; its caches are kept at the deployment's kv dtype.
-# Groups: the trunk's projections and MLPs (`proj`); the table and the
-# recurrences' gate projections (`dense`); the audio head's linears
-# (`audio`), the latter two always at the compute dtype.
+# Haru as a program: `model(size, layers)` is Haru of a size (`SIZES`),
+# `haru(c)` the model of dimensions `c`; importers/haru.poem reads its
+# releases. Higurashi-AI's full-duplex audio-text model: a 3:1 Gated DeltaNet
+# + gated GQA Qwen3.5 trunk (`lm.*`); where `c.audio` states one, the part
+# `audio`: user/model continuous audio projectors, an AdaLN flow-matching
+# audio head (`head`) and a ConvNeXt audio codec (`codec`).
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "residual_add", "sinusoid")
-load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", rms_unit = "rmsnorm")
 load("./lib/sizes.poem", "sized")
@@ -67,23 +61,22 @@ def gated_attn(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        o_proj = linear(c.q_heads * hd, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         kv = state([tokens, 2, c.kv_heads, hd]),
     )
 
     def forward(s, x, inputs, positions):
-        pages = inputs.kv(s.kv)
         q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
         k, v = s.k_proj(x), s.v_proj(x)
         q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, mask = True)
         return s.o_proj(gate_sigmoid_mul(o, gate))
 
     return module(s, forward)
@@ -93,25 +86,25 @@ def gdn(c):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv, group = "proj"),
-        in_z = linear(c.hidden, v_w, group = "proj"),
-        in_b = linear(c.hidden, c.v_heads, group = "dense"),
-        in_a = linear(c.hidden, c.v_heads, group = "dense"),
+        in_qkv = linear(c.hidden, qkv),
+        in_z = linear(c.hidden, v_w),
+        in_b = linear(c.hidden, c.v_heads),
+        in_a = linear(c.hidden, c.v_heads),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, group = "proj"),
-        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
-        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+        out_proj = linear(v_w, c.hidden),
+        conv_state = state([c.conv_kernel, qkv]),
+        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.f32),
     )
 
     def forward(s, x, inputs, _positions = None):
-        qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
+        qkv_v = s.conv(s.in_qkv(x), s.conv_state)
         z = s.in_z(x)
         ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
         gates = gdn_gates(ba, s.dt_bias, s.a_log)
-        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        core = ops.ssm.gated_delta(qkv_v, gates, s.delta_state, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
         return s.out_proj(rmsnorm_gated(core, z, s.norm, c.v_dim, c.eps, "silu"))
 
     return module(s, forward)
@@ -122,16 +115,12 @@ def decoder_layer(l, c):
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mixer = gated_attn(c) if is_attn else gdn(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        mlp = swiglu(c.hidden, c.inter, group = "proj"),
-        # The text-only model's adapter; the audio part does without.
-        lora = unless_part("audio", residual_lora(c.hidden)),
+        mlp = swiglu(c.hidden, c.inter),
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions)
-        if s.lora != None:
-            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -141,9 +130,9 @@ def decoder_layer(l, c):
 # `AudioProjector`: `fc2(norm(fc1(x)))`).
 def audio_proj(latent_dim, hidden, eps):
     s = struct(
-        fc1 = linear(latent_dim, hidden, bias = True, group = "audio"),
+        fc1 = linear(latent_dim, hidden, bias = True),
         norm = rmsnorm(hidden, eps = eps),
-        fc2 = linear(hidden, hidden, bias = True, group = "audio"),
+        fc2 = linear(hidden, hidden, bias = True),
     )
 
     def forward(s, x):
@@ -158,8 +147,8 @@ def adaln(x, shift, scale):
 
 def time_embed(dim):
     s = struct(
-        fc1 = linear(256, dim, group = "audio"),
-        fc2 = linear(dim, dim, group = "audio"),
+        fc1 = linear(256, dim),
+        fc2 = linear(dim, dim),
     )
 
     def forward(s, t):
@@ -170,13 +159,13 @@ def time_embed(dim):
 def flow_head_layer(dim, inter, eps):
     s = struct(
         norm = rmsnorm(dim, eps = eps),
-        ada = linear(dim, 3 * dim, group = "audio"),
-        ffn = swiglu(dim, inter, group = "audio"),
+        ada = linear(dim, 3 * dim),
+        ffn = swiglu(dim, inter),
     )
 
     def forward(s, x, c):
         shift, scale, gate = ops.gather.split_cols(s.ada(c), [dim, dim, dim])
-        return gated_residual_add(x, gate, s.ffn(adaln(s.norm(x), shift, scale)), None)
+        return gated_residual_add(x, gate, s.ffn(adaln(s.norm(x), shift, scale)))
 
     return module(s, forward)
 
@@ -193,19 +182,19 @@ def flow_head(c):
         model_proj = audio_proj(a.latent_dim, dim, c.eps),
         latent_scale = weight([a.latent_dim], dtype.f32),
         latent_bias = weight([a.latent_dim], dtype.f32),
-        latent_proj = linear(a.latent_dim, dim, group = "audio"),
-        cond_proj = linear(dim, dim, group = "audio"),
+        latent_proj = linear(a.latent_dim, dim),
+        cond_proj = linear(dim, dim),
         t_embed = time_embed(dim),
         dt_embed = time_embed(dim),
         h_embed = time_embed(dim),
         omega_embed = time_embed(dim),
         layers = [flow_head_layer(dim, a.head_inter, a.head_eps) for _ in range(a.head_layers)],
-        final_ada = linear(dim, 2 * dim, group = "audio"),
-        final_proj = linear(dim, a.latent_dim, group = "audio"),
+        final_ada = linear(dim, 2 * dim),
+        final_proj = linear(dim, a.latent_dim),
     )
 
     def scaled(s, raw):
-        return ((raw + s.latent_bias) * s.latent_scale).cast(dtype.bf16)
+        return ((raw + s.latent_bias) * s.latent_scale).cast()
 
     def project(s, y, streams):
         """`y` (each row's token embedding) plus its streams' latents
@@ -215,7 +204,7 @@ def flow_head(c):
         for proj, (raw, mask) in zip([s.model_proj, s.user_proj], streams):
             x = proj(scaled(s, raw))
             if mask != None:
-                x = (x.cast(dtype.f32) * mask).cast(dtype.bf16)
+                x = (x.cast(dtype.f32) * mask).cast()
             y = residual_add(x, y)
         return y
 
@@ -245,13 +234,13 @@ def flow_head(c):
 def convnext_block(dim, eps):
     shape_dw = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero", depthwise = True)
     s = struct(
-        conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, dim)),
+        conv = conv3d(1, dim, 7, bias = dtype.f32, cache = tail(6, dim)),
         norm = rmsnorm(dim, eps = eps),
-        gamma = weight([dim], dtype.bf16),
+        gamma = weight([dim]),
         ffn_norm = rmsnorm(dim, eps = eps),
-        fc1 = linear(dim, 4 * dim, bias = True, group = "audio"),
-        fc2 = linear(4 * dim, dim, bias = True, group = "audio"),
-        ffn_gamma = weight([dim], dtype.bf16),
+        fc1 = linear(dim, 4 * dim, bias = True),
+        fc2 = linear(4 * dim, dim, bias = True),
+        ffn_gamma = weight([dim]),
     )
 
     def forward(s, x, grid):
@@ -265,7 +254,7 @@ def convnext_block(dim, eps):
 def tail(frames, ch):
     """A causal conv's left context: the last `frames` rows of its input,
     carried from one fire of a stream to the next (none at its start)."""
-    return state([frames, ch], dtype.bf16)
+    return state([frames, ch])
 
 # The codec's causal stacks over time (the grid's t axis): each conv reads
 # only the past, an upsample a causal transposed conv of kernel `2 *
@@ -280,20 +269,20 @@ def audio_codec(c):
     for st in a.strides:
         hop *= st
     dec_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
-    dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, dtype.bf16, bias = dtype.f32, causal = True, cache = tail(1, a.codec_dims[i])) for i, st in enumerate(a.strides)]
+    dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, bias = dtype.f32, causal = True, cache = tail(1, a.codec_dims[i])) for i, st in enumerate(a.strides)]
     enc_dims = list(reversed(a.codec_dims))
     enc_strides = list(reversed(a.strides))
     enc_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(enc_dims, a.enc_depths)]
-    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], 2 * st, dtype.bf16, bias = dtype.f32, cache = tail(st, enc_dims[i])) for i, st in enumerate(enc_strides)]
+    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], 2 * st, bias = dtype.f32, cache = tail(st, enc_dims[i])) for i, st in enumerate(enc_strides)]
     s = struct(
-        dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, dtype.bf16, bias = dtype.f32, cache = tail(6, a.latent_dim)),
+        dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, bias = dtype.f32, cache = tail(6, a.latent_dim)),
         dec_stages = dec_stages,
         dec_ups = dec_ups,
-        dec_head = conv3d(a.codec_dims[-1], 1, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, a.codec_dims[-1])),
-        enc_stem = conv3d(1, enc_dims[0], 7, dtype.bf16, bias = dtype.f32, cache = tail(6, 1)),
+        dec_head = conv3d(a.codec_dims[-1], 1, 7, bias = dtype.f32, cache = tail(6, a.codec_dims[-1])),
+        enc_stem = conv3d(1, enc_dims[0], 7, bias = dtype.f32, cache = tail(6, 1)),
         enc_stages = enc_stages,
         enc_dns = enc_dns,
-        enc_head = conv3d(enc_dims[-1], a.latent_dim, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, enc_dims[-1])),
+        enc_head = conv3d(enc_dims[-1], a.latent_dim, 7, bias = dtype.f32, cache = tail(6, enc_dims[-1])),
     )
 
     def decode(s, latents, dgrid):
@@ -305,13 +294,13 @@ def audio_codec(c):
                 h, dgrid = s.dec_ups[i](h, dgrid)
         output("waveform", s.dec_head(h, dgrid, shape7)[0], grid = dgrid)
 
-    def encode(s, arm, lanes):
+    def encode(s, arm, framed):
         """The latent means of the samples `arm` hears, and their grid:
-        `hop` of them, or where a pass carries `lanes` of it, one patch of
-        them, a row's."""
-        rows = most(hop) if lanes == None else 1
+        `hop` of them at most, or where `framed` one patch of them, a
+        row's."""
+        rows = 1 if framed else most(hop)
         egrid = arm.grid()
-        eh = s.enc_stem(arm.input("waveform", dtype.bf16, "voxel", 1, rows = rows, lanes = lanes), egrid, shape7)[0]
+        eh = s.enc_stem(arm.input("waveform", "voxel", 1, rows = rows), egrid, shape7)[0]
         for i, stage in enumerate(s.enc_stages):
             for blk in stage:
                 eh = blk(eh, egrid)
@@ -320,8 +309,8 @@ def audio_codec(c):
                 eh, egrid = s.enc_dns[i](eh, egrid, conv([2 * st, 1, 1], [st, 1, 1], [st, 0, 0], time_pad = "causal zero"))
         return s.enc_head(eh, egrid, shape7)[0], egrid
 
-    def forward(s, arm = None, lanes = None, latents = None, grid = None):
-        return encode(s, arm, lanes) if latents == None else decode(s, latents, grid)
+    def forward(s, arm = None, framed = False, latents = None, grid = None):
+        return encode(s, arm, framed) if latents == None else decode(s, latents, grid)
 
     return module(s, forward)
 
@@ -338,11 +327,8 @@ def trunk(s, arm, streams = None):
     for layer in s.layers:
         y = layer(y, arm, positions)
     y = s.final_norm(y)
-    output("logits", ops.linear.lm_head(ops.gather.rows(y, arm.readout_rows()), s.embed))
+    output("logits", ops.linear.lm_head(y.read(), s.embed))
     return y
-
-# The conversations one fire carries a frame of: more take turns.
-TALKERS = 16
 
 def live(s, c, reading):
     """The readings of a conversation: `duplex`, the rows of its prompt but
@@ -353,7 +339,7 @@ def live(s, c, reading):
     hop = 1
     for st in a.strides:
         hop *= st
-    row = lambda arm, name, width, rows = None: arm.input(name, dtype.f32, "row", width, rows = rows)
+    row = lambda arm, name, width, rows = None: arm.input(name, "row", width, dtype.f32, rows = rows)
 
     def streams(arm, rows = None):
         """The model's and the user's audio, summed into a row with its text
@@ -365,7 +351,7 @@ def live(s, c, reading):
         cells are the lane's rows."""
         latent = s.head(hidden, noise = noise, guidance = row(arm, "guidance", 1, 1))
         output("latent", latent)
-        s.codec(latents = ops.conv.unpatchify(latent.cast(dtype.bf16), cells, [1, 1, 1], grid), grid = grid)
+        s.codec(latents = ops.conv.unpatchify(latent.cast(), cells, [1, 1, 1], grid), grid = grid)
 
     duplex = reading("duplex")
     trunk(s, duplex, streams(duplex))
@@ -378,24 +364,24 @@ def live(s, c, reading):
     first = reading("first")
     grid = first.grid()
     cells = first.token_grid([1, 1, 1])
-    noise = first.input("draw", dtype.bf16, "voxel", a.latent_dim, rows = 1, lanes = TALKERS)
+    noise = first.input("draw", "voxel", a.latent_dim, rows = 1)
     say(first, trunk(s, first, streams(first, 1)), ops.conv.patchify(noise, grid, [1, 1, 1], cells), cells, grid)
 
     # A frame in one fire: the row's clip, the user's samples, encoded to its
     # latent, `offset` its draw about the mean.
     frame = reading("frame")
-    means, grid = s.codec(frame, lanes = TALKERS)
+    means, grid = s.codec(frame, framed = True)
     cells = frame.token_grid([hop, 1, 1])
     heard = ops.conv.patchify(means, grid, [1, 1, 1], cells).cast(dtype.f32) + row(frame, "offset", a.latent_dim, 1)
     hidden = trunk(s, frame, [(row(frame, "model_latent", a.latent_dim, 1), None), (heard, None)])
-    say(frame, hidden, frame.input("noise", dtype.bf16, "row", a.latent_dim, rows = 1), cells, grid)
+    say(frame, hidden, frame.input("noise", "row", a.latent_dim, rows = 1), cells, grid)
 
 def haru(c):
     """The Haru model of dimensions `c`; with its audio part (`head` and
     `codec`) where `c.audio` states one."""
     audio = getattr(c, "audio", None) != None
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "dense"),
+        embed = embed(c.vocab, c.hidden),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         tokenizer = TOKENIZER,
@@ -414,17 +400,10 @@ def haru(c):
         trunk(s, reading("lm"))
         live(s, c, reading)
 
-    # Imported to `target`: the table, the recurrences' gate projections and
-    # the audio head at the compute dtype.
-    def precisions(target):
-        held = compute(target)
-        return {"dense": held, "audio": held}
-
     return program(
         s,
         forward,
         parts = {"audio": ["head", "codec"]} if audio else {},
-        precisions = precisions,
         meta = DUPLEX if audio else {},
     )
 
@@ -443,7 +422,6 @@ def haru(c):
 DUPLEX = {
     # A frame each 133 1/3 ms, a row each: an hour of them (`max_frames`)
     # after the longest voice (180 s) and a card.
-    "period_ms": 400.0 / 3.0,
     "context": 28500,
     "audio": {"rate": 24000, "features": "samples"},
     "duplex": {
@@ -508,7 +486,7 @@ SIZES = {
 
 def config(size = "4b", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("Haru", SIZES, size, layers = layers, overrides = overrides)
 

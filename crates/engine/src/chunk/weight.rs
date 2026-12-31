@@ -71,6 +71,20 @@ pub struct WeightShape {
     /// shape, not what the shape holds in all).
     #[serde(default)]
     pub lendable: u32,
+    /// The part of a weight the pool could not hold whole, its rest being on
+    /// the device outside the pool: the runtime lends it the chunks no state
+    /// needs and state takes them back, where a shape held whole for life
+    /// would leave conversations only what the weights do not take.
+    #[serde(default)]
+    pub reclaimable: bool,
+    /// The most staging slots one read of the shape's atoms uses (a layer's
+    /// experts), for an engine that copies the atoms it misses on before the
+    /// op that reads them more than once; 0 for one that does not. Past the
+    /// floor they are a runtime's to lend, from chunks no state needs, and
+    /// to take back: with fewer, the engine reads what they do not seat where
+    /// it lies.
+    #[serde(default)]
+    pub staged: u32,
 }
 
 impl WeightShape {

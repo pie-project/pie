@@ -153,6 +153,7 @@ impl Cuda {
             return;
         };
         let ordinal = shell.ordinal();
+        crate::device::silence::tell(ordinal, Some(sink.clone()));
         self.health =
             crate::device::health::Watch::start(ordinal, crate::device::health::PERIOD, sink);
         if self.health.is_none() {
@@ -164,7 +165,7 @@ impl Cuda {
     }
 
     /// Returns this rank's 32-byte BLAKE3 kernel catalog consensus digest once
-    /// a shell is loaded, used to catch mismatched `$PIE_HOME/kernels/` overlays
+    /// a shell is loaded, used to catch mismatched `<kernels_dir>/` overlays
     /// or mutated kernel assets across TP/EP ranks before launching collectives.
     #[must_use]
     pub fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
@@ -277,9 +278,12 @@ impl Cuda {
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
-        self.shell
-            .as_mut()
-            .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))
+        let shell = (self.shell.as_mut())
+            .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
+        match crate::device::silence::given_up(shell.ordinal()) {
+            Some(why) => Err(fault(Fault::GivenUp(why))),
+            None => Ok(shell),
+        }
     }
 }
 
@@ -332,9 +336,11 @@ pub(crate) fn fault(fault: Fault) -> Error {
         );
     }
     match fault {
-        Fault::Runtimeless | Fault::Device { .. } | Fault::Unsupported(_) => {
-            Error::Device(fault.to_string())
-        }
+        Fault::Runtimeless
+        | Fault::Device { .. }
+        | Fault::GivenUp(_)
+        | Fault::Unpinned { .. }
+        | Fault::Unsupported(_) => Error::Device(fault.to_string()),
         Fault::Bake(_)
         | Fault::Load(_)
         | Fault::Param { .. }
@@ -348,7 +354,9 @@ pub(crate) fn fault(fault: Fault) -> Error {
             wanted: need,
             available: have,
         },
-        Fault::Residency(_) | Fault::Card(_) => Error::Impossible(fault.to_string()),
+        Fault::Residency(_) | Fault::Card(_) | Fault::LaneRoom { .. } => {
+            Error::Impossible(fault.to_string())
+        }
         // The device's room for the spill, which frees as other work does.
         Fault::Spill { need, have, .. } => Error::Exhausted {
             resource: "local memory (bytes a thread)",
@@ -364,6 +372,7 @@ pub(crate) fn fault(fault: Fault) -> Error {
         Fault::Straddled { .. } | Fault::Recipe(_) => Error::Load(fault.to_string()),
         Fault::Mask { .. }
         | Fault::MaskRows { .. }
+        | Fault::Positions { .. }
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }
@@ -505,7 +514,6 @@ pub(crate) fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
@@ -622,8 +630,13 @@ fn adapter_of(
                     role.bank()
                 ))
             })?;
-        built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
+        let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
+        built.extend(planes.map_err(fault)?);
     }
+    poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
+        built.iter().any(|(filled, _)| filled == bank)
+    })
+    .map_err(Error::Load)?;
     if !slots.is_empty() {
         return shell
             .land_adapter(instance, slots, built, pinned_channels)
@@ -830,10 +843,7 @@ impl Engine for Cuda {
         // A product computing in f16 reads f16 weights only: there is no
         // kernel dequantizing another storage to f16.
         engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
-        // ROCm has no kernel drawing a route's top-k from its best groups of
-        // experts: refused here, by name, not at the fire that dispatches it.
-        #[cfg(feature = "rocm")]
-        engine::load::refuse_grouped_routes("rocm", &trace)?;
+        engine::load::refuse_plain_fp8_products("cuda", &trace)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
@@ -929,6 +939,9 @@ impl Engine for Cuda {
             ordinal: bound,
             knobs: crate::Knobs {
                 weights_held: residency.weights_held,
+                weights_stay: residency.weights_stay,
+                patches_derived: budgets.max_patches.is_none(),
+                adapters: residency.adapters,
                 ..self.boot.knobs.clone()
             },
             cache_dir: self.boot.cache_dir.as_deref(),
@@ -1105,8 +1118,15 @@ impl Engine for Cuda {
             // whole: a model whose text reads its pictures causally
             // (`split_rows`) has them cut across fires.
             picture_row_cuts: true,
-            // (ROCm's packs know no ceiling)
-            picture_ceilings: cfg!(not(feature = "rocm")),
+            // (ROCm's one kernel that knows a ceiling reads whole bf16 pages)
+            picture_ceilings: cfg!(not(feature = "rocm"))
+                || shell.trace().caches.iter().all(|row| {
+                    !matches!(
+                        row,
+                        poem_ir::CacheRow::Kv { dtype, live, rows, .. }
+                            if *dtype != poem_ir::Dtype::Bf16 || live.is_some() || rows.is_some()
+                    )
+                }),
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -1114,7 +1134,10 @@ impl Engine for Cuda {
             classes: shell.classes(),
             // CUDA states no bound on one submission (no watchdog on a
             // compute device).
-            guest_cost: engine::GuestCost::default(),
+            guest_cost: engine::GuestCost {
+                sizes_stages: true,
+                ..engine::GuestCost::default()
+            },
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
             // The full/empty bytes are cut `MAX_RING` apart per slot: a ring
@@ -1285,6 +1308,13 @@ impl Completion for Cuda {
         self.watch_health();
     }
 
+    /// Behind the steps' own landings, told as they are.
+    fn ask_device(&mut self, told: engine::DeviceAnswer) -> EngineResult<()> {
+        let shell = self.shell.as_ref();
+        let shell = shell.ok_or_else(|| Error::unsupported("cuda", "ask_device"))?;
+        shell.ask_device(told).map_err(fault)
+    }
+
     fn publish_landed(&mut self) -> EngineResult<()> {
         match self.shell.as_mut() {
             Some(shell) => shell.reap_landed_guests().map_err(fault),
@@ -1325,7 +1355,10 @@ impl Programs for Cuda {
         match self.shell.as_ref() {
             Some(shell) => shell
                 .guest_state(program, self::extents(extents))
-                .map_err(fault),
+                .map_err(|why| match why {
+                    Fault::Ceiling { need, have, .. } => Error::step_past(need, have),
+                    why => fault(why),
+                }),
             None => Ok(engine::GuestState::default()),
         }
     }
@@ -2142,32 +2175,36 @@ impl Cuda {
             let fired = match &split {
                 _ if checked.is_err() => checked,
                 // The head's lanes are the step's cut ones, in order.
-                Some((head, _)) => self.fire_step(head, at, false).map(drop).map_err(|error| {
-                    let cut = self
-                        .replay
-                        .map(|replay| {
-                            replay.cut_lanes(step, |word| {
-                                self.shell.as_ref().is_some_and(|shell| {
-                                    shell.trace().facts.plain(word) && !shell.wide(word)
+                Some((head, _)) => self
+                    .fire_step(head, frame.cleared, at, false)
+                    .map(drop)
+                    .map_err(|error| {
+                        let cut = self
+                            .replay
+                            .map(|replay| {
+                                replay.cut_lanes(step, |word| {
+                                    self.shell.as_ref().is_some_and(|shell| {
+                                        shell.trace().facts.plain(word) && !shell.wide(word)
+                                    })
                                 })
                             })
-                        })
-                        .unwrap_or_default();
-                    of_lanes(error, &cut)
-                }),
+                            .unwrap_or_default();
+                        of_lanes(error, &cut)
+                    }),
                 None => Ok(()),
             };
             let step = split.as_ref().map_or(step, |(_, tail)| tail);
             let headed = split.is_some();
             let fired = fired.and_then(|()| {
-                self.fire_step(step, at, true).map_err(|error| match error {
-                    // Its head's encoder rows ran: the step is not untouched,
-                    // so its lanes' refusal refuses the frame.
-                    Error::Lanes(_) if headed => {
-                        Error::Invalid(format!("{error}, after the step's encoder-only head fired"))
-                    }
-                    other => other,
-                })
+                self.fire_step(step, frame.cleared, at, true)
+                    .map_err(|error| match error {
+                        // Its head's encoder rows ran: the step is not untouched,
+                        // so its lanes' refusal refuses the frame.
+                        Error::Lanes(_) if headed => Error::Invalid(format!(
+                            "{error}, after the step's encoder-only head fired"
+                        )),
+                        other => other,
+                    })
             });
             let (ticket, step_settled) = match fired {
                 Ok(both) => both,
@@ -2226,11 +2263,13 @@ impl Cuda {
         }
     }
 
-    /// `submission` fired; its completion told the sink where `announce`.
+    /// `submission` fired, its frame's activation `cleared` for so many rows;
+    /// its completion told the sink where `announce`.
     #[inline]
     fn fire_step(
         &mut self,
         submission: &Step,
+        cleared: u32,
         at: engine::StepDone,
         announce: bool,
     ) -> EngineResult<(FireTicket, PendingStep)> {
@@ -2404,13 +2443,15 @@ impl Cuda {
                     // Where the host places its rows it states where they
                     // start: with the lane's page list, or, on a load that
                     // holds no pages, by its ledger alone.
-                    held: (table(lane, LIST).is_some() || !pages_kv)
+                    held: (table(lane, LIST).is_some() || !pages_kv || lane.pageless)
                         .then_some(lane.kv.held)
                         .filter(|_| !placed[at]),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,
                     kv_less: lane.kv_less,
+                    recordless: nulls[at],
+                    pageless: lane.pageless,
                     translation: if placed[at] {
                         table(lane, LIST).unwrap_or(&[])
                     } else {
@@ -2531,6 +2572,7 @@ impl Cuda {
                 shell,
                 crate::serve::StepView {
                     lanes: &seated,
+                    cleared,
                     attachments: &attached,
                     media: &media,
                     voxels: &voxels,
@@ -2737,10 +2779,9 @@ mod tests {
             drafter: None,
             inputs: Vec::new(),
             covers: Vec::new(),
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }

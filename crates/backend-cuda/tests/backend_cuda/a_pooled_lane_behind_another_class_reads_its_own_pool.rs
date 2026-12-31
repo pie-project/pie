@@ -16,6 +16,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, fact, ops, trace_hybrid,
 };
 use poem_compiler::Budget;
+use poem_compiler::testing;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -80,6 +81,7 @@ impl ForwardHybrid for Micro {
             text.kv(POOL_ROW),
             &text.write_page(POOL_ROW),
             &text.write_offset(POOL_ROW),
+            ratio,
         );
         let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
         let (pooled, _) = ops::attn::pool_lse(
@@ -119,14 +121,6 @@ impl ForwardHybrid for Micro {
         let h = ops::gather::gather_rows(&h, &text.readout_rows());
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);
     }
-}
-
-fn worst(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
 }
 
 fn serve(ratio: u32, trace: &poem::Trace, path: &Path, graphs: Graphs) {
@@ -210,7 +204,7 @@ fn serve(ratio: u32, trace: &poem::Trace, path: &Path, graphs: Graphs) {
         fire(&mut shell, &[(2, &one, PROMPT)], false).swap_remove(0),
         fire(&mut shell, &[(3, &other, PROMPT)], false).swap_remove(0),
     ];
-    let apart = worst(&alone[0], &alone[1]);
+    let apart = testing::worst(&alone[0], &alone[1]);
     assert!(
         apart > 0.0,
         "pool at {ratio} {graphs:?}: the two decodes answer alike ({apart}), so a swapped pool \
@@ -218,7 +212,7 @@ fn serve(ratio: u32, trace: &poem::Trace, path: &Path, graphs: Graphs) {
     );
     let behind = fire(&mut shell, &[(0, &one, PROMPT), (1, &other, PROMPT)], true);
     for (lane, (alone, behind)) in alone.iter().zip(&behind).enumerate() {
-        let off = worst(alone, behind);
+        let off = testing::worst(alone, behind);
         eprintln!("pool at {ratio} {graphs:?} behind lane {lane}: {off} (apart {apart})");
         assert!(
             off <= apart * BAR,
@@ -229,7 +223,7 @@ fn serve(ratio: u32, trace: &poem::Trace, path: &Path, graphs: Graphs) {
     // The first decode goes on alone, as its twin does.
     let twin = fire(&mut shell, &[(2, &again, PROMPT + 1)], false).swap_remove(0);
     let after = fire(&mut shell, &[(0, &again, PROMPT + 1)], false).swap_remove(0);
-    let off = worst(&twin, &after);
+    let off = testing::worst(&twin, &after);
     eprintln!("pool at {ratio} {graphs:?} the first decode after: {off} (apart {apart})");
     assert!(
         off <= apart * BAR,

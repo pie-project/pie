@@ -6,8 +6,7 @@
 
 use crate::kv::Kv;
 use inferlet::eta::prelude::*;
-use inferlet::lane::Lane;
-use inferlet::model::max_pass_rows;
+use inferlet::lane::{Lane, most_read};
 use inferlet::vocoder::{Mix, Overlap, Resample, Resampler, Stft, limit};
 use serde::Deserialize;
 
@@ -37,11 +36,18 @@ struct Stage {
     a_frame: u32,
 }
 
+/// The stages a stream runs through, a frame of one row at the first: each
+/// reads what the one before it left, on the device.
+pub struct Stages {
+    readings: Vec<String>,
+    stages: Vec<Stage>,
+    frames: u32,
+}
+
 /// A stream's decoder.
 pub struct Decoder {
     meta: Meta,
-    stages: Vec<Stage>,
-    frames: u32,
+    stages: Stages,
     overlaps: Vec<Overlap>,
     /// Each resolution's samples the others have yet to reach.
     held: Vec<Vec<f32>>,
@@ -49,13 +55,13 @@ pub struct Decoder {
     resampler: Resampler,
 }
 
-impl Decoder {
+impl Stages {
     /// # Errors
     ///
     /// A reading the model lacks, or stages whose widths do not follow.
-    pub async fn new(meta: &Meta, pipe: &Pipeline) -> Result<Decoder> {
+    pub fn new(readings: &[String]) -> Result<Stages> {
         let mut stages: Vec<Stage> = Vec::new();
-        for reading in &meta.stages {
+        for reading in readings {
             let lane = Lane::of(reading)?;
             let [input] = &lane.decl.inputs[..] else {
                 return Err(format!("the codec's `{reading}` takes no one input"));
@@ -83,52 +89,55 @@ impl Decoder {
                 a_frame,
             });
         }
-        let last = stages.last().ok_or("the codec states no stage")?;
-        let bins: usize = meta.istft.iter().map(|s| s.bins()).sum();
-        let read = last.kv.lane.width("magnitude")? as usize;
-        if bins != read {
-            return Err(format!(
-                "the codec's meta states {bins} bins a row and it reads out {read}"
-            ));
-        }
-        let taps = taps(&meta.mix, meta.istft.len(), pipe).await?;
-        Ok(Decoder {
+        Ok(Stages {
+            readings: readings.to_vec(),
             stages,
             frames: 0,
-            overlaps: meta.istft.iter().map(|&s| Overlap::new(s)).collect(),
-            held: vec![Vec::new(); meta.istft.len()],
-            mix: Mix::new(taps),
-            resampler: Resampler::new(meta.resample),
-            meta: meta.clone(),
         })
     }
 
-    /// The audio the stream's next `codes` complete, a frame's after
-    /// another's.
-    pub async fn decode(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
-        // As many frames a fire as the stage of most rows a frame takes.
-        let widest = self.stages.iter().map(|s| s.a_frame).max().unwrap_or(1);
-        let frames = match max_pass_rows() / widest {
-            0 => codes.len(),
-            most => (most * self.stages[0].width) as usize,
-        };
-        let mut out = Vec::new();
-        for codes in codes.chunks(frames.max(1)) {
-            out.extend(self.piece(codes, pipe).await?);
-        }
-        Ok(out)
+    /// The last stage's reading.
+    ///
+    /// # Errors
+    ///
+    /// No stage.
+    pub fn last(&self) -> Result<&Lane> {
+        let last = self.stages.last().ok_or("the codec states no stage")?;
+        Ok(&last.kv.lane)
     }
 
-    async fn piece(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
+    /// The codes of as many frames a fire as the stage of most rows a frame
+    /// takes; `all` where a pass bounds none.
+    fn most(&self, all: usize) -> usize {
+        let frames = (self.stages.iter())
+            .filter_map(|s| match most_read(&s.kv.lane.decl) {
+                0 => None,
+                most => Some((most / s.a_frame).max(1)),
+            })
+            .min();
+        frames.map_or(all.max(1), |most| (most * self.stages[0].width) as usize)
+    }
+
+    /// The stream's next `codes`, a frame's after another's and no more than
+    /// a fire takes, through every stage: what the last one's `outputs` are,
+    /// a row's after another's, nothing for no frame.
+    async fn run(
+        &mut self,
+        codes: &[u32],
+        outputs: &[&'static str],
+        pipe: &Pipeline,
+    ) -> Result<Vec<Vec<f32>>> {
         let books = self.stages[0].width;
         let n = codes.len() as u32 / books;
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok(vec![Vec::new(); outputs.len()]);
         }
         let codes: Vec<i32> = codes.iter().map(|&c| c as i32).collect();
         let mut rows = Channel::from_shaped([n, books], codes.as_slice());
         let last = self.stages.len() - 1;
-        let mut bins = None;
+        let mut made = Vec::new();
+        // (held until what they make is read: a pass lets its channels go)
+        let mut passes = Vec::new();
         for i in 0..=last {
             let next = self.stages.get(i + 1).map(|s| (n * s.a_frame, s.width));
             let stage = &mut self.stages[i];
@@ -148,22 +157,88 @@ impl Decoder {
                 });
                 rows = out;
             } else {
-                let width = stage.kv.lane.width("magnitude")?;
-                let magnitude = Channel::new([count, width], dtype::f32);
-                let phase = Channel::new([count, width], dtype::f32);
+                for name in outputs {
+                    let width = stage.kv.lane.width(name)?;
+                    made.push((*name, Channel::new([count, width], dtype::f32)));
+                }
+                let puts = made.clone();
                 pass.epilogue(move || {
-                    magnitude.put(intrinsics::output_rows(0, "magnitude", count));
-                    phase.put(intrinsics::output_rows(0, "phase", count));
+                    for (name, out) in &puts {
+                        out.put(intrinsics::output_rows(0, name, count));
+                    }
                 });
-                bins = Some((magnitude, phase, width as usize));
             }
             pass.submit(pipe)
-                .with_context(|| format!("the `{}` fire", self.meta.stages[i]))?;
+                .with_context(|| format!("the `{}` fire", self.readings[i]))?;
+            pass.release_on_drop();
+            passes.push(pass);
         }
         self.frames += n;
-        let (magnitude, phase, width) = bins.expect("a last stage");
-        let magnitude: Vec<f32> = magnitude.take_host().await?;
-        let phase: Vec<f32> = phase.take_host().await?;
+        let mut all = Vec::new();
+        for (_, out) in made {
+            all.push(out.take_host::<Vec<f32>>().await?);
+        }
+        Ok(all)
+    }
+
+    /// The samples the stream's next `codes` complete, where the last stage's
+    /// rows are samples.
+    ///
+    /// # Errors
+    ///
+    /// A fire the runtime refuses.
+    pub async fn samples(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        for codes in codes.chunks(self.most(codes.len())) {
+            out.extend(self.run(codes, &["hidden"], pipe).await?.concat());
+        }
+        Ok(out)
+    }
+}
+
+impl Decoder {
+    /// # Errors
+    ///
+    /// A reading the model lacks, or stages whose widths do not follow.
+    pub async fn new(meta: &Meta, pipe: &Pipeline) -> Result<Decoder> {
+        let stages = Stages::new(&meta.stages)?;
+        let bins: usize = meta.istft.iter().map(|s| s.bins()).sum();
+        let read = stages.last()?.width("magnitude")? as usize;
+        if bins != read {
+            return Err(format!(
+                "the codec's meta states {bins} bins a row and it reads out {read}"
+            ));
+        }
+        let taps = taps(&meta.mix, meta.istft.len(), pipe).await?;
+        Ok(Decoder {
+            stages,
+            overlaps: meta.istft.iter().map(|&s| Overlap::new(s)).collect(),
+            held: vec![Vec::new(); meta.istft.len()],
+            mix: Mix::new(taps),
+            resampler: Resampler::new(meta.resample),
+            meta: meta.clone(),
+        })
+    }
+
+    /// The audio the stream's next `codes` complete, a frame's after
+    /// another's.
+    pub async fn decode(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        for codes in codes.chunks(self.stages.most(codes.len())) {
+            out.extend(self.piece(codes, pipe).await?);
+        }
+        Ok(out)
+    }
+
+    async fn piece(&mut self, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
+        let width = self.stages.last()?.width("magnitude")? as usize;
+        let bins = self
+            .stages
+            .run(codes, &["magnitude", "phase"], pipe)
+            .await?;
+        let [magnitude, phase] = &bins[..] else {
+            return Err("the codec reads out no bins".into());
+        };
         let mut at = 0;
         for (i, overlap) in self.overlaps.iter_mut().enumerate() {
             let bins = self.meta.istft[i].bins();
@@ -173,7 +248,7 @@ impl Decoder {
                     .copied()
                     .collect()
             };
-            let settled = overlap.push(&columns(&magnitude), &columns(&phase));
+            let settled = overlap.push(&columns(magnitude), &columns(phase));
             self.held[i].extend(settled);
             at += bins;
         }

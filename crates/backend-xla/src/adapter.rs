@@ -154,6 +154,9 @@ pub struct Sink {
     pub planes: Vec<(Role, u32)>,
 
     pub sites: u32,
+
+    /// The rank its planes are stated at; 0 of a scale's.
+    pub rank: u32,
 }
 
 impl Sink {
@@ -224,6 +227,10 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>> {
             )));
         }
     };
+    let rank = match weights[..] {
+        [(_, a), (_, b)] => poem_exec::adapter::stated_rank(package, a, b).map_err(refuse)?,
+        _ => 0,
+    };
     let mut planes = Vec::with_capacity(weights.len());
     for (role, value) in weights {
         let source = package
@@ -262,6 +269,7 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>> {
         stage,
         planes,
         sites,
+        rank,
     }))
 }
 
@@ -304,7 +312,7 @@ pub fn banks_of(role: Role, site: Option<Site>, seats: &[BankSeat]) -> Result<Ve
         };
         match of_role.is_empty() {
             true => refuse(format!(
-                "is a plane of the `lora` sink and this load declares no bank by that \
+                "is a plane of the `lora` sink and this load keeps no place of that \
                  role; its banks are {:?}",
                 seats.iter().map(|seat| &seat.name).collect::<Vec<_>>()
             )),
@@ -385,6 +393,7 @@ pub fn adapter_digest<'a>(sites: u32, planes: impl Iterator<Item = (&'a str, &'a
 
 pub fn planes_of(
     role: Role,
+    stated: u32,
     site: Option<Site>,
     wire: &[u8],
     seats: &[BankSeat],
@@ -399,25 +408,11 @@ pub fn planes_of(
     let bank_rank = seat.rows.min(seat.cols);
     let hidden = seat.rows.max(seat.cols);
     let layers = banks.len() as u64;
-    let elems = wire.len() as u64 / 4;
-    if !(wire.len() as u64).is_multiple_of(4)
-        || !elems.is_multiple_of((layers.saturating_mul(hidden)).max(1))
-    {
-        return Err(refuse(format!(
-            "was seeded {} bytes, which is not {layers} layers x rank x {hidden} f32 \
-             elements; a plane is a whole `[layers, rank, hidden]` cell",
-            wire.len()
-        )));
-    }
-    let rank = elems / layers / hidden;
-    if rank == 0 || rank > bank_rank {
-        return Err(refuse(format!(
-            "was seeded at rank {rank} and bank `{}` seats rank {bank_rank}; the bank's \
-             capacity is a shape the model text declared, so the fix is a bank that \
-             seats it and not a retry",
-            seat.name
-        )));
-    }
+    // A scale is one row of its width.
+    let rank = if role == Role::Scale { 1 } else { stated };
+    let shape = [layers, bank_rank, hidden];
+    poem_exec::adapter::fits(role.bank(), rank, wire.len() as u64, &seat.name, shape)
+        .map_err(refuse)?;
     let slot = usize::try_from(seat.slot).unwrap_or(usize::MAX);
     let hidden = usize::try_from(hidden).unwrap_or(usize::MAX);
     let rank = usize::try_from(rank).unwrap_or(usize::MAX);

@@ -406,7 +406,7 @@ __global__ void __launch_bounds__(128 * kKSplit) moe_select_fp8_mma(
     const bool rows_live = row_base < span;
 
     const int chunks = k >> 6;
-    const int kblocks = k / kGran;
+    const int kblocks = w8a16::blocks_of(k, kGran);
     // The expert table ([codes, atoms] an expert), resolved once a tile.
     const u8* w_e = expert_plane(codes, static_cast<long long>(n) * k, expert_table, 2, 0, expert);
     const ExpertAtoms ea = expert_atoms(atoms, expert_table, expert, n);
@@ -964,7 +964,7 @@ __global__ void __launch_bounds__(64 * kWN) moe_select_fp8_gemm(
     const u8* w_e = expert_plane(codes, static_cast<long long>(n) * k, expert_table, 2, 0, expert);
     const ExpertAtoms ea = expert_atoms(atoms, expert_table, expert, n);
     const int steps = k >> 6;
-    const int kblocks = k / kGran;
+    const int kblocks = w8a16::blocks_of(k, kGran);
 
     // The stages, then the widened tile (`kBN` rows of 64 bf16, swizzled).
     extern __shared__ __align__(16) unsigned char fp8_gemm_smem[];

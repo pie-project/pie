@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Stamps each lane's word: lane `at` of `req` is the pass's lane `of[at]`.
+/// Stamps each lane's word, and whether its class is read at its own rows:
+/// lane `at` of `req` is the pass's lane `of[at]`.
 /// `device_rows`, when given, are the rows each lane carries on the device:
 /// a pooled pass stages no host tokens, and its words still state its rows,
 /// so a single-token lane takes the decode branch.
@@ -17,6 +18,8 @@ pub(super) fn stamp_lane_words(
     let requests = lane_requests(req, switched, of, fire_wide_mask, device_rows);
     for (lane, request) in req.lanes.iter_mut().zip(&requests) {
         lane.word = model.word(request);
+        lane.rows_in_place =
+            (model.classes().of(lane.word)).is_some_and(poem_ir::LaneClass::rows_in_place);
     }
 }
 
@@ -93,21 +96,24 @@ pub(crate) fn lane_groups(ids: &[crate::store::kv::page_table::WorkingSetId]) ->
 }
 
 /// Each lane rides a seat its working set holds: lane `i` of a group its
-/// working set's `i`th.
+/// working set's `i`th. Every lane of the fire is seated, or none.
 pub(crate) fn stamp_lane_slots(
     req: &mut crate::engine::FireRequest,
     stores: &crate::store::registry::Stores,
     groups: &LaneGroups,
-) -> Result<(), crate::store::chunks::SeatsShort> {
-    for (ws, lanes) in groups {
-        let seats = stores.seats.lock().unwrap().seats(*ws, lanes.len())?;
-        for (&lane, &seat) in lanes.iter().zip(&seats) {
+) -> Result<crate::store::chunks::SeatUse, crate::store::chunks::SeatsShort> {
+    let sets: Vec<_> = (groups.iter())
+        .map(|(ws, lanes)| (*ws, lanes.len()))
+        .collect();
+    let (seats, held) = stores.seats.lock().unwrap().seats(&sets)?;
+    for ((_, lanes), seats) in groups.iter().zip(&seats) {
+        for (&lane, &seat) in lanes.iter().zip(seats) {
             if let Some(lane) = req.lanes.get_mut(lane) {
                 lane.slot = seat;
             }
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 /// How long a process's fire may go without progress before the planner
@@ -119,22 +125,27 @@ pub(crate) async fn seat_lane_slots(
     req: &mut crate::engine::FireRequest,
     stores: &crate::store::registry::Stores,
     groups: &LaneGroups,
-) -> Result<(), String> {
+) -> Result<Arc<crate::store::chunks::SeatUse>, String> {
     let freed = stores.seats.lock().unwrap().freed();
-    // A working set letting its seats go is the event: it waits for it,
-    // however long, and is refused at once only where no release could
-    // ever seat it.
+    // Every seat it lacks is ridden by a fire on its way, which settles
+    // whatever this process does: that is the event it waits for. Refused at
+    // once only where no release could ever seat it.
+    let mut said = false;
     loop {
         let mut freed = Box::pin(freed.notified());
         freed.as_mut().enable();
         let refusal = match stamp_lane_slots(req, stores, groups) {
-            Ok(()) => return Ok(()),
+            Ok(held) => return Ok(Arc::new(held)),
             Err(error) => error,
         };
-        if !stores.seats.lock().unwrap().could_seat(refusal.need) {
-            return Err(format!(
-                "pipeline: seating this fire's lanes: {refusal}; no release can seat it"
+        if !stores.seats.lock().unwrap().could_seat(refusal.asked) {
+            return Err(crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!("pipeline: seating this fire's lanes: {refusal}; no release can seat it"),
             ));
+        }
+        if !std::mem::replace(&mut said, true) {
+            tracing::debug!(%refusal, "a fire waits for seats fires on their way ride");
         }
         // Waiting for seats let go: its owner is parked here.
         let _parked = crate::inferlet::process::parks_here();

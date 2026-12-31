@@ -11,6 +11,18 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
         cover: &poem_ir::Cover,
         rows: u32,
     ) -> Result<bool, KernelError> {
+        let nodes = self.nodes();
+        let span = cover.span.start as usize..cover.span.end as usize;
+        self.in_pieces(
+            nodes[span].iter().map(|node| &node.op),
+            |run| run.covered(cover, rows),
+            || KernelError::Unsupported { op: "a cover" },
+        )
+    }
+}
+
+impl<B: GpuApi> Run<'_, B> {
+    fn covered(&mut self, cover: &poem_ir::Cover, rows: u32) -> Result<bool, KernelError> {
         let is_vulkan = matches!(
             self.ctx.target(),
             crate::kernels_slang::encode::Target::Spirv
@@ -28,13 +40,11 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
             match call.symbol.as_str() {
                 "fused.softcap" => {
                     // The shader caps in place.
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
-                        .and_then(|()| {
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
+                        .and_then(|_| {
                             crate::kernels_slang::attn::merge::logit_softcap(
                                 self.ctx,
-                                dst,
+                                self.placed(call.req_out(0)),
                                 call.attr(0).as_f32(),
                             )
                         })
@@ -42,30 +52,40 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.mla_latents" => {
+                    let ([kv_a, kv_c, k_pe], span) =
+                        self.windowed([call.req_in(0), call.req_out(0), call.req_out(1)]);
                     crate::kernels_slang::attn::mla::latents(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
+                        kv_a,
                         self.tensor(call.req_in(1)),
                         call.attr(1).as_f32(),
                         call.attr(0).as_u32(),
-                        self.tensor(call.req_out(0)),
-                        self.tensor(call.req_out(1)),
+                        kv_c,
+                        k_pe,
+                        span,
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.mla_latents_rope" => {
+                    let ([kv_a, positions, kv_c, k_pe], span) = self.windowed([
+                        call.req_in(0),
+                        call.req_in(1),
+                        call.req_out(0),
+                        call.req_out(1),
+                    ]);
                     crate::kernels_slang::attn::mla::latents_rope(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
+                        kv_a,
+                        positions,
                         self.tensor(call.req_in(2)),
                         call.attr(1).as_f32(),
                         call.attr(0).as_u32(),
                         call.attr(2).as_u32(),
                         call.attr(4).as_f32(),
-                        self.tensor(call.req_out(0)),
-                        self.tensor(call.req_out(1)),
+                        kv_c,
+                        k_pe,
+                        span,
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -73,54 +93,54 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.hc_mix" => {
                     crate::kernels_slang::elemwise::hc::mix(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
                         call.attr(0).as_u32(),
-                        self.tensor(call.req_out(0)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.hc_inject" => {
-                    let o_t = self.tensor(call.req_in(0));
-                    let hyper_t = self.tensor(call.req_in(2));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(hyper_t, dst)
+                    self.taken_in_place(call.req_in(2), call.req_out(0))
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::hc::inject(
                                 self.ctx,
-                                o_t,
-                                self.tensor(call.req_in(1)),
+                                self.placed(call.req_in(0)),
+                                self.placed(call.req_in(1)),
                                 call.attr(0).as_u32(),
-                                dst,
+                                self.placed(call.req_out(0)),
                             )
                         })
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.clamp" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
+                    let x = call.req_out(0);
+                    let taken = || self.taken_in_place(call.req_in(0), x);
                     if let (Some(lo), Some(hi)) =
                         (call.attr(0).as_opt_f32(), call.attr(1).as_opt_f32())
                     {
-                        self.copy_into(src, dst)
-                            .and_then(|()| {
+                        taken()
+                            .and_then(|_| {
                                 crate::kernels_slang::elemwise::pointwise::clamp(
-                                    self.ctx, lo, hi, dst,
+                                    self.ctx,
+                                    lo,
+                                    hi,
+                                    self.placed(x),
                                 )
                             })
                             .map_err(crate::error::kernel)?;
                         return Ok(true);
                     }
                     if let (Some(lo), Some(hi)) = (call.opt_in(1), call.opt_in(2)) {
-                        self.copy_into(src, dst)
-                            .and_then(|()| {
+                        taken()
+                            .and_then(|_| {
                                 crate::kernels_slang::elemwise::pointwise::clamp_learned(
                                     self.ctx,
                                     self.tensor(lo),
                                     self.tensor(hi),
-                                    dst,
+                                    self.placed(x),
                                 )
                             })
                             .map_err(crate::error::kernel)?;
@@ -128,28 +148,24 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     }
                 }
                 "fused.standardize" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
                         .and_then(|()| {
                             crate::kernels_slang::elemwise::norm::standardize(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
                                 self.tensor(call.req_in(2)),
-                                dst,
+                                self.placed(call.req_out(0)),
                             )
                         })
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.snake" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
-                        .and_then(|()| {
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
+                        .and_then(|_| {
                             crate::kernels_slang::elemwise::pointwise::snake(
                                 self.ctx,
-                                dst,
+                                self.placed(call.req_out(0)),
                                 self.tensor(call.req_in(1)),
                                 self.tensor(call.req_in(2)),
                             )
@@ -160,11 +176,11 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.ple_gate" => {
                     crate::kernels_slang::elemwise::hc::ple_gate(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
-                        self.tensor(call.req_in(2)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
+                        self.placed(call.req_in(2)),
                         call.attr(0).as_u32(),
-                        self.tensor(call.req_out(0)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -172,9 +188,9 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.hc_rmsnorm_f32" => {
                     crate::kernels_slang::elemwise::hc::rmsnorm_f32(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
+                        self.placed(call.req_in(0)),
                         call.attr(0).as_f32(),
-                        self.tensor(call.req_out(0)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -182,27 +198,25 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.hc_collapse" => {
                     crate::kernels_slang::elemwise::hc::collapse(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
                         self.tensor(call.req_in(2)),
                         self.tensor(call.req_in(3)),
                         call.attr(0).as_u32(),
                         call.attr(1).as_f32(),
-                        self.tensor(call.req_out(0)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 // Plain form only; heads form falls through to loop floor.
                 "fused.gate_sigmoid_mul" if !call.attr(0).as_bool() => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
-                        .and_then(|()| {
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
+                        .and_then(|_| {
                             crate::kernels_slang::elemwise::pointwise::sigmoid_mul(
                                 self.ctx,
-                                self.tensor(call.req_in(1)),
-                                dst,
+                                self.placed(call.req_in(1)),
+                                self.placed(call.req_out(0)),
                             )
                         })
                         .map_err(crate::error::kernel)?;
@@ -211,11 +225,11 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.hc_fold" => {
                     crate::kernels_slang::elemwise::hc::fold(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
-                        self.tensor(call.req_in(2)),
-                        self.tensor(call.req_in(3)),
-                        self.tensor(call.req_out(0)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
+                        self.placed(call.req_in(2)),
+                        self.placed(call.req_in(3)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -223,27 +237,25 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.merge_lse" => {
                     crate::kernels_slang::attn::merge::merge_lse(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
-                        self.tensor(call.req_in(2)),
-                        self.tensor(call.req_in(3)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
+                        self.placed(call.req_in(2)),
+                        self.placed(call.req_in(3)),
                         call.attr(0).as_u32(),
                         call.attr(1).as_u32(),
-                        self.tensor(call.req_out(0)),
-                        self.tensor(call.req_out(1)),
+                        self.placed(call.req_out(0)),
+                        self.placed(call.req_out(1)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.index_layernorm_rope" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
                         .and_then(|()| {
                             crate::kernels_slang::attn::index::layernorm_rope(
                                 self.ctx,
-                                dst,
-                                self.tensor(call.req_in(1)),
+                                self.placed(call.req_out(0)),
+                                self.placed(call.req_in(1)),
                                 self.tensor(call.req_in(2)),
                                 self.tensor(call.req_in(3)),
                                 call.attr(0).as_f32(),
@@ -255,14 +267,12 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.index_rope" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
                         .and_then(|()| {
                             crate::kernels_slang::attn::index::rope(
                                 self.ctx,
-                                dst,
-                                self.tensor(call.req_in(1)),
+                                self.placed(call.req_out(0)),
+                                self.placed(call.req_in(1)),
                                 call.attr(0).as_u32(),
                                 call.attr(1).as_u32(),
                                 call.attr(2).as_u32(),
@@ -273,12 +283,14 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.moe_sigmoid_gate_add" => {
+                    let ([routed, shared, gate, y], span) = self.windowed([
+                        call.req_in(0),
+                        call.req_in(1),
+                        call.req_in(2),
+                        call.req_out(0),
+                    ]);
                     crate::kernels_slang::linear::moe::combine::sigmoid_gate_add(
-                        self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
-                        self.tensor(call.req_in(2)),
-                        self.tensor(call.req_out(0)),
+                        self.ctx, routed, shared, gate, y, span,
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -295,13 +307,13 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     crate::kernels_slang::elemwise::modulate::modulate(
                         self.ctx,
                         form,
-                        self.tensor(call.req_in(0)),
+                        self.placed(call.req_in(0)),
                         match lanes {
-                            Some(_) => self.uncut(m),
-                            None => self.tensor(m),
+                            Some(_) => self.uncut(m).into(),
+                            None => self.placed(m),
                         },
-                        lanes.map(|l| self.tensor(l)),
-                        self.tensor(call.req_out(0)),
+                        lanes.map(|l| self.placed(l)),
+                        self.placed(call.req_out(0)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -309,66 +321,88 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.moe_bias_sum" => {
                     let bias = call.req_in(1);
                     let routes_t = self.tensor(call.req_in(2));
+                    // The sum is over a token's routes whole: one pass seats
+                    // the bias rows of every expert, or the load is refused.
+                    let pairs = routes_t.rows.saturating_mul(routes_t.width);
+                    if self.expert_passes(None, Some(bias), pairs) > 1 {
+                        return Err(crate::error::kernel(crate::kernels_slang::Error::Backend {
+                            op: "linear.moe_bias_sum",
+                            detail: "a layer's expert biases past one binding".into(),
+                        }));
+                    }
+                    // (an expert table names a token's experts by its routes, as
+                    // the host reads the window's of them)
+                    let (bound, span) = self.windowed([
+                        call.req_in(0),
+                        call.req_in(2),
+                        call.req_in(3),
+                        call.req_out(0),
+                    ]);
+                    let [x, routes, weights, y] = bound.map(|t| crate::kernels_slang::Tensor {
+                        rows: span.rows,
+                        ..t
+                    });
                     let r = match self
-                        .expert_table("linear.moe_bias_sum", None, Some(bias), routes_t)
+                        .expert_table(
+                            "linear.moe_bias_sum",
+                            None,
+                            Some(bias),
+                            routes_t,
+                            (pairs, 0),
+                        )
                         .map_err(crate::error::kernel)?
                     {
-                        Some(table) => crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
-                            self.ctx,
-                            self.tensor(call.req_in(0)),
-                            &table,
-                            routes_t,
-                            self.tensor(call.req_in(3)),
-                            self.tensor(call.req_out(0)),
-                        ),
+                        Some((table, _)) => {
+                            crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
+                                self.ctx, x, &table, routes, weights, y, span.row0,
+                            )
+                        }
                         None => crate::kernels_slang::linear::moe::combine::bias_sum(
                             self.ctx,
-                            self.tensor(call.req_in(0)),
+                            x,
                             self.tensor(bias),
-                            routes_t,
-                            self.tensor(call.req_in(3)),
-                            self.tensor(call.req_out(0)),
+                            routes,
+                            weights,
+                            y,
+                            span.row0,
                         ),
                     };
                     r.map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.residual_add" => {
-                    let src = self.tensor(call.req_in(1));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst).map_err(crate::error::kernel)?;
+                    self.taken_in_place(call.req_in(1), call.req_out(0))
+                        .map_err(crate::error::kernel)?;
                     if let Some(g) = call.opt_in(2) {
                         let lanes = call.opt_in(3);
                         crate::kernels_slang::elemwise::modulate::gated_residual_add(
                             self.ctx,
-                            dst,
+                            self.placed(call.req_out(0)),
                             match lanes {
-                                Some(_) => self.uncut(g),
-                                None => self.tensor(g),
+                                Some(_) => self.uncut(g).into(),
+                                None => self.placed(g),
                             },
-                            self.tensor(call.req_in(0)),
-                            lanes.map(|l| self.tensor(l)),
+                            self.placed(call.req_in(0)),
+                            lanes.map(|l| self.placed(l)),
                         )
                         .map_err(crate::error::kernel)?;
                     } else {
                         crate::kernels_slang::elemwise::pointwise::residual_add(
                             self.ctx,
-                            self.tensor(call.req_in(0)),
-                            dst,
+                            self.placed(call.req_in(0)),
+                            self.placed(call.req_out(0)),
                         )
                         .map_err(crate::error::kernel)?;
                     }
                     return Ok(true);
                 }
                 "fused.add_bias" => {
-                    let src = self.tensor(call.req_in(0));
-                    let dst = self.tensor(call.req_out(0));
-                    self.copy_into(src, dst)
-                        .and_then(|()| {
+                    self.taken_in_place(call.req_in(0), call.req_out(0))
+                        .and_then(|_| {
                             crate::kernels_slang::elemwise::pointwise::add_bias(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
-                                dst,
+                                self.placed(call.req_out(0)),
                             )
                         })
                         .map_err(crate::error::kernel)?;
@@ -384,21 +418,21 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                // Combined form (comb=true, i.e. !independent) only; independent runs on loop floor.
-                "fused.hc_gates" if !call.attr(0).as_bool() => {
+                "fused.hc_gates" => {
                     crate::kernels_slang::elemwise::hc::gates(
                         self.ctx,
-                        self.tensor(call.req_in(0)),
-                        self.tensor(call.req_in(1)),
+                        self.placed(call.req_in(0)),
+                        self.placed(call.req_in(1)),
                         self.tensor(call.req_in(2)),
                         self.tensor(call.req_in(3)),
+                        call.attr(0).as_bool(),
                         call.attr(1).as_u32(),
                         call.attr(2).as_f32(),
                         call.attr(3).as_f32(),
                         call.attr(4).as_u32(),
-                        self.tensor(call.req_out(0)),
-                        self.tensor(call.req_out(1)),
-                        self.tensor(call.req_out(2)),
+                        self.placed(call.req_out(0)),
+                        self.placed(call.req_out(1)),
+                        self.placed(call.req_out(2)),
                     )
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -440,7 +474,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                     self.layernorm_op(&m).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
-                "fused.rmsnorm_gated" if call.opt_in(2).is_some() => {
+                "fused.rmsnorm_gated" => {
                     let act = match call.attr(2).as_str() {
                         "silu" => poem_ir::GateActivation::Silu,
                         "sigmoid" => poem_ir::GateActivation::Sigmoid,
@@ -539,8 +573,12 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
-        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
+        use crate::kernels_slang::conv::{cache, conv3d, group_norm, resample, rule, windows};
         use poem_ir::Conv;
+        let no_records = || crate::kernels_slang::Error::Backend {
+            op: op.name(),
+            detail: "no lane of this fire carries a clip whose frames it keeps".into(),
+        };
         let ctx = self.ctx;
         match op {
             Conv::Grid { grid, rule, y } => {
@@ -594,7 +632,7 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 rule::derive_grid(
                     ctx,
-                    self.tensor(*grid),
+                    self.placed(*grid),
                     match *rule {
                         poem_ir::GridRule::Conv {
                             k,
@@ -622,7 +660,8 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::GridRule::Unshuffle { r } => rule::GridRule::Unshuffle { r },
                         poem_ir::GridRule::AvgDown { factor } => rule::GridRule::AvgDown { factor },
                     },
-                    self.tensor(*y),
+                    self.placed(*y),
+                    self.grid_base(*y, *y)?,
                 )
             }
             Conv::Conv3d {
@@ -638,45 +677,46 @@ impl<B: GpuApi> Run<'_, B> {
                 pad_mode,
                 dilation,
                 depthwise,
-                cache,
+                cache: state,
                 y_grid,
                 y,
             } => {
-                if cache.is_some() {
-                    return Err(crate::kernels_slang::Error::Unsupported {
-                        op: "conv.conv3d (with a frame cache)",
-                    });
-                }
-                if self.try_conv_primitive(
-                    "conv.conv3d",
-                    vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
-                    vec![Some(*y)],
-                    vec![
-                        poem_ir::BoundAttr::U32(k[0]),
-                        poem_ir::BoundAttr::U32(k[1]),
-                        poem_ir::BoundAttr::U32(k[2]),
-                        poem_ir::BoundAttr::U32(stride[0]),
-                        poem_ir::BoundAttr::U32(stride[1]),
-                        poem_ir::BoundAttr::U32(stride[2]),
-                        poem_ir::BoundAttr::U32(pad[0]),
-                        poem_ir::BoundAttr::U32(pad[1]),
-                        poem_ir::BoundAttr::U32(pad[2]),
-                        poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
-                        poem_ir::BoundAttr::U32(dilation[0]),
-                        poem_ir::BoundAttr::U32(dilation[1]),
-                        poem_ir::BoundAttr::U32(dilation[2]),
-                        poem_ir::BoundAttr::Bool(*depthwise),
-                        poem_ir::BoundAttr::Bool(true),
-                    ],
-                )? {
+                let kept = state
+                    .map(|state| self.kept_frames(state).ok_or_else(no_records))
+                    .transpose()?;
+                // (the pack's convolutions keep no frames)
+                if kept.is_none()
+                    && self.try_conv_primitive(
+                        "conv.conv3d",
+                        vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(k[0]),
+                            poem_ir::BoundAttr::U32(k[1]),
+                            poem_ir::BoundAttr::U32(k[2]),
+                            poem_ir::BoundAttr::U32(stride[0]),
+                            poem_ir::BoundAttr::U32(stride[1]),
+                            poem_ir::BoundAttr::U32(stride[2]),
+                            poem_ir::BoundAttr::U32(pad[0]),
+                            poem_ir::BoundAttr::U32(pad[1]),
+                            poem_ir::BoundAttr::U32(pad[2]),
+                            poem_ir::BoundAttr::Bool(*causal_t),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
+                            poem_ir::BoundAttr::U32(dilation[0]),
+                            poem_ir::BoundAttr::U32(dilation[1]),
+                            poem_ir::BoundAttr::U32(dilation[2]),
+                            poem_ir::BoundAttr::Bool(*depthwise),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 conv3d::conv3d(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     self.tensor(*w),
                     bias.map(|id| self.tensor(id)),
                     conv3d::Conv3d {
@@ -689,10 +729,21 @@ impl<B: GpuApi> Run<'_, B> {
                         dilation: *dilation,
                         depthwise: *depthwise,
                     },
-                    self.tensor(*y_grid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-                )
+                    self.placed(*y_grid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+                    kept.as_ref(),
+                )?;
+                kept.map_or(Ok(()), |state| {
+                    cache::cache_store(
+                        ctx,
+                        self.placed(*x),
+                        self.placed(*grid),
+                        pad[0],
+                        &state,
+                        self.grid_base(*grid, *x)?,
+                    )
+                })
             }
             Conv::GroupNorm {
                 x,
@@ -704,6 +755,7 @@ impl<B: GpuApi> Run<'_, B> {
                 silu,
                 y,
             } => {
+                let ([boxes], clips) = self.windowed([*grid]);
                 if self.try_conv_primitive(
                     "conv.group_norm",
                     vec![Some(*x), Some(*grid), Some(*weight), Some(*bias)],
@@ -712,24 +764,26 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(*groups),
                         poem_ir::BoundAttr::F32(*eps),
                         poem_ir::BoundAttr::Bool(*silu),
+                        poem_ir::BoundAttr::U32(clips.row0),
                     ],
                 )? {
                     return Ok(());
                 }
-                let clips = self.tensor(*grid).rows;
-                let (partials, stats) = self.spatial_moments(clips, *groups).ok_or_else(|| {
+                let ([tx, ty], window) = self.windowed([*x, *y]);
+                let held = clips.rows;
+                let (partials, stats) = self.spatial_moments(held, *groups).ok_or_else(|| {
                     crate::kernels_slang::Error::Backend {
                         op: "conv.group_norm",
                         detail: format!(
-                            "this load reserved no moment plane for {clips} clip(s) at \
+                            "this load reserved no moment plane for {held} clip(s) at \
                              {groups} group(s)"
                         ),
                     }
                 })?;
                 group_norm::group_norm(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    tx,
+                    boxes,
                     *groups,
                     self.tensor(*weight),
                     self.tensor(*bias),
@@ -737,8 +791,10 @@ impl<B: GpuApi> Run<'_, B> {
                     *silu,
                     partials,
                     stats,
-                    self.tensor(*y),
-                    self.grid_base(*grid, *x),
+                    ty,
+                    self.grid_base(*grid, *x)?,
+                    window,
+                    clips,
                 )
             }
             Conv::Upsample {
@@ -764,13 +820,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::upsample_nearest(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     *factor,
                     *keep_first_frame,
-                    self.tensor(*y_grid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    self.placed(*y_grid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::PixelShuffle {
@@ -796,13 +852,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::pixel_shuffle(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     *r,
                     *trim_t,
-                    self.tensor(*y_grid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    self.placed(*y_grid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::PixelUnshuffle {
@@ -826,12 +882,12 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::pixel_unshuffle(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     *r,
-                    self.tensor(*y_grid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    self.placed(*y_grid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::AvgDown {
@@ -857,13 +913,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::avg_down(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     *factor,
                     *group,
-                    self.tensor(*y_grid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                    self.placed(*y_grid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
                 )
             }
             Conv::Patchify {
@@ -887,12 +943,12 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::pixel_unshuffle(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*grid),
+                    self.placed(*x),
+                    self.placed(*grid),
                     *p,
-                    self.tensor(*tgrid),
-                    self.tensor(*y),
-                    [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)],
+                    self.placed(*tgrid),
+                    self.placed(*y),
+                    [self.grid_base(*grid, *x)?, self.grid_base(*tgrid, *y)?],
                 )
             }
             Conv::Unpatchify {
@@ -917,13 +973,13 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 resample::pixel_shuffle(
                     ctx,
-                    self.tensor(*x),
-                    self.tensor(*tgrid),
+                    self.placed(*x),
+                    self.placed(*tgrid),
                     *p,
                     0,
-                    self.tensor(*grid),
-                    self.tensor(*y),
-                    [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)],
+                    self.placed(*grid),
+                    self.placed(*y),
+                    [self.grid_base(*tgrid, *x)?, self.grid_base(*grid, *y)?],
                 )
             }
             Conv::Cells {
@@ -932,30 +988,97 @@ impl<B: GpuApi> Run<'_, B> {
                 axis,
                 y,
             } => {
+                let ([boxes], clips) = self.windowed([*tgrid]);
                 if self.try_conv_primitive(
                     "conv.cells",
                     vec![Some(*tgrid), Some(*positions)],
                     vec![Some(*y)],
-                    vec![poem_ir::BoundAttr::U32(*axis)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*axis),
+                        poem_ir::BoundAttr::U32(clips.row0),
+                    ],
                 )? {
                     return Ok(());
                 }
+                let ([at, ty], window) = self.windowed([*positions, *y]);
                 rule::cells(
                     ctx,
-                    self.tensor(*tgrid),
-                    self.tensor(*positions),
+                    boxes,
+                    clips,
+                    at,
                     *axis,
-                    self.tensor(*y),
-                    self.grid_base(*tgrid, *y),
+                    ty,
+                    self.grid_base(*tgrid, *y)?,
+                    window,
                 )
             }
-            Conv::CacheStore { .. }
-            | Conv::MaxDown { .. }
-            | Conv::ResizeBilinear { .. }
-            | Conv::Windows { .. }
-            | Conv::Unwindows { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => resample::max_down(
+                ctx,
+                self.placed(*x),
+                self.placed(*grid),
+                *factor,
+                self.placed(*y_grid),
+                self.placed(*y),
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => resample::resize_bilinear(
+                ctx,
+                self.placed(*x),
+                self.placed(*grid),
+                *align_corners,
+                self.placed(*y_grid),
+                self.placed(*y),
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::CacheStore {
+                x,
+                grid,
+                frames,
+                cache: state,
+                ..
+            } => cache::cache_store(
+                ctx,
+                self.placed(*x),
+                self.placed(*grid),
+                *frames,
+                &self.kept_frames(*state).ok_or_else(no_records)?,
+                self.grid_base(*grid, *x)?,
+            ),
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => windows::windows(
+                ctx,
+                self.placed(*x),
+                self.placed(*grid),
+                tiling.size,
+                self.placed(*y),
+                self.placed(*indptr),
+                self.grid_base(*grid, *x)?,
+            ),
+            Conv::Unwindows { x, grid, tiling, y } => windows::unwindows(
+                ctx,
+                self.placed(*x),
+                self.placed(*grid),
+                tiling.size,
+                self.placed(*y),
+                self.grid_base(*grid, *y)?,
+            ),
         }
     }
 }

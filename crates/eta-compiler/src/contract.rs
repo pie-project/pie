@@ -285,6 +285,182 @@ pub fn table_stage() -> Vec<Case> {
     ]
 }
 
+/// The integer unaries at their edges, over a row of [`TABLE_READ`]: neg, abs
+/// and sign of the least i32 (each wraps to itself, or is -1), of the values
+/// about zero and of the largest an f32 holds; and of u32 past the i32s.
+#[must_use]
+pub fn integer_unaries() -> Case {
+    const SIGNED: [f32; 10] = [
+        -2_147_483_648.0,
+        -2_147_483_520.0,
+        -16_777_216.0,
+        -3.0,
+        -1.0,
+        0.0,
+        1.0,
+        2.0,
+        16_777_216.0,
+        2_147_483_520.0,
+    ];
+    const UNSIGNED: [f32; 5] = [0.0, 1.0, 3.0, 2_147_483_648.0, 4_294_967_040.0];
+    let row = Shape::matrix(1, TABLE_READ);
+    let mut t = Tabled::new(false);
+    for dtype in [Dtype::I32, Dtype::U32] {
+        let value = t.table(1, TABLE_READ);
+        let value = t.op(Op::Cast { value, dtype });
+        for op in [Op::Neg(value), Op::Abs(value), Op::Sign(value)] {
+            let value = t.op(op);
+            let read = t.op(Op::Cast {
+                value,
+                dtype: Dtype::F32,
+            });
+            t.puts.push((row, read));
+        }
+    }
+    let mut case = t.case("integer unaries", 1);
+    let cells = |of: &[f32]| {
+        Value::F32(
+            of.iter()
+                .copied()
+                .cycle()
+                .take(TABLE_READ as usize)
+                .collect(),
+        )
+    };
+    case.seeds = vec![(0, cells(&SIGNED)), (1, cells(&UNSIGNED))];
+    case
+}
+
+/// A step that reads a value it picks, over `rows` of seven cells in every
+/// dtype: a row's last word is not full. `step` is given the values (from -50
+/// for the signed), others beside them, a table to pick by, and its dtype;
+/// what it answers is read as f32.
+fn picked_case(
+    name: &'static str,
+    [rows, picks]: [u32; 2],
+    by: &[f32],
+    dtypes: &[Dtype],
+    step: impl Fn(&mut Tabled, [ValueId; 3], Dtype) -> (Shape, Op),
+) -> Case {
+    const WIDE: u32 = 7;
+    let mut t = Tabled::new(false);
+    let tables = [t.table(rows, WIDE), t.table(picks, WIDE)];
+    let table = t.table(1, by.len() as u32);
+    let by_shape = Shape::vector(by.len() as u32);
+    let value = t.op(Op::Reshape {
+        value: table,
+        shape: by_shape,
+    });
+    let half = t.op(Op::Const(Literal::F32(50.0)));
+    for &dtype in dtypes {
+        let [x, y] = tables.map(|table| {
+            let signed = !matches!(dtype, Dtype::U32 | Dtype::Bool);
+            let value = if signed {
+                t.op(Op::Sub(table, half))
+            } else {
+                table
+            };
+            t.op(Op::Cast { value, dtype })
+        });
+        let (shape, op) = step(&mut t, [x, y, value], dtype);
+        let value = t.op(op);
+        let read = t.op(Op::Cast {
+            value,
+            dtype: Dtype::F32,
+        });
+        t.puts.push((shape, read));
+    }
+    let mut case = t.case(name, 1);
+    let cells = |rows: u32, by: u32| {
+        let cell = |at: u32| (at * by % 101) as f32;
+        Value::F32((0..rows * WIDE).map(cell).collect())
+    };
+    case.seeds = vec![
+        (0, cells(rows, 37)),
+        (1, cells(picks, 53)),
+        (2, Value::F32(by.to_vec())),
+    ];
+    case
+}
+
+/// Every dtype a step reads a value of.
+const EVERY: [Dtype; 5] = [Dtype::F32, Dtype::Bf16, Dtype::I32, Dtype::U32, Dtype::Bool];
+
+/// The rows a scatter or a gather is asked: past each end, and one twice.
+const ROWS: [f32; 6] = [4.0, -1.0, 0.0, 9.0, 4.0, 2.0];
+
+/// A select and the scatters, in every dtype.
+#[must_use]
+pub fn selects_and_scatters() -> Vec<Case> {
+    let by: Vec<f32> = (0..35).map(|at| (at % 3) as f32).collect();
+    let laid = Shape::matrix(5, 7);
+    let index = |t: &mut Tabled, value| {
+        t.op(Op::Cast {
+            value,
+            dtype: Dtype::I32,
+        })
+    };
+    vec![
+        picked_case("select", [5, 5], &by, &EVERY, |t, [a, b, by], _| {
+            let by = t.op(Op::Reshape {
+                value: by,
+                shape: laid,
+            });
+            let one = t.op(Op::Const(Literal::F32(1.0)));
+            let cond = t.op(Op::Eq(by, one));
+            (laid, Op::Select { cond, a, b })
+        }),
+        picked_case(
+            "scatter set",
+            [5, 6],
+            &ROWS,
+            &EVERY,
+            |t, [base, vals, by], _| {
+                let idx = index(t, by);
+                (laid, Op::ScatterSet { base, idx, vals })
+            },
+        ),
+        picked_case(
+            "scatter add",
+            [5, 6],
+            &ROWS,
+            &EVERY[..4],
+            |t, [base, vals, by], _| {
+                let idx = index(t, by);
+                (laid, Op::ScatterAdd { base, idx, vals })
+            },
+        ),
+    ]
+}
+
+/// The gathers of rows and of a cell a row, in every dtype.
+#[must_use]
+pub fn gathers() -> Vec<Case> {
+    let index = |t: &mut Tabled, value| {
+        t.op(Op::Cast {
+            value,
+            dtype: Dtype::I32,
+        })
+    };
+    let cells = [6.0, -1.0, 0.0, 7.0, 3.0];
+    vec![
+        picked_case("gather", [5, 5], &ROWS, &EVERY, |t, [src, _, by], _| {
+            let idx = index(t, by);
+            (Shape::matrix(6, 7), Op::Gather { src, idx })
+        }),
+        picked_case(
+            "gather a row",
+            [5, 5],
+            &cells,
+            &EVERY,
+            |t, [src, _, by], _| {
+                let idx = index(t, by);
+                (Shape::vector(5), Op::GatherRow { src, idx })
+            },
+        ),
+    ]
+}
+
 /// A table case's ops, each of one result, and its channels: the seeded
 /// ones, then the readers.
 struct Tabled {

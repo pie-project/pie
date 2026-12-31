@@ -15,7 +15,7 @@ use crate::executor::sink::{MemorySink, TensorSink};
 use crate::plan::LoadPlan;
 
 /// Live counters emitted by [`Execution::run`] for M7 orthogonal weight layout
-/// (`TensorRecipe` zero-copy slices + `$PIE_HOME/cache/blobs/<xxh3>` hits/misses).
+/// (`TensorRecipe` zero-copy slices + `<cache_dir>/blobs/<xxh3>` hits/misses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlobStats {
     pub zero_copy_slices: u64,
@@ -78,7 +78,7 @@ impl<'a> Execution<'a> {
         }
     }
 
-    /// Overrides the `$PIE_HOME/cache/blobs` LRU blob cache used for layout
+    /// Overrides the `<cache_dir>/blobs` LRU blob cache used for layout
     /// transforms (defaults to [`BlobStore::default_home`]).
     #[must_use]
     pub fn blob_store(mut self, store: BlobStore) -> Self {

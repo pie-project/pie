@@ -5,37 +5,35 @@
  * and `beta = sigmoid(b)` in F32 into `[tokens, 2 * v_heads]`.
  */
 
-#include "pie_layout.cuh"
 #include "device.cuh"
+#include "window.cuh"
 
-__device__ __forceinline__ float load_val(const void* p, size_t idx, uint32_t is_f32) {
+__device__ __forceinline__ float load_val(const void* p, size_t idx, pie::u32 is_f32) {
     return is_f32
         ? static_cast<const float*>(p)[idx]
         : pie::bf16_to_f32(static_cast<const pie::bf16*>(p)[idx]);
 }
 
-extern "C" __global__ void pie_gdn_gates(
+__device__ __forceinline__ void gdn_gates_rows(
+    pie::Live live,
     const void* __restrict__ ba,
     const void* __restrict__ dt_bias,
     const void* __restrict__ a_log,
     float* __restrict__ gates,
-    const pie::PieWindow* __restrict__ win,
-    uint32_t live_rows_fallback,
-    uint32_t v_heads,
-    uint32_t ba_is_f32,
-    uint32_t dt_is_f32,
-    uint32_t alog_is_f32
+    pie::u32 live_rows_fallback,
+    pie::u32 v_heads,
+    pie::u32 ba_is_f32,
+    pie::u32 dt_is_f32,
+    pie::u32 alog_is_f32
 ) {
-    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
-    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
-    const uint32_t row = blockIdx.x;
-    if (row >= live_rows) return;
+    const pie::u32 row = blockIdx.x;
+    if (row >= live.rows_or(live_rows_fallback)) return;
 
-    const size_t r = static_cast<size_t>(row + row_offset);
+    const size_t r = static_cast<size_t>(row);
     const size_t ba_base = r * (2u * v_heads);
     float* g_out = gates + ba_base;
 
-    for (uint32_t h = threadIdx.x; h < v_heads; h += blockDim.x) {
+    for (pie::u32 h = threadIdx.x; h < v_heads; h += blockDim.x) {
         const float b = load_val(ba, ba_base + h, ba_is_f32);
         const float a = load_val(ba, ba_base + v_heads + h, ba_is_f32);
         const float dt = load_val(dt_bias, h, dt_is_f32);
@@ -45,4 +43,21 @@ extern "C" __global__ void pie_gdn_gates(
         g_out[h] = -(expf(al) * sp);
         g_out[v_heads + h] = 1.0f / (1.0f + expf(-b));
     }
+}
+
+extern "C" __global__ void pie_gdn_gates(
+    const void* __restrict__ ba,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ a_log,
+    float* __restrict__ gates,
+    pie::FireWindow win,
+    pie::u32 live_rows_fallback,
+    pie::u32 v_heads,
+    pie::u32 ba_is_f32,
+    pie::u32 dt_is_f32,
+    pie::u32 alog_is_f32
+) {
+    pie::windowed<&gdn_gates_rows>(win, pie::by_rows(static_cast<const char*>(ba), (ba_is_f32 ? 8ull : 4ull) * v_heads),
+                              dt_bias, a_log, pie::by_rows(gates, 2ull * v_heads), live_rows_fallback, v_heads, ba_is_f32,
+                              dt_is_f32, alog_is_f32);
 }

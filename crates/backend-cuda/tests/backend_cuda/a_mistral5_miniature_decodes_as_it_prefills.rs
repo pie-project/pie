@@ -119,7 +119,7 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
             &[],
             poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
         );
-        let (mut whole_keys, _scratch) = miniature::load(&dense, "mistral5-dense", 2);
+        let (mut whole_keys, _scratch) = miniature::load(&dense, "mistral5-dense", 4);
         whole_keys.open(0).expect("the slot opens");
         miniature::fire(&mut whole_keys, &dense, &[(0, &a[..21])]);
         let chunked = miniature::fire(&mut whole_keys, &dense, &[(0, &a[21..])]);
@@ -131,6 +131,9 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
             d <= TOLERANCE,
             "a prompt in two fires answers {d} away from one"
         );
+        // Its branches step a few rows at a time against whole prefills, so
+        // they keep every key too.
+        miniature::forks(&mut whole_keys, &dense, TOLERANCE);
     }
 
     // A prefix of two pages written by slot 0; slot 1 resumes it from a
@@ -183,5 +186,4 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
     }
 
     miniature::speculates(&mut shell, &trace, TOLERANCE);
-    miniature::forks(&mut shell, &trace, TOLERANCE);
 }

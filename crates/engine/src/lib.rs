@@ -33,14 +33,17 @@ pub mod ports;
 pub mod pressure;
 pub mod program;
 pub mod rates;
+pub mod reclaim;
 pub mod roofline;
 pub mod rs;
 pub mod runahead;
 pub mod shapes;
+pub mod silence;
 pub mod transfer;
 pub mod wire;
+pub mod writes;
 
-pub use adapter::{AdapterPlane, AdapterRegistration};
+pub use adapter::{AdapterPlane, AdapterRegistration, Adapters};
 pub use caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOp, HostOps, LibraryForms, MixedLanes,
     MixedRung, PoolFacts, stated_frames,
@@ -54,11 +57,12 @@ pub use chunk::{
 pub use driver::{DeviceDriver, DriverLoaded};
 pub use engine::{
     BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
-    CompletionSink, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites, Landing,
-    LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs, SettledTokens,
-    StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
+    CompletionSink, DeviceAnswer, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites,
+    Landing, LandingSink, LaneFault, LostBy, Peers, Pool, Prepared, ProgramCompile, Programs,
+    SettledTokens, StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
+    device_ended, note_device_ended,
 };
-pub use error::{Error, REQUEST_REFUSED, Result};
+pub use error::{DEVICE_LOST, Error, REQUEST_REFUSED, Result, UNSERVED, device_lost};
 pub use fire::{
     Attachment, FireId, FireTicket, FoldLen, FrameId, FrameSubmission, FrameTicket, KvDelta, Lane,
     LaneReadout, LaneRecord, LaneReplay, ListKind, Mask, Masking, Readout, ReplayBound, ReplayPast,

@@ -1,25 +1,43 @@
 # HunyuanImage 3 as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=80b_a13b`), `hunyuan3_image(c)` the model of
-# dimensions `c`. An autoregressive mixture of experts that also denoises an
-# image canvas through the same trunk, a small U-Net at each end of it. The
-# canvas rides the language model's KV lane, so the guest states its rows and
-# every row's `positions` itself. Its readings: `text`, `denoise`, `image.in`,
-# `image.out` and `schedule`, the flow schedule it samples under (a static
-# shift of `c.flow_shift`). Groups: `proj` (every dense projection, the table
-# and the head), `experts` (the routed banks) and `router`. The router
-# computes; `proj` stays at bf16 and only the experts import to the target.
+# dimensions `c`. An autoregressive mixture of experts that also denoises a
+# picture through the same trunk, a small U-Net at each end of it. A picture
+# is a sequence: its prompt's words (`text`, read once), a row of the timestep
+# and the picture's latents (`denoise`, its streams `timestep` and `latents`,
+# each step's written over the last's). Its other readings: `schedule`, the
+# flow schedule it samples under (a static shift of `c.flow_shift`), and
+# `vae.decode`. The router computes; `proj` stays at bf16 and only the experts
+# import to the target.
+#
+# The Instruct release edits too (`c.edit`): a picture's latents
+# (`vae.encode`) and its patches (`look`) are made rows of the trunk's, the
+# latents by the drawing's own U-Net at time zero (`cells`), and the two read
+# together where they stand in the prompt (`picture`).
 
-load("./lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./siglip2.poem", "siglip_layer")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_tokenizers.poem", "HUNYUAN_IMAGE_3_TOKENIZER")
-load("./lib/vae.poem", "group_norm")
+load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 
 # The U-Nets' GroupNorm: its groups and epsilon.
 NORM_GROUPS = 32
 NORM_EPS = 1e-5
+
+# A latent is a row of the trunk's.
+CELL = [1, 1, 1]
+
+def pair_step(theta, head_dim):
+    """What a rotary pair's frequency falls by from the one before it,
+    `theta ** (-2 / head_dim)`, of a head a power of two wide."""
+    step, pairs = 1.0 / theta, head_dim // 2
+    for _ in range(32):
+        if pairs > 1:
+            step, pairs = sqrt(step), pairs // 2
+    return step
 
 def resblock(c_in, c_out, emb):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
@@ -27,18 +45,19 @@ def resblock(c_in, c_out, emb):
     s = struct(
         norm_in = group_norm(c_in, NORM_GROUPS, NORM_EPS),
         conv_in = conv3d(c_in, c_out, 9, bias = dtype.f32),
-        emb = linear(emb, 2 * c_out, group = "proj", bias = True),
+        emb = linear(emb, 2 * c_out, bias = True),
         norm_out = group_norm(c_out, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c_out, c_out, 9, bias = dtype.f32),
         skip = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
 
-    def forward(s, x, g, temb):
+    # `spread` lays a lane's one row at each of its latents.
+    def forward(s, x, g, temb, spread):
         h = s.norm_in(x, g, True)
         h, g1 = s.conv_in(h, g, conv3)
-        mod = s.emb(ops.elemwise.silu(temb))
+        mod = spread(s.emb(ops.elemwise.silu(temb)))
         h = s.norm_out(h, g1, False)
-        h = modulate(h, mod, None, "scale_shift")
+        h = modulate(h, mod, "scale_shift")
         h = ops.elemwise.silu(h)
         h, _ = s.conv_out(h, g1, conv3)
         skip = s.skip(x, g, conv1)[0] if s.skip != None else x
@@ -46,23 +65,24 @@ def resblock(c_in, c_out, emb):
 
     return module(s, forward)
 
-def embedder(freq_dim, hidden, out):
+def embedder(freq_dim, hidden):
     s = struct(
-        mlp_in = linear(freq_dim, hidden, group = "proj", bias = True),
-        mlp_out = linear(hidden, out, group = "proj", bias = True),
+        mlp_in = linear(freq_dim, hidden, bias = True),
+        mlp_out = linear(hidden, hidden, bias = True),
     )
 
-    def forward(s, t_freq):
-        return s.mlp_out(ops.elemwise.gelu(s.mlp_in(t_freq), True))
+    def forward(s, t):
+        freqs = sinusoid(t, freq_dim, 10000.0, True, 1.0).cast()
+        return s.mlp_out(ops.elemwise.gelu(s.mlp_in(freqs), True))
 
     return module(s, forward)
 
 def moe(c):
     s = struct(
-        router = linear(c.hidden, c.experts, group = "router"),
-        experts_gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.hidden, group = "experts"),
-        experts_down = expert_bank(c.experts, c.hidden, c.moe_inter, group = "experts"),
-        shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+        router = linear(c.hidden, c.experts),
+        experts_gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.hidden),
+        experts_down = expert_bank(c.experts, c.hidden, c.moe_inter),
+        shared = swiglu(c.hidden, c.shared_inter),
     )
 
     def forward(s, x):
@@ -85,153 +105,344 @@ def trunk_layer(c, kv_dtype):
     rope_dims = [hd // 2, hd // 2, 0, 0]
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.eps),
-        qkv = linear(hidden, q_w + 2 * kv_w, group = "proj"),
+        qkv = linear(hidden, q_w + 2 * kv_w),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        o_proj = linear(q_w, hidden, group = "proj"),
+        o_proj = linear(q_w, hidden),
         kv = state([tokens, 2, c.kv_heads, hd], kv_dtype),
         mlp_norm = rmsnorm(hidden, eps = c.eps),
         mlp = moe(c),
     )
 
-    def forward(s, y, first, all, positions, classes, plan_den, plan_ar, mask):
+    # Every row of `y` is stored; those of `rows`, all where it is none, go on,
+    # each by the attention its kind of `kinds` states (causal or not).
+    def forward(s, y, positions, kinds, rows = None):
         n = s.attn_norm(y)
         q, k, v = ops.gather.split_qkv(s.qkv(n), q_w, kv_w)
         turn = lambda x: ops.elemwise.rope_axes(x, positions, rope_dims, [c.rope_theta] * 4, "split", hd, hd)
         q = s.q_norm(turn(q))
         k = s.k_norm(turn(k))
 
-        pages = all.kv(s.kv)
-        ops.attn.kv_append(k, v, pages, all.write_page(s.kv), all.write_offset(s.kv))
+        k, v = s.kv.append(k, v)
 
-        ([dq], aq) = q.partition(classes)
-        a = merge([
-            ops.attn.paged(dq, plan_den, pages, None, hd, c.kv_heads, sm_scale, mask = mask, causal = False),
-            ops.attn.paged(aq, plan_ar, pages, None, hd, c.kv_heads, sm_scale),
-        ])
-        o = s.o_proj(a)
-        y = ops.elemwise.add(o, y) if first else residual_add(o, y)
+        a = merge([ops.attention(q.on(of), k, v, hd, sm_scale, causal = causal) for of, causal in kinds])
+        y = y if rows == None else y.on(rows)
+        y = residual_add(s.o_proj(a), y)
 
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
-def canvas_embed(c):
-    s = struct(
-        timestep_emb = embedder(c.t_freq_dim, c.hidden, 2 * c.hidden),
-        # A column of ones over one of minus ones, spreading a special token's flag into its two halves.
-        ones = linear(1, 2 * c.hidden, group = "proj", values = [1.0] * c.hidden + [-1.0] * c.hidden),
-    )
-
-    def forward(s, arm):
-        u = arm.input("latents", dtype.bf16, "row", c.hidden)
-        flag = arm.input("special", dtype.bf16, "row", 1)
-        lanes = arm.request_of_token()
-
-        t = arm.input("timestep", dtype.f32, "lane", 1)
-        freqs = sinusoid(t, c.t_freq_dim, 10000.0, True, 1.0)
-        doubled = s.timestep_emb(freqs)
-
-        spread = s.ones(flag)
-        pos, neg = ops.gather.split_cols(spread, c.hidden)
-        zero = ops.elemwise.add(pos, neg)
-        special = modulate(zero, doubled, lanes, "scale_shift")
-
-        kept = modulate(u, neg, None, "scale")
-        return ops.elemwise.add(kept, ops.elemwise.mul(special, pos))
-
-    return module(s, forward)
-
-def trunk(c, kv_dtype):
-    s = struct(
-        embed = embed(c.vocab, c.hidden, group = "proj"),
-        canvas = canvas_embed(c),
-        layers = [trunk_layer(c, kv_dtype) for _ in range(c.layers)],
-        final_norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = "proj"),
-    )
-
-    def forward(s, all):
-        # The canvas rows: the denoise reading's, with the mask the canvas attends
-        # through. A denoise lane sent without one reads as text.
-        on_canvas = fact.switch("reading", "denoise") & fact.mask
-        den = all.on(on_canvas)
-        classes = [on_canvas]
-        ([canvas_in], ar_in) = all.partition(classes)
-
-        plan_den = ops.attn.plan(canvas_in, c.q_heads, c.kv_heads, c.head_dim, None)
-        plan_ar = ops.attn.plan(ar_in, c.q_heads, c.kv_heads, c.head_dim, None)
-        mask = canvas_in.mask()
-
-        positions = all.input("positions", dtype.f32, "row", c.rope_axes)
-        y = s.embed(all.tokens())
-        encoded = y.on(~on_canvas)
-        y = merge([s.canvas(den), encoded])
-
-        for l, layer in enumerate(s.layers):
-            y = layer(y, l == 0, all, positions, classes, plan_den, plan_ar, mask)
-
-        canvas, text = y.on(on_canvas), y.on(~on_canvas)
-        output("hidden", canvas)
-        text_in = all.on(~on_canvas)
-        x = s.final_norm(text)
-        x = ops.gather.rows(x, text_in.readout_rows())
-        logits = ops.linear.lm_head(x, s.head)
-        output("logits", logits)
-        return canvas
-
-    return module(s, forward)
-
-def latents_read(c):
-    """The most latents a lane reads: one picture's, of at most the
-    release's base size square, `spatial_compression` pixels to a latent."""
-    side = c.image_base_size // c.spatial_compression
-    return side * side
-
-def image_in(c):
+def latents_in(c):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     s = struct(
-        time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden),
+        time_embed = embedder(c.t_freq_dim, c.hidden),
         conv_in = conv3d(c.latent_channels, c.head_hidden, 9, bias = dtype.f32),
         res = resblock(c.head_hidden, c.hidden, c.hidden),
     )
 
-    def forward(s, arm):
-        g = arm.grid()
-        clip = arm.input("latents", dtype.bf16, "voxel", c.latent_channels + c.t_freq_dim, rows = most(latents_read(c)))
-        z, freqs = ops.gather.split_cols(clip, c.latent_channels)
-        temb = s.time_embed(freqs)
+    def forward(s, z, g, t, spread):
         h, g1 = s.conv_in(z, g, conv3)
-        x = s.res(h, g1, temb)
-        output("pixels", x, grid = g1)
-        return x
+        return s.res(h, g1, s.time_embed(t), spread)
 
     return module(s, forward)
 
-def image_out(c):
+def largest_rows(c):
+    """The latents of the largest picture the release draws or reads."""
+    side = c.image_base_size // c.spatial_compression
+    return side * side
+
+def latent_rows(c, arm, latents_in):
+    """A picture read's latents as rows of the trunk's, at time zero."""
+    grid, cells = arm.grid(), arm.token_grid(CELL)
+    t = arm.input("timestep", "lane", 1, dtype.f32)
+    spread = lambda row: ops.conv.unpatchify(row.expand_as(arm).cast(), cells, CELL, grid)
+    z = latents_in(arm.input("latents", "voxel", c.latent_channels, rows = most(largest_rows(c))), grid, t, spread)
+    output("cells", ops.conv.patchify(z, grid, CELL, cells).cast())
+
+def velocity_out(c):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     s = struct(
-        time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden),
+        time_embed = embedder(c.t_freq_dim, c.hidden),
         res = resblock(c.hidden, c.head_hidden, c.hidden),
         norm_out = group_norm(c.head_hidden, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c.head_hidden, c.latent_channels, 9, bias = dtype.f32),
     )
 
+    def forward(s, rows, g, t, spread):
+        x = s.res(rows, g, s.time_embed(t), spread)
+        return s.conv_out(s.norm_out(x, g, True), g, conv3)[0]
+
+    return module(s, forward)
+
+def trunk(c, kv_dtype):
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        timestep = embedder(c.t_freq_dim, c.hidden),
+        layers = [trunk_layer(c, kv_dtype) for _ in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab),
+    )
+
+    def forward(s, all, latents_in, velocity_out):
+        words = fact.switch("reading", "text")
+        # A picture read, its rows made already.
+        given = fact.switch("reading", "picture") if c.edit else None
+        denoise = ~words & ~given if c.edit else ~words
+        step = denoise & fact.switch("stream", "timestep")
+        drawn = denoise & ~fact.switch("stream", "timestep")
+        whole = ~(~drawn & ~given) if c.edit else drawn
+        text, clock, picture = all.on(words), all.on(step), all.on(drawn)
+
+        t = all.on(denoise).input("timestep", "lane", 1, dtype.f32)
+        grid, cells = picture.grid(), picture.token_grid(CELL)
+        spread = lambda row: ops.conv.unpatchify(row.expand_as(picture).cast(), cells, CELL, grid)
+        z = picture.input("latents", "voxel", c.latent_channels, default = default_size(c, c.spatial_compression))
+        z = latents_in(z, grid, t.on(drawn), spread)
+        rows = [
+            s.embed(text.tokens()),
+            s.timestep(t.on(step)).expand_as(clock).cast(),
+            ops.conv.patchify(z, grid, CELL, cells).cast(),
+        ]
+
+        # A word and the timestep sit at `(p, p)`, their place in the sequence;
+        # a picture's grid about the middle of the places its rows take from
+        # `p` on, `p + (h * w - h) // 2` its first row, `p + (h * w - w) // 2`
+        # its first column.
+        place = lambda sub: ops.gather.reshape(sub.positions().cast(dtype.f32) + 0.0, [1])
+        _, row, column, _, h, w = ops.gather.split_cols(ops.conv.cells(cells, picture.positions(), 0), [1] * 6)
+        p = place(picture) - (row * w + column)
+        first = lambda side: p + ops.elemwise.floor((h * w - side) * 0.5)
+        at = place(all.on(~whole))
+        downs, acrosses = [at, first(h) + row], [at, first(w) + column]
+        if c.edit:
+            seen, look = picture_rows(c, all.on(given), s.embed)
+            rows.append(seen)
+            down, across = ops.gather.split_cols(look, 1)
+            downs.append(down)
+            acrosses.append(across)
+        y, down, across = merge(rows), merge(downs), merge(acrosses)
+        # A head's frequencies fall evenly from pair to pair, the pairs dealt to
+        # the row axis and the column axis by turns: the column's are the
+        # row's one step on, which its positions carry.
+        positions = ops.gather.concat_cols([down, across * f32(pair_step(c.rope_theta, c.head_dim))])
+
+        # A row reads what stands before it and itself; a picture's, drawn or
+        # read, the picture's others too. The last layer stores the timestep
+        # and a picture read and makes nothing more of them, which nothing
+        # would read.
+        for layer in s.layers[:-1]:
+            y = layer(y, positions, [(~whole, True), (whole, False)])
+        y = s.layers[-1](y, positions, [(words, True), (drawn, False)], ~(~words & ~drawn) if c.edit else ~step)
+
+        # (the release norms the words it reads out alone)
+        x = s.final_norm(y.on(words)).read()
+        output("logits", ops.linear.lm_head(x, s.head))
+        h = ops.conv.unpatchify(y.on(drawn), cells, CELL, grid)
+        velocity = velocity_out(h, grid, t.on(drawn), spread)
+        output("velocity", velocity, grid = grid)
+        return velocity
+
+    return module(s, forward)
+
+def picture_rows(c, arm, embedded):
+    """The rows of a picture read, and each one's place, `(row, column)`: its
+    latents', a separator's own word, then its patches' and the blanks that
+    pad them. `given` marks those made already (`rows`); the rest are words."""
+    hidden, most_rows = c.hidden, largest_rows(c) + 1 + c.vision.patches
+    given = arm.input("given", "row", 1, dtype.f32, rows = most(most_rows))
+    made = arm.input("rows", "row", hidden, rows = most(most_rows))
+    look = arm.input("place", "row", 2, dtype.f32, rows = most(most_rows))
+    return ops.elemwise.select(given, made, embedded(arm.tokens())), look
+
+def picture_tower(v, out):
+    """The Instruct release's picture tower: SigLIP 2 of any shape of at most
+    `v.patches` patches, its position table stretched over them, then the
+    aligner to the trunk's width. A picture of fewer is padded by blanks, all
+    alike: each reads the patches, no patch reads one."""
+    patch = [1, v.patch, v.patch]
+    s = struct(
+        patch_embed = linear(3 * v.patch * v.patch, v.hidden, bias = True),
+        pos_embed = weight([v.grid_side * v.grid_side, v.hidden]),
+        layers = [siglip_layer(v.hidden, v.inter, v.hidden // v.heads, v.eps) for _ in range(v.layers)],
+        post_ln = layernorm(v.hidden, eps = v.eps),
+        align_in = linear(v.hidden, out, bias = True),
+        align_out = linear(out, out, bias = True),
+    )
+
     def forward(s, arm):
-        g = arm.grid()
-        # A guided picture's velocity is read beside its unconditional's in
-        # one pass, never cut: two lanes of its rows (the release's
-        # `hunyuan_image_3_pipeline.py:828`, `pred = self.cfg_operator(pred_cond,
-        # pred_uncond, self.guidance_scale, step=i)`). Nothing serves its image
-        # readings yet; this states the release's pair.
-        clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim, rows = most(latents_read(c)), lanes = 2)
-        rows, freqs = ops.gather.split_cols(clip, c.hidden)
-        temb = s.time_embed(freqs)
-        x = s.res(rows, g, temb)
-        h = s.norm_out(x, g, True)
-        v, gv = s.conv_out(h, g, conv3)
-        output("pixels", v, grid = gv)
-        return v
+        grid, cells = arm.grid(), arm.token_grid(patch)
+        pixels = arm.input("pixels", "voxel", 3, rows = most(v.patches * v.patch * v.patch))
+        y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, cells))
+        _, row, column, _, h, w = ops.gather.split_cols(ops.conv.cells(cells, arm.positions(), 0), [1] * 6)
+        ids, weights = stretched(row, h, column, w, v.grid_side)
+        table = v.grid_side * v.grid_side
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, table), y)
+        # A blank's pixels are zeros and its place the first patch's.
+        corner = fill_like(row, 0.0)
+        ids, weights = stretched(corner, h, corner, w, v.grid_side)
+        blank = add_bias(s.patch_embed.bias, ops.gather.embed_weighted(ids, weights, s.pos_embed, table))
+        for layer in s.layers:
+            y, blank = layer(y, blank)
+        aligned = lambda x: s.align_out(ops.elemwise.gelu(s.align_in(s.post_ln(x)), False))
+        output("patches", aligned(y))
+        output("blank", aligned(blank).read())
+
+    return module(s, forward)
+
+def stretched(row, h, column, w, side):
+    """The entries of a `side x side` table, and what each weighs, in the cell
+    at (`row`, `column`) of the `h x w` it is stretched bilinearly over: an
+    axis of fewer cells than the table's reads all it passes over."""
+    ids = iota_like(row, side * side)
+
+    def axis(at, n, entry):
+        pace = fill_like(n, float(side)) / n
+        off = entry.cast(dtype.f32) + 0.5 - (at + 0.5) * pace
+        return (off.abs() / pace.max(1.0) * -1.0 + 1.0).max(0.0)
+
+    weights = axis(row, h, ids // side) * axis(column, w, ids % side)
+    return ids.cast(dtype.i32), weights / weights.sum_row()
+
+def vae_encoder(c):
+    """The encoder beside `vae_decoder`: a still is a clip of four frames
+    alike, which the last two stages that halve it halve in time too. Each
+    halves by a convolution whose blocks of pixels are folded into channels,
+    over its input's own channels averaged and folded alike. Its latent is
+    the distribution's mean."""
+    blocks, eps, groups = list(reversed(c.vae_blocks)), 1e-6, NORM_GROUPS
+    shape3 = conv([3, 3, 3], [1, 1, 1], [1, 1, 1])
+    halvings = len(blocks) - 1
+    stages = []
+    cur = blocks[0]
+    for i, ch in enumerate(blocks):
+        resnets = [vae_resnet(cur if j == 0 else ch, ch, eps, groups, causal = False) for j in range(c.vae_encoder_resnets)]
+        down, cur = None, ch
+        if i < halvings:
+            box = [2 if i >= halvings - c.vae_doublings else 1, 2, 2]
+            cells, cur = box[0] * 4, blocks[i + 1]
+            down = struct(conv = conv3d(ch, cur // cells, 27, bias = dtype.f32), box = box, cells = cells, out = cur, group = cells * ch // cur)
+        stages.append(struct(resnets = resnets, down = down))
+    s = struct(
+        conv_in = conv3d(3, blocks[0], 27, bias = dtype.f32),
+        stages = stages,
+        mid = vae_mid(blocks[-1], eps, groups, causal = False),
+        norm_out = group_norm(blocks[-1], groups, eps),
+        conv_out = conv3d(blocks[-1], 2 * c.latent_channels, 27, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        still = arm.input("pixels", "voxel", 3, rows = most(c.image_base_size * c.image_base_size))
+        x, grid = ops.conv.upsample_nearest(still, arm.grid(), [1 << c.vae_doublings, 1, 1], False)
+        h = s.conv_in(x, grid, shape3)[0]
+        for stage in s.stages:
+            for resnet in stage.resnets:
+                h = resnet(h, grid)
+            down = stage.down
+            if down != None:
+                # (a channel here is its pixels' run, the release's a pixel's
+                # channels)
+                ways = down.out // down.cells
+                folded = lambda x: widened(x, down.out, lambda at: (at % ways) * down.cells + at // ways)
+                made, halved = ops.conv.pixel_unshuffle(down.conv(h, grid, shape3)[0], grid, down.box)
+                kept, _ = ops.conv.pixel_unshuffle(ops.conv.avg_down(h, grid, [1, 1, 1], down.group)[0], grid, down.box)
+                h, grid = ops.elemwise.add(folded(made), folded(kept)), halved
+        h = s.mid(h, grid)
+        kept, _ = ops.conv.avg_down(h, grid, [1, 1, 1], blocks[-1] // (2 * c.latent_channels))
+        h = ops.elemwise.add(s.conv_out(s.norm_out(h, grid, True), grid, shape3)[0], kept)
+        mean, _ = ops.gather.split_cols(h, c.latent_channels)
+        output("pixels", (mean.cast(dtype.f32) * c.vae_scale).cast(), grid = grid)
+
+    return module(s, forward)
+
+def drawn_sizes(c):
+    """The sizes the release draws, `[width, height]`: from its base picture's
+    square a sixteenth of its side added to one side and taken from the
+    other, to twice and half of it, from the widest to the tallest."""
+    base = c.image_base_size
+    held = lambda side: max(base // 2, min(2 * base, side))
+    return [[held(base - k * (base // 16)), held(base + k * (base // 16))] for k in range(-16, 17)]
+
+def written(c):
+    """The sequence a picture is drawn at the end of (`sequence` in meta)."""
+    canvas = "<boi><img_size_{}><img_ratio_".format(c.image_base_size) + "{size}>"
+    if not c.edit:
+        return {"written": ["<|startoftext|>", "{}", canvas], "unconditional": "<cfg>", "sizes": drawn_sizes(c)}
+    # tencent/HunyuanImage-3.0-Instruct@2ec2c78b: `generate_image` as its
+    # `generation_config.json` has it (`en_unified`, `think_recaption`): what
+    # it reads before every request goes by a name.
+    return {
+        "written": ["<|startoftext|>", "{hunyuan_image3_instruct}", "\n\nUser: ", "{pictures}", "{}", "\n\nAssistant: ", "{writes}", "<answer>" + canvas],
+        "unconditional": "<cfg>",
+        "sizes": drawn_sizes(c) + [[768, 1024], [720, 1280], [1024, 768], [1280, 720]],
+        # Each picture's latents, of the size nearest its own, `between`, then
+        # its patches, `patches` of `patch` pixels a side at most.
+        "pictures": {"open": canvas, "between": "<joint_img_sep>", "close": "<eoi>", "patch": c.vision.patch, "patches": c.vision.patches, "most": 3},
+        # It thinks, then rewrites the prompt; asked no size, it names one.
+        "writes": {
+            "open": "<think>",
+            "turns": [["</think>", "<recaption>"]],
+            "close": "</recaption>",
+            "max_tokens": 2048,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 1024,
+        },
+    }
+
+def widened(x, columns, source):
+    """`x`'s channels at `columns` places, `source(place)` the one each is."""
+    return x.gather_cols(source(iota_like(x, columns)))
+
+def vae_decoder(c):
+    """The decoder of the release's VAE (`AutoencoderKLConv3D`, `decode`): a
+    picture is a clip of one latent frame, which the first two stages double
+    in time; of the four frames made, the last is the picture. Each stage
+    widens by a convolution into `2x2x2` or `1x2x2` blocks of pixels, over
+    its input's own channels repeated into them."""
+    blocks, eps, groups = c.vae_blocks, 1e-6, NORM_GROUPS
+    shape3 = conv([3, 3, 3], [1, 1, 1], [1, 1, 1])
+    stages = []
+    cur = blocks[0]
+    for i, ch in enumerate(blocks):
+        resnets = [vae_resnet(cur if j == 0 else ch, ch, eps, groups, causal = False) for j in range(c.vae_resnets)]
+        up, cur = None, ch
+        if i + 1 < len(blocks):
+            box = [2 if i < c.vae_doublings else 1, 2, 2]
+            cells = box[0] * 4
+            up = struct(conv = conv3d(ch, blocks[i + 1] * cells, 27, bias = dtype.f32), box = box, out = blocks[i + 1], repeats = cells * blocks[i + 1] // ch)
+            cur = blocks[i + 1]
+        stages.append(struct(resnets = resnets, up = up))
+    s = struct(
+        conv_in = conv3d(c.latent_channels, blocks[0], 27, bias = dtype.f32),
+        mid = vae_mid(blocks[0], eps, groups, causal = False),
+        stages = stages,
+        norm_out = group_norm(blocks[-1], groups, eps),
+        # The last frame of four alone: its kernel's four frames are the clip's,
+        # its taps on the last two, the next frame past the end.
+        conv_out = conv3d(blocks[-1], 3, 36, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        z = arm.input("latents", "voxel", c.latent_channels, default = default_size(c, c.spatial_compression))
+        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast()
+        repeats = blocks[0] // c.latent_channels
+        h = ops.elemwise.add(s.conv_in(z, grid, shape3)[0], widened(z, blocks[0], lambda at: at // repeats))
+        h = s.mid(h, grid)
+        for stage in s.stages:
+            for resnet in stage.resnets:
+                h = resnet(h, grid)
+            up = stage.up
+            if up != None:
+                cells = up.box[0] * 4
+                # (a pixel of a block is its channel's `block`th place here, the
+                # release's `channel`th of the block)
+                kept = widened(h, up.out * cells, lambda at: ((at % cells) * up.out + at // cells) // up.repeats)
+                h = ops.elemwise.add(up.conv(h, grid, shape3)[0], kept)
+                h, grid = ops.conv.pixel_shuffle(h, grid, up.box)
+        h, grid = s.conv_out(s.norm_out(h, grid, True), grid, conv([4, 3, 3], [4, 1, 1], [0, 1, 1]))
+        output("pixels", h, grid = grid)
 
     return module(s, forward)
 
@@ -242,36 +453,46 @@ def hunyuan3_image(c, kv = None):
     s = struct(
         tokenizer = HUNYUAN_IMAGE_3_TOKENIZER,
         trunk = trunk(c, kv),
-        image_in = image_in(c),
-        image_out = image_out(c),
+        latents_in = latents_in(c),
+        velocity_out = velocity_out(c),
+        vae = vae_decoder(c),
+        encoder = vae_encoder(c) if c.edit else None,
+        tower = picture_tower(c.vision, c.hidden) if c.edit else None,
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "image.in", "image.out", "schedule"])
+        switch("reading", ["text", "denoise", "schedule", "vae.decode"] + (["vae.encode", "look", "cells", "picture"] if c.edit else []))
+        switch("stream", ["latents", "timestep"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.image_in(reading("image.in"))
-        s.image_out(reading("image.out"))
-        # Between the image towers and the trunk: stated first, its row lane
-        # and the trunk's token unit would be split by the towers' units.
         shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.flow_shift, c.train_steps)
-        trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out") & ~fact.switch("reading", "schedule"))
-        s.trunk(trunk_rows)
-
-    def precisions(target):
-        # The router computes. The release keeps every dense projection at
-        # bf16; only its routed experts import to the target.
-        return {"router": compute(target), "proj": dtype.bf16}
+        trunk = ~fact.switch("reading", "schedule") & ~fact.switch("reading", "vae.decode")
+        if c.edit:
+            trunk = trunk & ~fact.switch("reading", "vae.encode") & ~fact.switch("reading", "look") & ~fact.switch("reading", "cells")
+            s.encoder(reading("vae.encode"))
+            s.tower(reading("look"))
+            latent_rows(c, reading("cells"), s.latents_in)
+        s.trunk(inputs.on(trunk), s.latents_in, s.velocity_out)
+        s.vae(reading("vae.decode"))
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = {
+        meta = published(c, {
+            # The release's code draws within its base picture's area.
+            "largest": {"pixels": c.image_base_size * c.image_base_size, "source": "tencent/HunyuanImage-3.0@36f21fe7 tokenizer_wrapper.py:68-148 (ResolutionGroup)", "enforced": True},
             # Its release writes the prompt into its chat unpadded and uncut
             # (HunyuanImage-3.0@6e9113a6, hunyuan_image_3/
             # tokenization_hunyuan_image_3.py:1441-1446, `encode_general(...,
             # add_pad=False)`).
-            "text": {"max_tokens": "none", "pad": "none"},
+            "text": {"reading": "text", "max_tokens": "none", "pad": "none"},
+            # Its denoiser reads the prompt's own words, no encoder's rows:
+            # written so, each part encoded alone, `{}` the prompt and `{size}`
+            # its place among `sizes` (the size asked is drawn at the one
+            # nearest it in height over width), the timestep's row after them;
+            # its negative, `unconditional` at each of the prompt's
+            # (tokenizer_wrapper.py:416-520, :139-148;
+            # hunyuan_image_3_pipeline.py).
+            "sequence": written(c),
             "latent": {
                 "channels": c.latent_channels,
                 "spatial_compression": c.spatial_compression,
@@ -286,7 +507,7 @@ def hunyuan3_image(c, kv = None):
                 # `generation_config.json`'s `"diff_guidance_scale": 5.0`.
                 "guidance": "cfg",
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -318,17 +539,39 @@ SIZES = {
         # side each way, the area never past it).
         image_base_size = 1024,
         flow_shift = 3.0,
+        # Its `generation_config.json`: `diff_infer_steps` and
+        # `diff_guidance_scale`; its base picture's size.
+        sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}},
+        # Its VAE's decoder (its config's `vae`): the stages' widths, the
+        # ResNets of each, how many double the clip in time (4 in all), and its
+        # `scaling_factor`.
+        vae_blocks = [1024, 1024, 512, 256, 128],
+        vae_resnets = 3,
+        vae_doublings = 2,
+        vae_scale = 0.562679178327931,
         train_steps = 1000,
+        edit = False,
     ),
 }
 
+# HunyuanImage 3 Instruct: the same trunk, trained on to write before it draws
+# and to edit; its tower and its VAE's encoder read the pictures (its config's
+# `vit`, `vit_aligner` and `vae`; its `generation_config.json`).
+SIZES["80b_a13b_instruct"] = struct(**dict(
+    {name: getattr(SIZES["80b_a13b"], name) for name in dir(SIZES["80b_a13b"])},
+    edit = True,
+    sampling = {"steps": 50, "guidance": 2.5, "size": {"width": 1024, "height": 1024}},
+    vae_encoder_resnets = 2,
+    vision = struct(layers = 27, hidden = 1152, inter = 4304, heads = 16, eps = 1e-6, patch = 16, grid_side = 16, patches = 1024),
+))
+
 def config(size = "80b_a13b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("HunyuanImage 3", SIZES, size, overrides = overrides)
+    return sized("HunyuanImage 3", SIZES, size, overrides = overrides, format = "plain", context = 22800)
 
 def model(size = "80b_a13b", kv_dtype = None, **overrides):
-    """HunyuanImage 3 of the size `size` names (`SIZES`), its text encoders' kv rows
-    at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
+    """HunyuanImage 3 of the size `size` names (`SIZES`), its kv rows at the
+    dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
     return hunyuan3_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

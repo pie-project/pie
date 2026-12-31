@@ -273,7 +273,7 @@ impl Encode for Sink<'_> {
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
-        Ok(ArgValue::Buffer(NIL))
+        Ok(ArgValue::Buffer(NIL, None))
     }
 
     fn target(&self) -> Target {
@@ -339,6 +339,7 @@ impl Sink<'_> {
             .pipelines
             .get(self.device, fire.file, key)
             .map_err(|fault| Sink::refuse(fire, fault))?;
+        backend_gpu::kernels_slang::reads(fire, pipeline.elements, args)?;
 
         let dummy = &self.device.dummy;
         let mut scratch = self.scratch.borrow_mut();
@@ -368,8 +369,8 @@ impl Sink<'_> {
         let mut windows: Vec<(usize, u64)> = Vec::new();
         for arg in args {
             match *arg {
-                ArgValue::Buffer(handle) | ArgValue::BufferMut(handle) => {
-                    let mutable = matches!(arg, ArgValue::BufferMut(_));
+                ArgValue::Buffer(handle, _) | ArgValue::BufferMut(handle, _) => {
+                    let mutable = matches!(arg, ArgValue::BufferMut(..));
                     if handle != NIL {
                         // (a handle no row answers lies nowhere a family
                         // was recorded: it picks none)
@@ -409,17 +410,8 @@ impl Sink<'_> {
                         rooms.push(None);
                         continue;
                     }
-                    let binding = self.handles.get(handle).ok_or_else(|| {
-                        Sink::refuse(
-                            fire,
-                            Fault::Unbound {
-                                what: format!(
-                                    "handle {handle} at argument {}, which no row answers",
-                                    infos.len()
-                                ),
-                            },
-                        )
-                    })?;
+                    let binding =
+                        (self.handles.bound(handle)).map_err(|fault| Sink::refuse(fire, fault))?;
                     let remaining = binding.remaining();
                     if remaining == 0 {
                         return Err(Sink::backend(
@@ -427,23 +419,17 @@ impl Sink<'_> {
                             format!("argument {} binds an empty view", infos.len()),
                         ));
                     }
-                    // A window that starts inside an element of the kernel's
-                    // array (a bf16 row of odd width at an odd row, in a
-                    // kernel of words) binds the element, and the kernel
-                    // would write its other half: refused.
                     let slot = infos.len();
-                    let step = u64::from(pipeline.stride.get(slot).copied().unwrap_or(0)).min(4);
-                    if step != 0 && !binding.offset().is_multiple_of(step) {
-                        return Err(Sink::backend(
-                            fire,
-                            format!(
-                                "argument {slot} (handle {handle}) is a window at byte {}: not a \
-                                 whole number of the kernel's {step}-byte elements",
-                                binding.offset()
-                            ),
-                        ));
-                    }
-                    let range = u64::from(self.device.core.limits.max_storage_buffer_range);
+                    let limits = &self.device.core.limits;
+                    let element = pipeline.stride.get(slot).copied().unwrap_or(0);
+                    backend_gpu::view_start(
+                        slot,
+                        binding.offset(),
+                        limits.min_storage_buffer_offset_alignment,
+                        element,
+                    )
+                    .map_err(|detail| Sink::backend(fire, detail))?;
+                    let range = u64::from(limits.max_storage_buffer_range);
                     let view = storage_view(infos.len(), remaining, binding.extent(), range)
                         .map_err(|detail| Sink::backend(fire, detail))?;
                     infos.push(
@@ -902,10 +888,8 @@ impl Sink<'_> {
             if let Some((pool, at)) = timed {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, at * 2);
             }
-            match indirect {
-                Some(buffer) => d.cmd_dispatch_indirect(cmd, buffer, groups_place.1),
-                None => d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]),
-            }
+            core.dispatch(cmd, key, groups, indirect.map(|at| (at, groups_place.1)))
+                .map_err(|fault| Sink::refuse(fire, fault))?;
             if let Some((pool, at)) = timed {
                 d.cmd_write_timestamp(
                     cmd,
@@ -977,7 +961,7 @@ impl Encode for Sink<'_> {
     }
 
     fn absent(&self) -> Result<ArgValue, Error> {
-        Ok(ArgValue::Buffer(NIL))
+        Ok(ArgValue::Buffer(NIL, None))
     }
 
     fn target(&self) -> Target {

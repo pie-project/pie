@@ -4,6 +4,7 @@
 //! (`mpp`, `nax`, `staged`, `sg`, `tiled`, one per `linear/qmm_*.metal` unit); the
 //! vector ones are [`super::qmv`]'s.
 
+pub mod block;
 pub mod mpp;
 pub mod nax;
 pub mod sg;
@@ -215,15 +216,14 @@ fn act_x_wt_over(
         return qmv::ptq1_0::fire(ctx, tuning, op, act, w, y, rows, stride, contraction);
     }
     let Some(biases) = w.biases else {
-        return Err(unstamped(
-            op,
-            format!(
-                "the weight is a symmetric {}-bit bank in groups of {}, and this plane \
-                 stamps no dense point for one: `qmv.metal` instantiates the \
-                 mxfp4 codec only at the routed shapes",
-                w.bits, w.group
-            ),
-        ));
+        let shape @ (rows, stride, _) = extent(op, act, y)?;
+        if columns.is_some_and(|c| c != stride) {
+            return Err(refuse(op, "the block kernels land whole rows only"));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        return block::fire(ctx, tuning, op, (act, w, y), shape);
     };
     let (rows, stride, contraction) = extent(op, act, y)?;
     let columns = match columns {
@@ -415,6 +415,11 @@ pub fn cover_rows(on: bool) -> u32 {
             u32::try_from(kept.fired.len()).unwrap_or(u32::MAX)
         })
     })
+}
+
+/// Whether a load's walk is covering on this thread ([`cover_rows`]).
+fn covering() -> bool {
+    COVER.with(|cover| cover.borrow().is_some())
 }
 
 /// The cover of one walked projection ([`cover_rows`]): each row count

@@ -33,7 +33,7 @@ def read(reads, s):
     reads.read(s.embed, "embed.weight")
     read_patch_out(reads, s.proj, "proj_out", 16, 2)
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     return [checkpoint("hf", recognizes = lambda ckpt: has("proj_out.weight"), extra = via(read))]
 "#;
 
@@ -43,7 +43,12 @@ fn source(dir: &std::path::Path) -> (Source, std::path::PathBuf) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let importers = dir.join("importers");
     std::fs::create_dir_all(importers.join("lib")).unwrap();
-    for file in ["sd35.poem", "lib/staged.poem", "lib/codec.poem"] {
+    for file in [
+        "sd35.poem",
+        "lib/staged.poem",
+        "lib/codec.poem",
+        "lib/stored.poem",
+    ] {
         std::fs::copy(root.join("importers").join(file), importers.join(file)).unwrap();
     }
     let importer = importers.join("probe.poem");

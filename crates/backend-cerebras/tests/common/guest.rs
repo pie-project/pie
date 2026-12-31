@@ -241,24 +241,27 @@ pub fn loop_on_rows(
     };
     let mut latents = Vec::new();
     for _ in 0..d.steps() {
-        let frame = FrameSubmission::of(Step {
-            lanes: vec![lane("context", context_rows), lane("latents", image_rows)],
-            attachments: vec![Attachment {
-                lane: 0,
-                lanes: 2,
-                instance,
-                adapter_only: false,
-                scratch: Default::default(),
-            }],
-            media: Vec::new(),
-            voxels: vec![StepVoxels {
-                lane: 1,
-                clips: vec![grid()],
-                payload: Vec::new(),
-                input: 0,
-            }],
-            shape: None,
-        });
+        let frame = FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: vec![lane("context", context_rows), lane("latents", image_rows)],
+                attachments: vec![Attachment {
+                    lane: 0,
+                    lanes: 2,
+                    instance,
+                    adapter_only: false,
+                    scratch: Default::default(),
+                }],
+                media: Vec::new(),
+                voxels: vec![StepVoxels {
+                    lane: 1,
+                    clips: vec![grid()],
+                    payload: Vec::new(),
+                    input: 0,
+                }],
+                shape: None,
+            },
+        );
         let t0 = std::time::Instant::now();
         let mut ticket = engine.submit(&frame).expect("the step runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");

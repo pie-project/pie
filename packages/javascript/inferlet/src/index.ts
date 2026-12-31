@@ -19,6 +19,7 @@
 export * as model from './model.js';
 export * as tokenizer from './tokenizer.js';
 export * as session from './session.js';
+export * as system from './system.js';
 export * as chat from './chat.js';
 export * as eta from './eta/index.js';
 export * as grammar from './grammar.js';

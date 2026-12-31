@@ -1,6 +1,7 @@
 #include "ssm/tile_sm80.cuh"
 #include "prim/state_rows.cuh"
 #include "ssm/carry.cuh"
+#include "window.cuh"
 
 namespace pie::ssm {
 
@@ -15,38 +16,40 @@ __device__ __forceinline__ float m2_dt(float raw, float bias) {
     return x > 20.f ? x : log1pf(__expf(x));
 }
 
+// Four elements of a row at `p`, a whole one's alignment.
+template <class T>
+__device__ __forceinline__ float4 m2_four(const T* p) {
+    if constexpr (sizeof(T) == 2) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(p);
+        const float2 lo = gdn_unpack(raw.x), hi = gdn_unpack(raw.y);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        return *reinterpret_cast<const float4*>(p);
+    }
+}
+
 // One step a request: a block a (row, head), its state read and written in
 // whole 16-byte runs a lane, a warp a state row at a time (lane `l` its
 // columns `4l..4l+3`), `M2_P / 8` rows a warp. Lands `(C S + D x) * silu(z)`,
 // the group norm after it.
-template <int M2_P>
-__global__ void __launch_bounds__(256) mamba2_step(
-    const bf16* __restrict__ xbc,
-    const bf16* __restrict__ dt,
-    const bf16* __restrict__ z,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ D,
-    StateRows rows,
-    bf16* __restrict__ y,
-    int H, int G,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    const u32* __restrict__ win)
-{
+template <int M2_P, class T>
+__device__ __forceinline__ void mamba2_step_rows(
+    Live live, const T* __restrict__ xbc, const T* __restrict__ dt,
+    const T* __restrict__ z, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ D, StateRows rows, T* __restrict__ y, int H, int G,
+    bool write_state, const u8* __restrict__ write_state_mask) {
     constexpr int ROWS = M2_P / 8;
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    if (live.past(r)) return;
+    const long long row = r;
     const int h = blockIdx.y;
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int inner = H * M2_P;
     const int g = h / (H / G);
     const int warp = threadIdx.x >> 5;
     const int l = threadIdx.x & 31;
-    const bf16* at = xbc + row * (inner + 2 * G * M2_N);
+    const T* at = xbc + row * (inner + 2 * G * M2_N);
     float4* st = reinterpret_cast<float4*>(
         rows.atom<float>(rid, h, static_cast<long long>(M2_P) * M2_N)) + threadIdx.x;
     // Every load out before any is used: the state's eight runs, the lane's
@@ -54,13 +57,13 @@ __global__ void __launch_bounds__(256) mamba2_step(
     float4 s[ROWS];
     #pragma unroll
     for (int q = 0; q < ROWS; ++q) s[q] = __ldcs(st + q * 256);
-    const uint2 braw = *reinterpret_cast<const uint2*>(at + inner + g * M2_N + 4 * l);
-    const uint2 craw = *reinterpret_cast<const uint2*>(at + inner + (G + g) * M2_N + 4 * l);
-    const float xl = l < ROWS ? __bfloat162float(at[h * M2_P + l * 8 + warp]) : 0.f;
-    const float step = m2_dt(__bfloat162float(dt[row * H + h]), dt_bias[h]);
+    const float4 b4 = m2_four(at + inner + g * M2_N + 4 * l);
+    const float4 c4 = m2_four(at + inner + (G + g) * M2_N + 4 * l);
+    const float xl = l < ROWS ? Elem<T>::to_f32(at[h * M2_P + l * 8 + warp]) : 0.f;
+    const float step = m2_dt(Elem<T>::to_f32(dt[row * H + h]), dt_bias[h]);
     const float decay = __expf(-__expf(A_log[h]) * step);
-    const float2 b01 = gdn_unpack(braw.x), b23 = gdn_unpack(braw.y);
-    const float2 c01 = gdn_unpack(craw.x), c23 = gdn_unpack(craw.y);
+    const float2 b01 = make_float2(b4.x, b4.y), b23 = make_float2(b4.z, b4.w);
+    const float2 c01 = make_float2(c4.x, c4.y), c23 = make_float2(c4.z, c4.w);
     float acc[ROWS];
     #pragma unroll
     for (int q = 0; q < ROWS; ++q) {
@@ -71,7 +74,7 @@ __global__ void __launch_bounds__(256) mamba2_step(
         s[q].w = s[q].w * decay + dx * b23.y;
         acc[q] = s[q].x * c01.x + s[q].y * c01.y + s[q].z * c23.x + s[q].w * c23.y;
     }
-    if (folds(write_state, write_state_mask, rl)) {
+    if (folds(write_state, write_state_mask, r)) {
         #pragma unroll
         for (int q = 0; q < ROWS; ++q) __stcs(st + q * 256, s[q]);
     }
@@ -84,8 +87,27 @@ __global__ void __launch_bounds__(256) mamba2_step(
         #pragma unroll
         for (int q = 1; q < ROWS; ++q) mine = l == q ? acc[q] : mine;
         const long long o = row * inner + h * M2_P + l * 8 + warp;
-        y[o] = __float2bfloat16((mine + D[h] * xl) * silu_f(__bfloat162float(z[o])));
+        y[o] = Elem<T>::from_f32((mine + D[h] * xl) * silu_f(Elem<T>::to_f32(z[o])));
     }
+}
+
+template <int M2_P, class T = bf16>
+__global__ void __launch_bounds__(256) mamba2_step(
+    const T* __restrict__ xbc,
+    const T* __restrict__ dt,
+    const T* __restrict__ z,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ D,
+    StateRows rows,
+    T* __restrict__ y,
+    int H, int G,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    FireWindow win) {
+    windowed<&mamba2_step_rows<M2_P, T>>(
+        win, by_rows(xbc, H * M2_P + 2 * G * M2_N), by_rows(dt, H), by_rows(z, H * M2_P), A_log,
+        dt_bias, D, rows, by_rows(y, H * M2_P), H, G, write_state, by_lanes(write_state_mask));
 }
 
 // `mamba2_step` over a lane's buffered rows then its own, read as a linear
@@ -99,22 +121,12 @@ __global__ void __launch_bounds__(256) mamba2_step(
 // conv lands it); a fold applies `S <- a S + (dt x) B^T` a committed row,
 // the only state write. The own row's step size lands in its buffer. Lanes
 // index the fire's tables (`win[3]` on).
-template <int M2_P>
-__global__ void __launch_bounds__(256) mamba2_step_carried(
-    const bf16* __restrict__ xbc,
-    const bf16* __restrict__ dt,
-    const bf16* __restrict__ z,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ D,
-    StateRows rows,
-    bf16* __restrict__ y,
-    int H, int G,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    Carry carry,
-    const u32* __restrict__ win)
-{
+template <int M2_P, class T>
+__device__ __forceinline__ void mamba2_step_carried_rows(
+    Live live, const T* __restrict__ xbc, const T* __restrict__ dt,
+    const T* __restrict__ z, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ D, StateRows rows, T* __restrict__ y, int H, int G,
+    bool write_state, const u8* __restrict__ write_state_mask, Carry carry) {
     constexpr int ROWS = M2_P / 8;
     constexpr int WARPS = 8;
     // A chunk of buffered rows a pass: each row's weight to the own row
@@ -124,15 +136,14 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
     __shared__ float s_la[CH];
     __shared__ __align__(16) float s_x[CH][M2_P];
     const int r = blockIdx.x;
-    if (win != nullptr && r >= static_cast<int>(win[0])) return;
-    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    if (live.past(r)) return;
+    const long long row = r;
     const int h = blockIdx.y;
-    const CarryLane cl = carry.lane(rl);
+    const CarryLane cl = carry.lane(r);
     if (threadIdx.x == 0) {
-        if (bf16* dst = carry.own_row<bf16>(cl, 0, 0)) dst[h] = dt[row * H + h];
+        if (T* dst = carry.own_row<T>(cl, 0, 0)) dst[h] = dt[row * H + h];
     }
-    const i32* rid = rows.row(rl);
+    const i32* rid = rows.row(r);
     if (rid[0] < 0) return;
     const int inner = H * M2_P;
     const int width = inner + 2 * G * M2_N;
@@ -144,16 +155,16 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
     float4 s[ROWS];
     #pragma unroll
     for (int q = 0; q < ROWS; ++q) s[q] = __ldcs(st + q * 256);
-    const bf16* at = xbc + row * width;
-    const uint2 braw = *reinterpret_cast<const uint2*>(at + inner + g * M2_N + 4 * l);
-    const uint2 craw = *reinterpret_cast<const uint2*>(at + inner + (G + g) * M2_N + 4 * l);
-    const float xl = l < ROWS ? __bfloat162float(at[h * M2_P + l * 8 + warp]) : 0.f;
+    const T* at = xbc + row * width;
+    const float4 b4 = m2_four(at + inner + g * M2_N + 4 * l);
+    const float4 c4 = m2_four(at + inner + (G + g) * M2_N + 4 * l);
+    const float xl = l < ROWS ? Elem<T>::to_f32(at[h * M2_P + l * 8 + warp]) : 0.f;
     const float ea = __expf(A_log[h]);
     const float bias = dt_bias[h];
-    const float step = m2_dt(__bfloat162float(dt[row * H + h]), bias);
+    const float step = m2_dt(Elem<T>::to_f32(dt[row * H + h]), bias);
     const float la_n = -ea * step;
-    const float2 b01 = gdn_unpack(braw.x), b23 = gdn_unpack(braw.y);
-    const float2 c01 = gdn_unpack(craw.x), c23 = gdn_unpack(craw.y);
+    const float2 b01 = make_float2(b4.x, b4.y), b23 = make_float2(b4.z, b4.w);
+    const float2 c01 = make_float2(c4.x, c4.y), c23 = make_float2(c4.z, c4.w);
     // The committed state's part, `C S` a state row, and the own row's
     // `B . C`.
     float acc[ROWS];
@@ -163,8 +174,8 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
     }
     const float bc_n = ::pie::warp_sum(b01.x * c01.x + b01.y * c01.y + b23.x * c23.x + b23.y * c23.y);
     const int n = carry.carried(cl);
-    const int commit = carry.commit(rl, n + 1);
-    const bool fold = folds(write_state, write_state_mask, rl) && commit > 0;
+    const int commit = carry.commit(r, n + 1);
+    const bool fold = folds(write_state, write_state_mask, r) && commit > 0;
     // The buffered rows, a chunk at a time from the last: lane `l < 8` of
     // warp `w` sums row `p = 8 l + w` of the output. `after` is the
     // log-decay of the rows after the chunk, the own row's with them.
@@ -178,17 +189,16 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
             u64 slot;
             u32 tok;
             carry.carried_at(cl, base + e, slot, tok);
-            const bf16* xb = carry.plane_at<const bf16>(slot, tok, 1);
-            const uint2 bj = *reinterpret_cast<const uint2*>(xb + inner + g * M2_N + 4 * l);
-            const float2 j01 = gdn_unpack(bj.x), j23 = gdn_unpack(bj.y);
+            const T* xb = carry.plane_at<const T>(slot, tok, 1);
+            const float4 j4 = m2_four(xb + inner + g * M2_N + 4 * l);
+            const float2 j01 = make_float2(j4.x, j4.y), j23 = make_float2(j4.z, j4.w);
             const float dot = ::pie::warp_sum(j01.x * c01.x + j01.y * c01.y + j23.x * c23.x + j23.y * c23.y);
             for (int c_x = 2 * l; c_x < M2_P; c_x += 64) {
-                const float2 xv = gdn_unpack(*reinterpret_cast<const unsigned*>(xb + h * M2_P + c_x));
-                s_x[e][c_x] = xv.x;
-                s_x[e][c_x + 1] = xv.y;
+                s_x[e][c_x] = Elem<T>::to_f32(xb[h * M2_P + c_x]);
+                s_x[e][c_x + 1] = Elem<T>::to_f32(xb[h * M2_P + c_x + 1]);
             }
             if (l == 0) {
-                const float sj = m2_dt(__bfloat162float(carry.plane_at<const bf16>(slot, tok, 0)[h]), bias);
+                const float sj = m2_dt(Elem<T>::to_f32(carry.plane_at<const T>(slot, tok, 0)[h]), bias);
                 s_w[e] = sj * dot;
                 s_la[e] = -ea * sj;
             }
@@ -219,7 +229,7 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
         for (int q = 1; q < ROWS; ++q) mine = l == q ? acc[q] : mine;
         const long long o = row * inner + h * M2_P + p;
         const float yo = g0 * mine + ya + step * bc_n * xl + D[h] * xl;
-        y[o] = __float2bfloat16(yo * silu_f(__bfloat162float(z[o])));
+        y[o] = Elem<T>::from_f32(yo * silu_f(Elem<T>::to_f32(z[o])));
     }
     if (!fold) return;
     // The rows the lane commits fold into the state: its buffered ones, then
@@ -229,12 +239,12 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
         u64 slot;
         u32 tok;
         carry.carried_at(cl, j, slot, tok);
-        const bf16* xb = carry.plane_at<const bf16>(slot, tok, 1);
-        const uint2 bj = *reinterpret_cast<const uint2*>(xb + inner + g * M2_N + 4 * l);
-        const float xj = l < ROWS ? __bfloat162float(xb[h * M2_P + l * 8 + warp]) : 0.f;
-        const float sj = m2_dt(__bfloat162float(carry.plane_at<const bf16>(slot, tok, 0)[h]), bias);
+        const T* xb = carry.plane_at<const T>(slot, tok, 1);
+        const float4 j4 = m2_four(xb + inner + g * M2_N + 4 * l);
+        const float xj = l < ROWS ? Elem<T>::to_f32(xb[h * M2_P + l * 8 + warp]) : 0.f;
+        const float sj = m2_dt(Elem<T>::to_f32(carry.plane_at<const T>(slot, tok, 0)[h]), bias);
         const float decay = __expf(-ea * sj);
-        const float2 j01 = gdn_unpack(bj.x), j23 = gdn_unpack(bj.y);
+        const float2 j01 = make_float2(j4.x, j4.y), j23 = make_float2(j4.z, j4.w);
         #pragma unroll
         for (int q = 0; q < ROWS; ++q) {
             const float dx = sj * __shfl_sync(0xffffffffu, xj, q);
@@ -259,15 +269,58 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
     for (int q = 0; q < ROWS; ++q) __stcs(st + q * 256, s[q]);
 }
 
+template <int M2_P, class T = bf16>
+__global__ void __launch_bounds__(256) mamba2_step_carried(
+    const T* __restrict__ xbc,
+    const T* __restrict__ dt,
+    const T* __restrict__ z,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ D,
+    StateRows rows,
+    T* __restrict__ y,
+    int H, int G,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    FireWindow win) {
+    windowed<&mamba2_step_carried_rows<M2_P, T>>(
+        win, by_rows(xbc, H * M2_P + 2 * G * M2_N), by_rows(dt, H), by_rows(z, H * M2_P), A_log,
+        dt_bias, D, rows, by_rows(y, H * M2_P), H, G, write_state, by_lanes(write_state_mask), carry);
+}
+
 // The rows a chunked Mamba-2 fire's lanes land past their commit, made
 // ready for a later decode's linear attention: each row's convolved
 // `x | B` (the first `xb` channels of its `xbc` row) into plane 1 of the
 // lane's buffer (its step size, plane 0, the fire lands). A block a lane;
 // the rows read where the fire lays them: the lane's extended rows (`ext`:
-// row `RsLane::ext + j`) or its own (`qo_indptr`, the window's row offset
-// `win[1]`).
+// row `RsLane::ext + j`) or its own
+// (`qo_indptr`).
+template <class T>
+__device__ __forceinline__ void mamba2_tail(
+    Live live, const T* __restrict__ xbc, const u32* __restrict__ qo_indptr, bool ext, int width,
+    int xb, bool write_state, const u8* __restrict__ write_state_mask, int lanes_stated, Carry carry) {
+    const int lanes = static_cast<int>(live.lanes(lanes_stated));
+    const int r = blockIdx.x;
+    if (r >= lanes) return;
+    const CarryLane cl = carry.lane(r);
+    if (cl.at == CARRY_NONE) return;
+    const int n = carry.carried(cl);
+    const int own = static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]);
+    const int run = n + own;
+    const int start = folds(write_state, write_state_mask, r) ? carry.commit(r, run) : 0;
+    for (int e = max(start - n, 0); e < own; ++e) {
+        const long long at = ext ? static_cast<long long>(cl.ext) + n + e
+                                 : qo_indptr[r] + e;
+        const uint4* src = reinterpret_cast<const uint4*>(xbc + at * width);
+        uint4* dst = reinterpret_cast<uint4*>(carry.own_row<T>(cl, e, 1));
+        for (int i = threadIdx.x; i < xb * static_cast<int>(sizeof(T)) / 16; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+template <class T = bf16>
 __global__ void mamba2_tail_rows(
-    const bf16* __restrict__ xbc,
+    const T* __restrict__ xbc,
     const u32* __restrict__ qo_indptr,
     bool ext,
     int width, int xb,
@@ -275,26 +328,10 @@ __global__ void mamba2_tail_rows(
     const u8* __restrict__ write_state_mask,
     int lanes_stated,
     Carry carry,
-    const u32* __restrict__ win)
-{
-    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
-    const int r = blockIdx.x;
-    if (r >= lanes) return;
-    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
-    const CarryLane cl = carry.lane(rl);
-    if (cl.at == CARRY_NONE) return;
-    const int n = carry.carried(cl);
-    const int own = static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]);
-    const int run = n + own;
-    const int start = folds(write_state, write_state_mask, rl) ? carry.commit(rl, run) : 0;
-    for (int e = max(start - n, 0); e < own; ++e) {
-        const long long at = ext ? static_cast<long long>(cl.ext) + n + e
-                                 : static_cast<long long>(row0) + qo_indptr[r] + e;
-        const uint4* src = reinterpret_cast<const uint4*>(xbc + at * width);
-        uint4* dst = reinterpret_cast<uint4*>(carry.own_row<bf16>(cl, e, 1));
-        for (int i = threadIdx.x; i < xb / 8; i += blockDim.x) dst[i] = src[i];
-    }
+    FireWindow win) {
+    windowed<&mamba2_tail<T>>(
+        win, by_rows(xbc, ext ? 0 : width), qo_indptr, ext, width, xb, write_state,
+        by_lanes(write_state_mask), lanes_stated, carry);
 }
 
 // A prompt's walk in sixteen-token chunks, as `kda_chunk_scan` walks KDA's:
@@ -305,23 +342,12 @@ __global__ void mamba2_tail_rows(
 // `exp(G) (C S) + P (dt x) + D x`, gated, then folds
 // `S = exp(G_L) S + B^T (exp(G_L - G) dt x)`.
 template <int M2_P>
-__global__ void __launch_bounds__(128) mamba2_scan(
-    const bf16* __restrict__ xbc,
-    const bf16* __restrict__ dt,
-    const bf16* __restrict__ z,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ D,
-    StateRows rows,
-    const u32* __restrict__ qo_indptr,
-    const int* __restrict__ commit_len,
-    const int* __restrict__ begin_at,
-    bool write_state,
-    const u8* __restrict__ write_state_mask,
-    bf16* __restrict__ y,
-    int lanes, int H, int G,
-    const u32* __restrict__ win)
-{
+__device__ __forceinline__ void mamba2_scan_rows(
+    Live live, const bf16* __restrict__ xbc, const bf16* __restrict__ dt,
+    const bf16* __restrict__ z, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ D, StateRows rows, const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len, const int* __restrict__ begin_at, bool write_state,
+    const u8* __restrict__ write_state_mask, bf16* __restrict__ y, int lanes, int H, int G) {
     constexpr int CH = KDA_CH;
     constexpr int N = M2_N;
     constexpr int P = M2_P;
@@ -344,11 +370,10 @@ __global__ void __launch_bounds__(128) mamba2_scan(
 
     const int h = static_cast<int>(blockIdx.x) % H;
     const int r = static_cast<int>(blockIdx.x) / H;
-    if (win != nullptr) lanes = min(lanes, static_cast<int>(win[2]));
+    lanes = static_cast<int>(live.lanes(lanes));
     if (r >= lanes) return;
-    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at, win);
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
     if (lane.T <= 0 || lane.slot < 0) return;
-    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
     const int inner = H * P;
     const long long width = inner + 2 * G * N;
     const int grp = h / (H / G);
@@ -361,7 +386,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
     const float neg_a = -__expf(A_log[h]);
     const float bias = dt_bias[h];
     const float skip = D[h];
-    float* state = rows.atom<float>(rows.row(lane.rl), h, static_cast<long long>(N) * P);
+    float* state = rows.atom<float>(rows.row(r), h, static_cast<long long>(N) * P);
 
     // The state fragments: two sixteen-row tiles of state columns by the
     // eight eight-wide tiles of the head's dims.
@@ -399,7 +424,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
         stage(jc & 1, sc, sb, sx, sraw);
         const int ta = lane.t0 + jc * CH;
         const int L = min(CH, lane.t0 + lane.T - ta);
-        auto row = [&](int i) { return static_cast<long long>(ta + (i < L ? i : 0) + row0) * width; };
+        auto row = [&](int i) { return static_cast<long long>(ta + (i < L ? i : 0)) * width; };
         #pragma unroll
         for (int e = tid; e < CH * (N / 8); e += 128) {
             const int i = e / (N / 8);
@@ -414,7 +439,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
             gdn_cp16(sx + i * LDV + c, xbc + row(i) + h * P + c, i < L);
         }
         if (tid < CH) {
-            sraw[tid] = tid < L ? __bfloat162float(dt[(static_cast<long long>(ta + tid) + row0) * H + h]) : 0.f;
+            sraw[tid] = tid < L ? __bfloat162float(dt[(static_cast<long long>(ta + tid)) * H + h]) : 0.f;
         }
         gdn_cp_commit();
     };
@@ -488,9 +513,9 @@ __global__ void __launch_bounds__(128) mamba2_scan(
             for (int half = 0; half < 2; ++half) {
                 const int i = g + 8 * half;
                 const int j = warp * 8 + 2 * t;
-                const bool live = i < L;
-                const float p0 = live && j <= i ? acc[2 * half] * __expf(sG[i] - sG[j]) : 0.f;
-                const float p1 = live && j + 1 <= i ? acc[2 * half + 1] * __expf(sG[i] - sG[j + 1]) : 0.f;
+                const bool inside = i < L;
+                const float p0 = inside && j <= i ? acc[2 * half] * __expf(sG[i] - sG[j]) : 0.f;
+                const float p1 = inside && j + 1 <= i ? acc[2 * half + 1] * __expf(sG[i] - sG[j + 1]) : 0.f;
                 *reinterpret_cast<unsigned*>(sp + i * KDA16_LDT + j) = pack_bf16x2(p0, p1);
             }
         }
@@ -526,7 +551,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
             for (int half = 0; half < 2; ++half) {
                 const int i = g + 8 * half;
                 if (i >= L) continue;
-                const long long o = static_cast<long long>(ta + i + row0) * inner + h * P;
+                const long long o = static_cast<long long>(ta + i) * inner + h * P;
                 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int c = c0 + nt * 8 + 2 * t;
@@ -569,7 +594,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
     }
     gdn_cp_wait_all();
 
-    if (write_state && row_persists(write_state_mask, lane.rl)) {
+    if (write_state && row_persists(write_state_mask, r)) {
         #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             #pragma unroll
@@ -585,13 +610,125 @@ __global__ void __launch_bounds__(128) mamba2_scan(
     }
 }
 
+template <int M2_P>
+__global__ void __launch_bounds__(128) mamba2_scan(
+    const bf16* __restrict__ xbc,
+    const bf16* __restrict__ dt,
+    const bf16* __restrict__ z,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ D,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    bf16* __restrict__ y,
+    int lanes, int H, int G,
+    FireWindow win) {
+    windowed<&mamba2_scan_rows<M2_P>>(
+        win, by_rows(xbc, H * M2_P + 2 * G * M2_N), by_rows(dt, H), by_rows(z, H * M2_P), A_log,
+        dt_bias, D, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at), write_state,
+        by_lanes(write_state_mask), by_rows(y, H * M2_P), lanes, H, G);
+}
+
+// `mamba2_scan` a row at a time, for the f32 rows no mma reads: a block a
+// (request, head), the state in registers as `mamba2_step` holds it.
+template <int M2_P, class T>
+__device__ __forceinline__ void mamba2_walk_rows(
+    Live live,
+    const T* __restrict__ xbc,
+    const T* __restrict__ dt,
+    const T* __restrict__ z,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ D,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    T* __restrict__ y,
+    int lanes, int H, int G)
+{
+    constexpr int ROWS = M2_P / 8;
+    const int h = static_cast<int>(blockIdx.x) % H;
+    const int r = static_cast<int>(blockIdx.x) / H;
+    if (r >= static_cast<int>(live.lanes(lanes))) return;
+    const GdnLane lane = gdn_lane(r, qo_indptr, rows, commit_len, begin_at);
+    if (lane.T <= 0 || lane.slot < 0) return;
+    const int inner = H * M2_P;
+    const int g = h / (H / G);
+    const int warp = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    float4* st = reinterpret_cast<float4*>(
+        rows.atom<float>(rows.row(r), h, static_cast<long long>(M2_P) * M2_N)) + threadIdx.x;
+    float4 s[ROWS];
+    #pragma unroll
+    for (int q = 0; q < ROWS; ++q) s[q] = st[q * 256];
+    const float neg_a = -__expf(A_log[h]);
+    for (int t = 0; t < lane.T; ++t) {
+        const long long row = static_cast<long long>(lane.t0) + t;
+        const T* at = xbc + row * (inner + 2 * G * M2_N);
+        const float4 b = m2_four(at + inner + g * M2_N + 4 * l);
+        const float4 c = m2_four(at + inner + (G + g) * M2_N + 4 * l);
+        const float xl = l < ROWS ? Elem<T>::to_f32(at[h * M2_P + l * 8 + warp]) : 0.f;
+        const float step = m2_dt(Elem<T>::to_f32(dt[row * H + h]), dt_bias[h]);
+        const float decay = __expf(neg_a * step);
+        float mine = 0.f;
+        #pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            const float dx = step * __shfl_sync(0xffffffffu, xl, q);
+            s[q].x = s[q].x * decay + dx * b.x;
+            s[q].y = s[q].y * decay + dx * b.y;
+            s[q].z = s[q].z * decay + dx * b.z;
+            s[q].w = s[q].w * decay + dx * b.w;
+            const float acc = ::pie::warp_sum(s[q].x * c.x + s[q].y * c.y + s[q].z * c.z + s[q].w * c.w);
+            if (l == q) mine = acc;
+        }
+        if (l < ROWS) {
+            const long long o = row * inner + h * M2_P + l * 8 + warp;
+            y[o] = Elem<T>::from_f32((mine + D[h] * xl) * silu_f(Elem<T>::to_f32(z[o])));
+        }
+    }
+    if (write_state && row_persists(write_state_mask, r)) {
+        #pragma unroll
+        for (int q = 0; q < ROWS; ++q) st[q * 256] = s[q];
+    }
+}
+
+template <int M2_P, class T>
+__global__ void __launch_bounds__(256) mamba2_walk(
+    const T* __restrict__ xbc,
+    const T* __restrict__ dt,
+    const T* __restrict__ z,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ D,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    T* __restrict__ y,
+    int lanes, int H, int G,
+    FireWindow win) {
+    windowed<&mamba2_walk_rows<M2_P, T>>(
+        win, by_rows(xbc, H * M2_P + 2 * G * M2_N), by_rows(dt, H), by_rows(z, H * M2_P), A_log,
+        dt_bias, D, rows, qo_indptr, by_lanes(commit_len), by_lanes(begin_at), write_state,
+        by_lanes(write_state_mask), by_rows(y, H * M2_P), lanes, H, G);
+}
+
 // A beam group's fold of its Mamba-2 state: its fold
 // rows (step sizes and `x | B`: planes 0 and 1, through the representative
 // lane's pages) folded in order, `S <- a S + (dt x) B^T`, `a = exp(-exp(A_log)
 // dt)`, as a decode step folds a committed row, and the state stored once. A
 // block a head, folding the groups in turn (the folding ones lead the table;
 // the first of no rows ends it), `mamba2_step_carried`'s layout.
-template <int M2_P>
+template <int M2_P, class T = bf16>
 __global__ void __launch_bounds__(256) mamba2_fold(
     StateRows rows,
     const float* __restrict__ A_log,
@@ -626,12 +763,12 @@ __global__ void __launch_bounds__(256) mamba2_fold(
             u64 slot;
             u32 tok;
             carry.fold_at(cl, f.fold_off, j, slot, tok);
-            const bf16* xb = carry.plane_at<const bf16>(slot, tok, 1);
-            const uint2 bj = *reinterpret_cast<const uint2*>(xb + inner + gi * M2_N + 4 * l);
-            const float xj = l < ROWS ? __bfloat162float(xb[h * M2_P + l * 8 + warp]) : 0.f;
-            const float sj = m2_dt(__bfloat162float(carry.plane_at<const bf16>(slot, tok, 0)[h]), bias);
+            const T* xb = carry.plane_at<const T>(slot, tok, 1);
+            const float4 j4 = m2_four(xb + inner + gi * M2_N + 4 * l);
+            const float xj = l < ROWS ? Elem<T>::to_f32(xb[h * M2_P + l * 8 + warp]) : 0.f;
+            const float sj = m2_dt(Elem<T>::to_f32(carry.plane_at<const T>(slot, tok, 0)[h]), bias);
             const float decay = __expf(-ea * sj);
-            const float2 j01 = gdn_unpack(bj.x), j23 = gdn_unpack(bj.y);
+            const float2 j01 = make_float2(j4.x, j4.y), j23 = make_float2(j4.z, j4.w);
             #pragma unroll
             for (int q = 0; q < ROWS; ++q) {
                 const float dx = sj * __shfl_sync(0xffffffffu, xj, q);

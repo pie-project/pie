@@ -53,6 +53,7 @@ pub fn derive_grid(
     grid: Tensor,
     rule: GridRule,
     o_grid: Tensor,
+    first: u32,
 ) -> Result<(), Error> {
     let clips = super::clip_pair(OP, grid, o_grid)?;
     let geom = match rule {
@@ -131,6 +132,7 @@ pub fn derive_grid(
             geom.d[2].arg(),
             geom.flag.arg(),
             geom.clips.arg(),
+            stated(OP, first)?.arg(),
         ],
     )
 }

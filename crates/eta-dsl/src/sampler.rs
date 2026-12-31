@@ -6,17 +6,18 @@
 //! greedy. Asked for logprobs, a step also lands the sampled token's
 //! log-probability under the model's raw logits and the likeliest tokens'.
 //!
-//! The vocabulary-sized values a step computes (the penalized and masked
-//! logits, the probabilities its cuts read, the log-probabilities) are bf16
-//! (`eta_ir::types`' rules: computed in f32, each rounded once on its
-//! store, every reduction over them in f32). The draw is one
-//! `gumbel_argmax` over the logits as they are, the model's f32 row where
-//! no penalty or grammar mask changed them: temperature, the cut and the
-//! noise are applied per lane in f32 inside the reduction, so no
-//! perturbed row is rounded and no noise row is laid. Temperature has one
+//! A token is picked from an f32 row: the model's own, or, where a penalty
+//! or a grammar changes it, that row changed in f32. Rounded to bf16, two
+//! tokens a few hundredths apart would tie, and the lower id be said. The
+//! draw is one `gumbel_argmax` over it: temperature, the cut and the noise
+//! are applied per lane in f32 inside the reduction, so no perturbed row is
+//! laid and no noise row. The probabilities a cut reads are bf16
+//! (`eta_ir::types`' rules: computed in f32, each rounded once on its store,
+//! every reduction over them in f32). Logprobs are scored over the f32 row
+//! too, and no row of them is laid: its log-sum-exp is one number, which the
+//! sampled token's value and the likeliest are less. Temperature has one
 //! form, in the cut and the draw alike: a multiply by `1 / T`, rounded once
-//! to f32 on the host ([`inverse_temperature`], `eta_ir::types`). A greedy
-//! step that changes no logit reads the model's f32 logits whole.
+//! to f32 on the host ([`inverse_temperature`], `eta_ir::types`).
 //!
 //! A runtime builds the guest code of [`standard`]'s shapes before ready:
 //! every knob's value, the temperature's reciprocal among them, rides in a
@@ -322,31 +323,42 @@ pub fn sample(
     mask: Option<&Tensor>,
 ) -> (Tensor, Option<Tensor>, Option<Landed>) {
     let model = reshape(intrinsics::output(0, "logits"), [vocab]);
-    // Raw logprobs read the model's row shifted by its max (a bf16 row),
-    // raw logits the model's f32 row itself.
-    let raw = k.logprobs.filter(|_| !mode.processed()).map(|_| {
-        if mode.logits() {
-            model.clone()
-        } else {
-            shifted(&model)
+    let logits = changed(model.clone(), k, histogram, mask);
+    let (token, keep) = match &k.temperature {
+        None => (reduce_argmax(&logits), None),
+        Some(inverse) => {
+            // The temperature's one form: a multiply by its reciprocal.
+            let inverse = knob(inverse);
+            let keep = cut(&logits, &inverse, k);
+            (drawn(&logits, keep.clone(), &inverse, r), keep)
         }
+    };
+    let next = histogram.map(|(counts, _)| scatter_add(counts, &token, 1.0f32));
+    let landed = k.logprobs.map(|top| {
+        if !mode.processed() {
+            return scored(&model, &token, top, mode);
+        }
+        // The row the draw was made from: scaled, and cut where it was.
+        let mut row = logits;
+        if let Some(inverse) = &k.temperature {
+            row *= knob(inverse);
+        }
+        if let Some(keep) = &keep {
+            row = mask_apply(&row, keep);
+        }
+        scored(&row, &token, top, mode)
     });
-    // A step that changes the logits works on a bf16 copy of them; one
-    // that does not (greedy, or a draw) reads the model's f32 row.
-    let changes = histogram.is_some() || mask.is_some();
-    let mut logits = if changes {
-        cast(&model, dtype::bf16)
-    } else {
-        model
-    };
-    // A knob is one value, an f32 scalar every op mixes in unrounded.
-    let knob = |t: &Tensor| {
-        if t.shape().is_scalar() {
-            t.clone()
-        } else {
-            reshape(t, [])
-        }
-    };
+    (token, next, landed)
+}
+
+/// `logits` penalized by `histogram` as `k` says and masked: the row itself
+/// where neither is asked.
+fn changed(
+    mut logits: Tensor,
+    k: &Knobs,
+    histogram: Option<(&Tensor, &Tensor)>,
+    mask: Option<&Tensor>,
+) -> Tensor {
     if let Some((counts, present)) = histogram {
         let seen_out = gt(counts, 0.0f32);
         let seen_prompt = gt(present, 0.5f32);
@@ -358,94 +370,121 @@ pub fn sample(
             logits = select(&seen, &repenalized, &logits);
         }
         if let Some(freq) = &k.frequency {
-            logits = &logits - cast(counts, dtype::bf16) * knob(freq);
+            logits = &logits - counts * knob(freq);
         }
         if let Some(pres) = &k.presence {
-            logits = &logits - cast(&seen_out, dtype::bf16) * knob(pres);
+            logits = &logits - cast(&seen_out, dtype::f32) * knob(pres);
         }
     }
-    if let Some(mask) = mask {
-        logits = if mask.dtype() == dtype::u32 {
-            mask_apply_packed(&logits, mask)
-        } else {
-            mask_apply(&logits, mask)
-        };
+    match mask {
+        Some(mask) if mask.dtype() == dtype::u32 => mask_apply_packed(&logits, mask),
+        Some(mask) => mask_apply(&logits, mask),
+        None => logits,
     }
-    let processed = k.logprobs.is_some() && mode.processed();
-    let (token, drawn_from) = match &k.temperature {
-        None => (reduce_argmax(&logits), processed.then(|| logits.clone())),
-        Some(inverse) => {
-            // The temperature's one form: a multiply by its reciprocal.
-            let inverse = knob(inverse);
-            let mut keep: Option<Tensor> = None;
-            if k.top_k.is_some() || k.top_p.is_some() || k.min_p.is_some() {
-                // The cuts read bf16 probabilities of the scaled row.
-                let probs = cut_probabilities(&logits, &inverse);
-                if let Some(min_p) = &k.min_p {
-                    let floor = reduce_max(&probs) * knob(min_p);
-                    keep = Some(ge(&probs, floor));
-                }
-                if let Some(top_k) = &k.top_k {
-                    let ranked = pivot_threshold(&probs, rank_le(top_k));
-                    keep = Some(match keep {
-                        Some(k) => and(&k, &ranked),
-                        None => ranked,
-                    });
-                }
-                if let Some(top_p) = &k.top_p {
-                    let nucleus = pivot_threshold(&probs, cummass_le(top_p));
-                    keep = Some(match keep {
-                        Some(k) => and(&k, &nucleus),
-                        None => nucleus,
-                    });
-                }
-            }
-            // The processed row is laid only where its logprobs are asked:
-            // the scaled logits, cut.
-            let drawn_from = processed.then(|| {
-                let scaled = &logits * &inverse;
-                match &keep {
-                    Some(keep) => mask_apply(&scaled, keep),
-                    None => scaled,
-                }
-            });
-            let token = match keep {
-                Some(keep) => gumbel_argmax(&logits, keep, &inverse, r),
-                None => gumbel_argmax(&logits, true, &inverse, r),
-            };
-            (token, drawn_from)
-        }
-    };
-    let next = histogram.map(|(counts, _)| scatter_add(counts, &token, 1.0f32));
-    let landed = raw.or(drawn_from).zip(k.logprobs).map(|(scored, top)| {
-        let lp = if mode.logits() {
-            scored
-        } else {
-            log_softmax(&scored)
-        };
-        let chosen = cast(
-            reshape(scalar_gather(&lp, reshape(&token, [1])), [1]),
-            dtype::f32,
-        );
-        if top == 0 {
-            return Landed {
-                logprobs: chosen,
-                ids: None,
-            };
-        }
-        let (values, ids) = top_k(&lp, top);
-        let values = cast(&values, dtype::f32);
-        Landed {
-            logprobs: concat_f32(&chosen, &values, top),
-            ids: Some(cast(&ids, dtype::i32)),
-        }
-    });
-    (token, next, landed)
 }
 
-/// `row` less its max rounded to bf16, as a bf16 row: a softmax and a
-/// log-softmax do not see the shift, and the row's largest values, which
-/// decide them, round near zero, where a bf16 is finest (a logit of 20
+/// `token`'s value of the f32 `row` and its `top` largest, as `mode` lands
+/// them: as they are, or less the row's log-sum-exp.
+fn scored(row: &Tensor, token: &Tensor, top: u32, mode: LogprobsMode) -> Landed {
+    let less = (!mode.logits()).then(|| {
+        let largest = reduce_max(row);
+        let mass = reduce_sum(exp(row - &largest));
+        largest + log(mass)
+    });
+    let landed = |values: Tensor| match &less {
+        Some(less) => values - less,
+        None => values,
+    };
+    let chosen = landed(reshape(scalar_gather(row, reshape(token, [1])), [1]));
+    if top == 0 {
+        return Landed {
+            logprobs: chosen,
+            ids: None,
+        };
+    }
+    let (values, ids) = top_k(row, top);
+    Landed {
+        logprobs: concat_f32(&chosen, &landed(values), top),
+        ids: Some(cast(&ids, dtype::i32)),
+    }
+}
+
+/// A knob is one value, an f32 scalar every op mixes in unrounded.
+fn knob(t: &Tensor) -> Tensor {
+    if t.shape().is_scalar() {
+        t.clone()
+    } else {
+        reshape(t, [])
+    }
+}
+
+/// The lanes of `logits` a draw at `inverse` is made from, where `k` cuts any.
+fn cut(logits: &Tensor, inverse: &Tensor, k: &Knobs) -> Option<Tensor> {
+    let mut keep: Option<Tensor> = None;
+    if k.top_k.is_some() || k.top_p.is_some() || k.min_p.is_some() {
+        // The cuts read bf16 probabilities of the scaled row.
+        let probs = cut_probabilities(logits, inverse);
+        if let Some(min_p) = &k.min_p {
+            let floor = reduce_max(&probs) * knob(min_p);
+            keep = Some(ge(&probs, floor));
+        }
+        if let Some(top_k) = &k.top_k {
+            let ranked = pivot_threshold(&probs, rank_le(top_k));
+            keep = Some(match keep {
+                Some(k) => and(&k, &ranked),
+                None => ranked,
+            });
+        }
+        if let Some(top_p) = &k.top_p {
+            let nucleus = pivot_threshold(&probs, cummass_le(top_p));
+            keep = Some(match keep {
+                Some(k) => and(&k, &nucleus),
+                None => nucleus,
+            });
+        }
+    }
+    keep
+}
+
+fn drawn(logits: &Tensor, keep: Option<Tensor>, inverse: &Tensor, r: &Tensor) -> Tensor {
+    match keep {
+        Some(keep) => gumbel_argmax(logits, keep, inverse, r),
+        None => gumbel_argmax(logits, true, inverse, r),
+    }
+}
+
+/// The token each of `rows` rows of `logits` (`[rows, vocab]`) says next, as
+/// `[rows]` i32: its argmax, or, at a temperature, [`sample`]'s own draw from
+/// the row cut as `k` says, row `j` under `r` with `j` more fires counted. So
+/// a verify that draws every row and keeps the drafts that equal their row's
+/// draw writes what a fire a row would have drawn: a draft is kept with the
+/// probability the cut row gives it, and one refused is replaced by a draw
+/// from the rest of that row. `k`'s penalties and logprobs are not read.
+#[must_use]
+pub fn says(logits: &Tensor, rows: u32, vocab: u32, k: &Knobs, r: Option<&Tensor>) -> Tensor {
+    let logits = reshape(logits, [rows, vocab]);
+    let (Some(inverse), Some(r)) = (&k.temperature, r) else {
+        return reshape(reduce_argmax(&logits), [rows]);
+    };
+    let inverse = knob(inverse);
+    let at = iota(rows);
+    let mut said = broadcast(0i32, [rows]);
+    for j in 0..rows {
+        let row = reshape(gather(&logits, Tensor::constant([j])), [vocab]);
+        let keep = cut(&row, &inverse, k);
+        let token = drawn(&row, keep, &inverse, &(r + Tensor::constant([0u32, j])));
+        said = select(
+            eq(&at, broadcast(j, [rows])),
+            broadcast(reshape(token, []), [rows]),
+            &said,
+        );
+    }
+    said
+}
+
+/// `row` less its max rounded to bf16, as a bf16 row: a softmax does not
+/// see the shift, and the row's largest values, which decide it, round near
+/// zero, where a bf16 is finest (a logit of 20
 /// rounded alone is 1/16 off, its shifted value a few thousandths).
 fn shifted(row: &Tensor) -> Tensor {
     row - cast(reduce_max(row), dtype::bf16)

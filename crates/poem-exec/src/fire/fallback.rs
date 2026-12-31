@@ -35,16 +35,42 @@ fn answer_at(
         .map(|row| row.fallback)
 }
 
+/// Whether the runs of a region of `mask` are copied together at `bucket`:
+/// the answer is its mask's, whichever region of it the table names.
 #[must_use]
 pub fn copies(compiled: &CompiledModel, axis: RowAxis, mask: &ClassSet, bucket: u32) -> bool {
-    compiled
-        .template()
-        .iter()
-        .enumerate()
-        .filter(|(at, region)| &region.mask == mask && compiled.axis_of(*at) == axis)
-        .any(|(_, region)| {
-            answer_at(compiled, axis, region.nodes.clone(), bucket) == Some(Fallback::Copy)
-        })
+    of_mask(compiled, axis, mask).any(|region| {
+        answer_at(compiled, axis, region.nodes.clone(), bucket) == Some(Fallback::Copy)
+    })
+}
+
+/// The regions [`copies`] answers for at some bucket, each kind once, by its
+/// axis and mask: what a load lays room for. Found in one pass over the
+/// regions, a load asking it of every one.
+#[must_use]
+pub fn ever_copied(compiled: &CompiledModel) -> Vec<(RowAxis, &ClassSet)> {
+    let mut found: Vec<(RowAxis, &ClassSet)> = Vec::new();
+    for (at, region) in compiled.template().iter().enumerate() {
+        let axis = compiled.axis_of(at);
+        let copied = compiled.fallback_for(axis).is_some_and(|table| {
+            (table.rows.iter())
+                .any(|row| row.fallback == Fallback::Copy && region.nodes.contains(&row.node))
+        });
+        if copied && !found.contains(&(axis, &region.mask)) {
+            found.push((axis, &region.mask));
+        }
+    }
+    found
+}
+
+fn of_mask<'a>(
+    compiled: &'a CompiledModel,
+    axis: RowAxis,
+    mask: &'a ClassSet,
+) -> impl Iterator<Item = &'a Region> {
+    (compiled.template().iter().enumerate())
+        .filter(move |(at, region)| &region.mask == mask && compiled.axis_of(*at) == axis)
+        .map(|(_, region)| region)
 }
 
 pub trait Serve {
@@ -451,7 +477,6 @@ mod tests {
             max_lanes: 8,
             max_tokens: 4096,
             buckets: vec![64, 4096],
-            max_adapters: 0,
             readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
             lane_readouts: 0,
         };

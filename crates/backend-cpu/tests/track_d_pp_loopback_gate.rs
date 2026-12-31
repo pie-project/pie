@@ -269,6 +269,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
                 inbound_cells: Vec::new(),
             }],
             barrier: false,
+            cleared: engine::fire::TOP_RUNG,
         })
         .expect("oracle fire");
     let oracle_bits: Vec<Vec<u32>> = oracle_ack.steps[0]
@@ -319,6 +320,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
             inbound_cells: Vec::new(),
         }],
         barrier: false,
+        cleared: engine::fire::TOP_RUNG,
     };
     let (pkt0, pkt1) = (overlay_pkt(stage0_step), overlay_pkt(oracle_step));
     let (res0, res1) = std::thread::scope(|s| {

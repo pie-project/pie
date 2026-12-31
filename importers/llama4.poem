@@ -2,11 +2,10 @@
 # `models/llama4.poem` makes: Hugging Face safetensors, multimodal
 # (`language_model.model.`, `vision_model.`, `multi_modal_projector.`) or
 # text-only (`model.`), its experts stacked (as released, gate and up fused)
-# or expert by expert. Each weight is read under its canonical name, the
+# or, by mlx, apart) or expert by expert. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("../models/llama4.poem", "config")
-load("./lib/codec.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
 
 def at(x, path):
     """The field at `path` below `x`, None where a step is None."""
@@ -19,7 +18,8 @@ def at(x, path):
 def read_moe(b, f, n, c):
     """A routed layer's router, shared expert and experts: stacked (gate
     and up fused, as released, stored `[experts, hidden, 2 * inter]` or
-    already `[experts, 2 * inter, hidden]`) or expert by expert."""
+    already `[experts, 2 * inter, hidden]`; or gate and up apart, as mlx
+    stores them) or expert by expert."""
     read_weight(b, f.router, n("feed_forward.router.weight"))
     read_weight(b, f.shared.gate, n("feed_forward.shared_expert.gate_proj.weight"))
     read_weight(b, f.shared.up, n("feed_forward.shared_expert.up_proj.weight"))
@@ -27,26 +27,28 @@ def read_moe(b, f, n, c):
     gu_name = n("feed_forward.experts.gate_up_proj")
     dn_name = n("feed_forward.experts.down_proj")
     count = f.gate.shape[0]
-    probing = not b.reads_weights
     stacked = has(gu_name)
     upright = stacked and shape(gu_name)[1] == 2 * c.moe_inter and shape(gu_name)[2] == c.hidden
-    if probing or (stacked and upright):
+    apart = has(n("feed_forward.experts.gate_proj.weight"))
+    if upright:
         read_fused(b, [f.gate, f.up], gu_name, axis = 1)
         read_tensor(b, f.down, dn_name)
-    if probing or (stacked and not upright):
+    elif stacked:
         inter, hidden = c.moe_inter, c.hidden
 
         def leg(name, at, width, rows, cols):
-            enc = stored(name)
             per = lambda e: src(name).slice(0, e, 1)
             if at != None:
                 per = lambda e: src(name).slice(0, e, 1).slice(2, at, width)
-            return lambda: concat(0, [per(e).permute([1, rows, cols], [0, 2, 1], enc) for e in range(count)])
+            return lambda: concat(0, [per(e).permute([1, rows, cols], [0, 2, 1], stored(name)) for e in range(count)])
 
         read_expr(b, f.gate, gu_name, leg(gu_name, 0, inter, hidden, inter))
         read_expr(b, f.up, gu_name, leg(gu_name, inter, inter, hidden, inter))
         read_expr(b, f.down, dn_name, leg(dn_name, None, None, inter, hidden))
-    if probing or not stacked:
+    elif apart:
+        for w, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+            read_tensor(b, w, n("feed_forward.experts.{}.weight".format(leaf)))
+    else:
         e = lambda i, leaf: n("feed_forward.experts.{}.{}.weight".format(i, leaf))
         read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
         read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
@@ -58,16 +60,12 @@ def read_tower(b, t, depth):
     tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
     tensor("patch_embed", "vision_model.patch_embedding.linear.weight")
     pos_name = "vision_model.positional_embedding_vlm"
-    pos = at(t, "pos_embed")
+    pos, cls_pos = at(t, "pos_embed"), at(t, "cls_pos")
 
-    def positions():
-        # Stored with a class token's row first, which no patch reads.
-        rows = pos.shape[0]
-        if shape(pos_name)[0] == rows + 1:
-            return src(pos_name).slice(0, 1, rows)
-        return src(pos_name)
-
-    read_expr(b, pos, pos_name, positions, part = "vision")
+    # The class row's position is stored after the patches'.
+    read_expr(b, pos, pos_name, lambda: src(pos_name).slice(0, 0, pos.shape[0]), part = "vision")
+    read_expr(b, cls_pos, pos_name, lambda: src(pos_name).slice(0, pos.shape[0], 1).transmute(cls_pos.shape, stored(pos_name)), part = "vision")
+    tensor("cls", "vision_model.class_embedding")
     tensor("ln_pre.w", "vision_model.layernorm_pre.weight")
     tensor("ln_pre.bias", "vision_model.layernorm_pre.bias")
     tensor("ln_post.w", "vision_model.layernorm_post.weight")
@@ -116,23 +114,27 @@ def read_safetensors(b, s, c, trunk, head_name, tower = None):
 def routed_at(trunk):
     return has(trunk + "layers.0.feed_forward.router.weight") or has(trunk + "layers.1.feed_forward.router.weight")
 
-def checkpoints(b, s, m):
-    """The formats a Llama 4 release is read in, onto the model `m` (`config(**m.args)`
-    its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a Llama 4 release is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     t = getattr(c, "vision", None)
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: routed_at("language_model.model."),
             extra = lambda b, s: read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", tower = t),
         ),
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: routed_at("model."),
             extra = lambda b, s: read_safetensors(b, s, c, "model.", "lm_head.weight"),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"layers.*.mlp.router": dtype.bf16}
+
+# The file that answers for it.
+serves = "llama.wasm"

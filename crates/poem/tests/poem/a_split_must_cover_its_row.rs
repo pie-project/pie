@@ -11,7 +11,7 @@ fn traced(split: &str) -> anyhow::Result<()> {
 def forward(s, inputs):
     x = s.embed(inputs.tokens()).cast(dtype.f32)
     pose, _ = ops.gather.split_cols({split}, [9, 55])
-    output("pose", ops.gather.rows(pose, inputs.readout_rows()))
+    output("pose", pose.read())
 
 def model():
     return program(struct(embed = embed(32, 64)), forward)

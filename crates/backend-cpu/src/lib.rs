@@ -107,6 +107,16 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
         }
         Ok(bytes.as_chunks::<N>().0.iter().copied().map(f).collect())
     }
+    // A table of whole numbers (experts, ids) is held as `f32` too, which
+    // tells them apart below 2^24.
+    fn whole(values: Vec<f32>) -> Result<Vec<f32>> {
+        match values.iter().find(|v| v.abs() >= 16_777_216.0) {
+            Some(past) => Err(Error::Load(format!(
+                "cpu backend holds a whole number as f32, exact below 2^24, and a plane holds {past}"
+            ))),
+            None => Ok(values),
+        }
+    }
     match leaf {
         ztensor::Leaf::F32 => decode::<4>("F32", bytes, expected, f32::from_le_bytes),
         ztensor::Leaf::BF16 => decode::<2>("BF16", bytes, expected, |c| {
@@ -116,6 +126,12 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
             f16_to_f32(u16::from_le_bytes(c))
         }),
         ztensor::Leaf::F64 => decode::<8>("F64", bytes, expected, |c| f64::from_le_bytes(c) as f32),
+        ztensor::Leaf::I32 => whole(decode::<4>("I32", bytes, expected, |c| {
+            i32::from_le_bytes(c) as f32
+        })?),
+        ztensor::Leaf::I64 => whole(decode::<8>("I64", bytes, expected, |c| {
+            i64::from_le_bytes(c) as f32
+        })?),
         other => Err(Error::Load(format!(
             "cpu backend does not yet decode ztensor leaf {other:?}"
         ))),
@@ -208,12 +224,13 @@ fn weights_by_contract(
             .iter()
             .map(|&d| u64::try_from(d).unwrap_or(u64::MAX))
             .collect();
-        if lands != param.shape {
+        let shape = forward::by_weights(param.clone()).shape;
+        if lands != shape {
             return Err(said(
                 &format!("`{}`", param.name),
                 &format!(
-                    "lands as {:?}, but the trace declares {:?}",
-                    decl.shape, param.shape
+                    "lands as {:?}, but the trace declares {shape:?}",
+                    decl.shape
                 ),
             ));
         }
@@ -221,9 +238,10 @@ fn weights_by_contract(
             .tensors
             .get(&param.name)
             .ok_or_else(|| said(&format!("`{}`", param.name), &"not landed"))?;
-        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
+        let expected: usize = shape.iter().copied().product::<u64>() as usize;
         if let checkpoint::types::Encoding::Quant(spec) = &decl.encoding
-            && let Some(bits) = offset_binary_bits(spec.scheme)
+            && (offset_binary_bits(spec.scheme).is_some()
+                || spec.scheme == checkpoint::types::QuantScheme::Mxfp4E2M1E8M0)
         {
             let gains = plan
                 .attachments
@@ -232,10 +250,24 @@ fn weights_by_contract(
                 .and_then(|a| plan.tensors.iter().find(|d| d.id == a.scale_tensor))
                 .and_then(|d| host.tensors.get(&d.name))
                 .ok_or_else(|| said(&format!("`{}`", param.name), &"lands no gains"))?;
-            let vals =
-                offset_binary_f32(bits, spec.normalized_group_size(), bytes, gains, expected)
-                    .map_err(|why| said(&format!("`{}`", param.name), &why))?;
+            let vals = match offset_binary_bits(spec.scheme) {
+                Some(bits) => {
+                    offset_binary_f32(bits, spec.normalized_group_size(), bytes, gains, expected)
+                }
+                None => checkpoint::codec::mxfp4::decode(bytes, gains).map_err(|e| e.to_string()),
+            }
+            .map_err(|why| said(&format!("`{}`", param.name), &why))?;
             weight_bytes = weight_bytes.saturating_add((bytes.len() + gains.len()) as u64);
+            decoded.insert(param.name.clone(), Arc::new(vals));
+            continue;
+        }
+        // The exponents of coded blocks, a plane beside them: each the power
+        // of two it holds.
+        if decl.encoding == checkpoint::types::Encoding::Raw(checkpoint::types::DType::E8m0) {
+            let vals = (bytes.iter())
+                .map(|&e| checkpoint::codec::mxfp8::e8m0_scale(e))
+                .collect();
+            weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
             decoded.insert(param.name.clone(), Arc::new(vals));
             continue;
         }
@@ -243,10 +275,16 @@ fn weights_by_contract(
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16) => ztensor::Leaf::BF16,
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::F16) => ztensor::Leaf::F16,
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::F32) => ztensor::Leaf::F32,
+            checkpoint::types::Encoding::Raw(checkpoint::types::DType::I32) => ztensor::Leaf::I32,
+            checkpoint::types::Encoding::Raw(checkpoint::types::DType::I64) => ztensor::Leaf::I64,
             ref other => {
                 return Err(said(
                     &format!("`{}`", param.name),
-                    &format!("lands {other:?}, which the cpu backend does not decode"),
+                    &format!(
+                        "lands {other:?}, which the cpu engine does not decode: import its \
+                         release at floats, `ztensor import --arch <file.poem> -a dtype=bf16 \
+                         <release> -o <out.zt>` (or `dtype=f32`)"
+                    ),
                 ));
             }
         };
@@ -287,12 +325,12 @@ fn weights_of_slices(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
             ))
         })?;
         let stored = &tensor.entry().shape;
-        if *stored != param.shape {
+        let shape = forward::by_weights(param.clone()).shape;
+        if *stored != shape {
             return Err(Error::Load(format!(
-                "checkpoint {} stores `{}` as {stored:?}, but the trace declares {:?}",
+                "checkpoint {} stores `{}` as {stored:?}, but the trace declares {shape:?}",
                 path.display(),
-                param.name,
-                param.shape
+                param.name
             )));
         }
         let expected: usize = stored.iter().copied().product::<u64>() as usize;
@@ -364,16 +402,20 @@ pub struct CpuBackend {
     template_forward: Option<Forward>,
     /// The guest inputs the loaded model reads, by the id a lane's feed names.
     input_decls: Vec<poem_ir::InputDecl>,
+    /// Each of [`Self::input_decls`]' place among its trace's inputs.
+    input_ids: Vec<u32>,
     /// The loaded model's lane classes: a voxel lane's patch, where its
     /// token rows are patches of its clip.
     lane_classes: poem_ir::LaneClasses,
+    /// What the loaded model reads of a lane beside its tokens.
+    feeds: poem_exec::feeds::Feeds,
     /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
     slots: BTreeMap<u32, Forward>,
     /// Physical page IDs currently hydrated in `slots[slot]`.
     slot_pages: BTreeMap<u32, Vec<u32>>,
-    /// Per-page serialized KV (+ hybrid recurrent) bytes keyed by physical `page_id`
-    /// in canonical [`state::ShardLayout`] order for `Shard -> Pool -> Shard` P/D.
-    kv_page_store: BTreeMap<u32, Vec<u8>>,
+    /// What each page holds, by its physical `page_id`: rows shared with the
+    /// slot's forward that made them.
+    kv_page_store: BTreeMap<u32, crate::forward::Page>,
     /// Canonical per-shard layout populated at `Open`.
     shard_layout: Option<state::ShardLayout>,
     /// Per-`WaveSlot` last staged [`StepControl`].
@@ -382,6 +424,12 @@ pub struct CpuBackend {
     pages: BTreeMap<(PageKind, u32), PageState>,
     /// Logical records tracked by ID.
     records: BTreeMap<u32, PageState>,
+    /// The recurrent state each record holds, as its last fire left it: a
+    /// fire takes its lane's from here and leaves it here, a slot's forward
+    /// carrying none between fires.
+    states: BTreeMap<u32, Arc<crate::forward::Carried>>,
+    /// The bytes one of them takes ([`forward::record_bytes`]).
+    record_bytes: u64,
     /// Simulated device page capacity for budget/eviction testing.
     target_capacity_pages: u32,
     next_fire_id: u64,
@@ -414,7 +462,9 @@ impl CpuBackend {
             max_fire_tokens: 2048,
             template_forward: None,
             input_decls: Vec::new(),
+            input_ids: Vec::new(),
             lane_classes: poem_ir::LaneClasses::default(),
+            feeds: poem_exec::feeds::Feeds::default(),
             slots: BTreeMap::new(),
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
@@ -422,6 +472,8 @@ impl CpuBackend {
             wave_controls: BTreeMap::new(),
             pages: BTreeMap::new(),
             records: BTreeMap::new(),
+            states: BTreeMap::new(),
+            record_bytes: 0,
             target_capacity_pages: 4096,
             next_fire_id: 1,
             fault_on_frame: None,
@@ -575,28 +627,50 @@ impl CpuBackend {
         Ok(self.slots.get_mut(&slot).expect("slot just inserted"))
     }
 
+    /// The kv pages' room `pages` pages and `records` records take.
+    fn room_of(&self, pages: usize, records: usize) -> u32 {
+        let records = (records as u64).saturating_mul(u64::from(self.pool_shape().record_pages()));
+        u32::try_from((pages as u64).saturating_add(records)).unwrap_or(u32::MAX)
+    }
+
     fn reclaim_droppable_if_over_budget(&mut self) {
-        let total = u32::try_from(self.pages.len()).unwrap_or(u32::MAX);
-        if total <= self.target_capacity_pages {
-            return;
-        }
-        let excess = (total - self.target_capacity_pages) as usize;
+        let mut over = self
+            .room_of(self.pages.len(), self.records.len())
+            .saturating_sub(self.target_capacity_pages);
+        let a_record = self.pool_shape().record_pages();
         let mut to_evict: BTreeMap<PageKind, Vec<u32>> = BTreeMap::new();
-        let mut removed = 0usize;
+        let idle = |state: PageState| matches!(state, PageState::Unpinned(mode) if mode.is_idle());
         for (&(kind, page), &state) in &self.pages {
-            if removed >= excess {
+            if over == 0 {
                 break;
             }
-            if matches!(state, PageState::Unpinned(mode) if mode.is_idle()) {
+            if idle(state) {
                 to_evict.entry(kind).or_default().push(page);
-                removed += 1;
+                over -= 1;
+            }
+        }
+        for (&id, &state) in &self.records {
+            if over == 0 {
+                break;
+            }
+            if idle(state) {
+                to_evict.entry(PageKind::Record).or_default().push(id);
+                over = over.saturating_sub(a_record);
             }
         }
         for (kind, pages) in to_evict {
             for &p in &pages {
-                self.pages.remove(&(kind, p));
-                if kind == PageKind::Kv {
-                    self.kv_page_store.remove(&p);
+                match kind {
+                    PageKind::Record => {
+                        self.records.remove(&p);
+                        self.states.remove(&p);
+                    }
+                    _ => {
+                        self.pages.remove(&(kind, p));
+                        if kind == PageKind::Kv {
+                            self.kv_page_store.remove(&p);
+                        }
+                    }
                 }
             }
             self.emit(ShardEvent::EvictedDroppable { kind, pages });
@@ -604,13 +678,11 @@ impl CpuBackend {
     }
 
     fn pinned_page_count(&self) -> u32 {
-        u32::try_from(
-            self.pages
-                .values()
-                .filter(|&&s| s == PageState::Pinned)
-                .count(),
+        let pinned = |state: &&PageState| **state == PageState::Pinned;
+        self.room_of(
+            self.pages.values().filter(pinned).count(),
+            self.records.values().filter(pinned).count(),
         )
-        .unwrap_or(u32::MAX)
     }
 
     fn resolve_step_control(
@@ -650,44 +722,47 @@ impl CpuBackend {
         Ok(())
     }
 
-    /// The kv list's page and chunk, `(page bytes, chunk bytes)`: a page at
-    /// the bytes this load's layout states it at
-    /// ([`state::ShardLayout::page_bytes`], the bytes it exports and imports
-    /// as), one a chunk, in chunks of at least 2 MiB (matching GPU pool
-    /// granularity) so guest Eta samplers over large vocabularies (e.g. 152K+
-    /// logits) always fit in state room. The pool is logical here (a page's
-    /// rows live in its slot's lanes and `kv_page_store`; no chunk is
-    /// allocated), so one page a chunk costs nothing, and the runtime, which
-    /// counts a budget in whole chunks of the list, counts it in pages: every
-    /// page of [`Self::target_capacity_pages`] is one a take reaches.
-    fn kv_page(&self) -> (u64, u64) {
-        let page_bytes = self
-            .shard_layout
-            .as_ref()
-            .map_or(0, state::ShardLayout::page_bytes);
-        (page_bytes, page_bytes.max(2 * 1024 * 1024))
+    /// How this load's pool is laid ([`PoolShape`]).
+    fn pool_shape(&self) -> PoolShape {
+        let Some(trace) = &self.trace else {
+            return PoolShape::of(0, 0);
+        };
+        PoolShape::of(
+            crate::forward::page_bytes(trace, self.page_size),
+            self.record_bytes,
+        )
     }
 
     fn build_chunk_facts(&self, page_size: u32) -> ChunkFacts {
-        let (page_bytes, chunk_bytes) = self.kv_page();
-        let kv_chunks = self.target_capacity_pages.max(32);
-        let total_chunks = 1u32.saturating_add(kv_chunks);
-        let kv_shape = SlotShape {
-            id: ShapeId(0),
-            kind: SlotKind::List {
-                tokens: page_size,
-                rate: 1,
-                window: None,
-            },
-            slot_bytes: page_bytes,
-            slots_per_chunk: 1,
+        let pool = self.pool_shape();
+        let state_chunks = (self.target_capacity_pages / pool.pages_a_chunk).max(32);
+        let total_chunks = 1u32.saturating_add(state_chunks);
+        let shape = |id: u32, kind: SlotKind, slot_bytes: u64, slots_per_chunk: u32| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes,
+            slots_per_chunk,
             sets_per_working_set: 1,
             rows: Vec::new(),
             pinned: None,
             role: SlotRole::State,
         };
+        let kv = SlotKind::List {
+            tokens: page_size,
+            rate: 1,
+            window: None,
+        };
+        let mut shapes = vec![shape(0, kv, pool.page_bytes, pool.pages_a_chunk)];
+        if pool.record_bytes > 0 {
+            let pieces = pool.record_pieces();
+            let kind = SlotKind::Fixed { pieces };
+            shapes.push(match pieces {
+                1 => shape(1, kind, pool.record_bytes, pool.records_a_chunk()),
+                _ => shape(1, kind, pool.chunk_bytes, 1),
+            });
+        }
         ChunkFacts {
-            chunk_bytes,
+            chunk_bytes: pool.chunk_bytes,
             total_chunks,
             segment_chunks: total_chunks,
             segments: SegmentFacts {
@@ -700,10 +775,157 @@ impl CpuBackend {
                 first: 0,
                 chunks: 1,
             }],
-            shapes: vec![kv_shape],
+            shapes,
+            record_bytes: pool.record_bytes,
             ..ChunkFacts::default()
         }
     }
+}
+
+/// How the pool is laid: kv pages and records in one run of chunks. It is
+/// logical here (a page's rows lie in its slot's lanes and in
+/// `kv_page_store`, a record's in `states`; no chunk is allocated), and the
+/// room of both is counted in kv pages, as the runtime counts a budget.
+#[derive(Clone, Copy, Debug)]
+struct PoolShape {
+    /// A kv page as the page store holds it ([`forward::page_bytes`]).
+    page_bytes: u64,
+    /// A record as `states` holds it ([`forward::record_bytes`]); 0 where
+    /// the load carries no recurrent state.
+    record_bytes: u64,
+    /// At least 2 MiB, as a GPU's pool, so a guest's program over a large
+    /// vocabulary (152K logits and more) fits its state room.
+    chunk_bytes: u64,
+    /// 1 where no record shares the chunks: the runtime counts a budget in
+    /// whole chunks, so every page of the target is one a take reaches.
+    /// Beside records as many as fill one, so a page and a record are
+    /// counted at their own bytes.
+    pages_a_chunk: u32,
+}
+
+impl PoolShape {
+    fn of(page_bytes: u64, record_bytes: u64) -> PoolShape {
+        let chunk_bytes = page_bytes.max(2 * 1024 * 1024);
+        let pages_a_chunk = match (record_bytes, page_bytes) {
+            (0, _) | (_, 0) => 1,
+            _ => u32::try_from(chunk_bytes / page_bytes).unwrap_or(u32::MAX),
+        };
+        PoolShape {
+            page_bytes,
+            record_bytes,
+            chunk_bytes,
+            pages_a_chunk,
+        }
+    }
+
+    /// The chunk-sized pieces a record is cut in where it fills more than
+    /// one chunk, else 1.
+    fn record_pieces(self) -> u32 {
+        u32::try_from(self.record_bytes.div_ceil(self.chunk_bytes)).unwrap_or(u32::MAX)
+    }
+
+    fn records_a_chunk(self) -> u32 {
+        u32::try_from(self.chunk_bytes / self.record_bytes.max(1))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+
+    fn record_chunks(self, records: u32) -> u32 {
+        match self.record_pieces() {
+            0 => 0,
+            1 => records.div_ceil(self.records_a_chunk()),
+            pieces => records.saturating_mul(pieces),
+        }
+    }
+
+    /// The kv pages whose room a record takes.
+    fn record_pages(self) -> u32 {
+        match self.record_pieces() {
+            0 => 0,
+            1 => self.pages_a_chunk.div_ceil(self.records_a_chunk()),
+            pieces => pieces.saturating_mul(self.pages_a_chunk),
+        }
+    }
+
+    /// The kv pages that count the room of `lanes` sequences of `pages`
+    /// pages, each with its records, in whole chunks.
+    fn target(self, pages: u32, lanes: u32) -> u32 {
+        (pages.saturating_mul(lanes))
+            .div_ceil(self.pages_a_chunk)
+            .saturating_add(
+                self.record_chunks(lanes.saturating_mul(crate::forward::RECORDS_A_SEQUENCE)),
+            )
+            .saturating_mul(self.pages_a_chunk)
+    }
+
+    /// The kv pages that count what `bytes` hold, at least one.
+    fn target_of(self, bytes: u64) -> u32 {
+        let pages = match (self.record_bytes, self.page_bytes) {
+            (0, 0) => bytes / self.chunk_bytes,
+            (0, page) => bytes / page,
+            _ => (bytes / self.chunk_bytes).saturating_mul(u64::from(self.pages_a_chunk)),
+        };
+        u32::try_from(pages.max(1)).unwrap_or(u32::MAX)
+    }
+}
+
+/// The picture of lane `at` of `step`, where it has one, as lane `of`'s.
+fn picture_of(
+    step: &engine::fire::Step,
+    at: usize,
+    of: usize,
+) -> impl Iterator<Item = engine::fire::StepMedia> {
+    (step.media.iter())
+        .filter(move |media| media.lane as usize == at)
+        .cloned()
+        .map(move |mut media| {
+            media.lane = of as u32;
+            media
+        })
+}
+
+/// Whether `layer` is a recurrent state's, which a record holds and no page.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_state(layer: &state::LayerLayout) -> bool {
+    matches!(layer.kind, state::LayerKind::Recurrent { .. })
+}
+
+/// The recurrent states of `layout`, each number the `f32` this engine holds
+/// it as, whatever its cache states it in.
+#[cfg(not(target_arch = "wasm32"))]
+fn states_of(layout: &state::ShardLayout) -> state::ShardLayout {
+    let mut kept = layout.of_layers(is_state);
+    for layer in &mut kept.layers {
+        if let state::LayerKind::Recurrent { state_bytes } = &mut layer.kind
+            && let state::ElementEncoding::Dense { dtype_bits } = &mut layer.encoding
+        {
+            *state_bytes = *state_bytes * 32 / u64::from((*dtype_bits).max(1));
+            *dtype_bits = 32;
+        }
+    }
+    kept
+}
+
+/// Each state of `kept`: its cache, and where its bytes lie, and how many.
+#[cfg(not(target_arch = "wasm32"))]
+fn laid(kept: &state::ShardLayout) -> impl Iterator<Item = (usize, usize, usize)> {
+    let (offsets, _) = transport::reshard::shard_layer_offsets(kept);
+    (offsets.into_iter()).map(|(layer, (from, of))| {
+        let bytes = transport::reshard::layer_page_bytes(1, &of);
+        (layer as usize, from, bytes)
+    })
+}
+
+/// The state `bytes` holds, laid as `kept` lays it.
+#[cfg(not(target_arch = "wasm32"))]
+fn state_of(bytes: &[u8], kept: &state::ShardLayout) -> crate::forward::Carried {
+    let mut state = crate::forward::Carried::new();
+    for (layer, from, len) in laid(kept) {
+        state.resize(state.len().max(layer + 1), Vec::new());
+        let (held, _) = bytes[from..from + len].as_chunks::<4>();
+        state[layer] = held.iter().map(|&v| f32::from_le_bytes(v)).collect();
+    }
+    state
 }
 
 fn select_readout(out: &crate::forward::Output, readout: &Readout) -> Option<LaneReadout> {
@@ -767,12 +989,15 @@ struct MemberRows {
 
 /// A stream unit's outputs apart by member, by the row axis each output
 /// declares (`axis_of` its name): its token rows, its readouts, a row a
-/// lane, or its voxels. An output that lies on none of them, or whose rows
-/// are not its members' on its axis, is not split; it goes whole to the
-/// first member alone, so it is tapped and read out once.
+/// lane, or its voxels; to the members that write it alone (`writes`, a
+/// member and the output's name). An output that lies on none of them, or
+/// whose rows are not its members' on its axis (a clip pooled), is not split;
+/// it goes whole to the first member that writes it, so it is tapped and read
+/// out once.
 fn split_outputs(
     outs: Vec<crate::forward::Output>,
     axis_of: impl Fn(&str) -> Option<poem_ir::Dim>,
+    writes: impl Fn(usize, &str) -> bool,
     rows: &MemberRows,
 ) -> Vec<Vec<crate::forward::Output>> {
     use poem_ir::Dim;
@@ -789,12 +1014,26 @@ fn split_outputs(
             Some(Dim::Voxels) => Some(rows.voxels.clone()),
             _ => None,
         };
-        match counts.filter(|counts| {
+        // (one no class states is every member's)
+        let stated = (0..members).any(|member| writes(member, &out.name));
+        let own = |member: usize| !stated || writes(member, &out.name);
+        // (its writers' rows, or every member's, the others' unwritten)
+        let written = counts.as_ref().map(|counts| {
+            (counts.iter().enumerate())
+                .map(|(member, &rows)| if own(member) { rows } else { 0 })
+                .collect()
+        });
+        let counts = [written, counts].into_iter().flatten().find(|counts| {
             members > 1 && out.layers <= 1 && counts.iter().sum::<usize>() == out.rows
-        }) {
+        });
+        match counts {
             Some(counts) => {
                 let mut from = 0;
-                for (part, rows) in parts.iter_mut().zip(counts) {
+                for (member, (part, rows)) in parts.iter_mut().zip(counts).enumerate() {
+                    if !own(member) {
+                        from += rows;
+                        continue;
+                    }
                     let span = from * out.width..(from + rows) * out.width;
                     part.push(crate::forward::Output {
                         name: out.name.clone(),
@@ -809,19 +1048,35 @@ fn split_outputs(
                     from += rows;
                 }
             }
-            None => parts[0].push(out),
+            None => {
+                let writer = (0..members).find(|&member| own(member)).unwrap_or(0);
+                parts[writer].push(out);
+            }
         }
     }
     parts
 }
 
 /// A step's stream units ([`CpuBackend::stream_unit`]): each lane that
-/// feeds guest inputs or carries a clip, with every lane of its attention
-/// group, and each lane's unit.
-fn stream_units(step: &engine::fire::Step) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
+/// feeds guest inputs, carries a clip or a picture, states a mask over its
+/// group, or has rows whose positions are not their places in its kv (those past a picture), with
+/// every lane of its attention group, and each lane's unit.
+fn stream_units(
+    step: &engine::fire::Step,
+    control: &StepControl,
+) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
     let lanes = &step.lanes;
+    let apart = |at: usize| {
+        let rows = control.qo_indptr[at] as usize..control.qo_indptr[at + 1] as usize;
+        let stated = control.positions.get(rows).unwrap_or_default();
+        !lanes[at].kv_less && (stated.iter().zip(lanes[at].kv.held..)).any(|(&p, slot)| p != slot)
+    };
     let carries = |at: usize| {
-        !lanes[at].inputs.is_empty() || step.voxels.iter().any(|v| v.lane as usize == at)
+        !lanes[at].inputs.is_empty()
+            || (lanes[at].kv_less && lanes[at].mask.is_some())
+            || step.voxels.iter().any(|v| v.lane as usize == at)
+            || step.media.iter().any(|m| m.lane as usize == at)
+            || apart(at)
     };
     let mut unit_of: Vec<Option<usize>> = vec![None; lanes.len()];
     let mut units: Vec<Vec<usize>> = Vec::new();
@@ -841,6 +1096,39 @@ fn stream_units(step: &engine::fire::Step) -> (Vec<Vec<usize>>, Vec<Option<usize
         units.push(members);
     }
     (units, unit_of)
+}
+
+/// The mask `lane` states, over its group's rows where it keeps no state, or
+/// the places of its cache each of its `rows` rows reads: those committed,
+/// and of the rest the ones the mask admits.
+fn masks_of(
+    lane: &engine::fire::Lane,
+    rows: usize,
+) -> (
+    Option<poem_exec::fire::LaneMask>,
+    Option<poem_exec::fire::LaneMask>,
+) {
+    let Some(masking) = &lane.mask else {
+        return (None, None);
+    };
+    if lane.kv_less {
+        let rows = masking.masks().iter();
+        let rows = rows
+            .map(|mask| mask.admitted(0..mask.total).collect())
+            .collect();
+        return (Some(poem_exec::fire::LaneMask { rows }), None);
+    }
+    let folded = u64::from(lane.kv.folded.min(lane.kv.held));
+    let places = |mask: &engine::Mask| {
+        let buffered =
+            (mask.admitted(0..mask.total)).map(|span| span.start + folded..span.end + folded);
+        std::iter::once(0..folded).chain(buffered).collect()
+    };
+    let rows = match masking {
+        engine::Masking::Extent(mask) => vec![places(mask); rows],
+        engine::Masking::Rows(masks) => masks.iter().map(places).collect(),
+    };
+    (None, Some(poem_exec::fire::LaneMask { rows }))
 }
 
 fn eta_value(out: &crate::forward::Output) -> EtaValue {
@@ -878,8 +1166,28 @@ fn read_out_eta_value(out: &crate::forward::Output, readout: &Readout) -> EtaVal
     }
 }
 
+/// Whether a reading of `trace` reads patches of pictures.
+fn reads_patches(trace: &Trace) -> bool {
+    trace.values.iter().any(|decl| {
+        matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
+            if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Patches))
+    })
+}
+
+/// The doubling patch rungs to `top`, `top` the last.
+fn patch_rungs(top: u32) -> Vec<u32> {
+    std::iter::successors(Some(poem_compiler::PATCH_LATTICE_FLOOR), |r| {
+        r.checked_mul(2)
+    })
+    .take_while(|&r| r < top)
+    .chain(std::iter::once(top))
+    .collect()
+}
+
 /// The axes the cpu engine compiles `trace` at under `budgets`: its token
-/// budget and, where a reading reads a voxel axis, its voxel ladder, the
+/// budget; where one reads patches, their ceiling as stated, else the least
+/// ([`fit_budgets`] states what fits); and, where a reading reads a voxel
+/// axis, its voxel ladder, the
 /// ceiling stated (`max_voxels`) or fitted to the room `host` leaves its
 /// fires beside its lanes' sequences ([`poem_compiler::fit_voxels_by`], as
 /// every engine that carves no device store of its own fits it), a fire
@@ -899,14 +1207,26 @@ pub fn compile_axes_of(
         max_lanes,
         max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };
     if b.buckets.is_empty() {
         b.buckets = rungs_to(max_tokens);
     }
-    let axes = poem_compiler::Budgets::of(b);
+    let mut axes = poem_compiler::Budgets::of(b);
+    if reads_patches(trace) {
+        let most = (budgets
+            .max_patches
+            .unwrap_or(poem_compiler::PATCH_LATTICE_FLOOR))
+        .max(poem_compiler::PATCH_LATTICE_FLOOR);
+        axes = axes.with_patches(poem_compiler::PatchLadder {
+            max_patches: most,
+            buckets: patch_rungs(most),
+            max_images: (budgets.max_images)
+                .unwrap_or(most / poem_compiler::PATCH_LATTICE_FLOOR)
+                .max(1),
+        });
+    }
     let Some(ladder) =
         poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, max_lanes)
     else {
@@ -963,6 +1283,23 @@ pub struct HostRoom {
 }
 
 impl HostRoom {
+    /// The room of a load stated so, its weights resident already or not.
+    ///
+    /// # Errors
+    ///
+    /// A host tier stated (`[engine.memory] budget_host`): this engine's
+    /// device is the host, and its budget is `budget_device`.
+    pub fn stated(
+        residency: &engine::Residency,
+        weights_held: bool,
+    ) -> std::result::Result<HostRoom, String> {
+        engine::DeviceMemory::Hosts.host_tier(residency.host_kv_budget)?;
+        Ok(HostRoom {
+            device: residency.device,
+            weights_held,
+        })
+    }
+
     /// The bytes `trace`'s fires may take.
     ///
     /// # Errors
@@ -975,7 +1312,10 @@ impl HostRoom {
         let weights: u64 = trace
             .params
             .iter()
-            .map(|param| param.shape.iter().product::<u64>().saturating_mul(4))
+            .map(|param| {
+                let held = forward::by_weights(param.clone());
+                held.shape.iter().product::<u64>().saturating_mul(4)
+            })
             .sum();
         let resident = if self.weights_held { weights } else { 0 };
         Ok(self
@@ -993,21 +1333,151 @@ fn rungs_to(top: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The voxel ceiling a load must hold for the input that asks the most of it.
+struct LeastVoxels {
+    /// Rows of the widest voxel value.
+    rows: u32,
+    input: String,
+    /// The voxels of `input` a lane always brings: its exact count, or a tile.
+    needs: u64,
+}
+
+/// The least voxel ceiling at which every input of `trace` that states an
+/// exact count or a tile is read; `None` where none does, or where the model
+/// draws nothing and serves its text without them.
+///
+/// # Errors
+///
+/// Where a ceiling is stated and holds less, by the input's name.
+fn least_voxels(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+    host: HostRoom,
+) -> std::result::Result<Option<LeastVoxels>, String> {
+    let clips = budgets.max_clips.unwrap_or(1).max(1);
+    if poem_compiler::VoxelLadder::of(trace, None, Some(clips), 1).is_none() {
+        return Ok(None);
+    }
+    let mut rows = budgets.max_voxels.unwrap_or(1);
+    let mut least = None;
+    loop {
+        let mut at = budgets.clone();
+        (at.max_tokens, at.max_lanes, at.buckets) = (1, 1, vec![1]);
+        at.max_voxels = Some(rows);
+        let axes = compile_axes_of(trace, &at, host)?;
+        // (a model no plan holds is refused by the fit, which says why)
+        let Ok(compiled) =
+            poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
+        else {
+            return Ok(None);
+        };
+        let past = (poem_exec::feeds::exact_past(trace, &compiled).into_iter())
+            .chain(poem_exec::feeds::tiles_past(trace, &compiled))
+            .max_by_key(|past| past.needs.div_ceil(past.holds.max(1)));
+        let Some(past) = past else {
+            return Ok(least);
+        };
+        // (the text a drawing program reads alone is its prompt, no answer)
+        if !trace.facts.draws && poem_exec::feeds::serves_text(trace, &compiled) {
+            tracing::warn!(
+                "`{}` is not held to the {} voxels of input `{}`: it serves its text alone where \
+                 they do not fit",
+                trace.name,
+                past.needs,
+                past.input
+            );
+            return Ok(None);
+        }
+        if budgets.max_voxels.is_some() {
+            return Err(format!(
+                "the voxel rows stated for `{}` (`max_voxels`, {rows}) hold {} voxels of input \
+                 `{}`, and a request always brings {}",
+                trace.name, past.holds, past.input, past.needs
+            ));
+        }
+        let more = u64::from(rows)
+            .saturating_mul(past.needs)
+            .div_ceil(past.holds.max(1));
+        rows = u32::try_from(more).map_err(|_| {
+            format!(
+                "`{}` always reads {} voxels of input `{}`, more than a fire can count",
+                trace.name, past.needs, past.input
+            )
+        })?;
+        least = Some(LeastVoxels {
+            rows,
+            input: past.input,
+            needs: past.needs,
+        });
+    }
+}
+
+/// The lanes one request of `trace` fires together: a lane for each of its
+/// streams that keeps no sequence of its own (a prompt's rows, a clip's, its
+/// sound's, which attend one another in one fire), over the reading of the
+/// most of them, twice where a prompt goes beside its negative
+/// ([`poem_ir::DefaultFire::lanes`], a pair where the program states no
+/// default size). One where its lanes fire alone.
+fn request_lanes(trace: &Trace, budgets: &engine::load::Budgets, host: HostRoom) -> u32 {
+    let Some(streams) = trace.facts.declared("stream") else {
+        return 1;
+    };
+    let mut at = budgets.clone();
+    (at.max_tokens, at.max_lanes, at.buckets) = (1, 1, vec![1]);
+    at.max_voxels = Some(budgets.max_voxels.unwrap_or(1));
+    let read = compile_axes_of(trace, &at, host).and_then(|axes| metadata_at(trace, &at, &axes));
+    // (a model no plan holds is refused by the fit, which says why)
+    let Ok((classes, inputs, _)) = read else {
+        return 1;
+    };
+    let mut requests = vec![poem_ir::Request::new(2, false)];
+    for switch in trace.facts.switches.iter().filter(|s| s.name != "stream") {
+        requests = (requests.iter())
+            .flat_map(|request| {
+                (switch.values.iter())
+                    .map(move |value| request.clone().switched(&switch.name, value))
+            })
+            .collect();
+    }
+    let together = |request: &poem_ir::Request| {
+        let beside = (streams.values.iter()).filter(|stream| {
+            let word = trace
+                .facts
+                .word(&request.clone().switched("stream", stream));
+            inputs.iter().any(|input| input.read_by(word))
+                && (classes.of(word)).is_some_and(|class| !class.reads_kv && !class.reads_state)
+        });
+        beside.count()
+    };
+    let most = requests.iter().map(together).max().unwrap_or(1);
+    if most < 2 {
+        return 1;
+    }
+    let pair = trace.facts.default_fire.map_or(2, |fire| fire.lanes.max(1));
+    u32::try_from(most).unwrap_or(u32::MAX).saturating_mul(pair)
+}
+
 /// `budgets` with the cpu engine's fire limits for `trace` fitted to the
 /// room `host` leaves, as a device's are fitted to its own: the token top
 /// is the widest rung (doubling, to the context) whose fire, held as this
-/// engine's forward holds it ([`forward::held_bytes`]), fits beside one
-/// sequence at the full context; the lanes the most (doubling, to the top)
+/// engine's forward holds it ([`forward::held_bytes`]), fits with the lanes
+/// one request fires together ([`request_lanes`]), a sequence at the full
+/// context each, or the pass no guest cuts at the program's
+/// default size ([`poem_ir::Facts::default_pass`]) where that is wider and
+/// fits; the lanes the most (doubling, to the top)
 /// whose sequences fit beside that fire, and a seat each; then the voxel
 /// ceiling, where the trace reads voxels and none is stated
-/// ([`compile_axes_of`]). A group fits once and states them, so every
+/// ([`compile_axes_of`]); and, before the lanes, the patches a fire's
+/// pictures may hold where the trace reads any. A group fits once and
+/// states them, so every
 /// shard compiles at them.
 ///
 /// # Errors
 ///
-/// Where the host's room cannot be read, or holds no fire of one row (and,
-/// for a voxel model, its voxel ceiling as stated, else its least rung)
-/// beside one sequence, by name.
+/// Where the host's room cannot be read, or holds no fire of one row, or of
+/// the lanes one request fires together (and,
+/// for a voxel model, its voxel ceiling as stated, else what its inputs
+/// always read, else its least rung) beside one sequence, by name.
 pub fn fit_budgets(
     trace: &Trace,
     budgets: &mut engine::load::Budgets,
@@ -1024,34 +1494,50 @@ pub fn fit_budgets(
     let context = budgets.max_context.max(1);
     let sequence = crate::forward::sequence_bytes(trace, context, budgets.page_size);
     let profile = poem_compiler::DeviceProfile::default();
+    let least = least_voxels(trace, budgets, host)?;
+    let together = request_lanes(trace, budgets, host);
     // A fire of `tokens` rows and `lanes` lanes beside the lanes' sequences,
-    // its voxels (where it reads them) at their stated ceiling or their floor.
-    let price = |tokens: u32, lanes: u32| -> u64 {
+    // its voxels (where it reads them) at their stated ceiling, or the least
+    // its inputs always read, or their floor.
+    let price = |tokens: u32, lanes: u32, patches| -> std::result::Result<u64, String> {
         let mut at = budgets.clone();
+        at.max_patches = patches;
         at.max_tokens = tokens;
         at.max_lanes = lanes;
         at.buckets = rungs_to(tokens);
-        at.max_voxels = Some(
-            budgets
-                .max_voxels
-                .unwrap_or(budgets.max_clips.unwrap_or(lanes).max(1)),
-        );
-        let held = compile_axes_of(trace, &at, host).ok().and_then(|axes| {
-            poem_compiler::compile_axes(trace, &axes, &profile)
-                .ok()
-                .map(|compiled| {
-                    crate::forward::held_bytes(trace, &compiled, &axes, context, budgets.page_size)
-                })
-        });
-        held.map_or(u64::MAX, |held| {
-            held.saturating_add(sequence.saturating_mul(u64::from(lanes)))
-        })
+        at.max_voxels = Some(budgets.max_voxels.unwrap_or_else(|| {
+            let floor = budgets.max_clips.unwrap_or(lanes).max(1);
+            least.as_ref().map_or(floor, |least| least.rows.max(floor))
+        }));
+        let axes = compile_axes_of(trace, &at, host)?;
+        let compiled =
+            poem_compiler::compile_axes(trace, &axes, &profile).map_err(|why| why.to_string())?;
+        let held = crate::forward::held_bytes(trace, &compiled, &axes, context, budgets.page_size);
+        Ok(held.saturating_add(sequence.saturating_mul(u64::from(lanes))))
     };
-    let tokens = rungs_to(context)
-        .into_iter()
-        .rev()
-        .find(|&tokens| price(tokens, 1) <= room)
+    let fits =
+        |tokens, lanes, patches| price(tokens, lanes, patches).is_ok_and(|bytes| bytes <= room);
+    let stated = budgets.max_patches;
+    let whole = trace.facts.default_pass().filter(|&rows| rows > 0);
+    let mut tops = rungs_to(context);
+    tops.extend(whole);
+    // (a lane a row at least)
+    tops.push(together);
+    tops.retain(|&tokens| tokens >= together);
+    tops.sort_unstable();
+    let tokens = (tops.iter().copied().rev())
+        .find(|&tokens| fits(tokens, together, stated))
         .ok_or_else(|| {
+            let takes = match price(tops[0], together, stated) {
+                Ok(takes) => takes,
+                // no plan of it at all: the room is not why
+                Err(why) => {
+                    return format!(
+                        "the cpu engine plans no fire of `{}`, even of one row: {why}",
+                        trace.name
+                    );
+                }
+            };
             // a voxel model's least fire carries its voxels too: name them
             let voxels =
                 poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, 1)
@@ -1059,24 +1545,60 @@ pub fn fit_budgets(
                         Some(rows) => {
                             format!(" and its {rows} voxel rows as stated (`max_voxels`)")
                         }
-                        None => format!(" and its least voxel rung ({} rows)", ladder.max_clips),
+                        None => match &least {
+                            Some(least) => format!(
+                                " and the {} voxels of input `{}` a request always brings",
+                                least.needs, least.input
+                            ),
+                            None => {
+                                format!(" and its least voxel rung ({} rows)", ladder.max_clips)
+                            }
+                        },
                     });
+            let (fire, beside) = match together {
+                1 => ("one row".to_string(), "one sequence".to_string()),
+                n => (
+                    format!("the {n} lanes one request fires together"),
+                    format!("{n} sequences"),
+                ),
+            };
             format!(
-                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row{voxels} \
-                 beside one sequence of {context} rows (the host: {told}); allow the engine \
+                "the host's room ({} MiB past `{}`'s weights) holds no fire of {fire}{voxels} \
+                 beside {beside} of {context} rows, which take {} MiB, {} of them the \
+                 sequences' (the host: {told}); allow the engine \
                  more (`[engine.memory] budget_device`, a cgroup's limit) or state a shorter \
                  context",
                 room >> 20,
-                trace.name
+                trace.name,
+                takes >> 20,
+                sequence.saturating_mul(u64::from(together)) >> 20
             )
         })?;
-    let lanes = rungs_to(tokens)
-        .into_iter()
-        .rev()
-        .find(|&lanes| price(tokens, lanes) <= room)
-        .unwrap_or(1);
+    // The patches a fire's pictures may hold, as every engine derives them
+    // where none are stated, or the most of them that fit.
+    let patches = stated.or_else(|| {
+        if !reads_patches(trace) {
+            return None;
+        }
+        let most = tokens.min(4096).max(trace.stated_patches().unwrap_or(0));
+        let rungs = patch_rungs(most.max(poem_compiler::PATCH_LATTICE_FLOOR));
+        (rungs.into_iter().rev()).find(|&patches| fits(tokens, together, Some(patches)))
+    });
+    let lanes = (rungs_to(tokens).into_iter().rev())
+        .take_while(|&lanes| lanes > together)
+        .find(|&lanes| fits(tokens, lanes, patches))
+        .unwrap_or(together);
+    if let Some(rows) = whole.filter(|&rows| rows > tokens) {
+        tracing::warn!(
+            "`{}` at its default size fires {rows} rows, and the host's room ({} MiB past its \
+             weights) holds {tokens}: a longer request is refused",
+            trace.name,
+            room >> 20
+        );
+    }
     budgets.max_tokens = tokens;
     budgets.max_lanes = lanes;
+    budgets.max_patches = patches;
     budgets.buckets = rungs_to(tokens);
     budgets.slots = lanes;
     tracing::info!(
@@ -1085,7 +1607,9 @@ pub fn fit_budgets(
         room >> 20
     );
     if let Some(ladder) = compile_axes_of(trace, budgets, host)?.voxels {
-        budgets.max_voxels = Some(ladder.max_voxels);
+        // (priced above, so it fits where the ladder's rung falls short of it)
+        let least = least.map_or(0, |least| least.rows);
+        budgets.max_voxels = Some(ladder.max_voxels.max(least));
         budgets.max_clips = Some(ladder.max_clips);
     }
     Ok(())
@@ -1106,13 +1630,21 @@ pub fn compile_trace_metadata(
         budgets,
         &compile_axes_of(trace, budgets, HostRoom::default())?,
     )
+    .map(|(classes, inputs, _)| (classes, inputs))
 }
 
 fn metadata_at(
     trace: &Trace,
     budgets: &engine::load::Budgets,
     axes: &poem_compiler::Budgets,
-) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
+) -> std::result::Result<
+    (
+        poem_ir::LaneClasses,
+        Vec<poem_ir::InputDecl>,
+        poem_exec::feeds::Feeds,
+    ),
+    String,
+> {
     let compiled =
         poem_compiler::compile_axes(trace, axes, &poem_compiler::DeviceProfile::default())
             .map_err(|why| format!("the cpu engine does not compile `{}`: {why}", trace.name))?;
@@ -1124,8 +1656,9 @@ fn metadata_at(
     )
     .map_err(|why| format!("the cpu engine reads no outputs of `{}`: {why}", trace.name))?;
     let classes = poem_exec::feeds::lane_classes(trace, &compiled, &exports);
-    let inputs = poem_exec::feeds::Feeds::of(trace, &compiled).decls(trace, &compiled);
-    Ok((classes, inputs))
+    let feeds = poem_exec::feeds::Feeds::of(trace, &compiled);
+    let inputs = feeds.decls(trace, &compiled);
+    Ok((classes, inputs, feeds))
 }
 
 impl Backend for CpuBackend {
@@ -1139,6 +1672,7 @@ impl Backend for CpuBackend {
         // The host reads a weight at the values its storage holds, never
         // rounded to an f16 product's dtype first: its f16 products read f16
         // weights only.
+        plan.request.residency.adapters.refuse("cpu")?;
         engine::load::refuse_unserved_products(
             "cpu",
             &plan.request.trace,
@@ -1151,6 +1685,7 @@ impl Backend for CpuBackend {
                     .map_err(Error::Load)?;
             self.mesh = Some(mesh);
         }
+        let host = HostRoom::stated(&plan.request.residency, true).map_err(Error::Load)?;
         let page_size = plan.request.budgets.page_size.max(1);
         let max_context = plan.request.budgets.max_context.max(page_size);
         let max_lanes = plan.request.budgets.max_lanes.max(1);
@@ -1235,30 +1770,23 @@ impl Backend for CpuBackend {
         self.page_size = page_size;
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
-        // the pages of the sequences its lanes were fitted beside, each at the full context
-        self.target_capacity_pages =
-            u32::try_from(u64::from(max_context.div_ceil(page_size)) * u64::from(max_lanes.max(1)))
-                .unwrap_or(u32::MAX);
-
         // Build shared template Forward once at Open time so every slot forks Arc weights in O(1).
         let template = self
             .build_forward(plan.request.trace.clone())
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
 
-        let axes = compile_axes_of(
-            &plan.request.trace,
-            &plan.request.budgets,
-            HostRoom {
-                device: plan.request.residency.device,
-                weights_held: true,
-            },
-        )
-        .map_err(Error::Load)?;
-        let (classes, inputs) =
+        let axes = compile_axes_of(&plan.request.trace, &plan.request.budgets, host)
+            .map_err(Error::Load)?;
+        let (classes, inputs, feeds) =
             metadata_at(&plan.request.trace, &plan.request.budgets, &axes).map_err(Error::Load)?;
         self.input_decls = inputs.clone();
+        // (an input no reading takes is none of them)
+        self.input_ids = feeds.inputs.iter().map(|(seat, _)| seat.id).collect();
+        self.input_ids.sort_unstable();
+        self.input_ids.dedup();
         self.lane_classes = classes.clone();
+        self.feeds = feeds;
         let facts = plan.request.trace.facts.clone();
         let owns_eta = plan.coord.owns_eta();
 
@@ -1268,8 +1796,13 @@ impl Backend for CpuBackend {
             page_size,
         ));
 
+        self.record_bytes = crate::forward::record_bytes(&plan.request.trace);
         self.trace = Some(plan.request.trace);
         self.shard_layout = shard_layout.clone();
+        // the sequences its lanes were fitted beside, each at the full context
+        self.target_capacity_pages = self
+            .pool_shape()
+            .target(max_context.div_ceil(page_size), max_lanes.max(1));
         self.owns_eta = owns_eta;
         self.pp_stage = plan.coord.pp_stage;
         self.bulk_output_ports.clear();
@@ -1285,6 +1818,7 @@ impl Backend for CpuBackend {
         self.slots.clear();
         self.slot_pages.clear();
         self.kv_page_store.clear();
+        self.states.clear();
         self.wave_controls.clear();
         self.resolved_prologues.clear();
 
@@ -1302,7 +1836,11 @@ impl Backend for CpuBackend {
         let chunks = self.build_chunk_facts(page_size);
         let device = DeviceFacts {
             backend: "cpu".into(),
-            domain: MemoryDomain::HostPinned,
+            // Its pages are this load's own, apart from the host tier's slots.
+            domain: MemoryDomain::Device {
+                ordinal: 0,
+                reach: engine::DeviceReach::HostShared,
+            },
             sms: 1,
             unified_memory: true,
             fp8_native: false,
@@ -1341,8 +1879,8 @@ impl Backend for CpuBackend {
                 max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: frames_in_flight,
-                max_images: 0,
-                max_patch_rows: 0,
+                max_images: axes.max_images(),
+                max_patch_rows: axes.max_patches(),
                 max_clips: axes.max_clips(),
                 mask_bits: 0,
             },
@@ -1354,7 +1892,7 @@ impl Backend for CpuBackend {
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
-            picture_ceilings: false,
+            picture_ceilings: true,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,
@@ -1409,6 +1947,7 @@ impl Backend for CpuBackend {
             supports_peers: true,
             supports_taps: true,
             supports_vm_memory: true,
+            vm_packs_records: false,
             vm_swap_pages: 0,
             vm_host_chunks: 0,
             vm_disk_chunks: 0,
@@ -1419,10 +1958,12 @@ impl Backend for CpuBackend {
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
         let saved_pages = self.pages.clone();
         let saved_records = self.records.clone();
+        let saved_states = self.states.clone();
         let res = self.apply_inner(mutations);
         if res.is_err() {
             self.pages = saved_pages;
             self.records = saved_records;
+            self.states = saved_states;
         }
         res
     }
@@ -1458,6 +1999,7 @@ impl CpuBackend {
                 } => {
                     for id in pages {
                         self.records.insert(id, PageState::Pinned);
+                        self.states.remove(&id);
                     }
                     ApplyResult::Unit
                 }
@@ -1476,6 +2018,10 @@ impl CpuBackend {
                             return Err(Error::Invalid(format!("unknown source record {src}")));
                         }
                         self.records.insert(dst, PageState::Pinned);
+                        match self.states.get(&src).cloned() {
+                            Some(state) => self.states.insert(dst, state),
+                            None => self.states.remove(&dst),
+                        };
                     }
                     ApplyResult::Unit
                 }
@@ -1487,10 +2033,8 @@ impl CpuBackend {
                             )));
                         }
                         self.pages.insert((kind, dst), PageState::Pinned);
-                        if kind == PageKind::Kv
-                            && let Some(data) = self.kv_page_store.get(&src).cloned()
-                        {
-                            self.kv_page_store.insert(dst, data);
+                        if kind == PageKind::Kv {
+                            self.copy_kv_page(src, dst);
                         }
                     }
                     ApplyResult::Unit
@@ -1505,6 +2049,7 @@ impl CpuBackend {
                             *state = PageState::Unpinned(mode);
                         }
                     }
+                    self.reclaim_droppable_if_over_budget();
                     ApplyResult::Unit
                 }
                 ShardMutation::UnpinPages { kind, pages, mode } => {
@@ -1551,6 +2096,7 @@ impl CpuBackend {
                 } => {
                     for id in pages {
                         self.records.remove(&id);
+                        self.states.remove(&id);
                     }
                     ApplyResult::Unit
                 }
@@ -1575,18 +2121,7 @@ impl CpuBackend {
                     yield_ratio,
                 } => {
                     if let Some(bytes) = device_bytes {
-                        // the pool's own pages: the pages the bytes hold (at
-                        // least one), at the bytes its list states a page at
-                        // (the chunk's where the load lays no kv rows); a
-                        // chunk holds a page and allocates nothing
-                        let (page_bytes, chunk_bytes) = self.kv_page();
-                        let page = if page_bytes > 0 {
-                            page_bytes
-                        } else {
-                            chunk_bytes
-                        };
-                        self.target_capacity_pages =
-                            u32::try_from((bytes / page).max(1)).unwrap_or(u32::MAX);
+                        self.target_capacity_pages = self.pool_shape().target_of(bytes);
                     }
                     self.reclaim_droppable_if_over_budget();
                     let pinned = self.pinned_page_count();
@@ -1651,6 +2186,7 @@ impl CpuBackend {
                     pool_addr,
                     logical_keys,
                     pages,
+                    record,
                 } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1659,6 +2195,8 @@ impl CpuBackend {
                                 "ExportKvToPool before Open (missing shard_layout)".into(),
                             )
                         })?;
+                        self.moves_whole("export_kv_to_pool", record)?;
+                        let paged = layout.of_layers(|layer| !is_state(layer));
                         if logical_keys.len() != pages.len() {
                             return Err(Error::Invalid(format!(
                                 "ExportKvToPool: {} keys != {} pages",
@@ -1666,7 +2204,7 @@ impl CpuBackend {
                                 pages.len()
                             )));
                         }
-                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&paged);
                         let mut data = Vec::with_capacity(page_bytes * pages.len());
                         for &p in &pages {
                             let bytes = self.kv_page_store.get(&p).ok_or_else(|| {
@@ -1674,21 +2212,34 @@ impl CpuBackend {
                                     "CpuBackend ExportKvToPool: page {p} not present in shard KV store"
                                 ))
                             })?;
+                            let bytes = bytes.to_bytes(self.page_size, &paged);
                             if bytes.len() != page_bytes {
                                 return Err(Error::Invalid(format!(
                                     "CpuBackend ExportKvToPool: page {p} has {} B, expected {page_bytes} B",
                                     bytes.len()
                                 )));
                             }
-                            data.extend_from_slice(bytes);
+                            data.extend_from_slice(&bytes);
                         }
-                        let transferred = transport::reshard::push_shard_to_pool_sync(
+                        let mut transferred = transport::reshard::push_shard_to_pool_sync(
                             &pool_addr,
-                            &layout,
+                            &paged,
                             &logical_keys,
                             data,
                         )
                         .map_err(Error::Device)?;
+                        let key = transport::reshard::record_key(&logical_keys);
+                        if let Some((record, key)) = record.zip(key) {
+                            let kept = states_of(&layout);
+                            let held = self.state_bytes(record, &kept)?;
+                            transferred += transport::reshard::push_shard_to_pool_sync(
+                                &pool_addr,
+                                &kept,
+                                &[key],
+                                held,
+                            )
+                            .map_err(Error::Device)?;
+                        }
                         ApplyResult::KvExported {
                             bytes_transferred: transferred,
                             layout: Box::new(layout),
@@ -1696,7 +2247,7 @@ impl CpuBackend {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = (pool_addr, logical_keys, pages);
+                        let _ = (pool_addr, logical_keys, pages, record);
                         return Err(Error::unsupported("cpu", "export_kv_to_pool"));
                     }
                 }
@@ -1705,6 +2256,7 @@ impl CpuBackend {
                     src_layouts,
                     logical_keys,
                     local_pages,
+                    record,
                 } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1713,6 +2265,11 @@ impl CpuBackend {
                                 "ImportKvFromPool before Open (missing shard_layout)".into(),
                             )
                         })?;
+                        self.moves_whole("import_kv_from_pool", record)?;
+                        let paged = layout.of_layers(|layer| !is_state(layer));
+                        let sources = |of: &dyn Fn(&state::ShardLayout) -> state::ShardLayout| {
+                            src_layouts.iter().map(of).collect::<Vec<_>>()
+                        };
                         if logical_keys.len() != local_pages.len() {
                             return Err(Error::Invalid(format!(
                                 "ImportKvFromPool: {} keys != {} local_pages",
@@ -1720,12 +2277,12 @@ impl CpuBackend {
                                 local_pages.len()
                             )));
                         }
-                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
-                        let (buf, transferred) =
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&paged);
+                        let (buf, mut transferred) =
                             transport::reshard::fetch_resharded_from_pool_sync(
                                 &pool_addr,
-                                &src_layouts,
-                                &layout,
+                                &sources(&|src| src.of_layers(|layer| !is_state(layer))),
+                                &paged,
                                 &logical_keys,
                             )
                             .map_err(Error::Device)?;
@@ -1739,8 +2296,25 @@ impl CpuBackend {
                         for (idx, &page_id) in local_pages.iter().enumerate() {
                             self.kv_page_store.insert(
                                 page_id,
-                                buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec(),
+                                crate::forward::Page::from_bytes(
+                                    self.page_size,
+                                    &paged,
+                                    &buf[idx * page_bytes..(idx + 1) * page_bytes],
+                                ),
                             );
+                        }
+                        let key = transport::reshard::record_key(&logical_keys);
+                        if let Some((record, key)) = record.zip(key) {
+                            let kept = states_of(&layout);
+                            let (held, moved) = transport::reshard::fetch_resharded_from_pool_sync(
+                                &pool_addr,
+                                &sources(&states_of),
+                                &kept,
+                                &[key],
+                            )
+                            .map_err(Error::Device)?;
+                            transferred += moved;
+                            self.states.insert(record, Arc::new(state_of(&held, &kept)));
                         }
                         ApplyResult::KvImported {
                             bytes_transferred: transferred,
@@ -1748,7 +2322,7 @@ impl CpuBackend {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                        let _ = (pool_addr, src_layouts, logical_keys, local_pages, record);
                         return Err(Error::unsupported("cpu", "import_kv_from_pool"));
                     }
                 }
@@ -1759,15 +2333,130 @@ impl CpuBackend {
         Ok(ApplyAck { results })
     }
 
+    /// Refuses to move a sequence that keeps more than what is moved: a
+    /// pool, which the layout it moves in does not state, or a recurrent
+    /// state, which no page holds, where its `record` is not named.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn moves_whole(&self, what: &'static str, record: Option<u32>) -> Result<()> {
+        if (self.trace.as_ref()).is_some_and(crate::forward::keeps_pools) {
+            return Err(Error::unsupported("cpu, over a pool,", what));
+        }
+        match (self.pool_shape().record_bytes > 0, record) {
+            (true, None) => Err(Error::Invalid(format!(
+                "{what}: a sequence of this load keeps a recurrent state no page holds, and its \
+                 record is not named"
+            ))),
+            (false, Some(record)) => Err(Error::Invalid(format!(
+                "{what}: a sequence of this load keeps no record, and {record} is named"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The state `record` holds, as `kept` ([`states_of`]) lays it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn state_bytes(&self, record: u32, kept: &state::ShardLayout) -> Result<Vec<u8>> {
+        let state = (self.states.get(&record))
+            .ok_or_else(|| Error::Invalid(format!("record {record} holds no state to move")))?;
+        let mut out = Vec::new();
+        for (layer, from, bytes) in laid(kept) {
+            let held = state.get(layer).map_or(&[][..], Vec::as_slice);
+            if held.len() * 4 != bytes {
+                return Err(Error::Invalid(format!(
+                    "record {record} holds {} numbers of cache {layer}, whose state is {}",
+                    held.len(),
+                    bytes / 4
+                )));
+            }
+            debug_assert_eq!(out.len(), from);
+            out.extend(held.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        Ok(out)
+    }
+
+    /// Runs `run` over the recurrent state `lane`'s record holds, and leaves
+    /// there what it makes of it: the state of `run` where the record is
+    /// written in place, a copy of it where the lane writes a record of its
+    /// own (`cow`, a fork's), none before a sequence's first fire. A fire
+    /// that fails leaves a record written in place without a state, and the
+    /// next that reads it is refused.
+    fn over_state<T>(
+        &mut self,
+        lane: Option<&engine::fire::Lane>,
+        run: impl FnOnce(&mut Self, &mut crate::forward::Carried) -> Result<T>,
+    ) -> Result<T> {
+        use engine::fire::{LaneRecord, RsReset};
+        let stated = match lane {
+            Some(lane) if self.pool_shape().record_bytes > 0 => match &lane.record {
+                LaneRecord::Pieces(pieces) => Some((lane, pieces)),
+                LaneRecord::Null => None,
+                LaneRecord::Unstated => {
+                    let class = self.lane_classes.of(lane.word);
+                    if class.is_some_and(|class| class.reads_state) {
+                        return Err(Error::Invalid(format!(
+                            "the lane in slot {} reads a recurrent state and states no record",
+                            lane.slot
+                        )));
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some((lane, pieces)) = stated else {
+            return run(self, &mut Vec::new());
+        };
+        let [(_, refs)] = pieces.as_slice() else {
+            return Err(Error::Invalid("a lane's record is one shape here".into()));
+        };
+        let &[[from, to]] = refs.as_slice() else {
+            return Err(Error::Invalid("a lane's record is named whole here".into()));
+        };
+        let starts = match lane.rs_reset {
+            RsReset::Fresh => true,
+            RsReset::Held => false,
+            RsReset::Inferred => !lane.kv_less && lane.kv.held == 0,
+        };
+        let mut carried = if starts {
+            Vec::new()
+        } else {
+            let held = if from == to {
+                self.states.remove(&from)
+            } else {
+                self.states.get(&from).cloned()
+            };
+            Arc::unwrap_or_clone(held.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the lane in slot {} goes on from record {from}, which holds no state",
+                    lane.slot
+                ))
+            })?)
+        };
+        let made = run(self, &mut carried)?;
+        self.states.insert(to, Arc::new(carried));
+        Ok(made)
+    }
+
+    /// Lays page `src`'s rows in page `dst`.
+    fn copy_kv_page(&mut self, src: u32, dst: u32) {
+        if let Some(data) = self.kv_page_store.get(&src).cloned() {
+            self.kv_page_store.insert(dst, data);
+            // A slot that held `dst` before reads it again.
+            self.slot_pages.retain(|_, held| !held.contains(&dst));
+        }
+    }
+
     /// Runs `run` on `lane`'s slot forward, its kv the lane's pages as the
     /// fire states them: a fresh sequence's reset, a prefix of pages this
     /// engine holds hydrated where the slot's forward does not hold them, and
-    /// the pages its `rows` from `start_pos` write exported after.
+    /// the pages its `rows` from `start_pos` write exported after. It goes on
+    /// from the recurrent state `carried`, which it leaves as `run` does.
     fn on_slot<T>(
         &mut self,
         lane: &engine::fire::Lane,
         start_pos: u32,
         rows: usize,
+        carried: &mut crate::forward::Carried,
         run: impl FnOnce(&mut Forward) -> std::result::Result<T, String>,
     ) -> Result<T> {
         // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
@@ -1792,19 +2481,19 @@ impl CpuBackend {
             && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
                 loaded.len() < prefix_pages || loaded[..prefix_pages] != lane_pages[..prefix_pages]
             });
-        if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
+        if needs_hydrate {
             let all_present = lane_pages[..prefix_pages]
                 .iter()
                 .all(|p| self.kv_page_store.contains_key(p));
             if all_present {
                 let page_size = self.page_size;
-                let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
-                    .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
+                let held: Vec<crate::forward::Page> = (0..prefix_pages)
+                    .map(|at| self.kv_page_store[&lane_pages[at]].clone())
                     .collect();
                 let fwd = self.ensure_slot(lane.slot)?;
                 fwd.reset_state();
-                for (p_idx, bytes) in imported {
-                    fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
+                for (at, page) in held.iter().enumerate() {
+                    fwd.lay_page(at, page_size, page);
                 }
                 self.slot_pages
                     .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
@@ -1812,37 +2501,40 @@ impl CpuBackend {
         }
 
         let page_size = self.page_size.max(1);
-        let layout_opt = self.shard_layout.clone();
         let fwd = self.ensure_slot(lane.slot)?;
-        let made = run(fwd).map_err(Error::Device)?;
-        if !lane_pages.is_empty()
-            && let Some(layout) = layout_opt
-        {
+        fwd.put_state(std::mem::take(carried));
+        let made = run(fwd);
+        *carried = fwd.take_state();
+        let made = made.map_err(Error::Device)?;
+        if !lane_pages.is_empty() {
             let end_pos = start_pos.saturating_add(rows as u32);
             let first_p = (start_pos / page_size) as usize;
             let last_p = end_pos.div_ceil(page_size) as usize;
-            let mut exported = Vec::new();
+            let mut kept = Vec::new();
             for (p_idx, &page_id) in lane_pages
                 .iter()
                 .enumerate()
                 .skip(first_p)
                 .take(last_p.saturating_sub(first_p))
             {
-                exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
+                kept.push((page_id, fwd.page(p_idx, page_size)));
             }
-            for (page_id, bytes) in exported {
-                self.kv_page_store.insert(page_id, bytes);
-            }
+            // Another slot's forward that holds a page written here holds it
+            // as it was.
+            self.slot_pages.retain(|_, held| {
+                (held.iter()).all(|page| kept.iter().all(|(written, _)| written != page))
+            });
+            self.kv_page_store.extend(kept);
             self.slot_pages.insert(lane.slot, lane_pages.to_vec());
         }
         Ok(made)
     }
 
-    /// A step's lanes `members` (a lane feeding guest inputs or carrying a
-    /// clip, with every lane of its attention group) as one stream step
-    /// ([`Forward::stream_served`]), each member's outputs apart. The step
+    /// A step's lanes `members` ([`stream_units`]) as one stream step
+    /// ([`Forward::stream_fire`]), each member's outputs apart. The step
     /// carries each member's tokens (zeros for a lane of patches fed none) at
-    /// its positions, its clip's grid, each input its feeds name (the cell
+    /// its positions and its places in the kv, its picture, its clip's grid,
+    /// each input its feeds name (the cell
     /// its channel holds) and its clip's payload as the voxel inputs its
     /// word reads, every input laid over the members' rows (zeros where a
     /// member reads none), and reads out the rows each member states. A
@@ -1864,7 +2556,10 @@ impl CpuBackend {
         let (mut rows_of, mut voxels_of, mut readouts_of) = (vec![], vec![], vec![]);
         let (mut toks, mut at_rows, mut readout): (Vec<u32>, Vec<i32>, Vec<i32>) =
             (vec![], vec![], vec![]);
-        let mut fed: Vec<(usize, String, Vec<f32>)> = Vec::new();
+        let (mut slots, mut media) = (Vec::new(), Vec::new());
+        let (mut group_masks, mut kv_masks) = (Vec::new(), Vec::new());
+        // (by the input's id: two readings may each read an input of one name)
+        let mut fed: Vec<(usize, usize, Vec<f32>)> = Vec::new();
         let mut kv: Option<(usize, u32, usize)> = None;
         for (m, &at) in members.iter().enumerate() {
             let lane = &step.lanes[at];
@@ -1894,15 +2589,25 @@ impl CpuBackend {
             } else {
                 (0..rows as u32).map(|r| (first + r) as i32).collect()
             };
-            if !lane.kv_less && class.is_some_and(|class| class.reads_kv) {
-                let start = lane_at.first().map_or(first, |&p| p as u32);
-                if kv.replace((at, start, rows)).is_some() {
-                    return Err(Error::unsupported(
-                        "cpu",
-                        "a pass of two lanes that each hold kv (a forward holds one sequence)",
-                    ));
-                }
+            if !lane.kv_less
+                && class.is_some_and(|class| class.reads_kv)
+                && kv.replace((at, first, rows)).is_some()
+            {
+                return Err(Error::unsupported(
+                    "cpu",
+                    "a pass of two lanes that each hold kv (a forward holds one sequence)",
+                ));
             }
+            // (a lane that holds no kv keeps nothing: its places are its positions)
+            if lane.kv_less {
+                slots.extend(&lane_at);
+            } else {
+                slots.extend((0..rows as u32).map(|r| (first + r) as i32));
+            }
+            media.extend(picture_of(step, at, m));
+            let (over_group, over_kv) = masks_of(lane, rows);
+            group_masks.push(over_group);
+            kv_masks.push(over_kv);
             let offset = at_rows.len() as i32;
             let read: Vec<i32> = match &lane.readout {
                 Readout::Rows(read) => read.iter().map(|&r| offset + r as i32).collect(),
@@ -1916,14 +2621,14 @@ impl CpuBackend {
             readouts_of.push(read.len());
             readout.extend(read);
             for feed in &lane.inputs {
-                let decl = self.input_decls.get(feed.id as usize).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "lane {at} feeds input {}, past the {} this model reads",
-                        feed.id,
+                let id = feed.id as usize;
+                if id >= self.input_decls.len() {
+                    return Err(Error::Invalid(format!(
+                        "lane {at} feeds input {id}, past the {} this model reads",
                         self.input_decls.len()
-                    ))
-                })?;
-                fed.push((m, decl.name.clone(), self.guest.input_values(feed.channel)?));
+                    )));
+                }
+                fed.push((m, id, self.guest.input_values(feed.channel)?));
             }
             // A host payload feeds the voxel input it names.
             for voxels in (step.voxels.iter())
@@ -1938,10 +2643,10 @@ impl CpuBackend {
                             voxels.input
                         ))
                     })?;
-                if decl.read_by(lane.word)
-                    && !fed.iter().any(|(n, name, _)| *n == m && *name == decl.name)
+                let id = voxels.input as usize;
+                if decl.read_by(lane.word) && !fed.iter().any(|(n, held, _)| (*n, *held) == (m, id))
                 {
-                    fed.push((m, decl.name.clone(), voxels.payload.clone()));
+                    fed.push((m, id, voxels.payload.clone()));
                 }
             }
             toks.extend(lane_tokens);
@@ -1957,11 +2662,9 @@ impl CpuBackend {
         }
         // Each input over the members' rows on its axis, zeros where one
         // feeds none.
-        let mut inputs: Vec<(String, Vec<f32>)> = Vec::new();
-        for (m, name, values) in fed {
-            let decl = (self.input_decls.iter())
-                .find(|decl| decl.name == name)
-                .ok_or_else(|| Error::Invalid(format!("no input `{name}` here")))?;
+        let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
+        for (m, id, values) in fed {
+            let decl = &self.input_decls[id];
             let width = decl.width as usize;
             let (counts, axis): (&[usize], &str) = match decl.axis {
                 InputAxis::Row => (&rows_of, "rows"),
@@ -1975,56 +2678,150 @@ impl CpuBackend {
             };
             if values.len() != count * width {
                 return Err(Error::Invalid(format!(
-                    "input `{name}`: {} values for {count} {axis} of {width}",
+                    "input `{}`: {} values for {count} {axis} of {width}",
+                    decl.name,
                     values.len()
                 )));
             }
-            let at = match inputs.iter().position(|(held, _)| *held == name) {
+            let at = match inputs.iter().position(|(held, _)| *held == id) {
                 Some(at) => at,
                 None => {
-                    inputs.push((name.clone(), vec![0.0; total * width]));
+                    inputs.push((id, vec![0.0; total * width]));
                     inputs.len() - 1
                 }
             };
             inputs[at].1[offset * width..(offset + count) * width].copy_from_slice(&values);
         }
+        let ids: Vec<u32> = inputs.iter().map(|(id, _)| self.input_ids[*id]).collect();
+        let decls = self.input_decls.clone();
         let stream = crate::forward::StreamStep {
             lanes,
-            inputs: (inputs.iter())
-                .map(|(name, values)| (name.as_str(), values.clone()))
+            inputs: (inputs.into_iter())
+                .map(|(id, values)| (decls[id].name.as_str(), values))
                 .collect(),
             tokens: toks,
         };
-        let outs = match kv {
+        // The forward carries one sequence's state: the one lane's that holds
+        // a record.
+        let mut carrying = (members.iter())
+            .map(|&at| &step.lanes[at])
+            .filter(|lane| !lane.record.pieces().is_empty());
+        let carrier = carrying.next();
+        if carrying.next().is_some() {
+            return Err(Error::unsupported(
+                "cpu",
+                "a pass of two lanes that each hold a recurrent state",
+            ));
+        }
+        // (one sequence: the lanes that hold no kv sit beside it)
+        let seats = vec![0; members.len()];
+        let fire = crate::forward::Fire {
+            positions: Some(&at_rows),
+            slots: Some(&slots),
+            readout: Some(&readout),
+            seats: Some(&seats),
+            media: &media,
+            inputs: Some(&ids),
+            group_masks: &group_masks,
+            kv_masks: &kv_masks,
+            ..Default::default()
+        };
+        let outs = self.over_state(carrier, |engine, carried| match kv {
             Some((at, start, rows)) => {
-                let lane = &step.lanes[at];
-                self.on_slot(lane, start, rows, |fwd| {
-                    fwd.stream_served(&stream, &readout, &at_rows)
-                })?
+                engine.on_slot(&step.lanes[at], start, rows, carried, |fwd| {
+                    fwd.stream_fire(&stream, &fire)
+                })
             }
-            None => self
-                .template_forward
-                .as_ref()
-                .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
-                .fork_empty_state()
-                .stream_served(&stream, &readout, &at_rows)
-                .map_err(Error::Device)?,
-        };
-        let trace = self.trace.as_ref();
-        let axis_of = |name: &str| {
-            let trace = trace?;
-            let output = trace.outputs.iter().find(|output| output.name == name)?;
-            match &trace.values[output.value.0 as usize].ty {
-                poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
-                _ => None,
+            None => {
+                let mut fwd = (engine.template_forward.as_ref())
+                    .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
+                    .fork_empty_state();
+                fwd.put_state(std::mem::take(carried));
+                let made = fwd.stream_fire(&stream, &fire);
+                *carried = fwd.take_state();
+                made.map_err(Error::Device)
             }
-        };
+        })?;
         let rows = MemberRows {
             tokens: rows_of,
             readouts: readouts_of,
             voxels: voxels_of,
         };
-        Ok(split_outputs(outs, axis_of, &rows))
+        let writes = |member: usize, name: &str| {
+            let class = self.lane_classes.of(step.lanes[members[member]].word);
+            class.is_none_or(|class| class.outputs.iter().any(|out| out.name == name))
+        };
+        Ok(split_outputs(
+            outs,
+            |name| self.axis_of(name),
+            writes,
+            &rows,
+        ))
+    }
+
+    /// The row axis the output `name` declares.
+    fn axis_of(&self, name: &str) -> Option<poem_ir::Dim> {
+        let trace = self.trace.as_ref()?;
+        let output = trace.outputs.iter().find(|output| output.name == name)?;
+        match &trace.values[output.value.0 as usize].ty {
+            poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// The rows of `out` a lane reading `readout` takes: every one of an
+    /// output on the readout axis, whose rows are the named ones already.
+    fn rows_read(&self, out: &crate::forward::Output, readout: &Readout) -> Readout {
+        match (readout, self.axis_of(&out.name)) {
+            (Readout::Rows(_), Some(poem_ir::Dim::Readouts)) => {
+                Readout::Rows((0..out.rows as u32).collect())
+            }
+            _ => readout.clone(),
+        }
+    }
+
+    /// Whether the forward holds a lane of `word` that keeps its state to a
+    /// mask: some attention over its cache reads one, and each that does
+    /// applies it (a selection's and a relative bias's do not).
+    fn applies_mask(&self, word: u64) -> bool {
+        let mut reading = (self.trace.iter())
+            .flat_map(|trace| &trace.nodes)
+            .filter(|node| node.guard.holds(word))
+            .filter_map(|node| match &node.op {
+                poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                    mask: Some(_),
+                    selection,
+                    bias,
+                    ..
+                }) => Some(selection.is_none() && bias.is_none()),
+                _ => None,
+            })
+            .peekable();
+        reading.peek().is_some() && reading.all(|applies| applies)
+    }
+
+    /// Refuses, by name, each lane of `step` that states a mask no attention
+    /// here holds it to.
+    fn refuse_unread_masks(&self, step: &engine::fire::Step) -> Result<()> {
+        let rows: Vec<poem_exec::fire::LaneRow> = (0..step.lanes.len() as u32)
+            .map(|source| poem_exec::fire::LaneRow {
+                source,
+                ..Default::default()
+            })
+            .collect();
+        let grouped = |lane: &engine::fire::Lane| lane.kv_less && lane.mask.is_some();
+        let unread = (self.feeds)
+            .check_group_masks(&rows, |lane| grouped(&step.lanes[lane as usize]))
+            .err();
+        step.refuse_lanes(|lane| match &unread {
+            Some(why) if grouped(lane) => Some(why.to_string()),
+            _ if lane.kv_less || lane.mask.is_none() || self.applies_mask(lane.word) => None,
+            _ => Some(format!(
+                "the lane in slot {} states an attention mask, and the cpu engine applies \
+                 one in no attention of its reading: state none",
+                lane.slot
+            )),
+        })
     }
 
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
@@ -2040,6 +2837,10 @@ impl CpuBackend {
         }
         if packet.steps.is_empty() {
             return Err(Error::Invalid("FramePacket carries no steps".into()));
+        }
+        // (before a step of the frame runs)
+        for step in &packet.steps {
+            self.refuse_unread_masks(&step.step)?;
         }
         let mut tickets = Vec::with_capacity(packet.steps.len());
 
@@ -2116,11 +2917,23 @@ impl CpuBackend {
                 }
             }
 
+            // Every lane's page copies land before any lane reads or writes.
+            // (kv is the one list a lane shares partly written here)
+            for (_, pairs) in step_pkt
+                .step
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane.slot_copies)
+            {
+                for &[src, dst] in pairs {
+                    self.copy_kv_page(src, dst);
+                }
+            }
+
             let mut seen_slots = BTreeSet::new();
             let mut streamed = vec![false; step_pkt.step.lanes.len()];
-            // The stream units: each lane feeding guest inputs or carrying a
-            // clip, with every lane of its attention group.
-            let (units, unit_of) = stream_units(&step_pkt.step);
+            // The stream units: the lanes a plain step of tokens is not.
+            let (units, unit_of) = stream_units(&step_pkt.step, &ctrl);
             let mut unit_outs: BTreeMap<usize, Vec<crate::forward::Output>> = BTreeMap::new();
             let mut step_readouts = Vec::new();
             let mut lane_outputs: Vec<Vec<crate::forward::Output>> =
@@ -2167,11 +2980,11 @@ impl CpuBackend {
                     lane_outputs.push(outs);
                     continue;
                 }
-                let start_pos = ctrl
-                    .positions
-                    .get(start_row)
-                    .copied()
-                    .unwrap_or(lane.kv.held);
+                // (its rows stand at their places in the kv: one whose do not is a unit)
+                let start_pos = match lane.kv_less {
+                    false => lane.kv.held,
+                    true => (ctrl.positions.get(start_row).copied()).unwrap_or(lane.kv.held),
+                };
 
                 tracing::debug!(
                     slot = lane.slot,
@@ -2182,9 +2995,26 @@ impl CpuBackend {
                     first_tokens = ?&tokens[..tokens.len().min(6)],
                     "cpu forward step"
                 );
-                let outs = self.on_slot(lane, start_pos, tokens.len(), |fwd| {
-                    fwd.step(tokens, start_pos, lane.word)
-                })?;
+                let outs = if lane.mask.is_some() {
+                    // (a stream step's rows are held to their masks)
+                    let of = (&ctrl.tokens, &ctrl.positions, &ctrl.qo_indptr);
+                    let mut parts =
+                        self.stream_unit(&step_pkt.step, &[lane_idx], of.0, of.1, of.2)?;
+                    parts.swap_remove(0)
+                } else {
+                    self.over_state(Some(lane), |engine, carried| {
+                        engine.on_slot(lane, start_pos, tokens.len(), carried, |fwd| {
+                            match &lane.readout {
+                                Readout::Rows(read) => {
+                                    fwd.step_reading(tokens, start_pos, lane.word, read)
+                                }
+                                Readout::Last | Readout::None => {
+                                    fwd.step(tokens, start_pos, lane.word)
+                                }
+                            }
+                        })
+                    })?
+                };
                 let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
                     if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
@@ -2193,7 +3023,9 @@ impl CpuBackend {
                             group: port_id.0,
                             bytes: Ok(output_to_le_bytes(out)),
                         });
-                    } else if let Some(ro) = select_readout(out, &lane.readout) {
+                    } else if let Some(ro) =
+                        select_readout(out, &self.rows_read(out, &lane.readout))
+                    {
                         step_readouts.push(ro);
                     }
                 }
@@ -2229,7 +3061,8 @@ impl CpuBackend {
                             let value = if streamed[abs_lane] {
                                 eta_value(out)
                             } else {
-                                read_out_eta_value(out, &step_pkt.step.lanes[abs_lane].readout)
+                                let readout = &step_pkt.step.lanes[abs_lane].readout;
+                                read_out_eta_value(out, &self.rows_read(out, readout))
                             };
                             pass_outputs.push((name, rel_lane, value));
                         }
@@ -2336,7 +3169,6 @@ mod tests {
                 max_lanes: 4,
                 max_tokens: 64,
                 buckets: vec![1, 16, 64],
-                max_adapters: 0,
                 page_size: PAGE,
                 max_context: 128,
                 context_from: Default::default(),
@@ -2371,6 +3203,166 @@ mod tests {
         }
     }
 
+    /// What the lanes of `step` read out, or the lanes it is refused for.
+    fn answers(
+        shard: &mut Shard,
+        step: &Step,
+    ) -> std::result::Result<Vec<Vec<f32>>, Vec<(u32, String)>> {
+        match shard.submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step.clone())) {
+            Ok(ticket) => Ok((ticket.steps[0].readouts.iter())
+                .map(|out| out.values.to_vec())
+                .collect()),
+            Err(Error::Lanes(lanes)) => Err((lanes.into_iter())
+                .map(|fault| (fault.lane, fault.reason))
+                .collect()),
+            Err(why) => panic!("the step is refused whole: {why}"),
+        }
+    }
+
+    fn loaded(trace: Trace) -> Shard {
+        let weights = deterministic_weights(42);
+        let mut shard = Shard::local(Box::new(CpuBackend::with_weights(weights)));
+        shard.load(load_request(trace)).expect("it loads");
+        shard
+    }
+
+    /// A model that places no row but by its mask answers a prompt whose first
+    /// rows are hidden as it answers the prompt without them, in the pass
+    /// that writes them and in the next.
+    #[test]
+    fn a_lane_reads_the_places_its_mask_admits_alone() {
+        use engine::{Mask, Masking};
+        let mut shard = loaded(poem::trace_hybrid(
+            "tiny-causal",
+            &TinyCausal,
+            Platform::Cuda,
+        ));
+        let mut step = step_for(0, vec![1, 4, 9, 12], vec![0, 1, 2, 3], 0);
+        let plain = answers(&mut shard, &step).expect("no mask");
+        step.lanes[0].mask = Some(Masking::Extent(Mask::new(vec![2, 2], 4)));
+        let hidden = answers(&mut shard, &step).expect("a mask");
+        let alone = step_for(1, vec![9, 12], vec![0, 1], 0);
+        assert_eq!(Ok(&hidden), answers(&mut shard, &alone).as_ref());
+        assert_ne!(hidden, plain);
+
+        // (the first two places committed: read whatever the mask says, whose
+        // columns are the places after them)
+        let mut next = step_for(0, vec![7], vec![4], 4);
+        next.lanes[0].kv.folded = 2;
+        next.lanes[0].mask = Some(Masking::Rows(vec![Mask::new(vec![2, 1], 3)]));
+        let next = answers(&mut shard, &next).expect("a mask");
+        let alone = step_for(2, vec![1, 4, 7], vec![0, 1, 2], 0);
+        assert_eq!(Ok(next), answers(&mut shard, &alone));
+    }
+
+    /// Rows that attend their group: under the masks its lanes state, or
+    /// whole.
+    struct TinyGroup {
+        mask: poem_ir::RaggedMask,
+    }
+
+    impl ForwardHybrid for TinyGroup {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let table = Weight::sym("embed", [u64::from(VOCAB), WIDTH], Dtype::F32);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let (bounds, perm) = (inputs.group_indptr(), inputs.row_permutation());
+            let packed = ops::gather::pack_rows(&x, &perm);
+            let y = ops::attn::ragged(
+                &packed, &packed, &packed, &bounds, &bounds, HEAD_DIM, 100.0, self.mask,
+            )
+            .expect("the heads group");
+            poem::output("rows", &ops::gather::unpack_rows(&y, &perm), None);
+        }
+    }
+
+    /// Two groups of two lanes, the first of three rows: a lane's row reads
+    /// the rows of its group its mask admits, and every one where its lane
+    /// states none, as an attention written out here does.
+    #[test]
+    fn a_groups_rows_read_what_their_lanes_masks_admit() {
+        use engine::{Mask, Masking};
+        const LANES: [(u32, &[u32]); 4] = [(0, &[1, 4]), (0, &[9]), (1, &[3, 7]), (1, &[5, 2])];
+        // (each row's columns of its group, hidden and admitted by turns)
+        let masks = [
+            Some(vec![vec![0, 1, 2], vec![0, 2, 1]]),
+            Some(vec![vec![1, 2]]),
+            None,
+            Some(vec![vec![2, 1, 1], vec![0, 1, 2, 1]]),
+        ];
+        let mut step = Step::default();
+        for (slot, ((group, tokens), mask)) in (0u32..).zip(LANES.iter().zip(&masks)) {
+            let rows = tokens.len() as u32;
+            let mut lane = step_for(slot, tokens.to_vec(), (0..rows).collect(), 0)
+                .lanes
+                .remove(0);
+            lane.kv_less = true;
+            lane.group = Some(*group);
+            lane.readout = Readout::Rows((0..rows).collect());
+            lane.mask = (mask.as_ref()).map(|rows| {
+                let row = |runs: &Vec<u32>| {
+                    Mask::new(runs.clone(), runs.iter().map(|&run| u64::from(run)).sum())
+                };
+                Masking::Rows(rows.iter().map(row).collect())
+            });
+            step.lanes.push(lane);
+        }
+        let trace = |mask| poem::trace_hybrid("tiny-group", &TinyGroup { mask }, Platform::Cuda);
+        let got = answers(&mut loaded(trace(poem_ir::RaggedMask::Stated)), &step).expect("masks");
+        let table = deterministic_weights(42)("embed", (u64::from(VOCAB) * WIDTH) as usize);
+        let row_of = |token: u32| &table[token as usize * WIDTH as usize..][..WIDTH as usize];
+        let mut want = Vec::new();
+        for (at, (group, tokens)) in LANES.iter().enumerate() {
+            let keys: Vec<u32> = (LANES.iter().filter(|(of, _)| of == group))
+                .flat_map(|(_, tokens)| tokens.iter().copied())
+                .collect();
+            let mut out = Vec::new();
+            for (r, &token) in tokens.iter().enumerate() {
+                let reads: Vec<u32> = match &masks[at] {
+                    None => keys.clone(),
+                    Some(rows) => (rows[r].iter().enumerate())
+                        .flat_map(|(run, &n)| std::iter::repeat_n(run % 2 == 1, n as usize))
+                        .zip(&keys)
+                        .filter_map(|(admits, &key)| admits.then_some(key))
+                        .collect(),
+                };
+                for head in 0..HEADS as usize {
+                    let part =
+                        |token| &row_of(token)[head * HEAD_DIM as usize..][..HEAD_DIM as usize];
+                    let score = |key| -> f32 {
+                        let dot: f32 = part(token).iter().zip(part(key)).map(|(a, b)| a * b).sum();
+                        (dot * 100.0).exp()
+                    };
+                    let sum: f32 = reads.iter().map(|&key| score(key)).sum();
+                    out.extend((0..HEAD_DIM as usize).map(|d| -> f32 {
+                        reads
+                            .iter()
+                            .map(|&key| score(key) / sum * part(key)[d])
+                            .sum()
+                    }));
+                }
+            }
+            want.push(out);
+        }
+        assert_eq!(got.len(), want.len());
+        for (lane, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got.len(), want.len(), "lane {lane}");
+            let far = (got.iter().zip(want))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(far < 1e-6, "lane {lane} is {far} from its reference");
+        }
+
+        // (a model whose attention reads no mask refuses the lanes that state one)
+        let whole = trace(poem_ir::RaggedMask::GroupBlockDiagonal);
+        let refused = answers(&mut loaded(whole), &step).expect_err("no attention reads a mask");
+        let named: Vec<u32> = refused.iter().map(|(lane, _)| *lane).collect();
+        assert_eq!(named, [0, 1, 3], "{refused:?}");
+    }
+
     #[test]
     fn cpu_backend_local_and_loopback_match_reference_forward_bitwise() {
         let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
@@ -2395,16 +3387,17 @@ mod tests {
         let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
         local.load(load_request(trace.clone())).expect("local load");
         let t1 = local
-            .submit(&FrameSubmission::of(step_for(
-                0,
-                prompt.clone(),
-                vec![0, 1, 2, 3],
-                0,
-            )))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                step_for(0, prompt.clone(), vec![0, 1, 2, 3], 0),
+            ))
             .expect("local prefill");
         assert_eq!(t1.steps[0].readouts[0].values.as_slice(), ref_p_last);
         let t2 = local
-            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                step_for(0, vec![7], vec![4], 4),
+            ))
             .expect("local decode");
         assert_eq!(
             t2.steps[0].readouts[0].values.as_slice(),
@@ -2416,21 +3409,135 @@ mod tests {
             Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
         loopback.load(load_request(trace)).expect("loopback load");
         let l1 = loopback
-            .submit(&FrameSubmission::of(step_for(
-                0,
-                prompt,
-                vec![0, 1, 2, 3],
-                0,
-            )))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                step_for(0, prompt, vec![0, 1, 2, 3], 0),
+            ))
             .expect("loopback prefill");
         assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
         let l2 = loopback
-            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                step_for(0, vec![7], vec![4], 4),
+            ))
             .expect("loopback decode");
         assert_eq!(
             l2.steps[0].readouts[0].values.as_slice(),
             ref_d_vals.as_slice()
         );
+    }
+
+    /// A table's rows, those read out alone through its head.
+    struct TinyHead;
+
+    impl ForwardHybrid for TinyHead {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let table = Weight::sym("embed", [u64::from(VOCAB), WIDTH], Dtype::F32);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let y = ops::gather::gather_rows(&x, &inputs.readout_rows());
+            poem::output("logits", &ops::linear::lm_head(&y, &table), None);
+        }
+    }
+
+    /// gpt-oss cut to a layer opens on its stored experts: a bank of MXFP4,
+    /// which its trace declares by its stored blocks, is held by its weights,
+    /// each its code times its block's power of two, and a pass reads them.
+    #[test]
+    fn a_bank_stored_in_mxfp4_is_held_decoded() {
+        let trace = poem_compiler::testing::deployment(
+            "gpt_oss(experts=4,head_dim=32,hidden=64,inter=64,kv_heads=1,layers=1,q_heads=2,\
+             size=20b,vocab=128)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        )
+        .trace(Platform::Cuda);
+        let dir = std::env::temp_dir().join(format!("pie_mxfp4_bank_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        let small = deterministic_weights(3);
+        let mut banks = Vec::new();
+        let mut params: Vec<_> = trace.params.iter().collect();
+        params.sort_by(|a, b| a.name.cmp(&b.name));
+        for param in params {
+            let of = param.name.strip_suffix(".scales");
+            if of.is_some_and(|of| trace.params.iter().any(|p| p.name == of)) {
+                continue;
+            }
+            let shape = forward::by_weights(param.clone()).shape;
+            let count = shape.iter().product::<u64>() as usize;
+            if param.dtype != Dtype::Mxfp4 {
+                let bytes: Vec<u8> = (small(&param.name, count).iter())
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                writer
+                    .add(&param.name, shape, ztensor::Leaf::BF16, &bytes)
+                    .expect("a dense weight lands");
+                continue;
+            }
+            let codes: Vec<u8> = (0..count / 2).map(|i| (i * 73 % 256) as u8).collect();
+            let powers: Vec<u8> = (0..count / 32).map(|i| 118 + (i % 5) as u8).collect();
+            let term = ztensor::Term::parse(Dtype::Mxfp4.term()).expect("a type");
+            writer
+                .object(&param.name, |o| {
+                    (o.shape(shape).term(term)).planes([&codes[..], &powers[..]])
+                })
+                .expect("a bank lands");
+            banks.push((param.name.clone(), codes, powers));
+        }
+        writer.finish().expect("the container closes");
+        assert!(!banks.is_empty(), "the trace holds coded experts");
+
+        let source = ztensor::Source::open(&path).expect("it reads back");
+        let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
+            .expect("the artifact's contract");
+        let (weights, _) = weights_by_contract(&path, &trace, &contract).expect("it lands");
+        std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
+        const LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        for (name, codes, powers) in &banks {
+            let held = weights(name, codes.len() * 2);
+            for (i, &value) in held.iter().enumerate() {
+                let code = codes[i / 2] >> (i % 2 * 4) & 0xF;
+                let sign = if code < 8 { 1.0 } else { -1.0 };
+                let power = 2f32.powi(i32::from(powers[i / 32]) - 127);
+                let want = sign * LEVELS[usize::from(code % 8)] * power;
+                assert_eq!(value, want, "`{name}` at {i}");
+            }
+        }
+        let word = trace.facts.word(&poem_ir::Request::new(3, false));
+        let mut forward = Forward::new(trace, None, &|name, count| weights(name, count))
+            .expect("the forward builds");
+        let outs = forward.step(&[5, 9, 2], 0, word).expect("a pass runs");
+        let logits = outs.iter().find(|out| out.name == "logits");
+        let Values::F32(logits) = &logits.expect("logits").values else {
+            panic!("float logits");
+        };
+        assert!(logits.iter().all(|v| v.is_finite()), "{logits:?}");
+    }
+
+    /// A lane that reads several rows out has the logits of each, not the
+    /// last row's alone.
+    #[test]
+    fn a_lane_reads_out_the_logits_of_every_row_it_names() {
+        let trace = poem::trace_hybrid("tiny-head", &TinyHead, Platform::Cuda);
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(deterministic_weights(
+            42,
+        ))));
+        local.load(load_request(trace)).expect("local load");
+        let mut read = |tokens: Vec<u32>, readout: Readout| {
+            let positions = (0..tokens.len() as u32).collect();
+            let mut step = step_for(0, tokens, positions, 0);
+            step.lanes[0].readout = readout;
+            let ticket = local
+                .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
+                .expect("a step");
+            ticket.steps[0].readouts[0].values.to_vec()
+        };
+        let named = read(vec![1, 4, 9, 12], Readout::Rows(vec![0, 2]));
+        let each = [read(vec![1], Readout::Last), read(vec![9], Readout::Last)];
+        assert_eq!(named, each.concat());
     }
 
     /// A slot continuing a sequence another slot wrote, from a position
@@ -2453,7 +3560,7 @@ mod tests {
                 held,
             );
             step.lanes[0].tables = tables.clone();
-            FrameSubmission::of(step)
+            FrameSubmission::of(engine::fire::TOP_RUNG, step)
         };
         local
             .submit(&on(0, prompt, 0, 0))
@@ -2468,6 +3575,272 @@ mod tests {
             foreign.steps[0].readouts[0].values, own.steps[0].readouts[0].values,
             "the slot that wrote the pages and one that reads them answer alike"
         );
+    }
+
+    /// A sequence forked inside a page goes on as one that read its prefix
+    /// itself: whatever its parent writes in the page after, and whatever its
+    /// own slot last held under the page's number.
+    #[test]
+    fn a_fork_inside_a_page_answers_as_its_whole_sequence() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let mut backend = CpuBackend::with_weights(deterministic_weights(42));
+        backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+        backend
+            .apply(vec![ShardMutation::AllocPages {
+                kind: PageKind::Kv,
+                pages: vec![1, 2, 4, 5, 9],
+            }])
+            .expect("pages");
+        let fire = |backend: &mut CpuBackend, slot, tokens: &[u32], held: u32, pages: [u32; 2]| {
+            let positions = (held..held + tokens.len() as u32).collect();
+            let mut step = step_for(slot, tokens.to_vec(), positions, held);
+            step.lanes[0].tables = vec![(engine::ShapeId(0), pages.to_vec())];
+            let ack = backend
+                .fire(FramePacket {
+                    frame_id: FrameId(0),
+                    wave_slot: WaveSlot(0),
+                    steps: vec![StepPacket {
+                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        step,
+                        inbound_cells: Vec::new(),
+                    }],
+                    barrier: false,
+                    cleared: engine::fire::TOP_RUNG,
+                })
+                .expect("the step runs");
+            ack.steps[0].readouts[0].values.to_vec()
+        };
+        let prompt: Vec<u32> = (0..PAGE + 3).map(|t| t * 7 % VOCAB).collect();
+        let other: Vec<u32> = (0..PAGE + 3).map(|t| (t * 5 + 1) % VOCAB).collect();
+        let held = PAGE + 3;
+        fire(&mut backend, 1, &other, 0, [1, 9]);
+        fire(&mut backend, 0, &prompt, 0, [1, 2]);
+        backend
+            .apply(vec![ShardMutation::ClonePages {
+                kind: PageKind::Kv,
+                pairs: vec![(2, 9)],
+            }])
+            .expect("the page is cloned");
+        fire(&mut backend, 0, &[5], held, [1, 2]);
+        let forked = fire(&mut backend, 1, &[11], held, [1, 9]);
+        let whole = fire(&mut backend, 2, &[&prompt[..], &[11]].concat(), 0, [4, 5]);
+        assert_eq!(forked, whole);
+        // a page moved to another engine is laid there as it is here
+        let layout = backend.shard_layout.clone().expect("a layout");
+        let bytes = backend.kv_page_store[&1].to_bytes(PAGE, &layout);
+        assert!(bytes.iter().any(|&byte| byte != 0));
+        let moved = crate::forward::Page::from_bytes(PAGE, &layout, &bytes);
+        backend.kv_page_store.insert(1, moved);
+        assert_eq!(fire(&mut backend, 3, &[11], held, [1, 9]), forked);
+    }
+
+    /// Attention over a kv cache, then a causal convolution over a
+    /// recurrent state.
+    struct TinyHybrid;
+
+    impl ForwardHybrid for TinyHybrid {
+        fn states(&self) -> StateRows {
+            let mut spec = StateRows::new();
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            spec.kv("kv", Dtype::F32, [plane, plane], HEAD_DIM);
+            spec.state("conv", [4, WIDTH], Dtype::F32);
+            spec
+        }
+
+        fn forward(&self, inputs: Input) {
+            let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::F32);
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            let table = w("embed", u64::from(VOCAB), WIDTH);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
+            ops::attn::kv_append(
+                &q,
+                Some(&q),
+                inputs.kv("kv"),
+                &inputs.write_page("kv"),
+                &inputs.write_offset("kv"),
+            );
+            let a = ops::attn::attend(
+                &q, &inputs, "kv", HEADS, HEADS, HEAD_DIM, 0.25, None, None, None, true, None,
+                None, false, false,
+            );
+            let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+            let y = ops::elemwise::residual_add(&x, &h);
+            let taps = w("conv", WIDTH, 4);
+            let c = ops::ssm::causal_conv1d(&y, &taps, None, inputs.state("conv"), 4);
+            let z = ops::elemwise::residual_add(&y, &c);
+            poem::output("logits", &ops::linear::lm_head(&z, &table), None);
+        }
+    }
+
+    /// A record forked where a page ends, its owner gone on past it in
+    /// place, is gone on from there by another lane, which answers as one
+    /// that read the whole itself; a record freed holds nothing to go on
+    /// from.
+    #[test]
+    fn a_lane_goes_on_from_the_record_it_names() {
+        let trace = poem::trace_hybrid("tiny-hybrid", &TinyHybrid, Platform::Cuda);
+        let mut backend = CpuBackend::with_weights(deterministic_weights(42));
+        let facts = backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+        facts
+            .loaded
+            .caps
+            .chunks
+            .validate()
+            .expect("the pool is laid");
+        assert_eq!(facts.loaded.caps.chunks.record_bytes, 4 * WIDTH * 4);
+        let fire = |backend: &mut CpuBackend, slot, tokens: &[u32], held: u32, pages, record| {
+            let positions = (held..held + tokens.len() as u32).collect();
+            let mut step = step_for(slot, tokens.to_vec(), positions, held);
+            step.lanes[0].tables = vec![(engine::ShapeId(0), pages)];
+            step.lanes[0].record =
+                engine::fire::LaneRecord::Pieces(vec![(engine::ShapeId(u32::MAX), vec![record])]);
+            let ack = backend.fire(FramePacket {
+                frame_id: FrameId(0),
+                wave_slot: WaveSlot(0),
+                cleared: engine::fire::TOP_RUNG,
+                steps: vec![StepPacket {
+                    control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                    step,
+                    inbound_cells: Vec::new(),
+                }],
+                barrier: false,
+            })?;
+            Ok::<_, Error>(ack.steps[0].readouts[0].values.to_vec())
+        };
+        let opening: Vec<u32> = (0..PAGE).map(|t| t * 7 % VOCAB).collect();
+        let b = &mut backend;
+        fire(b, 0, &opening, 0, vec![1, 2], [1, 1]).expect("the opening");
+        // its owner writes record 3 from here, and leaves record 1 as it is
+        fire(b, 0, &[5, 9, 2], PAGE, vec![1, 2], [1, 3]).expect("a fork");
+        fire(b, 0, &[8], PAGE + 3, vec![1, 2], [3, 3]).expect("in place");
+        let resumed = fire(b, 1, &[11, 4], PAGE, vec![1, 4], [1, 5]).expect("resumed");
+        let whole = [&opening[..], &[11, 4]].concat();
+        let whole = fire(b, 2, &whole, 0, vec![6, 7], [6, 6]).expect("whole");
+        assert_eq!(resumed, whole);
+        b.apply(vec![ShardMutation::AllocPages {
+            kind: PageKind::Record,
+            pages: vec![1],
+        }])
+        .expect("the record is another's now");
+        let refused = fire(b, 3, &[11], PAGE, vec![1, 8], [1, 1]).unwrap_err();
+        assert!(refused.to_string().contains("record 1"), "{refused}");
+    }
+
+    /// An attention over a pool of every two rows' entries, gathered from
+    /// what each row brings.
+    struct TinyPooled;
+
+    impl ForwardHybrid for TinyPooled {
+        fn states(&self) -> StateRows {
+            let mut spec = StateRows::new();
+            spec.kv("rows", Dtype::F32, [WIDTH], WIDTH as u32);
+            spec.kv("pool", Dtype::F32, [WIDTH], WIDTH as u32);
+            spec
+        }
+
+        fn forward(&self, inputs: Input) {
+            use ops::attn;
+            let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::F32);
+            let (head, plane) = (WIDTH as u32, WIDTH);
+            let table = w("embed", u64::from(VOCAB), WIDTH);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let at = |cache: &str| (inputs.write_page(cache), inputs.write_offset(cache));
+            let (closes, of, _) = attn::pool_boundary(&inputs.positions(), &inputs.row_valid(), 2);
+            let (rows, (page, offset)) = (inputs.kv("rows"), at("rows"));
+            let score = ops::linear::matmul(&x, &w("score", plane, WIDTH));
+            attn::pool_state_write(&x, &score, rows, &page, &offset, head, 2);
+            let entries = attn::pool_gather(&closes, &of, rows, None, head, 2, Dtype::F32);
+            let (pool, (page, offset)) = (inputs.kv("pool"), at("pool"));
+            attn::pool_kv_append(&entries, &closes, &of, pool, &page, &offset, 2);
+            let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
+            let lanes = inputs.request_of_token();
+            let (a, _) = attn::pool_lse(
+                &q,
+                &inputs.positions(),
+                &lanes,
+                pool,
+                2,
+                1,
+                head,
+                0.5,
+                None,
+                None,
+            )
+            .expect("every closed entry is read");
+            let y = ops::elemwise::residual_add(&x, &a);
+            poem::output("logits", &ops::linear::lm_head(&y, &table), None);
+        }
+    }
+
+    /// A sequence going on from pages another slot wrote reads the pool
+    /// entries closed in them and the rows its next entry is gathered from
+    /// (an odd opening leaves one open), as one that read the whole itself.
+    #[test]
+    fn a_page_read_back_carries_its_pool() {
+        let trace = poem::trace_hybrid("tiny-pooled", &TinyPooled, Platform::Cuda);
+        let mut backend = CpuBackend::with_weights(deterministic_weights(42));
+        backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+        let mut fire = |slot, tokens: &[u32], held: u32, pages: [u32; 2]| {
+            let positions = (held..held + tokens.len() as u32).collect();
+            let mut step = step_for(slot, tokens.to_vec(), positions, held);
+            step.lanes[0].tables = vec![(engine::ShapeId(0), pages.to_vec())];
+            let ack = backend
+                .fire(FramePacket {
+                    frame_id: FrameId(0),
+                    wave_slot: WaveSlot(0),
+                    cleared: engine::fire::TOP_RUNG,
+                    steps: vec![StepPacket {
+                        control: ControlPlan::Inline(StepControl::from_step(&step, PAGE)),
+                        step,
+                        inbound_cells: Vec::new(),
+                    }],
+                    barrier: false,
+                })
+                .expect("the step runs");
+            ack.steps[0].readouts[0].values.to_vec()
+        };
+        let opening: Vec<u32> = (0..PAGE + 3).map(|t| t * 7 % VOCAB).collect();
+        fire(0, &opening, 0, [1, 2]);
+        let resumed = fire(1, &[11, 4], PAGE + 3, [1, 2]);
+        let whole = fire(2, &[&opening[..], &[11, 4]].concat(), 0, [4, 5]);
+        assert_eq!(resumed, whole);
+    }
+
+    /// A plane of whole numbers (the experts a hash routes a token to) is
+    /// read as they are, or refused where an `f32` would blur them.
+    #[test]
+    fn a_plane_of_whole_numbers_is_read_exactly() {
+        let read = |values: [i64; 2]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            decode_zt_leaf_f32(ztensor::Leaf::I64, &bytes, 2)
+        };
+        assert_eq!(read([255, -1]).expect("small ones"), [255.0, -1.0]);
+        assert!(read([0, (1 << 24) + 1]).is_err());
     }
 
     fn out(name: &str, rows: usize) -> crate::forward::Output {
@@ -2513,7 +3886,12 @@ mod tests {
                 _ => poem_ir::Dim::Readouts,
             })
         };
-        let parts = split_outputs(vec![out("h", 2), out("logits", 2)], axis_of, &rows);
+        let parts = split_outputs(
+            vec![out("h", 2), out("logits", 2)],
+            axis_of,
+            |_, _| true,
+            &rows,
+        );
         let rows_of = |part: &[crate::forward::Output], name: &str| {
             part.iter().find(|o| o.name == name).map(|o| o.rows)
         };
@@ -2524,7 +3902,8 @@ mod tests {
     }
 
     /// An output a stream unit cannot split by its members goes to one
-    /// member, so it is tapped and read out once, not once a member.
+    /// member that writes it, so it is tapped and read out once, not once a
+    /// member.
     #[test]
     fn a_stream_unit_delivers_an_unsplit_output_once() {
         let rows = MemberRows {
@@ -2535,9 +3914,10 @@ mod tests {
         let parts = split_outputs(
             vec![out("pooled", 4)],
             |_| Some(poem_ir::Dim::Const(4)),
+            |member, _| member == 1,
             &rows,
         );
-        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1]);
     }
 
     struct VoxelPool;
@@ -2581,7 +3961,7 @@ mod tests {
             ..Step::default()
         };
         let ticket = local
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the clip's lane fires");
         let want: Vec<f32> = (0..2)
             .flat_map(|block| {
@@ -2595,6 +3975,93 @@ mod tests {
             })
             .collect();
         assert_eq!(ticket.steps[0].readouts[0].values, want);
+    }
+
+    /// A reading over rows and one over voxels, each of an input `latents`.
+    struct OneName;
+
+    impl ForwardHybrid for OneName {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            (inputs.recorder()).declare_switch("reading", &["rows", "clip"]);
+            let on = |name| inputs.on(poem::fact::switch_is("reading", name));
+            let (rows, clip) = (on("rows"), on("clip"));
+            let x = rows.input("latents", Dtype::Bf16, poem_ir::InputAxis::Row, 3, None);
+            poem::output("twice", &ops::elemwise::residual_add(&x, &x), None);
+            let x = clip.input("latents", Dtype::Bf16, poem_ir::InputAxis::Voxel, 3, None);
+            let (y, yg) = ops::conv::max_down(&x, &clip.grid(), [1, 1, 2]);
+            poem::output("most", &y, Some(&yg));
+        }
+    }
+
+    /// Two readings of one fire each read an input of one name, as many values
+    /// of it: each is answered of its own.
+    #[test]
+    fn two_readings_of_one_fire_each_read_their_own_input_of_a_name() {
+        use std::sync::atomic::Ordering;
+        let trace = poem::trace_hybrid("one-name", &OneName, Platform::Cuda);
+        let word = |reading| {
+            let request = poem_ir::Request::new(2, false).switched("reading", reading);
+            trace.facts.word(&request)
+        };
+        let (rows, clip) = (word("rows"), word("clip"));
+        let mut request = load_request(trace);
+        request.budgets.max_voxels = Some(64);
+        let mut local = Shard::local(Box::new(CpuBackend::deterministic(1)));
+        local.load(request).expect("the model loads");
+        let own = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let channel = engine::channel::ChannelId(7);
+        let opened = local
+            .open_channel(&engine::channel::ChannelRegistration {
+                id: channel,
+                shape: vec![2, 3],
+                host_role: eta_ir::container::HostRole::Writer,
+                capacity: 1,
+                ..Default::default()
+            })
+            .expect("a channel opens");
+        let ring = opened.mirror.expect("the host writes it").memory;
+        let bytes = own.iter().flat_map(|v| v.to_le_bytes());
+        for (cell, byte) in ring.cells().iter().zip(bytes) {
+            cell.store(byte, Ordering::Relaxed);
+        }
+        ring.words()[1].store(1, Ordering::Release);
+        let lane = |word| Lane {
+            word,
+            group: Some(0),
+            kv_less: true,
+            ..Lane::default()
+        };
+        let step = Step {
+            lanes: vec![
+                Lane {
+                    tokens: vec![0, 0],
+                    positions: vec![0, 1],
+                    readout: Readout::Rows(vec![0, 1]),
+                    inputs: vec![engine::fire::InputFeed { id: 0, channel }],
+                    ..lane(rows)
+                },
+                lane(clip),
+            ],
+            voxels: vec![engine::fire::StepVoxels {
+                lane: 1,
+                clips: vec![[1, 1, 2]],
+                payload: vec![70.0, 20.0, 50.0, 40.0, 80.0, 60.0],
+                input: 1,
+            }],
+            ..Step::default()
+        };
+        let ticket = local
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
+            .expect("both readings fire");
+        let answered: Vec<&[f32]> = (ticket.steps[0].readouts.iter())
+            .map(|read| read.values.as_slice())
+            .collect();
+        let twice = own.map(|v| 2.0 * v);
+        assert_eq!(answered, [&twice[..], &[70.0, 80.0, 60.0]]);
     }
 
     /// The runtime counts the kv budget a load states in whole chunks of its
@@ -2662,7 +4129,7 @@ mod tests {
         let _ = backend.drain_events();
 
         // Allocate 6 KV pages, mark 4 as Droppable, shrink budget to 3 pages -> 3 evicted!
-        let page_bytes = backend.kv_page().0;
+        let page_bytes = backend.pool_shape().page_bytes;
         backend
             .apply(vec![
                 ShardMutation::AllocPages {
@@ -2720,6 +4187,7 @@ mod tests {
                     inbound_cells: Vec::new(),
                 }],
                 barrier: false,
+                cleared: engine::fire::TOP_RUNG,
             })
             .expect("fire");
         assert_eq!(ack.frame_id, FrameId(9));
@@ -2760,7 +4228,7 @@ mod tests {
         );
 
         // FreePages must evict stale bytes from kv_page_store.
-        backend.kv_page_store.insert(42, vec![1, 2, 3, 4]);
+        backend.kv_page_store.insert(42, Default::default());
         backend
             .apply(vec![
                 ShardMutation::AllocPages {

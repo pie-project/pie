@@ -7,8 +7,8 @@
 //! ([`encode`]). The program is the one the meta states: a talker speaking
 //! a frame at a time ([`speech`], [`speech::Meta`]), a clip unmasked whole
 //! over steps ([`unmask`], [`unmask::Meta`], where the meta states
-//! `unmask`), or continuous latents in its one voice ([`latent`], where the
-//! meta states `latent`), each found by its readings and markers. The
+//! `unmask`), or continuous latents in a clip's voice or a drawn one
+//! ([`latent`], where the meta states `latent`), each found by its readings and markers. The
 //! response opens with the first piece of audio, so a failure before it is
 //! answered whole with its status. `serve` only moves these between the
 //! request and the response.
@@ -23,8 +23,8 @@
 //!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
-//! one voice it holds, its audio answered whole. One whose meta states a
-//! `reference` ([`voiced::Meta`]) speaks by a flow-matching decoder in a
+//! voice it holds or in a clip's ([`print`]), its audio answered whole. One
+//! whose meta states a `reference` ([`voiced::Meta`]) speaks by a flow-matching decoder in a
 //! reference voice the route states ([`voiced`]), its audio answered whole.
 //!
 //! A model whose meta states a `tower` speaks a frame's first code as its
@@ -37,20 +37,26 @@
 //! of the route's `references` where it hears one ([`clip`]), or in one the
 //! seed's draws find, which `instructions` may describe.
 //!
+//! A model whose meta states `framed` reads a token of its text beside a
+//! frame's codes and draws a frame's either way its meta states
+//! ([`framed`]): in the voice of a clip of the route's `references`, or in
+//! one the seed's draws find, which `instructions` may describe.
+//!
 //! A model whose meta states `durations` is spoken whole instead, by the
-//! non-autoregressive path [`durations`] reads: its `input` the phonemes
-//! the model reads (the release's G2P is the client's), its voices its
-//! meta's.
+//! non-autoregressive path [`durations`] reads: its text written in
+//! the phonemes the model reads, its voices its meta's.
 //!
 //! The route's args:
 //! - `voices`: OpenAI voice names (or any) to the model's speakers, as
 //!   `{"alloy": "serena"}` (for a model prompted by a reference, to the
 //!   route's `references`);
-//! - `references`: for a model prompted by a reference voice, its voices
-//!   by name, each a clip (`audio`, a base64 WAV) and its transcript
-//!   (`text`), as `{"amy": {"audio": "UklGR...", "text": "What it says."}}`;
+//! - `references`: for a model that speaks in the voice of a clip, its voices
+//!   by name, each a clip (`audio`, a base64 sound file) and its transcript
+//!   (`text`, which a model that reads none does without), as `{"amy": {"audio": "UklGR...", "text": "What it says."}}`;
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
-//!   speaks in (by default the meta's `default_speaker`);
+//!   speaks in, or a request that names none (by default the meta's
+//!   `default_speaker`); the voice taken for one that names none is answered
+//!   as `x-voice`;
 //! - `max_frames`: the most frames (a latent model's: patches) a request
 //!   speaks, under the most the model's meta states its release speaks (the
 //!   talker's `max_frames`, the flow LM's `max_codes`, the latent's
@@ -64,27 +70,38 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod chinese;
+pub mod chunk;
+pub mod clean;
 pub mod clip;
 pub mod codec;
+pub mod coming;
 pub mod delayed;
 pub mod depth;
+pub mod drawn;
 pub mod durations;
 pub mod encode;
 pub mod flow;
+pub mod framed;
 pub mod hear;
 pub mod kv;
 pub mod latent;
 pub mod mel;
+pub mod print;
 pub mod reference;
 pub mod request;
+mod said;
 pub mod sample;
 pub mod sampler;
 pub mod speech;
+pub mod spoken;
+pub mod stages;
 pub mod tower;
 pub mod unmask;
 pub mod voiced;
 
 use compat::{ApiError, voices};
+use inferlet::passes::{Input, Pass};
 use inferlet::serve::{BodyStream, Message, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
@@ -92,6 +109,20 @@ use serde::Deserialize;
 use speech::{Meta, Sampling, Speaker};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The file `name` of those the driver ships beside its module.
+///
+/// # Errors
+///
+/// It is not there, or does not read.
+pub async fn shipped(name: &str) -> inferlet::Result<Vec<u8>> {
+    let file = inferlet::runtime::shared(name.to_string()).await?;
+    let file = file.ok_or_else(|| {
+        format!("this text is read by `{name}`, which is not in this driver's shared folder")
+    })?;
+    Ok(file.bytes())
+}
 
 /// The route's args.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -107,13 +138,18 @@ pub struct Args {
     pub steps: Option<u32>,
     pub cfg: Option<f32>,
     pub sway: Option<f32>,
+    /// The milliseconds a client whose text comes as it is spoken may send
+    /// nothing (10,000): past them its text is over.
+    pub idle_ms: Option<u64>,
 }
 
-/// A reference voice the route states: a clip (base64 WAV) and what it says.
+/// A reference voice the route states: a clip (a base64 sound file) and what it says,
+/// which a model that speaks by it alone does without.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
     pub audio: String,
+    #[serde(default)]
     pub text: String,
 }
 
@@ -151,6 +187,54 @@ impl Voices for Meta {
     }
 }
 
+/// The voice of a request that names none: the route's default, else the one
+/// the model's meta (`stated`) states, `default` where it speaks as one it
+/// holds or its draws find, else the route's one reference.
+fn unnamed_voice(args: &Args, stated: &serde_json::Value) -> Result<String, ApiError> {
+    use serde_json::Value;
+    let own = |at: &&str| match stated.pointer(at)? {
+        Value::String(name) if !name.is_empty() => Some(name.clone()),
+        Value::Number(speaker) => Some(speaker.to_string()),
+        _ => None,
+    };
+    let stated_default = [
+        "/default_voice",
+        "/default_speaker",
+        "/durations/default_voice",
+    ];
+    if let Some(name) = (args.default_voice.clone()).or_else(|| stated_default.iter().find_map(own))
+    {
+        return Ok(name);
+    }
+    let holds = |at: &str| stated.pointer(at).is_some_and(|held| !held.is_null());
+    if [
+        "/flow",
+        "/latent",
+        "/delayed",
+        "/framed",
+        "/prompt/instruct",
+    ]
+    .into_iter()
+    .any(holds)
+    {
+        return Ok(FLOW_VOICE.to_string());
+    }
+    let names: Vec<&str> = args.references.keys().map(String::as_str).collect();
+    match names[..] {
+        [one] => Ok(one.to_string()),
+        [] => Err(ApiError::openai_unservable(
+            "this model speaks in the voice of a clip, and the route states no `references`",
+        )),
+        _ => Err(ApiError::openai(
+            format!(
+                "the request names no `voice`, and there is no default: it is one of {}",
+                names.join(", ")
+            ),
+            Some("voice"),
+        )),
+    }
+}
+
 /// The speaker `voice` names, by the route's map, the model's own names,
 /// or (for one of OpenAI's) the route's default over the model's.
 pub fn voice<'m, M: Voices>(
@@ -179,12 +263,45 @@ pub fn voice<'m, M: Voices>(
     meta.speaker(name).ok_or_else(|| unknown(name))
 }
 
+/// Refuses the clip of `voice` where there is a reason (`why`) it is not heard.
+fn unheard(voice: &str, why: Option<String>) -> Result<(), ApiError> {
+    why.map_or(Ok(()), |why| {
+        let why = format!("the clip of the voice `{voice}` is {why}");
+        Err(ApiError::openai(why, Some("voice")))
+    })
+}
+
+/// The clip `voice` names, as [`stated_clip`] finds it, for a model that reads
+/// what it says: refused by name where the route does not say.
+fn told_clip<'a>(voice: &str, args: &'a Args) -> Result<(Vec<f32>, u32, &'a str), ApiError> {
+    let clip = stated_clip(voice, args)?;
+    if clip.2.trim().is_empty() {
+        return Err(ApiError::openai_unservable(format!(
+            "the route's reference of the voice `{voice}` states no `text`: this model reads what \
+             the clip says"
+        )));
+    }
+    Ok(clip)
+}
+
 /// Whether `voice` is one of the route's references, a clip the model hears,
 /// and none of its own: of a model that holds no voice, any but `default`.
 fn cloned<M: Voices>(voice: &str, args: &Args, meta: &M) -> bool {
     if meta.names().is_empty() {
-        return !args.references.is_empty() && !voice.eq_ignore_ascii_case("default");
+        return any_reference(voice, args);
     }
+    held_reference(voice, args)
+}
+
+/// Whether `voice`, of a model that holds none, is one of the route's
+/// references: any but `default`, where it has any.
+fn any_reference(voice: &str, args: &Args) -> bool {
+    !args.references.is_empty() && !voice.eq_ignore_ascii_case("default")
+}
+
+/// Whether `voice` names one of the route's `references`: by its own name,
+/// or as the route maps it.
+fn held_reference(voice: &str, args: &Args) -> bool {
     let held = |name: &str| (args.references.keys()).any(|n| n.eq_ignore_ascii_case(name));
     match args.voices.get(voice) {
         Some(mapped) => held(mapped),
@@ -296,8 +413,30 @@ pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usiz
     }
 }
 
-#[inferlet::driver]
+/// What the driver asks of the model before it is loaded: a model it does not
+/// speak as its release does is refused the load.
+fn passes(args: &str, meta: &str, inputs: &[Input]) -> inferlet::Result<Vec<(u32, Pass)>> {
+    let stated = serde_json::from_str(meta).map_err(|why| why.to_string())?;
+    if let Some(spoken) = spoken::stated(&stated)? {
+        spoken.ready();
+    }
+    latent::passes(args, meta, inputs)
+}
+
+#[inferlet::driver(passes = passes)]
 async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
+    let opened = Cell::new(false);
+    match speech(req, args, &opened).await {
+        // Failed once begun: its status is out, and sound has no word for an
+        // error. The stream was dropped unfinished, which cuts the client's
+        // short, and no answer is left to make: this says why in the log.
+        Err(why) if opened.get() => panic!("speech failed once begun: {}", why.message()),
+        answer => answer,
+    }
+}
+
+/// The answer to `req`; `opened`, once its head is sent.
+async fn speech(req: Request, args: Args, opened: &Cell<bool>) -> Result<Response, ApiError> {
     if !matches!(req.method, Method::Post) {
         return Err(ApiError::openai("speech is a POST", None).with_status(405));
     }
@@ -311,7 +450,18 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         )
         .with_status(404));
     }
-    let ask = request::parse(&compat::incoming::whole(&req).await?.bytes())?;
+    // A body of lines brings its text while it is spoken.
+    let mut coming = (req.content_type() == Some("application/x-ndjson")).then(|| {
+        let within = Duration::from_millis(args.idle_ms.unwrap_or(10_000));
+        coming::Coming::new(&req.body, within)
+    });
+    let mut ask = match &mut coming {
+        Some(coming) => {
+            let wrong = |why| ApiError::openai(why, None);
+            request::opening(&coming.line().await.map_err(wrong)?.unwrap_or_default())?
+        }
+        None => request::parse(&compat::incoming::whole(&req).await?.bytes())?,
+    };
     // What the artifact lacks, not what failed: a 501 whose reason the
     // client reads.
     let unread = |why: String| {
@@ -320,15 +470,88 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         ))
     };
     let stated = inferlet::meta::meta_value().map_err(unread)?;
+    let steps = compat::clean::stated(&stated).map_err(unread)?;
+    ask.input = compat::clean::clean(&ask.input, &steps).into_owned();
+    if let Some(spoken) = spoken::stated(&stated).map_err(unread)? {
+        let asked = (ask.language.take()).filter(|name| !name.eq_ignore_ascii_case("auto"));
+        let grammar = (spoken.grammar(asked.as_deref()))
+            .map_err(|why| ApiError::openai(why, Some("language")))?;
+        let marks = stated.get("marks").and_then(serde_json::Value::as_object);
+        let marks = marks.into_iter().flat_map(|marks| marks.keys());
+        ask.input = spoken::written(&ask.input, grammar, marks);
+    }
+    if ask.unnamed {
+        ask.voice = unnamed_voice(&args, &stated)?;
+        eprintln!("the request names no voice: it speaks as `{}`", ask.voice);
+    }
     let delayed = delayed::Meta::of(&stated).map_err(unread)?;
-    if ask.instructions.is_some() && !delayed.as_ref().is_some_and(delayed::Meta::instructed) {
+    let mut framed = framed::Meta::of(&stated).map_err(unread)?;
+    let goes_on = stated.get("depth").is_some() || framed.as_ref().is_some_and(|m| m.goes_on);
+    let answers = framed.as_ref().is_some_and(|m| m.turns.is_some());
+    if let Some(at) = (ask.context.iter()).position(|turn| turn.role.is_some() != answers) {
+        let why = match answers {
+            true => "says whose it is: `role`, `user` or `assistant`",
+            false => "says whose voice it is in: this model reads no `role`",
+        };
+        return Err(ApiError::openai(
+            format!("turn {at} of `context` {why}"),
+            Some("context"),
+        ));
+    }
+    if !ask.context.is_empty() && !goes_on && !answers {
+        return Err(ApiError::openai(
+            "earlier turns are not heard by this model",
+            Some("context"),
+        ));
+    }
+    let instructed = delayed.as_ref().is_some_and(delayed::Meta::instructed)
+        || framed.as_ref().is_some_and(framed::Meta::instructed)
+        || stated.get("attributes").is_some()
+        || stated.pointer("/prompt/instruct").is_some();
+    if coming.is_some() && !framed.as_ref().is_some_and(|m| m.ahead().is_some()) {
+        return Err(ApiError::openai(
+            "this model reads its text whole: send the request as one JSON object",
+            Some("input"),
+        ));
+    }
+    if ask.phonemes && durations::Meta::of(&stated).is_none() {
+        return Err(ApiError::openai(
+            "this model reads text, not phonemes",
+            Some("phonemes"),
+        ));
+    }
+    if ask.normalize == Some(true) && !framed.as_ref().is_some_and(|m| m.cleans) {
+        return Err(ApiError::openai(
+            "this model reads a text as it is given: it cleans none",
+            Some("normalize"),
+        ));
+    }
+    if ask.early_end.is_some() {
+        match framed.as_mut().filter(|m| m.holds_end()) {
+            Some(meta) if ask.early_end == Some(true) => meta.free_end(),
+            Some(_) => {}
+            None => {
+                return Err(ApiError::openai(
+                    "this model ends its speech as its release does: it is held from no end",
+                    Some("early_end"),
+                ));
+            }
+        }
+    }
+    if ask.seconds.is_some() && !framed.as_ref().is_some_and(framed::Meta::timed) {
+        return Err(ApiError::openai(
+            "this model is told no length: it speaks as long as its text takes",
+            Some("seconds"),
+        ));
+    }
+    if ask.instructions.is_some() && !instructed {
         return Err(ApiError::openai(
             "instructions are not read by this model",
             Some("instructions"),
         ));
     }
     if let Some(meta) = durations::Meta::of(&stated) {
-        return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
+        return speak_durations(&ask, &args, meta.map_err(unread)?, opened).await;
     }
     unhurried(&ask)?;
     if let Some(meta) = voiced::Meta::of(&stated).map_err(unread)? {
@@ -354,10 +577,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     // where it opens after.
     let stopped: Cell<Option<(String, String)>> = Cell::new(None);
     let answered = |stopped: &Cell<Option<(String, String)>>| {
-        let mut all = headers.to_vec();
+        let mut all = headers.clone();
         all.extend(stopped.take());
         all
     };
+    let channels = framed.as_ref().map_or(1, |meta| meta.codec().channels);
     let mut stream: Option<BodyStream> = None;
     let mut sink = |rate: u32, piece: &[f32]| -> inferlet::Result<()> {
         if piece.is_empty() {
@@ -368,11 +592,20 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             None => {
                 let body = Response::stream(200, &answered(&stopped))
                     .map_err(|_| "the host opens no stream".to_string())?;
-                body.write(&Message::Binary(encode::stream_head(ask.encoding, rate)));
+                opened.set(true);
+                body.write(&Message::Binary(encode::stream_head(
+                    ask.encoding,
+                    rate,
+                    channels,
+                )));
                 stream.insert(body)
             }
         };
-        body.write(&Message::Binary(encode::pcm16(piece)));
+        body.write(&Message::Binary(encode::piece(
+            ask.encoding,
+            channels,
+            piece,
+        )));
         Ok(())
     };
     // A causal prefill is cut a fire at a time, so only the sequence bounds
@@ -409,13 +642,13 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let heard = match clip {
             Some(clip) => {
                 hear::held(clip.readings(), &meta.codec.release).map_err(unread)?;
-                let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
+                let (samples, rate, text) = match clip.told() {
+                    true => told_clip(&ask.voice, &args)?,
+                    false => stated_clip(&ask.voice, &args)?,
+                };
                 let samples = media::clip::resample(&samples, rate, clip.rate());
-                let bounds = clip.bounds(inferlet::model::max_pass_rows());
-                if let Some(why) = clip.refusal(samples.len(), bounds) {
-                    let why = format!("the clip of the voice `{}` is {why}", ask.voice);
-                    return Err(ApiError::openai(why, Some("voice")));
-                }
+                let bounds = clip.bounds(clip.seat().map_err(ApiError::openai_server)?);
+                unheard(&ask.voice, clip.refusal(samples.len(), bounds))?;
                 let heard = clip.hear(&samples, text).await;
                 Some(heard.map_err(ApiError::openai_server)?)
             }
@@ -440,6 +673,131 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             .await
             .map_err(ApiError::openai_server)?;
         meta.rate
+    } else if let Some(meta) = &framed {
+        if !meta.told() {
+            untold(&ask)?;
+        }
+        let codec = meta.codec();
+        hear::held(codec.stages.iter().map(String::as_str), &codec.release).map_err(unread)?;
+        let own = meta.sampling;
+        let by = sampling(
+            &args,
+            Sampling {
+                temperature: own.temperature,
+                top_k: own.top_k as u32,
+                top_p: own.top_p,
+                repetition_penalty: own.repetition_penalty,
+            },
+        )?;
+        let by = sample::CodeSampling {
+            temperature: by.temperature,
+            top_k: by.top_k as usize,
+            repetition_penalty: by.repetition_penalty,
+            ..own
+        };
+        let program = framed::Talker::bind(meta).map_err(unread)?;
+        let mut heard = framed_voices(&ask, &args, meta)?;
+        if meta.cleans && ask.normalize != Some(false) {
+            heard.text = clean::cleaned(&heard.text);
+        }
+        let clips = heard.voices.iter().any(Option::is_some);
+        if !heard.before.is_empty() || !heard.turns.is_empty() || clips {
+            // (a deployment may serve without the part that hears a clip)
+            hear::held(codec.hears.iter().map(String::as_str), &codec.release).map_err(unread)?;
+        }
+        let mut voices = Vec::new();
+        for clip in &heard.voices {
+            voices.push(match clip {
+                Some(samples) => {
+                    Some((program.hear(samples.clone()).await).map_err(ApiError::openai_server)?)
+                }
+                None => None,
+            });
+        }
+        let mut turns = Vec::new();
+        for (user, text, samples) in std::mem::take(&mut heard.turns) {
+            let codes = program.hear(samples).await;
+            turns.push(framed::Turn {
+                user,
+                text,
+                codes: codes.map_err(ApiError::openai_server)?,
+            });
+        }
+        let before = match &heard.before[..] {
+            [] => Vec::new(),
+            samples => (program.hear(samples.to_vec()).await).map_err(ApiError::openai_server)?,
+        };
+        // Of a text still to come, the tokens ahead of speech, once it brought
+        // them.
+        let mut opening = None;
+        if let (Some(coming), Some(ahead)) = (&mut coming, meta.ahead()) {
+            let mut words = Vec::new();
+            let wrong = |why| ApiError::openai(why, Some("input"));
+            coming.opens(&heard.text).map_err(wrong)?;
+            while words.len() < ahead.rows
+                && let Some(word) = coming.next().await.map_err(wrong)?
+            {
+                words.push(word);
+            }
+            if words.is_empty() {
+                return Err(wrong("the request says no `input`".to_string()));
+            }
+            opening = Some(words);
+        }
+        let a_second = codec.rate as f32 / codec.frame_samples as f32;
+        let rest = framed::Asked {
+            text: "",
+            instructions: ask.instructions.as_deref(),
+            language: (ask.language.as_deref()).filter(|name| !name.eq_ignore_ascii_case("auto")),
+            frames: (ask.seconds).map(|s| ((s * a_second).round() as usize).max(1)),
+            voices: &[],
+            before: &before,
+            opening: opening.as_deref(),
+            turns: &turns,
+        };
+        // A long text is spoken in chunks, each in one voice: the clip's, or
+        // that of the first where the model says no long one whole.
+        let count = |text: &str| inferlet::model::encode(text).len();
+        let cloned = voices.iter().any(Option::is_some);
+        let texts = match meta.chunk.filter(|by| cloned || by.own) {
+            Some(by) if before.is_empty() => by.cut(&heard.text, &count),
+            _ => vec![heard.text.clone()],
+        };
+        let mut left = max_frames(&args, meta.max_frames);
+        for (at, text) in texts.iter().enumerate() {
+            let asked = framed::Asked {
+                text,
+                voices: &voices,
+                ..rest
+            };
+            let prompt = program.prompt(&asked).map_err(ApiError::openai_server)?;
+            let most = fits(prompt.rows(), left, 0, sequence)?;
+            let said = program
+                .speak(
+                    prompt,
+                    coming.as_mut(),
+                    most,
+                    by,
+                    seed.wrapping_add(at as u64),
+                    &mut |spoken| stopped.set(cut(spoken, most)),
+                    &mut |piece| sink(codec.rate, piece),
+                )
+                .await
+                .map_err(ApiError::openai_server)?;
+            left -= (said.len() / meta.books).min(left);
+            if !cloned && at == 0 && texts.len() > 1 {
+                voices = vec![Some(said)];
+            }
+            if at + 1 == texts.len() || left == 0 {
+                break;
+            }
+            if let Some(by) = meta.chunk {
+                let silent = (by.pause_after(text) * codec.rate as f32) as usize;
+                let silence = vec![0.0; silent * usize::from(codec.channels)];
+                sink(codec.rate, &silence).map_err(ApiError::openai_server)?;
+            }
+        }
+        codec.rate
     } else if let Some(meta) = &tower {
         untold(&ask)?;
         let speaker = depth_speaker(&ask.voice, &args, meta.default_speaker)?;
@@ -492,12 +850,24 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             .map_err(ApiError::openai_server)?;
         meta.rate
     } else if latent::Meta::states(&stated) {
-        // Continuous latents: one voice, the language the model finds.
+        // Continuous latents: a clip's voice or the one the seed's draws
+        // find, the language the model finds.
         let meta = latent::Meta::of(&stated).map_err(unread)?;
         let voice = latent::Voice::bind(&meta).map_err(unread)?;
-        let prompt = voice.prompt(&ask.input).map_err(ApiError::openai_server)?;
+        let (mut heard, mut said) = (None, "");
+        if any_reference(&ask.voice, &args) {
+            let clip = meta.clip.as_ref().ok_or_else(|| unread(DEAF.into()))?;
+            let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
+            let samples = media::clip::resample(&samples, rate, clip.rate);
+            let refusal = voice.refusal(clip, samples.len());
+            unheard(&ask.voice, refusal.map_err(ApiError::openai_server)?)?;
+            let latents = voice.hear(clip, &samples, !text.is_empty()).await;
+            heard = Some((clip, latents.map_err(ApiError::openai_server)?));
+            said = text;
+        }
+        let prompt = (voice.prompt(&ask.input, heard, said)).map_err(ApiError::openai_server)?;
         let most = fits(
-            prompt.tokens.len(),
+            prompt.rows,
             max_frames(&args, meta.latent.max_patches),
             0,
             sequence,
@@ -517,16 +887,47 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         rate
     } else {
         let meta = Meta::of(&stated).map_err(unread)?;
-        let speaker = voice(&ask.voice, &args, &meta)?;
         let language = language(&ask, &meta)?;
         let by = sampling(&args, meta.sampling)?;
         let program = speech::Talker::bind(&meta).map_err(unread)?;
-        let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
-        let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
+        // A model of no speakers speaks as a clip or as it is told to.
+        let described = meta.speakers.is_empty() && meta.prompt.instruct.is_some();
+        let clips = meta.speakers.is_empty() && !described;
+        let heard = if clips || held_reference(&ask.voice, &args) {
+            let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
+            let clip = meta.clip.as_ref().ok_or_else(|| unread(DEAF.into()))?;
+            let samples = media::clip::resample(&samples, rate, clip.mel.rate);
+            let refusal = program.refusal(clip, samples.len(), !text.is_empty());
+            unheard(&ask.voice, refusal.map_err(ApiError::openai_server)?)?;
+            let heard = program.hear(clip, &samples, meta.frame_samples, text).await;
+            Some(heard.map_err(ApiError::openai_server)?)
+        } else {
+            None
+        };
+        let told = |language: Option<&str>| Some(meta.languages.get(language?)?.id);
+        let (speaker, language) = match &heard {
+            Some(heard) => (speech::As::Clip(heard), told(language)),
+            None if described => {
+                drawn_voice::<()>(&ask.voice)?;
+                (speech::As::Drawn, told(language))
+            }
+            None => {
+                let speaker = voice(&ask.voice, &args, &meta)?;
+                (
+                    speech::As::Speaker(speaker.id),
+                    meta.spoken(speaker, language),
+                )
+            }
+        };
+        let turn = program
+            .turn(&ask.input, ask.instructions.as_deref())
+            .map_err(ApiError::openai_server)?;
+        let rows = turn.rows() + heard.as_ref().map_or(0, |heard| heard.rows);
+        let max_frames = fits(rows, max_frames(&args, meta.max_frames), 0, sequence)?;
         let speech = speech::Speech {
             turn: &turn,
-            speaker: speaker.id,
-            language: meta.spoken(speaker, language),
+            speaker,
+            language,
             max_frames,
             seed,
             sampling: by,
@@ -572,17 +973,116 @@ fn stated_clip<'a>(voice: &str, args: &'a Args) -> Result<(Vec<f32>, u32, &'a st
     let (name, stated) = reference(voice, args)?;
     let broken =
         |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
-    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
-    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    let (samples, rate) = sent_clip(&stated.audio).map_err(broken)?;
+    if samples.is_empty() {
+        return Err(broken("its clip is empty".into()));
+    }
     Ok((samples, rate, &stated.text))
 }
 
-/// The name of the one voice a flow model holds.
+/// Why a clip is not heard.
+const DEAF: &str = "it hears no clip to speak in its voice, or is served without its part `clip`, \
+                    which does";
+
+/// What a [`framed`] model hears of a request ahead of speaking: each
+/// speaker's clip and what was said before, one channel at the codec's rate,
+/// and its text, the words said before first.
+struct FramedVoices {
+    voices: Vec<Option<Vec<f32>>>,
+    /// The turns of a conversation: whether a user's, its words and sound.
+    turns: Vec<(bool, String, Vec<f32>)>,
+    before: Vec<f32>,
+    text: String,
+}
+
+/// The clips `ask` names. A model of several voices takes as many names in
+/// `voice`, commas between them, the first speaker's first, `default` for one
+/// the draws find; where each clip's words are stated, speech goes on from
+/// them.
+fn framed_voices(
+    ask: &SpeechRequest,
+    args: &Args,
+    meta: &framed::Meta,
+) -> Result<FramedVoices, ApiError> {
+    let rate = meta.codec().rate;
+    let names: Vec<&str> = match meta.voices() {
+        1 => vec![ask.voice.trim()],
+        _ => ask.voice.split(',').map(str::trim).collect(),
+    };
+    if names.len() > meta.voices() {
+        return Err(ApiError::openai(
+            format!("this model speaks in at most {} voices", meta.voices()),
+            Some("voice"),
+        ));
+    }
+    let mut out = FramedVoices {
+        voices: Vec::new(),
+        turns: Vec::new(),
+        before: Vec::new(),
+        text: String::new(),
+    };
+    let several = meta.clip.as_ref().and_then(|clip| clip.several.as_ref());
+    let (mut words, mut worded) = (Vec::new(), several.is_some());
+    for (at, name) in names.iter().enumerate() {
+        let drawn = name.eq_ignore_ascii_case("default") || args.references.is_empty();
+        if meta.clip.is_none() || drawn {
+            out.voices.push(drawn_voice(name)?);
+            continue;
+        }
+        let (samples, sent, text) = stated_clip(name, args)?;
+        let samples = media::clip::resample(&samples, sent, rate);
+        if samples.is_empty() {
+            let why = format!("the clip of the voice `{name}` is empty");
+            return Err(ApiError::openai(why, Some("voice")));
+        }
+        worded &= !text.trim().is_empty();
+        if let Some(several) = several {
+            let tag = several.tag.replace("{}", &(at + 1).to_string());
+            let text = text.trim();
+            words.push(match text.strip_prefix(tag.trim()) {
+                Some(_) => text.to_string(),
+                None => tag + text,
+            });
+            out.before.extend(&samples);
+        }
+        out.voices.push(Some(samples));
+    }
+    if !worded {
+        words.clear();
+        out.before.clear();
+    }
+    for turn in &ask.context {
+        let wrong = |why: String| ApiError::openai(why, Some("context"));
+        let (samples, sent) = sent_clip(&turn.audio).map_err(wrong)?;
+        let samples = media::clip::resample(&samples, sent, rate);
+        let text = turn.text.trim().to_string();
+        if let Some(role) = turn.role {
+            if text.is_empty() || samples.is_empty() {
+                return Err(wrong("a turn says its `text` and `audio`".to_string()));
+            }
+            out.turns.push((role == request::Role::User, text, samples));
+            continue;
+        }
+        out.before.extend(samples);
+        words.push(text);
+    }
+    words.push(ask.input.clone());
+    out.text = words.join(" ");
+    Ok(out)
+}
+
+/// The samples of `audio`, a base64 sound file, at the rate it was sent at.
+fn sent_clip(audio: &str) -> Result<(Vec<f32>, u32), String> {
+    let file = compat::image::base64(audio.trim())?;
+    media::clip::as_sent(&file).map_err(|f| f.to_string())
+}
+
+/// The name of the voice a flow model holds.
 pub const FLOW_VOICE: &str = "default";
 
-/// `ask` spoken by a flow model ([`flow::Flow`]): its one voice, under an
-/// OpenAI voice's name or its own, in the language it is told (English),
-/// each code drawn as the route's args say over the model's own sampling.
+/// `ask` spoken by a flow model ([`flow::Flow`]): in its own voice, under an
+/// OpenAI voice's name or its own, or that of a clip of the route's, in the
+/// language it is told (English, where it is told none), each code drawn as the route's args say over the model's own sampling.
 async fn speak_flow(
     ask: &SpeechRequest,
     args: &Args,
@@ -593,19 +1093,57 @@ async fn speak_flow(
         .get(&ask.voice)
         .unwrap_or(&ask.voice)
         .to_ascii_lowercase();
-    if name != FLOW_VOICE && !voices::is_openai(&name) {
+    let clip = match held_reference(&ask.voice, args) {
+        true => {
+            let clip = (flow.meta.clip.as_ref()).ok_or_else(|| {
+                ApiError::openai_unservable(format!("the voice `{}`: {DEAF}", ask.voice))
+            })?;
+            let (samples, rate, _) = stated_clip(&ask.voice, args)?;
+            let samples = media::clip::resample(&samples, rate, clip.prompt_mel.rate);
+            let refused = clip
+                .refusal(samples.len())
+                .map_err(ApiError::openai_server)?;
+            if let Some(why) = refused {
+                return Err(ApiError::openai(
+                    format!("the clip of the voice `{}` is {why}", ask.voice),
+                    Some("voice"),
+                ));
+            }
+            Some((clip, samples))
+        }
+        false => None,
+    };
+    if clip.is_none() && name != FLOW_VOICE && !voices::is_openai(&name) {
         return Err(ApiError::openai(
             format!("this model has no voice `{name}`: it speaks as {FLOW_VOICE}"),
             Some("voice"),
         ));
     }
-    if let Some(language) = ask.language.as_deref()
-        && !["auto", "en", "english"].contains(&language.to_ascii_lowercase().as_str())
-    {
-        return Err(ApiError::openai(
-            format!("this model is not told the language `{language}`: it speaks English"),
-            Some("language"),
-        ));
+    let asked = (ask.language.as_deref()).filter(|name| !name.eq_ignore_ascii_case("auto"));
+    let language = asked.and_then(|name| flow.language(name));
+    if let Some(name) = asked.filter(|_| language.is_none()) {
+        let told = &flow.meta.languages;
+        let speaks = match told.is_empty() {
+            true => "English".to_string(),
+            false => told
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        if !told.is_empty() || !["en", "english"].contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(ApiError::openai(
+                format!("this model is not told the language `{name}`: it speaks {speaks}"),
+                Some("language"),
+            ));
+        }
+    }
+    let told = language.and_then(|tag| flow.meta.languages.get(tag));
+    if let Some((told, undone)) = told.and_then(|told| Some((told, told.undone.as_ref()?))) {
+        eprintln!(
+            "this text is read as it is written: in {}, {undone}",
+            told.name
+        );
     }
     if args.top_k.is_some() {
         return Err(ApiError::openai_unservable(
@@ -627,7 +1165,10 @@ async fn speak_flow(
             repetition_penalty: by.repetition_penalty,
         },
     )?;
-    let text = flow.text(&ask.input).map_err(ApiError::openai_server)?;
+    let text = flow
+        .text(&ask.input, language)
+        .await
+        .map_err(ApiError::openai_server)?;
     let max_codes = fits(
         text.len() + 64,
         max_frames(args, flow.meta.speech.max_codes),
@@ -635,16 +1176,27 @@ async fn speak_flow(
         0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
+    let held = flow
+        .most_codes(clip.is_some())
+        .map_err(ApiError::openai_server)?;
+    if held == 0 {
+        return Err(ApiError::openai_unservable(
+            "this deployment seats no speech beside the voice's prompt: serve it with a larger \
+             `[engine.memory] budget_device`",
+        ));
+    }
+    let max_codes = max_codes.min(held);
     let mut audio = Vec::new();
     let seed = seed(ask);
+    let clip = clip.as_ref().map(|(clip, samples)| (*clip, &samples[..]));
     let spoken = flow
-        .speak(&text, max_codes, by, seed, &mut |piece| {
+        .speak(&text, clip, max_codes, by, seed, &mut |piece| {
             audio.extend_from_slice(piece);
             Ok(())
         })
         .await
         .map_err(ApiError::openai_server)?;
-    let mut headers = headers(ask, seed).to_vec();
+    let mut headers = headers(ask, seed);
     headers.extend(cut(spoken, max_codes));
     Ok(Response::bytes(
         200,
@@ -661,7 +1213,6 @@ async fn speak_depth(
     meta: &depth::Meta,
 ) -> Result<Response, ApiError> {
     untold(ask)?;
-    let speaker = depth_speaker(&ask.voice, args, meta.default_speaker)?;
     if args.repetition_penalty.is_some() {
         return Err(ApiError::openai_unservable(
             "the route's args: repetition_penalty is not how this model draws its codes",
@@ -670,11 +1221,57 @@ async fn speak_depth(
     let by = sampling(args, meta.sampling)?;
     let books = sampling(args, meta.depth.sampling)?;
     let program = depth::Backbone::bind(meta).map_err(ApiError::openai_unservable)?;
-    let tokens = program
-        .turn(speaker, &ask.input)
+    let longest = program.longest().map_err(ApiError::openai_unservable)?;
+    let heard = |what: &str, param, samples: Vec<f32>, rate| {
+        let samples = media::clip::resample(&samples, rate, meta.rate);
+        let seconds = |samples: usize| samples as f64 / f64::from(meta.rate);
+        match longest {
+            _ if samples.is_empty() => {
+                Err(ApiError::openai(format!("{what} is empty"), Some(param)))
+            }
+            Some(most) if samples.len() > most => Err(ApiError::openai(
+                format!(
+                    "{what} is {:.1} s long, and this deployment hears one of at most {:.1} s",
+                    seconds(samples.len()),
+                    seconds(most)
+                ),
+                Some(param),
+            )),
+            _ => Ok(samples),
+        }
+    };
+    // A reference's voice is its clip, spoken before by the default speaker.
+    let speaks = |voice: &str| match held_reference(voice, args) {
+        true => Ok(meta.default_speaker),
+        false => depth_speaker(voice, args, meta.default_speaker),
+    };
+    let speaker = speaks(&ask.voice)?;
+    let mut before = Vec::new();
+    if held_reference(&ask.voice, args) {
+        let (samples, rate, text) = told_clip(&ask.voice, args)?;
+        let what = format!("the clip of the voice `{}`", ask.voice);
+        before.push(depth::Spoken {
+            speaker,
+            text: text.to_string(),
+            samples: heard(&what, "voice", samples, rate)?,
+        });
+    }
+    for (at, turn) in ask.context.iter().enumerate() {
+        let what = format!("the audio of `context` {at}");
+        let (samples, rate) = sent_clip(&turn.audio)
+            .map_err(|why| ApiError::openai(format!("{what}: {why}"), Some("context")))?;
+        before.push(depth::Spoken {
+            speaker: speaks(&turn.voice)?,
+            text: turn.text.clone(),
+            samples: heard(&what, "context", samples, rate)?,
+        });
+    }
+    let prompt = program
+        .prompt(&before, speaker, &ask.input)
+        .await
         .map_err(ApiError::openai_server)?;
     let most = fits(
-        tokens.len(),
+        prompt.len(),
         max_frames(args, meta.max_frames),
         // Its backbone's prefill is cut a fire at a time.
         0,
@@ -682,10 +1279,10 @@ async fn speak_depth(
     )?;
     let seed = seed(ask);
     let (audio, spoken) = program
-        .speak(&tokens, most, seed, by, books)
+        .speak(&prompt, most, seed, by, books)
         .await
         .map_err(ApiError::openai_server)?;
-    let mut headers = headers(ask, seed).to_vec();
+    let mut headers = headers(ask, seed);
     headers.extend(cut(spoken, most));
     Ok(Response::bytes(
         200,
@@ -789,26 +1386,103 @@ fn unhurried(ask: &SpeechRequest) -> Result<(), ApiError> {
     ))
 }
 
-/// A durations model's speech of the request's phonemes, whole.
+/// The most phonemes a long text's first clip speaks.
+const SOON: usize = 120;
+
+/// A durations model's speech of the request's text, or of its phonemes: whole
+/// where one clip speaks it, else streamed a clip at a time.
 async fn speak_durations(
     ask: &SpeechRequest,
     args: &Args,
-    meta: &durations::Meta,
+    meta: durations::Meta,
+    opened: &Cell<bool>,
 ) -> Result<Response, ApiError> {
     untold(ask)?;
+    let meta = &meta.seated().map_err(ApiError::openai_server)?;
     let voice = durations_voice(&ask.voice, args, meta)?;
-    durations::tokens(meta, &ask.input).map_err(|why| ApiError::openai(why, Some("input")))?;
+    let input = |why: String| ApiError::openai(why, Some("input"));
     let seed = seed(ask);
-    let wave = durations::speak(meta, &ask.input, voice, ask.speed, seed)
-        .await
-        .map_err(ApiError::openai_server)?
-        .map_err(|long| ApiError::openai(long.to_string(), Some("input")))?;
     let headers = headers(ask, seed);
-    Ok(Response::bytes(
-        200,
-        &headers,
-        &encode::whole(ask.encoding, meta.rate, &wave),
-    ))
+    // (phonemes are one clip's, cut where this load speaks none so long)
+    let most = match ask.phonemes {
+        true => usize::MAX,
+        false => meta.max_tokens.saturating_sub(2),
+    };
+    let lines = if ask.phonemes {
+        durations::tokens(meta, &ask.input).map_err(input)?;
+        vec![said::given(&ask.input)]
+    } else {
+        let name = &meta.voices[voice];
+        let language = name.chars().next().and_then(|c| meta.languages.get(&c));
+        let language = language.map_or("", String::as_str);
+        (said::said(language, &ask.input).await)
+            .map_err(ApiError::openai_unservable)?
+            .ok_or_else(|| {
+                input(format!(
+                    "the voice `{name}` speaks a language whose text is not read here: give its \
+                     phonemes, and `phonemes`: true"
+                ))
+            })?
+    };
+    // (a mark the model does not read says nothing)
+    let read = |part: &[said::Said]| !inferlet::model::encode(&said::joined(part)).is_empty();
+    let mut parts: Vec<&[said::Said]> = (lines.iter())
+        .flat_map(|line| said::pieces(line, most))
+        .filter(|part| read(part))
+        .collect();
+    // (the first of several short, to be heard soon)
+    if parts.len() > 1 {
+        let first = parts[0];
+        let (first, rest) = first.split_at(said::pieces(first, SOON)[0].len());
+        parts[0] = first;
+        parts.insert(1, rest);
+        parts.retain(|part| read(part));
+    }
+    // (refused before a sound is sent: a word past what one clip reads)
+    for part in &parts {
+        durations::tokens(meta, &said::joined(part)).map_err(input)?;
+    }
+    parts.reverse();
+    let mut stream: Option<BodyStream> = None;
+    while let Some(part) = parts.pop() {
+        let phonemes = said::joined(part);
+        let spoken = durations::speak(meta, &phonemes, voice, ask.speed, seed).await;
+        let wave = match spoken.map_err(ApiError::openai_server)? {
+            Ok(wave) => wave,
+            // (past what one clip of this load speaks: this and the rest in
+            // ones as long as that, at this one's pace)
+            Err(long) if part.len() > 1 && long.most > 0.0 => {
+                let count = phonemes.chars().count();
+                let held = count as f64 * long.most / long.seconds * 0.9;
+                let most = (held as usize).clamp(1, count.max(2) - 1);
+                parts.push(part);
+                parts = (parts.iter())
+                    .flat_map(|part| said::pieces(part, most).into_iter().rev())
+                    .filter(|part| read(part))
+                    .collect();
+                continue;
+            }
+            Err(long) => return Err(input(long.to_string())),
+        };
+        if stream.is_none() && parts.is_empty() {
+            let whole = encode::whole(ask.encoding, meta.rate, &wave);
+            return Ok(Response::bytes(200, &headers, &whole));
+        }
+        let body = match &stream {
+            Some(body) => body,
+            None => {
+                let body = Response::stream(200, &headers)
+                    .map_err(|_| ApiError::openai_server("the host opens no stream"))?;
+                opened.set(true);
+                let head = encode::stream_head(ask.encoding, meta.rate, 1);
+                body.write(&Message::Binary(head));
+                stream.insert(body)
+            }
+        };
+        body.write(&Message::Binary(encode::piece(ask.encoding, 1, &wave)));
+    }
+    let nothing = || input("`input` holds nothing that is said in its voice's language".into());
+    stream.map(BodyStream::finish).ok_or_else(nothing)
 }
 
 /// `ask` spoken by a model prompted by a reference voice
@@ -831,7 +1505,7 @@ async fn speak_referenced(
         }
         by.schedule.insert("sway".into(), sway);
     }
-    let (samples, rate, text) = stated_clip(&ask.voice, args)?;
+    let (samples, rate, text) = told_clip(&ask.voice, args)?;
     let voice = reference::Reference {
         samples,
         rate,
@@ -870,7 +1544,22 @@ async fn speak_unmasked(
     program: &unmask::Unmasker,
 ) -> Result<Response, ApiError> {
     let meta = program.meta();
-    let speaker = voice(&ask.voice, args, meta)?;
+    let heard = match held_reference(&ask.voice, args) {
+        true => {
+            let clip = (meta.clip.as_ref()).ok_or_else(|| {
+                ApiError::openai_unservable(format!("the voice `{}`: {DEAF}", ask.voice))
+            })?;
+            let (samples, rate, text) = told_clip(&ask.voice, args)?;
+            let samples = media::clip::resample(&samples, rate, meta.rate);
+            let heard = program.hear(clip, &samples, text).await;
+            Some(heard.map_err(|why| ApiError::openai(why, Some("voice")))?)
+        }
+        false => None,
+    };
+    let described = match &heard {
+        Some(_) => None,
+        None => voice(&ask.voice, args, meta)?.voice.as_deref(),
+    };
     let language = language(ask, meta)?;
     if args.top_k.is_some() || args.repetition_penalty.is_some() {
         return Err(ApiError::openai_unservable(
@@ -885,9 +1574,13 @@ async fn speak_unmasked(
         )));
     }
     let seed = seed(ask);
+    let described = (meta.attributes)
+        .resolve(described, ask.instructions.as_deref(), &ask.input)
+        .map_err(|why| ApiError::openai(why, Some("instructions")))?;
     let speech = unmask::Speech {
         text: &ask.input,
-        voice: speaker.voice.as_deref(),
+        clip: heard.as_ref(),
+        voice: described.as_deref(),
         language,
         max_frames: max_frames(args, meta.max_positions),
         seed,
@@ -896,23 +1589,24 @@ async fn speak_unmasked(
     let turn = program.turn(&speech).map_err(ApiError::openai_server)?;
     // The backbone reads the turn and the clip within its positions: a
     // text it reckons past them is the request's to shorten.
-    let reckoned = meta.duration.frames(&ask.input);
-    if turn.len() + reckoned > meta.max_positions {
+    let reckoned = program.reckoned(&ask.input, heard.as_ref());
+    let ahead = turn.len() + heard.as_ref().map_or(0, |heard| heard.frames);
+    if ahead + reckoned > meta.max_positions {
         return Err(ApiError::openai(
-            past_positions(reckoned, turn.len(), meta.max_positions),
+            past_positions(reckoned, ahead, meta.max_positions),
             Some("input"),
         ));
     }
     // A step reads the turn and the clip beside the clip alone: the turn
     // and the clip are its widest group.
     let frames = fits(
-        turn.len(),
-        program.frames(&ask.input, speech.max_frames),
+        ahead,
+        reckoned.min(speech.max_frames).max(1),
         0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     fits(
-        turn.len() + 2 * frames,
+        ahead + 2 * frames,
         frames,
         inferlet::model::max_pass_rows() as usize,
         0,
@@ -953,15 +1647,20 @@ pub fn cut(spoken: usize, most: usize) -> Option<(String, String)> {
 }
 
 /// A response's headers: its audio's content type, and the seed it was
-/// drawn by.
-fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
-    [
+/// drawn by; and the voice taken for a request that names none, where a header
+/// can say it.
+fn headers(ask: &SpeechRequest, seed: u64) -> Vec<(String, String)> {
+    let taken = ask.unnamed && ask.voice.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    let voice = taken.then(|| ("x-voice".to_string(), ask.voice.clone()));
+    let mut headers = vec![
         (
             "content-type".to_string(),
             encode::content_type(ask.encoding).to_string(),
         ),
         ("x-seed".to_string(), seed.to_string()),
-    ]
+    ];
+    headers.extend(voice);
+    headers
 }
 
 /// Why an `input` of `reckoned` frames beside a `turn`-row turn is past the
@@ -1047,11 +1746,17 @@ mod tests {
             model: None,
             input: "Hi".into(),
             voice: "ryan".into(),
+            unnamed: false,
             encoding: request::Encoding::Wav,
             language: language.map(str::to_string),
             speed: 1.0,
             seed: None,
             instructions: None,
+            context: Vec::new(),
+            seconds: None,
+            normalize: None,
+            phonemes: false,
+            early_end: None,
         }
     }
 
@@ -1076,6 +1781,36 @@ mod tests {
         assert_eq!(seed(&stated), 42);
         let headers = headers(&stated, 42);
         assert!(headers.contains(&("x-seed".to_string(), "42".to_string())));
+    }
+
+    #[test]
+    fn a_request_of_no_voice_speaks_as_the_default_or_is_told_the_names() {
+        let took = |args: &str, meta: serde_json::Value| {
+            unnamed_voice(&serde_json::from_str(args).unwrap(), &meta)
+        };
+        let flow = serde_json::json!({"flow": {}});
+        assert_eq!(took("{}", flow.clone()).unwrap(), "default");
+        assert_eq!(took(r#"{"default_voice": "amy"}"#, flow).unwrap(), "amy");
+        let csm = serde_json::json!({"default_speaker": 0});
+        assert_eq!(took("{}", csm).unwrap(), "0");
+        let base = serde_json::json!({"default_speaker": "", "prompt": {}});
+        let one = r#"{"references": {"amy": {"audio": ""}}}"#;
+        assert_eq!(took(one, base.clone()).unwrap(), "amy");
+        let two = r#"{"references": {"amy": {"audio": ""}, "bob": {"audio": ""}}}"#;
+        let why = took(two, base.clone()).unwrap_err();
+        assert!(
+            why.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("amy, bob")
+        );
+        assert!(took("{}", base).is_err());
+
+        let mut unnamed = ask(None);
+        assert_eq!(headers(&unnamed, 1).len(), 2);
+        unnamed.unnamed = true;
+        let taken = ("x-voice".to_string(), "ryan".to_string());
+        assert!(headers(&unnamed, 1).contains(&taken));
     }
 
     #[test]

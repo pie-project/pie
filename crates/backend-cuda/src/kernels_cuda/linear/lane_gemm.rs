@@ -71,6 +71,7 @@ pub fn act_x_wt(
             stated(op, y.rows)?.arg(),
             stated(op, n)?.arg(),
             stated(op, k)?.arg(),
+            ctx.stage(),
         ],
     )
 }

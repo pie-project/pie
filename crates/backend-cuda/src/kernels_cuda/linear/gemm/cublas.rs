@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::kernels_cuda::error::Error;
 use cudarc::cublas::sys::{
     cublasComputeType_t, cublasContext, cublasGemmAlgo_t, cublasGemmEx, cublasHandle_t,
-    cublasOperation_t, cublasSetWorkspace_v2, cublasStatus_t, cudaDataType,
+    cublasMath_t, cublasOperation_t, cublasSetWorkspace_v2, cublasStatus_t, cudaDataType,
 };
 use cudarc::cublaslt::sys as lt;
 use cudarc::runtime::sys::{cudaGetDevice, cudaGetLastError};
@@ -189,8 +189,21 @@ fn clear_error() {
     let _ = unsafe { cudaGetLastError() };
 }
 
+/// `mode` on `handle`, a context's live cuBLAS handle, for the products it
+/// launches: a size-only walk launches none.
+fn math_mode(handle: cublasHandle_t, mode: cublasMath_t) {
+    if crate::kernels_cuda::sizing::active() {
+        return;
+    }
+    // SAFETY: the caller's live handle.
+    unsafe { cudarc::cublas::sys::cublasSetMathMode(handle, mode) };
+}
+
 fn current_device() -> i32 {
     let mut device: i32 = 0;
+    if !crate::device::ctx::present() {
+        return device;
+    }
     // SAFETY: `device` is a local out-pointer; on an error it keeps its 0.
     let _ = unsafe { cudaGetDevice(&raw mut device) };
     device
@@ -236,26 +249,17 @@ pub(crate) fn act_x_wt(
     if tuning.gemm_bf16_split_from() > 0
         && m >= i32::try_from(tuning.gemm_bf16_split_from()).unwrap_or(i32::MAX)
     {
-        // SAFETY: `handle` is this context's live cuBLAS handle.
-        unsafe {
-            cudarc::cublas::sys::cublasSetMathMode(
-                handle,
-                cudarc::cublas::sys::cublasMath_t::CUBLAS_DEFAULT_MATH,
-            )
-        };
+        math_mode(handle, cublasMath_t::CUBLAS_DEFAULT_MATH);
         let status = gemm_ex(
             handle,
             call,
             BF16,
             cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         );
-        // SAFETY: as above.
-        unsafe {
-            cudarc::cublas::sys::cublasSetMathMode(
-                handle,
-                cudarc::cublas::sys::cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
-            )
-        };
+        math_mode(
+            handle,
+            cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+        );
         if status != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             return Err(refuse(
                 op,
@@ -299,10 +303,10 @@ pub(crate) fn act_x_wt(
         }
         return Ok(());
     }
-    // SAFETY: `handle` is this context's live cuBLAS handle, bound to its
-    // stream; `ws` is a device slab of `ws_bytes` the context owns.
-    unsafe {
-        cublasSetWorkspace_v2(handle, ws, ws_bytes);
+    if !crate::kernels_cuda::sizing::active() {
+        // SAFETY: `handle` is this context's live cuBLAS handle, bound to its
+        // stream; `ws` is a device slab of `ws_bytes` the context owns.
+        unsafe { cublasSetWorkspace_v2(handle, ws, ws_bytes) };
     }
     let status = gemm_ex(
         handle,
@@ -906,26 +910,21 @@ pub(crate) fn act_x_wt_f16(
     n: i32,
     k: i32,
 ) -> Result<(), Error> {
-    use cudarc::cublas::sys::{cublasMath_t, cublasSetMathMode};
     if m <= 0 || n <= 0 || k <= 0 {
         return Ok(());
     }
     let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
-    // SAFETY: `handle` is this context's live cuBLAS handle.
-    unsafe { cublasSetMathMode(handle, cublasMath_t::CUBLAS_DEFAULT_MATH) };
+    math_mode(handle, cublasMath_t::CUBLAS_DEFAULT_MATH);
     let status = gemm_ex(
         handle,
         Call { act, w, y, m, n, k },
         (cudaDataType::CUDA_R_16F, cudaDataType::CUDA_R_16F),
         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     );
-    // SAFETY: as above.
-    unsafe {
-        cublasSetMathMode(
-            handle,
-            cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
-        )
-    };
+    math_mode(
+        handle,
+        cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+    );
     if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
         Ok(())
     } else {
@@ -947,7 +946,11 @@ struct LtCtx {
 unsafe impl Send for LtCtx {}
 
 impl LtCtx {
+    /// Whether cuBLASLt plans on this device: on no card, it does not.
     fn ensure(&mut self) -> bool {
+        if !crate::device::ctx::present() {
+            return false;
+        }
         if self.handle.is_null()
             // SAFETY: `self.handle` is null here, so this writes a fresh handle and leaks none.
             && unsafe { lt::cublasLtCreate(&raw mut self.handle) }

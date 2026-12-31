@@ -1,59 +1,62 @@
 # GLM-4.5, 4.6 and 4.7 (zai-org/GLM-4.5, -4.5-Air, -4.6, -4.7) as a program:
-# `glm4(c)` is the model of dimensions `c`, each size's in `SIZES`. Grouped-query attention with biased q, k and v, half its head
-# rotated, its q and k RMS-normed per head where `c.qk_norm`; dense first
-# layers, then routed experts picked by a biased sigmoid beside a shared
-# expert. Its weights state no dtype: the deployment's precisions hold them,
-# each declared in a group: `proj` (the attentions' projections), `experts`
-# (the routed banks), `mlp` (the dense MLPs and the shared expert), `router`,
-# `table` and `head`. A deployment quantizes the activations of a group by
-# its `act` knob, and imports its weights to the dtype its `weights` knob
-# states, each group as `precisions(target)` lays it out.
+# `glm4(c)` is the model of dimensions `c`, each size's in `SIZES`.
+# Grouped-query attention with biased q, k and v, half its head rotated, its q
+# and k RMS-normed per head where `c.qk_norm`; dense first layers, then routed
+# experts picked by a biased sigmoid beside a shared expert. The layer each
+# release holds after its last drafts, the part `mtp`, where `drafter` names it.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=v4p5_air`);
 # a release is read onto it by importers/glm4.poem.
 
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "GLM4_TOKENIZER")
 
+def grouped(c, drafts = False):
+    """The family's attention, over kv of its own; the draft head's
+    (`drafts`) hands no scores out."""
+    return attention(
+        c.hidden,
+        c.q_heads,
+        c.kv_heads,
+        c.head_dim,
+        state([tokens, 2, c.kv_heads, c.head_dim]),
+        c.theta,
+        eps = c.norm_eps,
+        rotary_dim = c.rotary_dim,
+        qk_norm = "head" if c.qk_norm else None,
+        biased = True,
+        scores = not drafts,
+        dtype = c.dtype,
+    )
+
+def routed(c, experts):
+    """`experts` routed experts beside the shared one."""
+    return moe(
+        c.hidden,
+        c.inter,
+        experts,
+        min(c.top_k, experts),
+        score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+        bias = True,
+        shared = swiglu(c.hidden, c.shared_inter, dtype = c.dtype),
+        dtype = c.experts_dtype,
+    )
+
 def decoder_layer(l, c, experts):
-    """Pre-norm GQA (its output LoRA-adapted), then a dense SwiGLU MLP on the
+    """Pre-norm GQA, then a dense SwiGLU MLP on the
     first `c.dense_layers` layers, the shared expert beside the routed ones
     on the rest."""
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(
-            c.hidden,
-            c.q_heads,
-            c.kv_heads,
-            c.head_dim,
-            None,
-            state([tokens, 2, c.kv_heads, c.head_dim]),
-            c.theta,
-            eps = c.norm_eps,
-            rotary_dim = c.rotary_dim,
-            qk_norm = "head" if c.qk_norm else None,
-            biased = True,
-            adapted = True,
-            group = "proj",
-        ),
+        attn = grouped(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = (
-            swiglu(c.hidden, c.dense_inter, group = "mlp")
+            swiglu(c.hidden, c.dense_inter, dtype = c.dtype)
             if l < c.dense_layers
-            else moe(
-                c.hidden,
-                c.inter,
-                experts,
-                min(c.top_k, experts),
-                None,
-                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
-                bias = True,
-                shared = swiglu(c.hidden, c.shared_inter, group = "mlp"),
-                group = "experts",
-                router_group = "router",
-            )
+            else routed(c, experts)
         ),
     )
 
@@ -66,16 +69,29 @@ def decoder_layer(l, c, experts):
 
     return module(s, forward)
 
-def glm4(c, experts = None):
+def glm4(c, experts = None, drafter = None):
     """The GLM-4.5 model of dimensions `c`, `experts` routed experts wide
-    (`c.experts` if none: a miniature reads its checkpoint's first ones)."""
+    (`c.experts` if none: a miniature reads its checkpoint's first ones),
+    drafting by its MTP head where `drafter` names it (`mtp`)."""
     experts = experts or c.experts
+    if drafter not in [None, "mtp"]:
+        fail("GLM-4.5 drafts by `mtp`, not `{}`".format(drafter))
+    fields = {}
+    if drafter:
+        fields["mtp"] = mtp(
+            c,
+            grouped(c, drafts = True),
+            routed(c, experts),
+            lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+            attend = lambda attn, x, rows, positions: attn(x, rows, rows.positions()),
+        )
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = GLM4_TOKENIZER,
+        **fields
     )
 
     def forward(s, inputs):
@@ -83,28 +99,19 @@ def glm4(c, experts = None):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
-
-    # Imported to `target`: the router at the compute dtype; under a release's
-    # own encoding (FP8, NVFP4) the table and the head too.
-    def precisions(target):
-        released = [dtype.e4m3tile128, dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
-        table = compute(target) if target in released else target
-        return {"table": table, "head": table, "router": compute(target)}
+        x = s.final_norm(y).read()
+        logits = ops.linear.lm_head(x, s.head)
+        if getattr(s, "mtp", None) != None:
+            s.mtp(inputs, x, logits, s.embed, s.head)
+        output("logits", logits)
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
-        # routed experts, NVFP4 ones, as its config states.
-        acts = {
-            "proj": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
-            "mlp": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
-            "experts": [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4a4],
-        },
-        meta = published(c),
+        drafting = ["mtp"],
+        parts = {"mtp": "mtp"} if drafter else {},
+        exclusive = [["mtp"]] if drafter else [],
+        meta = published(c, {"draft": {"depth": 1}} if drafter else {}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -197,14 +204,17 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"v4p5_air": "glm45", "v4p7": "glm47", "v4p5": "glm45", "v4p6": "glm45"}
 
-def config(size = "v4p5", layers = None, experts = None, **overrides):
-    """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
-    stated over by an argument of its name (`hidden = 256`)."""
-    return sized("GLM-4.5", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"v4p5": 131072, "v4p5_air": 131072, "v4p6": 202752, "v4p7": 202752}
 
-def model(size = "v4p5", layers = None, experts = None, **overrides):
+def config(size = "v4p5", drafter = None, layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GLM-4.5", SIZES, size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, overrides = overrides, format = FORMATS.get(size), context = CONTEXT.get(size))
+
+def model(size = "v4p5", drafter = None, layers = None, experts = None, dtype = None, experts_dtype = None, **overrides):
     """GLM-4.5 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
-    checkpoint's first layers and experts)."""
-    return glm4(config(size = size, layers = layers, **overrides), experts = experts)
+    checkpoint's first layers and experts), drafting by `drafter` (`mtp`)."""
+    return glm4(config(size = size, layers = layers, dtype = dtype, experts_dtype = experts_dtype, **overrides), experts = experts, drafter = drafter)

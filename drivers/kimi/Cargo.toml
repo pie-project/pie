@@ -1,6 +1,6 @@
 [package]
 name = "kimi"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The Kimi driver: Kimi K3 and K3.1 chat in their XTML turns, with thinking, tool calls and response formats, over OpenAI, Anthropic and Gemini."
 

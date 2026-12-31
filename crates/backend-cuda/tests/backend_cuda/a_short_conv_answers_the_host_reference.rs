@@ -110,7 +110,6 @@ fn check(lens: Option<&[usize]>, slots: &[i32], adds_input: bool, c: usize, grou
         write_state_mask: Tensor::ABSENT,
         commit_len: Tensor::ABSENT,
         begin_at: Tensor::ABSENT,
-        fused_decay: false,
         snapshots: Snapshots::NONE,
         segments: Segments::ONE,
     };

@@ -1,6 +1,6 @@
 //! Image input (`gather.pixels`, `gather.grid_taps`) from
-//! `kernels/gather/pixels.slang`: raw RGB patches to normalized bf16 rows,
-//! and the position-table taps of each patch.
+//! `kernels/gather/pixels.slang`: raw RGB patches to normalized rows, bf16 or
+//! f32, and the position-table taps of each patch.
 
 use dtype::Dtype;
 
@@ -8,7 +8,7 @@ use crate::kernels_slang::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const PIXELS: &str = "gather/pixels.slang";
 
@@ -18,16 +18,23 @@ const GROUP: u32 = 256;
 #[allow(clippy::too_many_arguments)]
 pub fn pixels(
     ctx: &Ctx<'_>,
-    x: Tensor,
+    x: impl Into<Placed>,
     patch: u32,
     mean: [f32; 3],
     std: [f32; 3],
     channel_major: bool,
     temporal: u32,
-    y: Tensor,
+    y: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.pixels";
-    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "gather_pixels_bf16" });
+    let (x, y): (Placed, Placed) = (x.into(), y.into());
+    let entry = dtype_dispatch!(
+        OP,
+        y.dtype,
+        { Bf16 => "gather_pixels_bf16", F32 => "gather_pixels_f32" }
+    );
+    // The columns a lane writes: a bf16 row lands as whole words.
+    let lane = if y.dtype == Dtype::F32 { 1 } else { 2 };
     if x.dtype != Dtype::U8 {
         return Err(refuse(
             OP,
@@ -48,7 +55,7 @@ pub fn pixels(
     if std.contains(&0.0) {
         return Err(refuse(OP, "a channel's std is zero"));
     }
-    if y.width == 0 || !y.width.is_multiple_of(2) {
+    if y.width == 0 || !y.width.is_multiple_of(lane) {
         return Err(refuse(
             OP,
             format!(
@@ -57,11 +64,10 @@ pub fn pixels(
             ),
         ));
     }
-    let words = y.width / 2;
     let order: i32 = if channel_major { 0 } else { 1 };
     ctx.fire(
         Fire::at(PIXELS, entry).apply(Grid::of(
-            elementwise_rows(OP, words, x.rows)?,
+            elementwise_rows(OP, y.width / lane, x.rows)?,
             [GROUP, 1, 1],
         )),
         &[
@@ -77,6 +83,8 @@ pub fn pixels(
             std[1].arg(),
             std[2].arg(),
             stated(OP, x.rows)?.arg(),
+            x.at.arg(),
+            y.at.arg(),
         ],
     )
 }
@@ -84,15 +92,22 @@ pub fn pixels(
 #[allow(clippy::too_many_arguments)]
 pub fn grid_taps(
     ctx: &Ctx<'_>,
-    positions: Tensor,
-    grids: Tensor,
-    segments: Tensor,
+    positions: impl Into<Placed>,
+    grids: impl Into<Placed>,
+    segments: impl Into<Placed>,
     kind: u32,
     side: u32,
-    ids: Tensor,
-    weights: Tensor,
+    ids: impl Into<Placed>,
+    weights: impl Into<Placed>,
 ) -> Result<(), Error> {
     const OP: &str = "gather.grid_taps";
+    let [positions, grids, segments, ids, weights]: [Placed; 5] = [
+        positions.into(),
+        grids.into(),
+        segments.into(),
+        ids.into(),
+        weights.into(),
+    ];
     let taps: u32 = if kind == 1 { 2 } else { 4 };
     if positions.dtype != Dtype::I32 || grids.dtype != Dtype::I32 || segments.dtype != Dtype::I32 {
         return Err(refuse(OP, "positions, grids and segments are i32"));
@@ -127,6 +142,11 @@ pub fn grid_taps(
             stated(OP, side)?.arg(),
             stated(OP, images)?.arg(),
             stated(OP, positions.rows)?.arg(),
+            positions.at.arg(),
+            grids.at.arg(),
+            segments.at.arg(),
+            ids.at.arg(),
+            weights.at.arg(),
         ],
     )
 }

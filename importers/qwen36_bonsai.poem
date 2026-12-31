@@ -4,9 +4,9 @@
 # Read against, by its config and every tensor's name and shape:
 #   27b_2p5  prism-ml/Ternary-Bonsai-2.5-27B-GGUF@28a7093c Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
 
-load("../models/qwen36_bonsai.poem", "config")
-load("./lib/codec.poem", "held", "read_expr", "read_fused", "read_tensor", "spelled", "notes_leaf", "told")
+load("./lib/codec.poem", "held", "read_expr", "read_from", "read_fused", "read_tensor", "spelled")
 load("./lib/gguf.poem", "v_head_order")
+load("./lib/stored.poem", "at_least_8_bits")
 
 # How a Ternary-Bonsai checkpoint is read: Prism's GGUF, its three rotation
 # sign diagonals decoded from `prism.hadamard.sign_{widths,values}`; or the
@@ -19,14 +19,6 @@ SIGN_MODE_KEY = "prism.hadamard.sign_mode"
 SIGN_WIDTHS_KEY = "prism.hadamard.sign_widths"
 SIGN_VALUES_KEY = "prism.hadamard.sign_values"
 GDN_V_GROUPED_KEY = "prism.hadamard.gdn_v_grouped"
-
-def read_over(b, w, name, over):
-    """`w` from `over(src(name))`, as stored, then at `w`'s dtype: `b.read_over`,
-    its tensor noted while the reads are probed."""
-    if not b.reads_weights:
-        notes_leaf(b, w, name)
-        return
-    b.read_over(w, name, over)
 
 def decode_signs(block_size, after):
     mode = attribute_value(SIGN_MODE_KEY)
@@ -65,7 +57,7 @@ def read_gguf(b, s, c):
     tiled = out_grouped or text_attribute("general.architecture") in ["qwen35", "qwen35moe"]
 
     read_tensor(b, s.embed, "token_embd.weight")
-    read_over(b, s.final_norm.w, "output_norm.weight", minus_one)
+    b.read_over(s.final_norm.w, "output_norm.weight", minus_one)
     read_tensor(b, s.head, held(["output.weight", "token_embd.weight"]))
 
     k_w = 2 * c.k_heads * c.k_dim
@@ -77,16 +69,16 @@ def read_gguf(b, s, c):
 
     for l, w in enumerate(s.layers):
         n = lambda leaf: "blk.{}.{}".format(l, leaf)
-        read_over(b, w.mixer_norm.w, n("attn_norm.weight"), minus_one)
-        read_over(b, w.mlp_norm.w, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), minus_one)
+        b.read_over(w.mixer_norm.w, n("attn_norm.weight"), minus_one)
+        b.read_over(w.mlp_norm.w, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), minus_one)
         if w.attn != None:
             a = w.attn
             read_tensor(b, a.qg_proj, n("attn_q.weight"))
             read_tensor(b, a.k_proj, n("attn_k.weight"))
             read_tensor(b, a.v_proj, n("attn_v.weight"))
             read_tensor(b, a.o_proj, n("attn_output.weight"))
-            read_over(b, a.q_norm.w, n("attn_q_norm.weight"), minus_one)
-            read_over(b, a.k_norm.w, n("attn_k_norm.weight"), minus_one)
+            b.read_over(a.q_norm.w, n("attn_q_norm.weight"), minus_one)
+            b.read_over(a.k_norm.w, n("attn_k_norm.weight"), minus_one)
         else:
             g = w.gdn
             joined = spelled([n("ssm_in.weight")])
@@ -154,14 +146,17 @@ def read_gguf(b, s, c):
         read_tensor(b, w.mlp.up, n("ffn_up.weight"))
         read_tensor(b, w.mlp.down, n("ffn_down.weight"))
 
-    if not b.reads_weights:
-        return
-    signs = decode_signs(c.bonsai_block, c.signs_after)
-    for sign in [s.bonsai.hidden, s.bonsai.ssm, s.bonsai.ffn_down]:
-        w_sign = sign.shape[1]
-        if w_sign not in signs:
-            fail("the Bonsai GGUF states no sign diagonal {} wide".format(w_sign))
-        b.read_expr(sign, constant(sign.name, signs[w_sign], sign.shape, sign.dtype))
+    turns = [s.bonsai.hidden, s.bonsai.ssm, s.bonsai.ffn_down]
+
+    def signed():
+        signs = decode_signs(c.bonsai_block, c.signs_after)
+        for sign in turns:
+            w_sign = sign.shape[1]
+            if w_sign not in signs:
+                fail("the Bonsai GGUF states no sign diagonal {} wide".format(w_sign))
+            b.read_expr(sign, constant(sign.name, signs[w_sign], sign.shape, sign.dtype))
+
+    read_from(b, [(sign, []) for sign in turns], signed)
 
 def read_mlx(b, s):
     # The pack is the vendor runtime's GGUF load saved whole: its plus-one
@@ -170,20 +165,20 @@ def read_mlx(b, s):
     minus_one = lambda e: e.bias(-1.0)
     t = lambda leaf: "language_model.model." + leaf
     read_tensor(b, s.embed, t("embed_tokens.weight"))
-    read_over(b, s.final_norm.w, t("norm.weight"), minus_one)
+    b.read_over(s.final_norm.w, t("norm.weight"), minus_one)
     read_tensor(b, s.head, "language_model.lm_head.weight")
     for l, w in enumerate(s.layers):
         n = lambda leaf: t("layers.{}.{}".format(l, leaf))
-        read_over(b, w.mixer_norm.w, n("input_layernorm.weight"), minus_one)
-        read_over(b, w.mlp_norm.w, n("post_attention_layernorm.weight"), minus_one)
+        b.read_over(w.mixer_norm.w, n("input_layernorm.weight"), minus_one)
+        b.read_over(w.mlp_norm.w, n("post_attention_layernorm.weight"), minus_one)
         if w.attn != None:
             a = w.attn
             read_tensor(b, a.qg_proj, n("self_attn.q_proj.weight"))
             read_tensor(b, a.k_proj, n("self_attn.k_proj.weight"))
             read_tensor(b, a.v_proj, n("self_attn.v_proj.weight"))
             read_tensor(b, a.o_proj, n("self_attn.o_proj.weight"))
-            read_over(b, a.q_norm.w, n("self_attn.q_norm.weight"), minus_one)
-            read_over(b, a.k_norm.w, n("self_attn.k_norm.weight"), minus_one)
+            b.read_over(a.q_norm.w, n("self_attn.q_norm.weight"), minus_one)
+            b.read_over(a.k_norm.w, n("self_attn.k_norm.weight"), minus_one)
         else:
             g = w.gdn
             read_tensor(b, g.in_qkv, n("linear_attn.in_proj_qkv.weight"))
@@ -206,15 +201,13 @@ def read_mlx(b, s):
     ]:
         read_expr(b, sign, key, lambda: src(key).transmute(sign.shape, stored(key)))
 
-def checkpoints(b, s, m):
-    """The formats a release is read in, onto the model `m` (`config(**m.args)` its
-    dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     # A GGUF signed after the Hadamard is Loyal's; any other is Bonsai's.
     gguf = checkpoint(
         "gguf",
-        told = told,
         recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None,
         states = {SIGN_MODE_KEY: "explicit-post" if c.signs_after else wording(lacks = ["explicit-post"])},
         extra = lambda b, s: read_gguf(b, s, c),
@@ -225,8 +218,18 @@ def checkpoints(b, s, m):
         gguf,
         checkpoint(
             "mlx",
-            told = told,
             recognizes = lambda ckpt: has("language_model.model.layers.0.linear_attn.in_proj_qkv.signs"),
             extra = lambda b, s: read_mlx(b, s),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "head": at_least_8_bits(target) if c.plain_ends else target,
+        "layers.*.gdn.in_a": compute(target),
+        "layers.*.gdn.in_b": compute(target),
+    }
+
+# The file that answers for it.
+serves = "chatml.wasm"

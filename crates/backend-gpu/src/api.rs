@@ -71,6 +71,12 @@ pub trait Host: Serve {
 
     fn settles_asynchronously(gpu: &Gpu<Self>) -> bool;
 
+    /// The rows of a prompt a fire takes, where the platform wants fewer
+    /// than the load's top, with `_keys` behind them.
+    fn prompt_rows(_shell: &Shell<Self>, _keys: u32) -> Option<u32> {
+        None
+    }
+
     /// Fires `step` ([`Gpu::fire_step`]) and runs what attaches to it.
     fn step(
         gpu: &mut Gpu<Self>,
@@ -228,12 +234,22 @@ pub fn overreach(attachment: &engine::fire::Attachment, described: usize) -> Opt
 pub struct Gpu<B: Host> {
     pub boot: B::DeviceBoot,
     contract_for: ContractFor,
+    /// Declared before `shell`, so it goes before the shell's device: a
+    /// teardown is never told as a fault.
+    heard: Option<crate::ended::Heard>,
     pub shell: Option<Shell<B>>,
     caps: Option<Capabilities>,
     next_fire: u64,
     next_frame: u64,
+    /// The rows the frame it submits is cleared for
+    /// ([`engine::FrameSubmission::cleared`]).
+    cleared: u32,
 
     pub sink: Option<engine::CompletionSink>,
+    /// Where the device's end is told.
+    faulted: Option<engine::DeviceFaultSink>,
+    #[cfg(feature = "fault-injection")]
+    _hangs: HangsInTeardown,
     /// Where a move off the device still on the queue is told landed.
     landed: Option<engine::LandingSink>,
 
@@ -299,6 +315,24 @@ impl<B: Host> Gpu<B> {
             self.said_behind = Some(state);
             tracing::info!(state, "behind serving: {state}");
         }
+    }
+
+    /// The lanes of `step` that land in a class the kernels refuse, each
+    /// told so ([`crate::naming::Unservable::told`]): a pass that reads
+    /// nothing out binds no program its bind could refuse.
+    fn unserved_lanes(&self, step: &Step) -> Option<Error> {
+        let unservable = &self.shell.as_ref()?.named().unservable;
+        if unservable.is_empty() {
+            return None;
+        }
+        let classes = &self.caps.as_ref()?.classes;
+        step.refuse_lanes(|lane| {
+            let word = lane.word & classes.mask;
+            let class = (classes.classes.iter()).position(|class| class.words.contains(&word))?;
+            let held = unservable.iter().find(|held| held.class == class)?;
+            Some(held.told())
+        })
+        .err()
     }
 
     /// `step` held to the platform's bound on one submission, where the
@@ -428,7 +462,12 @@ impl<B: Host> Gpu<B> {
             caps: None,
             next_fire: 1,
             next_frame: 1,
+            cleared: 0,
             sink: None,
+            faulted: None,
+            #[cfg(feature = "fault-injection")]
+            _hangs: HangsInTeardown,
+            heard: None,
             landed: None,
             pending: None,
             programs: B::Programs::default(),
@@ -503,6 +542,10 @@ impl<B: Host> Gpu<B> {
         if windowed > 0 {
             self.live
                 .tally(engine::live::Tally::WalkedForWindow, windowed);
+        }
+        let mixed = self.shell.as_mut().map_or(0, Shell::walked_for_mix_serving);
+        if mixed > 0 {
+            self.live.tally(engine::live::Tally::WalkedForMix, mixed);
         }
         let filled = self.shell.as_mut().map_or(0, Shell::filled_serving);
         if filled > 0 {
@@ -681,7 +724,7 @@ impl<B: Host> Gpu<B> {
             scores,
         )
         .map(|layout| Some(layout.with_beam(beam)))
-        .map_err(|why| Error::Program(format!("program {program}'s state: {why}")))
+        .map_err(|why| step_fault(program, why))
     }
 
     pub fn loaded_mut(&mut self) -> EngineResult<&mut Shell<B>> {
@@ -704,6 +747,7 @@ impl<B: Host> Gpu<B> {
                 faulted: std::mem::take(&mut pending.faulted),
                 next_tokens: Vec::new(),
                 outbound_cells: Vec::new(),
+                lost: None,
             };
             // The frame settled: every step's forward landed.
             if let Some(fed) = pending.fed.take() {
@@ -768,6 +812,15 @@ pub fn refusal(refusal: Refusal) -> Error {
     }
 }
 
+/// Why `program`'s state is not laid: a step larger than a piece of the device
+/// is the request's to shrink.
+fn step_fault(program: ProgramId, why: Fault) -> Error {
+    match why {
+        Fault::Ceiling { need, have, .. } => Error::step_past(need, have),
+        why => Error::Program(format!("program {program}'s state: {why}")),
+    }
+}
+
 #[must_use]
 pub fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
@@ -793,9 +846,7 @@ pub fn fault(fault: Fault) -> Error {
         | Fault::Recipe(_)
         | Fault::Shader { .. }
         | Fault::Unbound { .. } => Error::Load(fault.to_string()),
-        Fault::Ceiling { what, need, have } => Error::Impossible(format!(
-            "this fire wants {need} {what} and the load reserved {have}"
-        )),
+        Fault::Ceiling { .. } | Fault::HostMemory { .. } => Error::Impossible(fault.to_string()),
 
         Fault::Fragmented { .. } => Error::Device(fault.to_string()),
 
@@ -823,14 +874,20 @@ pub fn fault(fault: Fault) -> Error {
         Fault::Vulkan { .. }
         | Fault::Wgpu { .. }
         | Fault::DeviceLost { .. }
+        | Fault::GivenUp(_)
         | Fault::NoDevice { .. }
         | Fault::Blocking { .. } => Error::Device(fault.to_string()),
         Fault::Fire(_) => Error::Invalid(fault.to_string()),
 
         Fault::Residency(_)
+        | Fault::LongMask { .. }
+        | Fault::NoRoom { .. }
+        | Fault::LaneRoom { .. }
+        | Fault::Unserved(_)
         | Fault::Workgroups { .. }
         | Fault::StorageBuffers { .. }
-        | Fault::StageBuffers { .. } => Error::Impossible(fault.to_string()),
+        | Fault::StageBuffers { .. }
+        | Fault::WorkgroupMemory { .. } => Error::Impossible(fault.to_string()),
     }
 }
 
@@ -841,7 +898,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
@@ -919,8 +975,13 @@ fn adapter_of<B: Host>(
                     role.bank()
                 ))
             })?;
-        built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
+        let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
+        built.extend(planes.map_err(fault)?);
     }
+    poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
+        built.iter().any(|(filled, _)| filled == bank)
+    })
+    .map_err(Error::Load)?;
     let planes: Vec<crate::weights::AdapterPlane<'_>> = built
         .iter()
         .map(|(bank, bytes)| crate::weights::AdapterPlane {
@@ -951,7 +1012,7 @@ where
             lanes: 512,
             tokens: 10240,
             page_size: None,
-            context: Default::default(),
+            context: engine::load::ContextRule::Fits,
         })
     }
 
@@ -961,6 +1022,13 @@ where
 
     fn host_room(&self) -> Option<engine::HostRoom> {
         crate::backend::Context::host_room(self.shell.as_ref()?.device())
+    }
+
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        self.shell.as_ref()?;
+        Some(poem_compiler::kernels::loaded_consensus_digest(
+            B::kernel_target(),
+        ))
     }
 
     fn committed_covers(&self) -> &'static [&'static str] {
@@ -1065,6 +1133,7 @@ where
             masks: vec![None; lanes],
             feeds: vec![None; lanes],
         };
+        self.land_unread(step, &mut envelope, &mut faulted)?;
         B::envelope(self, step, &mut envelope, &mut faulted)?;
         let _ = self.device_lanes(step, &mut envelope, &mut faulted);
 
@@ -1098,6 +1167,7 @@ where
             )));
         }
         engine::load::refuse_f16_compute(B::KIND, &request.trace)?;
+        engine::load::refuse_packed_kv(B::KIND, &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
@@ -1108,6 +1178,7 @@ where
             steps,
             contract,
         } = request;
+        let trace = poem_exec::leaving_out(trace, |line| tracing::warn!("{line}"));
 
         if ordinal > 0 {
             return Err(Error::unsupported(B::KIND, "device ordinal selection"));
@@ -1125,7 +1196,49 @@ where
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
+        // The format an artifact stores each weight at, by name.
+        #[allow(unused_mut, reason = "a browser reads no artifact's formats here")]
+        let mut stored = std::collections::BTreeMap::<String, poem_ir::Dtype>::new();
+        // (`ztensor` opens no file in a browser)
+        #[cfg(not(target_arch = "wasm32"))]
+        if checkpoint::file::serve::is_artifact(&path) {
+            let platform = [poem_ir::Platform::Vulkan, poem_ir::Platform::Wgpu]
+                .into_iter()
+                .find(|platform| platform.backend() == B::KIND)
+                .expect("the engine is one of the two");
+            let formats = ztensor::Source::open(&path)
+                .map_err(|why| Error::Load(format!("open {}: {why}", path.display())))
+                .and_then(|src| {
+                    checkpoint::file::formats::artifact_formats(&src).map_err(Error::Load)
+                })?;
+            stored = formats;
+            let formats = &stored;
+            // A bank read joined may be stored as its legs are, apart.
+            let at = |name: &str| {
+                let unread =
+                    |format: &&poem_ir::Dtype| platform.reads_stored(**format, 3).is_none();
+                let legs = || {
+                    let planes = contract.read_of(name).into_iter();
+                    planes.filter_map(|plane| formats.get(plane)).find(unread)
+                };
+                formats.get(name).or_else(legs).copied()
+            };
+            let held = poem_exec::Stored {
+                at: &at,
+                imports_at: &|_| true,
+            };
+            poem_exec::admit_on(platform, trace.clone(), &held).map_err(Error::Load)?;
+        }
 
+        // A context the model declares is served as far past the default as
+        // the state seats it beside what the default is served with.
+        let context = match budgets.context_from {
+            engine::load::ContextFrom::Declared => {
+                let default = LoadBudgets::default().max_context;
+                budgets.max_context.min(default.max(budgets.page_size))
+            }
+            _ => budgets.max_context,
+        };
         let patches = patch_ladder(&trace, &budgets);
         let voxels = poem_compiler::VoxelLadder::of(
             &trace,
@@ -1143,6 +1256,32 @@ where
             residency.kv_seats.unwrap_or(budgets.max_lanes),
         );
         let budget = bake_budgets(&budgets, &trace);
+        let (asked, adapters) = (trace.clone(), residency.adapters.clone());
+        // Weights that leave no fire a room, said with the import of the
+        // release whose do.
+        let roomier = |fault: Fault, trace: &Trace| match fault {
+            Fault::NoRoom { why, weighed } if !stored.is_empty() => {
+                let at = |name: &str| {
+                    let coded = |format: &&poem_ir::Dtype| poem_exec::in_codes(**format);
+                    let legs = || {
+                        let planes = contract.read_of(name).into_iter();
+                        planes.filter_map(|plane| stored.get(plane)).find(coded)
+                    };
+                    stored.get(name).or_else(legs).copied()
+                };
+                let fits = |trace: &Trace, beside: u64| {
+                    let held =
+                        crate::weights::held_bytes(trace, &weighed.streamed, &adapters).ok()?;
+                    Some(held.saturating_add(beside)).filter(|&held| weighed.holds(held))
+                };
+                let import = poem_exec::roomier(trace, &at, &fits).unwrap_or_default();
+                Fault::NoRoom {
+                    why: why + &import,
+                    weighed,
+                }
+            }
+            fault => fault,
+        };
         let mut shell = Shell::load(Boot {
             trace,
             contract: &contract,
@@ -1152,7 +1291,12 @@ where
 
             profile: None::<DeviceProfile>,
             page_size: budgets.page_size,
-            context: budgets.max_context,
+            context,
+            // (a tab cuts a prompt once, at load, to what its browser allows a
+            // submission at the context's keys: a longer one would cut every
+            // prompt finer)
+            declared: (context < budgets.max_context && !cfg!(target_arch = "wasm32"))
+                .then_some(budgets.max_context),
             slots,
 
             runahead: engine::runahead::Runahead::of(frames_in_flight),
@@ -1164,7 +1308,7 @@ where
                 .then_some(crate::serve::CheckRungs::To(budgets.max_tokens)),
             places_programs: true,
         })
-        .map_err(fault)?;
+        .map_err(|why| fault(roomier(why, &asked)))?;
         self.programs.load(&place(&shell)).map_err(refusal)?;
         shell.programs_placed();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1194,12 +1338,7 @@ where
         ))
         .unwrap_or(u32::MAX);
         shell
-            .seat_disk_kv(
-                disk_kv_budget,
-                disk_kv_dir.as_deref(),
-                seats,
-                budgets.max_context,
-            )
+            .seat_disk_kv(disk_kv_budget, disk_kv_dir.as_deref(), seats, context)
             .map_err(fault)?;
         // The dense kernel at each rung as a stored or committed settle of
         // the load's key decided it, else the nearest settle's or the
@@ -1273,14 +1412,25 @@ where
             limits: FireLimits {
                 max_lanes,
                 max_tokens,
-                max_page_refs: paging.pages_per_slot.saturating_mul(max_lanes),
+                max_page_refs: {
+                    let ruled = context.div_ceil(paging.page_size.max(1)).max(1);
+                    let refs = crate::inputs::page_refs(
+                        shell.budget(),
+                        paging.page_size,
+                        ruled,
+                        paging.pages_per_slot,
+                    );
+                    u32::try_from(refs).unwrap_or(u32::MAX)
+                },
                 max_context: paging.admits(budgets.max_context),
                 // Where the platform states a bound on one submission, a
                 // prompt is cut to the widest laid rung whose step at the
-                // context is admitted under it (`crate::submit`).
+                // context is admitted under it (`crate::submit`); one past
+                // the default is cut as its steps come, by its own keys.
                 prefill_rows: shell
                     .submit_bound()
-                    .and_then(|held| held.prefill_rows(paging.context()))
+                    .and_then(|held| held.prefill_rows(context))
+                    .or_else(|| B::prompt_rows(&shell, paging.context()))
                     .unwrap_or(0),
                 beside_rows: 0,
                 prefill_lanes: 0,
@@ -1316,9 +1466,11 @@ where
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
-            picture_ceilings: false,
-            bidirectional_attention: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole.
+            picture_row_cuts: true,
+            picture_ceilings: true,
+            bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
             inputs: shell.inputs(),
@@ -1349,6 +1501,7 @@ where
                     elementwise_gbps: rates
                         .elementwise_gbps
                         .or_else(|| held.map(|c| c.elementwise_bytes_per_ns)),
+                    sizes_stages: true,
                 }
             },
             // A beam group's page list (`beam_list`), read at a search's finish.
@@ -1385,12 +1538,10 @@ where
                 bodies,
                 recorded = shell.recorded_serving(),
                 ms = started.elapsed().as_millis() as u64,
-                "the load's bodies armed before ready, on every arm, smallest first"
+                "the load's bodies armed before ready, on every arm, likeliest first"
             );
         }
-        if let Some(why) =
-            <B as crate::serve::Serve>::records_none(&shell.shelf).filter(|_| B::RECORDS)
-        {
+        if let Some(why) = <B as crate::serve::Serve>::records_none(&shell).filter(|_| B::RECORDS) {
             tracing::info!(
                 engine = B::KIND,
                 "{why}: every fire runs eager, stated at load, and none is recorded"
@@ -1430,19 +1581,30 @@ where
         shell.serving = true;
         <B as crate::serve::Serve>::serving(&mut shell).map_err(fault)?;
 
-        // What the allowance left: the set's tail from a shape on, stated
-        // eager at load by its index.
-        caps.steps.eager = shell.eager_shapes_from();
+        // What the arm walk left, stated eager at load by its index.
+        caps.steps.eager = shell.eager_shapes();
         if !caps.steps.eager.is_empty() {
             tracing::info!(
                 engine = B::KIND,
                 eager = caps.steps.eager.len(),
                 of = caps.steps.shapes.len(),
                 first = %caps.steps.shapes.shapes[caps.steps.eager[0] as usize],
-                "the step shapes past the bodies' allowance run eager, as stated"
+                "the step shapes the arm walk left a composition of run eager where it did, as stated"
             );
         }
 
+        for held in &shell.named().unservable {
+            tracing::warn!(
+                "this deployment is ready but cannot serve {}: {}; a request that needs it is \
+                 answered 501 with these words",
+                held.what,
+                held.why
+            );
+        }
+
+        if let Some(sink) = &self.faulted {
+            self.heard = Some(crate::backend::Context::ended(shell.device()).to(sink.clone()));
+        }
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -1491,7 +1653,7 @@ where
         // the runtime took the slots its next fire asks for. Behind serving
         // is the settle alone: a stale rate or curve needs device buffers
         // of its own, which nothing lays after ready, and is served by its
-        // stale figure until the export round or `pie tune`.
+        // stale figure until the export round or `pie-tune`.
         let need = shell.behind_need();
         let seats_short = match (need, behind.seats) {
             (Some(need), Some(seats)) => seats.len() < need.lanes as usize,
@@ -1500,7 +1662,7 @@ where
         // A point longer than one decode step never runs behind serving
         // (an arrival landing on it would wait for it): the settle ends
         // there, what it decided stored, the rest of its ranges serving
-        // the fallback picks until the export round or `pie tune` weighs
+        // the fallback picks until the export round or `pie-tune` weighs
         // them.
         if need.is_some_and(|need| need.long) {
             shell.end_behind_settle();
@@ -1631,7 +1793,24 @@ where
     }
 
     fn on_complete(&mut self, sink: engine::CompletionSink) {
+        #[cfg(feature = "fault-injection")]
+        let sink = losing_a_step_if_armed(sink);
         self.sink = Some(sink);
+    }
+
+    fn on_device_fault(&mut self, sink: engine::DeviceFaultSink) {
+        if let Some(shell) = &self.shell {
+            self.heard = Some(crate::backend::Context::ended(shell.device()).to(sink.clone()));
+        }
+        self.faulted = Some(sink);
+    }
+
+    /// An empty frame, told as any frame's landing is.
+    fn ask_device(&mut self, told: engine::DeviceAnswer) -> EngineResult<()> {
+        let device = self.loaded()?.device();
+        let frame = crate::backend::Context::frame(device).map_err(fault)?;
+        crate::backend::Frame::commit_async(frame, Some(told)).map_err(fault)?;
+        Ok(())
     }
 
     fn expect_fire(&mut self, submission: &Step) {
@@ -1675,9 +1854,7 @@ where
             return Ok(engine::GuestState::default());
         };
         let facts = crate::guest::state::Facts::of(shell.pools()).map_err(fault)?;
-        layout
-            .state(&facts)
-            .map_err(|why| Error::Program(format!("program {program}'s state: {why}")))
+        layout.state(&facts).map_err(|why| step_fault(program, why))
     }
 
     fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
@@ -1943,8 +2120,18 @@ where
                 return Err(refusal(refused));
             }
         };
-        shell.commit_evacuation(staged).map_err(fault)?;
-        programs.install_rebind(rebound).map_err(refusal)
+        if let Err(refused) = shell.commit_evacuation(staged) {
+            // The table stands as it did, and the runs claimed for the
+            // moves are claimed back where it says.
+            if let Err(why) = programs.resolve_rebind(shell.pools()) {
+                shell.give_up(&format!("a refused evacuation's claims: {why}"));
+            }
+            return Err(fault(refused));
+        }
+        programs.install_rebind(rebound).map_err(|why| {
+            shell.give_up(&format!("a moved chunk's guest tables: {why}"));
+            refusal(why)
+        })
     }
 
     fn chunk_table(&self) -> EngineResult<engine::chunk::ChunkTable> {
@@ -2063,6 +2250,42 @@ fn second_mover<B: Host>(programs: &B::Programs, step: &Step) -> Option<(Channel
     None
 }
 
+/// The `fault-injection` test seam of a step lost on a device that stands:
+/// with `PIE_TEST_STEP_LOST_AT=N`, the Nth step told is told lost.
+#[cfg(feature = "fault-injection")]
+fn losing_a_step_if_armed(sink: engine::CompletionSink) -> engine::CompletionSink {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let at = std::env::var("PIE_TEST_STEP_LOST_AT").ok();
+    let Some(at) = at.and_then(|at| at.parse::<u64>().ok()) else {
+        return sink;
+    };
+    let told = AtomicU64::new(0);
+    std::sync::Arc::new(move |done, outcome| {
+        let lost = told.fetch_add(1, Ordering::Relaxed) + 1 == at;
+        let outcome = if lost {
+            tracing::warn!(step = at, "test seam: this step is told lost");
+            engine::StepOutcome::lost(1, engine::LostBy::Device, "test seam: lost")
+        } else {
+            outcome
+        };
+        sink(done, outcome);
+    })
+}
+
+/// The `fault-injection` test seam of a device whose teardown never returns:
+/// with `PIE_TEST_TEARDOWN_HANGS` set, the engine's drop does not.
+#[cfg(feature = "fault-injection")]
+struct HangsInTeardown;
+
+#[cfg(feature = "fault-injection")]
+impl Drop for HangsInTeardown {
+    fn drop(&mut self) {
+        while std::env::var_os("PIE_TEST_TEARDOWN_HANGS").is_some() {
+            std::thread::park();
+        }
+    }
+}
+
 impl<B: Host> Gpu<B>
 where
     Gpu<B>: Send,
@@ -2072,6 +2295,8 @@ where
         frame_id: Option<FrameId>,
         frame: &FrameSubmission,
     ) -> EngineResult<FrameTicket> {
+        #[cfg(feature = "fault-injection")]
+        self.lose_device_if_armed();
         let submitted = self.submit_frame(frame_id, frame);
         // Prologues run ahead (`resolve_step_control`) go with a frame
         // refused before any step took them, at its checks as at its
@@ -2086,6 +2311,26 @@ where
             self.live.tally(engine::live::Tally::Refused, 1);
         }
         self.refused(submitted)
+    }
+
+    /// The `fault-injection` test seam in a served process: with
+    /// `PIE_TEST_DEVICE_FAULT_AT=N`, the Nth frame finds the device lost at
+    /// its submission. Compiled only under the feature, which no served
+    /// build turns on.
+    #[cfg(feature = "fault-injection")]
+    fn lose_device_if_armed(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SUBMITTED: AtomicU64 = AtomicU64::new(0);
+        let at = std::env::var("PIE_TEST_DEVICE_FAULT_AT").ok();
+        let Some(at) = at.and_then(|at| at.parse::<u64>().ok()) else {
+            return;
+        };
+        if SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1 == at
+            && let Some(shell) = &self.shell
+        {
+            tracing::warn!(frame = at, "test seam: the device is lost at this frame");
+            crate::backend::Context::lose(shell.device());
+        }
     }
 
     /// [`Engine::submit`] as fired, before its refusal is counted.
@@ -2110,6 +2355,7 @@ where
                 step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
             }
         }
+        self.cleared = frame.cleared;
         let id = frame_id.unwrap_or_else(|| {
             let id = FrameId(self.next_frame);
             self.next_frame = self.next_frame.wrapping_add(1);
@@ -2195,7 +2441,9 @@ where
                 return Err(error);
             }
             let step = rest.as_ref().unwrap_or(step);
-            if let Some(refused_lanes) = self.admit_step(step, at) {
+            if let Some(refused_lanes) =
+                (self.unserved_lanes(step)).or_else(|| self.admit_step(step, at))
+            {
                 self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);
@@ -2386,6 +2634,8 @@ impl<B: Host> Gpu<B> {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                ends: &row.ends,
+                marks: &row.marks,
                 runs: &row.runs,
                 places: &row.places,
             })
@@ -2400,6 +2650,7 @@ impl<B: Host> Gpu<B> {
             masks: vec![None; lanes],
             feeds: vec![None; lanes],
         };
+        self.land_unread(submission, &mut envelope, &mut faulted)?;
         B::envelope(self, submission, &mut envelope, &mut faulted)?;
         let device = self.device_lanes(submission, &mut envelope, &mut faulted);
         if let Some(vocab) = self.vocab {
@@ -2595,6 +2846,7 @@ impl<B: Host> Gpu<B> {
             }
         }
         let vocab = self.vocab;
+        let cleared = self.cleared;
         let shell = self.loaded_mut()?;
 
         let mut words: Vec<u64> = submission.lanes.iter().map(|lane| lane.word).collect();
@@ -2617,6 +2869,7 @@ impl<B: Host> Gpu<B> {
         // A lane names its kv pages and its record in its slot tables
         // (CONTRACT-BC 4): this engine states one shared pool, so the
         // runtime states them.
+        let pages_kv = shell.pool_layout().list.is_some();
         let mut pages_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut record_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
         let mut run_of: Vec<Option<Vec<u32>>> = Vec::with_capacity(submission.lanes.len());
@@ -2734,11 +2987,17 @@ impl<B: Host> Gpu<B> {
                 held: match device[at].as_ref().and_then(|placed| placed.have) {
                     _ if sunk[at] => Some(0),
                     Some(have) => Some(have),
-                    None => pages_of[at].is_some().then_some(lane.kv.held),
+                    // Stated with the lane's page list, or, on a load that holds no
+                    // pages, by its ledger alone.
+                    None => (pages_of[at].is_some() || !pages_kv || lane.pageless)
+                        .then_some(lane.kv.held),
                 },
                 sunk: sunk[at],
                 folded: lane.kv.folded,
+                set: lane.kv.set,
                 kv_less: lane.kv_less,
+                recordless: lane.record == engine::fire::LaneRecord::Null,
+                pageless: lane.pageless,
 
                 mask: if sunk[at] {
                     None
@@ -2833,6 +3092,7 @@ impl<B: Host> Gpu<B> {
                 shell,
                 StepView {
                     lanes: &seated,
+                    cleared,
                     attachments: &[],
                     media: &media,
                     clips: &clips,
@@ -2916,6 +3176,34 @@ impl<B: Host> Gpu<B> {
 }
 
 impl<B: Host> Gpu<B> {
+    /// Lands what `step`'s programs are to read on the host and it doesn't
+    /// hold yet: a cell a pass on the queue owes it, and one the device alone
+    /// holds, another program's pass having kept it (a prompt's first window
+    /// of drafts). A lane of one row takes its token on the device.
+    fn land_unread(
+        &self,
+        step: &Step,
+        envelope: &mut Envelope<B>,
+        faulted: &mut engine::StepOutcome,
+    ) -> EngineResult<()> {
+        for attachment in program_attachments(step) {
+            let several = attachment_lanes(attachment)
+                .filter_map(|lane| step.lanes.get(lane as usize))
+                .any(|lane| lane.tokens.len() != 1);
+            let unread = match self.programs.unread(attachment.instance, several) {
+                Ok(unread) if unread.is_empty() => continue,
+                unread => unread,
+            };
+            let device = self.loaded()?.device();
+            let landed =
+                unread.and_then(|unread| unread.into_iter().try_for_each(|cell| cell.land(device)));
+            if let Err(why) = landed {
+                envelope.refused(step, attachment, &why.to_string(), faulted);
+            }
+        }
+        Ok(())
+    }
+
     /// Each lane's geometry as its instance's descriptor ports resolve it
     /// ([`crate::program::device_lanes`]): device geometry's tokens,
     /// positions, extent, slots and mask, and a decode envelope's positions

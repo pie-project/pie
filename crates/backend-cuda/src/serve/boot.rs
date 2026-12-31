@@ -96,13 +96,21 @@ pub struct Knobs {
     /// its life (`engine::load::Residency::weights_held`): no host copy of
     /// them is kept, and the lattice is armed at the first weight residency.
     pub weights_held: bool,
+    /// Whether the load is refused where it would stream weights
+    /// (`engine::load::Residency::weights_stay`).
+    pub weights_stay: bool,
+    /// Whether the pictures' budget is the load's own to set: the operator
+    /// states none.
+    pub patches_derived: bool,
+    /// The adapters this load serves (`engine::load::Residency::adapters`).
+    pub adapters: engine::Adapters,
     pub nccl_transport: crate::comm::Transport,
     /// The user's profile directory; `None` reads only the checked-in ones.
     pub profiles: Option<std::path::PathBuf>,
     /// A profile used as is instead of resolving one (`chip::pinned`).
     pub chip: Option<profile::Profile>,
     /// Whether the load times what no layer of the device's profile states
-    /// under a matching key (`[engine] measure`, `pie serve --no-measure`):
+    /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// its roofline rates and its decode products' kernels.
     pub measuring: engine::rates::Measuring,
     /// An expert-parallel group's rebalance: every this many steps (none,
@@ -132,11 +140,13 @@ pub struct Knobs {
     /// (`program::launch::device_units`). Unread on CUDA.
     pub queue_masks: QueueMasks,
     /// Lay every rung rather than the ruling's top, keeping the rungs and
-    /// the estimate weighed ([`crate::Shell::weighed`]): what `pie tune
+    /// the estimate weighed ([`crate::Shell::weighed`]): what `pie-tune
     /// --check-estimate` times each rung of (`engine::load::check`).
     pub every_rung: Option<EveryRung>,
     /// Walk every fire eagerly, nothing captured or recorded: the check of
-    /// the estimate's dissection, which drains the device around each node.
+    /// the estimate's dissection, which drains the device around each node, and
+    /// a load of a draft head no body holds
+    /// (`exports::head_unrecorded`).
     pub walked: bool,
     /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
@@ -163,6 +173,16 @@ pub struct Knobs {
     /// [`crate::record::MAX_BODIES`].
     #[cfg(feature = "test-pins")]
     pub bodies_belt: Option<usize>,
+    /// Whether a test's load goes on recording once it serves: a fire no
+    /// body is held for walks as one is laid and is recorded, and the next
+    /// of its composition replays it, whatever arming covered.
+    #[cfg(feature = "test-pins")]
+    pub records_served: bool,
+    /// The ops a test's bodies hold behind another class's rows beside those
+    /// the table says find their first row (`seat::ENTRIES`): one whose
+    /// kernel does not answers there with rows not its own.
+    #[cfg(feature = "test-pins")]
+    pub holds_late: Vec<String>,
 }
 
 /// A test build's weight residency (feature `test-pins`): what the weight
@@ -193,13 +213,13 @@ impl Knobs {
     /// otherwise.
     #[must_use]
     pub fn modes(&self) -> (Graphs, Recording) {
+        if self.walked {
+            return (Graphs::Off, Recording::Off);
+        }
         let bodies = Recording::Bodies;
         #[cfg(feature = "test-pins")]
         if let Some((graphs, recording)) = self.pin {
             return (graphs, recording.unwrap_or(bodies));
-        }
-        if self.walked {
-            return (Graphs::Off, Recording::Off);
         }
         (Graphs::On, bodies)
     }
@@ -212,6 +232,16 @@ impl Knobs {
         return self.weights;
         #[cfg(not(feature = "test-pins"))]
         WeightPin::Cached
+    }
+
+    /// The ops held as told their first row beside the table's
+    /// ([`Knobs::holds_late`]); none outside a test build.
+    #[must_use]
+    pub fn told(&self) -> &[String] {
+        #[cfg(feature = "test-pins")]
+        return &self.holds_late;
+        #[cfg(not(feature = "test-pins"))]
+        &[]
     }
 
     /// Whether the load states no weight shape ([`WeightPin::Dense`]).
@@ -238,6 +268,7 @@ pub enum Golden {
     Body,
 }
 
+#[derive(Clone)]
 pub struct Boot<'a> {
     pub trace: Trace,
     pub contract: &'a ModelContract,

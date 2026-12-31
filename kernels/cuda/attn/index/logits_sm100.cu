@@ -1,4 +1,5 @@
 #include "attn/index/index.cuh"
+#include "window.cuh"
 #include "prim/mma_sm100.cuh"
 
 // A pooled index's scores at prefill widths on tcgen05 (sm_100a): for each
@@ -51,7 +52,7 @@ struct Params {
     const u32* last_page_lens;
     float* scores;           // [rows][score_stride]
     const i32* turn_pos;
-    const u32* win;
+    FireWindow win;
     int requests;
     int heads;
     int page_size;
@@ -68,6 +69,14 @@ struct Params {
     // The row of its group a page's keys sit at: the last (`ratio - 1`), or 0
     // in a compact pool, its keys a row each.
     int sub;
+
+    __device__ __forceinline__ Params cut(const Cut& at) const {
+        Params own = *this;
+        own.q = at(by_rows(q, heads * kD));
+        own.w = at(by_rows(w, heads));
+        own.turn_pos = at(by_rows(turn_pos, 1));
+        return own;
+    }
 };
 
 // A pass: rows `t[0..count)` (local rows) of request `ri[0].req`, scored
@@ -130,16 +139,14 @@ __device__ __forceinline__ float reduce_scatter32(float (&v)[32], int lane) {
 
 // H heads a row: 128 / H rows a pass, a row's heads H lanes.
 template <int H>
-__device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
-                                                      const tc5::TmaMap& map8,
+__device__ __forceinline__ void index_logits_tc5_body(Live live, const tc5::TmaMap* map,
+                                                      const tc5::TmaMap* map8,
                                                       const Params& p) {
     using namespace tc5;
-    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
-    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
-    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
-                                                                               : p.requests;
+    const int rows = static_cast<int>(live.rows(p.rows));
+    const int R = static_cast<int>(live.lanes(p.requests));
     constexpr int RP = 128 / H;
-    const int groups = (live + RP - 1) / RP;
+    const int groups = (rows + RP - 1) / RP;
 
     extern __shared__ unsigned char smem_raw[];
     const u32 raw = smem_addr(smem_raw);
@@ -187,7 +194,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
         int J = 0;
         for (int group = static_cast<int>(blockIdx.x); group < groups; group += static_cast<int>(gridDim.x)) {
             Pass<RP> ps[RP];
-            const int np = passes_of(p, group, live, R, ps);
+            const int np = passes_of(p, group, rows, R, ps);
             for (int k = 0; k < np; ++k) {
                 const Pass<RP>& s = ps[k];
                 const int tiles = (s.nkeys + kBN - 1) / kBN;
@@ -218,13 +225,13 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
                     if (run) {
 #pragma unroll
                         for (int a = 0; a < 2; ++a) {
-                            tma_load_3d(dst + a * kAtom + pg * p.per * 128, &k_full[slot], &map8, a * 64, p.sub,
+                            tma_load_3d(dst + a * kAtom + pg * p.per * 128, &k_full[slot], map8, a * 64, p.sub,
                                         id * p.per);
                         }
                     } else if (pg < pages && !in_run) {
 #pragma unroll
                         for (int a = 0; a < 2; ++a) {
-                            tma_load_3d(dst + a * kAtom + pg * p.per * 128, &k_full[slot], &map, a * 64, p.sub,
+                            tma_load_3d(dst + a * kAtom + pg * p.per * 128, &k_full[slot], map, a * 64, p.sub,
                                         id * p.per);
                         }
                     }
@@ -237,7 +244,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
         int J = 0, P = 0;
         for (int group = static_cast<int>(blockIdx.x); group < groups; group += static_cast<int>(gridDim.x)) {
             Pass<RP> ps[RP];
-            const int np = passes_of(p, group, live, R, ps);
+            const int np = passes_of(p, group, rows, R, ps);
             for (int k = 0; k < np; ++k, ++P) {
                 const Pass<RP>& s = ps[k];
                 const int qb = P & 1;
@@ -291,7 +298,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
         int P = 0;
         for (int group = static_cast<int>(blockIdx.x); group < groups; group += static_cast<int>(gridDim.x)) {
             Pass<RP> ps[RP];
-            const int np = passes_of(p, group, live, R, ps);
+            const int np = passes_of(p, group, rows, R, ps);
             for (int k = 0; k < np; ++k, ++P) {
                 const Pass<RP>& s = ps[k];
                 const int qb = P & 1;
@@ -300,7 +307,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
                     const int rr = u / 32;
                     const int pr = u % 32;
                     if (pr < p.turn_dim / 2 && rr < s.count) {
-                        const float pos = static_cast<float>(p.turn_pos[base_row + s.t[rr]]);
+                        const float pos = static_cast<float>(p.turn_pos[s.t[rr]]);
                         __sincosf(pos * turn_f[pr], &turn_s[rr][pr], &turn_c[rr][pr]);
                     }
                 }
@@ -319,7 +326,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
                         const int h = l % H;
                         v[u8] = make_int4(0, 0, 0, 0);
                         if (rr < s.count && h < p.heads) {
-                            const int t_row = base_row + s.t[rr];
+                            const int t_row = s.t[rr];
                             v[u8] = *reinterpret_cast<const int4*>(
                                 p.q + (static_cast<long long>(t_row) * p.heads + h) * kD + c * 8);
                         }
@@ -354,7 +361,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
                     const int h = l % H;
                     float wv = 0.f;
                     if (rr < s.count && h < p.heads) {
-                        const int t_row = base_row + s.t[rr];
+                        const int t_row = s.t[rr];
                         wv = p.w != nullptr
                                  ? __uint_as_float(static_cast<u32>(p.w[static_cast<long long>(t_row) * p.heads + h]) << 16)
                                  : 1.f;
@@ -377,7 +384,7 @@ __device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
         int J = 0, P = 0;
         for (int group = static_cast<int>(blockIdx.x); group < groups; group += static_cast<int>(gridDim.x)) {
             Pass<RP> ps[RP];
-            const int np = passes_of(p, group, live, R, ps);
+            const int np = passes_of(p, group, rows, R, ps);
             for (int k = 0; k < np; ++k, ++P) {
                 const Pass<RP>& s = ps[k];
                 const int qb = P & 1;
@@ -440,7 +447,7 @@ template <int H>
 __global__ __launch_bounds__(384, 1) void index_logits_tc5(const __grid_constant__ tc5::TmaMap map,
                                                            const __grid_constant__ tc5::TmaMap map8,
                                                            const Params p) {
-    index_logits_tc5_body<H>(map, map8, p);
+    windowed<&index_logits_tc5_body<H>>(p.win, &map, &map8, p);
 }
 
 template <int H>
@@ -455,7 +462,7 @@ __global__ __launch_bounds__(384, 1) void pie_index_logits_tc5(
     const u32* __restrict__ last_page_lens,
     float* __restrict__ scores,
     const i32* __restrict__ turn_pos,
-    const u32* __restrict__ win,
+    FireWindow win,
     int requests,
     int heads,
     int page_size,
@@ -494,32 +501,28 @@ __global__ __launch_bounds__(384, 1) void pie_index_logits_tc5(
     p.turn_low = turn_low;
     p.turn_high = turn_high;
     p.sub = sub;
-    index_logits_tc5_body<H>(map, map8, p);
+    windowed<&index_logits_tc5_body<H>>(p.win, &map, &map8, p);
 }
 
 // The ranking of rows `index_logits_tc5` scored, a block a row; rows that
 // see no more than `top_k` blocks take them all.
-template <bool kRadix>
-__global__ void __launch_bounds__(kBlock) index_select_rows(const Params p, i32* __restrict__ selection) {
+__device__ __forceinline__ void index_select_rows_body(Live live, const Params& p, i32* __restrict__ selection) {
     const int t = static_cast<int>(blockIdx.x);
-    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
-    if (t >= live) return;
-    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
-    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
-                                                                               : p.requests;
+    if (live.past(t) || t >= p.rows) return;
+    const int R = static_cast<int>(live.lanes(p.requests));
     const RowInfo ri = row_info(p, t, R);
     const int tid = static_cast<int>(threadIdx.x);
-    i32* srow = selection + static_cast<long long>(base_row + t) * p.top_k;
+    i32* srow = selection + static_cast<long long>(t) * p.top_k;
     if (ri.nkeys <= p.top_k) {
         for (int n = tid; n < p.top_k; n += kBlock) srow[n] = (n < ri.nkeys) ? n : -1;
         return;
     }
     const float* frow = p.scores + static_cast<long long>(t) * p.score_stride;
-    if constexpr (kRadix) {
-        select_top_radix(frow, ri.nkeys, p.top_k, srow, tid);
-    } else {
-        select_top(frow, ri.nkeys, p.top_k, srow, tid);
-    }
+    select_top(frow, ri.nkeys, p.top_k, srow, tid);
+}
+
+__global__ void __launch_bounds__(kBlock) index_select_rows(const Params p, i32* __restrict__ selection) {
+    windowed<&index_select_rows_body>(p.win, p, by_rows(selection, p.top_k));
 }
 
 }  // namespace pie::attn::index

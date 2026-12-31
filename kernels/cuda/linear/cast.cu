@@ -1,5 +1,6 @@
 #include "linear/codec.cuh"
 #include "linear/quant.cuh"
+#include "window.cuh"
 
 namespace pie::linear {
 
@@ -16,10 +17,18 @@ struct Cast<f32> {
 };
 
 template <class T>
-__global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, usize n) {
+__device__ __forceinline__ void cast_f32_to_rows(Live live, const float* __restrict__ src,
+                                                 T* __restrict__ dst, usize n, int width) {
     const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    if (i >= n || live.past<usize>(i, width)) return;
     dst[i] = Cast<T>::from_f32(src[i]);
+}
+
+// `width` the elements a stated row takes.
+template <class T>
+__global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, usize n, int width,
+                            FireWindow win) {
+    windowed<&cast_f32_to_rows<T>>(win, by_rows(src, width), by_rows(dst, width), n, width);
 }
 
 template <class T>

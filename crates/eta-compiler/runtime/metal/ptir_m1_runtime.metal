@@ -1148,52 +1148,49 @@ inline void ptir_m1_execute_part(
     return;
   }
   if (p.tag == 0x50) {
-    if (tid != 0) return;
-    for (uint position = 0; position < d0.len; ++position) {
-      uint best_index = 0;
-      float best_value = NAN;
-      bool found = false;
-      for (uint candidate = 0; candidate < d0.len; ++candidate) {
-        bool used = false;
-        for (uint prior = 0; prior < position; ++prior)
-          if (reinterpret_cast<device uint*>(o1)[prior] == candidate) used = true;
-        if (used) continue;
-        const float value = m1_load_f(a0, candidate, d0.dtype);
-        if (!found || m1_sort_better(value, candidate, best_value, best_index)) {
-          found = true;
-          best_value = value;
-          best_index = candidate;
+    // A bitonic sort in the results' own memory, whose compares all send the
+    // earlier down: what stands past the end stays there, and is no compare.
+    device uint* order = reinterpret_cast<device uint*>(o1);
+    for (uint i = tid; i < d0.len; i += nthreads) {
+      m1_store_fd(o0, i, m1_load_f(a0, i, d0.dtype), out0.dtype);
+      order[i] = i;
+    }
+    for (uint run = 1u; run < d0.len; run <<= 1u) {
+      for (uint stride = run; stride > 0u; stride >>= 1u) {
+        if (nthreads > 1u) threadgroup_barrier(mem_flags::mem_device);
+        for (uint t = tid;; t += nthreads) {
+          const uint lo = 2u * stride * (t / stride) + t % stride;
+          if (lo >= d0.len) break;
+          // A run meets the next one turned about, then its halves.
+          const uint hi = stride == run ? lo + 2u * (stride - t % stride) - 1u : lo + stride;
+          if (hi >= d0.len) continue;
+          const float first = m1_load_f(o0, lo, out0.dtype);
+          const float second = m1_load_f(o0, hi, out0.dtype);
+          const uint first_at = order[lo], second_at = order[hi];
+          if (!m1_sort_better(second, second_at, first, first_at)) continue;
+          m1_store_fd(o0, lo, second, out0.dtype);
+          m1_store_fd(o0, hi, first, out0.dtype);
+          order[lo] = second_at;
+          order[hi] = first_at;
         }
       }
-      m1_store_fd(o0, position, best_value, out0.dtype);
-      m1_store_u(o1, position, best_index);
     }
     return;
   }
   if (p.tag == 0x51) {
-
+    // Each element is placed by how many of its row stand before it, counted
+    // until it is past the pick.
     const uint count = min(p.imm, d0.last);
-    for (uint row = tid; row < d0.rows; row += nthreads) {
-      for (uint position = 0; position < count; ++position) {
-        uint best_index = 0;
-        float best_value = NAN;
-        bool found = false;
-        for (uint candidate = 0; candidate < d0.last; ++candidate) {
-          bool used = false;
-          for (uint prior = 0; prior < position; ++prior)
-            if (reinterpret_cast<device uint*>(o1)[row * count + prior] == candidate)
-              used = true;
-          if (used) continue;
-          const float value = m1_load_f(a0, row * d0.last + candidate, d0.dtype);
-          if (!found || m1_sort_better(value, candidate, best_value, best_index)) {
-            found = true;
-            best_value = value;
-            best_index = candidate;
-          }
-        }
-        m1_store_fd(o0, row * count + position, best_value, out0.dtype);
-        m1_store_u(o1, row * count + position, best_index);
-      }
+    for (uint i = tid; i < d0.rows * d0.last; i += nthreads) {
+      const uint row = i / d0.last, index = i % d0.last;
+      const float value = m1_load_f(a0, i, d0.dtype);
+      uint position = 0;
+      for (uint other = 0; other < d0.last && position < count; ++other)
+        position += uint(m1_sort_better(
+            m1_load_f(a0, row * d0.last + other, d0.dtype), other, value, index));
+      if (position >= count) continue;
+      m1_store_fd(o0, row * count + position, value, out0.dtype);
+      m1_store_u(o1, row * count + position, index);
     }
     return;
   }

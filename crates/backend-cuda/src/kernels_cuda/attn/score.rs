@@ -3,7 +3,6 @@
 //! `kernels/cuda/attn/score.cu`.
 
 use crate::kernels_cuda::attn::kv;
-use crate::kernels_cuda::attn::plan::PrefillPlan;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
@@ -69,7 +68,6 @@ impl CaptureRows {
 pub fn capture(
     ctx: &Ctx,
     q: RaggedTensor,
-    plan: &PrefillPlan,
     pool: &KvPool,
     head_dim: u32,
     kv_heads: u32,
@@ -81,9 +79,12 @@ pub fn capture(
     zero: bool,
 ) -> Result<(), Error> {
     const OP: &str = "attn.score_capture";
-    plan.accepts(OP, head_dim, Some(kv_heads), None)?;
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
-    if !kv::native_bf16(pool) {
+    let t = dtype_dispatch!(OP, q.data.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
+    let page = if kv::native_bf16(pool) {
+        "::pie::bf16"
+    } else if kv::native_f32(pool) {
+        "float"
+    } else {
         return Err(refuse(
             OP,
             format!(
@@ -93,7 +94,7 @@ pub fn capture(
                 pool.keys.dtype
             ),
         ));
-    }
+    };
     let head_dim = count(OP, "the head width this capture states", head_dim)?;
     let head_width = head_dim.unsigned_abs();
     let Some(stamp) = stamp_for(head_width) else {
@@ -126,10 +127,6 @@ pub fn capture(
     let page_size = count(OP, "the pool's page size", pool.page_size.unsigned_abs())?;
 
     let requests = kv::lanes_of(OP, q.indptr)?.unsigned_abs();
-    debug_assert_eq!(
-        num_q_heads, plan.shape.num_q_heads,
-        "`{OP}` captures one row per query head of the plan it was carved with"
-    );
     rows.holds(OP, lane_offset, requests)?;
 
     let floats = head_width.saturating_add(2 * WARPS);
@@ -152,7 +149,7 @@ pub fn capture(
         OP,
         Fire::at(kernel(
             SCORE,
-            &format!("::pie::attn::score_capture<{stamp}, {WARPS}, {hnd}>"),
+            &format!("::pie::attn::score_capture<{t}, {page}, {stamp}, {WARPS}, {hnd}>"),
         ))
         .apply(Launch::grid([requests, 1, 1], [BLOCK, 1, 1]).smem(smem)),
         &[

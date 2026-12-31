@@ -1,5 +1,5 @@
 //! The device's rates measured on the device, through the kernels serving
-//! dispatches (`pie tune cuda --rates`, and on ROCm the same steps over
+//! dispatches (`pie-tune cuda --rates`, and on ROCm the same steps over
 //! HIP's): the roofline constants the top rung's estimate is weighed by.
 //!
 //! Each rate is a burst of its kernel launched back to back on the stream,
@@ -61,6 +61,7 @@
 //! compute-bound kernel faster on zeros than on the real data serving runs.
 //! Index and page tables, gates, outputs and workspace stay as laid.
 
+use engine::rates::Measuring;
 #[cfg_attr(not(feature = "device"), allow(unused_imports))]
 use engine::rates::{ATTN_SHAPE, SCAN_SHAPE, Touched, weights_at};
 use profile::rates::Rates;
@@ -120,14 +121,16 @@ pub fn provenance(device: &str) -> (&'static str, String) {
 /// ([`engine::rates::rates_at_load`], every engine's rule): as its layers
 /// state them where they state them all; else the device's own, measured
 /// here at the start of the load, before any pool or buffer of it is laid
-/// (the step `pie tune cuda --rates` runs, seconds long, each timed
+/// (the step `pie-tune cuda --rates` runs, seconds long, each timed
 /// submission a burst settled by `engine::rates::timed_frames`: CUDA states
 /// no bound on one submission), the keys it lacked saved to the user's
 /// profile of `device` under `profiles` with their provenance so later
 /// loads read them. The step's buffers come of `room`, what the load's
-/// budget leaves on the device: where it holds less than the step lays at
-/// most (`engine::rates::step_bytes`) the load is refused by name, never
-/// left to wait for memory.
+/// budget leaves on the device. A device that cannot be measured (the
+/// budget leaves less than the step lays at most,
+/// `engine::rates::step_bytes`; a host kept from it) is said so by name, and
+/// the load goes on as one told to skip measuring: whether it measures from
+/// here is returned beside the profile.
 #[allow(clippy::too_many_arguments)]
 pub fn ensure(
     chip: profile::Profile,
@@ -137,8 +140,8 @@ pub fn ensure(
     profiles: Option<&std::path::Path>,
     cache: Option<&std::path::Path>,
     room: u64,
-    measuring: engine::rates::Measuring,
-) -> Result<profile::Profile, String> {
+    measuring: Measuring,
+) -> Result<(profile::Profile, Measuring), String> {
     ensure_by(chip, device, keys, profiles, room, measuring, |chip| {
         measure(ordinal, chip, cache).map(|m| m.rates)
     })
@@ -149,42 +152,63 @@ pub fn ensure(
 /// later load takes it where the keys still match
 /// ([`engine::rates::resolve_at_load`]); under [`engine::rates::Measuring::Skip`]
 /// nothing is timed and each rate no layer states is served by the
-/// estimate, by name.
+/// estimate, by name; so it is where the measurement fails.
 fn ensure_by(
     chip: profile::Profile,
     device: &str,
     keys: &crate::stored::Keys,
     profiles: Option<&std::path::Path>,
     room: u64,
-    measuring: engine::rates::Measuring,
+    measuring: Measuring,
     measure: impl FnOnce(&profile::Profile) -> Result<Rates, String>,
-) -> Result<profile::Profile, String> {
+) -> Result<(profile::Profile, Measuring), String> {
     let save = profiles.map(|profiles| engine::rates::SaveTo {
         path: crate::chip::SHELF.user_path(profiles, device),
         provenance: provenance(device),
         registry: crate::chip::registry(),
     });
-    let measure_chip = chip.clone();
-    engine::rates::resolve_at_load(
-        chip,
+    let resolved = engine::rates::resolve_at_load(
+        chip.clone(),
         &KEYS,
         save,
         Some(room),
         None,
         measuring,
         // A stale key's figure serves, listed at load; the export round (or
-        // `pie tune`) refreshes it. Nothing is timed behind serving: that
+        // `pie-tune`) refreshes it. Nothing is timed behind serving: that
         // would lay device buffers after ready.
         engine::rates::StaleRates::Served,
         |_max_submit, _| {
             Ok(engine::rates::Measured {
-                rates: keys.stamp(measure(&measure_chip)?),
+                rates: keys.stamp(measure(&chip)?),
                 unsettled: false,
                 throttled: None,
                 contended: None,
             })
         },
-    )
+    );
+    match resolved {
+        Ok(chip) => Ok((chip, measuring)),
+        Err(why) if measuring == Measuring::Time && chip.tuned().refused.is_none() => {
+            tracing::warn!(
+                why,
+                "rates: the device was not measured; this load serves by the estimates, and the \
+                 next measures again"
+            );
+            let chip = engine::rates::resolve_at_load(
+                chip,
+                &KEYS,
+                None,
+                Some(room),
+                None,
+                Measuring::Skip,
+                engine::rates::StaleRates::Served,
+                |_, _| Err("nothing is measured".to_string()),
+            )?;
+            Ok((chip, Measuring::Skip))
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// What a load measured of its decode products (`Shell::routes_by_body`):
@@ -310,7 +334,7 @@ pub struct Measured {
 }
 
 /// The rates of device `ordinal` under `chip`'s tuning, the kernels' disk
-/// cache under `cache` (`$PIE_HOME/cache`).
+/// cache under `cache` (`<cache_dir>`).
 #[allow(
     clippy::disallowed_methods,
     reason = "the lock guards no state, so a holder that panicked left none half-written"
@@ -444,11 +468,7 @@ mod on_device {
                     rt::cudaEventRecord(self.stop, self.stream.cast()),
                 )
                 .map_err(say("an event"))?;
-                crate::device::ctx::check(
-                    "cudaEventSynchronize",
-                    rt::cudaEventSynchronize(self.stop),
-                )
-                .map_err(say("an event"))?;
+                crate::device::silence::event(self.stop.cast()).map_err(say("an event"))?;
                 crate::device::ctx::check(
                     "cudaEventElapsedTime",
                     rt::cudaEventElapsedTime(&raw mut ms, self.start, self.stop),
@@ -465,7 +485,8 @@ mod on_device {
         /// doubled until a launch's time settles, then such bursts until
         /// their rate stops moving (`engine::rates::warmed_frames`; CUDA
         /// states no bound on one submission), the median of `rounds` after
-        /// a warm burst, over its launches.
+        /// a warm burst, over its launches. A launch too long for bursts is
+        /// timed alone (`engine::rates::long_fires`).
         fn burst(
             &self,
             rounds: usize,
@@ -475,6 +496,9 @@ mod on_device {
         ) -> Result<f64, String> {
             let turn = engine::rates::Rotation::default();
             let mut fire = |k: usize| (0..k).try_for_each(|_| once(turn.next(usize::MAX)));
+            if let Some(ns) = engine::rates::long_fires(|| self.time(&mut || fire(1)))? {
+                return Ok(ns);
+            }
             // Its sets touched once, by the first burst over them.
             engine::rates::touch_once(
                 touched,
@@ -1074,7 +1098,7 @@ mod on_device {
         let conv_y = zeroed(x_bytes)?;
         let weight = random.operand((channels * conv_width) as usize * 2)?;
         let conv_state = random.operand(sets * conv_stride as usize * 2)?;
-        let state = random.operand(sets * state_stride as usize * 2)?;
+        let state = random.operand(sets * state_stride as usize * 4)?;
         let gates = zeroed((tokens * 2 * shape.v_heads) as usize * 4)?;
         let y = zeroed((tokens * shape.v_heads * shape.v_dim) as usize * 4)?;
         let slots = (0..sets)
@@ -1086,7 +1110,7 @@ mod on_device {
             indptr: Tensor::new(indptr.ptr(), 2, 1, Dtype::I32),
         };
         let pool = |set: usize| RecurrentPool {
-            slab: Tensor::new(state.ptr(), sets as u32, state_stride, Dtype::Bf16),
+            slab: Tensor::new(state.ptr(), sets as u32, state_stride, Dtype::F32),
             slot_ids: Tensor::new(slots[set].ptr(), 1, 1, Dtype::I32),
             slot_stride_elems: i64::from(state_stride),
             conv_slab: Tensor::new(conv_state.ptr(), sets as u32, conv_stride, Dtype::Bf16),
@@ -1095,7 +1119,6 @@ mod on_device {
             write_state_mask: Tensor::ABSENT,
             commit_len: Tensor::ABSENT,
             begin_at: Tensor::ABSENT,
-            fused_decay: false,
             segments: crate::kernels_cuda::Segments::ONE,
             snapshots: crate::kernels_cuda::Snapshots::NONE,
         };
@@ -1120,12 +1143,12 @@ mod on_device {
                 &pools[set],
                 conv_width,
                 1,
+                poem_ir::ConvOut::Silu,
                 &mut Tensor::new(conv_y.ptr(), tokens, channels, Dtype::Bf16),
             )?;
             crate::kernels_cuda::ssm::gated_delta_chunked(
                 ctx,
                 ragged(conv_y.ptr()),
-                Tensor::ABSENT,
                 Tensor::new(gates.ptr(), tokens, 2 * shape.v_heads, Dtype::F32),
                 &pools[set],
                 shape.k_heads,
@@ -1284,5 +1307,33 @@ mod on_device {
                 .join(", ")
         );
         Ok(gaps.last().map_or(0.0, |&(_, ns)| ns).round() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card that cannot be measured, for want of room or by its own fault,
+    /// serves as one told not to measure does; nothing is refused for it.
+    #[test]
+    fn a_card_that_cannot_be_measured_serves_unmeasured() {
+        let keys = crate::stored::Keys::stated("a device, a driver");
+        let at = |room: u64| {
+            ensure_by(
+                crate::chip::profile(""),
+                "a device",
+                &keys,
+                None,
+                room,
+                Measuring::Time,
+                |_| Err("the device answered nothing".to_string()),
+            )
+        };
+        for room in [0, u64::MAX] {
+            let (chip, measuring) = at(room).expect("the load goes on");
+            assert_eq!(measuring, Measuring::Skip, "{room} bytes");
+            assert!(!chip.rates().complete(&KEYS), "{room} bytes");
+        }
     }
 }

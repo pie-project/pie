@@ -84,6 +84,11 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     };
     // A recurrent state a device-counted fold left unsettled is read where
     // the engine left it: the fire goes ahead of the settle.
+    if let Err(refusal) =
+        states_stand(ctx, &fwd, (&pipe_fires, &pipeline_failure, &pipeline_scope)).await?
+    {
+        return Ok(Err(refusal));
+    }
     let pass_lanes = pass_lanes(ctx, &fwd)?;
     // A fold list the host states leaves no lane without a count.
     if let Err(error) = fold.states(pass_lanes.kv.len()) {
@@ -137,7 +142,14 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     } else {
         vec![0; pass_lanes.places.len() + 1]
     };
-    let rs_ws_ids = match bound_rs_working_sets(ctx, &ws, &rs_reps, &split, &pipeline_scope)? {
+    let rs_ws_ids = match bound_rs_working_sets(
+        ctx,
+        &fwd,
+        &pass_lanes.kv,
+        &rs_reps,
+        &split,
+        &pipeline_scope,
+    )? {
         Ok(ids) => ids,
         Err(error) => return Ok(Err(error)),
     };
@@ -259,7 +271,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     .await;
     let Reserved {
         leases,
-        copies: (copy_src, copy_dst),
+        copies,
         kvtxns,
         rs: mut rs_prepared,
         epoch,
@@ -268,7 +280,10 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         Ok(reserved) => reserved,
         Err(error) => return Ok(Err(error)),
     };
-    let rs_copy = rs_prepared.state_copy();
+    if rs_prepared.copies_unstated(stores.shared.is_some(), &copies) {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, rs::UNSTATED);
+        return Ok(Err(rs::UNSTATED.to_string()));
+    }
     let rstxns = RsTxnsGuard::new(ws.model, ws.engine, rs_prepared.txn.take());
     // The device picks the slots a decode writes: each working set's log is
     // cut where it may start writing, its frozen length, unless the engine
@@ -381,6 +396,8 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
         return Ok(Err(reason));
     }
+    // (rows read out that the host is not told are the device's to state)
+    let mut reads_known = true;
     if wide {
         let p = ctx.resources().get(&fwd)?;
         let bound = &p.instance.program.bound;
@@ -405,6 +422,9 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
             for (lane, rows) in req.lanes.iter_mut().zip(by_lane) {
                 lane.readout = ::engine::Readout::Rows(rows);
             }
+        } else {
+            reads_known = !(bound.container.ports.iter())
+                .any(|binding| binding.port == eta_ir::registry::Port::Readout);
         }
     }
     let fire_wide_mask = matches!(attn_mask, geometry::FireAttnMask::Device);
@@ -435,25 +455,44 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     // too. Positions the device computes the host does not see, and the
     // context alone holds them.
     if !states_positions
-        && let Err(refusal) =
-            super::admit_pass_positions(&req, crate::model::model().classes(), |lane| {
-                pass_lanes.places[lane].folded
-            })
+        && let Err(refusal) = super::admit_pass_positions(
+            &req,
+            crate::model::model().classes(),
+            |lane| pass_lanes.places[lane].folded,
+            |at, input| super::staged_row_value(&cells, &req.lanes[at].inputs, input),
+        )
     {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
+        return Ok(Err(refusal));
+    }
+    if reads_known
+        && let Err(refusal) = super::admit_pass_readouts(&req, crate::model::model().classes())
+    {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = super::admit_pass_frames(
+        &req,
+        crate::model::model().classes(),
+        &rs_ws_ids,
+        &stores.rs,
+    ) {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
         return Ok(Err(refusal));
     }
     let reads_each_other = reads_each_other(&req);
-    if let Err(refusal) = crate::inferlet::process::said(
+    let seated = crate::inferlet::process::said(
         "seat the lanes",
         ctx.process_id(),
         seat_lane_slots(&mut req, &stores, &groups),
-    )
-    .await
-    {
-        record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
-        return Ok(Err(refusal));
-    }
+    );
+    let seats = match seated.await {
+        Ok(seats) => seats,
+        Err(refusal) => {
+            record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
+            return Ok(Err(refusal));
+        }
+    };
     if let Err(refusal) = stamp_lane_translation(&mut req, &stores, &groups) {
         record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
         return Ok(Err(refusal));
@@ -568,18 +607,20 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         None,
         "a lane whose fold the device counts asks for its report"
     );
-    rs::apply_shared(&mut req, stores.shared.as_ref(), Some(&rs_prepared));
+    rs::apply_shared(
+        &mut req,
+        stores.shared.as_ref(),
+        Some(&rs_prepared),
+        &copies,
+    );
     let give_back = super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
-    let submit_error = crate::scheduler::submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
+    let submit_error = crate::scheduler::submit_prebuilt_tracked_async_on(
         &scheduler,
         req,
         instance_id,
         pid,
         quorum_pipeline_id,
         completion.clone(),
-        copy_src,
-        copy_dst,
-        rs_copy,
         frame,
         lora_program,
         Some(give_back.clone()),
@@ -592,6 +633,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         return Ok(Err(reason));
     }
     let unqueued = unfired.submitted();
+    completion.on_settled(move || drop(seats));
     epoch.retire_on(&completion);
     for part in &mut parts {
         part.kvtxn.retire_on(&completion);
@@ -602,6 +644,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
     if let Some(ask) = rung_ask {
         ask.until_settled(&completion);
     }
+    let reads = host_reads(&cells, &accesses);
     ticket_reservation.commit();
     advance_shadow(ctx, &fwd)?;
     // Rows that start at the folded length and are folded whole end there;
@@ -634,6 +677,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
             engine: ws.engine,
             fwd_rep,
             cells,
+            reads,
             failure: pipeline_failure,
             retired: None,
             lane: Some(quorum_pipeline_id),

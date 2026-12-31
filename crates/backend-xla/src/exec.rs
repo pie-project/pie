@@ -114,6 +114,8 @@ fn bind_and_run(
     wait: bool,
 ) -> Result<Vec<Buffer>> {
     if device.is_dry() {
+        #[cfg(test)]
+        ran::log(sig, program, inputs);
         return Ok(Vec::new());
     }
     // Bulk data, written into the bulk ring's next slot.
@@ -215,4 +217,49 @@ fn bind_and_run(
         }
     }
     Ok(extra)
+}
+
+/// The programs a dry device was asked to run on this thread, in order, each
+/// with what it staged: what a test runs for it (`serve::whole_fires`).
+#[cfg(test)]
+pub(crate) mod ran {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::{Inputs, Signature};
+    use crate::device::Program;
+
+    pub struct Ran {
+        pub sig: Signature,
+        pub text: String,
+        pub image: Vec<u32>,
+    }
+
+    thread_local! {
+        /// Each program traced here, by its address (the device's cache holds
+        /// it), and those run since [`take`]: `None` until it is asked once.
+        static TEXTS: RefCell<HashMap<*const Program, String>> = RefCell::default();
+        static RAN: RefCell<Option<Vec<Ran>>> = const { RefCell::new(None) };
+    }
+
+    pub fn traced(program: &Program, text: &str) {
+        TEXTS.with_borrow_mut(|texts| texts.insert(program, text.to_string()));
+    }
+
+    pub fn log(sig: &Signature, program: &Program, inputs: &Inputs) {
+        RAN.with_borrow_mut(|ran| {
+            if let Some(ran) = ran {
+                ran.push(Ran {
+                    sig: sig.clone(),
+                    text: TEXTS.with_borrow(|texts| texts[&std::ptr::from_ref(program)].clone()),
+                    image: inputs.image().to_vec(),
+                });
+            }
+        });
+    }
+
+    /// The programs run since it was last asked.
+    pub fn take() -> Vec<Ran> {
+        RAN.replace(Some(Vec::new())).unwrap_or_default()
+    }
 }

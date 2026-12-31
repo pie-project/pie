@@ -116,6 +116,7 @@ impl LoopbackClient {
                     b
                 };
                 while let Ok(msg) = req_rx.recv() {
+                    let _drained = engine::memory::drained();
                     match msg {
                         WorkerMsg::Sync { buf } => {
                             let (response, _) = dispatch_sync(backend.as_mut(), &buf);

@@ -5,7 +5,7 @@
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_cuda::jit::{refuse, stated};
+use crate::kernels_cuda::jit::{dtype_dispatch, refuse, stated};
 use crate::kernels_cuda::tensor::{KvPool, Tensor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,17 @@ pub(crate) const fn fp4_block_size(block_size: i32) -> i32 {
 #[must_use]
 pub fn native_bf16(pool: &KvPool) -> bool {
     pool.keys.dtype == Dtype::Bf16
+}
+
+/// The element a plain kernel reads rows or a cache's pages at.
+pub(crate) fn element(op: &'static str, dtype: Dtype) -> Result<&'static str, Error> {
+    Ok(dtype_dispatch!(op, dtype, { Bf16 => "::pie::bf16", F32 => "float" }))
+}
+
+/// Whether the pool's pages are f32, which the plain kernels alone read.
+#[must_use]
+pub fn native_f32(pool: &KvPool) -> bool {
+    pool.keys.dtype == Dtype::F32 && pool.values.dtype == Dtype::F32
 }
 
 /// Whether the pool's pages are e4m3 under a unit scale, read as they are

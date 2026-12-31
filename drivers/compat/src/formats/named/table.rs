@@ -133,7 +133,7 @@ fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
         id: literal_id,
         bos: None,
     };
-    let no_picture = |_: &[u8]| -> Result<Span, String> { unreachable!("no picture") };
+    let no_picture = |_: &crate::Still| -> Result<Span, String> { unreachable!("no picture") };
     if let Some(encoded) = format.encoded_as_written(req, recording, &no_picture) {
         return Ok(spelled(&encoded?.tokens));
     }

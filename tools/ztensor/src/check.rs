@@ -1,5 +1,6 @@
 //! Local checkpoint, `.zt` artifact, or adapter compatibility checking (`ztensor families`, `ztensor check`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -34,7 +35,7 @@ pub enum Verdict {
 /// An adapter's facts, as its own files state them.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Adapter {
-    /// The kind of adapter: `lora` and the rest, or a Stanza program's name.
+    /// The kind of adapter: `lora`.
     #[serde(rename = "type")]
     pub kind: String,
     /// What it attaches to.
@@ -79,12 +80,8 @@ pub struct Checked {
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
 /// with `(source, Result<Checked>)` as each finishes.
-pub fn check_many<S, F>(
-    lines: &[S],
-    platform: Platform,
-    arch: Option<&runtime::arch::Arch>,
-    on_each: F,
-) where
+pub fn check_many<S, F>(lines: &[S], engine: Engine, arch: Option<&runtime::arch::Arch>, on_each: F)
+where
     S: AsRef<str> + Sync,
     F: Fn(&str, Result<Checked>) + Sync,
 {
@@ -101,7 +98,7 @@ pub fn check_many<S, F>(
                     let Some(source) = next.lock().expect("sources poisoned").next() else {
                         return;
                     };
-                    on_each(source, check(source, platform, arch));
+                    on_each(source, check(source, engine, arch));
                 }
             });
         }
@@ -147,17 +144,43 @@ pub fn families() -> Families {
     Families { families }
 }
 
+/// An engine a load is for: the platform its trace is of, and whether it is
+/// ROCm's, which runs CUDA's traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Engine {
+    pub platform: Platform,
+    pub rocm: bool,
+}
+
+impl From<Platform> for Engine {
+    fn from(platform: Platform) -> Engine {
+        Engine {
+            platform,
+            rocm: false,
+        }
+    }
+}
+
+/// The engine `word` names.
+pub fn parse_engine(word: &str) -> Result<Engine> {
+    Ok(Engine {
+        platform: crate::import::parse_platform(word)?,
+        rocm: word.trim().eq_ignore_ascii_case("rocm"),
+    })
+}
+
 /// The engine a check asks about: `--platform`, else the config's
 /// `[engine] type`, else this host's.
-pub fn platform_of(explicit: Option<&str>, config: Option<&Path>) -> Result<Platform> {
-    Ok(named_platform(explicit, config)?.unwrap_or_else(crate::import::default_host_platform))
+pub fn platform_of(explicit: Option<&str>, config: Option<&Path>) -> Result<Engine> {
+    Ok(named_platform(explicit, config)?
+        .unwrap_or_else(|| crate::import::default_host_platform().into()))
 }
 
 /// The platform the user names: `explicit`, else the `[engine].type` of the
 /// config at `config`; none where neither names one.
-pub fn named_platform(explicit: Option<&str>, config: Option<&Path>) -> Result<Option<Platform>> {
+pub fn named_platform(explicit: Option<&str>, config: Option<&Path>) -> Result<Option<Engine>> {
     if let Some(word) = explicit {
-        return crate::import::parse_platform(word).map(Some);
+        return parse_engine(word).map(Some);
     }
     let Some(path) = config else {
         return Ok(None);
@@ -168,7 +191,7 @@ pub fn named_platform(explicit: Option<&str>, config: Option<&Path>) -> Result<O
         .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))
 }
 
-fn configured_platform(doc: &str) -> Result<Option<Platform>> {
+fn configured_platform(doc: &str) -> Result<Option<Engine>> {
     let file: toml::Value =
         toml::from_str(doc).map_err(|why| anyhow::anyhow!("the config is not TOML: {why}"))?;
     let Some(kind) = file
@@ -178,16 +201,12 @@ fn configured_platform(doc: &str) -> Result<Option<Platform>> {
     else {
         return Ok(None);
     };
-    crate::import::parse_platform(kind).map(Some)
+    parse_engine(kind).map(Some)
 }
 
 /// Checks a local checkpoint/adapter directory or packed `.zt` artifact at
 /// `source`: a `.zt` as the architecture `arch` serves it.
-pub fn check(
-    source: &str,
-    platform: Platform,
-    arch: Option<&runtime::arch::Arch>,
-) -> Result<Checked> {
+pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
     if path.is_file()
@@ -195,28 +214,25 @@ pub fn check(
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zt"))
     {
-        return Ok(of_zt_file(source, path, platform, arch));
+        return Ok(of_zt_file(source, path, engine, arch));
     }
     if !path.is_dir() {
         bail!("{source}: expected a local checkpoint/adapter directory or `.zt` artifact");
     }
-    Ok(of_folder(source, path, platform, arch))
+    Ok(of_folder(source, path, engine, arch))
 }
 
 pub(crate) fn of_zt_file(
     source: &str,
     path: &Path,
-    platform: Platform,
+    engine: Engine,
     arch: Option<&runtime::arch::Arch>,
 ) -> Checked {
+    let platform = engine.platform;
     let checked = blank(source, Kind::Model);
-    // A `.zt` is served by the architecture that binds its tensors.
-    let Some(arch) = arch else {
-        return unsupported(
-            checked,
-            "it is served by the architecture that reads it: state it with `--arch \
-             <family>.poem` and its `-a` arguments",
-        );
+    let arch = match runtime::arch::Arch::serving(path, arch) {
+        Ok(arch) => arch,
+        Err(why) => return unsupported(checked, &why.0),
     };
     let entry = match arch.open() {
         Ok(program) => program.identity(),
@@ -224,7 +240,7 @@ pub(crate) fn of_zt_file(
             return unsupported(
                 checked,
                 &format!(
-                    "`--arch {}{}` is no program this build serves: {}",
+                    "`{}{}` is no program this build serves: {}",
                     arch.file,
                     arch.flags(),
                     why.0
@@ -232,21 +248,48 @@ pub(crate) fn of_zt_file(
             );
         }
     };
-    match entry_serves(arch, path, platform) {
+    match entry_serves(&arch, path, platform) {
         Ok(served) => {
+            if let Some(why) = driver_refuses(path, &served, platform) {
+                return unsupported(checked, &why);
+            }
             let checked = Checked {
                 package: Some(entry),
                 reads: reads(path, &served, platform),
-                stale: runtime::catalog::rules_changed(arch, path).or_else(|| {
-                    let source = checkpoint::file::snapshot::open(path).ok()?;
-                    served.held_apart(&source)
-                }),
+                stale: checkpoint::file::snapshot::open(path)
+                    .ok()
+                    .and_then(|source| served.held_apart(&source)),
                 ..checked
             };
-            admitted(checked, &served, platform)
+            let formats = checkpoint::file::snapshot::open(path)
+                .ok()
+                .and_then(|src| poem_compiler::catalog::artifact_formats(&src).ok())
+                .unwrap_or_default();
+            admitted(checked, &served, engine, &formats)
         }
         Err(e) => unsupported(checked, &format!("{e:#}")),
     }
+}
+
+/// What the driver the artifact at `path` names says against the arguments it
+/// names beside it, as a load would ask it; nothing where it names none, or
+/// the driver is not here to be asked.
+fn driver_refuses(
+    path: &Path,
+    served: &runtime::catalog::Deployment,
+    platform: Platform,
+) -> Option<String> {
+    let (_, driver) = runtime::arch::Arch::of_artifact(path).ok()?;
+    let driver = driver.filter(|driver| driver.args != serde_json::json!({}))?;
+    let (_, component) = daemon::paths::driver_component(&driver.file).ok()?;
+    let asked = runtime::inferlet::passes::Asked {
+        driver: driver.file,
+        component: component.leak(),
+        args: driver.args,
+    };
+    let mut trace = served.try_trace(platform).ok()?;
+    let stated = runtime::inferlet::passes::state_alone(&mut trace, &served.meta(), &asked);
+    stated.err().map(|why| format!("{why:#}"))
 }
 
 /// [`Checked::reads`] of the artifact at `path`: `i8g32 as u8g32 (170
@@ -258,9 +301,10 @@ fn reads(path: &Path, served: &runtime::catalog::Deployment, platform: Platform)
     let tables: Vec<&str> = trace.gathered_tables().map(|p| p.name.as_str()).collect();
     let mut told = std::collections::BTreeMap::<String, usize>::new();
     for (name, stored) in formats {
-        let axes = source.tensor(&name).map_or(0, |t| t.shape().len());
+        let shape = (source.tensor(&name)).map_or(Vec::new(), |t| t.shape().to_vec());
         let word = |dtype: poem_ir::Dtype| poem::star::precision_word(dtype.into());
-        let read = (platform.reads_stored(stored, axes))
+        let read = (platform.reads_stored(stored, shape.len()))
+            .filter(|read| platform.reads_extents(*read, &shape))
             .filter(|read| !tables.contains(&name.as_str()) || platform.gathers_stored(*read));
         let lands = match read {
             Some(read) if read == stored => continue,
@@ -286,7 +330,7 @@ fn entry_serves(
         .map_err(|why| anyhow::anyhow!("{}", why.0))?;
     runtime::catalog::clear_program();
     let source =
-        runtime::engine::load::open_source(path, served.program().program.checkpoint_files())?;
+        runtime::engine::load::open_source(path, served.program().program.files_read_at(path))?;
     let contract = served
         .contract(&source, platform)
         .map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -300,7 +344,7 @@ fn entry_serves(
     Ok(served)
 }
 
-fn storage(platform: Platform) -> checkpoint::types::BackendKind {
+pub(crate) fn storage(platform: Platform) -> checkpoint::types::BackendKind {
     use checkpoint::types::BackendKind;
     match platform {
         Platform::Cuda => BackendKind::Cuda,
@@ -321,22 +365,19 @@ fn quant_of(served: &runtime::catalog::Deployment) -> Option<String> {
 fn of_folder(
     source: &str,
     dir: &Path,
-    platform: Platform,
+    engine: Engine,
     arch: Option<&runtime::arch::Arch>,
 ) -> Checked {
-    if dir.join("stanza.json").is_file() {
-        return stanza(source, dir, platform);
-    }
-    if dir.join("adapter_config.json").is_file() {
-        return peft(source, dir);
+    if runtime::adapters::Adapter::is_one(dir) {
+        return peft(source, dir, engine, arch);
     }
     if !dir.join("config.json").is_file() {
         let zts = checkpoint::file::read::discover_zt_files(dir);
         if let [only] = zts.as_slice() {
-            return of_zt_file(source, only, platform, arch);
+            return of_zt_file(source, only, engine, arch);
         }
     }
-    model(source, dir, platform)
+    model(source, dir, engine, arch)
 }
 
 fn blank(source: &str, kind: Kind) -> Checked {
@@ -366,27 +407,73 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
     checked
 }
 
-/// What `trace`, `platform`'s, asks that no kernel of that engine runs, where
-/// a shared crate tells it: all of Metal's, and f16 rows on an engine that
-/// computes none. `None` says nothing of the rest.
-pub(crate) fn lacks_a_kernel(platform: Platform, trace: poem_ir::Trace) -> Option<String> {
-    let why = match platform {
-        Platform::Metal => poem_exec::metal::admit(&poem_exec::metal::a16(trace)).err()?,
-        Platform::Vulkan | Platform::Wgpu | Platform::Xla => {
-            format!("`{}` lands f16 rows", trace.computes_f16()?)
-        }
-        Platform::Cuda | Platform::Cerebras => return None,
+/// What `trace`, `platform`'s, asks that its engine refuses before it reads a
+/// weight ([`poem_compiler::swept_on`], [`poem_exec::admit_on`]). `trace` is `served`'s, its weights stored
+/// at `formats`, by name.
+pub(crate) fn lacks_a_kernel(
+    served: &runtime::catalog::Deployment,
+    engine: Engine,
+    trace: poem_ir::Trace,
+    formats: &BTreeMap<String, poem_ir::Dtype>,
+) -> Option<String> {
+    let platform = engine.platform;
+    if let Err(why) = poem_compiler::swept_on(platform, trace.clone()) {
+        return Some(why.to_string());
+    }
+    // A weight the platform reads joined is stored as its legs are, where
+    // the file holds those.
+    let joins = served.lowering(platform).joins;
+    let streams = |format| platform.reads_stored(format, 3).is_some();
+    let at = |name: &str| {
+        let leg = || {
+            let legs = &joins.iter().find(|join| join.name == name)?.legs;
+            (legs.iter().filter_map(|leg| formats.get(leg))).find(|format| !streams(**format))
+        };
+        formats.get(name).or_else(leg).copied()
     };
+    let imports_at = |target| {
+        let held = &served.served;
+        let knobs = poem::star::Knobs {
+            kv: held.knobs.kv,
+            parts: held.knobs.parts.clone(),
+            recodes: true,
+            ..poem::star::Knobs::default()
+        };
+        let program = held.program.as_values();
+        (program.and_then(|program| program.laid(target, &knobs))).is_ok_and(|laid| {
+            (formats.iter())
+                .filter(|(_, format)| !streams(**format))
+                .all(|(name, _)| laid.get(name).is_none_or(|to| streams(to.dtype)))
+        })
+    };
+    let stored = poem_exec::Stored {
+        at: &at,
+        imports_at: &imports_at,
+    };
+    let why = (served.lacks_f16(platform, &trace))
+        .or_else(|| poem_exec::admit_on(platform, trace, &stored).err())?;
     Some(format!("this model asks for what no kernel runs: {why}"))
 }
 
+/// What the release `served` reads stores each weight at, by name.
+pub(crate) fn formats_of(
+    served: &runtime::catalog::Deployment,
+) -> BTreeMap<String, poem_ir::Dtype> {
+    let held = &served.served.knobs.precisions;
+    (held.iter())
+        .map(|(name, at)| (name.clone(), at.dtype))
+        .collect()
+}
+
 /// `served` as `platform`'s engine would load it: ready, or refused by what
-/// that load refuses before it reads a weight.
+/// that load refuses before it reads a weight, its weights stored at `formats`.
 fn admitted(
     checked: Checked,
     served: &runtime::catalog::Deployment,
-    platform: Platform,
+    engine: Engine,
+    formats: &BTreeMap<String, poem_ir::Dtype>,
 ) -> Checked {
+    let platform = engine.platform;
     let ready = Checked {
         verdict: Verdict::Ready,
         backend: Some(format!("{platform:?}").to_lowercase()),
@@ -398,11 +485,11 @@ fn admitted(
         Ok(trace) => trace,
         Err(why) => return unsupported(ready, &why.0),
     };
-    if let Some(why) = lacks_a_kernel(platform, trace) {
+    if let Some(why) = lacks_a_kernel(served, engine, trace, formats) {
         return unsupported(ready, &why);
     }
     let unchecked = match platform {
-        Platform::Metal => {
+        Platform::Metal | Platform::Cerebras => {
             "whether it fits in memory, the kernels attention reads its KV cache by, and what \
              only reading the weights tells"
         }
@@ -417,52 +504,103 @@ fn admitted(
     }
 }
 
-fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
+fn model(
+    source_name: &str,
+    dir: &Path,
+    engine: Engine,
+    arch: Option<&runtime::arch::Arch>,
+) -> Checked {
+    let platform = engine.platform;
     let checked = blank(source_name, Kind::Model);
-    let config: serde_json::Value = match std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|text| {
-            serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
-        }) {
-        Some(config) => config,
-        None => return unsupported(checked, "it states no `config.json`"),
+    // As an import reads it: the files its entry names, wherever they lie.
+    let by_files =
+        |why: String| match arch.map_or_else(|| crate::beside::named_by_files(dir), |_| None) {
+            Some(arch) => model(source_name, dir, engine, Some(&arch)),
+            None => unsupported(blank(source_name, Kind::Model), &why),
+        };
+    let files = match arch.map(|arch| read_of(arch, dir)) {
+        None => None,
+        Some(Ok(Some(beside))) => beside.files,
+        Some(Ok(None)) => {
+            return Checked {
+                verdict: Verdict::Ready,
+                backend: Some(format!("{platform:?}").to_lowercase()),
+                package: arch.map(|arch| arch.file.clone()),
+                unchecked: Some(
+                    "its weights: some lie in another release, which `ztensor import` fetches \
+                     (`--dry-run` says which)"
+                        .into(),
+                ),
+                ..checked
+            };
+        }
+        Some(Err(why)) => return unsupported(checked, &format!("{why:#}")),
     };
-    let opened = runtime::engine::load::open_source(dir, None)
-        .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
-    // A model entry reads it as it is stored, or several alike: one is then
-    // the import's to name (`--arch`).
-    if let Ok((source, metadata)) = &opened {
-        use runtime::catalog::Unidentified;
-        match runtime::catalog::identify_entry(dir, source, metadata) {
+    let opened = runtime::engine::load::open_source(dir, files.as_deref()).and_then(|source| {
+        let metadata = match &files {
+            Some(files) => checkpoint::file::read::parse_metadata_files(dir, files)?,
+            None => crate::import::checkpoint_metadata(dir)?,
+        };
+        Ok((source, metadata))
+    });
+    let (source, metadata) = match &opened {
+        Ok(opened) => opened,
+        Err(why) => return by_files(format!("{why:#}")),
+    };
+    // The one named, or a model entry that reads it as it is stored, or
+    // several alike: one is then the import's to name (`--arch`).
+    if let Some(arch) = arch {
+        return match crate::import::read_as(arch, dir, source, metadata) {
             Ok(served) => {
                 let checked = Checked {
                     package: Some(served.origin_name().to_string()),
                     ..checked
                 };
-                return admitted(checked, &served, platform);
+                admitted(checked, &served, engine, &formats_of(&served))
             }
-            Err(several @ Unidentified::Several { .. }) => {
-                return Checked {
-                    verdict: Verdict::Ready,
-                    backend: Some(format!("{platform:?}").to_lowercase()),
-                    reason: Some(several.naming_each(|entry| crate::import::naming(dir, entry))),
-                    unchecked: Some("which of them it is, and all a load asks of that one".into()),
-                    ..checked
-                };
+            Err(why) => unsupported(checked, &format!("{why:#}")),
+        };
+    }
+    use runtime::catalog::Unidentified;
+    match runtime::catalog::identify_entry(dir, source, metadata) {
+        Ok(served) => {
+            let program = &served.program().program;
+            if program.files_read_at(dir).is_some() {
+                // One that names the files it reads is read by those.
+                let arch = runtime::arch::Arch::new(served.origin_name(), program.args().clone());
+                return model(source_name, dir, engine, Some(&arch));
             }
-            Err(none @ Unidentified::NoImporters) => {
-                return unsupported(checked, &none.to_string());
-            }
-            Err(Unidentified::None { .. }) => {}
+            let checked = Checked {
+                package: Some(served.origin_name().to_string()),
+                ..checked
+            };
+            admitted(checked, &served, engine, &formats_of(&served))
         }
+        Err(several @ Unidentified::Several { .. }) => Checked {
+            verdict: Verdict::Ready,
+            backend: Some(format!("{platform:?}").to_lowercase()),
+            reason: Some(several.naming_each(|entry| crate::import::naming(dir, entry))),
+            unchecked: Some("which of them it is, and all a load asks of that one".into()),
+            ..checked
+        },
+        Err(Unidentified::None { closest: None }) => by_files(no_deployment(dir)),
+        Err(none) => by_files(none.to_string()),
     }
-    if let Err(why) = opened {
-        return unsupported(checked, &format!("{why:#}"));
-    }
-    unsupported(checked, &no_deployment(&config))
 }
 
-fn no_deployment(config: &serde_json::Value) -> String {
+/// What an import by `arch` reads of the release at `dir`; none where some of
+/// it is still to be fetched.
+fn read_of(arch: &runtime::arch::Arch, dir: &Path) -> Result<Option<crate::beside::Beside>> {
+    let program = arch.open().map_err(|why| anyhow::anyhow!("{}", why.0))?;
+    crate::beside::gather(&program, dir, crate::beside::Fetch::Unasked)
+}
+
+fn no_deployment(dir: &Path) -> String {
+    let config: serde_json::Value = (std::fs::read_to_string(dir.join("config.json")).ok())
+        .and_then(|text| {
+            serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
+        })
+        .unwrap_or_default();
     let model_type = config
         .get("model_type")
         .and_then(serde_json::Value::as_str)
@@ -500,136 +638,46 @@ fn quantization_words(quantization: &serde_json::Value) -> String {
     }
 }
 
-#[derive(Deserialize)]
-struct Stanza {
-    model: String,
-    package: String,
-    stanza: String,
-    banks: Vec<Bank>,
-}
-
-#[derive(Deserialize)]
-struct Bank {
-    name: String,
-    shape: Vec<u64>,
-}
-
-fn stanza(source: &str, dir: &Path, platform: Platform) -> Checked {
+/// The LoRA adapter in `dir`, read as a server reads one; and, where `arch`
+/// names the model it is to ride on, laid onto that model.
+fn peft(source: &str, dir: &Path, engine: Engine, arch: Option<&runtime::arch::Arch>) -> Checked {
     let checked = blank(source, Kind::Adapter);
-    let stated: Stanza = match std::fs::read(dir.join("stanza.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        Some(stated) => stated,
-        None => return unsupported(checked, "its `stanza.json` cannot be read"),
+    let read = match runtime::adapters::Adapter::read(dir) {
+        Ok(read) => read,
+        Err(why) => return unsupported(checked, &why.0),
     };
-    let mut targets: Vec<String> = Vec::new();
-    for bank in &stated.banks {
-        let target = bank
-            .name
-            .split('.')
-            .skip_while(|word| *word == "layers" || word.bytes().all(|b| b.is_ascii_digit()))
-            .collect::<Vec<_>>();
-        let target = target[..target.len().saturating_sub(1)].join(".");
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-    let checked = Checked {
-        base: Some(stated.model.clone()),
-        package: Some(stated.package.clone()),
+    let mut targets: Vec<String> = (read.modules())
+        .filter_map(|module| module.rsplit('.').next())
+        .map(str::to_string)
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let mut checked = Checked {
+        base: read.base.clone(),
         adapter: Some(Adapter {
-            kind: stated.stanza.clone(),
+            kind: "lora".to_string(),
             targets,
-            rank: stated
-                .banks
-                .iter()
-                .find(|bank| bank.name.ends_with(".lora_a"))
-                .and_then(|bank| bank.shape.first().copied()),
+            rank: Some(read.rank() as u64),
         }),
         ..checked
     };
-    let Ok(base) = runtime::catalog::open_spec(&stated.model) else {
-        return unsupported(
-            checked,
-            &format!("this build ships no `{}` for it to ride on", stated.model),
-        );
+    if matches!(engine.platform, Platform::Xla | Platform::Cerebras) {
+        let engine = engine.platform.backend();
+        return unsupported(checked, &format!("the {engine} engine serves no adapters"));
+    }
+    let Some(arch) = arch else {
+        checked.verdict = Verdict::Ready;
+        checked.unchecked = Some("whether its base model takes it: name that by `--arch`".into());
+        return checked;
     };
-    let trace = match base.trace(&stated.model, platform, &poem::star::Knobs::default()) {
-        Ok(trace) => trace,
-        Err(why) => return unsupported(checked, &format!("{why:#}")),
-    };
-    let registered: Vec<&str> = trace
-        .banks
-        .iter()
-        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
-        .map(|bank| bank.name.as_str())
-        .collect();
-    match stated
-        .banks
-        .iter()
-        .find(|bank| !registered.contains(&bank.name.as_str()))
-    {
-        Some(bank) => unsupported(
-            checked,
-            &format!(
-                "`{}`'s program has no attachment point for its bank `{}`",
-                stated.model, bank.name
-            ),
-        ),
-        None => Checked {
+    checked.package = Some(arch.stem().to_string());
+    match arch.open().and_then(|program| read.onto(&program)) {
+        Ok(_) => Checked {
             verdict: Verdict::Ready,
             ..checked
         },
+        Err(why) => unsupported(checked, &why.0),
     }
-}
-
-#[derive(Deserialize)]
-struct Peft {
-    base_model_name_or_path: Option<String>,
-    peft_type: Option<String>,
-    #[serde(default)]
-    target_modules: serde_json::Value,
-    r: Option<u64>,
-}
-
-fn peft(source: &str, dir: &Path) -> Checked {
-    let checked = blank(source, Kind::Adapter);
-    let stated: Peft = match std::fs::read(dir.join("adapter_config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        Some(stated) => stated,
-        None => return unsupported(checked, "its `adapter_config.json` cannot be read"),
-    };
-    let targets = match stated.target_modules {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect(),
-        serde_json::Value::String(pattern) => vec![pattern],
-        _ => Vec::new(),
-    };
-    let kind = stated
-        .peft_type
-        .unwrap_or_else(|| "lora".to_string())
-        .to_ascii_lowercase();
-    let checked = Checked {
-        base: stated.base_model_name_or_path,
-        adapter: Some(Adapter {
-            kind: kind.clone(),
-            targets,
-            rank: stated.r,
-        }),
-        ..checked
-    };
-    unsupported(
-        checked,
-        &format!(
-            "this build reads no PEFT {kind} adapter: no program here names its target modules \
-             as attachment points"
-        ),
-    )
 }
 
 #[cfg(test)]
@@ -642,7 +690,13 @@ mod platform_tests {
     fn a_check_refuses_what_a_metal_load_refuses() {
         let asked = |name: &str, platform| {
             let served = poem_compiler::catalog::deployment(name).expect("the catalog holds it");
-            admitted(blank(name, Kind::Model), served, platform)
+            let formats = BTreeMap::new();
+            admitted(
+                blank(name, Kind::Model),
+                served,
+                Engine::from(platform),
+                &formats,
+            )
         };
         let ready = asked("f5_tts(size=base)-f16-kv-bf16", Platform::Metal);
         assert_eq!((ready.verdict, ready.reason), (Verdict::Ready, None));
@@ -650,6 +704,25 @@ mod platform_tests {
         let refused = asked("f5_tts(size=base)-bf16-kv-bf16", Platform::Metal);
         assert_eq!(refused.verdict, Verdict::Unsupported);
         assert!(refused.reason.is_some_and(|why| why.contains("F16")));
+    }
+
+    /// A table of hashed rows in codes the platform would widen is refused
+    /// beside the import that stores it in ones it reads.
+    #[test]
+    fn a_hashed_table_no_gather_reads_is_refused_with_its_cure() {
+        let served = poem_compiler::catalog::deployment("qwen4(size=35b_a3b)-bf16-kv-bf16")
+            .expect("the catalog holds it");
+        let why = |held| {
+            let formats = BTreeMap::from([("ple.table".to_string(), held)]);
+            let metal = Engine::from(Platform::Metal);
+            let trace = served.try_trace(metal.platform).expect("it traces");
+            lacks_a_kernel(served, metal, trace, &formats)
+        };
+        let refused = why(poem_ir::Dtype::E4m3tensor).expect("held whole, it fits no device");
+        for told in ["`ple.table`", "e4m3tensor", "--precision u8g64 --recode"] {
+            assert!(refused.contains(told), "{refused}: does not say {told}");
+        }
+        assert_eq!(why(poem_ir::Dtype::U8g64), None);
     }
 
     /// A check asks of the engine the config boots, not this build's first.
@@ -662,7 +735,11 @@ mod platform_tests {
             ("metal", Platform::Metal),
         ] {
             let doc = format!("[engine]\ntype = \"{kind}\"\ndevice = [\"{kind}:0\"]\n");
-            assert_eq!(configured_platform(&doc).unwrap(), Some(want), "{kind}");
+            assert_eq!(
+                configured_platform(&doc).unwrap(),
+                Some(want.into()),
+                "{kind}"
+            );
         }
         assert_eq!(configured_platform("").unwrap(), None);
         assert_eq!(

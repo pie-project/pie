@@ -343,6 +343,9 @@ pub async fn stream_process(
     let pid = process.id().to_string();
     let mut printed_any = false;
     let mut last_chunk = String::new();
+    // What a program printed last left its line open: a reply it streams as
+    // text, which whatever is no more of it starts a line after.
+    let mut open_line = false;
     let mut files_written = 0usize;
     let mut file_write_failed = false;
 
@@ -358,11 +361,17 @@ pub async fn stream_process(
                 return Ok(ExitCode::from(130));
             }
             ev = process.recv() => {
-                match ev.context("reading process output")? {
+                let ev = ev.context("reading process output")?;
+                if open_line && !matches!(ev, ProcessEvent::Stdout(_) | ProcessEvent::Stderr(_)) {
+                    println!();
+                    open_line = false;
+                }
+                match ev {
                     ProcessEvent::Stdout(text) => {
                         if !text.is_empty() {
                             printed_any = true;
                             last_chunk = text.clone();
+                            open_line = !text.ends_with('\n');
                         }
                         print!("{text}");
                         let _ = std::io::Write::flush(&mut std::io::stdout());

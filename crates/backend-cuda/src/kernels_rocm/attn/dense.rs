@@ -5,8 +5,6 @@ use crate::kernels_cuda::jit::{
 };
 use crate::kernels_cuda::tensor::Tensor;
 
-pub mod voxel;
-
 const FILE: &str = "attn/dense.hip";
 
 /// Wavefronts a block runs, 16 query rows each.

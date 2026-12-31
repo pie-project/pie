@@ -61,41 +61,12 @@ fn only_its_fires_are_given_back_and_go_again_once_it_is_resident() {
     ];
     assert_eq!((leases(&sa), leases(&sb)), (2, 3));
     assert_eq!(
-        BatchScheduler::give_back_held(
-            &mut held,
-            &InFlightControls::default(),
-            ProcessId::from_u128(0xc),
-            engine
-        ),
+        BatchScheduler::give_back_held(&mut held, ProcessId::from_u128(0xc), engine),
         0,
         "nothing of its held"
     );
 
-    // A copy of its pipeline's posted ahead of its fires is on the card:
-    // not under it.
-    let copying = InFlightControls {
-        settling: vec![PendingControl {
-            state: ControlSlotState::Posted { id: 1 },
-            logical_completion: None,
-            process_id: Some(a),
-            pipeline_id: Some(pa),
-            tracked_completion: None,
-            operation: "kv-copy",
-            holds_launches: false,
-            prelaunch: true,
-            what: String::new(),
-            since: crate::rt::Instant::now(),
-        }],
-    };
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &copying, a, engine),
-        0
-    );
-    assert_eq!(leases(&sa), 2);
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, engine), 2);
     assert_eq!((leases(&sa), leases(&sb)), (0, 3), "its leases alone");
     let fires = |batch: &HeldForPlacement| {
         let mut fires: Vec<u64> = batch.requests.iter().map(|r| r.logical_fire_id).collect();
@@ -112,7 +83,7 @@ fn only_its_fires_are_given_back_and_go_again_once_it_is_resident() {
         ]
     );
     assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
+        BatchScheduler::give_back_held(&mut held, a, engine),
         0,
         "given back once"
     );
@@ -165,10 +136,7 @@ fn a_fire_with_nothing_to_give_back_with_keeps_its_process_s_held() {
     let (a60, _l60) = leased(60, pa, a, &[&sa]);
     let bare = held_fire_of(61, pa, a);
     let mut held = vec![held_batch([a60, bare], Vec::new(), true)];
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, 9_982),
-        0
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, 9_982), 0);
     assert_eq!(leases(&sa), 1);
     assert!(!held[0].away && held[0].requests.len() == 2);
 }
@@ -182,10 +150,7 @@ fn a_retake_refused_halfway_gives_back_what_it_took() {
     let (a60, _l60) = leased(60, pa, a, &[&s1]);
     let (a61, _l61) = leased(61, pa, a, &[&s1, &s2]);
     let mut held = vec![held_batch([a60, a61], Vec::new(), true)];
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, 9_983),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, 9_983), 2);
     assert_eq!((leases(&s1), leases(&s2)), (0, 0));
     s2.suspend_handle().fence();
     assert!(!BatchScheduler::retake_given_back(&mut held, a));
@@ -213,10 +178,7 @@ fn fires_given_back_fail_if_their_process_ends_first() {
     let (a61, l61) = leased(61, pa, a, &[&sa]);
     let completions = [a60.completion.clone(), a61.completion.clone()];
     let mut held = vec![held_batch([a60], vec![launch(a61)], true)];
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, 9_984),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, 9_984), 2);
     assert!(BatchScheduler::reject_ended_held(
         &mut held,
         &HashSet::from([a])
@@ -250,10 +212,7 @@ fn away_and_behind_fires_hold_their_tokens_until_they_go() {
     BatchScheduler::hold_behind(&mut held, &mut pending, engine);
     assert_eq!(planner.held_tokens(a), (1, 1), "one of each, once");
 
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, engine), 2);
     assert_eq!(planner.held_tokens(a), (0, 2), "away, they move no more");
     assert!(BatchScheduler::retake_given_back(&mut held, a));
     assert!(BatchScheduler::release_held(
@@ -347,10 +306,7 @@ fn a_room_token_in_later_goes_with_the_give_back() {
     ));
     assert_eq!(later_fires(&held[0]), [4]);
     assert_eq!(planner.held_tokens(qp), (2, 0));
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), qp, engine),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, qp, engine), 2);
     assert_eq!(planner.held_tokens(qp), (0, 2));
     assert_eq!(leases(&sq), 0);
     crate::planner::set_test_planner(0, engine, None);
@@ -368,10 +324,7 @@ fn fires_cut_for_the_rung_go_away_and_back_one_by_one() {
     let mut cut = held_batch([a60, a61], Vec::new(), false);
     cut.solo = true;
     let mut held = vec![cut];
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, engine), 2);
     assert_eq!(leases(&sa), 0);
     assert!(held[0].away && held[0].solo);
     assert!(BatchScheduler::retake_given_back(&mut held, a));
@@ -509,10 +462,7 @@ fn a_mixed_batch_given_back_holds_one_token_a_fire() {
     let mut held = vec![held_batch([a80], Vec::new(), true)];
     BatchScheduler::hold_sent_back(&mut held, vec![a81], &[81], engine);
     assert_eq!(planner.held_tokens(a), (1, 1));
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
-        2
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, engine), 2);
     assert_eq!(planner.held_tokens(a), (0, 2), "one each, away");
     assert!(BatchScheduler::retake_given_back(&mut held, a));
     let mut pending = PendingQueue::default();
@@ -565,10 +515,7 @@ fn a_launch_sent_back_behind_a_fire_given_back_gives_its_lease_too() {
     let mut b812 = on_set(b812, sa.id);
     b812.room_held = Some(planner.fire_held_for_room(b));
     let mut held = vec![held_batch([a810], Vec::new(), true)];
-    assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
-        1
-    );
+    assert_eq!(BatchScheduler::give_back_held(&mut held, a, engine), 1);
     held.push(held_batch([b811], vec![launch(b812)], false));
     assert_eq!(leases(&sa), 1, "812's");
     let mut pending = PendingQueue::default();
@@ -616,7 +563,7 @@ fn a_launch_held_behind_by_set_goes_away_with_its_process_s_fires() {
     let mut held = vec![held_batch([a810], vec![launch(a812)], true)];
     assert_eq!(leases(&sa), 2);
     assert_eq!(
-        BatchScheduler::give_back_held(&mut held, &InFlightControls::default(), a, engine),
+        BatchScheduler::give_back_held(&mut held, a, engine),
         2,
         "the one behind it by set goes too"
     );

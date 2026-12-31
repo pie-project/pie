@@ -6,11 +6,6 @@
 # (`memory.attend`) and a ConvNeXt memory encoder (`memory.encode`), read from
 # Hugging Face's `Sam2VideoModel` safetensors.
 #
-# Its weights state no dtype but the convolutions' (bf16, f32 biases), the
-# upscalers' biases and the fuser's layer scale (f32): the deployment's
-# precisions hold the rest. The attention and MLP projections whose widths
-# tile by 64 are the group `proj`; the narrower ones and the small heads
-# (`dense`) are held at the compute dtype whatever the import's target.
 # It is given pixels, prompts and memories; it states no media.
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
@@ -19,21 +14,26 @@ load("./lib/sizes.poem", "sized")
 
 TWO_PI = 6.283185307179586
 
-def mlp3(in_dim, hidden_dim, out_dim):
+def mlp3(in_dim, hidden_dim, out_dim, exact = False):
+    """Three linear layers, a relu between them; an `exact` one's last lands
+    f32."""
     s = struct(
-        proj_in = linear(in_dim, hidden_dim, bias = True, group = "dense"),
-        mid = linear(hidden_dim, hidden_dim, bias = True, group = "dense"),
-        proj_out = linear(hidden_dim, out_dim, bias = True, group = "dense"),
+        proj_in = linear(in_dim, hidden_dim, bias = True),
+        mid = linear(hidden_dim, hidden_dim, bias = True),
+        proj_out = linear(hidden_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
-        return s.proj_out(relu(s.mid(relu(s.proj_in(x)))))
+        h = relu(s.mid(relu(s.proj_in(x))))
+        if exact:
+            return add_bias(s.proj_out.bias, ops.linear.matmul_f32(h, s.proj_out.w))
+        return s.proj_out(h)
 
     return module(s, forward)
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     s = struct(
-        proj = linear(in_ch, out_ch * factor * factor, dtype.bf16),
+        proj = linear(in_ch, out_ch * factor * factor),
         bias = weight([out_ch], dtype.f32),
     )
 
@@ -45,29 +45,20 @@ def conv_transpose_2d(in_ch, out_ch, factor):
 
 def two_way_attn(in_dim, inner_dim, heads):
     """SAM's attention: `q`, `k` and `v` projected from three inputs to
-    `inner_dim`, the rows `qg` gives attending the rows `kg` gives of their
-    own group, projected back to `in_dim`."""
+    `inner_dim`, each row attending its request's, projected back to
+    `in_dim`."""
     hd = inner_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        k = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        v = linear(in_dim, inner_dim, bias = True, group = "proj"),
-        o = linear(inner_dim, in_dim, bias = True, group = "proj"),
+        q = linear(in_dim, inner_dim, bias = True),
+        k = linear(in_dim, inner_dim, bias = True),
+        v = linear(in_dim, inner_dim, bias = True),
+        o = linear(inner_dim, in_dim, bias = True),
     )
 
-    def forward(s, q_in, k_in, v_in, qg, kg):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(q_in), qg.perm),
-            ops.gather.pack_rows(s.k(k_in), kg.perm),
-            ops.gather.pack_rows(s.v(v_in), kg.perm),
-            qg.csr,
-            kg.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        return s.o(ops.gather.unpack_rows(o, qg.perm))
+    def forward(s, q_in, k_in, v_in):
+        o = ops.attention(s.q(q_in), s.k(k_in), s.v(v_in), hd, sm_scale)
+        return s.o(o)
 
     return module(s, forward)
 
@@ -82,24 +73,24 @@ def two_way_layer(c, first):
         ln1 = layernorm(d, eps = c.dec_eps),
         t2i = two_way_attn(d, inner, c.dec_heads),
         ln2 = layernorm(d, eps = c.dec_eps),
-        mlp_in = linear(d, c.dec_mlp, bias = True, group = "proj"),
-        mlp_out = linear(c.dec_mlp, d, bias = True, group = "proj"),
+        mlp_in = linear(d, c.dec_mlp, bias = True),
+        mlp_out = linear(c.dec_mlp, d, bias = True),
         ln3 = layernorm(d, eps = c.dec_eps),
         i2t = two_way_attn(d, inner, c.dec_heads),
         ln4 = layernorm(d, eps = c.dec_eps),
     )
 
-    def forward(s, q, k, q_pe, k_pe, tg, ig):
+    def forward(s, q, k, q_pe, k_pe):
         if first:
-            q = s.self_attn(q, q, q, tg, tg)
+            q = s.self_attn(q, q, q)
         else:
             qp = residual_add(q_pe, q)
-            q = residual_add(s.self_attn(qp, qp, q, tg, tg), q)
+            q = residual_add(s.self_attn(qp, qp, q), q)
         q = s.ln1(q)
         kp = residual_add(k_pe, k)
-        q = s.ln2(residual_add(s.t2i(residual_add(q_pe, q), kp, k, tg, ig), q))
+        q = s.ln2(residual_add(s.t2i(residual_add(q_pe, q), kp, k), q))
         q = s.ln3(residual_add(s.mlp_out(relu(s.mlp_in(q))), q))
-        k = s.ln4(residual_add(s.i2t(kp, residual_add(q_pe, q), q, ig, tg), k))
+        k = s.ln4(residual_add(s.i2t(kp, residual_add(q_pe, q), q), k))
         return (q, k)
 
     return module(s, forward)
@@ -132,7 +123,8 @@ def mask_decoder(c):
         final_t2i = two_way_attn(d, inner, c.dec_heads),
         final_ln = layernorm(d, eps = c.dec_eps),
         hyper_mlps = [mlp3(d, d, d // 8) for _ in range(4)],
-        iou_head = mlp3(d, d, 4),
+        # (the scores of the masks of one object lie nearer than a bf16 step)
+        iou_head = mlp3(d, d, 4, exact = True),
         obj_score_head = mlp3(d, d, 1),
         obj_pointer_proj = mlp3(d, d, d),
     )
@@ -145,12 +137,10 @@ def mask_decoder(c):
     def forward(s, arm):
         is_img = fact.switch("stream", "image")
         img, tok = arm.on(is_img), arm.on(~is_img)
-        tg = struct(perm = tok.row_permutation(), csr = tok.group_indptr())
-        ig = struct(perm = img.row_permutation(), csr = img.group_indptr())
 
         # The tokens: the output tokens, then each point's position plus its
         # label's embedding (`not_a_point` in place of a position at -1).
-        pts = tok.input("prompts", dtype.f32, "row", 3)
+        pts = tok.input("prompts", "row", 3, dtype.f32)
         px, py, label = ops.gather.split_cols(pts, [1, 1, 1])
         size = float(c.image_size)
         pe = encode(s, (px + 0.5) * (1.0 / size), (py + 0.5) * (1.0 / size))
@@ -164,34 +154,51 @@ def mask_decoder(c):
         special = ops.gather.embed(msk_idx, s.mask_tokens, 4).cast(dtype.f32)
         special = posf.eq(1.0).select(z + s.iou_token, special)
         special = posf.eq(0.0).select(z + s.obj_score_token, special)
-        q = posf.lt(6.0).select(special, sparse).cast(dtype.bf16)
+        q = posf.lt(6.0).select(special, sparse).cast()
         q_pe = q
 
         # The image: its embeddings plus `no_mask` (no mask prompt), and the
         # position of each row's cell on the `side x side` grid.
         # (the tokens read the whole frame's embeddings in one pass, never
         # cut: its `side x side` cells)
-        image = img.input("image", dtype.bf16, "row", d, rows = most(side * side))
+        image = img.input("embeddings", "row", d)
         k = add_bias(s.no_mask_embed, image)
         ipos = fill_like(image, 0.0) + img.positions().cast(dtype.f32)
         row = (ipos * (1.0 / side)).floor()
         col = ipos - row * float(side)
-        k_pe = encode(s, (col + 0.5) * (1.0 / side), (row + 0.5) * (1.0 / side)).cast(dtype.bf16)
+        k_pe = encode(s, (col + 0.5) * (1.0 / side), (row + 0.5) * (1.0 / side)).cast()
 
         for layer in s.layers:
-            q, k = layer(q, k, q_pe, k_pe, tg, ig)
+            q, k = layer(q, k, q_pe, k_pe)
         kp = residual_add(k_pe, k)
-        q = s.final_ln(residual_add(s.final_t2i(residual_add(q_pe, q), kp, k, tg, ig), q))
+        q = s.final_ln(residual_add(s.final_t2i(residual_add(q_pe, q), kp, k), q))
 
-        x = ops.gather.rows(q, tok.readout_rows())
-        heads = [hm(x) for hm in s.hyper_mlps]
+        x = q.read()
+        heads = [hm(x).cast(dtype.f32) for hm in s.hyper_mlps]
         heads.append(s.iou_head(x).sigmoid())
-        heads.append(s.obj_score_head(x))
-        heads.append(s.obj_pointer_proj(x))
+        heads.append(s.obj_score_head(x).cast(dtype.f32))
+        heads.append(s.obj_pointer_proj(x).cast(dtype.f32))
         output("mask_heads", ops.gather.concat_cols(heads))
         output("image_tokens", k)
 
     return module(s, forward)
+
+def sine_cells(row, col, side, n):
+    """The sine position of a cell of a `side x side` grid: `n` channels of
+    its row, then `n` of its column, a sine and a cosine by turns."""
+
+    def wave(at):
+        cols = iota_like(at, n)
+        rate = fill_like(at, 10000.0).pow((cols / 2.0).floor() * (-2.0 / n))
+        angle = (at + 1.0) * (TWO_PI / side) * rate
+        return (cols % 2.0).select(angle.cos(), angle.sin())
+
+    return ops.gather.concat_cols([wave(row), wave(col)])
+
+def cell_places(cell, side):
+    """The row and the column of a row-major cell of a `side`-wide grid."""
+    row = (cell * (1.0 / side)).floor()
+    return row, cell - row * float(side)
 
 def memory_attn_layer(c):
     d = c.mem_dim
@@ -199,70 +206,107 @@ def memory_attn_layer(c):
     hd = d // c.mem_heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ln1 = layernorm(d, eps = c.eps),
-        self_q = linear(d, d, bias = True, group = "proj"),
-        self_k = linear(d, d, bias = True, group = "proj"),
-        self_v = linear(d, d, bias = True, group = "proj"),
-        self_o = linear(d, d, bias = True, group = "proj"),
-        ln2 = layernorm(d, eps = c.eps),
-        cross_q = linear(d, d, bias = True, group = "proj"),
-        cross_k = linear(kv_d, d, bias = True, group = "proj"),
-        cross_v = linear(kv_d, d, bias = True, group = "proj"),
-        cross_o = linear(d, d, bias = True, group = "proj"),
-        ln3 = layernorm(d, eps = c.eps),
-        linear1 = linear(d, c.mem_ffn, bias = True, group = "proj"),
-        linear2 = linear(c.mem_ffn, d, bias = True, group = "proj"),
+        ln1 = layernorm(d, eps = c.mem_eps),
+        self_q = linear(d, d, bias = True),
+        self_k = linear(d, d, bias = True),
+        self_v = linear(d, d, bias = True),
+        self_o = linear(d, d, bias = True),
+        ln2 = layernorm(d, eps = c.mem_eps),
+        cross_q = linear(d, d, bias = True),
+        cross_k = linear(kv_d, d, bias = True),
+        cross_v = linear(kv_d, d, bias = True),
+        cross_o = linear(d, d, bias = True),
+        ln3 = layernorm(d, eps = c.mem_eps),
+        linear1 = linear(d, c.mem_ffn, bias = True),
+        linear2 = linear(c.mem_ffn, d, bias = True),
     )
 
-    def forward(s, y, mem, cur_g, mem_g):
+    def turned(x, at):
+        """`x` turned by its cell's column, then its row, half its channels
+        each."""
+        half = hd // 2
+        return ops.elemwise.rope_axes(x, at, [half, half, 0, 0], [10000.0, 10000.0, 0.0, 0.0], "interleaved", hd, hd)
+
+    def forward(s, y, keys, mem, at, mem_at):
         n1 = s.ln1(y)
-        so = ops.attn.ragged(
-            ops.gather.pack_rows(s.self_q(n1), cur_g.perm),
-            ops.gather.pack_rows(s.self_k(n1), cur_g.perm),
-            ops.gather.pack_rows(s.self_v(n1), cur_g.perm),
-            cur_g.csr,
-            cur_g.csr,
+        so = ops.attention(
+            turned(s.self_q(n1), at),
+            turned(s.self_k(n1), at),
+            s.self_v(n1),
             hd,
             sm_scale,
-            group_block_diagonal(),
         )
-        y = residual_add(s.self_o(ops.gather.unpack_rows(so, cur_g.perm)), y)
+        y = residual_add(s.self_o(so), y)
 
         n2 = s.ln2(y)
-        co = ops.attn.ragged(
-            ops.gather.pack_rows(s.cross_q(n2), cur_g.perm),
-            ops.gather.pack_rows(s.cross_k(mem), mem_g.perm),
-            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
-            cur_g.csr,
-            mem_g.csr,
+        co = ops.attention(
+            turned(s.cross_q(n2), at),
+            turned(s.cross_k(keys), mem_at),
+            s.cross_v(mem),
             hd,
             sm_scale,
-            group_block_diagonal(),
         )
-        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, cur_g.perm)), y)
+        y = residual_add(s.cross_o(co), y)
         return residual_add(s.linear2(relu(s.linear1(s.ln3(y)))), y)
 
     return module(s, forward)
 
 def memory_attention(c):
+    """A frame's cells reading an object's memories. A request is a group of
+    two lanes: the frame's `features` (`vision` gives them), row-major, and
+    the memories (`stream` `memory`), a row each of `memory` beside its
+    `[age, cell, absent]` of `memory_at`. A row is a cell of a frame's memory
+    (`memory.encode` gives it), `age` the frames since, 0 for one the user
+    prompted; or a quarter of a frame's object pointer, `cell` -1 to -4 its
+    first to fourth and `age` the frames since over the most counted. `absent`
+    is 1 where the object was not in the frame."""
+    d, kv_d = c.mem_dim, c.mem_kv_dim
+    side = c.image_size // 16
+    # The cells of `mem_frames` frames and the quarters of `mem_pointers`
+    # object pointers.
+    memory = c.mem_frames * side * side + c.mem_pointers * d // kv_d
     s = struct(
         layers = [memory_attn_layer(c) for _ in range(c.mem_layers)],
-        norm = layernorm(c.mem_dim, eps = c.eps),
+        norm = layernorm(d, eps = c.mem_eps),
+        ages = weight([c.mem_frames, kv_d]),
+        pointer_age = linear(d, kv_d, bias = True),
+        absent_cell = weight([kv_d], dtype.f32),
+        absent_pointer = weight([d // kv_d, kv_d]),
     )
 
     def forward(s, arm):
         is_mem = fact.switch("stream", "memory")
         mem_arm, cur_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dtype.bf16, "row", c.mem_kv_dim)
+        mem = mem_arm.input("memory", "row", kv_d, rows = most(memory)).cast(dtype.f32)
+        age, cell, absent = ops.gather.split_cols(mem_arm.input("memory_at", "row", 3, dtype.f32), [1, 1, 1])
+        held = cell.ge(0.0)
+
+        # What each memory's key adds: a cell's place and its frame's age (a
+        # prompted frame's the last of the table), a pointer's age alone.
+        row, col = cell_places(cell.max(0.0), side)
+        aged = age.lt(1.0).select(fill_like(age, float(c.mem_frames - 1)), age - 1.0)
+        placed = sine_cells(row, col, side, kv_d // 2)
+        placed = placed + ops.gather.embed(aged.cast(dtype.i32), s.ages, c.mem_frames).cast(dtype.f32)
+        angle = age * fill_like(age, 10000.0).pow((iota_like(age, d // 2) / 2.0).floor() * (-4.0 / d))
+        waves = ops.gather.concat_cols([angle.sin(), angle.cos()]).cast()
+        placed = held.select(placed, s.pointer_age(waves).cast(dtype.f32))
+
+        quarter = (cell * -1.0 - 1.0).max(0.0).cast(dtype.i32)
+        gone = held.select(mem + s.absent_cell, ops.gather.embed(quarter, s.absent_pointer, d // kv_d).cast(dtype.f32))
+        mem = absent.select(gone, mem)
+        keys, mem = (mem + placed).cast(), mem.cast()
+
         # (a frame's cells read one another in one pass, never cut: its
         # embedding grid's, `image_size / 16` a side)
-        side = c.image_size // 16
-        y = cur_arm.input("features", dtype.bf16, "row", c.mem_dim, rows = most(side * side))
-        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
-        cur_g = struct(perm = cur_arm.row_permutation(), csr = cur_arm.group_indptr())
+        y = cur_arm.input("features", "row", d)
+        cur_row, cur_col = cell_places(cur_arm.positions().cast(dtype.f32), side)
+        y = (y.cast(dtype.f32) + sine_cells(cur_row, cur_col, side, d // 2) * 0.1).cast()
+        # A pointer stands at the first cell, which turns nothing.
+        mem_at = ops.gather.concat_cols([col, row])
+        at = ops.gather.concat_cols([cur_col, cur_row])
         for layer in s.layers:
-            y = layer(y, mem, cur_g, mem_g)
-        x = ops.gather.rows(s.norm(y), cur_arm.readout_rows())
+            y = layer(y, keys, mem, at, mem_at)
+        x = s.norm(y)
         output("memory_features", x)
         return x
 
@@ -314,8 +358,6 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
     hd = out_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     down = in_dim != out_dim
-    in_group = "proj" if (in_dim % 64 == 0 and out_dim % 64 == 0) else "dense"
-    out_group = "proj" if (out_dim % 64 == 0) else "dense"
     w = plan.window
     if plan.pool and (plan.side % 2 != 0 or w % 2 != 0 or not down):
         fail("a pooling Hiera block halves an even side and window, and widens: side {}, window {}, {} -> {}".format(plan.side, w, in_dim, out_dim))
@@ -323,12 +365,12 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
     pooled = window_share(plan.side // 2, w // 2) if plan.pool else share
     s = struct(
         ln1 = layernorm(in_dim, eps = eps),
-        proj = linear(in_dim, out_dim, bias = True, group = in_group) if down else None,
-        qkv = linear(in_dim, 3 * out_dim, bias = True, group = in_group),
-        attn_proj = linear(out_dim, out_dim, bias = True, group = out_group),
+        proj = linear(in_dim, out_dim, bias = True) if down else None,
+        qkv = linear(in_dim, 3 * out_dim, bias = True),
+        attn_proj = linear(out_dim, out_dim, bias = True),
         ln2 = layernorm(out_dim, eps = eps),
-        fc1 = linear(out_dim, 4 * out_dim, bias = True, group = out_group),
-        fc2 = linear(4 * out_dim, out_dim, bias = True, group = out_group),
+        fc1 = linear(out_dim, 4 * out_dim, bias = True),
+        fc2 = linear(4 * out_dim, out_dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -344,7 +386,7 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
             o = ops.conv.unwindows(o, out_grid, [w // 2, w // 2], pooled)
             grid = out_grid
         else:
-            o = ops.conv.unwindows(ops.attn.dense(q, k, v, kv_ptr, hd, sm_scale), grid, [w, w], share)
+            o = ops.conv.unwindows(ops.attn.dense(q, k, v, hd, sm_scale, segments = kv_ptr), grid, [w, w], share)
         y = residual_add(s.attn_proj(o), shortcut)
         y = residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
         return (y, grid)
@@ -353,9 +395,9 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
 
 def vision_backbone(c):
     shape_patch = conv([7, 7], [4, 4], [3, 3])
-    stem = [1, 4, 4]
     shape1 = conv([1, 1], [1, 1], [0, 0])
     side = c.image_size // 4
+    blocks_a_side = side // 4
     plan = hiera_plan(c)
     blocks, prev = [], c.dims[0]
     for p in plan:
@@ -364,33 +406,34 @@ def vision_backbone(c):
     stages = [[blk for blk, p in zip(blocks, plan) if p.stage == si] for si in range(4)]
 
     s = struct(
-        patch_embed = conv3d(3, c.dims[0], 49, dtype.bf16, bias = dtype.f32),
+        patch_embed = conv3d(3, c.dims[0], 49, bias = dtype.f32),
         # the background resized to the stage-0 grid plus the window's
-        # embedding tiled over it, a row a cell (the importer)
-        pos_embed = weight([side * side, c.dims[0]]),
+        # embedding tiled over it, a row a 4 x 4 block of its cells, each
+        # channel's together (the importer)
+        pos_embed = weight([blocks_a_side * blocks_a_side, 16 * c.dims[0]]),
         stages = stages,
-        neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
-        conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
-        conv_s1 = conv3d(c.fpn_dim, c.dec_dim // 4, 1, dtype.bf16, bias = dtype.f32),
+        neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, bias = dtype.f32) for i in range(4)],
+        conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, bias = dtype.f32),
+        conv_s1 = conv3d(c.fpn_dim, c.dec_dim // 4, 1, bias = dtype.f32),
         # what a frame decoded with no memory adds to its features
         no_memory = weight([c.fpn_dim], dtype.f32),
     )
 
     def forward(s, arm):
-        # The position embedding: the stage-0 grid's cells as tokens (a 4 x
-        # 4 patch of pixels each), each its row of the table (read before
-        # the voxels, as a tower is stated before what reads it), laid on
-        # the grid after the stem.
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, side * side)
-        tgrid = arm.token_grid(stem)
+        # The position embedding: the 4 x 4 blocks of the stage-0 grid's
+        # cells as tokens (16 x 16 pixels each), each its row of the table
+        # (read before the voxels, as a tower is stated before what reads
+        # it), laid on the grid after the stem.
+        pos = ops.gather.embed(arm.positions(), s.pos_embed, blocks_a_side * blocks_a_side)
+        tgrid = arm.token_grid([1, 16, 16])
         grid = arm.grid()
         # A lane reads one picture of its position table's grid, the
         # release's side square: the release's code resizes every picture
         # to it (`SAM2Transforms`, its `image_size`). The grid states its
         # voxels, the most a lane reads.
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side * stem[1], side * stem[2]])
+        x = arm.input("pixels", "voxel", 3, grid = [4 * side, 4 * side])
         x, grid = s.patch_embed(x, grid, shape_patch)
-        x = residual_add(ops.conv.unpatchify(pos, tgrid, [1, 1, 1], grid), x)
+        x = residual_add(ops.conv.unpatchify(pos, tgrid, [1, 4, 4], grid), x)
 
         feats, grids = [], []
         for stage in s.stages:
@@ -434,9 +477,8 @@ def mask_upscaler(c):
     def forward(s, arm):
         grid = arm.grid()
         # A lane reads one frame's embedding cells, 16 pixels each way.
-        side = c.image_size // 16
-        packed = arm.input("features", dtype.bf16, "voxel", 4 * d, rows = most(side * side))
-        src_f, s1_u, s0_u = ops.gather.split_cols(packed, [d, d, 2 * d])
+        src_f = arm.input("image_tokens", "voxel", d)
+        s1_u, s0_u = ops.gather.split_cols(arm.input("high_res", "voxel", 3 * d), d)
         h, g1 = s.up1(src_f, grid)
         s1_full, _ = ops.conv.pixel_shuffle(s1_u, grid, [1, 2, 2])
         h = ops.elemwise.gelu(s.up_ln(ops.elemwise.add(h, s1_full)), False)
@@ -451,10 +493,10 @@ def mask_upscaler(c):
 def fuser_block(dim, inter, eps):
     shape_dw = conv([7, 7], [1, 1], [3, 3], depthwise = True)
     s = struct(
-        dw = conv3d(1, dim, 49, dtype.bf16, bias = dtype.f32),
+        dw = conv3d(1, dim, 49, bias = dtype.f32),
         ln = layernorm(dim, eps = eps),
-        pw1 = linear(dim, inter, bias = True, group = "dense"),
-        pw2 = linear(inter, dim, bias = True, group = "dense"),
+        pw1 = linear(dim, inter, bias = True),
+        pw2 = linear(inter, dim, bias = True),
         scale = weight([dim], dtype.f32),
     )
 
@@ -466,29 +508,29 @@ def fuser_block(dim, inter, eps):
     return module(s, forward)
 
 def memory_encoder(c):
+    """A frame's memory of an object: of the frame's cells, the 16 x 16
+    pixels of the object's mask each covers, row-major, beside its
+    `features` (`vision` gives them)."""
     d = c.mem_enc_dim
     shape_down = conv([3, 3], [2, 2], [1, 1])
     shape1 = conv([1, 1], [1, 1], [0, 0])
     down_chs = [1, 4, 16, 64, d]
     s = struct(
-        down_convs = [conv3d(down_chs[i], down_chs[i + 1], 9, dtype.bf16, bias = dtype.f32) for i in range(4)],
+        down_convs = [conv3d(down_chs[i], down_chs[i + 1], 9, bias = dtype.f32) for i in range(4)],
         down_lns = [layernorm(down_chs[i + 1], eps = c.eps) for i in range(4)],
-        down_final = conv3d(d, d, 1, dtype.bf16, bias = dtype.f32),
-        feat_proj = conv3d(d, d, 1, dtype.bf16, bias = dtype.f32),
+        down_final = conv3d(d, d, 1, bias = dtype.f32),
+        feat_proj = conv3d(d, d, 1, bias = dtype.f32),
         fuser = [fuser_block(d, c.fuser_inter, c.eps) for _ in range(c.fuser_layers)],
-        out_proj = conv3d(d, c.mem_out_ch, 1, dtype.bf16, bias = dtype.f32),
+        out_proj = conv3d(d, c.mem_out_ch, 1, bias = dtype.f32),
     )
 
     def forward(s, arm):
-        grid = arm.grid()
-        # A lane reads one frame's mask and features at its pixels.
-        packed = arm.input("mask_and_feat", dtype.bf16, "voxel", 1 + d, rows = most(c.image_size * c.image_size))
-        m, f = ops.gather.split_cols(packed, 1)
-        mg, fg = grid, grid
+        fg = arm.grid()
+        m, f = arm.input("mask", "voxel", 256), arm.input("features", "voxel", d)
+        m, mg = ops.conv.pixel_shuffle(m, fg, [1, 16, 16])
         for dc, ln in zip(s.down_convs, s.down_lns):
             m, mg = dc(m, mg, shape_down)
             m = ops.elemwise.gelu(ln(m), False)
-            f, fg = ops.conv.avg_down(f, fg, [1, 2, 2], 4)
         m = s.down_final(m, mg, shape1)[0]
         f = s.feat_proj(f, fg, shape1)[0]
         h = ops.elemwise.add(m, f)
@@ -520,13 +562,9 @@ def sam2(c):
         s.mask_up(reading("mask.upscale"))
         s.mem_enc(reading("memory.encode"))
 
-    def precisions(target):
-        return {"dense": compute(target)}
-
     return program(
         s,
         forward,
-        precisions = precisions,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -549,6 +587,9 @@ SIZES = {
         dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
+        mem_frames = 7,
+        mem_pointers = 16,
+        mem_eps = 1e-5,
         mem_heads = 1,
         mem_layers = 4,
         mem_ffn = 2048,
@@ -576,6 +617,9 @@ SIZES = {
         dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
+        mem_frames = 7,
+        mem_pointers = 16,
+        mem_eps = 1e-5,
         mem_heads = 1,
         mem_layers = 4,
         mem_ffn = 2048,
@@ -603,6 +647,9 @@ SIZES = {
         dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
+        mem_frames = 7,
+        mem_pointers = 16,
+        mem_eps = 1e-5,
         mem_heads = 1,
         mem_layers = 4,
         mem_ffn = 2048,
@@ -630,6 +677,9 @@ SIZES = {
         dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
+        mem_frames = 7,
+        mem_pointers = 16,
+        mem_eps = 1e-5,
         mem_heads = 1,
         mem_layers = 4,
         mem_ffn = 2048,
@@ -643,7 +693,7 @@ SIZES = {
 
 def config(size = "tiny", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("sam2", SIZES, size, overrides = overrides)
 

@@ -1,5 +1,6 @@
 #![cfg(feature = "device")]
 
+use poem_compiler::testing;
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
@@ -306,6 +307,8 @@ impl Pool {
             .map(|beam| Seated {
                 pages: &self.pages,
                 held: Some(PROMPT + beam as u32),
+                set: 1,
+                readable: PROMPT,
                 positions: &self.depth,
                 mask: host_masks.then(|| &self.masks[beam]),
                 ..Seated::of(Lane {
@@ -336,10 +339,7 @@ fn prefill(shell: &mut Shell, trace: &poem::Trace, pages: &[u32]) {
 
 fn worst(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
-        .fold(0f32, f32::max)
+    (a.iter().zip(b)).fold(0f32, |worst, (a, b)| worst.max(testing::worst(a, b)))
 }
 
 /// Beams sharing a pool carry their ancestry masks on the device, in a

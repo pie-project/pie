@@ -204,12 +204,12 @@ pub struct YarnSpec {
     pub beta_fast: f32,
     pub beta_slow: f32,
     pub original: u32,
+    pub truncate: bool,
 }
 
 impl RopeSpec {
     /// Pair `i`'s inverse frequency as `theta`, `span` and YaRN state it (the trace's own
-    /// frequencies aside). YaRN's ramp runs between its correction dims unrounded (HF's
-    /// `truncate: false`, what gpt-oss's checkpoint states).
+    /// frequencies aside).
     pub fn inv_freq(&self, head_dim: u32) -> Vec<f64> {
         let theta = f64::from(self.theta);
         let pairs = (self.rotary_dims / 2) as usize;
@@ -222,13 +222,12 @@ impl RopeSpec {
                 let d = f64::from(head_dim);
                 let factor = f64::from(y.factor);
                 let pos: Vec<f64> = (0..pairs).map(|i| theta.powf((2 * i) as f64 / d)).collect();
-                let corr = |rot: f64| {
-                    (d * (f64::from(y.original) / (rot * 2.0 * std::f64::consts::PI)).ln())
-                        / (2.0 * theta.ln())
-                };
-                let (lo, mut hi) = (
-                    corr(f64::from(y.beta_fast)).max(0.0),
-                    corr(f64::from(y.beta_slow)).min(d - 1.0),
+                let (lo, mut hi) = poem_ir::yarn_ramp(
+                    [f64::from(y.beta_fast), f64::from(y.beta_slow)],
+                    f64::from(y.original),
+                    d,
+                    theta,
+                    y.truncate,
                 );
                 if lo == hi {
                     hi += 0.001;

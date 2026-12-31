@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, Gather, Operation, RuntimeInput};
+use poem_ir::{Def, Elemwise, Gather, Operands, Operation, RuntimeInput, ValueId};
 use serde_json::Value as Json;
 
 fn models() -> PathBuf {
@@ -46,15 +46,58 @@ fn sized(entry: &str) -> Vec<(String, Program, Json)> {
         .collect()
 }
 
-/// The rows of each table the trace reads at the lanes' positions.
-fn position_tables(program: &Program) -> Vec<u32> {
+/// Whether `value` is computed from the lanes' `input` (a decoder's own count,
+/// its position less the memory's rows, from their positions).
+fn from(trace: &poem_ir::Trace, value: ValueId, input: &RuntimeInput) -> bool {
+    match &trace.values[value.0 as usize].def {
+        Def::Input(read) => read == input,
+        Def::Op(node) => read_by(trace, *node as usize)
+            .iter()
+            .any(|&v| from(trace, v, input)),
+        _ => false,
+    }
+}
+
+fn read_by(trace: &poem_ir::Trace, node: usize) -> Vec<ValueId> {
+    let mut read = Vec::new();
+    trace.nodes[node].op.inputs(&mut read);
+    read
+}
+
+/// Whether `value` is what node `at` makes, through its casts.
+fn made_by(trace: &poem_ir::Trace, value: ValueId, at: usize) -> bool {
+    match trace.values[value.0 as usize].def {
+        Def::Op(node) if node as usize == at => true,
+        Def::Op(node) => match &trace.nodes[node as usize].op {
+            Operation::Elemwise(Elemwise::Cast { x, .. }) => made_by(trace, *x, at),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the rows node `table` gathers are added to rows of tokens: a
+/// decoder's are, an encoder's to those of a clip's frames.
+fn beside_tokens(trace: &poem_ir::Trace, table: usize) -> bool {
+    (0..trace.nodes.len()).any(|node| {
+        let read = read_by(trace, node);
+        let (rows, others): (Vec<ValueId>, Vec<ValueId>) =
+            (read.into_iter()).partition(|&v| made_by(trace, v, table));
+        !rows.is_empty() && (others.into_iter()).any(|v| from(trace, v, &RuntimeInput::Tokens))
+    })
+}
+
+/// The rows of each table the trace reads at the lanes' positions, or of
+/// those a decoder's tokens are placed by alone.
+fn position_tables(program: &Program, decoder: bool) -> Vec<u32> {
     let trace = program
         .trace("m", Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{e:#}"));
-    let mut tables: Vec<u32> = (trace.nodes.iter())
-        .filter_map(|node| match &node.op {
+    let mut tables: Vec<u32> = (trace.nodes.iter().enumerate())
+        .filter_map(|(at, node)| match &node.op {
             Operation::Gather(Gather::Embed { ids, vocab, .. })
-                if trace.values[ids.0 as usize].def == Def::Input(RuntimeInput::Positions) =>
+                if from(&trace, *ids, &RuntimeInput::Positions)
+                    && (!decoder || beside_tokens(&trace, at)) =>
             {
                 Some(*vocab)
             }
@@ -66,10 +109,9 @@ fn position_tables(program: &Program) -> Vec<u32> {
     tables
 }
 
-/// A transcribing decoder with a learned position table states its rows,
-/// the smallest such table of its program (the encoder's, where it has one,
-/// holds a window's frames): whisper's 448, cohere_transcribe's 1024. One
-/// without (rotary) states none.
+/// A transcribing decoder that places its tokens by a learned table states
+/// its rows: whisper's 448, cohere_transcribe's 1024. One without (rotary)
+/// states none, whatever table its encoder places a clip's frames by.
 #[test]
 fn a_transcribing_decoder_states_its_position_table() {
     let entries = entries_holding("\"transcribe\"");
@@ -80,7 +122,7 @@ fn a_transcribing_decoder_states_its_position_table() {
                 continue;
             };
             let stated = transcribe.get("positions").and_then(Json::as_u64);
-            let table = position_tables(&program)
+            let table = position_tables(&program, true)
                 .first()
                 .map(|&rows| u64::from(rows));
             assert_eq!(
@@ -103,7 +145,7 @@ fn an_encoder_s_context_is_its_position_table() {
     for entry in &entries {
         for (size, program, meta) in sized(entry) {
             let stated = poem::meta::context(&meta.to_string());
-            let table = position_tables(&program)
+            let table = position_tables(&program, false)
                 .first()
                 .map(|&rows| i64::from(rows));
             if table.is_none() {

@@ -279,6 +279,7 @@ pub(crate) fn validate_manifest(
     let mut refs_by_shard: std::collections::BTreeMap<Option<&str>, Vec<(u64, u64)>> =
         std::collections::BTreeMap::new();
     refs_by_shard.insert(None, vec![manifest_blob]);
+    let mut occupied = vec![manifest_blob];
 
     for (name, obj) in &manifest.objects {
         check_name(name)?;
@@ -321,6 +322,24 @@ pub(crate) fn validate_manifest(
                 .entry(shard)
                 .or_default()
                 .push((b.offset, b.length));
+            if shard.is_none() {
+                occupied.push((b.offset, b.length));
+            }
+        }
+        if let Some(blocks) = &b.blocks {
+            let digests = blocks.digests(b.decoded_size());
+            if digests.start < MAGIC.len() as u64 || digests.end > region_end {
+                return Err(Error::reject(
+                    Rule::BlobBounds,
+                    format!("{name:?}: block digests outside data region"),
+                ));
+            }
+            if !digests.is_empty() {
+                refs_by_shard
+                    .entry(shard)
+                    .or_default()
+                    .push((digests.start, digests.end - digests.start));
+            }
         }
 
         match &obj.layout {
@@ -374,5 +393,5 @@ pub(crate) fn validate_manifest(
             }
         }
     }
-    Ok(refs_by_shard.remove(&None).unwrap_or_default())
+    Ok(occupied)
 }

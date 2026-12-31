@@ -4,11 +4,7 @@
 use super::*;
 
 impl BatchScheduler {
-    pub(super) fn rotate_launch_for_wave_work(
-        pending: &mut PendingQueue,
-        allow_slot: bool,
-        allow_lifecycle: bool,
-    ) -> bool {
+    pub(super) fn rotate_launch_for_wave_work(pending: &mut PendingQueue) -> bool {
         if !matches!(pending.front(), Some(QueuedItem::Launch(_))) {
             return false;
         }
@@ -16,10 +12,7 @@ impl BatchScheduler {
             return false;
         };
         let work = &pending[run_len];
-        if !(Self::standalone_copy(work)
-            || (allow_lifecycle && Self::lifecycle_control(work))
-            || (allow_slot && matches!(work, QueuedItem::PreLaunchCopy { .. })))
-        {
+        if !(Self::standalone_copy(work) || Self::lifecycle_control(work)) {
             return false;
         }
         pending.bring_to_front(run_len);
@@ -51,7 +44,6 @@ impl BatchScheduler {
             instances,
             pending,
             in_flight_launches,
-            in_flight_control,
             page_size,
             limits,
             stats,
@@ -60,24 +52,16 @@ impl BatchScheduler {
         let mut close_rotations = 0usize;
         let mut rotated = false;
         let hold_closes = !stopping && frame_policy.has_pending_binds();
-        let slot_blocks_lifecycle = in_flight_control.holds_launches();
         while let Some(item) = pending.front() {
             match item {
                 QueuedItem::Launch(_) => {
-                    if Self::rotate_launch_for_wave_work(
-                        pending,
-                        in_flight_control.copies_only(),
-                        !slot_blocks_lifecycle,
-                    ) {
+                    if Self::rotate_launch_for_wave_work(pending) {
                         rotated = true;
                         continue;
                     }
                     break;
                 }
                 QueuedItem::CloseInstance { id, .. } => {
-                    if slot_blocks_lifecycle {
-                        break;
-                    }
                     let id = *id;
                     if hold_closes {
                         let rot_stop = close_rotations >= pending.len()
@@ -133,7 +117,6 @@ impl BatchScheduler {
                     let item = pending.pop_front().expect("close front");
                     pending.push_back(item);
                 }
-                _ if !in_flight_control.admits(item) => break,
                 _ if !in_flight_launches.is_empty() && !Self::pipe_concurrent_control(item) => {
                     break;
                 }
@@ -144,10 +127,7 @@ impl BatchScheduler {
                 }
             }
         }
-        while in_flight_control.admits_copy() {
-            let Some(index) = pending.iter().position(Self::standalone_copy) else {
-                break;
-            };
+        while let Some(index) = pending.iter().position(Self::standalone_copy) {
             let Some(item) = pending.remove(index) else {
                 break;
             };
@@ -166,16 +146,6 @@ impl BatchScheduler {
     ) {
         match &item {
             QueuedItem::Launch(_) => unreachable!(),
-            QueuedItem::PreLaunchCopy {
-                logical_completion, ..
-            } if logical_completion.is_settled() => return,
-            QueuedItem::PreLaunchCopy {
-                logical_completion, ..
-            } if logical_completion.cancel_requested() => {
-                logical_completion
-                    .reject_unsubmitted("logical fire cancelled before pre-launch copy");
-                return;
-            }
             QueuedItem::CloseInstance {
                 id, pacing_wait_id, ..
             } => {
@@ -197,42 +167,13 @@ impl BatchScheduler {
             _ => {}
         }
         let id = replies.next_control_id();
-        let holds_launches = !Self::standalone_copy(&item);
-        match &item {
-            QueuedItem::PreLaunchCopy {
-                plan,
-                logical_completion,
-                process_id,
-                pipeline_id,
-            } => {
-                in_flight_control.push(PendingControl {
-                    state: ControlSlotState::Posted { id },
-                    logical_completion: Some(logical_completion.clone()),
-                    process_id: *process_id,
-                    pipeline_id: *pipeline_id,
-                    tracked_completion: None,
-                    operation: plan.label(),
-                    holds_launches,
-                    prelaunch: true,
-                    what: plan.describe(),
-                    since: crate::rt::Instant::now(),
-                });
-            }
-            QueuedItem::CopyTracked { completion, plan } => {
-                in_flight_control.push(PendingControl {
-                    state: ControlSlotState::Posted { id },
-                    logical_completion: None,
-                    process_id: None,
-                    pipeline_id: None,
-                    tracked_completion: Some(completion.clone()),
-                    operation: "tracked KV copy",
-                    holds_launches,
-                    prelaunch: false,
-                    what: plan.describe(),
-                    since: crate::rt::Instant::now(),
-                });
-            }
-            _ => {}
+        if let QueuedItem::CopyTracked { completion, plan } = &item {
+            in_flight_control.push(PendingControl {
+                state: ControlSlotState::Posted { id },
+                completion: completion.clone(),
+                what: plan.describe(),
+                since: crate::rt::Instant::now(),
+            });
         }
         replies.post_control(id, engine_loop.control(item));
     }
@@ -253,55 +194,45 @@ impl BatchScheduler {
         let scan = &mut cache.scan;
         scan.clear();
         for item in pending.iter() {
-            match item {
-                QueuedItem::Launch(launch) => {
-                    if stopping {
-                        scan.drain_eligible.push(launch.fire_id);
-                    }
-                    // A launch never overtakes a copy its pipeline queued
-                    // ahead of it: the copy fills what the launch reads.
-                    // Nor a framed launch its pipeline queued ahead of it:
-                    // what that fire writes (its kv, its rings), this one
-                    // reads. It rides once that one's frame has gone.
-                    // Nor one passed over of another pipeline on a kv set
-                    // it names, with a lower id.
-                    let behind_copy = launch.pipeline_id.is_some_and(|pipeline| {
-                        scan.blocked_lanes.contains(&pipeline)
-                            || scan.framed_ahead.contains(&pipeline)
-                    }) || scan.behind_passed(&launch.request);
-                    if launch.framed {
-                        scan.queued_ids.push(launch.fire_id);
-                        if let Some(pipeline) = launch.pipeline_id {
-                            scan.framed_ahead.insert(pipeline);
-                        }
-                    } else if launch.solo {
-                        // Fired alone: the first such, and with no rider.
-                        // One passed over holds its pipeline's later
-                        // launches behind it, as a framed one does.
-                        if !behind_copy && scan.untracked.is_empty() {
-                            scan.untracked.push(launch.fire_id);
-                            scan.riding.insert(None);
-                            scan.solo = true;
-                        } else {
-                            scan.pass(&launch.request);
-                        }
-                    } else if scan.solo {
-                        // Behind a solo fire: the next batch.
-                    } else if !behind_copy && scan.riding.insert(launch.pipeline_id) {
-                        // Pieces of different prompts' passes (cut at their
-                        // checkpoints) share a fire rather than taking one each.
-                        scan.untracked.push(launch.fire_id);
-                    } else {
-                        scan.pass(&launch.request);
-                    }
+            let QueuedItem::Launch(launch) = item else {
+                continue;
+            };
+            if stopping {
+                scan.drain_eligible.push(launch.fire_id);
+            }
+            // A launch never overtakes a framed one its pipeline queued
+            // ahead of it: what that fire writes (its kv, its rings), this
+            // one reads. It rides once that one's frame has gone. Nor one
+            // passed over of another pipeline on a kv set it names, with a
+            // lower id.
+            let behind = launch
+                .pipeline_id
+                .is_some_and(|pipeline| scan.framed_ahead.contains(&pipeline))
+                || scan.behind_passed(&launch.request);
+            if launch.framed {
+                scan.queued_ids.push(launch.fire_id);
+                if let Some(pipeline) = launch.pipeline_id {
+                    scan.framed_ahead.insert(pipeline);
                 }
-                QueuedItem::PreLaunchCopy {
-                    pipeline_id: Some(pipeline_id),
-                    ..
-                } => {
-                    scan.blocked_lanes.insert(*pipeline_id);
+            } else if launch.solo {
+                // Fired alone: the first such, and with no rider.
+                // One passed over holds its pipeline's later
+                // launches behind it, as a framed one does.
+                if !behind && scan.untracked.is_empty() {
+                    scan.untracked.push(launch.fire_id);
+                    scan.riding.insert(None);
+                    scan.solo = true;
+                } else {
+                    scan.pass(&launch.request);
                 }
-                _ => {}
+            } else if scan.solo {
+                // Behind a solo fire: the next batch.
+            } else if !behind && scan.riding.insert(launch.pipeline_id) {
+                // Pieces of different prompts' passes (cut at their
+                // checkpoints) share a fire rather than taking one each.
+                scan.untracked.push(launch.fire_id);
+            } else {
+                scan.pass(&launch.request);
             }
         }
         scan.queued_ids.seal();
@@ -327,7 +258,6 @@ impl BatchScheduler {
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
         pending: &mut PendingQueue,
         in_flight_launches: &mut VecDeque<PendingLaunchBatch>,
-        in_flight_control: &InFlightControls,
         page_size: u32,
         limits: SchedulerLimits,
         stats: &Arc<SchedulerStats>,
@@ -339,17 +269,6 @@ impl BatchScheduler {
             *hint = Some(hint.map_or(hold, |old| old.min(hold)));
         };
         loop {
-            if in_flight_control.holds_launches() {
-                tracing::debug!("hold control in_flight={}", in_flight_launches.len(),);
-                if in_flight_launches.is_empty() {
-                    stats
-                        .fire
-                        .quorum
-                        .idle_break_control
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                break;
-            }
             // While a prompt is taken in beside decoding lanes, one frame
             // ahead: its next piece rides the frame after the one in flight,
             // not behind a second frame formed before that piece was
@@ -399,7 +318,6 @@ impl BatchScheduler {
             } else {
                 let (slot, plan) = frame_policy.plan_dispatch_wave(
                     &scan.queued_ids,
-                    &scan.blocked_lanes,
                     !in_flight_launches.is_empty(),
                     now,
                 );
@@ -464,12 +382,7 @@ impl BatchScheduler {
         request: &PendingRequest,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
     ) -> bool {
-        if request.completion.is_settled() || request.completion.cancel_requested() {
-            if !request.completion.is_settled() {
-                request
-                    .completion
-                    .reject_unsubmitted("logical fire cancelled before native launch");
-            }
+        if request.completion.is_settled() {
             return false;
         }
         if !instances.contains_key(&request.instance_id) {

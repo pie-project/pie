@@ -1,12 +1,12 @@
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::device::Context;
 use crate::device::alloc::Buffer;
 use crate::device::ctx::Frame;
-use backend_gpu::guest::widen::{Cfg, TABLE_SOURCE, WG, config_bytes, half, word};
+use backend_gpu::guest::widen::{Cfg, TABLE_SOURCE, config_bytes, groups, half, word};
 
 use backend_gpu::error::{Fault, Result};
 
@@ -20,11 +20,18 @@ pub struct Row<'b> {
     pub lanes: u32,
 }
 
-/// The readout widen, all of it made at load: its pipeline, a table of
-/// row configs split into one region per thread that runs guest passes,
-/// and a bind group for every pair of a fire's output seat and a pool
-/// segment a stage's heap lies in.
+/// A bind group, beside the buffers it binds (held, so no other slab takes
+/// the place its key names).
+type Group = (wgpu::BindGroup, Buffer, Buffer);
+
+/// The readout widen, made at load: its pipeline, a table of row configs
+/// split into one region per thread that runs guest passes, and a bind group
+/// for every pair of a fire's output seat and a pool segment a stage's heap
+/// lies in. A seat a fire has grown since has its groups made at its first
+/// widen.
 pub struct Widen {
+    device: Context,
+    binds: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     table: Buffer,
     /// Bytes of one region, and the rows it holds.
@@ -34,7 +41,7 @@ pub struct Widen {
     /// The regions handed to threads so far.
     taken: AtomicU32,
     align: u64,
-    groups: HashMap<(usize, usize), wgpu::BindGroup>,
+    groups: Mutex<HashMap<(usize, usize), Group>>,
 }
 
 impl std::fmt::Debug for Widen {
@@ -145,37 +152,9 @@ impl Widen {
             why: format!("the readout widen was refused: {error}"),
         })?;
 
-        let mut groups = HashMap::with_capacity(seats.len() * segments.len());
-        for src in seats {
-            for dst in segments {
-                let group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("pie widen"),
-                    layout: &binds,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: whole(src),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: whole(dst),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &table.slab().buffer,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(region),
-                            }),
-                        },
-                    ],
-                });
-                core.take_error("create_bind_group")?;
-                groups.insert((key(src), key(dst)), group);
-            }
-        }
-
-        Ok(Widen {
+        let widen = Widen {
+            device: device.clone(),
+            binds,
             pipeline,
             table,
             region,
@@ -183,8 +162,44 @@ impl Widen {
             regions,
             taken: AtomicU32::new(0),
             align,
-            groups,
-        })
+            groups: Mutex::new(HashMap::with_capacity(seats.len() * segments.len())),
+        };
+        for src in seats {
+            for dst in segments {
+                widen.group(src, dst)?;
+            }
+        }
+        Ok(widen)
+    }
+
+    /// The bind group of `src` widened into `dst`, made where none is.
+    fn group(&self, src: &Buffer, dst: &Buffer) -> Result<wgpu::BindGroup> {
+        let mut groups = self.groups.lock().expect("the widen's groups poisoned");
+        let pair = (key(src), key(dst));
+        if let Some((group, ..)) = groups.get(&pair) {
+            return Ok(group.clone());
+        }
+        let core = self.device.core();
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pie widen"),
+            layout: &self.binds,
+            entries: &[
+                entry(0, whole(src)),
+                entry(1, whole(dst)),
+                entry(
+                    2,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.table.slab().buffer,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(self.region),
+                    }),
+                ),
+            ],
+        });
+        core.take_error("create_bind_group")?;
+        groups.insert(pair, (group.clone(), src.clone(), dst.clone()));
+        Ok(group)
     }
 
     /// This thread's table region, taken on its first widen.
@@ -268,12 +283,8 @@ impl Widen {
         }
         let mut cursor = from;
         for pair in order {
-            let group = self.groups.get(&pair).ok_or_else(|| Fault::Program {
-                at: "guest::widen",
-                why: "a widen reads a seat or writes a segment the load made it no bind group for"
-                    .to_owned(),
-            })?;
             let members = &grouped[&pair];
+            let group = self.group(members[0].src, members[0].dst)?;
             let mut bytes = Vec::with_capacity(members.len() * size_of::<Cfg>());
             let mut widest = 0u32;
             for row in members {
@@ -296,10 +307,10 @@ impl Widen {
             frame.dispatch_at(
                 "widen",
                 &self.pipeline,
-                group,
+                &group,
                 &[offset],
                 [
-                    widest.div_ceil(WG).max(1),
+                    groups(widest),
                     u32::try_from(members.len()).unwrap_or(u32::MAX),
                     1,
                 ],
@@ -322,6 +333,27 @@ mod tests {
     use super::{Row, Widen};
     use crate::device::alloc::Memory;
     use crate::device::{Buffer, Context, present};
+
+    /// More values than an axis' workgroups hold, and not a whole workgroup.
+    const PAST_AN_AXIS: u32 = 65_535 * 256 + 301;
+
+    /// The value a row holds at `i`: no step of the launch repeats it.
+    fn half(i: u32) -> u16 {
+        (i % 65_521) as u16
+    }
+
+    fn halves(lanes: u32) -> Vec<u8> {
+        (0..lanes).flat_map(|i| half(i).to_le_bytes()).collect()
+    }
+
+    /// The first value of `widened` that is not its row's, and what it reads.
+    fn first_unlike(widened: &[u8]) -> Option<(usize, u32)> {
+        let words = widened.as_chunks::<4>().0.iter();
+        words
+            .map(|word| u32::from_le_bytes(*word))
+            .enumerate()
+            .find(|&(i, word)| word != u32::from(half(i as u32)) << 16)
+    }
 
     fn device() -> Option<Context> {
         if !present() {
@@ -360,7 +392,8 @@ mod tests {
             owner,
         )
         .unwrap();
-        let widen = Widen::new(&device, table, &[&a, &b], &[&dst], 1, 3).unwrap();
+        // (`b`, a seat grown past the one the load named)
+        let widen = Widen::new(&device, table, &[&a], &[&dst], 1, 3).unwrap();
         let frame = device.frame().unwrap();
         let rows = [
             Row {
@@ -426,5 +459,34 @@ mod tests {
             lanes: 1,
         };
         assert!(widen.encode(&frame, &[row(0), row(4)]).is_err());
+    }
+
+    /// A row of more bf16 values than an axis' workgroups hold, of
+    /// a pattern no step of theirs repeats: the row widens whole, value by
+    /// value, the seam and the last among them.
+    #[test]
+    fn a_row_past_an_axis_workgroups_widens_whole() {
+        let Some(device) = device() else { return };
+        let owner = backend_gpu::books::owners::TEST;
+        let lanes = PAST_AN_AXIS;
+        let mut src = Buffer::zeroed(&device, u64::from(lanes + 3) * 2, owner).unwrap();
+        src.write(4, &halves(lanes)).unwrap();
+        let dst = Buffer::zeroed(&device, u64::from(lanes) * 4, owner).unwrap();
+        let bytes = Widen::table_bytes(&device, 1, 1);
+        let table = Buffer::with(&device, bytes, Memory::Device, owner).unwrap();
+        let widen = Widen::new(&device, table, &[&src], &[&dst], 1, 1).unwrap();
+        let frame = device.frame().unwrap();
+        let row = Row {
+            src: &src,
+            src_at: 4,
+            dst: &dst,
+            dst_at: 0,
+            lanes,
+        };
+        widen.encode(&frame, &[row]).unwrap();
+        frame.commit().unwrap();
+        let mut out = vec![0u8; lanes as usize * 4];
+        dst.read(0, &mut out).unwrap();
+        assert_eq!(first_unlike(&out), None);
     }
 }

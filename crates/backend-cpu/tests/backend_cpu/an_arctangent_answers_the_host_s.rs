@@ -11,7 +11,7 @@ const WIDTH: usize = 8;
 
 const PROGRAM: &str = r#"
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 8)
+    x = inputs.input("x", "row", 8, dtype.f32)
     output("y", x.atan())
 
 def model():

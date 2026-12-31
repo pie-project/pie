@@ -290,7 +290,6 @@ impl Run<'_> {
                 w,
                 y,
                 quant: None,
-                logits: false,
                 ..
             } if self.tensor(*act).dtype == Dtype::F32 => {
                 let act_t = self.tensor(*act);
@@ -605,7 +604,6 @@ impl Run<'_> {
                 groups,
                 routes,
                 weights,
-                hint: _,
                 score:
                     poem_ir::RouteScore::Sigmoid {
                         renormalize,
@@ -760,41 +758,6 @@ impl Run<'_> {
                 bias: Some(bias),
                 experts,
                 top_k,
-                groups: None,
-                routes,
-                weights,
-                score: poem_ir::RouteScore::Predict,
-                ..
-            } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), Some(*bias), None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("sqrt_softplus".to_owned()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(false),
-                        poem_ir::BoundAttr::F32(1.0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                    crate::plugins::PrimitiveMeta::default(),
-                )? {
-                    return Ok(());
-                }
-                Err(crate::kernels_cuda::Error::Unsupported {
-                    op: "linear.moe_route",
-                })
-            }
-            Linear::MoeRoute {
-                logits,
-                bias: Some(bias),
-                experts,
-                top_k,
-                hint: _,
                 groups,
                 routes,
                 weights,
@@ -1713,6 +1676,10 @@ impl Run<'_> {
         let route_t = self.tensor(routes);
         let mut out = self.tensor(y);
         let (experts, n, k) = (codes.rows, out.width, x.width);
+        // The tcgen05 GEMMs take whole 128-square blocks alone.
+        if codes.dtype == Dtype::E4m3 && !(n.is_multiple_of(128) && k.is_multiple_of(128)) {
+            return self.select_w8a16(OP, x_id, bank, routes, y);
+        }
         let (fmt, elem, gran, alpha_e, alpha_from) = match (codes.dtype, quant) {
             (Dtype::Nvfp4, ActQuant::Nvfp4) => {
                 let globals = self.tensor(input_scales.ok_or_else(|| {
@@ -2238,11 +2205,7 @@ impl Run<'_> {
             return Ok(());
         }
         let k = act.width;
-        let block = if atoms.width == 0 {
-            0
-        } else {
-            k.div_ceil(atoms.width)
-        };
+        let block = fp8_bank_gran(atoms, k).unwrap_or(0);
         // A decode's few rows over 128- or 32-wide blocks as the GEMV over bf16
         // rows (`kernel.gemm.fp8_gemv_until`), as the tcgen05 path takes them.
         if matches!(block, 32 | 128)
@@ -2327,6 +2290,10 @@ impl Run<'_> {
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "linear.matmul";
+        // The tcgen05 GEMM steps K a whole 128 at a time.
+        if !self.tensor(act).width.is_multiple_of(128) {
+            return self.matmul_a16(OP, act, w, Some(block_scales), y);
+        }
         let codes = self.tensor(w);
         let atoms = self.tensor(block_scales);
         if atoms.dtype != Dtype::U8 {
@@ -2337,11 +2304,7 @@ impl Run<'_> {
         let mut out = self.tensor(y);
         let (n, k) = (out.width, act.width);
         // The atoms hold one exponent a block of K a row.
-        let block = if atoms.width == 0 {
-            0
-        } else {
-            k.div_ceil(atoms.width)
-        };
+        let block = fp8_bank_gran(atoms, k).unwrap_or(0);
         if !matches!(block, 32 | 128) || quant != (ActQuant::E4m3 { gran: block }) {
             return Err(crate::kernels_cuda::Error::Backend {
                 op: OP,
@@ -2474,9 +2437,14 @@ impl Run<'_> {
                     GroupSeat::RESIDENT,
                 )
             }
+            Some((codes, scales, None)) if codes.dtype == Dtype::U8 => {
+                self.matmul_mxfp4(*act, *w, *y, codes, scales, false)
+            }
             Some((codes, scales, biases)) => {
                 let act_t = self.tensor(*act);
                 let held = self.decoded_tile_holds(self.tensor(*y).width, act_t.width);
+                // (the product over a decoded tile is bf16 rows')
+                let held = held && act_t.dtype == Dtype::Bf16;
                 let use_dense = act_t.rows >= self.ctx().tuning().qmm_gemm_from() && held;
                 if self.try_row_major_affine_primitive(
                     *act, *w, *y, act_t, codes, scales, biases, use_dense, false,
@@ -2564,6 +2532,9 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
+            }
+            Some((codes, scales, None)) if codes.dtype == Dtype::U8 => {
+                self.matmul_mxfp4(*act, *w, *y, codes, scales, true)
             }
             Some((codes, scales, biases)) => {
                 let act_t = self.tensor(*act);
@@ -2806,6 +2777,37 @@ impl Run<'_> {
         )
     }
 
+    /// The dense product over a plane of MXFP4 codes under e8m0 exponents.
+    fn matmul_mxfp4(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        y: ValueId,
+        codes: Tensor,
+        scales: Tensor,
+        logits: bool,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        const OP: &str = "linear.matmul";
+        let act_t = self.tensor(act);
+        let mut y_t = self.tensor(y);
+        let count = u64::from(y_t.width) * u64::from(act_t.width);
+        let bytes = |plane: Tensor| u64::from(plane.rows) * u64::from(plane.width);
+        if y_t.rows > 0
+            && bytes(codes) == count / 2
+            && bytes(scales) == count / 32
+            && self.try_linear_primitive(
+                "linear.matmul_mxfp4",
+                vec![Some(act), Some(w)],
+                vec![Some(y)],
+                vec![poem_ir::BoundAttr::Bool(logits)],
+                crate::plugins::PrimitiveMeta::default(),
+            )?
+        {
+            return Ok(());
+        }
+        linear::dequant::mxfp4_matmul(self.ctx(), OP, act_t, codes, scales, &mut y_t)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_nvfp4_primitive(
         &mut self,
@@ -3032,8 +3034,11 @@ impl Run<'_> {
         {
             return Ok(false);
         }
+        let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
         let tuning = self.ctx().tuning();
-        if tuning.affine_grouped() && fan.route_count >= tuning.affine_grouped_from() {
+        if tuning.affine_grouped()
+            && fan.route_count > tuning.affine_grouped_reuse().saturating_mul(experts)
+        {
             return Ok(false);
         }
         let elems = u64::from(x_t.width) * u64::from(y_t.width);
@@ -3078,13 +3083,13 @@ impl Run<'_> {
     }
 }
 
-/// The K one scale of a block-FP8 bank covers, read off its laid atoms (one
-/// a block of K a row): 128 or 32.
+/// The K one scale of a block-FP8 plane covers, read off its laid atoms (one
+/// a block of K a row, the last what is left of it): 128 or 32.
 #[cfg(feature = "cuda")]
 fn fp8_bank_gran(atoms: Tensor, k: u32) -> Option<u32> {
-    (atoms.width > 0 && k.is_multiple_of(atoms.width))
-        .then(|| k / atoms.width)
-        .filter(|gran| matches!(gran, 32 | 128))
+    [128, 32]
+        .into_iter()
+        .find(|&gran| atoms.width > 0 && k.div_ceil(gran) == atoms.width)
 }
 
 /// A per-tensor e4m3 plane is a gathered table's, which no product reads.
