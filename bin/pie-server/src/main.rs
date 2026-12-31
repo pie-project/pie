@@ -23,7 +23,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-server",
     version,
-    about = "Single-machine all-in-one Pie server daemon (controller + gateway + worker in-process)"
+    about = "Serve models on one machine: controller, gateway and worker in one process"
 )]
 struct Cli {
     #[command(flatten)]

@@ -629,8 +629,48 @@ uint row_base(uint row, uint q_head) {
 #if defined(PIE_SUBGROUP) && PIE_TILE_LANES != 16
 #error "the subgroup tile folds 16 lanes a row"
 #endif
+// The keys a step of the tile's walk takes. Where a row's partials meet
+// through workgroup memory a step costs two barriers, whatever its keys: a
+// WGSL tile takes four. They join the softmax in their turn, so its sums are
+// those of a walk a key at a time. Four keys from a multiple of four on lie
+// in one page, found and read once for them; a page of another size is walked
+// a key a step, and a ring's keys, which lie anywhere, each find their own.
+#if defined(PIE_WGSL) && !defined(PIE_SUBGROUP) && PIE_TILE_LANES == 16
+#define TILE_KEYS 4
+#define TILE_SCORES float4
+#define TILE_WORDS uint4
+#define TILE_EACH_KEY [ForceUnroll] for (int b = 0; b < TILE_KEYS; b++)
+#define TILE_KEY(x_) x_[b]
+#define TILE_KP (kp + b)
+#else
+#define TILE_KEYS 1
+#define TILE_SCORES float
+#define TILE_WORDS uint
+#define TILE_EACH_KEY
+#define TILE_KEY(x_) x_
+#define TILE_KP kp
+#endif
+#if TILE_KEYS > 1 && !defined(PIE_RING)
+#define TILE_ONE_PAGE 1
+#define TILE_STEP step
+// One read serves the step's keys, `cell` words apart.
+#define TILE_EACH_READ if (any(take))
+#define TILE_READ(x_) x_
+#define TILE_READ_KP kp
+#define TILE_READ_WORDS uint4
+#define TILE_LOAD(buf_, at_) uint4(buf_[at_], buf_[(at_) + cell], buf_[(at_) + 2u * cell], buf_[(at_) + 3u * cell])
+#define TILE_DOT(q_, w_) (q_.x * asfloat(w_ << 16) + q_.y * asfloat(w_ & 0xffff0000u))
+#else
+#define TILE_STEP TILE_KEYS
+#define TILE_EACH_READ TILE_EACH_KEY if (TILE_KEY(take))
+#define TILE_READ(x_) TILE_KEY(x_)
+#define TILE_READ_KP TILE_KP
+#define TILE_READ_WORDS uint
+#define TILE_LOAD(buf_, at_) buf_[at_]
+#define TILE_DOT(q_, w_) dot(q_, word_pair(w_))
+#endif
 #if !defined(PIE_SUBGROUP)
-groupshared float sdpa_part[PIE_TILE_ROWS][PIE_TILE_LANES];
+groupshared TILE_SCORES sdpa_part[PIE_TILE_ROWS][PIE_TILE_LANES];
 #endif
 groupshared int sdpa_last;
 groupshared int sdpa_first;
@@ -708,18 +748,36 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // The lane's ring lies in its record's one chunk, so in one segment:
     // found once, its rows' words then past its first.
     uint ring_k_seg = 0u, ring_k_at = 0u, ring_v_seg = 0u, ring_v_at = 0u;
-    pie_pool_at(SDPA_KV_SCALE * ring.ring_k, ring_k_seg, ring_k_at);
-    pie_pool_at(SDPA_KV_SCALE * ring.ring_v, ring_v_seg, ring_v_at);
+    pie_pool_find(SDPA_KV_SCALE * ring.ring_k, ring_k_seg, ring_k_at);
+    pie_pool_find(SDPA_KV_SCALE * ring.ring_v, ring_v_seg, ring_v_at);
 #endif
-    for (int kp = first_key; kp <= last; kp++) {
+#if defined(TILE_ONE_PAGE)
+    int step = params.page_size % TILE_KEYS == 0 ? TILE_KEYS : 1;
+    first_key -= first_key % step;
+    uint cell = (uint(params.n_kv_heads) * HEAD_W) >> 1;
+#endif
+    for (int kp = first_key; kp <= last; kp += TILE_STEP) {
+#if TILE_KEYS > 1
+        // `keeps`, its bounds held for the step's keys together and the mask
+        // asked, in a loop, by a step that reaches past the row's boundary
+        // alone: unrolled, it cost every step. (Tested on the keys: as
+        // `kp + 4 > origin` an NVIDIA Vulkan device passed over a ring's mask.)
+        int4 nth = int4(0, 1, 2, 3);
+        bool4 take = bool4(live) & (nth < TILE_STEP) & (kp + nth <= end) & (kp + nth >= start);
+        if (any(uint4(kp + nth) >= origin)) {
+            [loop] for (int b = 0; b < TILE_KEYS; b++) {
+                take[b] = take[b] && mask_admits(row, origin, uint(kp + b));
+            }
+        }
+#else
         bool take = live && keeps(row, origin, kp, end, start);
-        float partial = 0.0;
-        uint k_at = 0u, v_at = 0u;
-        uint vw[PAIRS_PER_LANE];
-        if (take) {
+#endif
+        TILE_SCORES partial = 0.0;
+        TILE_WORDS vw[PAIRS_PER_LANE];
+        TILE_EACH_READ {
 #if defined(PIE_RING)
             uint in_page;
-            int page = key_page(ring, kp, in_page);
+            int page = key_page(ring, TILE_READ_KP, in_page);
             if (page < 0) {
                 // A ring row: its keys and values lie in the record's one
                 // chunk, so in one segment; the page cache is left for the
@@ -738,7 +796,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                 in_page = 0u;
             } else if (page != page_at) {
 #else
-            int page = kp / params.page_size;
+            int page = TILE_READ_KP / params.page_size;
             if (page != page_at) {
 #endif
                 uint phys = kv_page_indices[kv_page_indptr[req] + uint(page)];
@@ -746,8 +804,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
                 k_page = SDPA_KV_SCALE * params.k_origin + phys * params.page_stride;
                 v_page = SDPA_KV_SCALE * params.v_origin + phys * params.page_stride;
 #else
-                pie_pool_at(SDPA_KV_SCALE * params.k_origin + phys * params.page_stride, k_seg, k_page);
-                pie_pool_at(SDPA_KV_SCALE * params.v_origin + phys * params.page_stride, v_seg, v_page);
+                pie_pool_find(SDPA_KV_SCALE * params.k_origin + phys * params.page_stride, k_seg, k_page);
+                pie_pool_find(SDPA_KV_SCALE * params.v_origin + phys * params.page_stride, v_seg, v_page);
 #endif
                 page_at = page;
             }
@@ -757,22 +815,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             uint row_words = (in_page * uint(params.n_kv_heads) * HEAD_W
                 + uint(kv_head) * HEAD_W) >> 1;
 #else
-            uint row_words = (uint(kp % params.page_size) * uint(params.n_kv_heads) * HEAD_W
+            uint row_words = (uint(TILE_READ_KP % params.page_size) * uint(params.n_kv_heads) * HEAD_W
                 + uint(kv_head) * HEAD_W) >> 1;
 #endif
-            k_at = k_page + row_words;
-            v_at = v_page + row_words;
+            uint k_at = k_page + row_words;
+            uint v_at = v_page + row_words;
             // The row's key and value words first, from their one segment (a
             // slot holds a page's keys and values); then the sum as the pool
             // view read it.
-            uint kw[PAIRS_PER_LANE];
+            TILE_READ_WORDS kw[PAIRS_PER_LANE];
 #define SDPA_TILE_K(buf_) \
             [ForceUnroll] for (uint i = 0u; i < PAIRS_PER_LANE; i++) { \
-                if (PAIR_HELD(i)) { kw[i] = buf_[k_at + lane + i * LANES_PER_ROW]; } else { kw[i] = 0u; } \
+                if (PAIR_HELD(i)) { kw[i] = TILE_LOAD(buf_, k_at + lane + i * LANES_PER_ROW); } else { kw[i] = 0u; } \
             }
 #define SDPA_TILE_V(buf_) \
             [ForceUnroll] for (uint i = 0u; i < PAIRS_PER_LANE; i++) { \
-                if (PAIR_HELD(i)) { vw[i] = buf_[v_at + lane + i * LANES_PER_ROW]; } else { vw[i] = 0u; } \
+                if (PAIR_HELD(i)) { TILE_READ(vw[i]) = TILE_LOAD(buf_, v_at + lane + i * LANES_PER_ROW); } else { TILE_READ(vw[i]) = 0u; } \
             }
 #define SDPA_TILE_KV(buf_) SDPA_TILE_K(buf_) SDPA_TILE_V(buf_)
 #if defined(PIE_ONE_SEGMENT)
@@ -781,18 +839,18 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             SDPA_TILE_KV(pie_seg0)
 #else
             if (k_seg == v_seg) {
-                PIE_POOL_ON(k_seg, SDPA_TILE_KV)
+                PIE_POOL_BRANCH(k_seg, SDPA_TILE_KV)
             } else {
-                PIE_POOL_ON(k_seg, SDPA_TILE_K)
-                PIE_POOL_ON(v_seg, SDPA_TILE_V)
+                PIE_POOL_BRANCH(k_seg, SDPA_TILE_K)
+                PIE_POOL_BRANCH(v_seg, SDPA_TILE_V)
             }
 #endif
             [ForceUnroll] for (uint i = 0u; i < PAIRS_PER_LANE; i++) {
-                partial += dot(qv[i], word_pair(kw[i]));
+                TILE_READ(partial) += TILE_DOT(qv[i], kw[i]);
             }
         }
 #if defined(PIE_SUBGROUP)
-        float score = partial;
+        TILE_SCORES score = partial;
         for (uint mask = LANES_PER_ROW >> 1; mask > 0u; mask >>= 1) {
             score += pie_shuffle_xor(score, mask);
         }
@@ -808,20 +866,24 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         }
         float score = sdpa_part[slot_y][0];
 #else
-        float score = 0.0;
+        TILE_SCORES score = 0.0;
+#if TILE_KEYS > 1
+        // (written out: as a loop it took an Apple GPU longer than the rest)
+        [ForceUnroll]
+#endif
         for (uint l = 0u; l < LANES_PER_ROW; l++) {
             score += sdpa_part[slot_y][l];
         }
 #endif
 #endif
-        if (take) {
+        TILE_EACH_KEY if (TILE_KEY(take)) {
 #if defined(PIE_REL)
-            score = biased(row, q_head, ring, q_pos, kp, score);
+            TILE_KEY(score) = biased(row, q_head, ring, q_pos, TILE_KP, TILE_KEY(score));
 #endif
             float hist, w;
-            online_update(score, max_score, sum_exp, hist, w);
+            online_update(TILE_KEY(score), max_score, sum_exp, hist, w);
             [ForceUnroll] for (uint i = 0u; i < PAIRS_PER_LANE; i++) {
-                acc[i] = acc[i] * hist + w * word_pair(vw[i]);
+                acc[i] = acc[i] * hist + w * word_pair(TILE_KEY(vw[i]));
             }
         }
 #if !defined(PIE_SUBGROUP)

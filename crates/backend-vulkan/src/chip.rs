@@ -32,6 +32,7 @@ seeded!(
     "qualcomm.toml",
     "imagination.toml",
     "nvidia.toml",
+    "nvidia/nvidia-l40s.toml",
     "nvidia/nvidia-rtx-pro-4500-blackwell.toml",
     // Committed measured profiles (`pie-tune export --engine vulkan`).
     "nvidia-rtx-pro-4500-blackwell.measured.toml",

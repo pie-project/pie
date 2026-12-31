@@ -13,7 +13,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-gateway",
     version,
-    about = "Client-facing ingress and worker routing daemon for Pie"
+    about = "Take a cluster's requests and route them to its workers (one machine alone: pie-server)"
 )]
 struct Cli {
     #[command(flatten)]
