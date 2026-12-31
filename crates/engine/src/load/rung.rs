@@ -883,7 +883,8 @@ fn holding_still(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, St
         .ok_or_else(|| {
             format!(
                 "no rung of this load holds the model's largest still, {span} token rows in one \
-                 fire: the widest feasible is {}",
+                 fire: the widest feasible is {}. Give the load more memory, or serve the \
+                 model without its pictures",
                 rungs
                     .iter()
                     .filter(|r| r.infeasible.is_none())
@@ -1133,7 +1134,10 @@ mod tests {
         assert_eq!(holding(&rungs, 1024, &still(Some(273))), Ok(1024));
         rungs[1].infeasible = Some("no room");
         rungs[2].infeasible = Some("no room");
-        assert!(holding(&rungs, 256, &still(Some(273))).is_err_and(|why| why.contains("273")));
+        assert!(
+            holding(&rungs, 256, &still(Some(273)))
+                .is_err_and(|why| why.contains("273") && why.contains("without its pictures"))
+        );
     }
 
     #[test]
