@@ -253,21 +253,10 @@ pub fn resolve_at_load(
     time_resident: impl FnOnce() -> Result<(f64, u128)>,
 ) -> Result<(profile::Profile, u32)> {
     let keys = keys_at(max_submit);
-    let lacked = chip.rates().missing(&keys);
-    if lacked.is_empty() {
+    if chip.rates().complete(&keys) {
         tracing::info!(
             "rates: every [rates] key the load weighs by is stated ({}); none measured",
             keys.join(", ")
-        );
-    } else {
-        tracing::info!(
-            "rates: {} {}: no layer states them, or the user's file and the committed profile \
-             store them under no matching key (the stored measurements' lines say which)",
-            match measuring {
-                engine::rates::Measuring::Time => "measuring",
-                engine::rates::Measuring::Skip => "skipping (`[engine] measure = false`)",
-            },
-            lacked.join(", ")
         );
     }
     let refused = |why| Fault::Device {

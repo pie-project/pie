@@ -1401,6 +1401,11 @@ pub fn resolve_at_load(
             room >> 20
         ));
     }
+    tracing::info!(
+        "rates: measuring {}: no layer states them, or under no matching key (the stored \
+         measurements' lines say which)",
+        lacked.join(", ")
+    );
     let Measured {
         rates: measured,
         unsettled,
