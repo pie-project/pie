@@ -155,10 +155,11 @@ impl RestorePlacement {
         self.short.is_empty()
     }
 
-    /// `map` with the chunks its state opens taken out: the room what is
-    /// short is laid in.
+    /// `map` with the chunks its state opens taken out, and out of the
+    /// budget's headroom: the room what is short is laid in.
     pub fn lay(&self, map: &mut ChunkMap) {
         map.free.retain(|chunk| !self.opened.contains(chunk));
+        map.headroom = (map.headroom).map(|room| room.saturating_sub(self.opened.len() as u32));
     }
 }
 

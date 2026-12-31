@@ -371,7 +371,7 @@ impl ResidencyPlanner {
         // parked state moved down it still would not fit, and it is refused
         // by name, never waited on.
         if most != u32::MAX
-            && let Some(room) = self.head_room_within(key, false)
+            && let Some(room) = self.head_room_within(key, false, true)
             && room.chunks() > u64::from(most)
         {
             let pages = |chunks: u64| {
@@ -390,7 +390,7 @@ impl ResidencyPlanner {
         // planner finds no step for it without end).
         let longest = self.port.longest_run_most();
         if longest != u32::MAX
-            && let Some(room) = self.head_room_within(key, false)
+            && let Some(room) = self.head_room_within(key, false, true)
             && let Some(&(run, _)) = room.entries().iter().find(|&&(run, _)| run > longest)
         {
             return Some(super::PlannerError::RunPastPool { run, longest });
@@ -912,7 +912,7 @@ impl ResidencyPlanner {
         // Read once a step of a pass: outside a pass (the wants published
         // after it, a test, a report) it is read as it stands.
         if !self.returns.planning.load(Ordering::Acquire) {
-            return self.head_room_within(key, true);
+            return self.head_room_within(key, true, true);
         }
         let pass = self.stats.plan_passes.load(Ordering::Relaxed);
         let gathered = self.with_inner(|inner| inner.accum.len() as u32);
@@ -921,15 +921,21 @@ impl ResidencyPlanner {
         {
             return need.clone();
         }
-        let need = self.head_room_within(key, true);
+        let need = self.head_room_within(key, true, true);
         *self.need_cache.lock() = Some((pass, key, gathered, need.clone()));
         need
     }
 
     /// [`Self::head_room`], `capped` to the pool's state chunks or not:
     /// uncapped, what the head's step takes whole, for whether it ever
-    /// fits alone ([`Self::never_fits`]).
-    fn head_room_within(&self, key: EntryKey, capped: bool) -> Option<RunNeed> {
+    /// fits alone ([`Self::never_fits`]). Without its `state` for the
+    /// placement, which takes that itself ([`Self::head_placement`]).
+    pub(super) fn head_room_within(
+        &self,
+        key: EntryKey,
+        capped: bool,
+        state: bool,
+    ) -> Option<RunNeed> {
         let (need, singles, kv_missing, rs) = self.with_inner(|inner| {
             let waiter = inner.queue.get(&inner.locate(key)?)?;
             match &waiter.kind {
@@ -959,7 +965,8 @@ impl ResidencyPlanner {
         // no page gathered first breaks a run the need counts on). Read as
         // the runs alone, fitting runs stand, the pages break them as they
         // are gathered. Its state the serve takes first is asked the same way.
-        let pages = kv_missing.saturating_add(self.port.rs_as_pages(rs));
+        let state = if state { self.port.rs_as_pages(rs) } else { 0 };
+        let pages = kv_missing.saturating_add(state);
         let per_chunk = self.port.chunks_as_pages(1);
         // As single chunks beside its runs, never runs of their own: asked
         // as runs of the longest length, a restore with many pages to

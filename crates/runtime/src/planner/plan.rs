@@ -361,6 +361,12 @@ impl ResidencyPlanner {
             let waiter = inner.queue.get(&head)?;
             matches!(waiter.kind, WaitKind::Restore { .. }).then(|| waiter.rs_need())
         })?;
+        // Its state is placed first where it fits: asked in the need too, it
+        // was waited for twice, by a head alone on the device. Where it does
+        // not, none of it is, and the need asks for it.
+        let placed = self.port.rs_fits(self.port.rs_stats().0, state);
+        let beside = placed.then(|| self.head_room_within(head, true, false));
+        let need = beside.as_ref().and_then(Option::as_ref).unwrap_or(need);
         Some(self.port.restore_placement(need, state))
     }
 
