@@ -329,7 +329,7 @@ impl<B: Serve> Buffer<Named<B>> for NoBuffer {
             && of == owner
             && bytes > most
         {
-            return Err(Fault::Ceiling {
+            return Err(Fault::DeviceMemory {
                 what: "device memory",
                 need: bytes,
                 have: most,
@@ -344,7 +344,7 @@ impl<B: Serve> Buffer<Named<B>> for NoBuffer {
         {
             let left = Context::<Named<B>>::left(device);
             if bytes > left {
-                return Err(Fault::Ceiling {
+                return Err(Fault::DeviceMemory {
                     what: "device memory",
                     need: bytes,
                     have: left,

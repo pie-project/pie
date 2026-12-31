@@ -64,6 +64,17 @@ pub enum Fault {
         have: u64,
     },
 
+    /// An allocation the device had no memory for now, `need` bytes where the
+    /// load's own books had `have` left: room may come back, where past a
+    /// [`Fault::Ceiling`] none does.
+    DeviceMemory {
+        what: &'static str,
+
+        need: u64,
+
+        have: u64,
+    },
+
     /// Memory of the host's the device maps, refused by the driver, and what
     /// the host held then, where it could be read.
     HostMemory {
@@ -395,12 +406,12 @@ impl fmt::Display for Fault {
                 why,
             } => write!(f, "`{entrypoint}` of `{file}`: {why}"),
             // The device refused what the load's own books had room for.
-            Self::Ceiling { what, need, have } if need <= have => write!(
+            Self::DeviceMemory { what, need, have } if need <= have => write!(
                 f,
                 "the device refused {need} bytes of {what}, though the load's own budget leaves \
                  {have}: something else holds the device's memory"
             ),
-            Self::Ceiling { what, need, have } => write!(
+            Self::Ceiling { what, need, have } | Self::DeviceMemory { what, need, have } => write!(
                 f,
                 "this fire asks for {need} {what} and the load reserved {have}"
             ),

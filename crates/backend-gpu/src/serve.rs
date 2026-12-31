@@ -2103,7 +2103,8 @@ impl<B: Serve> Shell<B> {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         fitted.left.store(0, relaxed);
         match Shell::laid_dry(boot, fitted) {
-            Ok(_) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => {}
+            Ok(_)
+            | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {}
             Err(fault) => return Err(fault),
         }
         let lost = match fitted.left.load(relaxed) {
@@ -2151,10 +2152,11 @@ impl<B: Serve> Shell<B> {
             fitted.taken_back.clone(),
         );
         let short = match Shell::name_all(boot, fitted) {
-            Err(short @ (Fault::Residency(_) | Fault::Ceiling { .. }))
-                if asked.fitted
-                    && !asked.text
-                    && fitted.voxel_classes.iter().any(|class| class.floor > 0) =>
+            Err(
+                short @ (Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }),
+            ) if asked.fitted
+                && !asked.text
+                && fitted.voxel_classes.iter().any(|class| class.floor > 0) =>
             {
                 short
             }
@@ -2172,7 +2174,11 @@ impl<B: Serve> Shell<B> {
         Shell::offer(boot, fitted, past)?;
         // (refused too, a text side is for what the whole load was)
         match Shell::name_all(boot, fitted) {
-            Err(Fault::Residency(_) | Fault::Ceiling { .. }) if serves_text => Err(short),
+            Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. })
+                if serves_text =>
+            {
+                Err(short)
+            }
             named => named,
         }
     }
@@ -2246,7 +2252,11 @@ impl<B: Serve> Shell<B> {
                     continue;
                 }
                 Ok(Err((top, why))) => (false, top, why),
-                Err(short @ (Fault::Residency(_) | Fault::Ceiling { .. })) => {
+                Err(
+                    short @ (Fault::Residency(_)
+                    | Fault::Ceiling { .. }
+                    | Fault::DeviceMemory { .. }),
+                ) => {
                     let top = fitted.held.load(std::sync::atomic::Ordering::Relaxed);
                     let why = short.to_string();
                     if boot.check.is_none() && fitted.past.is_some() {
@@ -2722,7 +2732,10 @@ impl<B: Serve> Shell<B> {
                     low = tried;
                     kept = (named.fits(), Some((fitted.asked.clone(), named)));
                 }
-                Ok(_) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => high = tried,
+                Ok(_)
+                | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                    high = tried
+                }
                 Err(fault) => return Err(fault),
             }
             fitted.served = served;
@@ -2788,7 +2801,10 @@ impl<B: Serve> Shell<B> {
                     search = crate::top::LongerContext::new(boot.context, fitted.served, page);
                     continue;
                 }
-                Ok(Err(_)) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => (false, None),
+                Ok(Err(_))
+                | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                    (false, None)
+                }
                 Err(fault) => return Err(fault),
             };
             match search.step(free, near) {
@@ -2841,7 +2857,10 @@ impl<B: Serve> Shell<B> {
     fn stands(boot: &Boot<'_, B>, fitted: &Fitted<B>, asks: &Asks) -> Result<bool> {
         match Shell::laid_dry(boot, fitted) {
             Ok(Ok(named)) => Ok(named.fits().loses_nothing_of(&asks.fits)),
-            Ok(Err(_)) | Err(Fault::Residency(_) | Fault::Ceiling { .. }) => Ok(false),
+            Ok(Err(_))
+            | Err(Fault::Residency(_) | Fault::Ceiling { .. } | Fault::DeviceMemory { .. }) => {
+                Ok(false)
+            }
             Err(fault) => Err(fault),
         }
     }
@@ -6549,8 +6568,10 @@ impl<B: Serve> Shell<B> {
         // rebound to the segment backed now ([`Serve::rebind`]).
         self.drain()?;
         self.handles.rewind();
-        self.pools.commit_segments(&self.device, segments)?;
-        B::rebind(self)
+        // (refused part way, those backed before stand, and are bound too)
+        let backed = self.pools.commit_segments(&self.device, segments);
+        let bound = B::rebind(self);
+        bound.and(backed)
     }
 
     /// Gives back every segment at and past `segments`, once every frame

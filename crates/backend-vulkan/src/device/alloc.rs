@@ -146,7 +146,7 @@ impl Raw {
                     host: host.or_else(engine::reclaim::Host::now),
                 }),
                 Err((e, _)) if short(&e) => {
-                    made = Err(Fault::Ceiling {
+                    made = Err(Fault::DeviceMemory {
                         what: if kind == Memory::Device {
                             "device memory"
                         } else {

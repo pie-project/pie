@@ -7061,7 +7061,11 @@ mod tests {
         }
         fn commit_segments(&mut self, segments: u32) -> Result<()> {
             if segments > self.backs {
-                return Err(Error::Device("no memory".into()));
+                return Err(Error::Exhausted {
+                    resource: "device memory",
+                    wanted: 1,
+                    available: 0,
+                });
             }
             Ok(())
         }
@@ -7817,6 +7821,29 @@ mod tests {
             pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut events)
                 .unwrap_or_else(|why| panic!("page {page} of {target}: {why}"));
         }
+    }
+
+    /// A batch whose pages grow the pool at once by segments the device has no
+    /// memory for is short of room, as a slot taken alone is: what fits of them
+    /// is backed, the page past it is held, and goes once the memory is back.
+    #[test]
+    fn a_batch_the_device_has_no_segment_for_waits_for_room() {
+        let (mut pool, mut eng) = lending_pool_with(40, Vec::new());
+        pool.supports_pool = true;
+        pool.facts.segments.growth = Growth::Bottom;
+        (pool.committed_segments, eng.backs) = (2, 5);
+        let mut events = Vec::new();
+        let mut batch = |pool: &mut VmPool, eng: &mut MockPoolEngine| {
+            pool.grow_ahead(eng, 0, 30)?;
+            (1..=30).try_for_each(|page| pool.alloc_pages(eng, PageKind::Kv, &[page], &mut events))
+        };
+        let held = batch(&mut pool, &mut eng).expect_err("the device holds 5 segments");
+        // (the runtime holds a frame by that word)
+        assert!(held.to_string().contains("exhausted"), "{held}");
+        assert_eq!((pool.committed_segments, pool.refused_at), (5, Some(5)));
+        eng.backs = u32::MAX;
+        pool.back_more(&mut eng, 30, &mut Vec::new()).unwrap();
+        batch(&mut pool, &mut eng).expect("the memory is back");
     }
 
     /// Another program held the memory of the pool's last segments and lets

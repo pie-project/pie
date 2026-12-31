@@ -1802,7 +1802,12 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                     }
                     Err(_) if past_bound && cols > 64 => split[i] *= 2,
                     Err(e) if !past_bound => {
-                        if !matches!(&e, Fault::Ceiling { .. } | Fault::HostMemory { .. }) {
+                        if !matches!(
+                            &e,
+                            Fault::Ceiling { .. }
+                                | Fault::DeviceMemory { .. }
+                                | Fault::HostMemory { .. }
+                        ) {
                             return Err(e);
                         }
                         break;
@@ -2109,7 +2114,10 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                         // fault of the device) is no measurement either:
                         // its sample is dropped, never the step.
                         let rate = match rate {
-                            Err(Fault::Ceiling { what, need, have }) => Ok(Err(format!(
+                            Err(
+                                Fault::Ceiling { what, need, have }
+                                | Fault::DeviceMemory { what, need, have },
+                            ) => Ok(Err(format!(
                                 "the frame needs {need} {what}, past the {have} the device holds"
                             ))),
                             rate => rate,

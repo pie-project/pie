@@ -73,7 +73,7 @@ impl Raw {
             // (said now: what ends for it may take the driver seconds)
             tracing::warn!(bytes = size, %fault, "the device refused a reservation");
             return Err(match fault {
-                Fault::Wgpu { why, .. } if why.contains("emory") => Fault::Ceiling {
+                Fault::Wgpu { why, .. } if why.contains("emory") => Fault::DeviceMemory {
                     what: "device memory",
                     need: size,
                     have: core.budget.saturating_sub(core.books.device()),

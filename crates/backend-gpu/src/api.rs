@@ -820,7 +820,9 @@ pub fn fault(fault: Fault) -> Error {
         | Fault::Recipe(_)
         | Fault::Shader { .. }
         | Fault::Unbound { .. } => Error::Load(fault.to_string()),
-        Fault::Ceiling { .. } | Fault::HostMemory { .. } => Error::Impossible(fault.to_string()),
+        Fault::Ceiling { .. } | Fault::DeviceMemory { .. } | Fault::HostMemory { .. } => {
+            Error::Impossible(fault.to_string())
+        }
 
         Fault::Fragmented { .. } => Error::Device(fault.to_string()),
 
@@ -862,6 +864,20 @@ pub fn fault(fault: Fault) -> Error {
         | Fault::StorageBuffers { .. }
         | Fault::StageBuffers { .. }
         | Fault::WorkgroupMemory { .. } => Error::Impossible(fault.to_string()),
+    }
+}
+
+/// Why the pool was not grown: memory refused is room short, which the shard
+/// waits for and asks again; whatever else fails, a lost device among it, is no
+/// refusal of room.
+fn ungrown(why: Fault) -> Error {
+    match why {
+        Fault::DeviceMemory { need, .. } | Fault::HostMemory { need, .. } => Error::Exhausted {
+            resource: "device memory",
+            wanted: need,
+            available: 0,
+        },
+        why => fault(why),
     }
 }
 
@@ -1996,7 +2012,9 @@ where
     Gpu<B>: Send,
 {
     fn commit(&mut self, segments: u32) -> EngineResult<()> {
-        self.loaded_mut()?.commit_segments(segments).map_err(fault)
+        self.loaded_mut()?
+            .commit_segments(segments)
+            .map_err(ungrown)
     }
 
     fn release(&mut self, segments: u32) -> EngineResult<()> {
@@ -3190,6 +3208,28 @@ mod tests {
 
     use super::each_pass;
     use crate::program::Refusal;
+
+    /// Memory the device refuses a segment is room short, where a device lost
+    /// and a ceiling of the load's are not.
+    #[test]
+    fn memory_refused_a_segment_is_room_short() {
+        use crate::error::Fault;
+        use engine::Error;
+        let (what, need, have) = ("device memory", 354 << 20, 4 << 30);
+        assert!(matches!(
+            super::ungrown(Fault::DeviceMemory { what, need, have }),
+            Error::Exhausted { wanted, .. } if wanted == need
+        ));
+        let lost = Fault::DeviceLost {
+            what: "vkAllocateMemory",
+            why: String::new(),
+        };
+        assert!(matches!(super::ungrown(lost), Error::Device(_)));
+        assert!(matches!(
+            super::ungrown(Fault::Ceiling { what, need, have }),
+            Error::Impossible(_)
+        ));
+    }
 
     /// A step's prologues run each on its own: the one whose instance was
     /// poisoned in an earlier step refuses and faults its own lanes, by

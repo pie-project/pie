@@ -220,7 +220,7 @@ const UNASKED: &str = "not asked, for room";
 fn for_room(why: &Fault) -> bool {
     use backend_gpu::top::{PAST_ONE_BINDING, PAST_THE_POOL};
     match why {
-        Fault::Ceiling { .. } | Fault::Residency(_) => true,
+        Fault::Ceiling { .. } | Fault::DeviceMemory { .. } | Fault::Residency(_) => true,
         Fault::Unbound { what } => {
             (what.contains(PAST_ONE_BINDING)) || what.contains(PAST_THE_POOL)
         }
