@@ -10,7 +10,7 @@
 
 use inferlet::eta::prelude::*;
 use inferlet::frames::{Blob, Frames, ImageFormat};
-use inferlet::lane::Lane;
+use inferlet::lane::{Brings, Lane, unheld};
 use inferlet::latent;
 use inferlet::media::Filter;
 use serde::{Deserialize, Serialize};
@@ -204,6 +204,22 @@ async fn fire(
     Ok(rows)
 }
 
+/// Refuses `what`, a pass of `reading` whose lanes bring the rows and voxels
+/// stated by their streams, where this deployment does not hold it.
+fn seated(what: &str, reading: &str, lanes: &[(&str, u32, u32)]) -> Result<()> {
+    let of = |&(stream, rows, voxels): &(&str, u32, u32)| {
+        Ok((Lane::on(reading, Some(stream))?, rows, voxels))
+    };
+    let lanes = lanes.iter().map(of).collect::<Result<Vec<_>>>()?;
+    let brings: Vec<Brings> = (lanes.iter())
+        .map(|&(ref lane, rows, voxels)| Brings { lane, rows, voxels })
+        .collect();
+    match unheld(&brings)? {
+        Some(why) => Err(format!("{what} takes {why}")),
+        None => Ok(()),
+    }
+}
+
 /// The latents' velocity between two times.
 struct Denoiser<'a> {
     latents: &'a Latents,
@@ -258,6 +274,16 @@ async fn main(input: Input) -> Result<Output> {
         .get("gaussians")
         .ok_or("the model's meta states no `gaussians`: it makes none")?;
     let spec = Spec::deserialize(spec).map_err(|e| format!("the model's `gaussians`: {e}"))?;
+    // (asked before the first pass, not found after the last step)
+    let (latents, coarse) = (spec.latents.rows, spec.structure.side);
+    let step = [
+        ("context", spec.picture.tokens, 0),
+        ("latents", spec.latents.lead + latents, 0),
+    ];
+    seated("a step of the model's latents", "denoise", &step)?;
+    let cells = coarse.pow(3);
+    let structure = [("latents", latents, 0), ("queries", cells, cells)];
+    seated("the object's structure", "structure", &structure)?;
     let (image, mask) = (picture(&input.image)?, picture(&input.mask)?);
     let pixels = cropped(&spec.picture, &image, &mask)?;
     let pipe = Pipeline::new();
@@ -314,7 +340,6 @@ async fn main(input: Input) -> Result<Output> {
     }
 
     let x = Channel::from_shaped(shape, x);
-    let coarse = spec.structure.side;
     let queries: Vec<f32> = centers(coarse).flatten().collect();
     let queries = Channel::from_shaped([coarse, coarse, coarse, 3], queries);
     let fine = coarse * spec.structure.finer;
@@ -343,6 +368,8 @@ async fn main(input: Input) -> Result<Output> {
         ));
     }
 
+    let lanes = [("latents", latents, 0), ("queries", cells, 0)];
+    seated(&format!("the object's {cells} cells"), "gaussians", &lanes)?;
     let found = Channel::from_shaped([cells, 3], found.concat());
     let gaussians = fire(
         "gaussians",

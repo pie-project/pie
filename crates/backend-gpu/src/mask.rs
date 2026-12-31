@@ -30,6 +30,14 @@ impl LaneMask<'_> {
         u64::from(self.have - self.folded.min(self.have))
     }
 
+    /// The most bytes its rows take of the plane: none where it states no
+    /// mask.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.mask
+            .map_or(0, |_| self.extent() * u64::from(self.rows))
+    }
+
     /// The columns the lane's rows read through the plane: its buffer, then
     /// its own rows.
     fn extent(&self) -> u64 {
@@ -56,11 +64,24 @@ pub const NONE: u32 = crate::kernels_slang::attn::sdpa::MASK_NONE;
 /// The most a boundary can be in a row's word: one short of [`NONE`].
 const ORIGIN_MAX: u32 = NONE - 1;
 
-/// Every row's entry stating no mask: what a fire none of whose lanes
-/// states one binds.
+/// Every row's entry stating no mask.
 #[must_use]
 pub fn none(rows: usize) -> Vec<u32> {
     [NONE, 0].repeat(rows)
+}
+
+/// The rows' table attention binds, [`crate::kernels_slang::attn::sdpa::
+/// ROW_WORDS`] a row: its position, the lane that owns it, then its mask's
+/// entry, stating none where the fire `staged` no mask.
+#[must_use]
+pub fn row_table(positions: &[i32], owners: &[i32], staged: Option<&Staged>) -> Vec<i32> {
+    let none = none(1);
+    (positions.iter().zip(owners).enumerate())
+        .flat_map(|(row, (&position, &owner))| {
+            let entry = staged.map_or(&none[..], |staged| &staged.words[2 * row..][..2]);
+            [position, owner, entry[0] as i32, entry[1] as i32]
+        })
+        .collect()
 }
 
 pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
@@ -152,8 +173,23 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
 mod tests {
     use engine::fire::{Mask, Masking};
 
-    use super::{LaneMask, stage};
+    use super::{LaneMask, NONE, Staged, row_table, stage};
     use crate::error::Fault;
+
+    /// A row's words are its own position, owner and mask entry, and a fire
+    /// that states no mask says so in each row.
+    #[test]
+    fn a_rows_table_holds_its_position_its_owner_and_its_masks_entry() {
+        let none = NONE as i32;
+        let unmasked = row_table(&[7, 0], &[0, 1], None);
+        assert_eq!(unmasked, [7, 0, none, 0, 0, 1, none, 0]);
+        let staged = Staged {
+            bytes: vec![1; 8],
+            words: vec![5, 4, NONE, 0],
+        };
+        let masked = row_table(&[7, 0], &[0, 1], Some(&staged));
+        assert_eq!(masked, [7, 0, 5, 4, 0, 1, none, 0]);
+    }
 
     /// A lane with ten keys committed and two buffered, writing two rows:
     /// each row's columns are the buffer through its own key (three, then

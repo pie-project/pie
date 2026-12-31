@@ -75,12 +75,14 @@ pub enum PlannerError {
     /// A waiter whose need could never fit the device pool, even with
     /// nothing else resident: its kv pages and the pages that free the runs
     /// of whole chunks it asks (`runs`, as `(run, pieces)`), together past
-    /// the pool's `total` pages. Refused by name at once; every need short
-    /// of this waits, however long, while the planner makes room.
+    /// the pool's `total` pages by `lacks` bytes. Refused by name at once;
+    /// every need short of this waits, however long, while the planner makes
+    /// room.
     PastDevice {
         need: u32,
         total: u32,
         runs: Option<(u32, u32)>,
+        lacks: u64,
     },
     /// A waiter asking a run of `run` adjacent chunks longer than any
     /// arrangement of the pool lays for state: a run lies inside one
@@ -208,6 +210,37 @@ pub fn lead_code(code: &str, text: String) -> String {
     }
 }
 
+/// The code a refusal is led by and what it says past it, wherever `text`
+/// words it over (`fire: [code] …`): the one place a code is found. The
+/// request's own before a shortage's or the device's.
+#[must_use]
+pub fn coded(text: &str) -> Option<(&'static str, &str)> {
+    let codes = [
+        NEVER_FITS,
+        CONTEXT_EXCEEDED,
+        ::engine::REQUEST_REFUSED,
+        ADMISSION_REFUSED,
+        TIERS_FULL,
+        STARVED,
+        ::engine::DEVICE_LOST,
+        ::engine::UNSERVED,
+    ];
+    codes.into_iter().find_map(|code| {
+        let (_, said) = text.split_once(&format!("[{code}] "))?;
+        Some((code, said))
+    })
+}
+
+/// `text` as a guest is told it: a coded refusal from its code on, which a
+/// guest may ask for at the start; any other whole.
+#[must_use]
+pub fn told(text: String) -> String {
+    match coded(&text) {
+        Some((code, said)) => format!("[{code}] {said}"),
+        None => text,
+    }
+}
+
 impl std::fmt::Display for PlannerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -262,7 +295,12 @@ impl std::fmt::Display for PlannerError {
                  segment, so no move ever opens it; raise [engine.memory] budget_device or ask \
                  for less"
             ),
-            PlannerError::PastDevice { need, total, runs } => {
+            PlannerError::PastDevice {
+                need,
+                total,
+                runs,
+                lacks,
+            } => {
                 write!(f, "device memory can never hold this need: {need} pages")?;
                 if let Some((run, pieces)) = runs {
                     write!(f, " (its kv, and {pieces} runs of {run} adjacent chunks)")?;
@@ -270,8 +308,12 @@ impl std::fmt::Display for PlannerError {
                 write!(
                     f,
                     " past the whole {total}-page device pool, even with every other process \
-                     moved off it — raise [engine.memory] budget_device or ask for less"
-                )
+                     moved off it — raise [engine.memory] budget_device"
+                )?;
+                if *lacks > 0 {
+                    write!(f, " by {} MiB at least", lacks.div_ceil(1 << 20))?;
+                }
+                write!(f, " or ask for less")
             }
             PlannerError::PastRung {
                 rung,

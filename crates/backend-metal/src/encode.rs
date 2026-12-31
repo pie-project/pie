@@ -81,7 +81,7 @@ impl<'a> Sink<'a> {
 static KERNEL_PROFILE: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The kernel profile switched on by `pie tune --check-estimate` for the
+/// The kernel profile switched on by `pie-tune --check-estimate` for the
 /// fires it dissects, beside the boot's `kernel-profile` diagnostic.
 static PROFILE_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

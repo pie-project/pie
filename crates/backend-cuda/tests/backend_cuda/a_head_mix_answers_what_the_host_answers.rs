@@ -41,11 +41,10 @@ fn trace(mixed: bool) -> Trace {
         r#"
 def forward(s, inputs):
     x = s.embed(inputs.tokens())
-    plan = ops.attn.plan(inputs, 8, 8, 16)
-    ops.attn.kv_append(x, x, s.kv)
-    x = ops.attn.paged(x, plan, inputs.kv(s.kv), None, 16, 8, 0.25)
+    k, v = s.kv.append(x, x)
+    x = ops.attention(x, k, v, 16, 0.25)
     x = ops.gather.reshape(x, [8, 16])
-{mix}    x = ops.gather.rows(ops.gather.reshape(x, [128]), inputs.readout_rows())
+{mix}    x = ops.gather.reshape(x, [128]).read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():
@@ -76,7 +75,7 @@ def forward(s, inputs):
     x = ops.gather.reshape(s.embed(inputs.tokens()), [8, 16])
     by = lambda x, w: ops.linear.einsum("mbk,bnk->mbn", ops.linear.einsum("mhd,nh->mnd", x, s.mix), w)
     x = merge([by(x.on(near), s.near), by(x.on(~near), s.far)])
-    x = ops.gather.rows(ops.gather.reshape(x, [128]), inputs.readout_rows())
+    x = ops.gather.reshape(x, [128]).read()
     output("logits", ops.linear.lm_head(x, s.head))
 
 def model():

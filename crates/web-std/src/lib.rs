@@ -45,6 +45,27 @@ mod tests {
         ));
     }
 
+    /// Until its waits end, a task that gives its turn to the page is asked
+    /// once a tick, and each tick says that another is due at once.
+    #[test]
+    fn a_turn_given_to_the_page_comes_back_at_the_next_tick() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&asked);
+        spawn(std::future::poll_fn(move |cx| {
+            if a.fetch_add(1, Ordering::SeqCst) == 2 {
+                return std::task::Poll::Ready(());
+            }
+            executor::wake_next_tick(cx.waker().clone());
+            std::task::Poll::Pending
+        }));
+        for turns in 1..=2 {
+            assert_eq!(tick(1000), Some(Duration::ZERO));
+            assert_eq!(asked.load(Ordering::SeqCst), turns);
+        }
+        assert_eq!(tick(1000), None);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn a_sleep_parks_until_its_deadline() {
         let done = Arc::new(AtomicUsize::new(0));

@@ -76,8 +76,12 @@ fn tell_after(ordinal: i32, settle: Settle, told: Told) -> Result<()> {
                     }
                     while let Ok(Waited(settle, told)) = waits.recv() {
                         // A move left untold would hold its slots forever:
-                        // each is told, landed or failed with its fault.
-                        told(landing_of(settle()));
+                        // each is told, landed or failed with its fault, and
+                        // one whose telling panics takes no other with it.
+                        let telling = std::panic::AssertUnwindSafe(|| told(landing_of(settle())));
+                        if std::panic::catch_unwind(telling).is_err() {
+                            tracing::error!("a landed move's telling panicked");
+                        }
                     }
                 })
                 .map_err(|why| Fault::Unbound {

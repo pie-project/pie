@@ -33,7 +33,6 @@ def _pat_gdn_step(p):
     p.name("gates", gates)
     y = ops.ssm.gated_delta(
         conv,
-        z,
         gates,
         p.cache("state"),
         p.u32("k_heads"),
@@ -42,6 +41,7 @@ def _pat_gdn_step(p):
         p.u32("v_dim"),
     )
     p.export("y", y)
+    p.require("state", req(cache_dtype = dtype.f32))
 
 pattern_def(
     symbol = "fused.gdn_gates",
@@ -92,10 +92,16 @@ kernel(
 def _align16(n):
     return ((n + 15) // 16) * 16
 
+_FLOATS = {dtype.bf16: "::pie::bf16", dtype.f32: "float"}
+
 # 1. ssm.dyn_conv
 def _rocm_dyn_conv(call, dev):
-    if call.dtype("coeff") != dtype.bf16 or call.dtype("base") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    t = _FLOATS.get(call.dtype("x"))
+    if t == None:
         return None
+    for slot in ["coeff", "base", "y"]:
+        if call.dtype(slot) != call.dtype("x"):
+            return None
     channels = call.cols("x")
     rows = call.rows("x")
     side = call.attr("side", 0)
@@ -116,7 +122,7 @@ def _rocm_dyn_conv(call, dev):
     blk = channels if channels < 256 else 256
     return launch(
         source = "dyn_conv.hip",
-        entry = "::pie::attn::block_dyn_conv<::pie::bf16>",
+        entry = "::pie::attn::block_dyn_conv<{}>".format(t),
         grid = [(channels + 255) // 256, lanes, 1],
         block = [blk, 1, 1],
         args = [
@@ -142,6 +148,7 @@ kernel(
     attrs = ["side", "taps", "group", "lanes"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_dyn_conv),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rocm_dyn_conv),
     ],
 )
 
@@ -246,7 +253,7 @@ def _rocm_causal_conv1d(call, dev):
         return p1
     p2 = launch(
         source = "conv.hip",
-        entry = "::pie::attn::ssm_conv1d_state_commit",
+        entry = "::pie::attn::ssm_conv1d_state_commit<::pie::bf16>",
         grid = [(channels + 127) // 128, lanes, 1],
         block = [128, 1, 1],
         args = [
@@ -482,7 +489,6 @@ def _rocm_gated_delta(call, dev):
         return None
     bk = 128 if k_dim <= 128 else 256
     bv = v_dim if v_dim < 128 else 128
-    fused_decay = 1 if call.attr("fused_decay", False) else 0
     p_qk = launch(
         source = "gdn.hip",
         entry = "::pie::attn::ssm_gdn_prep_qk_norm<128>",
@@ -540,7 +546,6 @@ def _rocm_gated_delta(call, dev):
             NULL_PTR,
             NULL_PTR,
             NULL_PTR,
-            fused_decay,
             NULL_PTR,
             NULL_PTR,
             NULL_PTR,
@@ -564,7 +569,6 @@ kernel(
         "chunked",
         "lanes",
         "write_state",
-        "fused_decay",
         "fused_ok",
         "fla_aligned",
     ],
@@ -597,7 +601,7 @@ def _rocm_kda(call, dev):
         rows_tile = head_dim if (n * heads >= 256) else 32
         return launch(
             source = "kda.hip",
-            entry = "::pie::attn::ssm_kda_step_batched<{}, {}>".format(head_dim, rows_tile),
+            entry = "::pie::attn::ssm_kda_step_batched<{}, {}, ::pie::bf16>".format(head_dim, rows_tile),
             grid = [heads, n, head_dim // rows_tile],
             block = [256, 1, 1],
             args = [
@@ -704,7 +708,7 @@ def _rocm_kda(call, dev):
         return None
     p_qkv = launch(
         source = "kda.hip",
-        entry = "::pie::attn::ssm_kda_qkv_prep<128>",
+        entry = "::pie::attn::ssm_kda_qkv_prep<128, ::pie::bf16>",
         grid = [n, 3, (heads + 7) // 8],
         block = [128, 1, 1],
         args = [
@@ -720,7 +724,7 @@ def _rocm_kda(call, dev):
     )
     p_gb = launch(
         source = "kda.hip",
-        entry = "::pie::attn::ssm_kda_gate_beta",
+        entry = "::pie::attn::ssm_kda_gate_beta<::pie::bf16>",
         grid = [n, (width + 511) // 512, 1],
         block = [128, 1, 1],
         args = [
@@ -790,9 +794,12 @@ def _rocm_mamba2(call, dev):
     write_state = call.attr("write_state", True)
     ws_int = 1 if write_state else 0
     n = call.rows("xbc")
-    inner = heads * 64
     if n <= 0 or state_dim != 128 or heads <= 0 or groups <= 0 or heads % groups != 0:
         return None
+    head_dim = call.cols("z") // heads
+    if head_dim != 64 and head_dim != 80:
+        return None
+    inner = heads * head_dim
     if call.cols("xbc") != inner + 2 * groups * state_dim:
         return None
     if call.cols("dt") != heads or call.cols("z") != inner or call.cols("y") != inner:
@@ -820,7 +827,7 @@ def _rocm_mamba2(call, dev):
     if not chunked:
         p_step = launch(
             source = "mamba2.hip",
-            entry = "::pie::attn::ssm_mamba2_step",
+            entry = "::pie::attn::ssm_mamba2_step<{}, ::pie::bf16>".format(head_dim),
             grid = [n, heads, 1],
             block = [256, 1, 1],
             args = [
@@ -846,7 +853,7 @@ def _rocm_mamba2(call, dev):
         return None
     p_scan = launch(
         source = "mamba2.hip",
-        entry = "::pie::attn::ssm_mamba2_scan",
+        entry = "::pie::attn::ssm_mamba2_scan<{}, ::pie::bf16>".format(head_dim),
         grid = [lanes, heads, 1],
         block = [256, 1, 1],
         args = [

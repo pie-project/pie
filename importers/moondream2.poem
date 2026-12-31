@@ -4,11 +4,11 @@
 # beside its weights. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
 
 # Where the weights' directory holds the tokenizer: never `tokenizer.json`,
-# the name of the one the weights do not speak.
-TOKENIZER_FILE = "starmie-v1.json"
+# the name of an earlier release's, which the weights do not speak.
+TOKENIZER_FILE = "starmie-v1/tokenizer.json"
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -88,14 +88,21 @@ def read_hf(b, s):
     read_tower(b, s.tower)
     read_region(b, s.region)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, [TOKENIZER_FILE])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(
+        s.tokenizer,
+        [TOKENIZER_FILE],
+        elsewhere = "moondream/starmie-v1@35192e10a54e36eabe0a7cc57a2c1aab371cafc5:tokenizer.json",
+    )
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.text.wte"),
             extra = read_hf,
         ),
     ]
+
+# The file that answers for it.
+serves = "turns.wasm"

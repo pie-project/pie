@@ -429,6 +429,7 @@ impl ResidencyPlanner {
                 need: pages(room.chunks()),
                 total,
                 runs: room.longest(),
+                lacks: (self.port).pages_bytes(pages(room.chunks()).saturating_sub(total)),
             });
         }
         // A run longer than any segment lays for state is never laid,
@@ -459,7 +460,12 @@ impl ResidencyPlanner {
                 runs,
             ))
         })?;
-        (need > total).then_some(super::PlannerError::PastDevice { need, total, runs })
+        (need > total).then_some(super::PlannerError::PastDevice {
+            need,
+            total,
+            runs,
+            lacks: self.port.pages_bytes(need.saturating_sub(total)),
+        })
     }
 
     /// The rs units a seated lane may still claim: a prompt is seated only

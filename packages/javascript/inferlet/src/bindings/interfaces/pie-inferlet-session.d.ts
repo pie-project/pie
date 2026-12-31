@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/session@0.3.0 **/
+/** @module Interface pie:inferlet/session@0.7.0 **/
 /**
  * Sends a message to the remote user client
  */

@@ -7,10 +7,6 @@
 # bidirectional relative bias. It emits `"embeddings"`: each lane's rows pooled
 # as `c.pooling` states (the release's sentence-transformers pooling), then
 # L2-normalized, one row a lane.
-#
-# Its weights state no dtype: the deployment's precisions hold them. The group
-# `proj` is every projection; the group `table` the token table, which an
-# import keeps at the compute dtype whatever its target.
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
@@ -44,32 +40,28 @@ def bidirectional_attention(c, relative):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     pos_len = c.max_pos - c.pos_offset
     s = struct(
-        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        q = linear(c.hidden, c.hidden, bias = True),
+        k = linear(c.hidden, c.hidden, bias = True),
+        v = linear(c.hidden, c.hidden, bias = True),
+        o = linear(c.hidden, c.hidden, bias = True),
         kv = None if relative else state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
-    def forward(s, x, inputs, rows, rel_table):
+    def forward(s, x, rel_table):
         q, k, v = s.q(x), s.k(x), s.v(x)
         if rel_table != None:
-            a = ops.attn.ragged(
-                ops.gather.pack_rows(q, rows.perm),
-                ops.gather.pack_rows(k, rows.perm),
-                ops.gather.pack_rows(v, rows.perm),
-                rows.csr,
-                rows.csr,
+            a = ops.attention(
+                q,
+                k,
+                v,
                 hd,
                 sm_scale,
-                ops.attn.relative_bias(rel_table, pos_len),
+                within = "stream",
+                mask = ops.attn.relative_bias(rel_table, pos_len),
             )
-            a = ops.gather.unpack_rows(a, rows.perm)
         else:
-            plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
-            pages = inputs.kv(s.kv)
-            ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-            a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+            k, v = s.kv.append(k, v)
+            a = ops.attention(q, k, v, hd, sm_scale, causal = False)
         return s.o(a)
 
     return module(s, forward)
@@ -77,14 +69,14 @@ def bidirectional_attention(c, relative):
 def encoder_layer(c, relative):
     s = struct(
         attn = bidirectional_attention(c, relative),
-        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
-        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
-        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn_norm = layernorm(c.hidden, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
+        ffn_norm = layernorm(c.hidden, eps = c.eps),
     )
 
-    def forward(s, y, inputs, rows, rel_table):
-        y = s.attn_norm(residual_add(s.attn(y, inputs, rows, rel_table), y))
+    def forward(s, y, rel_table):
+        y = s.attn_norm(residual_add(s.attn(y, rel_table), y))
         h = s.fc2(ops.elemwise.gelu(s.fc1(y), False))
         return s.ffn_norm(residual_add(h, y))
 
@@ -97,10 +89,10 @@ def bert(c, layers = None):
     relative = getattr(c, "rel_buckets", 0) > 0
     pos_len = c.max_pos - c.pos_offset
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        word_embed = embed(c.vocab, c.hidden),
         pos_embed = weight([pos_len, c.hidden]),
         tok_type_bias = weight([c.hidden]) if getattr(c, "token_type", True) else None,
-        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        emb_norm = layernorm(c.hidden, eps = c.eps),
         rel_bias = weight([c.rel_buckets, c.heads]) if relative else None,
         layers = [encoder_layer(c, relative) for _ in range(layers)],
         tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
@@ -114,19 +106,12 @@ def bert(c, layers = None):
         if s.tok_type_bias != None:
             y = add_bias(s.tok_type_bias, y)
         y = s.emb_norm(y)
-        rows = None
         rel_table = None
         if s.rel_bias != None:
-            rows = struct(perm = inputs.row_permutation(), csr = inputs.lane_indptr())
             rel_table = ops.elemwise.relative_bucket_bias(inputs, s.rel_bias, pos_len, c.rel_buckets, 128.0, True)
         for layer in s.layers:
-            y = layer(y, inputs, rows, rel_table)
-        output("embeddings", pooled_embedding(y, inputs, c.pooling))
-
-    # Imported to `target`: the table at the compute dtype, the projections at
-    # the target.
-    def precisions(target):
-        return {"table": compute(target)}
+            y = layer(y, rel_table)
+        output("embeddings", pooled_embedding(y, c.pooling))
 
     # The context it serves: the rows of its learned position table, which
     # are the tokens its release reads (its specials among them). Its
@@ -137,7 +122,6 @@ def bert(c, layers = None):
     return program(
         s,
         forward,
-        precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
         meta = {"context": pos_len},
     )
@@ -225,7 +209,7 @@ SIZES = {
 
 def config(size = "all_minilm_l6_v2", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     return sized("BERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
 

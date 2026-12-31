@@ -68,8 +68,6 @@ pub enum Delivery {
     Streamed,
 }
 
-pub use state::HybridBoundarySnapshot;
-
 /// The pages a prefill sealed, left in the executor's cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pages {
@@ -81,10 +79,7 @@ pub struct Pages {
     /// Where the pages are held for an in-place read, if they are.
     #[serde(default)]
     pub held: Option<HeldPages>,
-    /// Optional hybrid recurrent/windowed boundary snapshot at `start + count * page_size`.
-    #[serde(default)]
-    pub hybrid: Option<HybridBoundarySnapshot>,
-    /// When set, the prefill shard(s) pushed KV (+ hybrid) pages directly to this
+    /// When set, the prefill shard(s) pushed KV pages directly to this
     /// TCP `pie-pool` endpoint via `ShardMutation::ExportKvToPool`.
     #[serde(default)]
     pub pool: Option<String>,

@@ -40,7 +40,7 @@ echo "== inferlets (wasm32-wasip3)"
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
-"$ztensor" import --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 -a trunk_dtype=u4g64 "$work/snapshot" --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 --precision u4g64 "$work/snapshot" --out "$artifact"
 
 lang_toml=""
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
@@ -67,7 +67,7 @@ listen = "127.0.0.1:$port"
 [model]
 name = "default"
 arch = "qwen35.poem"
-args = { size = "d0p8b", vision = false, hidden = 256, layers = 4, q_heads = 4, head_dim = 64, rotary_dim = 32, k_heads = 4, v_heads = 8, inter = 512, trunk_dtype = "u4g64" }
+args = { size = "d0p8b", vision = false, hidden = 256, layers = 4, q_heads = 4, head_dim = 64, rotary_dim = 32, k_heads = 4, v_heads = 8, inter = 512 }
 weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"

@@ -1,0 +1,52 @@
+# How a release of Apertus is read onto the program `models/apertus.poem`
+# makes: Transformers' safetensors under `model.`, as released (bf16). Each
+# weight is read under its canonical name, the path of its field in the
+# model's state.
+
+load("./lib/chat.poem", "templated")
+load("./lib/codec.poem", "read_weight")
+load("./lib/rope.poem", "computes")
+
+def read_hf(b, s):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    read_weight(b, s.final_norm.w, "model.norm.weight")
+    if s.head != None:
+        read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        read_weight(b, w.attn_norm.w, n("attention_layernorm.weight"))
+        read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
+        read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
+        read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
+        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
+        read_weight(b, w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+        read_weight(b, w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+        read_weight(b, w.mlp_norm.w, n("feedforward_layernorm.weight"))
+        read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
+        read_weight(b, w.mlp.alpha_p, n("mlp.act_fn.alpha_p"))
+        read_weight(b, w.mlp.alpha_n, n("mlp.act_fn.alpha_n"))
+        read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
+
+def checkpoints(b, s, c):
+    """The formats an Apertus release is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.layers.0.mlp.act_fn.alpha_p"),
+            # The 0.5B's instruct tune states a rope stretched once, which is
+            # none. A base release has no chat template, and ends a text on
+            # another token.
+            states = dict(
+                computes(c.theta, c.eps, c.rope_factor or 1.0),
+                eos_token_id = telltale(2 if c.format == None else 68),
+                **templated(c, {})
+            ),
+            extra = read_hf,
+        ),
+    ]
+
+def serves(c):
+    """The file that answers for its release."""
+    return "turns.wasm" if c.format == None else "apertus.wasm"

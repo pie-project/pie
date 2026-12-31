@@ -20,6 +20,7 @@ export const modelStub = {
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
+  adapters: (): string[] => ['terse'],
   switches: (): Array<{ name: string; values: string[] }> => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
     inputs: switches.some(([k, v]) => k === 'mode' && v === 'denoise')
@@ -109,6 +110,15 @@ export const sessionStub = {
   receiveFileBlocking: () => {
     const data = sessionSpy.filesToReceive.shift();
     return data && new Blob(data);
+  },
+};
+
+// ── pie:inferlet/system ─────────────────────────────────────────────────────
+
+export const systemStub = {
+  sharedBlocking: (name: string) => {
+    if (name.includes('/')) throw new Error("a name is one file's, not a path");
+    return name === 'words' ? new Blob(new Uint8Array([1, 2])) : undefined;
   },
 };
 
@@ -219,6 +229,9 @@ export const forwardStub = {
     ForwardPassStub.submitted.push([on, [...slots]]);
   },
   park: () => {},
+  adapter: (name?: string) => {
+    if (name !== undefined && !modelStub.adapters().includes(name)) throw new Error(`no adapter \`${name}\` is served`);
+  },
 };
 
 // ── pie:inferlet/grammar, media ─────────────────────────────────────────────

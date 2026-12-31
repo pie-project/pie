@@ -20,7 +20,7 @@ def forward(s, inputs):
     pair = ops.linear.matmul(x, s.pair)
     latent, tail = ops.gather.split_cols(pair, 512)
     x = ops.gather.concat_cols([rmsnorm(latent, s.norm, 1e-5), tail, x])
-    output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(x.read(), s.head))
 
 def model():
     return program(struct(

@@ -1,23 +1,26 @@
-# Dots3 NOTE as a program (the text half of the released model):
-# `def model(size, layers, experts)` is the program its arguments name,
-# `dots3_note(c)` the model of dimensions `c`, each size's in `SIZES`; a
-# release is read onto it by importers/dots3_note.poem. Latent attention (MLA) with
-# interleaved rope and a sigmoid gate a head, full layers (`c.full`, ranked
-# by a lightning indexer) between windowed sliding ones (`c.sliding`), a
-# leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
-# shared one. Its weights state no dtype: the deployment's precisions hold
-# them; its latent rows and index keys are kept at the deployment's kv
-# dtype. A deployment imports its weights to the dtype its `weights` knob
-# states, the router (the group `router`) kept at the compute dtype. A
-# miniature (`layers`, `experts`) reads the first layers and experts of the
-# whole model's checkpoint.
+# Dots3 NOTE as a program: `def
+# model(size, layers, experts, vision, audio)` is the program its arguments
+# name, `dots3_note(c)` the model of dimensions `c`, each size's in `SIZES`; a
+# release is read onto it by importers/dots3_note.poem. Latent attention (MLA)
+# with interleaved rope and a sigmoid gate a head, full layers (`c.full`,
+# ranked by a lightning indexer) between windowed sliding ones (`c.sliding`),
+# a leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
+# shared one. Its picture tower, a ViT whose last blocks route each patch to
+# two of ever more experts, is the part `vision`; its sound tower the part
+# `audio`. A miniature (`layers`, `experts`) reads the
+# first layers and experts of the whole model's checkpoint. It drafts by its
+# MTP head, the part `mtp`, a sliding dense layer over a table of its own,
+# where `drafter` names it.
 
-load("./lib/attn.poem", "attend_mla", "index_rope")
+load("./lib/attn.poem", "attend_latent", "index_rope")
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
-load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
-load("./lib/peft.poem", "residual_lora")
+load("./lib/heard.poem", "hears")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 load("./lib/sizes.poem", "amended", "sized", "published")
+load("./lib/speech.poem", "audio_convolver")
 
 # Dots3 NOTE's tokenizer: Qwen 2's byte-level BPE (NFC, its split), its
 # 151643 merges' vocabulary then 85 added tokens, each pinned where the
@@ -120,23 +123,20 @@ def indexer(c, a):
     index_width = c.index_heads * c.index_head_dim
     rope_dim = a.qk_rope_head_dim
     s = struct(
-        q_proj = linear(a.q_lora_rank, index_width, group = "proj"),
-        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
-        weights_proj = linear(c.hidden, c.index_heads, group = "proj"),
+        q_proj = linear(a.q_lora_rank, index_width),
+        k_proj = linear(c.hidden, c.index_head_dim),
+        weights_proj = linear(c.hidden, c.index_heads),
         k_norm = layernorm(c.index_head_dim, eps = c.index_norm_eps),
         keys = state([tokens, c.index_head_dim]),
     )
 
     def forward(s, x, q_a, inputs):
-        keys = inputs.kv(s.keys)
         positions = inputs.positions()
-        write_page = inputs.write_page(s.keys)
-        write_offset = inputs.write_offset(s.keys)
         k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, rope_dim, a.theta)
-        ops.attn.index_kv_append(k, keys, write_page, write_offset)
+        ops.attn.index_kv_append(k, s.keys)
         q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, a.theta)
         scores = s.weights_proj(x)
-        return ops.attn.index_topk(q, scores, keys, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+        return ops.attn.index_topk(q, scores, s.keys, c.index_heads, c.index_head_dim, c.index_top_k, 1)
 
     return module(s, forward)
 
@@ -149,24 +149,21 @@ def attention(c, a, window = None, ix = None):
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     rope_dim = a.qk_rope_head_dim
     s = struct(
-        q_a_proj = linear(c.hidden, a.q_lora_rank, group = "proj"),
+        q_a_proj = linear(c.hidden, a.q_lora_rank),
         q_a_norm = rmsnorm(a.q_lora_rank, eps = c.norm_eps),
-        q_b_proj = linear(a.q_lora_rank, a.heads * qk_head_dim, group = "proj"),
-        kv_a_proj = linear(c.hidden, a.kv_lora_rank + rope_dim, group = "proj"),
+        q_b_proj = linear(a.q_lora_rank, a.heads * qk_head_dim),
+        kv_a_proj = linear(c.hidden, a.kv_lora_rank + rope_dim),
         kv_a_norm = rmsnorm(a.kv_lora_rank, eps = c.norm_eps),
         k_pe_norm = rmsnorm(rope_dim, eps = c.norm_eps),
-        kv_b_proj = linear(a.kv_lora_rank, a.heads * (a.qk_nope_head_dim + a.v_head_dim), group = "proj"),
-        gate = linear(c.hidden, a.heads, group = "proj"),
-        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv_b_proj = linear(a.kv_lora_rank, a.heads * (a.qk_nope_head_dim + a.v_head_dim)),
+        gate = linear(c.hidden, a.heads),
+        o_proj = linear(v_width, c.hidden),
         kv = state([tokens, [a.kv_lora_rank, rope_dim]]),
         indexer = ix,
     )
 
     def forward(s, x, inputs):
-        pages = inputs.kv(s.kv)
         positions = inputs.positions()
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
 
         q_a = s.q_a_norm(s.q_a_proj(x))
         q_b = s.q_b_proj(q_a)
@@ -177,16 +174,22 @@ def attention(c, a, window = None, ix = None):
         kv_c_raw, k_pe = ops.gather.split_cols(kv_a, a.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
         k_pe = ops.elemwise.rope(s.k_pe_norm(k_pe), positions, rope_dim, a.theta, rotary.last(rope_dim, interleaved = True))
-        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+        ops.attn.mla_kv_append(kv_c, k_pe, s.kv)
 
         q_nope, q_pe = ops.attn.mla_split_q_b(q_b, a.heads, a.qk_nope_head_dim, rope_dim)
         q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, a.theta, rotary.last(rope_dim, interleaved = True))
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
 
         # A selection's lanes read the keys it picked; the rest their window.
-        scored = attend_mla(
-            q, q_pe, inputs, s.kv, a.heads, a.kv_lora_rank, sm_scale,
-            window = window, selection = selection,
+        scored = attend_latent(
+            q,
+            q_pe,
+            s.kv,
+            a.heads,
+            a.kv_lora_rank,
+            sm_scale,
+            window = window,
+            selection = selection,
         )
 
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
@@ -197,25 +200,22 @@ def attention(c, a, window = None, ix = None):
 
 def decoder_layer(l, c):
     """Pre-norm MLA decoder layer: indexed full attention or windowed sliding
-    attention, LoRA-adapted, followed by a dense or routed SwiGLU MLP."""
+    attention, followed by a dense or routed SwiGLU MLP."""
     if l in c.full_layers:
         attn = attention(c, c.full, ix = indexer(c, c.full))
     else:
         attn = attention(c, c.sliding, window = c.window)
     mlp = (
-        swiglu(c.hidden, c.dense_inter, group = "proj")
+        swiglu(c.hidden, c.dense_inter)
         if l < c.dense_layers
         else moe(
             c.hidden,
             c.moe_inter,
             c.experts,
             c.top_k,
-            None,
             score = routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = True,
-            shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
-            group = "experts",
-            router_group = "router",
+            shared = swiglu(c.hidden, c.shared_inter),
         )
     )
     s = struct(
@@ -223,48 +223,223 @@ def decoder_layer(l, c):
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs))
+        o = s.attn(x, inputs)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
-def dots3_note(c):
-    """The Dots3 NOTE text model of dimensions `c`."""
+# The release's normalization of a picture's channels (CLIP's).
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
+
+# How a picture is read: in whole blocks.
+PICTURE = {
+    "frame": {"smart": {"factor": 28, "min_pixels": 3136, "max_pixels": 1016064}},
+    "filter": "bicubic",
+    "span": ["<|img|>", "<|imgpad|>", "<|endofimg|>"],
+}
+
+def vision_block(v, experts):
+    """A pre-norm block: RMS-normed queries and keys turned by a patch's row
+    and column, then a SwiGLU, or one of `experts` where there are any."""
+    th = v.hidden
+    hd = th // v.heads
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        norm1 = rmsnorm(th, eps = v.eps),
+        qkv = linear(th, 3 * th),
+        q_norm = rmsnorm_head(hd, eps = v.eps),
+        k_norm = rmsnorm_head(hd, eps = v.eps),
+        proj = linear(th, th),
+        norm2 = rmsnorm(th, eps = v.eps),
+        mlp = moe(
+            th,
+            v.moe_inter,
+            experts,
+            v.top_k,
+            router_f32 = True,
+            score = routing.sigmoid(renormalize = True, scaling = 1.0),
+            bias = True,
+            apart = True,
+        ) if experts else swiglu(th, v.inter),
+    )
+
+    def forward(s, y, at):
+        q, k, value = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
+        q, k = ops.elemwise.rope(s.q_norm(q), at, hd, v.theta, rotary.mrope([0, hd // 4, hd // 4], "blocked", hd), k = s.k_norm(k))
+        o = ops.attention(q, k, value, hd, f32(1.0 / f32(sqrt(hd))))
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.mlp(s.norm2(y)), y)
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    """The picture tower of dimensions `v`, four patches a token of the
+    trunk's `out` columns."""
+    th = v.hidden
+    merged = v.merge * v.merge * th
+    s = struct(
+        patch_embed = linear(3 * v.patch * v.patch, th, bias = True),
+        patch_norm = rmsnorm(th, eps = v.eps),
+        blocks = [vision_block(v, n) for n in v.experts],
+        norm = rmsnorm(th, eps = v.eps),
+        merge_norm = layernorm(th, eps = 1e-6),
+        fc1 = linear(merged, merged, bias = True),
+        fc2 = linear(merged, out, bias = True),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * v.patch * v.patch), MEAN, STD, "chw", 1)
+        at = inputs.patch_positions()
+        y = s.patch_norm(s.patch_embed(x))
+        for b in s.blocks:
+            y = b(y, at)
+        y = ops.gather.merge_rows(s.merge_norm(s.norm(y)), v.merge)
+        return s.fc2(ops.elemwise.gelu(s.fc1(y), False))
+
+    return module(s, forward)
+
+def audio_layer(a):
+    """A pre-norm block over a piece of a clip, each row reading them all: its
+    queries and keys turned by the row's place in the piece."""
+    w = a.hidden
+    hd = w // a.heads
+    s = struct(
+        attn_norm = rmsnorm(w, eps = 1e-6),
+        q = linear(w, w, bias = True),
+        k = linear(w, w),
+        v = linear(w, w, bias = True),
+        o = linear(w, w, bias = True),
+        mlp_norm = rmsnorm(w, eps = 1e-6),
+        gate_up = linear(w, 2 * a.inter, bias = True),
+        down = linear(a.inter, w, bias = True),
+    )
+
+    def forward(s, y, positions):
+        n = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.q(n), positions, hd, a.theta, rotary.partial(hd // 2), k = s.k(n))
+        o = ops.attention(q, k, s.v(n), hd, f32(1.0 / f32(sqrt(hd))), within = "stream")
+        y = residual_add(s.o(o), y)
+        return residual_add(s.down(glu(s.gate_up(s.mlp_norm(y)), gating.swiglu(), a.inter)), y)
+
+    return module(s, forward)
+
+def audio_encoder(a, out):
+    """The convolutions' rows of a piece through the layers, then to the
+    trunk's `out` columns."""
+    w = a.hidden
+    s = struct(
+        layers = [audio_layer(a) for _ in range(a.depth)],
+        norm = rmsnorm(w, eps = 1e-6),
+        out_norm = layernorm(w, eps = 1e-5),
+        fc1 = linear(w, out, bias = True),
+        fc2 = linear(out, out, bias = True),
+    )
+
+    def forward(s, arm):
+        positions = arm.positions()
+        y = arm.input("rows", "row", w)
+        for layer in s.layers:
+            y = layer(y, positions)
+        y = s.fc2(ops.elemwise.gelu(s.fc1(s.out_norm(s.norm(y))), False))
+        output("hidden", y)
+
+    return module(s, forward)
+
+def audio_tower(a, out):
+    """A clip's log-mel, 60 s of it at a time, through three strided
+    convolutions (`audio.conv`) and the encoder (`audio.encode`)."""
+    s = struct(
+        conv = audio_convolver(a, most(a.audio_mels * a.audio_chunk)),
+        encoder = audio_encoder(a, out),
+    )
+
+    def forward(s, arm):
+        s.encoder(arm)
+
+    return module(s, forward)
+
+def hearing(a):
+    """What the tower `a` hears (`meta.audio`): Whisper's log-mel, each
+    `a.audio_chunk` frames of a clip heard as one of its own."""
+    return {
+        "rate": 16000,
+        "mels": a.audio_mels,
+        "n_fft": 400,
+        "hop": 160,
+        # A piece's log-mel is a whole one's, silence past its samples.
+        "pad_to": 160 * a.audio_chunk,
+        "chunk": a.audio_chunk,
+        "chunks_a_pass": 1,
+        "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]],
+        "alone": True,
+        "span": ["<|audio_comp_start|>", "<|audio_comp_pad|>", "<|audio_comp_end|>"],
+    }
+
+def dots3_note(c):
+    """The Dots3 NOTE model of dimensions `c`."""
+    drafts = c.drafter == "mtp"
+    draft = lambda: mtp(
+        c,
+        attention(c, c.sliding, window = c.window),
+        swiglu(c.hidden, c.dense_inter),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        attend = lambda attn, x, rows, positions: attn(x, rows),
+    )
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tower = vision_tower(c.vision, c.hidden) if c.vision != None else None,
+        ear = audio_tower(c.audio, c.hidden) if c.audio != None else None,
+        mtp = draft() if drafts else None,
+        mtp_embed = embed(c.vocab, c.hidden) if drafts else None,
         tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
-        y = s.embed(inputs.tokens())
+        towered = s.tower(inputs) if s.tower != None else None
+        if s.ear != None:
+            text = hears(inputs, s.ear, c.hidden, conv = s.ear.conv)
+            inputs = text.rows
+            y = s.embed(text.spoken.tokens())
+            if towered != None:
+                y = text.seat(y, towered)
+            y = merge([text.heard, y])
+        else:
+            y = s.embed(inputs.tokens())
+            if towered != None:
+                y = y.on(fact.media).place(towered).everywhere()
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
-
-    # Imported to `target`: the router at the compute dtype.
-    def precisions(target):
-        return {"router": compute(target)}
+        x = s.final_norm(y).read()
+        logits = ops.linear.lm_head(x, s.head)
+        if s.mtp != None:
+            s.mtp(inputs, x, logits, s.mtp_embed, s.head)
+        output("logits", logits)
 
     return program(
         s,
         forward,
-        precisions = precisions,
-        meta = published(c),
+        drafting = ["mtp"],
+        parts = {
+            name: held
+            for name, held, here in [("vision", "tower", c.vision != None), ("audio", "ear", c.audio != None), ("mtp", ["mtp", "mtp_embed"], drafts)]
+            if here
+        },
+        media = {"vision": media.image(patch = c.vision.patch, block = c.vision.merge, mrope = False, mean = MEAN, std = STD)} if c.vision != None else {},
+        # Whether it takes pictures.
+        meta = published(c, ({"picture": PICTURE} if c.vision != None else {}) | ({"audio": hearing(c.audio)} if c.audio != None else {}) | ({"draft": {"depth": 1}} if drafts else {})),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
-    # Dots3 NOTE (dots-studio/dots3-note-prev), its text half: 46 layers, the
+    # Dots3 NOTE (dots-studio/dots3-note-prev), 46 layers, the
     # first and every fourth after it full (indexed) attention, the rest
     # sliding; one dense layer, then 256 routed experts, eight a token, beside a
     # shared one.
@@ -304,24 +479,55 @@ SIZES = {
         shared_inter = 1536,
         scaling = 1.0,
         norm_eps = 1e-5,
+        vision = struct(
+            hidden = 1536,
+            heads = 24,
+            inter = 4224,
+            moe_inter = 2112,
+            # Each block's experts, none in the first 25.
+            experts = [0] * 25 + list(range(4, 65, 4)) + [64],
+            top_k = 2,
+            patch = 14,
+            merge = 2,
+            theta = 10000.0,
+            eps = 1e-5,
+        ),
+        audio = struct(
+            depth = 32,
+            hidden = 1280,
+            heads = 20,
+            inter = 5120,
+            theta = 10000.0,
+            # Its convolutions, by the names `audio_convolver` reads.
+            audio_mels = 128,
+            audio_bands = 16,
+            audio_channels = 480,
+            audio_width = 1280,
+            audio_chunk = 6000,
+        ),
     ),
 }
 
-def config(size = "prev", layers = None, experts = None, **overrides):
+def config(size = "prev", drafter = None, layers = None, experts = None, vision = True, audio = True, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides, format = "dots")
+    if drafter not in [None, "mtp"]:
+        fail("Dots3 NOTE drafts by `mtp`, not `{}`".format(drafter))
+    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides, format = "dots", context = 524288, drafter = drafter)
     if layers != None:
         c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
     if experts != None:
         c = amended(c, experts = experts)
-    return c
+    if not vision:
+        c = amended(c, vision = None)
+    return c if audio else amended(c, audio = None)
 
-def model(size = "prev", layers = None, experts = None, **overrides):
+def model(size = "prev", drafter = None, layers = None, experts = None, vision = True, audio = True, **overrides):
     """Dots3 NOTE of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given: a miniature reading
     its checkpoint's first layers and experts (`layers = 6, experts = 16`:
     two full layers, the dense one first, three sliding ones, then a full
-    one), its routers as wide as its experts."""
-    return dots3_note(config(size = size, layers = layers, experts = experts, **overrides))
+    one), its routers as wide as its experts; with its picture tower unless
+    `vision` is false and its sound tower unless `audio` is; drafting by `drafter` (`"mtp"`)."""
+    return dots3_note(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, audio = audio, **overrides))

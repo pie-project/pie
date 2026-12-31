@@ -4,8 +4,10 @@
 //! they read before; and an evacuation is all or nothing, a move its
 //! rebind refuses leaving every chunk as it stood.
 
-use backend_gpu::backend::Buffer as _;
+use backend_gpu::backend::{Buffer as _, Failing};
+use engine::ChannelId;
 use engine::chunk::Evacuation;
+use engine::program::InstanceId;
 use engine::program::{Rebind, ScratchPlace};
 use eta_ir::registry::GeometryClass;
 
@@ -199,6 +201,84 @@ fn an_evacuation_refused_at_its_rebind_moves_nothing() {
         bound.pass(a, &channels, 3).0,
         bound.argmax(3),
         "A fires on after the refusal"
+    );
+    let _ = std::fs::remove_dir_all(&bound.loaded.dir);
+}
+
+/// A bound instance, the chunk its tables lie in, and an evacuation moving
+/// it onto a free chunk, filled first.
+struct Moving {
+    bound: Bound,
+    instance: InstanceId,
+    channels: Vec<ChannelId>,
+    evacuation: Evacuation,
+}
+
+fn moving(name: &str) -> Option<Moving> {
+    let mut bound = bound(name)?;
+    let (instance, channels, binding) = bound.bind(1);
+    let per = bound.slots.instance.expect("an Instance shape").per_chunk;
+    let tables = binding.instance_slots[0] / per;
+    assert!(
+        (binding.instance_slots.iter()).all(|&slot| slot / per == tables),
+        "its tables lie in one chunk: {:?}",
+        binding.instance_slots
+    );
+    assert_eq!(bound.pass(instance, &channels, 5).0, bound.argmax(5));
+    let pools = bound.loaded.engine.loaded().expect("loaded").pools();
+    let free = tables - 20;
+    let (buffer, at) = pools.chunk_place(free).expect("the free chunk's place");
+    let fill = vec![0x7f; pools.chunk_facts().chunk_bytes as usize];
+    buffer.write_shared(at, &fill).expect("the chunk fills");
+    let onto = pools
+        .chunk_table()
+        .physical(free)
+        .expect("it lies somewhere");
+    Some(Moving {
+        bound,
+        instance,
+        channels,
+        evacuation: Evacuation {
+            moves: vec![(tables, onto)],
+        },
+    })
+}
+
+/// An evacuation whose copies the queue refuses, or takes and does not
+/// land, leaves the chunk table and the guests' claims as they stood: what
+/// was to move reads on from where it lies, and the same evacuation is taken
+/// the next time.
+#[test]
+fn an_evacuation_that_does_not_land_leaves_the_table_as_it_stood() {
+    let Some(Moving {
+        mut bound,
+        instance,
+        channels,
+        evacuation,
+    }) = moving("guest-state-evacuate-unlanded")
+    else {
+        return;
+    };
+    let table =
+        |bound: &Bound| engine::Pool::chunk_table(&bound.loaded.engine).expect("the chunk table");
+    let stood = table(&bound);
+    for (how, token) in [(Failing::Refused, 9), (Failing::Unlanded, 3)] {
+        let engine = &mut bound.loaded.engine;
+        (engine.loaded().expect("loaded").device()).fail_next(how);
+        engine::Pool::evacuate(engine, &evacuation).expect_err("its copies do not land");
+        assert_eq!(table(&bound), stood, "{how:?}: the table stands");
+        assert_eq!(
+            bound.pass(instance, &channels, token).0,
+            bound.argmax(token),
+            "{how:?}: it fires on from where it lies"
+        );
+    }
+    engine::Pool::evacuate(&mut bound.loaded.engine, &evacuation).expect("it lands now");
+    assert_ne!(table(&bound), stood);
+    assert_eq!(
+        bound.pass(instance, &channels, 2).0,
+        bound.argmax(2),
+        "it fires on from where it went"
     );
     let _ = std::fs::remove_dir_all(&bound.loaded.dir);
 }

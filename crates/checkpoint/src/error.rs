@@ -27,8 +27,11 @@ impl From<ztensor::Error> for Error {
             ztensor::Error::Unsupported(_) => Self::Unsupported(err.to_string()),
             ztensor::Error::Reject {
                 rule: ztensor::Rule::Version,
-                ..
-            } => Self::Unsupported(err.to_string()),
+                detail,
+            } => Self::Checkpoint(format!(
+                "another pie wrote it ({detail}). {}",
+                crate::file::serve::REIMPORT
+            )),
             _ => Self::Checkpoint(err.to_string()),
         }
     }

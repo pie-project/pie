@@ -104,6 +104,7 @@ impl<B: Serve> engine::load::check::Bench for Bench<B> {
             profile: None,
             page_size: PAGE,
             context: context.next_multiple_of(PAGE),
+            declared: None,
             slots,
             runahead: engine::runahead::Runahead::F1,
             device: &self.device,

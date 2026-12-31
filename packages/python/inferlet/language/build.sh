@@ -27,7 +27,8 @@ else
     "componentize-py 0.25."*) ;;
     *)
       if command -v uv >/dev/null 2>&1; then
-        cpy=(uv tool run --from "componentize-py$held" componentize-py)
+        # Under uv's own Python: macOS kills it under Apple's.
+        cpy=(uv tool run --python-preference only-managed --from "componentize-py$held" componentize-py)
       else
         echo "componentize-py 0.25.x not found; \`uv tool install 'componentize-py$held'\` installs it" >&2
         exit 1
@@ -48,5 +49,9 @@ esac
 mkdir -p "$(dirname "$out")"
 
 echo "== componentize ($("${cpy[@]}" --version))"
-(cd "$work" && "${cpy[@]}" -d "$root/crates/inferlet/wit" -w inferlet componentize -p "$work" -o "$out" app)
+(cd "$work" && "${cpy[@]}" -d "$root/crates/inferlet/wit" -w inferlet componentize -p "$work" -o "$out" app) || {
+  status=$?
+  [ "$status" != 137 ] || echo "killed: macOS kills componentize-py under its own /usr/bin/python3; run it under another Python (uv's: UV_PYTHON_PREFERENCE=only-managed)" >&2
+  exit "$status"
+}
 ls -la "$out"

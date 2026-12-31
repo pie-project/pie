@@ -188,7 +188,7 @@ fn an_mhc_norm_read_elsewhere_stays_written() {
 /// conv's output handed to `read` as well when it is given.
 fn gdn_step(p: &Pattern, read_conv: bool) -> poem::Value {
     let qkvz = p.rows("qkvz", 6 * 128);
-    let (qkv, z) = gather::split_rows(&qkvz, 4 * 128);
+    let (qkv, _) = gather::split_rows(&qkvz, 4 * 128);
     let conv = ssm::causal_conv1d(
         &qkv,
         &p.weight("conv", [4 * 128, 4]),
@@ -201,7 +201,7 @@ fn gdn_step(p: &Pattern, read_conv: bool) -> poem::Value {
         &p.weight("dt_bias", [2]),
         &p.weight("a_log", [2]),
     );
-    let y = ssm::gated_delta(&conv, &z, &gates, p.cache("state"), 1, 2, 128, 128);
+    let y = ssm::gated_delta(&conv, &gates, p.cache("state"), 1, 2, 128, 128);
     if read_conv {
         elemwise::silu(&conv);
     }

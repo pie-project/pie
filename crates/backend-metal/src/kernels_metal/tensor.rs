@@ -285,6 +285,30 @@ pub enum BankFormat {
     /// Block FP8: e4m3 codes, one a byte, under one f32 factor a tile of 128
     /// rows by 128 codes.
     TileFp8,
+    /// E4m3 codes under one f32 factor a 128 along each row.
+    RowFp8,
+    /// E4m3 codes under one e8m0 exponent a tile of 128 rows by 128 codes.
+    Fp8b128,
+    /// E4m3 codes under one e8m0 exponent a tile of 32 rows by 32 codes.
+    Fp8b32,
+}
+
+impl BankFormat {
+    /// The number the block kernels know this format by (`linear/fp_codes.h`);
+    /// `None` of affine codes, which their group and width tell apart.
+    #[must_use]
+    pub const fn block(self) -> Option<u32> {
+        match self {
+            Self::Affine => None,
+            Self::Mxfp4 => Some(1),
+            Self::Nvfp4 => Some(2),
+            Self::Mxfp8 => Some(3),
+            Self::TileFp8 => Some(4),
+            Self::RowFp8 => Some(7),
+            Self::Fp8b128 => Some(8),
+            Self::Fp8b32 => Some(9),
+        }
+    }
 }
 
 impl Bank {
@@ -295,17 +319,26 @@ impl Bank {
 
     /// The format of this bank's codes, by its planes: zero points make it
     /// affine, tensor scales NVFP4; e8m0 exponents a 32 make it MXFP4 at four
-    /// bits and MXFP8 at eight; f32 factors a 128 make it block FP8. `None` for a
-    /// bank of no format the routed kernels read.
+    /// bits and MXFP8 at eight, or FP8 in square blocks where a row of them covers
+    /// several of the codes'; f32 factors a 128 make it block FP8, or row FP8 where
+    /// each row has its own. `None` for a bank of no format a kernel reads.
     #[must_use]
     pub fn format(&self) -> Option<BankFormat> {
         let exponents = matches!(self.scales.dtype, Dtype::E8m0 | Dtype::U8);
+        // (a routed bank's planes may lie an expert a row: as wide as its codes)
+        let own = self.scales.rows == self.codes.rows
+            && self.scales.width == self.codes.width.div_ceil(self.group.max(1));
         match (self.biases, self.gains, self.group, self.bits) {
             (Some(_), None, _, _) => Some(BankFormat::Affine),
             (None, Some(_), 16, 4) if self.scales.dtype == Dtype::E4m3 => Some(BankFormat::Nvfp4),
             (None, None, 32, 4) if exponents => Some(BankFormat::Mxfp4),
-            (None, None, 32, 8) if exponents => Some(BankFormat::Mxfp8),
-            (None, None, 128, 8) if self.scales.dtype == Dtype::F32 => Some(BankFormat::TileFp8),
+            (None, None, 32, 8) if exponents && own => Some(BankFormat::Mxfp8),
+            (None, None, 32, 8) if exponents => Some(BankFormat::Fp8b32),
+            (None, None, 128, 8) if exponents => Some(BankFormat::Fp8b128),
+            (None, None, 128, 8) if self.scales.dtype == Dtype::F32 => Some(match own {
+                true => BankFormat::RowFp8,
+                false => BankFormat::TileFp8,
+            }),
             _ => None,
         }
     }

@@ -10,6 +10,7 @@
 //! ([`packing_rowed`]).
 
 use crate::operands::Operands;
+use crate::ops::{Gather, Operation};
 use crate::trace::Trace;
 use crate::value::{Def, Dim, GeomKind, RuntimeInput, Ty, ValueId};
 
@@ -130,6 +131,32 @@ pub fn readout_rowed(trace: &Trace) -> Vec<bool> {
     rowed
 }
 
+/// Whether `op` reads a token's row beside a row read out, as one row
+/// (`rowed`: [`readout_rowed`]'s): it takes a lane's rows to be the ones it
+/// reads out. A gather by row is what reads them out, and pairs none.
+#[must_use]
+pub fn pairs_readouts(trace: &Trace, rowed: &[bool], op: &Operation) -> bool {
+    if matches!(op, Operation::Gather(Gather::Rows { .. })) {
+        return false;
+    }
+    let mut inputs = Vec::new();
+    op.inputs(&mut inputs);
+    let (mut tokens, mut readouts) = (false, false);
+    for v in inputs {
+        let at = v.0 as usize;
+        let Ty::Tensor { shape, .. } = &trace.values[at].ty else {
+            continue;
+        };
+        match shape.first() {
+            Some(Dim::Readouts) => readouts = true,
+            Some(Dim::Tokens | Dim::TokensTimes(_)) if rowed[at] => readouts = true,
+            Some(Dim::Tokens | Dim::TokensTimes(_)) => tokens = true,
+            _ => {}
+        }
+    }
+    tokens && readouts
+}
+
 #[cfg(test)]
 mod tests {
     use super::packing_rowed;
@@ -200,11 +227,10 @@ mod tests {
             facts: crate::Facts::default(),
             inputs: vec![],
             covers: vec![],
-            cover_hints: vec![],
             banks: vec![],
             ragged_axes: vec![],
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
         }
     }

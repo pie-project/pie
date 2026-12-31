@@ -291,6 +291,7 @@ impl Attended {
                     seek: f64::from(seek) * second,
                     temperature,
                     written: Some(how),
+                    speaker: None,
                 });
             }
             let told = if heard.text.is_empty() {

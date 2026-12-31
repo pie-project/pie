@@ -222,7 +222,7 @@ def main():
     p_diff.add_argument("--logits-b", help="Optional candidate raw f32 logits binary")
     p_diff.set_defaults(func=cmd_diff)
 
-    p_serve = sub.add_parser("serve", help="Collect teacher-forced top-1/logprobs from `pie serve` /v1/completions")
+    p_serve = sub.add_parser("serve", help="Collect teacher-forced top-1/logprobs from `pie-server` /v1/completions")
     p_serve.add_argument("--url", default="http://127.0.0.1:8080")
     p_serve.add_argument("--model", required=True)
     p_serve.add_argument("--tokens", required=True, help="Comma-separated token IDs")

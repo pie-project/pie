@@ -1,40 +1,60 @@
 //! A clip's samples: a WAV file (integer PCM of 8 to 32 bits, or 32/64-bit
-//! float, any channel count, any rate), mixed to mono and resampled to the
-//! rate a model hears. Other containers are named in the refusal, so a
-//! client knows what to send.
+//! float, any channel count, any rate) or a coded one (`sound`), told by its
+//! bytes, mixed to mono and resampled to the rate a model hears.
 
 use crate::front::Fault;
 
-fn refuse(message: impl Into<String>) -> Fault {
+pub(crate) fn refuse(message: impl Into<String>) -> Fault {
     Fault::Decode(message.into())
 }
 
-/// What `bytes` look like, for a file that is not a WAV.
-fn container(bytes: &[u8]) -> Option<&'static str> {
-    Some(match bytes {
-        [b'f', b'L', b'a', b'C', ..] => "FLAC",
-        [b'O', b'g', b'g', b'S', ..] => "Ogg",
-        [b'I', b'D', b'3', ..] | [0xff, 0xe0..=0xff, ..] => "MP3",
-        [0x1a, 0x45, 0xdf, 0xa3, ..] => "WebM",
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "MP4",
-        _ => return None,
-    })
+/// The rates a clip is read at.
+pub(crate) const RATES: std::ops::RangeInclusive<u32> = 1000..=768_000;
+/// The longest clip read, in seconds.
+pub(crate) const LONGEST: usize = 6 * 60 * 60;
+
+/// A sound file's samples, mono, at `rate` Hz, through the filter `by` names
+/// from the rate it was sent at. A coded one is resampled as it is decoded:
+/// its whole at its own rate may be many times what is heard of it.
+pub fn at_rate(
+    bytes: &[u8],
+    rate: u32,
+    by: impl Fn(u32) -> Filter,
+) -> crate::front::Result<Vec<f32>> {
+    let Some(kind) = crate::sound::kind(bytes) else {
+        let (samples, from) = wav(bytes)?;
+        return Ok(resample_by(&samples, from, rate, by(from)));
+    };
+    let (mut out, mut resampler) = (Vec::new(), None);
+    crate::sound::decode(bytes, kind, |samples, from| {
+        let resampler = resampler.get_or_insert_with(|| Resampler::new(from, rate, by(from)));
+        out.extend(resampler.push(samples));
+    })?;
+    if let Some(mut resampler) = resampler {
+        out.extend(resampler.finish());
+    }
+    Ok(out)
 }
 
-/// A WAV file's samples, mono, at `rate` Hz.
-pub fn wav(bytes: &[u8], rate: u32) -> crate::front::Result<Vec<f32>> {
-    let (samples, from) = wav_as_sent(bytes)?;
-    Ok(resample(&samples, from, rate))
-}
-
-/// A WAV file's samples, mono, at the rate it was sent at, and that rate:
+/// A sound file's samples, mono, at the rate it was sent at, and that rate:
 /// for a model that hears a clip as its release does before resampling it.
-pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
+pub fn as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
+    let Some(kind) = crate::sound::kind(bytes) else {
+        return wav(bytes);
+    };
+    let (mut out, mut rate) = (Vec::new(), 0);
+    crate::sound::decode(bytes, kind, |samples, from| {
+        out.extend_from_slice(samples);
+        rate = from;
+    })?;
+    Ok((out, rate))
+}
+
+fn wav(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(refuse(match container(bytes) {
-            Some(kind) => format!("the file is {kind}: send WAV (PCM or float)"),
-            None => "the file is not a WAV file".to_string(),
-        }));
+        return Err(refuse(
+            "the file is no sound read here: send WAV, FLAC, MP3, M4A, Ogg or WebM",
+        ));
     }
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
     let u32_at =
@@ -74,6 +94,13 @@ pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
     if channels == 0 || from_rate == 0 {
         return Err(refuse("the WAV file has no format chunk"));
     }
+    if !RATES.contains(&from_rate) {
+        return Err(refuse(format!(
+            "a WAV of {from_rate} Hz is not read: send {} to {} Hz",
+            RATES.start(),
+            RATES.end()
+        )));
+    }
     let width = usize::from(depth).div_ceil(8);
     let sample: fn(&[u8]) -> f32 = match (format, depth) {
         (1, 8) => |s| (f32::from(s[0]) - 128.0) / 128.0,
@@ -88,6 +115,9 @@ pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
             )));
         }
     };
+    if data.len() / (width * channels) / from_rate as usize > LONGEST {
+        return Err(refuse(format!("a WAV of over {} hours", LONGEST / 3600)));
+    }
     let frames: Vec<f32> = data
         .chunks_exact(width * channels)
         .map(|frame| frame.chunks_exact(width).map(sample).sum::<f32>() / channels as f32)
@@ -347,6 +377,7 @@ mod tests {
     fn clip_every_case() {
         every_pcm_depth_and_float_reads_to_the_same_samples();
         a_resampled_tone_keeps_its_band_and_images_none_above_it();
+        a_coded_tone_is_the_tone_and_a_broken_one_is_refused();
     }
 
     /// A WAV file of `frames`, each `channels` samples of `depth` bits.
@@ -360,7 +391,7 @@ mod tests {
         out.extend(channels.to_le_bytes());
         out.extend(rate.to_le_bytes());
         let block = channels * depth / 8;
-        out.extend((rate * u32::from(block)).to_le_bytes());
+        out.extend(rate.wrapping_mul(u32::from(block)).to_le_bytes());
         out.extend(block.to_le_bytes());
         out.extend(depth.to_le_bytes());
         out.extend(b"LIST");
@@ -378,27 +409,22 @@ mod tests {
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
+        assert_eq!(wav(&wav_of(1, 16, 1, rate, &pcm16)).unwrap().0, [0.5, -1.0]);
         assert_eq!(
-            wav(&wav_of(1, 16, 1, rate, &pcm16), rate).unwrap(),
-            [0.5, -1.0]
-        );
-        assert_eq!(
-            wav(&wav_of(1, 8, 1, rate, &[192, 0]), rate).unwrap(),
+            wav(&wav_of(1, 8, 1, rate, &[192, 0])).unwrap().0,
             [0.5, -1.0]
         );
         let pcm24 = [0x00, 0x00, 0x40, 0x00, 0x00, 0x80];
-        assert_eq!(
-            wav(&wav_of(1, 24, 1, rate, &pcm24), rate).unwrap(),
-            [0.5, -1.0]
-        );
+        assert_eq!(wav(&wav_of(1, 24, 1, rate, &pcm24)).unwrap().0, [0.5, -1.0]);
         let f32s: Vec<u8> = [0.5f32, -1.0]
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
-        assert_eq!(
-            wav(&wav_of(3, 32, 1, rate, &f32s), rate).unwrap(),
-            [0.5, -1.0]
-        );
+        assert_eq!(wav(&wav_of(3, 32, 1, rate, &f32s)).unwrap().0, [0.5, -1.0]);
+        // A rate no sound is recorded at is refused.
+        for rate in [1, 4_000_000_000] {
+            assert!(wav(&wav_of(1, 8, 1, rate, &[192, 0])).is_err());
+        }
     }
 
     /// A 1 kHz tone at 16 kHz, resampled to 24 kHz: the tone as it was, of
@@ -432,5 +458,46 @@ mod tests {
         };
         assert!(at(1000.0) > 0.45, "{}", at(1000.0));
         assert!(at(15_000.0) < 1e-3, "{}", at(15_000.0));
+    }
+
+    /// The tone each of `sound/`'s files was coded from, a quarter of a second
+    /// at 16 kHz; bare AAC has no word for the frame its coder led in with.
+    fn a_coded_tone_is_the_tone_and_a_broken_one_is_refused() {
+        let tone = |i: usize| -> f32 {
+            let edge = (i as f64 / 400.0).min((4000 - i) as f64 / 400.0).min(1.0);
+            let turn = std::f64::consts::TAU * 440.0 * i as f64 / 16_000.0;
+            (turn.sin() * edge * 12_000.0 / 32_768.0) as f32
+        };
+        let files: [(&str, &[u8], usize); 7] = [
+            ("FLAC", include_bytes!("sound/tone.flac"), 0),
+            ("MP3", include_bytes!("sound/tone.mp3"), 0),
+            ("MP4", include_bytes!("sound/tone.m4a"), 0),
+            ("AAC", include_bytes!("sound/tone.aac"), 1024),
+            ("Ogg", include_bytes!("sound/tone.ogg"), 0),
+            ("Ogg", include_bytes!("sound/tone.opus"), 0),
+            ("WebM", include_bytes!("sound/tone.webm"), 0),
+        ];
+        for (kind, file, lead) in files {
+            let read = at_rate(file, 16_000, |_| Filter::HANN).unwrap();
+            let heard = &read[lead..];
+            let off: f32 = (0..4000).map(|i| (heard[i] - tone(i)).powi(2)).sum();
+            // (a sample late it were off by 0.042; an MP3's coder turns it down
+            // by a 20th, and Opus's own decoder is two samples of 48 kHz late)
+            let off = (off / 4000.0).sqrt();
+            assert!(off < 0.035, "{kind}: off by {off}");
+            // (WebM's reader leaves on what its Opus padded the last frame by)
+            let padded = lead > 0 || kind == "WebM";
+            assert!(padded || read.len() == 4000, "{kind}: {}", read.len());
+            // Cut short or overwritten, it is read or refused, never a panic.
+            for cut in (0..file.len()).step_by(file.len() / 6) {
+                let _ = as_sent(&file[..cut]);
+                let mut broken = file.to_vec();
+                broken[cut..(cut + 5).min(file.len())].fill(0xa5);
+                let _ = as_sent(&broken);
+            }
+            let why = as_sent(&file[..file.len() / 12]).unwrap_err().to_string();
+            assert!(why.contains(kind), "{kind}: {why}");
+        }
+        assert!(as_sent(b"a text of some words").is_err());
     }
 }

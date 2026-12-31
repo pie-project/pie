@@ -20,7 +20,8 @@
 //! no rank holds a part of it; a recurrence that its slab is cut by head; a
 //! convolution whose channels feed heads that its taps are cut by channel;
 //! an append whose keys and values a padded split cut out of a projection
-//! the widths its heads carry before their zeros.
+//! the widths its heads carry before their zeros. What a row is packed as, at
+//! a quantized dtype, follows from the same ops ([`packed`]).
 
 use std::fmt;
 
@@ -38,7 +39,7 @@ use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::{DtypeValue, word};
 use crate::{Dtype, StateRows};
-use poem_ir::{Attn, Def, Gather, Operands, Operation, Ssm, Trace, ValueId};
+use poem_ir::{Attn, Def, Gather, KvRows, Operands, Operation, Ssm, Trace, ValueId};
 
 /// The token axis a per-token state's shape starts with: one row every
 /// `rate` tokens.
@@ -76,80 +77,6 @@ impl<'v> StarlarkValue<'v> for TokensAxis {
     }
 }
 
-/// A block-scaled row format a per-token state's rows are stored in: the
-/// dtype of a state whose every row is one such row, a u8 plane of its
-/// bytes (`kv_rows.fp8_mla576`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ProvidesStaticType, NoSerialize, Allocative)]
-pub enum RowFormat {
-    /// FlashMLA `fp8_ds_mla` rows: 512 dims in 584 bytes.
-    Fp8Mla576,
-    /// MXFP8 rows: 512 dims in 528 bytes.
-    Mx8,
-    /// NVFP4 compressed rows: 512 dims in 288 bytes.
-    Nv4,
-    /// FP4 index keys: 128 dims in 68 bytes.
-    Fp4Keys,
-    /// Standard FP8 rows: a byte a dim, of any width.
-    Fp8,
-}
-
-impl RowFormat {
-    const ALL: [RowFormat; 5] = [
-        Self::Fp8Mla576,
-        Self::Mx8,
-        Self::Nv4,
-        Self::Fp4Keys,
-        Self::Fp8,
-    ];
-
-    fn word(self) -> &'static str {
-        match self {
-            Self::Fp8Mla576 => "fp8_mla576",
-            Self::Mx8 => "mx8",
-            Self::Nv4 => "nv4",
-            Self::Fp4Keys => "fp4_keys",
-            Self::Fp8 => "fp8",
-        }
-    }
-
-    /// The dims a row encodes, where the format fixes them.
-    fn dims(self) -> Option<u64> {
-        match self {
-            Self::Fp8Mla576 | Self::Mx8 | Self::Nv4 => Some(512),
-            Self::Fp4Keys => Some(128),
-            Self::Fp8 => None,
-        }
-    }
-
-    /// The format of a row of `dims`.
-    fn rows(self, dims: u64) -> anyhow::Result<poem_ir::KvRows> {
-        Ok(match self {
-            Self::Fp8Mla576 => poem_ir::KvRows::Fp8Mla576,
-            Self::Mx8 => poem_ir::KvRows::Mx8,
-            Self::Nv4 => poem_ir::KvRows::Nv4,
-            Self::Fp4Keys => poem_ir::KvRows::Fp4Keys,
-            Self::Fp8 => poem_ir::KvRows::Fp8 {
-                width: u32::try_from(dims)?,
-            },
-        })
-    }
-}
-
-starlark_simple_value!(RowFormat);
-
-impl fmt::Display for RowFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "kv_rows.{}", self.word())
-    }
-}
-
-#[starlark_value(type = "kv_rows")]
-impl<'v> StarlarkValue<'v> for RowFormat {
-    fn equals(&self, other: Star<'v>) -> starlark::Result<bool> {
-        Ok(other.downcast_ref::<RowFormat>() == Some(self))
-    }
-}
-
 /// A state a layout declares: its name (its path, once the layout is
 /// named), whether it grows a row every `rate` tokens, the shape of a row
 /// (or of the whole slab) and its dtype.
@@ -163,8 +90,6 @@ pub struct StateDecl {
     /// A per-token state's planes, the dims of each a token.
     pub planes: Vec<u64>,
     pub dtype: Dtype,
-    /// The block-scaled format a per-token state's rows are stored in.
-    pub rows: Option<RowFormat>,
 }
 
 impl StateDecl {
@@ -197,16 +122,22 @@ impl fmt::Display for StateValue {
             }
             axes.insert(0, TokensAxis { rate }.to_string());
         }
-        let dtype = match s.rows {
-            Some(rows) => rows.to_string(),
-            None => format!("dtype.{}", word(s.dtype)),
-        };
-        write!(f, "state({:?}, [{}], {dtype})", s.name, axes.join(", "))
+        let dtype = word(s.dtype);
+        write!(
+            f,
+            "state({:?}, [{}], dtype.{dtype})",
+            s.name,
+            axes.join(", ")
+        )
     }
 }
 
 #[starlark_value(type = "state")]
-impl<'v> StarlarkValue<'v> for StateValue {}
+impl<'v> StarlarkValue<'v> for StateValue {
+    fn get_methods() -> Option<&'static starlark::environment::Methods> {
+        crate::star::kept::methods()
+    }
+}
 
 /// A positive count, an axis of a state's shape.
 fn count(axis: Star<'_>) -> anyhow::Result<u64> {
@@ -226,45 +157,39 @@ fn declare(builder: &mut GlobalsBuilder) {
     /// plane of the width that follows, as many planes as the axis after
     /// `tokens` counts, each of the width the rest make, or, where a list
     /// follows `tokens`, a plane of each width it lists. Any other shape is a
-    /// slab a sequence holds one of. A per-token state's dtype may be a
-    /// block-scaled row format (`kv_rows.v4`, ...): its one plane, of the
-    /// dims a row of the format encodes, is stored as the format's rows.
+    /// slab a sequence holds one of.
     ///
     /// A family keeping its kv at a dtype it is given (its `kv_dtype`
-    /// argument) states it, or the row format it keeps that dtype as; a
-    /// state stating none is kept at the deployment's kv dtype. A row format
-    /// packs a per-token state's listed planes into one plane of their summed
-    /// dims.
+    /// argument) states it; a per-token state stating none is kept at the
+    /// deployment's kv dtype, a slab at the dtype the program computes in.
+    /// How a quantized dtype's rows are packed follows from the op reading
+    /// them ([`packed`]), and is never stated.
     fn state<'v>(
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
         #[starlark(require = pos)] dtype: Option<Star<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StateValue> {
         crate::star::module::require_declare("state")?;
-        let (dtype, rows) = match dtype.filter(|d| !d.is_none()) {
+        let per_token =
+            (shape.items.first()).is_some_and(|first| first.downcast_ref::<TokensAxis>().is_some());
+        let dtype = match dtype.filter(|d| !d.is_none()) {
             Some(dtype) => {
-                if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
-                    (d.0, None)
-                } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
-                    (Dtype::U8, Some(*r))
-                } else {
-                    anyhow::bail!("a state's dtype is a dtype or a `kv_rows` format, not {dtype}");
-                }
+                let Some(d) = dtype.downcast_ref::<DtypeValue>() else {
+                    anyhow::bail!("a state's dtype is a dtype, not {dtype}");
+                };
+                d.0
             }
-            // Stating none, a state is kept at the deployment's kv dtype.
-            None => {
-                let kv = eval
-                    .extra
-                    .and_then(|e| e.downcast_ref::<DeployedKv>())
-                    .map(|kv| kv.0)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "a state states no dtype outside `def model`, where no deployment's \
-                             kv dtype is given"
-                        )
-                    })?;
-                (kv, None)
-            }
+            None if !per_token => crate::star::layout::own_dtype("a state")?,
+            None => eval
+                .extra
+                .and_then(|e| e.downcast_ref::<DeployedKv>())
+                .map(|kv| kv.0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a state states no dtype outside `def model`, where no deployment's kv \
+                         dtype is given"
+                    )
+                })?,
         };
         let mut axes = shape.items.into_iter();
         let per_token = match axes.clone().next() {
@@ -311,70 +236,66 @@ fn declare(builder: &mut GlobalsBuilder) {
         if per_token.is_some() && planes.is_empty() {
             anyhow::bail!("a per-token state holds at least one plane");
         }
-        // A row format packs a per-token state's planes into one row.
-        let planes = if rows.is_some() && planes.len() > 1 {
-            vec![planes.iter().sum()]
-        } else {
-            planes
-        };
-        if let Some(format) = rows {
-            let (Some(_), &[dims]) = (per_token, &planes[..]) else {
-                anyhow::bail!(
-                    "a state of {format} rows grows a row a token, one plane of the dims a \
-                     row encodes"
-                );
-            };
-            if let Some(fixed) = format.dims()
-                && fixed != dims
-            {
-                anyhow::bail!("{format} rows encode {fixed} dims, not {dims}");
-            }
-        }
         Ok(StateValue(StateDecl {
             name: String::new(),
             per_token,
             shape,
             planes,
             dtype,
-            rows,
         }))
     }
 }
 
-/// `state`, its `tokens` axis and the `kv_rows` formats.
+/// `state` and its `tokens` axis.
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     declare(builder);
     builder.set("tokens", TokensAxis { rate: 1 });
-    builder.namespace("kv_rows", |ns| {
-        for format in RowFormat::ALL {
-            ns.set(format.word(), format);
-        }
-    });
 }
 
-/// The states the layout `m` holds, in the order its paths walk them, each
-/// once.
-pub(crate) fn declared(m: Star<'_>) -> Vec<StateDecl> {
-    fn gather(v: Star<'_>, out: &mut Vec<StateDecl>) {
-        if let Some(s) = v.downcast_ref::<StateValue>() {
-            if !out.iter().any(|o| o.name == s.0.name) {
-                out.push(s.0.clone());
-            }
-        } else if let Some(m) = crate::star::module::Module::from_value(v) {
-            gather(m.state, out);
-        } else if let Some(s) = StructRef::from_value(v) {
-            s.iter().for_each(|(_, x)| gather(x, out));
-        } else if let Some(l) = ListRef::from_value(v) {
-            l.iter().for_each(|x| gather(x, out));
-        } else if let Some(t) = TupleRef::from_value(v) {
-            t.iter().for_each(|x| gather(x, out));
-        } else if let Some(d) = DictRef::from_value(v) {
-            d.iter().for_each(|(_, x)| gather(x, out));
-        }
+/// `each` of the states the layout `v` holds, in the order its paths walk them.
+fn walk(v: Star<'_>, each: &mut impl FnMut(&StateDecl)) {
+    if let Some(s) = v.downcast_ref::<StateValue>() {
+        each(&s.0);
+    } else if let Some(m) = crate::star::module::Module::from_value(v) {
+        walk(m.state, each);
+    } else if let Some(s) = StructRef::from_value(v) {
+        s.iter().for_each(|(_, x)| walk(x, each));
+    } else if let Some(l) = ListRef::from_value(v) {
+        l.iter().for_each(|x| walk(x, each));
+    } else if let Some(t) = TupleRef::from_value(v) {
+        t.iter().for_each(|x| walk(x, each));
+    } else if let Some(d) = DictRef::from_value(v) {
+        d.iter().for_each(|(_, x)| walk(x, each));
     }
-    let mut out = Vec::new();
-    gather(m, &mut out);
+}
+
+/// The states the named layout `m` holds, in the order its paths walk them,
+/// each once.
+pub(crate) fn declared(m: Star<'_>) -> Vec<StateDecl> {
+    let mut out: Vec<StateDecl> = Vec::new();
+    walk(m, &mut |s| {
+        if !out.iter().any(|o| o.name == s.name) {
+            out.push(s.clone());
+        }
+    });
     out
+}
+
+/// Whether the layout `m`, named or not, holds a state of a row a token.
+pub(crate) fn keeps_kv(m: Star<'_>) -> bool {
+    let mut kept = false;
+    walk(m, &mut |s| kept |= s.per_token.is_some());
+    kept
+}
+
+/// What a state scored beside the kv holds a row of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scored {
+    /// A pool's entry (`PoolKvAppend`, `PoolLse`).
+    Entries,
+    /// An indexer's key (`IndexTopk`), a pool's to append or, `false`, a
+    /// row's own.
+    Keys { pooled: bool },
 }
 
 /// What the ops of a trace say of one state they read.
@@ -392,6 +313,10 @@ struct Reads {
     latent: Option<u32>,
     /// A grouped-query attention reads it, its planes holding heads.
     heads: bool,
+    /// It holds a pool's entries, or an indexer's keys.
+    scored: Option<Scored>,
+    /// A pool appends to it (`PoolKvAppend`).
+    pooled: bool,
     /// A pool gathers its entries from the whole row: no rank holds a part.
     whole: bool,
     /// The slab axis its heads or channels lie on: from the end where
@@ -633,6 +558,12 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             Operation::Attn(Attn::IndexTopk { keys, head_dim, .. }) => {
                 if let Some(i) = row(*keys) {
                     out[i].keys_dim(*head_dim);
+                    out[i].scored = Some(Scored::Keys { pooled: false });
+                }
+            }
+            Operation::Attn(Attn::PoolKvAppend { pool, .. }) => {
+                if let Some(i) = row(*pool) {
+                    out[i].pooled = true;
                 }
             }
             Operation::Attn(Attn::PoolLse {
@@ -640,6 +571,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             }) => {
                 if let Some(i) = row(*entries) {
                     out[i].keys_dim(*head_dim);
+                    out[i].scored = Some(Scored::Entries);
                 }
             }
             Operation::Attn(
@@ -676,6 +608,11 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             _ => {}
         }
     }
+    for read in &mut out {
+        if let Some(Scored::Keys { pooled }) = &mut read.scored {
+            *pooled = read.pooled;
+        }
+    }
     Ok(out)
 }
 
@@ -685,22 +622,70 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
 /// parts its planes whole), else a whole row a token, at each group's last.
 const COMPACT_RATES: [u32; 2] = [2, 4];
 
+/// The dtype `s`'s rows are held at and, where they are packed, how, as the
+/// engines' kernels hold rows of its dtype for the op that reads them (`r`):
+///
+/// | read by | e4m3 | nvfp4 |
+/// |---|---|---|
+/// | a latent attention | [`KvRows::Fp8`] | refused |
+/// | an attention whose one head is both key and value | [`KvRows::Fp8Mla576`] | [`KvRows::Mx8`] |
+/// | a pool, its entries | [`KvRows::Fp8Mla576`] | [`KvRows::Nv4`] |
+/// | an indexer, the keys a pool appends | bf16 | [`KvRows::Fp4Keys`] |
+/// | an indexer, a key a row | bf16 | bf16 |
+///
+/// A row of a width the kernels have no such packing for is refused.
+/// Any other row, and any row at another dtype, is held as it is declared.
+fn packed(s: &StateDecl, r: &Reads) -> anyhow::Result<(Dtype, Option<KvRows>)> {
+    let dims = s.dims();
+    let shared = s.planes.len() == 1 && r.head_dim.map(u64::from) == Some(dims);
+    let (reader, format) = match (r.latent, r.scored, s.dtype) {
+        (_, _, dtype) if !matches!(dtype, Dtype::E4m3 | Dtype::Nvfp4) => return Ok((dtype, None)),
+        (Some(_), _, Dtype::E4m3) => {
+            let width = u32::try_from(dims)?;
+            ("a latent attention", Some(KvRows::Fp8 { width }))
+        }
+        (Some(_), _, _) => ("a latent attention", None),
+        (_, Some(Scored::Keys { pooled: true }), Dtype::Nvfp4) => {
+            ("an indexer", Some(KvRows::Fp4Keys))
+        }
+        (_, Some(Scored::Keys { .. }), _) => return Ok((Dtype::Bf16, None)),
+        (_, Some(Scored::Entries), Dtype::E4m3) => ("a pool", Some(KvRows::Fp8Mla576)),
+        (_, Some(Scored::Entries), _) => ("a pool", Some(KvRows::Nv4)),
+        (_, _, Dtype::E4m3) if shared => ("an attention", Some(KvRows::Fp8Mla576)),
+        (_, _, _) if shared => ("an attention", Some(KvRows::Mx8)),
+        (_, _, dtype) => return Ok((dtype, None)),
+    };
+    let coded = |rows: &KvRows| match rows {
+        KvRows::Fp4Keys => dims == 128,
+        // (a latent of 512, its rotated dims beside it or none)
+        KvRows::Fp8 { .. } => r.latent == Some(512) && matches!(dims, 512 | 576),
+        KvRows::Fp8Mla576 | KvRows::Mx8 | KvRows::Nv4 => dims == 512,
+    };
+    match format.filter(coded) {
+        Some(rows) => Ok((Dtype::U8, Some(rows))),
+        None => anyhow::bail!(
+            "no engine holds the rows `{}` keeps for {reader}, {dims} wide, in {}: keep the kv at \
+             another dtype",
+            s.name,
+            word(s.dtype)
+        ),
+    }
+}
+
 /// The planes a per-token state's row holds, a row every `rate` tokens, in
 /// elements of its dtype: a compact pool's plane is its rows' share of a
-/// token's.
-fn planes(s: &StateDecl, rate: u32) -> anyhow::Result<Vec<u64>> {
-    let widths: Vec<u64> = match s.rows {
-        Some(format) => vec![format.rows(s.dims())?.bytes()],
+/// token's, and a packed row is one plane of its bytes.
+fn planes(s: &StateDecl, rows: Option<KvRows>, rate: u32) -> Vec<u64> {
+    let widths: Vec<u64> = match rows {
+        Some(rows) => vec![rows.bytes()],
         None => s.planes.clone(),
     };
     let r = u64::from(rate);
-    Ok(
-        if COMPACT_RATES.contains(&rate) && widths.iter().all(|w| w % r == 0) {
-            widths.iter().map(|w| w / r).collect()
-        } else {
-            widths
-        },
-    )
+    if COMPACT_RATES.contains(&rate) && widths.iter().all(|w| w % r == 0) {
+        widths.iter().map(|w| w / r).collect()
+    } else {
+        widths
+    }
 }
 
 /// The cache rows `states` lower to before the forward has been traced:
@@ -733,7 +718,7 @@ pub(crate) fn lowered(states: &[StateDecl], first: &Trace) -> anyhow::Result<Sta
         }
         let like = (0..states.len()).find(|&j| {
             let t = &states[j];
-            (t.per_token, &t.planes, t.dtype, t.rows) == (s.per_token, &s.planes, s.dtype, s.rows)
+            (t.per_token, &t.planes, t.dtype) == (s.per_token, &s.planes, s.dtype)
                 && read[j].heads_of(t.dims()).is_some()
         });
         match like {
@@ -754,12 +739,13 @@ fn lower(states: &[StateDecl], read: &[Reads]) -> anyhow::Result<StateRows> {
         match s.per_token {
             Some(rate) => {
                 let head_dim = r.heads_of(s.dims()).unwrap_or(0);
-                let mut row = spec.kv(s.name.clone(), s.dtype, planes(s, rate)?, head_dim);
+                let (dtype, rows) = packed(s, r)?;
+                let mut row = spec.kv(s.name.clone(), dtype, planes(s, rows, rate), head_dim);
                 if let Some(window) = r.window.flatten() {
                     row.window(window);
                 }
-                if let Some(format) = s.rows {
-                    row.rows(format.rows(s.dims())?);
+                if let Some(rows) = rows {
+                    row.rows(rows);
                 }
                 if let Some([key, value]) = r.live {
                     row.live(key, value);
@@ -817,54 +803,94 @@ mod tests {
         })
     }
 
-    /// The latent a family keeping its kv at `kv` declares: fp8 rows under
-    /// an e4m3 kv, else at the kv.
-    fn latent(kv: &str) -> String {
-        format!("kv = {kv}\nstate([tokens, [512, 64]], kv_rows.fp8 if kv == dtype.e4m3 else kv)")
-    }
-
     #[test]
-    fn a_state_stating_a_row_format_packs_its_planes_into_one_row_of_it() {
-        let s = declared_at(Dtype::Bf16, &latent("dtype.e4m3")).unwrap();
-        assert_eq!(s.planes, [576]);
-        assert_eq!(s.rows, Some(RowFormat::Fp8));
-        assert_eq!(s.dtype, Dtype::U8);
-    }
-
-    #[test]
-    fn a_state_stating_a_dtype_keeps_its_planes_at_it() {
+    fn a_state_is_kept_at_its_dtype_else_at_the_deployment_s_kv() {
+        let latent = |dtype: &str| format!("state([tokens, [512, 64]], {dtype})");
         let s = declared_at(Dtype::E4m3, &latent("dtype.bf16")).unwrap();
-        assert_eq!(s.planes, [512, 64]);
-        assert_eq!(s.rows, None);
-        assert_eq!(s.dtype, Dtype::Bf16);
-    }
-
-    #[test]
-    fn a_state_stating_none_is_kept_at_the_deployment_s_kv() {
+        assert_eq!((s.planes, s.dtype), (vec![512, 64], Dtype::Bf16));
         let s = declared_at(Dtype::F32, &latent("None")).unwrap();
-        assert_eq!(
-            (s.planes, s.rows, s.dtype),
-            (vec![512, 64], None, Dtype::F32)
-        );
-    }
-
-    #[test]
-    fn a_state_of_no_dtype_or_format_is_refused() {
-        let why = declared_at(Dtype::Bf16, "state([tokens, 128], 3)")
-            .unwrap_err()
-            .to_string();
+        assert_eq!((s.planes, s.dtype), (vec![512, 64], Dtype::F32));
+        let why = declared_at(Dtype::Bf16, "state([tokens, 128], 3)").unwrap_err();
         assert!(
-            why.contains("a state's dtype is a dtype or a `kv_rows` format"),
+            why.to_string().contains("a state's dtype is a dtype"),
             "{why}"
         );
-        let why = declared_at(Dtype::Bf16, "state([tokens, 128], dtype.bf16, by_kv = {})")
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("by_kv"), "{why}");
-        // A format fixing its dims refuses planes summing otherwise.
-        let why = declared_at(Dtype::E4m3, "state([tokens, [512, 64]], kv_rows.mx8)")
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("encode 512 dims, not 576"), "{why}");
+    }
+
+    #[test]
+    fn a_row_is_packed_as_the_kernels_of_the_op_reading_it_hold_it() {
+        let latent = Reads {
+            latent: Some(512),
+            ..Reads::default()
+        };
+        let shared = Reads {
+            head_dim: Some(512),
+            heads: true,
+            ..Reads::default()
+        };
+        let scored = |of| Reads {
+            scored: Some(of),
+            ..Reads::default()
+        };
+        let at = |shape: &str, r: &Reads, dtype| {
+            packed(
+                &declared_at(dtype, &format!("state([tokens, {shape}])")).unwrap(),
+                r,
+            )
+        };
+        let u8s = |rows| (Dtype::U8, Some(rows));
+        for (shape, r, e4m3, nvfp4) in [
+            ("[512, 64]", &latent, u8s(KvRows::Fp8 { width: 576 }), None),
+            ("[512]", &latent, u8s(KvRows::Fp8 { width: 512 }), None),
+            (
+                "512",
+                &shared,
+                u8s(KvRows::Fp8Mla576),
+                Some(u8s(KvRows::Mx8)),
+            ),
+            (
+                "512",
+                &scored(Scored::Entries),
+                u8s(KvRows::Fp8Mla576),
+                Some(u8s(KvRows::Nv4)),
+            ),
+            (
+                "128",
+                &scored(Scored::Keys { pooled: true }),
+                (Dtype::Bf16, None),
+                Some(u8s(KvRows::Fp4Keys)),
+            ),
+            (
+                "128",
+                &scored(Scored::Keys { pooled: false }),
+                (Dtype::Bf16, None),
+                Some((Dtype::Bf16, None)),
+            ),
+            // Heads of a key and a value apart are held as declared.
+            (
+                "2, 8, 512",
+                &shared,
+                (Dtype::E4m3, None),
+                Some((Dtype::Nvfp4, None)),
+            ),
+        ] {
+            assert_eq!(at(shape, r, Dtype::E4m3).unwrap(), e4m3, "{shape}");
+            assert_eq!(at(shape, r, Dtype::Nvfp4).ok(), nvfp4, "{shape}");
+            assert_eq!(
+                at(shape, r, Dtype::Bf16).unwrap(),
+                (Dtype::Bf16, None),
+                "{shape}"
+            );
+        }
+        let wide = Reads {
+            latent: Some(1024),
+            ..Reads::default()
+        };
+        assert!(at("[1024, 64]", &wide, Dtype::E4m3).is_err());
+        let why = at("256", &scored(Scored::Entries), Dtype::Nvfp4).unwrap_err();
+        assert!(
+            why.to_string().contains("a pool, 256 wide, in nvfp4"),
+            "{why}"
+        );
     }
 }

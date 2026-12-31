@@ -9,7 +9,6 @@ impl BatchScheduler {
         pending: &mut PendingQueue,
         held: &mut Vec<HeldForPlacement>,
         terminated_processes: &mut HashSet<ProcessId>,
-        in_flight_control: &mut InFlightControls,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
         limits: SchedulerLimits,
         page_size: u32,
@@ -49,14 +48,7 @@ impl BatchScheduler {
                         return;
                     }
                     frame_policy.on_slotted_terminate(pid);
-                    let protected = in_flight_control
-                        .iter()
-                        .find(|control| control.process_id == Some(pid))
-                        .and_then(|control| control.logical_completion.clone());
-                    if let Some(completion) = &protected {
-                        completion.request_cancel();
-                    }
-                    Self::reject_pipeline_queued(pending, pid, protected.as_ref());
+                    Self::reject_pipeline_queued(pending, pid);
                 }
                 match kind {
                     LeaveKind::Close => {
@@ -78,9 +70,7 @@ impl BatchScheduler {
                 pending: mut launch,
             } => {
                 let validation = AdmissionLimits::new(limits, page_size);
-                let rejection = if launch.completion.cancel_requested() {
-                    Some("logical fire cancelled before scheduler admission".to_string())
-                } else if launch
+                let rejection = if launch
                     .process_id
                     .is_some_and(|pid| terminated_processes.contains(&pid))
                 {
@@ -146,6 +136,7 @@ impl BatchScheduler {
                             launch.request.sequence_readouts(),
                             launch.request.rung_rows(),
                             program,
+                            launch.request.kv_less(),
                         );
                     }
                     Self::queue_attempt(pending, launch);
@@ -157,7 +148,7 @@ impl BatchScheduler {
                 Self::retake_given_back(held, pid);
             }
             SchedulerItem::GiveBackHeld(pid, engine, reply) => {
-                let _ = reply.send(Self::give_back_held(held, in_flight_control, pid, engine));
+                let _ = reply.send(Self::give_back_held(held, pid, engine));
             }
             SchedulerItem::GuestRuns(pid) => {
                 frame_policy.on_guest_runs(pid);
@@ -264,79 +255,29 @@ impl BatchScheduler {
         pending.replace(kept);
     }
 
-    pub(super) fn reject_pipeline_queued(
-        pending: &mut PendingQueue,
-        pid: ProcessId,
-        protected: Option<&WorkItemCompletion>,
-    ) {
-        let has_queued = pending.iter().any(|item| match item {
+    pub(super) fn reject_pipeline_queued(pending: &mut PendingQueue, pid: ProcessId) {
+        let its = |item: &QueuedItem| match item {
             QueuedItem::Launch(request) => request.process_id == Some(pid),
-            QueuedItem::PreLaunchCopy { process_id, .. } => *process_id == Some(pid),
             _ => false,
-        });
-        if !has_queued {
+        };
+        if !pending.iter().any(its) {
             return;
         }
         let mut kept = VecDeque::with_capacity(pending.len());
         while let Some(item) = pending.pop_front() {
-            let reject = match &item {
-                QueuedItem::Launch(request) => {
-                    request.process_id == Some(pid)
-                        && protected
-                            .is_none_or(|completion| !request.completion.same_request(completion))
+            match item {
+                QueuedItem::Launch(request) if request.process_id == Some(pid) => {
+                    request
+                        .completion
+                        .reject_unsubmitted("pipeline left while queued");
                 }
-                QueuedItem::PreLaunchCopy {
-                    process_id,
-                    logical_completion,
-                    ..
-                } => {
-                    *process_id == Some(pid)
-                        && protected
-                            .is_none_or(|completion| !logical_completion.same_request(completion))
-                }
-                _ => false,
-            };
-            if reject {
-                match item {
-                    QueuedItem::Launch(request) => {
-                        request
-                            .completion
-                            .reject_unsubmitted("pipeline left while queued");
-                    }
-                    QueuedItem::PreLaunchCopy {
-                        logical_completion, ..
-                    } => logical_completion
-                        .reject_unsubmitted("pipeline left before pre-launch copy"),
-                    _ => unreachable!("rejected item kind checked above"),
-                }
-            } else {
-                kept.push_back(item);
+                item => kept.push_back(item),
             }
         }
         pending.replace(kept);
     }
 
-    pub(super) fn queue_attempt(pending: &mut PendingQueue, mut request: PendingRequest) {
-        let mut copies = Vec::with_capacity(2);
-        if let Some(plan) = request.prelaunch_copy.take() {
-            copies.push(QueuedItem::PreLaunchCopy {
-                plan: PreLaunchCopy::Kv(plan),
-                logical_completion: request.completion.clone(),
-                process_id: request.process_id,
-                pipeline_id: request.pipeline_id,
-            });
-        }
-        if let Some(plan) = request.prelaunch_state_copy.take() {
-            copies.push(QueuedItem::PreLaunchCopy {
-                plan: PreLaunchCopy::State(plan),
-                logical_completion: request.completion.clone(),
-                process_id: request.process_id,
-                pipeline_id: request.pipeline_id,
-            });
-        }
-        for copy in copies {
-            pending.push_back(copy);
-        }
+    pub(super) fn queue_attempt(pending: &mut PendingQueue, request: PendingRequest) {
         pending.push_back(QueuedItem::Launch(QueuedLaunch::new(Box::new(request))));
     }
 

@@ -212,3 +212,32 @@ fn a_cross_attention_is_carved_at_its_queries_rows() {
     .collect();
     assert!(differ.is_empty(), "{differ:#?}");
 }
+
+/// An input no carve lays is counted at its readers' rows, as what they make
+/// of it is: read at the fire's widest, a group norm over kokoro's aligned
+/// rows took eight times the rows it lands, which no kernel takes.
+#[test]
+fn an_input_is_counted_at_its_readers_rows() {
+    let trace = poem_compiler::catalog::deployment("kokoro-bf16-kv-bf16")
+        .expect("the catalog lists it")
+        .try_trace(poem_ir::Platform::Cuda)
+        .expect("it traces");
+    let classes = poem_ir::resolve_classes(&trace).expect("its classes resolve");
+    let growth = poem_compiler::arena::voxel_growth(&trace, &classes);
+    // (every class at rows of its own, the last the widest)
+    let rows = (0..growth.len() as u32)
+        .map(|class| 4096 << class)
+        .collect();
+    let ladder = VoxelLadder::new(0, 4).with_class_rows(rows);
+    let carved = carve_growth(&growth, Some(&ladder));
+    let rows = poem_compiler::arena::value_rows(&trace, &classes, &carved);
+    let mut over_inputs = 0;
+    for node in &trace.nodes {
+        if let poem_ir::Operation::Conv(poem_ir::Conv::GroupNorm { x, y, .. }) = &node.op {
+            let input = matches!(trace.values[x.0 as usize].def, poem_ir::Def::Input(_));
+            over_inputs += usize::from(input);
+            assert_eq!(rows[x.0 as usize], rows[y.0 as usize], "{x:?} to {y:?}");
+        }
+    }
+    assert!(over_inputs > 0, "no group norm reads an input as it is");
+}

@@ -10,6 +10,7 @@
 //! right one proves its model chose it.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -93,6 +94,7 @@ struct DriverWorker {
     model: String,
     gateway: GatewayInboundClient,
     served: Served,
+    cancelled: Arc<AtomicU32>,
 }
 
 impl DriverWorker {
@@ -231,7 +233,9 @@ impl WorkerControl for DriverWorker {
             .map(drop)
             .map_err(|why| why.to_string())
     }
-    async fn cancel(self, _: tarpc::context::Context, _: ReqId) {}
+    async fn cancel(self, _: tarpc::context::Context, _: ReqId) {
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
     async fn set_executors(self, _: tarpc::context::Context, _: ReqId, _: Vec<WorkerId>) {}
     async fn set_priority(
         self,
@@ -263,16 +267,27 @@ impl WorkerControl for DriverWorker {
 struct Rig {
     listen_addr: SocketAddr,
     served: Served,
+    /// The requests a worker was told to end.
+    cancelled: Arc<AtomicU32>,
     _gateway: gateway::GatewayHandle,
     _ctrl: controller::Handle,
 }
 
+/// The largest body the rig's gateway takes.
+const MOST: usize = 8 << 20;
+
 /// A gateway with a worker for each of `models`.
 async fn rig(models: &[&str]) -> Rig {
+    rig_of(models, gateway::Beat::default()).await
+}
+
+async fn rig_of(models: &[&str], beat: gateway::Beat) -> Rig {
     let ctrl = controller::embed(controller::Config::default());
     let gw_cfg = gateway::Config {
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        max_upload: MOST,
+        beat,
         ..gateway::Config::default()
     };
     let gw = gateway::bind(gw_cfg, EmbeddedControl(ctrl.clone()))
@@ -281,7 +296,7 @@ async fn rig(models: &[&str]) -> Rig {
     let listen_addr = gw.listen_addr;
     let worker_addr = gw.worker_addr;
     let gateway = gw.into_handle();
-    let served = Served::default();
+    let (served, cancelled) = (Served::default(), Arc::<AtomicU32>::default());
 
     for model in models {
         let worker_id = ctrl
@@ -326,6 +341,7 @@ async fn rig(models: &[&str]) -> Rig {
             model: model.to_string(),
             gateway: inbound,
             served: served.clone(),
+            cancelled: cancelled.clone(),
         };
         tokio::spawn(
             BaseChannel::with_defaults(server_half)
@@ -338,6 +354,7 @@ async fn rig(models: &[&str]) -> Rig {
     Rig {
         listen_addr,
         served,
+        cancelled,
         _gateway: gateway,
         _ctrl: ctrl,
     }
@@ -407,8 +424,7 @@ async fn send(
     }
     head += "\r\n";
     stream.write_all(head.as_bytes()).await.expect("write head");
-    // A body refused by its length may be cut off: its reply is read anyway.
-    let _ = stream.write_all(body).await;
+    stream.write_all(body).await.expect("write body");
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut buf = [0u8; 64 * 1024];
@@ -577,21 +593,59 @@ async fn a_body_past_the_inline_limit_crosses_by_reference() {
     assert_eq!(rig.last().body, small);
 }
 
+/// A body past the limit is taken off the client's hands, never cut off, and
+/// answered with the limit and the key that sets it; one at it goes through.
+#[tokio::test]
+async fn a_body_past_the_limit_is_refused_by_name() {
+    let rig = rig(&["alpha"]).await;
+    let mut body = vec![b' '; MOST];
+    assert_eq!(
+        send(&rig, "POST", "/v1/rerank", &[JSON], &body)
+            .await
+            .status,
+        200
+    );
+    body.push(b' ');
+    let reply = send(&rig, "POST", "/v1/rerank", &[JSON], &body).await;
+    assert_eq!(reply.status, 413);
+    let why = String::from_utf8(reply.body).unwrap();
+    let names = |said: &str| why.contains(said);
+    assert!(
+        names("8388608 bytes") && names("[server] max_upload"),
+        "{why}"
+    );
+}
+
+async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !raw.ends_with(end) {
+            raw.push(stream.read_u8().await.expect("more of the reply"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {end:?} in {raw:?}"));
+    raw
+}
+
+/// A WebSocket at `path`, opened.
+async fn socket_at(rig: &Rig, path: &str) -> TcpStream {
+    let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: x\r\nX-Pie-Identity: t/u\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let head = until(&mut socket, b"\r\n\r\n").await;
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    socket
+}
+
 /// A body of no stated length and a socket's messages reach the driver as
 /// they come, each answered before the next is sent.
 #[tokio::test]
 async fn a_body_that_streams_is_answered_while_it_comes() {
-    async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
-        let mut raw = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !raw.ends_with(end) {
-                raw.push(stream.read_u8().await.expect("more of the reply"));
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("no {end:?} in {raw:?}"));
-        raw
-    }
     let rig = rig(&["alpha"]).await;
     let mut stream = TcpStream::connect(rig.listen_addr).await.unwrap();
     let head = "POST /live HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -603,12 +657,7 @@ async fn a_body_that_streams_is_answered_while_it_comes() {
         assert_eq!(until(&mut stream, chunk).await, chunk);
     }
 
-    let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
-    let head = "GET /live HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-                Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-    socket.write_all(head.as_bytes()).await.unwrap();
-    let head = until(&mut socket, b"\r\n\r\n").await;
-    assert!(head.starts_with(b"HTTP/1.1 101"));
+    let mut socket = socket_at(&rig, "/live").await;
     // A text and a binary message, masked by nothing; each comes back its kind.
     for kind in [0x81u8, 0x82] {
         let sent = [&[kind, 0x82, 0, 0, 0, 0], &b"hi"[..]].concat();
@@ -616,4 +665,39 @@ async fn a_body_that_streams_is_answered_while_it_comes() {
         let back = until(&mut socket, b"hi").await;
         assert!(back.ends_with(&[kind, 2, b'h', b'i']), "{back:?}");
     }
+}
+
+/// A client that vanished without a word answers no ping: its socket is ended
+/// for it, and its driver with it, whichever socket it held. One that answers
+/// is kept however quiet it is.
+#[tokio::test]
+async fn a_socket_whose_client_answers_no_ping_is_ended() {
+    let beat = gateway::Beat {
+        every: Duration::from_millis(100),
+        within: Duration::from_millis(500),
+    };
+    let rig = rig_of(&["alpha"], beat).await;
+    let (mut there, mut gone) = (
+        socket_at(&rig, "/live").await,
+        socket_at(&rig, "/live").await,
+    );
+    let mut idle = socket_at(&rig, "/_pie/ws").await;
+    let answering = async {
+        for _ in 0..15 {
+            until(&mut there, &[0x89, 0]).await;
+            there.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await.unwrap();
+        }
+    };
+    let silent = async {
+        for socket in [&mut gone, &mut idle] {
+            let mut raw = Vec::new();
+            let ended = socket.read_to_end(&mut raw);
+            let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+            ended.expect("it is ended").unwrap();
+            let said = String::from_utf8_lossy(&raw);
+            assert!(said.contains("answered no ping"), "{said}");
+        }
+    };
+    tokio::join!(answering, silent);
+    assert_eq!(rig.cancelled.load(Ordering::Relaxed), 1, "its driver alone");
 }

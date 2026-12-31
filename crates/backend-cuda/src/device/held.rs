@@ -71,9 +71,10 @@ pub fn retire_stream(ordinal: i32, stream: *mut core::ffi::c_void, destroy: impl
     // it was recorded on, and a query of it once the stream is destroyed
     // reads freed state (on ROCm, a lock no thread holds). Every fence the
     // stores can see then marks only live streams.
-    // SAFETY: the stream is live till `destroy`, and no recorder can reach
-    // it while `LIVE` is write-held.
-    unsafe { rt::cudaStreamSynchronize(stream.cast()) };
+    let _ = crate::device::ctx::sync(stream);
+    if crate::device::silence::standing() {
+        return;
+    }
     forget_stream(stream);
     destroy();
 }
@@ -105,8 +106,10 @@ pub unsafe fn destroy_unadopted_stream(stream: *mut core::ffi::c_void) {
     if stream.is_null() {
         return;
     }
-    // SAFETY: as the caller promises.
-    unsafe { rt::cudaStreamSynchronize(stream.cast()) };
+    let _ = crate::device::ctx::sync(stream);
+    if crate::device::silence::standing() {
+        return;
+    }
     forget_stream(stream);
     // SAFETY: as the caller promises; nothing below reaches it again.
     let _ = unsafe { rt::cudaStreamDestroy(stream.cast()) };
@@ -207,6 +210,9 @@ impl Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
+        if crate::device::silence::standing() {
+            return;
+        }
         // SAFETY: the event is this mark's own, destroyed once.
         unsafe { rt::cudaEventDestroy(self.event) };
     }
@@ -431,6 +437,9 @@ pub(crate) mod deferred {
     /// Frees every buffer dropped while serving; how many.
     pub(crate) fn free() -> usize {
         let dropped = std::mem::take(&mut *DROPPED.lock().expect("deferred lock poisoned"));
+        if crate::device::silence::standing() {
+            return 0;
+        }
         for &ptr in &dropped {
             // SAFETY: each pointer is a dropped buffer's own, freed once; the
             // shell that served it is down, so no frame reads it.
@@ -618,14 +627,16 @@ pub(crate) mod heap {
                     // SAFETY: `host` is a live local the call fills; the chunk
                     // is kept for the life of the process.
                     unsafe {
-                        crate::device::ctx::check(
-                            "cudaHostAlloc",
-                            rt::cudaHostAlloc(
-                                &raw mut host,
-                                bytes,
-                                rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
-                            ),
-                        )?;
+                        crate::device::ctx::pinned(bytes, || {
+                            crate::device::ctx::check(
+                                "cudaHostAlloc",
+                                rt::cudaHostAlloc(
+                                    &raw mut host,
+                                    bytes,
+                                    rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
+                                ),
+                            )
+                        })?;
                     }
                     let mut device: *mut core::ffi::c_void = core::ptr::null_mut();
                     // SAFETY: `host` is the mapped allocation just made.

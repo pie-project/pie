@@ -8,7 +8,7 @@ use crate::kernels_slang::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, refuse, stated,
 };
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const MERGE: &str = "attn/merge.slang";
 
@@ -20,14 +20,14 @@ const MAX_GROUPS_PER_AXIS: u32 = 65535;
 #[allow(clippy::too_many_arguments)]
 pub fn merge_lse(
     ctx: &Ctx<'_>,
-    o1: Tensor,
-    lse1: Tensor,
-    o2: Tensor,
-    lse2: Tensor,
+    o1: Placed,
+    lse1: Placed,
+    o2: Placed,
+    lse2: Placed,
     heads: u32,
     head_dim: u32,
-    o: Tensor,
-    lse: Tensor,
+    o: Placed,
+    lse: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "attn.merge_lse";
     let entry = dtype_dispatch!(OP, o.dtype, { Bf16 => "attn_merge_lse_bf16" });
@@ -60,6 +60,12 @@ pub fn merge_lse(
             lse.arg_mut(),
             stated(OP, head_dim)?.arg(),
             stated(OP, heads)?.arg(),
+            o1.at.arg(),
+            lse1.at.arg(),
+            o2.at.arg(),
+            lse2.at.arg(),
+            o.at.arg(),
+            lse.at.arg(),
         ],
     )
 }
@@ -106,11 +112,13 @@ pub fn sink(
 }
 
 /// `x = cap * tanh(x / cap)` in place.
-pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32) -> Result<(), Error> {
+pub fn logit_softcap(ctx: &Ctx<'_>, x: impl Into<Placed>, cap: f32) -> Result<(), Error> {
     const OP: &str = "elemwise.softcap";
+    let x: Placed = x.into();
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "attn_merge_softcap_bf16" });
     let [n, _, _] = elementwise(OP, x.width, x.rows)?;
-    let groups = n.div_ceil(2).div_ceil(256);
+    // (one lane more for rows that start at a word's second half)
+    let groups = (n / 2 + 1).div_ceil(256);
     let fold = groups.div_ceil(MAX_GROUPS_PER_AXIS);
     let row_groups = groups.div_ceil(fold);
     ctx.fire(
@@ -122,6 +130,7 @@ pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32) -> Result<(), Error> {
             cap.arg(),
             stated(OP, n)?.arg(),
             row_groups.arg(),
+            x.at.arg(),
         ],
     )
 }

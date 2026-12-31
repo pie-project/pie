@@ -99,8 +99,7 @@ impl Linker {
     }
 
     /// A guest's timer is input from outside: `wasi:clocks`' waits run as
-    /// WASI runs them, the process's lanes parked while one is pending
-    /// ([`crate::inferlet::process::away_while`]).
+    /// WASI runs them, told as such ([`crate::inferlet::process::GuestWaits::outside`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn timers_wait_outside(linker: &mut WasmLinker<ProcessCtx>) -> Result<()> {
         use wasmtime_wasi::clocks::WasiClocksView;
@@ -109,17 +108,14 @@ impl Linker {
         let mut clock = linker.instance("wasi:clocks/monotonic-clock@0.3.0")?;
         clock.func_wrap_concurrent("wait-until", |store, (when,): (u64,)| {
             Box::pin(async move {
-                let (pid, now) = store.with(|mut access| {
+                let (waits, now) = store.with(|mut access| {
                     let ctx = access.get();
-                    let pid = ctx.id();
-                    ctx.clocks().now().map(|now| (pid, now))
+                    let waits = ctx.guest_waits();
+                    ctx.clocks().now().map(|now| (waits, now))
                 })?;
                 if when > now {
-                    crate::inferlet::process::away_while(
-                        pid,
-                        tokio::time::sleep(std::time::Duration::from_nanos(when - now)),
-                    )
-                    .await;
+                    let wait = std::time::Duration::from_nanos(when - now);
+                    waits.outside(tokio::time::sleep(wait)).await;
                 }
                 Ok(())
             })
@@ -127,12 +123,9 @@ impl Linker {
         clock.func_wrap_concurrent("wait-for", |store, (how_long,): (u64,)| {
             Box::pin(async move {
                 if how_long > 0 {
-                    let pid = store.with(|mut access| access.get().id());
-                    crate::inferlet::process::away_while(
-                        pid,
-                        tokio::time::sleep(std::time::Duration::from_nanos(how_long)),
-                    )
-                    .await;
+                    let waits = store.with(|mut access| access.get().guest_waits());
+                    let wait = std::time::Duration::from_nanos(how_long);
+                    waits.outside(tokio::time::sleep(wait)).await;
                 }
                 Ok(())
             })

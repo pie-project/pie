@@ -35,7 +35,7 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
     doubled = ops.elemwise.scale(2.0, x)
     x = merge([doubled.on(kept), ops.elemwise.scale(0.0, doubled).on(~kept)])
-    output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(x.read(), s.head))
 
 def model():
     return program(struct(

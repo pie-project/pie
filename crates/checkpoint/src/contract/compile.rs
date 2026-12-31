@@ -68,6 +68,8 @@ impl Lowering {
 pub struct GatherList {
     pub leaves: Vec<Leaf>,
     pub leaf: usize,
+    /// The element of the leaf its first row starts at.
+    pub start: i64,
     pub indices: Vec<i64>,
     pub block: i64,
     pub rows: i64,
@@ -83,6 +85,7 @@ impl GatherList {
     pub fn byte_geometry(&self, encoding: &Encoding) -> Result<GatherBytes, Error> {
         let scale = ByteScale::of(encoding);
         Ok(GatherBytes {
+            start_bytes: scale.offset(self.start, "gather start")?,
             block_bytes: scale.extent(self.block, "gather block")?,
             rows: u64::try_from(self.rows)
                 .map_err(|_| Error::Internal("gather has a negative row count".to_string()))?,
@@ -117,6 +120,7 @@ impl GatherList {
                     src_offset: scale.offset(
                         index
                             .checked_mul(self.block)
+                            .and_then(|at| at.checked_add(self.start))
                             .or_overflow("gather source offset overflows")?,
                         "gather source",
                     )?,
@@ -135,6 +139,7 @@ impl GatherList {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GatherBytes {
+    pub start_bytes: u64,
     pub block_bytes: u64,
     pub rows: u64,
     pub src_row_bytes: u64,
@@ -665,8 +670,9 @@ impl Builder<'_> {
         let Some(gather) = self.gather(root)? else {
             return Err(Error::Contract(format!(
                 "expression breaks into more than {max_runs} contiguous \
-                 stretches; only a Gather over a whole tensor has a lowering \
-                 that is not a copy list, and this is not one"
+                 stretches; only a Gather over a whole tensor, or over rows of a \
+                 stored one, has a lowering that is not a copy list, and this is \
+                 not one"
             )));
         };
         Ok(gather)
@@ -695,8 +701,24 @@ impl Builder<'_> {
             return Ok(None);
         };
         let (src, axis, indices) = (*src, *axis, indices.clone());
-        let Kind::Leaf(leaf) = self.nodes[src].kind else {
-            return Ok(None);
+        let (leaf, start) = match self.nodes[src].kind {
+            Kind::Leaf(leaf) => (leaf, 0),
+            // Rows of a stored tensor, gathered along a later axis, lie as a
+            // whole one's do, from their first on.
+            Kind::Slice {
+                src: of,
+                axis: 0,
+                start,
+                ..
+            } if axis > 0 => match self.nodes[of].kind {
+                Kind::Leaf(leaf) if matches!(self.leaves[leaf], Leaf::Checkpoint(_)) => {
+                    let start = (start.checked_mul(self.nodes[of].strides[0]))
+                        .or_overflow("gather start overflows i64")?;
+                    (leaf, start)
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
         };
         let node = &self.nodes[root];
         let block = node.strides[axis];
@@ -712,6 +734,7 @@ impl Builder<'_> {
         Ok(Some(Lowering::Gather(GatherList {
             leaves: std::mem::take(&mut self.leaves),
             leaf,
+            start,
             indices,
             block,
             rows: node.elements / dst_row,

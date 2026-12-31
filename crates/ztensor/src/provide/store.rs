@@ -238,6 +238,38 @@ impl Store {
         Ok(())
     }
 
+    /// Brings the page `offset` lies in into memory, a file's read there; a
+    /// failure to is answered, where a fault in the mapping ends the process.
+    pub fn touch(&self, offset: u64) -> Result<()> {
+        let (_, _) = self.bounded(offset, 1)?;
+        if let Backing::File { file, .. } = &self.backing {
+            read_exact_at(file, &mut [0], offset)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the system that these bytes are read here and there: a page
+    /// faulted in brings none of those beside it.
+    pub fn scattered(&self, offset: u64, len: u64) -> Result<()> {
+        let (start, end) = self.bounded(offset, len)?;
+        #[cfg(unix)]
+        if let Some(map) = self.mmap() {
+            if end > start {
+                map.advise_range(memmap2::Advice::Random, start, end - start)?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Backing::File { file, .. } = &self.backing {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for as long as `file` is, and the
+            // advice changes no memory. (It is of the whole file, whose reads
+            // through the descriptor are [`Store::touch`]'s.)
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        }
+        let _ = (start, end);
+        Ok(())
+    }
+
     #[allow(clippy::needless_return)]
     pub fn evict(&self, offset: u64, len: u64) -> Result<()> {
         let (_, _) = self.bounded(offset, len)?;

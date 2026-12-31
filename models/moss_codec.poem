@@ -1,0 +1,32 @@
+# The MOSS audio tokenizers as programs: `model(size)` is the codec of the
+# size `size` names (`SIZES`), causal transformers over patches of a waveform
+# about a residual quantizer, 12.5 frames of codes a second. A reading a
+# stage, each over the rows of a stream and holding what it reads of those
+# before, so a stream codes in pieces as it does whole.
+
+load("./lib/moss_codec.poem", "CLIP_PART", "MOSS_CODECS", "codec_meta", "decode_readings", "encode_readings", "moss_codec")
+load("./lib/sizes.poem", "sized")
+
+SIZES = MOSS_CODECS
+
+def config(size = "v1", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name."""
+    # The rows of the stage of most rows a frame, over 1024 frames.
+    c = SIZES.get(size)
+    return sized("MOSS-Audio-Tokenizer", SIZES, size, overrides = overrides, context = 1024 * c.rows_a_frame if c != None else None)
+
+def model(size = "v1", **overrides):
+    """The audio tokenizer of the size `size` names (`SIZES`)."""
+    c = config(size = size, **overrides)
+    s = struct(codec = moss_codec(c))
+    decode, encode = decode_readings(c), encode_readings(c)
+
+    def forward(s, inputs):
+        hears = encode if s.codec.hears != None else []
+        switch("reading", decode + hears)
+        on = lambda names: [inputs.on(fact.switch("reading", name)) for name in names]
+        s.codec(on(decode), on(hears))
+
+    return program(s, forward, parts = CLIP_PART, meta = {"context": c.context, "codec": codec_meta(c)})

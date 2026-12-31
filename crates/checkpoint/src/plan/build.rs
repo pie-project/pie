@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::contract::compile::{CopyList, GatherList, Leaf, Lowering, compile};
 use crate::contract::infer::{Resolver, operand_types, repack_spec};
@@ -18,7 +18,7 @@ use crate::plan::{
 };
 use crate::types::{
     BufferId, DType, Encoding, InstrId, QuantGranularity, QuantScheme, RepackSpec, ScaleForm,
-    TensorDecl, TensorId, encoding_dense_element_bytes, encoding_nbytes,
+    TensorDecl, TensorId, encoding_dense_element_bytes, encoding_nbytes, rectangle,
 };
 
 /// The runs a copy list may hold: an NVFP4 bank's row tensor scales are one
@@ -61,6 +61,15 @@ pub fn build_instance(
         next_instr: 0,
         next_generated_tensor: contract.tensors.len() as u32,
         tensor_at: HashMap::new(),
+        views: HashMap::new(),
+        codes: HashMap::new(),
+        unscaled: HashMap::new(),
+        scaled: HashMap::new(),
+        planes: HashMap::new(),
+        read: (contract.tensors.iter())
+            .flat_map(|tensor| tensor.expr.sources())
+            .map(str::to_string)
+            .collect(),
     };
     builder.program.files = metadata
         .files
@@ -197,6 +206,20 @@ struct Builder<'a> {
     next_instr: u32,
     next_generated_tensor: u32,
     tensor_at: HashMap<TensorId, usize>,
+    /// Of each buffer that is a view, the buffer it windows and where.
+    views: HashMap<BufferId, (BufferId, u64)>,
+    /// The checkpoint's FP8 planes each tensor holding e4m3 codes is laid of.
+    codes: HashMap<String, BTreeSet<String>>,
+    /// The checkpoint's FP8 planes whose codes a tensor holds the bare values
+    /// of, no factor having scaled them.
+    unscaled: HashMap<String, BTreeSet<String>>,
+    /// The factors a tensor's values were read under, a cast of FP8 codes
+    /// taking those beside them.
+    scaled: HashMap<String, BTreeSet<String>>,
+    /// The checkpoint's tensors each tensor is computed of.
+    planes: HashMap<String, BTreeSet<String>>,
+    /// The checkpoint's tensors the contract reads.
+    read: HashSet<String>,
 }
 
 impl Builder<'_> {
@@ -219,6 +242,34 @@ impl Builder<'_> {
             alignment: self.alignment,
             visibility: contract.visibility,
         };
+
+        // Values of FP8 codes no factor has scaled yet: those of the tensors it
+        // is computed of, unless it scales them itself.
+        let mut bare = match &expr {
+            Expr::Scale {
+                factor: ScaleFactor::PerBlock { .. },
+                ..
+            }
+            | Expr::Coded { .. } => BTreeSet::new(),
+            Expr::Bias { src, .. } => self.held(&self.unscaled, src),
+            of => self.held(&self.unscaled, of),
+        };
+
+        let under = self.factors_under(&expr);
+        if let Expr::Scale {
+            src,
+            factor: ScaleFactor::PerBlock { by },
+        } = &expr
+            && let Some(factors) =
+                (self.factors_under(src).iter()).find(|factors| self.of(by).contains(*factors))
+        {
+            return Err(Error::Contract(format!(
+                "it scales by `{factors}` values a cast already read under it, as the factors \
+                 of the FP8 codes: scaled twice"
+            )));
+        }
+        self.scaled.insert(contract.name.clone(), under);
+        self.planes.insert(contract.name.clone(), self.of(&expr));
 
         let (value, decl) = match &expr {
             Expr::Repack { src, layout, to } => {
@@ -338,10 +389,11 @@ impl Builder<'_> {
                             encoding: to.clone(),
                             ..operand
                         };
-                        (self.encode_joined(parts, &out, scheme)?, out)
+                        (self.encode_joined(parts, &out, scheme, &mut bare)?, out)
                     }
                     _ => {
                         let (value, _) = self.operand_bytes(src, &operand)?;
+                        bare.extend(self.bare_codes(src, &operand, &value, to)?);
                         self.convert(value, operand, to, *chunks)?
                     }
                 }
@@ -368,6 +420,21 @@ impl Builder<'_> {
         };
 
         check_declared_encoding(contract, &decl)?;
+        if !bare.is_empty() {
+            if contract.visibility == Visibility::Public {
+                if (bare.iter()).any(|codes| self.factors_beside(codes).is_some()) {
+                    return Err(self.unscaled_codes(&bare));
+                }
+                self.program.float8.push(contract.name.clone());
+            } else {
+                self.unscaled.insert(contract.name.clone(), bare);
+            }
+        }
+        if decl.encoding == Encoding::Raw(DType::E4m3) {
+            let mut codes = self.held(&self.codes, &expr);
+            codes.extend(expr.sources().into_iter().map(str::to_string));
+            self.codes.insert(contract.name.clone(), codes);
+        }
 
         let realized = TensorDecl {
             alignment: self.alignment,
@@ -384,6 +451,92 @@ impl Builder<'_> {
         let value = self.realize(value, &realized, contract.visibility)?;
         self.values.insert(contract.name.clone(), value);
         Ok(())
+    }
+
+    /// The checkpoint's tensors `expr` is computed of.
+    fn of(&self, expr: &Expr) -> BTreeSet<String> {
+        let mut planes = self.held(&self.planes, expr);
+        planes.extend(expr.sources().into_iter().map(str::to_string));
+        planes
+    }
+
+    /// The factors the values of `expr` were read under: those of the tensors
+    /// it is computed of, and of the FP8 planes it casts itself.
+    fn factors_under(&self, expr: &Expr) -> BTreeSet<String> {
+        let mut under = self.held(&self.scaled, expr);
+        if let Expr::Cast { src, .. } = expr {
+            let named = (src.sources().into_iter())
+                .filter_map(|codes| self.sources.fp8_block_scale(self.sources.by_name(codes)?));
+            under.extend(named.map(|factors| factors.name.clone()));
+        }
+        under
+    }
+
+    /// What `of` holds of the tensors `expr` is computed of.
+    fn held(&self, of: &HashMap<String, BTreeSet<String>>, expr: &Expr) -> BTreeSet<String> {
+        (expr.outputs().into_iter())
+            .filter_map(|name| of.get(name))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// The checkpoint's FP8 planes `src` reads the codes of that a cast of it,
+    /// lowered to `value`, to `to` takes at their bare values: the factors
+    /// beside a plane are read by a cast of the plane as it is stored, or of a
+    /// run of its rows or columns, and not by one of codes gathered or joined
+    /// first.
+    fn bare_codes(
+        &self,
+        src: &Expr,
+        operand: &TensorDecl,
+        value: &Value,
+        to: &Encoding,
+    ) -> Result<BTreeSet<String>> {
+        let codes = Encoding::Raw(DType::E4m3);
+        if operand.encoding != codes || *to == codes {
+            return Ok(BTreeSet::new());
+        }
+        if let Value::Source(view) = value {
+            let raw = self.raw(view.tensor_id)?;
+            if self.sources.fp8_block_scale(raw).is_some() && reads_rows_as_stored(raw, view) {
+                return Ok(BTreeSet::new());
+            }
+        }
+        let mut read = self.held(&self.codes, src);
+        read.extend(src.sources().into_iter().map(str::to_string));
+        Ok(read)
+    }
+
+    /// The factors the FP8 plane `codes` is stored beside: those the contract
+    /// or its object's type names, else a tensor of the weight's own that is
+    /// called a scale and that the contract reads nothing of.
+    fn factors_beside(&self, codes: &str) -> Option<&str> {
+        let named = (self.sources.by_name(codes)).and_then(|raw| self.sources.fp8_block_scale(raw));
+        if let Some(named) = named {
+            return Some(&named.name);
+        }
+        let unread = (self.sources.metadata().tensors.iter())
+            .map(|tensor| tensor.name.as_str())
+            .filter(|name| !self.read.contains(*name));
+        crate::file::scale_beside(unread, codes)
+    }
+
+    /// The refusal of a tensor holding the values of `bare`, FP8 planes no
+    /// factor has scaled.
+    fn unscaled_codes(&self, bare: &BTreeSet<String>) -> Error {
+        let each: Vec<String> = (bare.iter())
+            .filter_map(|codes| {
+                let factors = self.factors_beside(codes)?;
+                Some(format!("`{codes}`, stored beside `{factors}`"))
+            })
+            .collect();
+        Error::Contract(format!(
+            "it reads FP8 codes without the factors that scale them: {}. A cast reads a plane's \
+             factors where it reads the plane as it is stored, or a run of it: dequantize the \
+             plane first, then gather or join its values",
+            each.join(", ")
+        ))
     }
 
     fn check_declared_shape(&mut self, contract: &TensorContract) -> Result<()> {
@@ -407,6 +560,19 @@ impl Builder<'_> {
             .infer_whole(&contract.expr, &contract.name)?
             .shape;
         if claimed != *declared {
+            // Codes packed several an element, read at their bare elements.
+            let packed = contract.expr.sources().into_iter().find_map(|codes| {
+                let raw = self.sources.by_name(codes)?;
+                let element = Encoding::Raw(DType::U8) == raw.encoding
+                    || Encoding::Raw(DType::U32) == raw.encoding;
+                Some((codes, element.then(|| self.factors_beside(codes))??))
+            });
+            if let Some((codes, scale)) = packed {
+                return Err(Error::Contract(format!(
+                    "it reads the packed codes `{codes}`, stored beside `{scale}`, which \
+                     nothing scales them by: {claimed:?} elements for {declared:?} values"
+                )));
+            }
             return Err(Error::Contract(format!(
                 "declares shape {declared:?} but its expression yields {claimed:?}"
             )));
@@ -475,6 +641,7 @@ impl Builder<'_> {
         let (file_id, tensor_id, base) = (raw.file_id, raw.id, raw.file_offset);
         let file_offset = base
             .checked_add(source.offset_bytes)
+            .and_then(|at| at.checked_add(geometry.start_bytes))
             .or_overflow("gather source file offset")?;
         let source_bytes = geometry.source_bytes();
         let dtype = source.encoding.dtype();
@@ -531,18 +698,8 @@ impl Builder<'_> {
                     // A view of a view is a view of the buffer it windows.
                     let (input, offset) = self.backing(buffer, rect.src_offset)?;
                     let out = self.view_buffer(decl, role == Role::Declared);
-                    let instr = self.next_instr();
-                    self.program.instrs.push(StorageInstr::CreateView {
-                        id: instr,
-                        input,
-                        output: out,
-                        view: DestExtent {
-                            buffer: out,
-                            offset,
-                            stride: storage_extent_for_shape(&decl.shape, &decl.encoding)?,
-                        },
-                    });
-                    self.program.schedule.push(instr);
+                    let stride = storage_extent_for_shape(&decl.shape, &decl.encoding)?;
+                    self.create_view(input, out, offset, stride);
                     return Ok(Value::Buffer(out));
                 }
                 _ => {}
@@ -660,18 +817,7 @@ impl Builder<'_> {
                 ..decl.clone()
             };
             let view = self.view_buffer(&window, false);
-            let instr = self.next_instr();
-            self.program.instrs.push(StorageInstr::CreateView {
-                id: instr,
-                input,
-                output: view,
-                view: DestExtent {
-                    buffer: view,
-                    offset,
-                    stride: Extent::byte_run(bytes),
-                },
-            });
-            self.program.schedule.push(instr);
+            self.create_view(input, view, offset, Extent::byte_run(bytes));
             self.tile_map(
                 TileMapKind::Reblock,
                 None,
@@ -745,6 +891,18 @@ impl Builder<'_> {
                     },
                 )?
             }
+            (Encoding::Quant(source), Encoding::Quant(target)) if source.widens_to(&target) => self
+                .transform(
+                    value,
+                    &out,
+                    TileMapKind::Transcode,
+                    TransformSpec {
+                        from: Some(source.scheme),
+                        to: Some(target.scheme),
+                        code_bits: Some((source.normalized_bits(), target.normalized_bits())),
+                        ..TransformSpec::default()
+                    },
+                )?,
             (Encoding::Quant(source), Encoding::Quant(target)) if source.splits_to(&target) => {
                 let metadata = self.quant_metadata_outputs(&out)?;
                 self.split(value, &out, source.scheme, target.scheme, &metadata)?
@@ -889,6 +1047,7 @@ impl Builder<'_> {
         parts: &[Expr],
         decl: &TensorDecl,
         scheme: QuantScheme,
+        bare: &mut BTreeSet<String>,
     ) -> Result<Value> {
         let metadata = self.quant_metadata_outputs(decl)?;
         let outputs = self.encoded_planes(decl, &metadata)?;
@@ -902,6 +1061,7 @@ impl Builder<'_> {
                 ..decl.clone()
             };
             let (value, _) = self.operand_bytes(part, &operand)?;
+            bare.extend(self.bare_codes(part, &operand, &value, &decl.encoding)?);
             let planes = std::iter::once(decl).chain(&metadata).zip(&outputs);
             let views = planes
                 .map(|(plane, &buffer)| self.rows_of(plane, buffer, first, rows))
@@ -934,18 +1094,7 @@ impl Builder<'_> {
             ..plane.clone()
         };
         let view = self.view_buffer(&decl, false);
-        let instr = self.next_instr();
-        self.program.instrs.push(StorageInstr::CreateView {
-            id: instr,
-            input: buffer,
-            output: view,
-            view: DestExtent {
-                buffer: view,
-                offset,
-                stride: Extent::byte_run(bytes),
-            },
-        });
-        self.program.schedule.push(instr);
+        self.create_view(buffer, view, offset, Extent::byte_run(bytes));
         Ok(view)
     }
 
@@ -1392,19 +1541,28 @@ impl Builder<'_> {
     /// lies there: `buffer` itself, or what the views it is windows.
     fn backing(&self, buffer: BufferId, offset: u64) -> Result<(BufferId, u64)> {
         let (mut buffer, mut offset) = (buffer, offset);
-        while let Some((input, at)) = self.program.instrs.iter().find_map(|instr| match instr {
-            StorageInstr::CreateView {
-                input,
-                output,
-                view,
-                ..
-            } if *output == buffer => Some((*input, view.offset)),
-            _ => None,
-        }) {
+        while let Some(&(input, at)) = self.views.get(&buffer) {
             buffer = input;
             offset = offset.checked_add(at).or_overflow("view offset")?;
         }
         Ok((buffer, offset))
+    }
+
+    /// Makes `output` the window of `input` that `stride` lays from `offset`.
+    fn create_view(&mut self, input: BufferId, output: BufferId, offset: u64, stride: Extent) {
+        let instr = self.next_instr();
+        self.program.instrs.push(StorageInstr::CreateView {
+            id: instr,
+            input,
+            output,
+            view: DestExtent {
+                buffer: output,
+                offset,
+                stride,
+            },
+        });
+        self.program.schedule.push(instr);
+        self.views.insert(output, (input, offset));
     }
 
     fn view_buffer(&mut self, decl: &TensorDecl, declared: bool) -> BufferId {
@@ -1719,6 +1877,36 @@ fn dtype_to_quant_marker(dtype: DType) -> QuantScheme {
         DType::I8 | DType::U8 => QuantScheme::Int8Symmetric,
         _ => QuantScheme::None,
     }
+}
+
+/// Whether `view`, of the FP8 codes `raw` (a byte each), reads its rows one
+/// after another as `raw` stores them, whole or the same columns of each: what
+/// the block a code lies in is counted by.
+fn reads_rows_as_stored(raw: &RawTensor, view: &SourceView) -> bool {
+    let (Some((rows, cols)), Some((_, stored))) = (rectangle(&view.shape), rectangle(&raw.shape))
+    else {
+        return false;
+    };
+    let mut dims: Vec<(i64, i64)> = (view.stride.dims.iter())
+        .filter(|dim| dim.count != 1)
+        .map(|dim| (dim.src_stride, dim.count))
+        .collect();
+    dims.sort_unstable();
+    let mut run = i64::from(view.stride.element_bytes);
+    let mut dims = dims.into_iter().peekable();
+    while let Some((_, count)) = dims.next_if(|(stride, _)| *stride == run) {
+        run *= count;
+    }
+    if dims.peek().is_none() {
+        return run == rows * cols && (cols == stored || rows == 1);
+    }
+    let mut pitch = stored;
+    run == cols
+        && dims.all(|(stride, count)| {
+            let next = stride == pitch;
+            pitch *= count;
+            next
+        })
 }
 
 fn source_is_dense(source: &SourceView) -> Result<bool> {

@@ -147,6 +147,7 @@ jobs:
       # binaries (it lost the runner); the TPU gate runs it.
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
+      # `scripts/bake.py` fetches the wasmtime it pins to make one ready.
       - name: drivers and policies
         run: |
           bash scripts/build-drivers.sh
@@ -195,11 +196,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # The Windows runner's disk does not hold the tests' debug info as well.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/toolchain
         with:
-          cache-key: ${{ runner.os }}-no-engine
+          # (its own name: a cache with debug info serves nothing here, and fills the disk)
+          cache-key: ${{ runner.os }}-no-engine-bare
       - shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
@@ -349,7 +355,12 @@ jobs:
       # The runner image carries the NDK (ANDROID_NDK_HOME) and the SDK.
       - name: cargo clippy (Android)
         run: cargo ndk -t arm64-v8a -P 29 clippy --no-deps -p pie-kotlin-core -- -D warnings
+      # Whole-program optimization of the library takes about all the memory a
+      # runner has, which is then shut down.
       - run: bash packages/kotlin/build-native.sh
+        env:
+          CARGO_PROFILE_DIST_LTO: thin
+          CARGO_PROFILE_DIST_CODEGEN_UNITS: "16"
       - run: ./gradlew test assembleRelease
         working-directory: packages/kotlin
 
@@ -413,7 +424,7 @@ jobs:
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 -a trunk_dtype=u4g64 --out tests/browser/models/tiny.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 --precision u4g64 --out tests/browser/models/tiny.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
@@ -427,10 +438,10 @@ jobs:
           # Temporary: the load times resident_workgroups even with measure = false
           # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
-            "tests/browser/transport.html?n=20&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D" \
-            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&config=budget_device%20%3D%20%222GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false" \
-            "tests/browser/chat.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false"
+            "tests/browser/transport.html?n=20&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%7D" \
+            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%7D&config=budget_device%20%3D%20%222GiB%22%2C%20measure%20%3D%20false" \
+            "tests/browser/server.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%7D&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%7D&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 
@@ -453,9 +464,10 @@ jobs:
       - name: compile WGSL exporter
         run: cargo build -p backend-gpu --features wgsl --example dump_wgsl
       - name: kernels through Tint
+        # (SwiftShader's compiler does not finish the dense block's in the runner's memory)
         run: |
           target/debug/examples/dump_wgsl crates/backend-gpu/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
+          node tests/browser/tools/headless.mjs . "crates/backend-gpu/tools/wgsl-check.html?unbuilt=attn/dense_block.slang" --timeout 1800000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

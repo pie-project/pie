@@ -7,7 +7,8 @@
 // bits, a slot past the row's values 0 at column 0. Each invocation keeps the
 // best `k` of its columns in order; `k` rounds of a reduction through
 // workgroup memory then take the best of their heads. Rows are bf16 two a
-// word, the first at half `skip` of the binding, or f32 with `PIE_F32`.
+// word, or f32 with `PIE_F32`. The planes are bound whole, the launch's rows
+// from the element each states on.
 
 #define NONE 0xffffffffu
 #define MOST 16
@@ -27,15 +28,17 @@ struct Params {
     uint width;
     uint k;
     uint rows;
-    uint skip;
+    uint x_from;
+    uint values_from;
+    uint indices_from;
 };
 PIE_PARAMS_FIRED(3, Params, params);
 
 float x_at(uint i) {
 #ifdef PIE_F32
-    return x[i];
+    return x[PIE_FIRE(x_from) + i];
 #else
-    return bf16_at(x, PIE_FIRE(skip) + i);
+    return bf16_at(x, PIE_FIRE(x_from) + i);
 #endif
 }
 
@@ -92,8 +95,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         }
         uint top = best_i[0];
         if (lid == 0u) {
-            values[row * params.k + slot] = top == NONE ? 0.0 : best_v[0];
-            indices[row * params.k + slot] = int(top == NONE ? 0u : top);
+            values[PIE_FIRE(values_from) + row * params.k + slot] = top == NONE ? 0.0 : best_v[0];
+            indices[PIE_FIRE(indices_from) + row * params.k + slot] = int(top == NONE ? 0u : top);
         }
         if (mine != NONE && mine == top) {
             head++;

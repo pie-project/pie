@@ -448,7 +448,10 @@ pub fn pixels(x: &Value, mean: [f32; 3], std: [f32; 3], order: PixelOrder, tempo
         3 * patch * patch == width,
         "pixel rows are 3 · patch² bytes wide, not {width}"
     );
-    let y = r.fresh(tensor(x.rows(), u64::from(temporal) * width, Dtype::Bf16));
+    // (the bytes say nothing of the float: the program's own)
+    let own = crate::record::COMPUTE.with(std::cell::Cell::get);
+    let own = own.unwrap_or(Dtype::Bf16);
+    let y = r.fresh(tensor(x.rows(), u64::from(temporal) * width, own));
     r.push(
         Gather::Pixels {
             x: x.id(),
@@ -623,30 +626,6 @@ pub fn transpose(x: &Value, perm: &[u8]) -> Value {
             y: y.id(),
         },
         &[x],
-    );
-    y
-}
-
-/// Floor atom: element-wise codebook LUT lookup `y[i] = table[indices[i]]`
-/// over a 1D codebook `table` (`<= 256` entries, e.g., NF4/FP4/ternary).
-pub fn codebook_lut(indices: &Value, table: &Weight) -> Value {
-    assert!(
-        table.shape.len() == 1 && table.shape[0] <= 256,
-        "`gather.codebook_lut` expects 1D codebook of <= 256 entries, got {:?}",
-        table.shape
-    );
-    let r = indices.rec();
-    let y = r.fresh(poem_ir::Ty::Tensor {
-        shape: indices.shape().to_vec(),
-        dtype: table.compute_dtype(),
-    });
-    r.push(
-        Gather::CodebookLut {
-            indices: indices.id(),
-            table: r.weight(table),
-            y: y.id(),
-        },
-        &[indices],
     );
     y
 }

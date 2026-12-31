@@ -288,28 +288,7 @@ impl Plane {
         let instance = self.instance_sets(program, extents)?;
         let state =
             guest::guest_state(&pair, &instance, self.resident_of(program), room_of(pools)?);
-        // A place lies in one run of a buffer's chunks: a run past a buffer
-        // can never be opened, compaction or not, so it is refused here by
-        // name rather than asked of the pool (where a restore would wait on
-        // it for good: a beam of 32 on an M5, a run of 57 where one held 35).
-        let most = pools.chunk_facts().run_chunks;
-        if state.run > most {
-            let chunk = pools.chunk_bytes();
-            let mut why = format!(
-                "program {program_id}'s guest state at these extents takes a run of {} chunks of \
-                 {chunk} bytes (its scratch {} bytes, resident {}), past the {most} one \
-                 buffer of the pool holds",
-                state.run, state.scratch, state.resident
-            );
-            // A beam group's width is named, not a width it would fit at: its
-            // scratch a beam moves with the bind's extents (6.7 MB a beam at
-            // w32, 3.4 MB at w20 on an M5), so no one figure bounds it.
-            if let Some(layout) = self.beam_of(program) {
-                why.push_str(&format!("; a beam group of {} beams", layout.lanes));
-            }
-            return Err(Fault::program("program::plane", why));
-        }
-        Ok(state)
+        guest::within(state, pools.chunk_facts().run_chunks, pools.chunk_bytes())
     }
 
     /// The bytes an instance of `program` keeps resident in its place

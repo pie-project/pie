@@ -9,7 +9,7 @@ use crate::kernels_slang::encode::{
 };
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::sampling::fold;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const WALK: &str = "sampling/markov_walk.slang";
 
@@ -21,20 +21,19 @@ const GROUP: u32 = 256;
 /// that sum in f32, before it is rounded to the logits' element, NaNs
 /// skipped. A row's place in its block is `positions - (ends - block + 1)`: a
 /// row outside it keeps its logits and picks -1, as one of NaNs alone does,
-/// and a token outside the embeddings biases nothing. `logits` and `biased`
-/// each state the half of its binding its first value is.
+/// and a token outside the embeddings biases nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn markov_walk(
     ctx: &Ctx<'_>,
-    (logits, logits_skip): (Tensor, u32),
-    tokens: Tensor,
-    positions: Tensor,
-    ends: Tensor,
+    logits: Placed,
+    tokens: Placed,
+    positions: Placed,
+    ends: Placed,
     embed: Tensor,
     head: Tensor,
     block: u32,
-    (biased, biased_skip): (Tensor, u32),
-    picks: Tensor,
+    biased: Placed,
+    picks: Placed,
 ) -> Result<(), Error> {
     const OP: &str = "sampling.markov_walk";
     let (pick, land) = dtype_dispatch!(OP, logits.dtype, {
@@ -46,11 +45,11 @@ pub fn markov_walk(
     let rank = nonzero(OP, "the embeddings' rank", embed.width)?;
     let block = nonzero(OP, "the block's rows", block)?;
     for (what, t, shape, dtype) in [
-        ("biased logits", biased, [rows, vocab], logits.dtype),
-        ("tokens", tokens, [rows, 1], Dtype::I32),
-        ("positions", positions, [rows, 1], Dtype::I32),
-        ("ends", ends, [rows, 1], Dtype::I32),
-        ("picks", picks, [rows, 1], Dtype::I32),
+        ("biased logits", *biased, [rows, vocab], logits.dtype),
+        ("tokens", *tokens, [rows, 1], Dtype::I32),
+        ("positions", *positions, [rows, 1], Dtype::I32),
+        ("ends", *ends, [rows, 1], Dtype::I32),
+        ("picks", *picks, [rows, 1], Dtype::I32),
         ("embeddings", embed, [embed.rows, rank], Dtype::Bf16),
         ("head", head, [vocab, rank], Dtype::Bf16),
     ] {
@@ -66,7 +65,7 @@ pub fn markov_walk(
     }
     let halves = rows
         .checked_mul(vocab)
-        .and_then(|n| n.checked_add(biased_skip))
+        .and_then(|n| n.checked_add(biased.at % 2))
         .ok_or_else(|| refuse(OP, format!("{rows} rows of {vocab} will not launch")))?;
     let words = match logits.dtype {
         Dtype::Bf16 => halves.div_ceil(2),
@@ -90,7 +89,11 @@ pub fn markov_walk(
                 steps.arg(),
                 step.arg(),
                 rows.arg(),
-                logits_skip.arg(),
+                logits.at.arg(),
+                tokens.at.arg(),
+                positions.at.arg(),
+                ends.at.arg(),
+                picks.at.arg(),
             ],
         )?;
     }
@@ -110,8 +113,12 @@ pub fn markov_walk(
             embeds.arg(),
             steps.arg(),
             rows.arg(),
-            logits_skip.arg(),
-            biased_skip.arg(),
+            logits.at.arg(),
+            tokens.at.arg(),
+            positions.at.arg(),
+            ends.at.arg(),
+            picks.at.arg(),
+            biased.at.arg(),
         ],
     )
 }

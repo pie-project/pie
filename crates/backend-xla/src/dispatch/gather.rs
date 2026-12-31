@@ -459,7 +459,7 @@ impl Run<'_> {
                     Some(gather::Bilinear {
                         segments,
                         grids: l.read(grids)?,
-                        centered: *kind == poem_ir::TapKind::Centered,
+                        kind: *kind,
                     })
                 } else {
                     None
@@ -546,9 +546,13 @@ impl Run<'_> {
                 let o_tight = self.tensor(*y);
                 if self.is_adapter_bank(*x) {
                     let bank_v = self.gather_adapter_plane(*x, "gather.rows", l)?;
-                    if let Some(v) =
-                        crate::lower::stablehlo::linear::lora::bank_gather(l.f(), bank_v, index_v)?
-                    {
+                    let width = o_tight.width;
+                    if let Some(v) = crate::lower::stablehlo::linear::lora::bank_gather(
+                        l.f(),
+                        bank_v,
+                        index_v,
+                        width,
+                    )? {
                         l.land(o_tight, v)?;
                     }
                     return Ok(());
@@ -574,9 +578,6 @@ impl Run<'_> {
                 let v = gather::transpose(l.f(), x_v, dims, perm, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::CodebookLut { .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-            }
         }
     }
 }

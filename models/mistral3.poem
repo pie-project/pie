@@ -1,20 +1,16 @@
 # The Mistral 3 family as a program: `model(size)` is Mistral 3 of a size
-# (`SIZES`), `mistral3(c)` the model of dimensions `c`. Pre-norm
-# grouped-query attention (every layer full, or one in `c.full_every` full and
-# the rest over a `c.window`-row sliding window), a residual single-request
-# LoRA beside it, a SwiGLU MLP and an untied head; and, where `c.vision`
-# states one, Pixtral's 2D-RoPE vision tower with Mistral 3's 2x2 patch
-# merger and GELU projector: the part `vision`. Read from Hugging Face
-# safetensors by `importers/mistral3.poem`. Its weights state no dtype: the
-# deployment's precisions hold them, the table, the head and the tower at the
-# compute dtype of the target a deployment imports to (`precisions(target)`).
+# (`SIZES`), `mistral3(c)` the model of dimensions `c`. Pre-norm grouped-query
+# attention (every layer full, or one in `c.full_every` full and the rest over
+# a `c.window`-row sliding window), a SwiGLU MLP and an untied head; and, where `c.vision` states one, Pixtral's
+# 2D-RoPE vision tower with Mistral 3's 2x2 patch merger and GELU projector:
+# the part `vision`. Read from Hugging Face safetensors by
+# `importers/mistral3.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
-load("./lib/peft.poem", "residual_lora")
-load("./lib/pixtral.poem", "image", "vision_tower")
-load("./lib/sizes.poem", "sized", "published", "amended")
+load("./lib/pixtral.poem", "image", "picture", "vision_tower")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # Mistral's Tekken: byte-level BPE over 131072 ids, its control tokens
 # first, the image's among them. Its split is the one the release's file
@@ -39,6 +35,27 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+def turned(c):
+    """How a head's pairs turn: at `theta`, or stretched by the YaRN `c.yarn`
+    states, whose cos and sin its release leaves as they are."""
+    y = getattr(c, "yarn", None)
+    if y == None:
+        return rotary.full()
+    return rotary.yarn(
+        yarn(factor = y.factor, beta_fast = 32.0, beta_slow = 1.0, original_max_position = y.original),
+        attention_factor = 1.0,
+    )
+
+def warmed(c, positions):
+    """What the queries of each row are scaled by where `c.yarn` states a
+    `beta`: `1 + beta * log(1 + n)`, `n` the whole `original` positions before
+    it. None where none does."""
+    y = getattr(c, "yarn", None)
+    if y == None:
+        return None
+    before = (positions.cast(dtype.f32) * (1.0 / y.original)).floor()
+    return (before + 1.0).log() * y.beta + 1.0
+
 def attention(c, is_global, kv):
     """Grouped-query attention, over a sliding window where not global."""
     hd = c.head_dim
@@ -47,29 +64,20 @@ def attention(c, is_global, kv):
     win = None if is_global else c.window
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, q_w),
-        k = linear(c.hidden, kv_w),
-        v = linear(c.hidden, kv_w),
-        o = linear(q_w, c.hidden),
+        q = linear(c.hidden, q_w, dtype = c.dtype),
+        k = linear(c.hidden, kv_w, dtype = c.dtype),
+        v = linear(c.hidden, kv_w, dtype = c.dtype),
+        o = linear(q_w, c.hidden, dtype = c.dtype),
         kv = kv,
     )
 
-    def forward(s, x, inputs, positions, scaling):
+    def forward(s, x, inputs, positions, warmth):
         q, k, v = s.q(x), s.k(x), s.v(x)
-        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = attend(
-            q,
-            inputs,
-            s.kv,
-            c.q_heads,
-            c.kv_heads,
-            hd,
-            sm_scale,
-            window = win,
-            mask = True,
-            scores = is_global,
-        )
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, turned(c), k = k, scaling = rope_scaling(None))
+        if warmth != None:
+            q = (q.cast(dtype.f32) * warmth).cast(q.dtype)
+        k, v = s.kv.append(k, v)
+        o = attend(q, k, v, hd, sm_scale, window = win, mask = True, scores = is_global)
         return s.o(o)
 
     return module(s, forward)
@@ -79,13 +87,12 @@ def decoder_layer(c, is_global):
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(c, is_global, state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = swiglu(c.hidden, c.inter),
-        lora = residual_lora(c.hidden),
+        mlp = swiglu(c.hidden, c.inter, dtype = c.dtype),
     )
 
-    def forward(s, y, inputs, positions, scaling):
+    def forward(s, y, inputs, positions, warmth):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions, scaling))
+        o = s.attn(x, inputs, positions, warmth)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -98,8 +105,8 @@ def mistral3(c):
     window = getattr(c, "window", None)
     full_at = lambda l: window == None or l % c.full_every == 0
     fields = dict(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab) if not getattr(c, "tied", False) else None,
         layers = [decoder_layer(c, full_at(l)) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = TOKENIZER,
@@ -110,31 +117,24 @@ def mistral3(c):
 
     def forward(s, inputs):
         positions = inputs.positions()
-        scaling = rope_scaling(None)
+        warmth = warmed(c, positions)
         tower = getattr(s, "tower", None)
         towered = tower(inputs) if tower != None else None
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            y = imaged.place(towered).everywhere()
         for layer in s.layers:
-            y = layer(y, inputs, positions, scaling)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
-
-    def precisions(target):
-        held = {"table": compute(target), "head": compute(target)}
-        if t != None:
-            held["tower"] = compute(target)
-        return held
+            y = layer(y, inputs, positions, warmth)
+        x = s.final_norm(y).read()
+        output("logits", ops.linear.lm_head(x, s.head if s.head != None else s.embed))
 
     return program(
         s,
         forward,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
-        precisions = precisions,
-        meta = published(c),
+        meta = published(c, {"picture": picture(t)} if t != None else {}),
     )
 
 # The sizes: Mistral Small 3.1 24B
@@ -193,23 +193,64 @@ SIZES = {
     ),
 }
 
+# The 2512 releases: Devstral Small 2 24B
+# (`mistralai/Devstral-Small-2-24B-Instruct-2512`), of Mistral Small 3.1's
+# shape, and Ministral 3 (`mistralai/Ministral-3-3B-Instruct-2512`, 8B and
+# 14B), each with its tower; YaRN stretches their rope over the positions they
+# were first trained on, and their queries warm as those pass.
+SIZES["devstral_small_2_24b"] = amended(
+    SIZES["small_3p1_24b"],
+    theta = 100000000.0,
+    yarn = struct(factor = 48.0, original = 8192, beta = 0.1),
+)
+
+def ministral3(layers, hidden, inter, theta, tied = False):
+    """Ministral 3 of these dimensions."""
+    return amended(
+        SIZES["small_3p1_24b"],
+        layers = layers,
+        hidden = hidden,
+        inter = inter,
+        theta = theta,
+        tied = tied,
+        yarn = struct(factor = 16.0, original = 16384, beta = 0.1),
+    )
+
+SIZES["ministral3_3b"] = ministral3(26, 3072, 9216, 1000000.0, tied = True)
+SIZES["ministral3_8b"] = ministral3(34, 4096, 14336, 1000000.0)
+SIZES["ministral3_14b"] = ministral3(40, 5120, 16384, 1000000000.0)
+
+# Their Reasoning releases (`mistralai/Ministral-3-3B-Reasoning-2512`, 8B and
+# 14B): the same shapes, thinking ahead of each answer.
+for _size in ["ministral3_3b", "ministral3_8b", "ministral3_14b"]:
+    SIZES[_size + "_reasoning"] = SIZES[_size]
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"devstral_small_24b": "devstral", "ministral_8b": "v3_tight", "small_3p1_24b": "mistral_small_3p1"}
+FORMATS = {"devstral_small_24b": "devstral", "devstral_small_2_24b": "devstral2", "ministral3_14b": "ministral3_14b", "ministral3_3b": "ministral3_3b", "ministral3_8b": "ministral3_8b", "ministral_8b": "v3_tight", "small_3p1_24b": "mistral_small_3p1"}
+for _size in ["ministral3_3b", "ministral3_8b", "ministral3_14b"]:
+    FORMATS[_size + "_reasoning"] = "ministral3_reasoning"
 
 # What each release samples by where a request says nothing, of the sizes
 # whose release says (its card).
-SAMPLING = {"small_3p1_24b": {"temperature": 0.15}}
+SAMPLING = {"devstral_small_2_24b": {"temperature": 0.15}, "small_3p1_24b": {"temperature": 0.15}}
 
-def config(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, **overrides):
+# The longest context each size's release serves (its `config.json`).
+CONTEXT = {"devstral_small_24b": 131072, "devstral_small_2_24b": 393216, "ministral3_14b": 262144, "ministral3_3b": 262144, "ministral3_8b": 262144, "ministral_8b": 32768, "small_3p1_24b": 131072}
+for _size in ["ministral3_3b", "ministral3_8b", "ministral3_14b"]:
+    CONTEXT[_size + "_reasoning"] = CONTEXT[_size]
+
+def config(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
+    c = sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, dtype = dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), context = CONTEXT.get(size))
     return c if vision else amended(c, vision = None)
 
-def model(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, **overrides):
+def model(size = "small_3p1_24b", layers = None, vision = True, kv_dtype = None, dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where
-    given (a cut of its release); its tower unless `vision` is false; kv rows
-    at `kv_dtype` (`"e4m3"`), the deployment's where none."""
-    return mistral3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))
+    given (reading its checkpoint's first layers), its tower unless
+    `vision` is false, its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none, its
+    products computed in the precision `dtype` names."""
+    return mistral3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, dtype = dtype, **overrides))

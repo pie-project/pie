@@ -1,6 +1,6 @@
 [package]
 name = "florence"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 description = "The florence driver: Florence-2's task prompts (<OCR>, <CAPTION>, <OD>, ...) over its encoder-decoder, as the release's processor reads and answers them, over the OpenAI chat API."
 

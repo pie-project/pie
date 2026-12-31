@@ -8,7 +8,7 @@ use dtype::Dtype;
 
 use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::ssm::{Committed, StatePool};
+use crate::kernels_slang::ssm::{Committed, RowSpan, StatePool};
 use crate::kernels_slang::tensor::Tensor;
 
 const NGRAM: &str = "gather/ngram.slang";
@@ -151,7 +151,8 @@ fn lanes_of(op: &'static str, indptr: Tensor) -> Result<u32, Error> {
 
 /// Each decoded token's n-gram table rows, one token a lane, the lane's
 /// recurrent window rolled forward: `state.slots` is the fire's table, the
-/// window's row 0 at its row `row0`.
+/// window's row 0 at its row `row0`; `window` its rows of `ids` and of
+/// `ngram_ids`, bound whole.
 pub fn ngram_ids(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -165,6 +166,7 @@ pub fn ngram_ids(
     map: Option<Tensor>,
     ngram_ids: Tensor,
     row0: u32,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids";
     id_planes(OP, ids, ngram_ids)?;
@@ -179,7 +181,7 @@ pub fn ngram_ids(
         shape.ngram - 1,
         "the window a lane keeps is the n-gram context, one i32 per trailing id"
     );
-    let rows = nonzero(OP, "rows", ids.rows)?;
+    let rows = nonzero(OP, "rows", window.rows)?;
     ctx.fire(
         Fire::at(
             NGRAM,
@@ -206,6 +208,7 @@ pub fn ngram_ids(
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, rows)?.arg(),
                 row0.arg(),
+                window.row0.arg(),
             ],
         ]
         .concat(),
@@ -214,7 +217,7 @@ pub fn ngram_ids(
 
 /// Each request's run of tokens hashed in order, one request of the i32
 /// CSR `indptr` a lane, its slot at row `row0 + indptr[lane]` of
-/// `state.slots`.
+/// `state.slots`, `window` its rows of `ids` and of `ngram_ids`, bound whole.
 pub fn ngram_ids_chunked(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -229,6 +232,7 @@ pub fn ngram_ids_chunked(
     map: Option<Tensor>,
     ngram_ids: Tensor,
     row0: u32,
+    window: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids_chunked";
     id_planes(OP, ids, ngram_ids)?;
@@ -243,7 +247,7 @@ pub fn ngram_ids_chunked(
         shape.ngram - 1,
         "the window a lane keeps is the n-gram context, one i32 per trailing id"
     );
-    nonzero(OP, "rows", ids.rows)?;
+    nonzero(OP, "rows", window.rows)?;
     let lanes = lanes_of(OP, indptr)?;
     ctx.fire(
         Fire::at(
@@ -272,6 +276,7 @@ pub fn ngram_ids_chunked(
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, lanes)?.arg(),
                 row0.arg(),
+                window.row0.arg(),
             ],
         ]
         .concat(),
@@ -283,7 +288,8 @@ pub fn ngram_ids_chunked(
 /// request's `committed.replay` buffered rows, then its own), only its own
 /// rows land in `ngram_ids` (at the CSR's rows), and its window is kept as
 /// of row `committed.commit`, the state after commit `k` the last
-/// `ngram - 1` ids of (window ++ ids[0..k]).
+/// `ngram - 1` ids of (window ++ ids[0..k]). The window's rows of `ngram_ids`
+/// lie from its row `first`.
 pub fn ngram_ids_committed(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -298,6 +304,7 @@ pub fn ngram_ids_committed(
     heads_per_ngram: u32,
     map: Option<Tensor>,
     ngram_ids: Tensor,
+    first: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids_committed";
     id_planes(OP, ids, ngram_ids)?;
@@ -343,6 +350,7 @@ pub fn ngram_ids_committed(
                 stated(OP, shape.heads_per_ngram)?.arg(),
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, lanes)?.arg(),
+                first.arg(),
             ],
         ]
         .concat(),

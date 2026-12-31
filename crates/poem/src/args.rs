@@ -77,10 +77,19 @@ impl fmt::Display for Arg {
     }
 }
 
-/// The argument a family keeping its kv at a dtype it is given takes: the
-/// dtype's word (`"e4m3"`), which a deployment's kv knob states where its
-/// arguments do not.
+/// The argument naming the dtype a model keeps its kv at, by its word
+/// (`"e4m3"`): every model with a kv is asked it, its entry taking it or not,
+/// and a deployment's kv knob states it where its arguments do not.
 pub const KV_DTYPE: &str = "kv_dtype";
+
+/// The argument naming the precision a model's products compute in.
+pub const DTYPE: &str = "dtype";
+
+/// The one naming its routed experts', where a release may hold them in codes
+/// of their own.
+pub const EXPERTS_DTYPE: &str = "experts_dtype";
+
+pub const DTYPES: [&str; 2] = [DTYPE, EXPERTS_DTYPE];
 
 /// The arguments of one program, by name.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -143,9 +152,7 @@ impl Args {
             return Ok(None);
         };
         let spelled = match value {
-            Arg::Str(word) => crate::Dtype::ALL
-                .into_iter()
-                .find(|d| crate::star::word(*d) == *word),
+            Arg::Str(said) => crate::Dtype::ALL.into_iter().find(|d| word(*d) == *said),
             _ => None,
         };
         spelled
@@ -156,7 +163,7 @@ impl Args {
     /// These arguments stating the kv dtype `kv` ([`KV_DTYPE`]).
     #[must_use]
     pub fn with_kv(self, kv: crate::Dtype) -> Args {
-        self.with(KV_DTYPE, Arg::Str(crate::star::word(kv)))
+        self.with(KV_DTYPE, Arg::Str(word(kv)))
     }
 
     #[must_use]
@@ -188,4 +195,10 @@ impl<'a> FromIterator<(&'a str, Arg)> for Args {
     fn from_iter<I: IntoIterator<Item = (&'a str, Arg)>>(iter: I) -> Args {
         Args(iter.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
+}
+
+/// The name a dtype is spelled by.
+#[must_use]
+pub fn word(dtype: crate::Dtype) -> String {
+    format!("{dtype:?}").to_lowercase()
 }

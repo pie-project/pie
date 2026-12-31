@@ -4,12 +4,13 @@
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::experts::HashedTable;
 
 /// Where the weight cache's copy of a streamable weight lies off the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostCopy {
-    /// In the serving file's mapping, copied into pool slots at the first
-    /// weight residency and never read where it lies.
+    /// In the serving file's mapping, to be copied into pool slots before
+    /// the first fire (where the pool holds them; `Shell::preseat_weights`).
     Filed,
     /// In the serving file's mapping, a miss read where it lies.
     Mapped,
@@ -33,11 +34,16 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
     if params.is_empty() {
         return Ok(HostCopy::Pinned);
     }
-    // A plane the load lays in another form (its codes requantized, its
-    // scales laid in atoms) is not in the file as a slot holds it, whatever
-    // its size: its copy is laid in place at load.
     let bytes = crate::weights::laid_bytes(&boot.trace)?;
-    let laid = crate::weights::laid_planes(&boot.trace);
+    // A plane the load lays in another form (its codes requantized, its
+    // scales laid in atoms) is not in the file as a slot holds it: where a
+    // copy is read, that copy is laid in place at load; a load told its
+    // weights are held reads the file as it lies, and lays its slots once
+    // filled.
+    let laid = match boot.knobs.weights_held {
+        true => Vec::new(),
+        false => crate::weights::laid_planes(&boot.trace),
+    };
     // So is a bank ROCm lays in the matrix core's lane order, codes and
     // exponents (`store::layout::lane_ordered`), where a copy is read: a
     // load told its weights are held reads the file as it lies, and its
@@ -67,9 +73,10 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
                 .iter()
                 .any(|laid| laid.codes == param || laid.scales == param)
     };
+    let stored = crate::weights::plane_bytes(&boot.trace)?;
     let in_file = !params.iter().any(|&param| relaid(param))
         && crate::checkpoint_serving::Serving::open(boot.checkpoint, &boot.trace, boot.contract)
-            .is_some_and(|serving| serving.holds(params, &bytes));
+            .is_some_and(|serving| serving.holds(params, &stored));
     let pinned: u64 = params.iter().map(|&param| bytes[param]).sum();
     if boot.knobs.weights_held {
         if in_file {
@@ -77,9 +84,8 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
         }
         tracing::info!(
             "{} MiB of weights the pool will hold are copied to the host at \
-             load (pageable, freed once seated): {} does not hold their planes as this plan \
-             reads them (a plane decoded at load), so their slots cannot be filled from the \
-             file",
+             load (pageable, freed once seated): {} does not hold each plane this plan \
+             reads, so their slots cannot be filled from the file",
             pinned >> 20,
             boot.checkpoint.display()
         );
@@ -88,14 +94,22 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
     }
     let have = crate::weights::available_memory();
     if pinned > have {
+        let hashed: Vec<&str> = (params.iter().map(|&param| &boot.trace.params[param]))
+            .filter(|param| param.placement == poem_ir::ParamPlacement::Host)
+            .map(|param| param.name.as_str())
+            .collect();
+        let tables = match hashed.is_empty() {
+            true => String::new(),
+            false => format!(" (its hashed tables among them: {})", hashed.join(", ")),
+        };
         return Err(Fault::Residency(format!(
-            "this load keeps a host copy of the weights its cache takes, {:.1} GiB, \
+            "this load keeps a host copy of the weights its cache takes{tables}, {:.1} GiB, \
              and this machine has {:.1} GiB of memory left for it. {}",
             pinned as f64 / f64::from(1u32 << 30),
             have as f64 / f64::from(1u32 << 30),
             if boot.knobs.weights_held {
-                "Its checkpoint's planes need decoding at load, so they cannot be read \
-                 from the file; give the host more memory."
+                "Its checkpoint does not hold each plane this load reads, so their slots \
+                 cannot be filled from it; give the host more memory, or import it."
             } else {
                 "Give the device room to hold them all (they are then held on the device \
                  and read from the file), or use a device with pageable memory access \
@@ -104,6 +118,130 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
         )));
     }
     Ok(HostCopy::Pinned)
+}
+
+/// The hashed n-gram tables of a load the weight cache does not stream, the
+/// widest first, and how many of them the card's room leaves no place for
+/// beside the other weights on it.
+pub(super) fn tables_off(boot: &Boot<'_>) -> Result<(Vec<HashedTable>, usize)> {
+    let mut plan = boot.residency.clone();
+    if !boot.knobs.dense_weights() {
+        let streamed = crate::store::layout::streamed_rows(&boot.trace);
+        plan.host_rows(&boot.trace, &streamed)?;
+    }
+    let tables = plan.hashed_tables(&boot.trace)?;
+    if tables.is_empty() {
+        return Ok((tables, 0));
+    }
+    let bytes: Vec<u64> = tables.iter().map(|table| table.bytes).collect();
+    let weights = plan.resident_bytes(&boot.trace)?;
+    let off = crate::experts::tables_past(&bytes, weights, device_room(boot)?);
+    Ok((tables, off))
+}
+
+/// What the card has for this load, as it is now.
+fn device_room(boot: &Boot<'_>) -> Result<u64> {
+    let ceiling = crate::store::load_ceiling(boot.allowance, false)?;
+    let (free, total) = crate::store::device_memory()?;
+    Ok(crate::device::elastic::room_under(ceiling, free, total))
+}
+
+/// Refuses, before anything is timed or compiled for it, a load whose weights
+/// alone pass the room the card has for it now: those that lie there whatever
+/// the fit finds, and, of a load told to stream none, those its weight cache
+/// would hold. A load refused by what a plan takes beside them is the fit's.
+pub(super) fn admit_weights(boot: &Boot<'_>) -> Result<()> {
+    crate::device::ctx::bind_thread(boot.ordinal)?;
+    let (whole, cached) = weights_down(&boot.trace, &boot.residency, &boot.knobs)?;
+    let (free, _) = crate::store::device_memory()?;
+    let stays = if boot.knobs.weights_stay { cached } else { 0 };
+    crate::store::weights_lie(
+        whole + stays,
+        device_room(boot)?,
+        boot.allowance.budget,
+        free,
+    )
+}
+
+/// The bytes of `trace`'s weights that lie on the device for the load's life,
+/// its hashed tables `residency` leaves off it aside, and of those the weight
+/// cache holds or streams.
+fn weights_down(
+    trace: &poem_ir::Trace,
+    residency: &crate::experts::Plan,
+    knobs: &crate::Knobs,
+) -> Result<(u64, u64)> {
+    let mut plan = residency.clone();
+    let mut cached = 0;
+    if !knobs.dense_experts() {
+        cached += plan.host_experts(trace, &crate::store::layout::streamed_experts(trace))?;
+    }
+    if !knobs.dense_weights() {
+        cached += plan.host_rows(trace, &crate::store::layout::streamed_rows(trace))?;
+    }
+    plan.host_hashed(trace)?;
+    Ok((plan.resident_bytes(trace)?, cached))
+}
+
+/// Refuses the hashed tables `off` that leave the device where main memory
+/// has no room for them either.
+pub(super) fn admit_tables(boot: &Boot<'_>, off: &[HashedTable]) -> Result<()> {
+    if off.is_empty() {
+        return Ok(());
+    }
+    let have = crate::weights::available_memory();
+    tables_refusal(&boot.trace, off, device_room(boot)?, have)
+        .map_or(Ok(()), |why| Err(Fault::Residency(why)))
+}
+
+/// Why main memory, `have` of it left, does not hold the hashed tables `off`
+/// that a card with `room` for this load does not either: the widest, and the
+/// import that lays it in fewer bytes; `None` where it holds them.
+fn tables_refusal(
+    trace: &poem_ir::Trace,
+    off: &[HashedTable],
+    room: u64,
+    have: u64,
+) -> Option<String> {
+    let need: u64 = off.iter().map(|table| table.bytes).sum();
+    let widest = off.first().filter(|_| need > have)?;
+    let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+    let param = &trace.params[widest.param];
+    let (among, all) = match off.len() {
+        1 => (String::new(), String::new()),
+        n => (
+            format!(
+                ", the widest of {n} hashed tables of {:.1} GiB together",
+                gib(need)
+            ),
+            format!(" ({:.1} GiB)", gib(need)),
+        ),
+    };
+    // (every table goes the same way, so the widest stands for its share)
+    let share = |of: u64, by: u64| (u128::from(need) * u128::from(of) / u128::from(by)) as u64;
+    let most = (u128::from(have) * u128::from(widest.bytes) / u128::from(need)) as u64;
+    let smaller = HashedTable::smaller(param, most)
+        .map(|(target, bytes)| {
+            let whole = share(bytes, widest.bytes);
+            format!(
+                ". Imported again at `--precision {target}`, {:.1} GiB in all, {}",
+                gib(whole),
+                match whole <= have {
+                    true => "main memory holds",
+                    false => "the least an import lays: main memory needs that much",
+                }
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "the hashed table `{}` takes {:.1} GiB{among}: the card has {:.1} GiB for this load, too \
+         little for them{all} beside its other weights, and main memory has {:.1} GiB \
+         left{smaller}",
+        param.name,
+        gib(widest.bytes),
+        gib(room),
+        gib(have),
+    ))
 }
 
 /// The load's room as the fit reads it, each byte once: the ceiling the
@@ -143,31 +281,71 @@ pub(super) fn room_line(
     )
 }
 
-/// `room` less the banks the weight cache takes, where the card holds them
-/// beside it: they are not on the device yet, and once seated they are the
-/// pool's for the load's life, as a resident bank's bytes are, so no fire's
-/// working set is sized into them. A deployment whose banks exceed the room
-/// streams them, and its fires are sized in the room as it is.
+/// `room` less the weights the weight cache takes (the routed banks, and the
+/// tables it streams by their rows), where the card holds them beside it:
+/// they are not on the device yet, and once seated they are the pool's for
+/// the load's life, as a resident bank's bytes are, so no fire's working set
+/// is sized into them, nor a sequence's rows. A deployment whose cached
+/// weights exceed the room streams them, and its fires are sized in the room
+/// as it is.
 pub(super) fn held_beside(boot: &Boot<'_>, room: u64) -> Result<u64> {
     Ok(room - beside(boot, room)?.0)
 }
 
-/// What [`held_beside`] holds out of `room`, and the banks it names, as a
-/// refusal of the room left says them: nothing where the banks exceed it.
+/// Whether any weight is the weight cache's to hold or to stream.
+pub(super) fn caches(boot: &Boot<'_>) -> bool {
+    !boot.residency.cached_experts().is_empty()
+        || !(boot.knobs.dense_weights()
+            || crate::store::layout::streamed_rows(&boot.trace).is_empty())
+}
+
+/// What [`held_beside`] holds out of `room`, and the weights it names, as a
+/// refusal of the room left says them: nothing where they exceed it, or where
+/// the load is fitted with them streamed.
 pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
+    if boot.residency.streams_cached() {
+        return Ok((0, String::new()));
+    }
     let bytes = crate::weights::laid_bytes(&boot.trace)?;
-    let cached: u64 = boot
-        .residency
-        .cached_experts()
+    let mut taken = boot.residency.cached_experts().to_vec();
+    if !boot.knobs.dense_weights() {
+        taken.extend(crate::store::layout::streamed_rows(&boot.trace));
+    }
+    let cached: u64 = taken
         .iter()
         .map(|&param| bytes[param].next_multiple_of(crate::weights::ALIGN))
         .sum();
     if cached >= room || cached == 0 {
+        crate::store::stays(boot.knobs.weights_stay, cached, room)?;
         return Ok((0, String::new()));
     }
-    let names: Vec<String> = boot
-        .residency
-        .cached_experts()
+    // (the pool seats them in chunks of their own, backed in whole map units:
+    // their bytes alone would leave it chunks short of a sequence)
+    let window = crate::store::window_of(&boot.trace)?;
+    let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+    let budgets = Budgets {
+        tokens: boot.budget.clone(),
+        patches: boot.patches.clone(),
+        voxels: (boot.voxels.as_ref()).map(|ladder| match ladder.max_voxels {
+            0 => ladder.clone().at(ladder.max_clips),
+            _ => ladder.clone(),
+        }),
+    };
+    let seated = crate::store::Shapes::of(
+        &boot.trace,
+        paging.windowed(window, boot.budget.max_tokens),
+        &budgets,
+        boot.knobs.diagnostics.chunk_bytes,
+        boot.residency.cached_experts(),
+        !boot.knobs.dense_weights(),
+    )?;
+    let (_, unit) = super::map_units(boot.ordinal, room)?;
+    let cached = (seated.weight_bytes().max(cached)).next_multiple_of(unit.max(1));
+    if cached >= room {
+        crate::store::stays(boot.knobs.weights_stay, cached, room)?;
+        return Ok((0, String::new()));
+    }
+    let names: Vec<String> = taken
         .iter()
         .filter_map(|&param| boot.trace.params.get(param))
         .map(|param| format!("`{}`", param.name))
@@ -175,8 +353,7 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
     Ok((
         cached,
         format!(
-            "; the weight cache seats the routed bank(s) {} ({} MiB) beside the fires, out of \
-             that room",
+            "; the weight cache seats {} ({} MiB) beside the fires, out of that room",
             names.join(", "),
             cached >> 20
         ),
@@ -198,7 +375,8 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
 /// the lanes halve toward one,
 /// and what their cut frees grows the token budget back toward `asked`'s,
 /// the budget before `bake` cut it at the asked lanes; `Pools::fit_the_card`
-/// still refuses past that.
+/// still refuses past that. `short`, what its pool lacked of the card at the
+/// budgets of the load's last try ([`Shell::stage`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refit(
     boot: &mut Boot<'_>,
@@ -213,6 +391,8 @@ pub(super) fn refit(
     ceiling: u64,
     banks_beside: bool,
     least: u32,
+    short: u64,
+    laid: Option<&Laid>,
 ) -> Result<(CompiledModel, Budgets, Vec<u64>)> {
     let (free, total) = crate::store::device_memory()?;
     let live = crate::device::elastic::room_under(ceiling, free, total);
@@ -221,32 +401,20 @@ pub(super) fn refit(
     } else {
         live
     };
+    let live = live.saturating_sub(short);
+    let bodies = if boot.knobs.modes().1.bodies() {
+        least_bodies(&compiled)
+    } else {
+        0
+    };
     let facts = kv::probe(&boot.trace)?;
     let window = crate::store::window_of(&boot.trace)?;
     let (asked_lanes, asked_tokens) = (boot.budget.max_lanes, boot.budget.max_tokens);
-    let budget_at = |lanes: u32, tokens: u32| {
-        let mut budget = boot.budget.clone();
-        budget.max_lanes = lanes.min(tokens);
-        budget.max_tokens = tokens;
-        let mut buckets: Vec<u32> = asked
-            .buckets
-            .iter()
-            .copied()
-            .filter(|bucket| *bucket < tokens)
-            .collect();
-        buckets.push(tokens);
-        budget.buckets = crate::api::lattice(
-            buckets,
-            tokens,
-            engine.lattice_steps,
-            engine.prefill_lattice_from,
-            engine.prefill_lattice_steps,
-        );
-        budget
-    };
-    let budgets_at = |budget: &Budget| Budgets {
+    let base = boot.budget.clone();
+    let budget_at = |lanes: u32, tokens: u32| refit_budget(&base, asked, &engine, (lanes, tokens));
+    let budgets_at = |budget: &Budget, patches: &Option<_>| Budgets {
         tokens: budget.clone(),
-        patches: boot.patches.clone(),
+        patches: patches.clone(),
         voxels: boot.voxels.clone(),
     };
     let tiles_of = |planes: &[DecodedPlanes], scoped: bool| -> Vec<u64> {
@@ -261,44 +429,138 @@ pub(super) fn refit(
             })
             .collect()
     };
-    // A workspace the plan refuses fails the refit by name; a budget that
-    // does not compile is no fit.
-    let working_at = |lanes: u32, tokens: u32, scoped: bool| -> Result<u64> {
-        let budget = budget_at(lanes, tokens);
-        let Ok(compiled) = poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget), profile)
-        else {
-            return Ok(u64::MAX);
+    // A windowed cache's fire lays its own rows at the arena's top, past what
+    // its lanes' windows hold: the first choice of the top counts them, and
+    // so does this.
+    let shapes = (window.is_some())
+        .then(|| {
+            crate::store::Shapes::of(
+                &boot.trace,
+                paging.windowed(window, asked_tokens),
+                &budgets,
+                boot.knobs.diagnostics.chunk_bytes,
+                if boot.knobs.weight_pin() == super::super::WeightPin::UntabledExperts {
+                    &[]
+                } else {
+                    boot.residency.cached_experts()
+                },
+                !boot.knobs.dense_weights(),
+            )
+        })
+        .transpose()?;
+    let own_rows = |tokens: u32| -> Result<u64> {
+        let Some(shapes) = shapes.as_ref() else {
+            return Ok(0);
         };
-        let attention = crate::inputs::attention_workspace_bytes(
-            &budget,
-            engine.fire_lanes_of(budget.max_lanes),
-            boot.page_size,
-            &facts,
-            &device.device(),
-            device.toggles(),
-            &schedule_streams(&boot.trace, &compiled),
-        )?;
-        let tiles = tiles_of(
-            &decoded_weight_planes(&boot.trace, &compiled, table_elements(table)),
-            scoped,
-        );
-        Ok(refit_working(
-            &boot.trace,
-            &compiled,
-            &budget,
-            boot.context,
-            &tiles,
-            attention,
-        ))
+        let paging = paging.windowed(window, tokens);
+        Ok(crate::store::pool_tables(&boot.trace, shapes, paging, tokens, live)?.own_rows)
     };
+    let working_of = |voxels: &Option<poem_compiler::VoxelLadder>,
+                      patches: &Option<poem_compiler::PatchLadder>,
+                      (lanes, tokens): (u32, u32),
+                      scoped: bool|
+     -> Result<u64> {
+        let budget = budget_at(lanes, tokens);
+        let budgets = Budgets {
+            tokens: budget,
+            patches: patches.clone(),
+            voxels: voxels.clone(),
+        };
+        let fire = Fire {
+            trace: &boot.trace,
+            profile,
+            facts: &facts,
+            device: device.device(),
+            toggles: device.toggles(),
+            engine: &engine,
+            page_size: boot.page_size,
+            context: boot.context,
+        };
+        let takes = fire.takes(&budgets, table_elements(table), scoped)?;
+        Ok(takes.saturating_add(own_rows(tokens)?))
+    };
+    let working_at = |lanes: u32, tokens: u32, scoped: bool| {
+        working_of(&boot.voxels, &boot.patches, (lanes, tokens), scoped)
+    };
+    // A plan laid before this one came short of the card: this one takes less
+    // than that one took, by what it lacked, whatever the room says of it.
+    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
+    if let Some(laid) = laid {
+        let fire = (laid.lanes, laid.tokens);
+        let took = working_of(&laid.voxels, &laid.patches, fire, false)?;
+        let most = took.saturating_sub(laid.lacked);
+        if working_at(asked_lanes, asked_tokens, false)? > most {
+            let from = (asked_lanes.min(laid.lanes), asked_tokens.min(laid.tokens));
+            let fewest = Fewest::of(laid.holding, least);
+            let mut next = next_laid(from, fewest, laid.halved, |lanes, tokens| {
+                let takes = working_at(lanes, tokens, false)?;
+                tracing::info!(
+                    "a fire of {tokens} rows and {lanes} lanes takes {}, of the {} MiB it may",
+                    match takes {
+                        u64::MAX => "no figure: its plan does not compile".to_owned(),
+                        takes => format!("{} MiB", takes >> 20),
+                    },
+                    most >> 20,
+                );
+                Ok(takes <= most)
+            })?;
+            // Neither its rows nor its lanes give it: its pictures' budget may,
+            // where the load set it and it holds the weights.
+            let given = if next.is_none() && laid.holding && boot.knobs.patches_derived {
+                fewer_patches(boot.patches.as_ref(), |ladder| {
+                    Ok(working_of(&boot.voxels, &Some(ladder.clone()), from, false)? <= most)
+                })?
+            } else {
+                None
+            };
+            if let Some(ladder) = given {
+                let was = boot.patches.as_ref().map_or(0, |was| was.max_patches);
+                let side = f64::from(ladder.max_patches) / f64::from(was.max(1));
+                tracing::warn!(
+                    "the pictures' budget is {} patches a fire, not {was}, for the {} MiB the \
+                     weights lack to be held: a picture of more is scaled to it, the largest to \
+                     {:.1}% of its sides",
+                    ladder.max_patches,
+                    laid.lacked.div_ceil(1 << 20),
+                    100.0 * side.sqrt(),
+                );
+                boot.patches = Some(ladder);
+                next = Some(from);
+            }
+            let Some((lanes, tokens)) = next else {
+                return Err(Fault::Card(format!(
+                    "the card does not hold this deployment: a fire of {} rows and {} lanes came \
+                     {} MiB short of it, and none narrower gives that back; raise \
+                     `[engine.memory] budget_device`, or serve a smaller size of the model or a \
+                     quantized one",
+                    laid.tokens,
+                    laid.lanes,
+                    laid.lacked.div_ceil(1 << 20)
+                )));
+            };
+            tracing::warn!(
+                "fires of {tokens} rows and {lanes} lanes, not {} and {}: they give the pool the \
+                 {} MiB it lacked",
+                laid.tokens,
+                laid.lanes,
+                laid.lacked.div_ceil(1 << 20),
+            );
+            boot.budget = budget_at(lanes, tokens);
+            let budgets = budgets_at(&boot.budget, &boot.patches);
+            let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, profile)?;
+            let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
+            return Ok((compiled, budgets, tiles_of(&planes, false)));
+        }
+    }
     // What one sequence leaves a fire, and within it the
-    // half the cache rows are owed when the floors can still reach it.
+    // half the cache rows are owed when the floors can still reach it,
+    // and what the smallest body of each class takes.
     let room_at = |tokens: u32, owed: bool| -> Result<u64> {
         let sequence =
             crate::store::least_sequence_bytes(&boot.trace, paging.windowed(window, tokens))?;
         let room = live.saturating_sub(sequence);
         Ok(if owed {
-            room.min(live / 100 * u64::from(engine.working_set_percent))
+            (room.saturating_sub(bodies)).min(live / 100 * u64::from(engine.working_set_percent))
         } else {
             room
         })
@@ -357,7 +619,6 @@ pub(super) fn refit(
             None => (true, fit(false, true, seats)?),
         })
     };
-    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     if working_at(asked_lanes, asked_tokens, false)? <= room_at(asked_tokens, true)? {
         return Ok((compiled, budgets, tiles_of(&planes, false)));
     }
@@ -411,10 +672,133 @@ pub(super) fn refit(
         live >> 20,
     );
     boot.budget = budget_at(lanes, tokens);
-    let budgets = budgets_at(&boot.budget);
+    let budgets = budgets_at(&boot.budget, &boot.patches);
     let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, profile)?;
     let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     Ok((compiled, budgets, tiles_of(&planes, scoped)))
+}
+
+/// A plan whose pool, once it was laid, came short: the lanes, rows, voxel rows
+/// and patches of its widest fire, the bytes it lacked, and whether it lacked them to
+/// hold its weights alone.
+#[derive(Debug, Clone)]
+pub(super) struct Laid {
+    pub(super) lanes: u32,
+    pub(super) tokens: u32,
+    pub(super) voxels: Option<poem_compiler::VoxelLadder>,
+    pub(super) patches: Option<poem_compiler::PatchLadder>,
+    /// What the next plan gives back: `short`, and the grain it is seated in.
+    pub(super) lacked: u64,
+    pub(super) short: u64,
+    /// Whether its rows were halved already, for what lies beside the arena.
+    pub(super) halved: bool,
+    pub(super) holding: bool,
+}
+
+/// The fewest lanes and rows a fire is narrowed to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Fewest {
+    pub(super) lanes: u32,
+    pub(super) rows: u32,
+}
+
+impl Fewest {
+    /// Of a load that would be refused, one lane; of one that would stream its
+    /// weights (`holding`), what serves faster than that. Never under the
+    /// `least` rows a lane of its inputs fires.
+    pub(super) fn of(holding: bool, least: u32) -> Fewest {
+        let (lanes, rows) = if holding { (64, 256) } else { (1, 64) };
+        Fewest {
+            lanes,
+            rows: least.max(rows),
+        }
+    }
+}
+
+/// The widest fire tried under the `lanes` and rows laid that `fits`. Its rows
+/// give an eighth at a time, to half; then its lanes halve, every row whole again
+/// for each, since no row given frees what goes by the lanes; then, at the `fewest` lanes, its rows go on to the fewest.
+/// Stepped down from the top: a plan of few rows may not compile where a wider
+/// one does. `None` where none fits.
+pub(super) fn narrowed(
+    (lanes, tokens): (u32, u32),
+    fewest: Fewest,
+    mut fits: impl FnMut(u32, u32) -> Result<bool>,
+) -> Result<Option<(u32, u32)>> {
+    let stepped = |rows: u32, least: u32| (rows - rows.div_ceil(8)).max(least);
+    let half = (tokens / 2).max(fewest.rows).min(tokens);
+    let mut at = lanes;
+    loop {
+        // (as laid, it is no candidate; at fewer lanes every row is)
+        let mut rows = tokens;
+        if at == lanes {
+            if rows == half {
+                rows = 0;
+            } else {
+                rows = stepped(rows, half);
+            }
+        }
+        while rows > 0 {
+            if fits(at, rows)? {
+                return Ok(Some((at, rows)));
+            }
+            rows = if rows == half { 0 } else { stepped(rows, half) };
+        }
+        if at <= fewest.lanes {
+            break;
+        }
+        at = (at / 2).max(fewest.lanes);
+    }
+    let mut rows = half;
+    while rows > fewest.rows {
+        rows = stepped(rows, fewest.rows);
+        if fits(at, rows)? {
+            return Ok(Some((at, rows)));
+        }
+    }
+    Ok(None)
+}
+
+/// The fire laid after one of `lanes` and `tokens` rows came short: the widest
+/// [`narrowed`] one, and where the arena gives nothing for its rows, half of
+/// them. A picture's tower may be what fills it, whatever the text's rows; what
+/// is laid beside it, the kernels' workspaces and the staged inputs, still goes by
+/// them, and only a plan laid says by how much.
+pub(super) fn next_laid(
+    (lanes, tokens): (u32, u32),
+    fewest: Fewest,
+    halved: bool,
+    fits: impl FnMut(u32, u32) -> Result<bool>,
+) -> Result<Option<(u32, u32)>> {
+    let half = tokens / 2;
+    let halves = !halved && half >= fewest.rows;
+    Ok(narrowed((lanes, tokens), fewest, fits)?
+        .or_else(|| halves.then_some((lanes.min(half), half))))
+}
+
+/// The pictures' budget (`patches`) at the most patches that `fit`, a
+/// thirty-second of it given at a time and a quarter at most: a larger picture is
+/// scaled to it, and held weights serve every token faster. `None` where a
+/// quarter does not hold them.
+pub(super) fn fewer_patches(
+    patches: Option<&poem_compiler::PatchLadder>,
+    mut fit: impl FnMut(&poem_compiler::PatchLadder) -> Result<bool>,
+) -> Result<Option<poem_compiler::PatchLadder>> {
+    let Some(whole) = patches else {
+        return Ok(None);
+    };
+    for given in 1..=8 {
+        let most = whole.max_patches - (whole.max_patches / 32) * given;
+        let mut ladder = whole.clone();
+        ladder.max_patches = most;
+        ladder.buckets.retain(|&rung| rung < most);
+        ladder.buckets.push(most);
+        ladder.max_images = ladder.max_images.min(most);
+        if fit(&ladder)? {
+            return Ok(Some(ladder));
+        }
+    }
+    Ok(None)
 }
 
 /// The rows a fire over its room is cut to on the token rule: halving on the
@@ -453,10 +837,122 @@ pub(super) fn widened(
     Ok(tokens)
 }
 
-/// A fire's working set as the refit sizes it, at `budget`: the arena of
-/// `compiled`, the attention workspace (`attention`, as the device states
+/// The budget of a fire of `lanes` and `tokens` rows a load is refitted: `base`
+/// at them, over the buckets it `asked`.
+pub(super) fn refit_budget(
+    base: &Budget,
+    asked: &Budget,
+    engine: &crate::chip::Engine,
+    (lanes, tokens): (u32, u32),
+) -> Budget {
+    let mut budget = base.clone();
+    budget.max_lanes = lanes.min(tokens);
+    budget.max_tokens = tokens;
+    let mut buckets: Vec<u32> = (asked.buckets.iter().copied())
+        .filter(|bucket| *bucket < tokens)
+        .collect();
+    buckets.push(tokens);
+    budget.buckets = crate::api::lattice(
+        buckets,
+        tokens,
+        engine.lattice_steps,
+        engine.prefill_lattice_from,
+        engine.prefill_lattice_steps,
+    );
+    budget
+}
+
+/// What a fire's working set is counted by, its weights down.
+pub(super) struct Fire<'a> {
+    pub(super) trace: &'a poem_ir::Trace,
+    pub(super) profile: &'a DeviceProfile,
+    pub(super) facts: &'a kv::Facts,
+    pub(super) device: crate::kernels_cuda::attn::plan::Device,
+    pub(super) toggles: crate::kernels_cuda::attn::plan::Toggles,
+    pub(super) engine: &'a crate::chip::Engine,
+    pub(super) page_size: u32,
+    pub(super) context: u32,
+}
+
+impl Fire<'_> {
+    /// The bytes the widest fire of `budgets` takes, its decoded tiles held to
+    /// the planes fired at token rows where `scoped`: past every room where its
+    /// plan does not compile, which is said. A workspace the plan refuses fails
+    /// the refit by name.
+    pub(super) fn takes(
+        &self,
+        budgets: &Budgets,
+        elements: impl Fn(usize) -> Option<u64>,
+        scoped: bool,
+    ) -> Result<u64> {
+        let budget = &budgets.tokens;
+        let compiled = match poem_compiler::compile_axes(self.trace, budgets, self.profile) {
+            Ok(compiled) => compiled,
+            Err(why) => {
+                tracing::warn!(
+                    "a fire of {} rows and {} lanes is no candidate, whatever room it has: its \
+                     plan does not compile: {why}",
+                    budget.max_tokens,
+                    budget.max_lanes,
+                );
+                return Ok(u64::MAX);
+            }
+        };
+        let attention = crate::inputs::attention_workspace_bytes(
+            budget,
+            self.engine.fire_lanes_of(budget.max_lanes),
+            self.page_size,
+            self.facts,
+            &self.device,
+            self.toggles,
+            &schedule_streams(self.trace, &compiled),
+        )?;
+        let tiles: Vec<u64> = decoded_weight_planes(self.trace, &compiled, elements)
+            .iter()
+            .map(|plane| {
+                if scoped {
+                    plane.at_tokens
+                } else {
+                    plane.widest
+                }
+            })
+            .collect();
+        let takes = refit_working(
+            self.trace,
+            &compiled,
+            budget,
+            self.context,
+            &tiles,
+            attention,
+        );
+        tracing::debug!(
+            rows = budget.max_tokens,
+            lanes = budget.max_lanes,
+            arena = compiled.arena_bytes(),
+            attention,
+            ?tiles,
+            takes,
+            "a fire's working set"
+        );
+        Ok(takes)
+    }
+}
+
+/// What the smallest body of each class of `compiled` takes: a launch for
+/// every node the class runs ([`crate::record::weighed_at`]).
+pub(super) fn least_bodies(compiled: &CompiledModel) -> u64 {
+    let runs = |class: usize| {
+        let masks = compiled.classes.node_mask.iter();
+        masks.filter(|mask| mask.contains(class)).count() as u64
+    };
+    crate::record::weighed_at((0..compiled.classes.classes.len()).map(runs).sum())
+}
+
+/// A fire's working set as the refit sizes it, at `budget`: the arena a load
+/// of `compiled` backs, the attention workspace (`attention`, as the device states
 /// it), the index scores of a `context`, the decoded tiles (`tiles`, each
-/// plane's bytes), and the readout's indices (eight bytes a lane and row).
+/// plane's bytes), the readout's indices (eight bytes a lane and row), and
+/// the states a scan walks in copies ([`scan_copies`]).
 pub(super) fn refit_working(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
@@ -469,8 +965,7 @@ pub(super) fn refit_working(
         .map(|plane| crate::store::decoded_weight_reserve(*plane, 1))
         .fold(0u64, u64::saturating_add);
     compiled
-        .arena
-        .bytes
+        .arena_bytes()
         .saturating_add(attention)
         .saturating_add(crate::inputs::index_scores_bytes(
             trace,
@@ -479,6 +974,24 @@ pub(super) fn refit_working(
         ))
         .saturating_add(tiles)
         .saturating_add(super::readout_indices(budget.max_lanes, budget.max_tokens))
+        .saturating_add(scan_copies(trace, budget.max_lanes))
+}
+
+/// The scratch a prefill of a Kimi delta attention walks its lanes' states
+/// in where some may not fold: a copy of one op's state a lane, a slab every
+/// such op takes in turn (`attn.ssm_kda_work`). Heads 128 wide scan by
+/// chunks and lay none, nor do ROCm's scans.
+fn scan_copies(trace: &poem_ir::Trace, max_lanes: u32) -> u64 {
+    let states = trace.nodes.iter().filter_map(|node| match &node.op {
+        poem_ir::Operation::Ssm(poem_ir::Ssm::Kda {
+            heads, head_dim, ..
+        }) if *head_dim != 128 => Some(4 * u64::from(*heads) * u64::from(*head_dim).pow(2)),
+        _ => None,
+    });
+    let state = states.max().filter(|_| !cfg!(feature = "rocm"));
+    state
+        .unwrap_or(0)
+        .saturating_mul(u64::from(crate::window::lane_capacity(max_lanes)))
 }
 
 /// The widest of `rungs` (the lattice's, from the floor to the rung the
@@ -518,6 +1031,7 @@ pub(super) fn footprint(shell: &Shell, device_total: u64, free_before: u64) -> F
         arena: shell.arena.bytes(),
         inputs: shell.inputs.bytes(),
         buffers: shell.buffer_bytes(),
+        workspaces: (shell.workspace.as_ref()).map_or(0, |workspace| workspace.bytes),
         readout: shell.readout_rows.bytes() as u64,
         experts: shell.expert_staging.bytes(),
         cache_rows: shell.pools.committed_bytes(),
@@ -628,6 +1142,8 @@ pub(super) struct Footprint {
     pub(super) arena: u64,
     pub(super) inputs: u64,
     pub(super) buffers: u64,
+    /// The scratch slabs a size-only walk asked for, once it has.
+    pub(super) workspaces: u64,
     pub(super) readout: u64,
     /// The host-resident experts' staging (`experts::staging`).
     pub(super) experts: u64,
@@ -641,13 +1157,14 @@ impl core::fmt::Display for Footprint {
             f,
             "the device holds {} bytes, {} of them in use before this load began; this load \
              put down weights {}, activation arena {}, inputs {}, buffered activations {}, \
-             readout rows {}, staged experts {}, cache rows {}, graph bodies {}",
+             kernels' workspaces {}, readout rows {}, staged experts {}, cache rows {}, graph bodies {}",
             self.total,
             self.before,
             self.weights,
             self.arena,
             self.inputs,
             self.buffers,
+            self.workspaces,
             self.readout,
             self.experts,
             self.cache_rows,
@@ -869,8 +1386,24 @@ pub(super) fn decoded_weight_planes(
 #[derive(Default)]
 pub(super) struct Asked {
     #[cfg(feature = "device")]
-    stated:
-        std::sync::Mutex<std::collections::HashMap<(Ask, Vec<u32>), crate::plugins::StatedScratch>>,
+    stated: std::sync::Mutex<Known>,
+}
+
+/// The answers so far, of each place asked by its rows.
+#[cfg(feature = "device")]
+type Known = std::collections::HashMap<
+    Ask,
+    std::sync::Arc<std::collections::BTreeMap<Vec<u32>, crate::plugins::StatedScratch>>,
+>;
+
+/// One fire's asking of [`Asked`]: the answers known as it began, read with
+/// no lock, and those it found, handed in together as it ends
+/// ([`Asked::keep`]). The rungs of a fit are asked side by side, a call a
+/// node, and a lock a call is what they would wait on.
+#[cfg(feature = "device")]
+struct Asking {
+    known: Known,
+    found: Vec<(Ask, Vec<u32>, crate::plugins::StatedScratch)>,
 }
 
 /// Where the ledger asks a pack call: an op's own (by its node), a paged
@@ -886,10 +1419,33 @@ enum Ask {
 
 #[cfg(feature = "device")]
 impl Asked {
-    /// What `call`, asked at `ask`, states at `rows`: `state`'s answer the
-    /// first time, the same answer after.
+    fn asking(&self) -> Asking {
+        Asking {
+            known: (self.stated.lock()).map_or_else(|_| Known::new(), |known| known.clone()),
+            found: Vec::new(),
+        }
+    }
+
+    fn keep(&self, asking: Asking) {
+        let Asking { known, found } = asking;
+        drop(known);
+        if found.is_empty() {
+            return;
+        }
+        if let Ok(mut stated) = self.stated.lock() {
+            for (ask, at, answer) in found {
+                std::sync::Arc::make_mut(stated.entry(ask).or_default()).insert(at, answer);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "device")]
+impl Asking {
+    /// What `call`, asked at `ask`, states at `rows`: the answer known, or
+    /// `state`'s.
     fn stated(
-        &self,
+        &mut self,
         ask: Ask,
         call: &poem_ir::BoundCall,
         rows: &dyn Fn(poem_ir::ValueId) -> u32,
@@ -902,14 +1458,11 @@ impl Asked {
             poem_ir::BoundAttr::U32(n) => Some(*n),
             _ => None,
         }));
-        let key = (ask, at);
-        if let Some(stated) = (self.stated.lock().ok()).and_then(|memo| memo.get(&key).copied()) {
-            return stated;
+        if let Some(stated) = self.known.get(&ask).and_then(|known| known.get(&at)) {
+            return *stated;
         }
         let stated = state();
-        if let Ok(mut memo) = self.stated.lock() {
-            memo.insert(key, stated);
-        }
+        self.found.push((ask, at, stated));
         stated
     }
 }
@@ -1089,18 +1642,12 @@ fn slabs_at(
                 .and_then(|decl| decl.ty.row_shape())
                 .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
         };
-        // (a value the load holds bf16 where its walk lands f32,
+        // (as the load holds it: bf16 where its walk lands f32,
         // `narrow::gdn_out_bf16`)
-        let narrowed = |value: poem_ir::ValueId| {
-            trace.values.get(value.0 as usize).is_some_and(|decl| {
-                matches!(
-                    decl.ty,
-                    poem_ir::Ty::Tensor {
-                        dtype: poem_ir::Dtype::Bf16,
-                        ..
-                    }
-                )
-            })
+        let dtype = |value: poem_ir::ValueId| held(trace, value);
+        let adapter = |value: poem_ir::ValueId| {
+            let decl = trace.values.get(value.0 as usize);
+            decl.is_some_and(|decl| matches!(decl.def, poem_ir::Def::Bank(_)))
         };
         // A load that buffers its recurrences' rows runs each chunked scan
         // over its fire's extended run, a lane's replayed rows ahead of its
@@ -1154,7 +1701,8 @@ fn slabs_at(
                     &node.op,
                     rows,
                     &width,
-                    &narrowed,
+                    &dtype,
+                    &adapter,
                     budgets.tokens.max_lanes,
                     snapshots,
                     kernels.gdn,
@@ -1175,33 +1723,10 @@ fn slabs_at(
                     }
                 }
             }
-            // A region its fallback copies gathers its token rows into one
-            // slab of its own, at the most a fire holds.
-            let axis = compiled.axis_of(at);
-            if poem_exec::fire::fallback::answers(compiled, axis, region.nodes.clone())
-                .contains(&poem_compiler::Fallback::Copy)
-                && crate::window::copyable(trace, region)
-            {
-                let slotted = |id: poem_ir::ValueId| {
-                    !matches!(
-                        compiled.arena.placements.get(id.0 as usize),
-                        None | Some(poem_compiler::arena::Placement::Elided)
-                    )
-                };
-                let tokens = poem_compiler::arena::FireRows::ceilings(budgets).tokens;
-                let (name, bytes) = crate::dispatch::copy::stated_copy(
-                    trace,
-                    region,
-                    &slotted,
-                    u32::try_from(tokens).unwrap_or(u32::MAX),
-                );
-                lay(
-                    name,
-                    Laid::Region,
-                    u32::try_from(at).unwrap_or(u32::MAX),
-                    bytes,
-                );
-            }
+        }
+        let tokens = poem_compiler::arena::FireRows::ceilings(budgets).tokens;
+        for (region, bytes) in crate::dispatch::copy::slabs(trace, compiled, tokens) {
+            lay(crate::dispatch::copy::SLAB, Laid::Region, region, bytes);
         }
         // Each product's rows at the ceilings and its columns (its weight's
         // rows, every part of them).
@@ -1232,19 +1757,23 @@ fn slabs_at(
         }
         // A pack's slabs are one a stream, each the most any launch asks: of
         // every op's pack call, every cover's pack-bound realization and
-        // every plain paged attention (prefill or decode), at the ceilings
-        // and at each token rung the lattice fires (a split's partials are
-        // widest at a narrow fire, not the top).
+        // every plain paged attention (prefill or decode), at the ceilings,
+        // at each token rung the lattice fires, and at each power of two of
+        // rows below them: a class launches over its own rows of a fire, no
+        // rung's, and a split's partials are widest at a narrow launch (up
+        // to 16 rows of sixteen splits, one split past them).
         let ceilings = poem_compiler::arena::FireRows::ceilings(budgets);
-        let fires = std::iter::once(ceilings).chain(
-            (budgets.tokens.buckets.iter())
-                .filter(|&&bucket| bucket <= budgets.tokens.max_tokens)
-                .map(|&bucket| poem_compiler::arena::FireRows {
-                    tokens: u64::from(bucket),
-                    lanes: u64::from(bucket.min(budgets.tokens.max_lanes)),
-                    ..ceilings
-                }),
-        );
+        let widths: std::collections::BTreeSet<u32> = (budgets.tokens.buckets.iter().copied())
+            .chain((0..u32::BITS).map(|bit| 1 << bit))
+            .filter(|&rows| rows <= budgets.tokens.max_tokens)
+            .collect();
+        let fires = std::iter::once(ceilings).chain((widths.iter()).map(|&bucket| {
+            poem_compiler::arena::FireRows {
+                tokens: u64::from(bucket),
+                lanes: u64::from(bucket.min(budgets.tokens.max_lanes)),
+                ..ceilings
+            }
+        }));
         let mut stated_packs = Vec::<crate::plugins::StatedScratch>::new();
         for fire in fires {
             let rows = |value: poem_ir::ValueId| {
@@ -1257,10 +1786,11 @@ fn slabs_at(
             // A paged attention of one shape at one bucket is asked once:
             // every layer of it asks the same.
             let mut paged = std::collections::BTreeSet::new();
+            let mut asking = asked.asking();
             poem::star::pattern::configure_scope(|| {
                 for (at, node) in trace.nodes.iter().enumerate() {
                     if let Some(call) = crate::dispatch::pack_call::pack_call(&node.op, &rows) {
-                        stated_packs.push(asked.stated(Ask::Node(at), &call, &rows, || {
+                        stated_packs.push(asking.stated(Ask::Node(at), &call, &rows, || {
                             packs.stated_scratch(trace, &call, &rows)
                         }));
                     }
@@ -1271,7 +1801,7 @@ fn slabs_at(
                         for lanes in lane_bounds(rows(*o)) {
                             for (k, call) in paged_calls(op, &width, lanes).enumerate() {
                                 let ask = Ask::Paged(at, lanes, k);
-                                stated_packs.push(asked.stated(ask, &call, &rows, || {
+                                stated_packs.push(asking.stated(ask, &call, &rows, || {
                                     packs.stated_scratch(trace, &call, &rows)
                                 }));
                             }
@@ -1282,12 +1812,13 @@ fn slabs_at(
                     for (k, cand) in cover.candidates.iter().enumerate() {
                         let state = || packs.stated_cover_scratch(trace, cand, &rows);
                         stated_packs.push(match cand.call.as_ref() {
-                            Some(call) => asked.stated(Ask::Cover(c, k), call, &rows, state),
+                            Some(call) => asking.stated(Ask::Cover(c, k), call, &rows, state),
                             None => state(),
                         });
                     }
                 }
             });
+            asked.keep(asking);
         }
         let packed = stated_packs.iter().map(|s| s.scratch).max().unwrap_or(0);
         let pool = (stated_packs.iter())
@@ -1346,7 +1877,8 @@ pub(super) fn laid_against_ledger(
 /// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
 /// counts of it, and each region's slab the ledger counts but no synthetic
 /// fire reached laid as well, so a fire the fit admits past the widest the
-/// walk fired finds its scratch laid rather than refused unplaced. A slab is
+/// walk fired finds its scratch laid rather than refused unplaced, in a walk
+/// that took none too. A slab is one of `arena`'s,
 /// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
 /// `scratch_shared`): a region's by its index; a stream's by its stream,
 /// `streams[i]` the handle of stream `i` (the main stream first), or by the
@@ -1355,6 +1887,7 @@ pub(super) fn laid_against_ledger(
 pub(super) fn placed_at_ledger(
     placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
     slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
+    arena: u32,
     streams: &[usize],
 ) -> Vec<(crate::kernels_cuda::jit::SlabKey, usize)> {
     use crate::dispatch::Laid;
@@ -1386,9 +1919,6 @@ pub(super) fn placed_at_ledger(
             };
         }
     }
-    let Some(arena) = placed.first().map(|(key, _)| key.arena) else {
-        return placed;
-    };
     let taken: std::collections::BTreeSet<(&'static str, Laid, u32)> = (placed.iter())
         .filter_map(|(key, _)| keyed(key).map(|(laid, at)| (key.name, laid, at)))
         .collect();
@@ -1420,6 +1950,15 @@ pub(super) fn placed_at_ledger(
     }
     placed.extend(added);
     placed
+}
+
+/// The element `trace` holds `value` at (bf16 where it is no plane).
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+fn held(trace: &poem_ir::Trace, value: poem_ir::ValueId) -> poem_ir::Dtype {
+    match trace.values.get(value.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { dtype, .. }) => *dtype,
+        _ => poem_ir::Dtype::Bf16,
+    }
 }
 
 /// The lane counts a launch of `bucket` rows may bound its lanes to, for
@@ -1595,7 +2134,14 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
         .iter()
         .flat_map(|node| {
             walks.into_iter().flat_map(|gdn| {
-                crate::dispatch::stated_scratch(&node.op, &one, &one, &|_| true, 1, 0, gdn)
+                let none = |_| false;
+                let named = |dtype: &dyn Fn(poem_ir::ValueId) -> poem_ir::Dtype| {
+                    crate::dispatch::stated_scratch(&node.op, &one, &one, dtype, &none, 1, 0, gdn)
+                };
+                // (and the walks an f32 scan's rows take)
+                let mut slabs = named(&|_| poem_ir::Dtype::Bf16);
+                slabs.extend(named(&|value| held(trace, value)));
+                slabs
             })
         })
         .map(|(name, bytes, _)| (name, bytes))
@@ -1646,6 +2192,91 @@ pub(super) fn unpriced_slabs<'a>(
 mod refit_tests {
     use super::widest_fitting;
 
+    /// The refit counts the arena the load lays: under side streams of few rows
+    /// alone, the larger of theirs and the one of the fires in order.
+    #[test]
+    fn a_refit_counts_the_arena_its_load_lays() {
+        let bf16 = poem_ir::Dtype::Bf16;
+        let trace = poem_compiler::catalog::trace_of(
+            "qwen3(size=0p6b)",
+            bf16,
+            bf16,
+            poem_ir::Platform::Cuda,
+        );
+        let budget = poem_compiler::Budget::new(8, 256);
+        let budgets = poem_compiler::Budgets::of(budget.clone());
+        let profile = poem_compiler::DeviceProfile::default();
+        let mut compiled =
+            poem_compiler::compile_axes(&trace, &budgets, &profile).expect("compiles");
+        let takes =
+            |plan: &super::CompiledModel| super::refit_working(&trace, plan, &budget, 256, &[], 0);
+        let (in_order, arena) = (takes(&compiled), compiled.arena.bytes);
+        for (streams, more) in [(arena / 2, 0), (arena * 3, arena * 2)] {
+            compiled.arena_forked = Some(poem_compiler::ArenaMap {
+                bytes: streams,
+                ..compiled.arena.clone()
+            });
+            assert_eq!(takes(&compiled), in_order + more, "{streams} of {arena}");
+        }
+    }
+
+    /// The first narrower fire that fits is taken, whatever a narrower one yet
+    /// does: a plan of few rows that does not compile hides none above it. Where
+    /// the lanes are what takes the room they give before the rows are starved,
+    /// to one where the load would be refused, and no further than serves faster
+    /// than streamed weights where it holds them.
+    #[test]
+    fn a_plan_short_of_the_card_steps_down_from_its_top() {
+        use super::{Fewest, narrowed, next_laid};
+        let at = |holding, fits: &dyn Fn(u32, u32) -> bool| {
+            let fewest = Fewest::of(holding, 0);
+            narrowed((256, 862), fewest, |lanes, rows| Ok(fits(lanes, rows))).unwrap()
+        };
+        let few = |_: u32, rows: u32| (600..=800).contains(&rows);
+        assert_eq!(at(true, &few), Some((256, 754)));
+        assert_eq!(at(true, &|_, _| true), Some((256, 754)));
+        // What goes by the lanes: half of them and every row, not few rows.
+        assert_eq!(at(true, &|lanes, _| lanes <= 128), Some((128, 862)));
+        let small = |lanes: u32, rows: u32| lanes * rows <= 64 * 300;
+        assert_eq!(at(true, &small), Some((64, 287)));
+        assert_eq!(at(true, &|lanes, _| lanes < 64), None);
+        assert_eq!(at(false, &|lanes, _| lanes < 2), Some((1, 862)));
+        assert_eq!(at(false, &|_, _| false), None);
+        let least = Fewest::of(false, 862);
+        let never = narrowed((1, 862), least, |_, _| Ok(true)).unwrap();
+        assert_eq!(never, None, "no narrower than a lane of its inputs");
+        // An arena no row frees is laid again at half of them, to the fewest.
+        let stuck =
+            |laid, halved| next_laid(laid, Fewest::of(true, 0), halved, |_, _| Ok(false)).unwrap();
+        assert_eq!(stuck((256, 862), false), Some((256, 431)));
+        assert_eq!(stuck((256, 431), true), None);
+        assert_eq!(stuck((64, 300), false), None);
+    }
+
+    /// GLM-5.3-Flash's tower takes 61440 bytes a patch of the 32000 its program
+    /// asks: 96 MiB are a twentieth of them, a picture a fortieth narrower. No
+    /// more than a quarter is given, and none of a load without pictures.
+    #[test]
+    fn the_pictures_budget_gives_a_little_for_the_weights() {
+        use super::fewer_patches;
+        const PATCH: u64 = 61_440;
+        let mut ladder = poem_compiler::PatchLadder::new(32_000, 64);
+        ladder.buckets = vec![256, 16_384, 32_000];
+        let gives = |mib: u64| {
+            let most = 32_000 * PATCH - (mib << 20);
+            fewer_patches(Some(&ladder), |at| {
+                Ok(u64::from(at.max_patches) * PATCH <= most)
+            })
+            .unwrap()
+        };
+        let given = gives(96).expect("a budget");
+        assert_eq!(given.max_patches, 30_000);
+        assert_eq!(given.buckets, [256, 16_384, 30_000]);
+        assert_eq!(gives(468).map(|at| at.max_patches), Some(24_000));
+        assert_eq!(gives(469), None);
+        assert_eq!(fewer_patches(None, |_| Ok(true)).unwrap(), None);
+    }
+
     /// Krea-2 (MXFP8) on a 32 GB card: the fire's working set is owed half
     /// of the 9324 MiB past the weights, and 7513 rows at 512 lanes take
     /// 4682 MiB of it, 20 over. A 1024² picture's lane fires 4113 rows, the
@@ -1690,13 +2321,85 @@ mod refit_tests {
 }
 
 #[cfg(test)]
+mod weight_tests {
+    use super::weights_down;
+    use crate::store::weights_lie;
+
+    /// What its header states refuses a load, no device asked and nothing
+    /// compiled: a mixture's banks, which may stream, only where it is told to
+    /// stream none.
+    #[test]
+    fn a_header_tells_the_weights_no_fit_moves_off_the_card() {
+        // (dense banks: whether packed ones stream is the device's to say)
+        let trace = poem_compiler::testing::deployment("qwen3_moe(size=30b_a3b)-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let plan = crate::experts::Plan::default();
+        let (whole, cached) =
+            weights_down(&trace, &plan, &crate::Knobs::default()).expect("its weights");
+        assert!(whole > 0 && cached > whole, "{whole} beside {cached}");
+        let free = 4 * (whole + cached);
+        let refused = |weights| weights_lie(weights, whole, Some(whole), free).is_err();
+        assert!(!refused(whole), "its banks stream");
+        assert!(refused(whole + cached), "told to stream none");
+    }
+}
+
+#[cfg(test)]
 mod slab_tests {
+    #[cfg(feature = "device")]
+    use super::held;
     use super::unpriced_slabs;
+
+    /// Two heads 32 wide keep 8 KiB of state, which a prefill copies for
+    /// each lane its table holds; heads 128 wide scan by chunks.
+    #[cfg(not(feature = "rocm"))]
+    #[test]
+    fn a_scan_s_copies_are_counted_where_it_walks_them() {
+        use poem_compiler::testing::paired::{CASES, Laid};
+        let case = CASES.iter().find(|case| case.name == "kda");
+        let (narrow, _) = (case.expect("a case")).trace(poem_ir::Platform::Cuda, Laid::Apart);
+        assert_eq!(super::scan_copies(&narrow, 512), 1024 << 13);
+        let wide = poem_compiler::catalog::trace_of(
+            "glm5_next(size=v5p3_flash,layers=2,vision=false)",
+            poem_ir::Dtype::Bf16,
+            poem_ir::Dtype::Bf16,
+            poem_ir::Platform::Cuda,
+        );
+        assert_eq!(super::scan_copies(&wide, 512), 0);
+    }
 
     /// A side stream's slabs are priced at the widest fire that forks onto
     /// it, as the walk walks it: no voxel or patch rows, at the widest
     /// bucket within `dag_streams_until` (one past it runs in order), or at
     /// the top where nothing bounds it; none where no fire forks.
+    #[test]
+    fn a_hashed_table_no_memory_holds_is_refused_with_the_form_that_fits() {
+        const GIB: u64 = 1 << 30;
+        let trace = poem_compiler::catalog::trace_of(
+            "qwen4(size=35b_a3b)",
+            poem_ir::Dtype::Bf16,
+            poem_ir::Dtype::Bf16,
+            poem_ir::Platform::Cuda,
+        );
+        let plan = crate::experts::Plan::of(&trace, &crate::experts::Attachments::new());
+        let tables = plan
+            .and_then(|plan| plan.hashed_tables(&trace))
+            .expect("sized");
+        let said = |have| super::tables_refusal(&trace, &tables, 24 * GIB, have);
+        assert_eq!(said(64 * GIB), None, "main memory holds it");
+        let why = said(30 * GIB).expect("30 GiB does not hold 38");
+        for named in [
+            "`ple.table` takes 38.1 GiB",
+            "the card has 24.0 GiB",
+            "main memory has 30.0 GiB",
+            "`--precision u8g64`, 20.3 GiB in all, main memory holds",
+        ] {
+            assert!(why.contains(named), "{named}: {why}");
+        }
+        let why = said(8 * GIB).expect("nor does 8 GiB");
+        assert!(why.contains("u4g32`, 11.9 GiB in all, the least"), "{why}");
+    }
+
     #[test]
     fn a_side_stream_is_priced_at_the_widest_fire_that_forks_onto_it() {
         let source = poem_compiler::testing::sized_source("hunyuan_video.poem")
@@ -1792,7 +2495,7 @@ mod slab_tests {
             (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 1000),
             (key("fallback.copy", 5, 0), 64),
         ];
-        let laid = super::placed_at_ledger(walked, &slabs, &[0xcafe, 0xbeef]);
+        let laid = super::placed_at_ledger(walked, &slabs, 7, &[0xcafe, 0xbeef]);
         assert_eq!(
             laid,
             vec![
@@ -1837,7 +2540,10 @@ mod slab_tests {
             (ANCHOR_PRODUCTS, Laid::Stream, 0),
             ANCHOR_WORKING_BYTES,
         )]);
-        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, &[0xcafe]);
+        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, 7, &[0xcafe]);
+        assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
+        // (a walk that took no slab leaves it laid all the same)
+        let laid = super::placed_at_ledger(Vec::new(), &slabs, 7, &[0xcafe]);
         assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
         assert!(super::laid_against_ledger(&laid, &slabs).is_empty());
     }
@@ -1937,6 +2643,7 @@ mod slab_tests {
             fused: true,
             smem_optin: Some(99 * 1024),
             scan_until: 32,
+            wide: false,
         };
 
     /// An L40S's kernels, its products' workspace at 8 MiB.
@@ -2323,6 +3030,7 @@ mod slab_tests {
                             &node.op,
                             &one,
                             &one,
+                            &|value| held(&trace, value),
                             &|_| false,
                             1,
                             0,
@@ -2365,6 +3073,7 @@ mod slab_tests {
                                         &node.op,
                                         &rows,
                                         &width,
+                                        &|value| held(&trace, value),
                                         &|_| false,
                                         4,
                                         0,
@@ -2538,6 +3247,7 @@ mod slab_tests {
                             need: None,
                             input: String::new(),
                             read: Vec::new(),
+                            readings: Vec::new(),
                         })
                         .collect();
                     let at = super::super::bounded(ladder.clone().at(1 << 24), &bounds, &seated);

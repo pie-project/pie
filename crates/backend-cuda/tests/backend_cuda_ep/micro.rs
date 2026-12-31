@@ -62,10 +62,14 @@ pub fn allowance() -> engine::Allowance {
     }
 }
 
-/// What this process's context and modules charge a load's budget, as the
-/// engine states it in its room line ("N MiB of it this process's context
-/// and modules"): read once, off a load of the micro on the first rank's
-/// device under a budget nothing fits.
+/// The probe's budget in MiB: past a context's charge, short of the micro's
+/// weights.
+const PROBE: u64 = 1024;
+
+/// What this process's context and modules charge a load's budget: the
+/// budget less the room the engine states for the weights under it ("this
+/// load has N MiB there"), read once, off a load of the micro on the first
+/// rank's device under a budget its weights do not fit.
 fn charged() -> u64 {
     static CHARGED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CHARGED.get_or_init(|| {
@@ -74,20 +78,20 @@ fn charged() -> u64 {
         let (_dir, path) = checkpoint(&whole, "charge");
         let mut probe =
             backend_cuda::open(boot(ordinals(1)[0]), contract_for).expect("the engine opens");
-        let tiny = engine::Allowance {
-            budget: Some(1 << 20),
+        let short = engine::Allowance {
+            budget: Some(PROBE << 20),
         };
-        let why = match probe.load(request_under(&whole, &path, tiny)) {
-            Ok(_) => panic!("a 1 MiB budget served the micro"),
+        let why = match probe.load(request_under(&whole, &path, short)) {
+            Ok(_) => panic!("a {PROBE} MiB budget served the micro"),
             Err(why) => why.to_string(),
         };
-        let mib = why
-            .split(" MiB of it this process's context and modules")
-            .next()
-            .filter(|head| head.len() < why.len())
-            .and_then(|head| head.rsplit(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .unwrap_or_else(|| panic!("the refusal states no context and modules charge: {why}"));
+        let room = why
+            .split_once("this load has ")
+            .and_then(|(_, tail)| tail.split_once(" MiB there"))
+            .and_then(|(digits, _)| digits.parse::<u64>().ok())
+            .filter(|&room| room > 0)
+            .unwrap_or_else(|| panic!("the refusal states no room for the weights: {why}"));
+        let mib = PROBE - room;
         println!("this process's context and modules: {mib} MiB of the budget");
         mib << 20
     })
@@ -203,7 +207,6 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
             max_lanes: 2,
             max_tokens: 256,
             buckets: vec![16, 64, 256],
-            max_adapters: 0,
             page_size: 16,
             max_context: 256,
             context_from: Default::default(),

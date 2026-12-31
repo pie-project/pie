@@ -798,8 +798,19 @@ pub struct RankRun {
 pub enum ChunkError {
     #[error("cache `{row}` is stored as {dtype:?}, which has no element size")]
     Unsized { row: String, dtype: poem_ir::Dtype },
+    #[error(
+        "state `{row}` keeps {rows} rows of a causal conv that rolls {taps}, \
+         `(width - 1) * dilation + 1`: it would read past them"
+    )]
+    ConvRows { row: String, rows: u64, taps: u64 },
     #[error("a deferred-commit recurrence replays a plane of no constant width")]
     UnsizedRs,
+    #[error(
+        "the recurrence at node {node} commits as it runs (a linear attention no short conv \
+         feeds, or a short conv of each row's own taps), beside states of this program a fold \
+         replays"
+    )]
+    Unreplayed { node: usize },
     #[error("{row:?} is {bytes} bytes that no piece may cut, past the {most}-byte binding")]
     Uncuttable { row: RowId, bytes: u64, most: u64 },
     #[error(
@@ -985,7 +996,6 @@ fn plan_reaching(
     let census = census::census(
         trace,
         device.state_f32,
-        device.rs_mamba2,
         device.rs_corrected,
         device.rs_scalars,
     )?;
@@ -1188,6 +1198,7 @@ fn plan_reaching(
                 bytes,
                 atom,
                 shard: Split::Replicated,
+                group: None,
             },
         );
     }
@@ -1196,9 +1207,9 @@ fn plan_reaching(
         atoms.insert(row.id, row.atom);
         shards.insert(row.id, row.shard.clone());
     }
-    let record = fixed_rows
-        .iter()
-        .fold(0, |at, r| align_up(at, fixed_align) + r.bytes);
+    let record = (fixed::ends(&fixed_rows, fixed_align).into_iter())
+        .max()
+        .unwrap_or(0);
     let whole = fixed_rows
         .iter()
         .filter(|r| !fixed::cuttable(r))
@@ -1207,7 +1218,8 @@ fn plan_reaching(
 
     // The chunk sizes weighed: multiples of the list slot (or of the
     // alignment where there is none), none smaller than a token slot, an
-    // uncuttable row, a token of every rs row, or an expert.
+    // uncuttable row, a token of every rs row, an expert, or what the
+    // device states.
     let unit = token_shapes
         .first()
         .filter(|s| matches!(s, SlotLayout::List { window: None, .. }))
@@ -1230,6 +1242,7 @@ fn plan_reaching(
                 .map(|(.., region)| region.atom),
         )
         .chain(expert)
+        .chain([device.least_chunk_bytes])
         .fold(lo, u64::max);
     if let Some((row, bytes)) = whole
         && bytes > device.max_binding_bytes
@@ -1772,11 +1785,11 @@ fn pick_fixed(rows: &[FixedRow], record: u64, chunk: u64, align: u64) -> Option<
         .map(|k| align_down(chunk / k, align))
         .collect();
     // Slots ending on a row boundary.
-    let mut at = 0;
-    for row in rows {
-        at = align_up(at, align) + row.bytes;
-        sizes.push(align_up(at, align));
-    }
+    sizes.extend(
+        fixed::ends(rows, align)
+            .iter()
+            .map(|&at| align_up(at, align)),
+    );
     // A slot of `k` equal pieces of a row cut `n` ways.
     let mut atoms: Vec<Atom> = rows
         .iter()

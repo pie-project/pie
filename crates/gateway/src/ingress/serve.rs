@@ -14,7 +14,8 @@
 //! the body's [`ServerMessage::ServeChunk`]s, then
 //! [`ServerMessage::ServeEnd`]; a [`ServerMessage::ServeAbort`] cuts the
 //! connection, so a body cut short is never taken for a whole one. A request
-//! no route takes is a 404, and one of a method no driver serves a 405.
+//! no route takes is a 404, one of a method no driver serves a 405, and one
+//! whose body is past [`GatewayState::max_upload`] a 413.
 //!
 //! A body that states no length, unless it is JSON, and a WebSocket's
 //! messages cross as they come ([`super::stream`]).
@@ -31,14 +32,17 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{FromRequest, FromRequestParts, Request, State, ws::WebSocketUpgrade},
+    extract::{FromRequestParts, Request, State, ws::WebSocketUpgrade},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
 use client::{ClientMessage, Props, ServeBody, ServerMessage};
 use fabric::gateway::{Priority, Tokens};
+use futures::StreamExt;
 use ids::TenantId;
 use serde_json::Value;
+use tokio::time::{Duration, Instant};
 
 use crate::GatewayState;
 use crate::blob::Staged;
@@ -170,6 +174,60 @@ fn said(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// How long a client goes on sending a body already refused: one that reads
+/// no answer before it has sent the whole is told why all the same.
+const REFUSED_READ: Duration = Duration::from_secs(60);
+
+/// A request's body, or the status and the reason it is refused by: a 413 past
+/// `max` bytes.
+async fn whole(headers: &HeaderMap, body: Body, max: usize) -> Result<Bytes, (StatusCode, String)> {
+    let refused = || {
+        let why = format!(
+            "the request's body is past the {max} bytes this server takes \
+             (`[server] max_upload`)"
+        );
+        (StatusCode::PAYLOAD_TOO_LARGE, why)
+    };
+    let stated = (headers.get(header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut past = stated > max as u64;
+    // (one that asks first sends nothing it is not told to)
+    if past && headers.contains_key(header::EXPECT) {
+        return Err(refused());
+    }
+    let mut held = BytesMut::with_capacity(if past { 0 } else { stated as usize });
+    let mut parts = body.into_data_stream();
+    let until = Instant::now() + REFUSED_READ;
+    loop {
+        let part = match past {
+            false => parts.next().await,
+            true => match tokio::time::timeout_at(until, parts.next()).await {
+                Ok(part) => part,
+                Err(_) => break,
+            },
+        };
+        match part {
+            Some(Ok(part)) if !past && held.len() + part.len() <= max => {
+                held.extend_from_slice(&part);
+            }
+            Some(Ok(_)) => {
+                past = true;
+                held = BytesMut::new();
+            }
+            Some(Err(why)) if !past => {
+                let why = format!("the request's body did not come whole: {why}");
+                return Err((StatusCode::BAD_REQUEST, why));
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
+    if past {
+        return Err(refused());
+    }
+    Ok(held.freeze())
+}
+
 /// The handler of every path outside `/_pie/*`, of any method.
 pub async fn relay(State(state): State<GatewayState>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
@@ -206,9 +264,9 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
     } else if stream::is_open(&headers, &body) {
         (Bytes::new(), Some(body))
     } else {
-        match Bytes::from_request(Request::from_parts(parts, body), &state).await {
+        match whole(&headers, body, state.max_upload).await {
             Ok(body) => (body, None),
-            Err(why) => return why.into_response(),
+            Err((status, why)) => return said(status, why),
         }
     };
     let asked = Asked {
@@ -310,7 +368,7 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
                 if let Some(upgrade) = upgrade
                     && status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
                 {
-                    return stream::socket(upgrade, &headers, handle, rx);
+                    return stream::socket(upgrade, &headers, handle, rx, state.beat);
                 }
                 return streamed(uri.path(), status, &headers, (handle, fed), rx);
             }

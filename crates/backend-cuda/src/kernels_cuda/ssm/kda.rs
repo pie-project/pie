@@ -72,7 +72,8 @@ impl Kda {
         })
     }
 
-    /// The scan walks each head's `D x D` state in place, so a fire in which
+    /// A prefill's scan walks each head's `D x D` state in place, a row after
+    /// another (a step's one row lands or not), so a fire in which
     /// some row may not fold its boundary (no fold asked, or a predicate
     /// naming the lanes that do) gets a working copy per row and head; a
     /// fire that folds everywhere walks the slots themselves.
@@ -109,6 +110,7 @@ impl Kda {
         gate_floor: f32,
     ) -> Result<KdaStaged, Error> {
         const PLANES: u32 = 3;
+        let elem = conv1d::element(op, mixed.dtype)?;
 
         let wide = u64::from(self.n) * u64::from(self.width);
         let decay = u64::from(self.n) * u64::from(self.heads);
@@ -130,7 +132,7 @@ impl Kda {
             if self.head_dim > 0 && self.width.is_multiple_of(self.head_dim) {
                 Fire::at(kernel(
                     KDA,
-                    "::pie::ssm::kda_qkv_prep_heads<::pie::bf16, 128>",
+                    &format!("::pie::ssm::kda_qkv_prep_heads<{elem}, 128>"),
                 ))
                 .apply(
                     Launch::grid(
@@ -144,8 +146,11 @@ impl Kda {
                     .programmatic(ctx.tuning().pdl()),
                 )
             } else {
-                Fire::at(kernel(KDA, "::pie::ssm::kda_qkv_prep<::pie::bf16, 128>"))
-                    .apply(Launch::grid([self.n, PLANES, 1], [PREP_BLOCK, 1, 1]))
+                Fire::at(kernel(
+                    KDA,
+                    &format!("::pie::ssm::kda_qkv_prep<{elem}, 128>"),
+                ))
+                .apply(Launch::grid([self.n, PLANES, 1], [PREP_BLOCK, 1, 1]))
             },
             &[
                 mixed.arg(),
@@ -160,15 +165,21 @@ impl Kda {
         )?;
         // A row a block, four channels a thread.
         let gates = if self.head_dim.is_multiple_of(4) {
-            Fire::at(kernel(KDA, "::pie::ssm::kda_gate_beta_rows<::pie::bf16>")).apply(
+            Fire::at(kernel(
+                KDA,
+                &format!("::pie::ssm::kda_gate_beta_rows<{elem}>"),
+            ))
+            .apply(
                 Launch::grid([self.n, self.width.div_ceil(1024), 1], [256, 1, 1])
                     .programmatic(ctx.tuning().pdl()),
             )
         } else {
-            Fire::at(kernel(KDA, "::pie::ssm::kda_gate_beta<::pie::bf16>")).apply(Launch::grid(
-                [self.n, self.heads, 1],
-                [self.head_dim.clamp(WARP, PREP_BLOCK), 1, 1],
-            ))
+            Fire::at(kernel(KDA, &format!("::pie::ssm::kda_gate_beta<{elem}>"))).apply(
+                Launch::grid(
+                    [self.n, self.heads, 1],
+                    [self.head_dim.clamp(WARP, PREP_BLOCK), 1, 1],
+                ),
+            )
         };
         ctx.fire(
             op,
@@ -210,7 +221,7 @@ pub fn kda(
 
     const STEP_BLOCK: u32 = 256;
 
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, mixed.dtype)?;
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -218,7 +229,6 @@ pub fn kda(
     f32_state(OP, state)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, heads)?;
     seated(OP, state, "kda_step", true, false, false)?;
-    let work = shape.work(ctx, OP, state, shape.n)?;
     if ctx.tuning().ssm_kda_step_fused() && matches!(shape.head_dim, 32 | 64 | 128) {
         // Enough blocks to fill the device twice: each (row, head) split
         // over up to eight slices of its value rows.
@@ -233,7 +243,7 @@ pub fn kda(
             Fire::at(kernel(
                 KDA,
                 &format!(
-                    "::pie::ssm::kda_step_fused<::pie::bf16, {}>",
+                    "::pie::ssm::kda_step_fused<{elem}, {}>",
                     shape.head_dim / WARP
                 ),
             ))
@@ -255,7 +265,6 @@ pub fn kda(
                 stated(OP, shape.head_dim)?.arg(),
                 state.write_state.arg(),
                 state.write_state_mask.arg(),
-                ArgValue::Ptr(work),
                 ctx.stage(),
             ],
         );
@@ -287,7 +296,6 @@ pub fn kda(
             stated(OP, shape.head_dim)?.arg(),
             state.write_state.arg(),
             state.write_state_mask.arg(),
-            ArgValue::Ptr(work),
             ctx.stage(),
         ],
     )
@@ -320,7 +328,7 @@ pub fn kda_carried(
     /// Eight warps of four state rows each.
     const STEP_BLOCK: u32 = 256;
     const BLOCK_ROWS: u32 = 32;
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, mixed.dtype)?;
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -343,7 +351,7 @@ pub fn kda_carried(
         Fire::at(kernel(
             KDA,
             &format!(
-                "::pie::ssm::kda_step_carried<::pie::bf16, {}>",
+                "::pie::ssm::kda_step_carried<{elem}, {}>",
                 shape.head_dim / WARP
             ),
         ))
@@ -403,7 +411,7 @@ pub fn kda_tail(
     if !carry.buffers() {
         return Ok(());
     }
-    dtype_dispatch!(OP, mixed.dtype, { Bf16 => () });
+    let elem = conv1d::element(OP, mixed.dtype)?;
     let lanes = qo_indptr.rows.saturating_sub(1);
     if lanes == 0 {
         return Ok(());
@@ -423,7 +431,7 @@ pub fn kda_tail(
         Fire::at(kernel(
             KDA,
             &format!(
-                "::pie::ssm::kda_tail_corrected<::pie::bf16, {}>",
+                "::pie::ssm::kda_tail_corrected<{elem}, {}>",
                 head_dim / WARP
             ),
         ))
@@ -493,7 +501,6 @@ pub fn kda_chunked(
 
     const PREFILL_MAX_WARPS: u32 = 32;
 
-    dtype_dispatch!(OP, mixed.data.dtype, { Bf16 => () });
     debug_assert_eq!(dt_bias.dtype, Dtype::F32, "`{OP}` reads an f32 decay bias");
     debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
@@ -502,7 +509,7 @@ pub fn kda_chunked(
     f32_state(OP, state)?;
     seated(OP, state, "kda_chunked", true, true, true)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, heads)?;
-    if ctx.tuning().ssm_kda_chunked() && shape.head_dim == 128 {
+    if shape.head_dim == 128 && mixed.data.dtype == Dtype::Bf16 {
         // The tensor-core prep reads the raw rows and forms the norms and
         // gates itself.
         let gates = KdaGates {
@@ -553,7 +560,7 @@ pub fn kda_chunked(
 /// folds a committed row, the rows stored once.
 /// The groups that fold lead `folds` (`groups` entries at most, the first of
 /// no rows ending them); a block folds each in turn, so a fire none of whose
-/// groups folds costs one read a block.
+/// groups folds costs one read a block. The planes are held in `held`.
 #[allow(clippy::too_many_arguments)]
 pub fn kda_fold(
     ctx: &Ctx,
@@ -564,6 +571,7 @@ pub fn kda_fold(
     gate_floor: f32,
     dt_bias: Tensor,
     a_log: Tensor,
+    held: Dtype,
     carry: &Carry,
     folds: Tensor,
     groups: u32,
@@ -586,7 +594,7 @@ pub fn kda_fold(
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, heads)?;
     ctx.fire(
         OP,
-        Fire::at(fold_kernel(head_dim)).apply(Launch::grid(
+        Fire::at(fold_kernel(head_dim, conv1d::element(OP, held)?)).apply(Launch::grid(
             [heads, 1, head_dim.div_ceil(BLOCK_ROWS)],
             [BLOCK, 1, 1],
         )),
@@ -606,9 +614,9 @@ pub fn kda_fold(
 }
 
 /// KDA's group fold kernel for heads `head_dim` wide ([`kda_fold`]).
-pub(super) fn fold_kernel(head_dim: u32) -> &'static crate::kernels_cuda::jit::Kernel {
+pub(super) fn fold_kernel(head_dim: u32, elem: &str) -> &'static crate::kernels_cuda::jit::Kernel {
     kernel(
         KDA,
-        &format!("::pie::ssm::kda_fold<::pie::bf16, {}>", head_dim / WARP),
+        &format!("::pie::ssm::kda_fold<{elem}, {}>", head_dim / WARP),
     )
 }

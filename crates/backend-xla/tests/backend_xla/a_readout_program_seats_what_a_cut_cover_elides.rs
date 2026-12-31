@@ -43,7 +43,6 @@ fn inkling2_loads_reading_its_logits_again_through_its_cut_blend_cover() {
                 max_lanes: 8,
                 max_tokens: 256,
                 buckets: Vec::new(),
-                max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
                 lane_readouts: 0,
             },

@@ -170,6 +170,10 @@ pub fn demand_of_lanes(
     Ok(total)
 }
 
+/// What a fire is refused by that copies slots on an engine of no shared pool.
+pub const UNSTATED: &str = "pipeline: this fire writes a page or a state another sequence still \
+                            reads, and its engine keeps no shared pool to copy it in";
+
 #[derive(Debug, Default)]
 pub struct PreparedRs {
     pub slot_ids: Vec<u32>,
@@ -224,27 +228,12 @@ impl PreparedRs {
         Some((run, slot))
     }
 
-    pub fn state_copy(&self) -> Option<engine::StateCopy> {
-        if self.shared {
-            // The engine copies each lane's run onto its cow itself, and
-            // the rs list slots a lane's `slot_copies` state.
-            return None;
-        }
-        let moves = |(src, dst): &(Vec<u32>, Vec<u32>)| -> Vec<engine::transfer::StateMove> {
-            src.iter()
-                .zip(dst)
-                .map(|(&src_slot_id, &dst_slot_id)| engine::transfer::StateMove {
-                    src_slot_id,
-                    dst_slot_id,
-                    ..Default::default()
-                })
-                .collect()
-        };
-        let copy = engine::StateCopy {
-            moves: moves(&self.copies),
-            pages: moves(&self.page_copies),
-        };
-        (!copy.moves.is_empty() || !copy.pages.is_empty()).then_some(copy)
+    /// Whether the fire copies state or `kv` pages that no lane of it can
+    /// state: a lane names slots of a shared pool alone ([`apply_shared`]).
+    #[must_use]
+    pub fn copies_unstated(&self, shared: bool, kv: &super::kv::PageCopies) -> bool {
+        (!shared && !kv.0.is_empty())
+            || (!self.shared && !(self.copies.0.is_empty() && self.page_copies.0.is_empty()))
     }
 
     pub fn apply_to(&self, request: &mut crate::engine::FireRequest) {
@@ -286,7 +275,8 @@ impl PreparedRs {
 /// Names each lane's slots by the shared pool's shapes, for an engine that
 /// states one (`Lane::tables`, `Lane::fixed`, and the rs list slots a
 /// group's first lane copies before the fire, `Lane::slot_copies`, where it
-/// writes buffered rows into a slot it shares); nothing where `shared` is
+/// writes buffered rows into a slot it shares, the kv pages `kv` the fire
+/// writes and another set still reads); nothing where `shared` is
 /// `None`. The lane's other fields stay as they are. A lane's list table is its
 /// translation where one is stated, else its pages (the list shape's slot
 /// refs either way). Its fixed records the `[run, cow]`
@@ -295,15 +285,34 @@ pub fn apply_shared(
     req: &mut crate::engine::FireRequest,
     shared: Option<&crate::store::shared::Shared>,
     rs: Option<&PreparedRs>,
+    kv: &super::kv::PageCopies,
 ) {
     let Some(shared) = shared else {
         debug_assert!(
             rs.is_none_or(|rs| rs.snapshots.is_empty()),
             "snapshots need a shared pool"
         );
+        debug_assert!(kv.0.is_empty(), "page copies need a shared pool");
         return;
     };
     let pool = shared.lock().unwrap();
+    // The lane that writes each kv page copied: the first of its set's, whose
+    // pages name it, or the whole table its program's page indexes address. A
+    // page past the rows of its set's lanes, which none names, goes with the
+    // one copied before it: a set's go together, its first written by the fire.
+    let mut writes: Vec<usize> = Vec::with_capacity(kv.1.len());
+    for dst in &kv.1 {
+        let named = |lane: &crate::engine::FireLane| {
+            lane.pages.contains(dst) || lane.translation.contains(dst)
+        };
+        let at = req.lanes.iter().position(named);
+        let at = at.or(writes.last().copied());
+        debug_assert!(
+            at.is_some(),
+            "a fire copies page {dst}, which no lane of it writes"
+        );
+        writes.push(at.unwrap_or(0));
+    }
     for (row, lane) in req.lanes.iter_mut().enumerate() {
         lane.lane.list = if lane.translation.is_empty() {
             ::engine::ListKind::Pages
@@ -345,6 +354,16 @@ pub fn apply_shared(
             })
             .filter(|(_, pairs)| !pairs.is_empty())
             .into_iter()
+            .chain(
+                // The kv pages written in a copy, on the lane that writes it.
+                pool.list()
+                    .map(|list| {
+                        let pairs = kv.0.iter().zip(&kv.1).zip(&writes);
+                        let own = pairs.filter(|&(_, &at)| at == row);
+                        (list.id, own.map(|((&src, &dst), _)| [src, dst]).collect())
+                    })
+                    .filter(|(_, pairs): &(_, Vec<[u32; 2]>)| !pairs.is_empty()),
+            )
             .chain(
                 // A hybrid's window-buffer tail copies, under its shape.
                 rs.filter(|rs| rs.shared && rs.window_buffer_apart)
@@ -397,14 +416,14 @@ pub fn apply_shared(
 /// its own folded rows' K/V live in the fire, and its base is the folded
 /// index after the fire rounded down. A lane of no recurrent layer
 /// (`recurrent` false) carries no recurrent verb; a hybrid's keeps its
-/// own. A kv-less lane states no window.
+/// own. A kv-less lane, or one that names no record, states no window.
 fn lower_window(
     lane: &mut engine::Lane,
     buffer: crate::store::shared::TokenShape,
     table: Option<(u32, Vec<u32>)>,
     recurrent: bool,
 ) {
-    if lane.kv_less {
+    if lane.kv_less || lane.record == ::engine::LaneRecord::Null {
         lane.window = None;
         return;
     }

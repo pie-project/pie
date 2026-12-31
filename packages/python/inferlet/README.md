@@ -39,7 +39,9 @@ pie run main.py -- --prompt "The capital of France is"
 ```
 
 Modules: `eta` (forward passes and device epilogues), `model`, `tokenizer`,
-`grammar`, `mask`, `chat`, `media`, `frames`, `session`.
+`grammar`, `mask`, `chat`, `media`, `frames`, `session`, `system` (`shared`: a
+file a driver ships beside its module, `mine.wasm`'s in `mine.share/`; an
+inferlet installed or run by a client has none).
 
 ## Test
 

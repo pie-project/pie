@@ -14,6 +14,28 @@ pub enum Platform {
     Cerebras,
 }
 
+/// A stored format an engine has no kernel for, though the platform it lowers
+/// for reads it as stored: such a weight is held widened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unread {
+    pub dtype: Dtype,
+    /// The columns a kernel steps a row by, where only a row that is no
+    /// whole number of them goes unread.
+    pub step: Option<u64>,
+    /// Whether a dense product's weight alone (of two axes) goes unread, a
+    /// routed bank's being read.
+    pub dense: bool,
+}
+
+impl Unread {
+    /// Whether a weight of `shape` stored at `dtype` is one.
+    #[must_use]
+    pub fn holds(&self, dtype: Dtype, shape: &[u64]) -> bool {
+        let whole = |step| shape.last().is_none_or(|k| k.is_multiple_of(step));
+        dtype == self.dtype && !self.step.is_some_and(whole) && !(self.dense && shape.len() >= 3)
+    }
+}
+
 impl Platform {
     #[must_use]
     pub fn backend(self) -> &'static str {
@@ -43,7 +65,7 @@ impl Platform {
     /// Each engine's tests hold this to what its load accepts.
     #[must_use]
     pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
-        use Platform::{Cuda, Metal, Xla};
+        use Platform::{Cuda, Metal, Vulkan, Wgpu, Xla};
         let routed = axes >= 3;
         let as_stored = match dtype {
             // Offset-binary codes under f16 gains CUDA alone reads. i4g32 is
@@ -55,11 +77,14 @@ impl Platform {
             // A ternary weight only these decode in the dot, Metal no routed one.
             Dtype::Ptq1_0 => self == Cuda || (self == Metal && !routed),
             // Block FP8 under f32 factors, one a 128x128 block.
-            Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
-            Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
-            // Metal has a kernel for a routed product of either alone.
-            Dtype::Nvfp4 => self == Cuda || (self == Metal && routed),
-            Dtype::Mxfp4 => self != Metal || routed,
+            Dtype::E4m3tile128 => matches!(self, Cuda | Xla | Metal),
+            Dtype::E4m3g128 => self == Cuda || (self == Metal && !routed),
+            Dtype::E4m3tensor => self == Cuda,
+            Dtype::Nvfp4 => matches!(self, Cuda | Metal),
+            // Vulkan and WebGPU have a kernel for a routed product alone.
+            Dtype::Mxfp4 => !matches!(self, Vulkan | Wgpu) || routed,
+            // Block FP8 under exponents.
+            Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8 => !matches!(self, Vulkan | Wgpu | Xla),
             // GGUF's Q2_K and Q3_K blocks, of a dense product alone; Q4_K to
             // Q6_K land widened on every engine (an import lands them in
             // affine codes).
@@ -68,6 +93,24 @@ impl Platform {
             _ => true,
         };
         as_stored.then_some(dtype)
+    }
+
+    /// Whether this platform's kernels read a weight of `shape` stored at
+    /// `dtype`, one [`Platform::reads_stored`] keeps: a block FP8 row may end
+    /// part way through its last block, its factor covering what is left,
+    /// where CUDA and Metal step it 64 columns at a time; the others step
+    /// whole blocks.
+    #[must_use]
+    pub fn reads_extents(self, dtype: Dtype, shape: &[u64]) -> bool {
+        let step = match self {
+            Platform::Cuda | Platform::Metal => 64,
+            _ => 128,
+        };
+        // (the other blocks' rows end at a whole step on Metal too)
+        let stepped = dtype == Dtype::E4m3tile128
+            || (self == Platform::Metal
+                && matches!(dtype, Dtype::E4m3g128 | Dtype::Fp8b128 | Dtype::Fp8b32));
+        !stepped || shape.last().is_none_or(|k| k.is_multiple_of(step))
     }
 
     /// Whether this platform's token row gather (`gather.embed`, its plain
@@ -418,15 +461,6 @@ pub struct RaggedAxisDecl {
     pub name: String,
 }
 
-/// Provenance hint emitted by a Stage-0 scheme `module` tagging its contiguous
-/// node span with an expected `.piepack` Cover role for $O(1)$ anchoring and
-/// pinpoint miss diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CoverHint {
-    pub role: String,
-    pub nodes: core::ops::Range<u32>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trace {
     pub name: String,
@@ -448,9 +482,6 @@ pub struct Trace {
     /// (Poem 3.0 Axiom 1; empty when unannotated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers: Vec<crate::cover::Cover>,
-    /// Provenance hints attached by Stage-0 scheme modules (Poem v3.5 §5.2).
-    #[serde(default)]
-    pub cover_hints: Vec<CoverHint>,
     /// Multi-slot indexed banks referenced by [`Def::Bank`] (Poem v3.5 §3).
     #[serde(default)]
     pub banks: Vec<BankDecl>,
@@ -462,12 +493,11 @@ pub struct Trace {
     /// reads.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub drafting: std::collections::BTreeSet<String>,
-    /// The token passes no fire may cut, where the program states them
-    /// (`arm.tokens(lanes = k)`): the rows each is read on, and the lanes one
-    /// pass of it carries whole (a prompt a bidirectional encoder reads, a
-    /// guided pair read together).
+    /// The rows a lane of a token input has, where the program states them
+    /// (`arm.tokens(most = n)`, `arm.tokens(default = n)`), and the rows
+    /// each is stated over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub whole_tokens: Vec<WholeTokens>,
+    pub token_rows: Vec<TokenRows>,
     /// The patch rows one fire's pictures carry at most, where the program
     /// states them (`inputs.pixels(width, rows = most(n))`): a wish its
     /// deployment seats as far as the card holds it.
@@ -475,16 +505,18 @@ pub struct Trace {
     pub patches: Option<RowCount>,
 }
 
-/// A token pass no fire may cut ([`Trace::whole_tokens`]): its lanes are
-/// read whole, together, on the rows `over` holds for, each at most `most`
-/// rows where the program states its length (an encoder reading no position
-/// table: T5's 512).
+/// What a program states of a token input's rows a lane ([`Trace::token_rows`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WholeTokens {
+pub struct TokenRows {
     pub over: Guard,
-    pub lanes: u32,
+    /// The most its lane has: a longer one is refused by name, and one pass
+    /// holds it (a prompt its release cuts at so many tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most: Option<u32>,
+    /// Its lane's at the program's default size: what a load's fire holds
+    /// where it can, no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u32>,
 }
 
 impl Trace {
@@ -502,6 +534,27 @@ impl Trace {
     pub fn position_tables(&self) -> Vec<(usize, u32)> {
         self.position_reads()
             .map(|(at, held, _)| (at, held))
+            .collect()
+    }
+
+    /// The weights (by their entries of [`Self::params`]) that name each
+    /// token's experts, and how many experts the route they are read by has.
+    #[must_use]
+    pub fn expert_tables(&self) -> Vec<(u32, u32)> {
+        use crate::{Linear, Operation, RouteScore};
+        (self.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Linear(Linear::MoeRoute {
+                    table: Some(table),
+                    experts,
+                    score: RouteScore::Hash { .. },
+                    ..
+                }) => match self.values.get(table.0 as usize)?.def {
+                    Def::Weight(param) => Some((param, *experts)),
+                    _ => None,
+                },
+                _ => None,
+            })
             .collect()
     }
 
@@ -679,6 +732,27 @@ impl Trace {
         })
     }
 
+    /// The first product over a weight held in FP8 codes whose activations
+    /// are read as they are: the weight's name, and what it is stored at.
+    #[must_use]
+    pub fn plain_fp8_product(&self) -> Option<(&str, Dtype)> {
+        use crate::ops::Linear;
+        self.nodes.iter().find_map(|node| {
+            let Operation::Linear(Linear::Matmul { w, quant: None, .. }) = &node.op else {
+                return None;
+            };
+            let crate::Def::Weight(at) = self.values.get(w.0 as usize)?.def else {
+                return None;
+            };
+            let param = self.params.get(at as usize)?;
+            matches!(
+                param.dtype,
+                Dtype::E4m3 | Dtype::E4m3tile128 | Dtype::E4m3g128
+            )
+            .then_some((param.name.as_str(), param.dtype))
+        })
+    }
+
     /// The weights a token row gather (`gather.embed`, its plain form: no
     /// taps, scales or concatenation) reads whole rows of, each once.
     pub fn gathered_tables(&self) -> impl Iterator<Item = &crate::Param> + '_ {
@@ -707,37 +781,53 @@ impl Trace {
     /// (DeepStack's mergers beside the last) fold the rows once, not again.
     #[must_use]
     pub fn patch_fold(&self) -> u32 {
+        self.patch_folds().into_iter().max().unwrap_or(1)
+    }
+
+    /// [`Self::patch_fold`] of each value: the patch rows one row of it is
+    /// made of, 1 where none is folded. The fire's routes are laid a merged
+    /// row each, at the most any value folds.
+    #[must_use]
+    pub fn patch_folds(&self) -> Vec<u32> {
         use crate::operands::Operands;
         use crate::ops::Gather;
-        let mut folded: std::collections::HashMap<ValueId, u32> = std::collections::HashMap::new();
+        let mut folds = vec![1u32; self.values.len()];
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        let mut most = 1u32;
         for node in &self.nodes {
             reads.clear();
             writes.clear();
             node.op.inputs(&mut reads);
-            let read = reads
-                .iter()
-                .filter_map(|v| folded.get(v))
-                .copied()
-                .max()
-                .unwrap_or(1);
+            let mut read = 1;
+            while let Some(value) = reads.pop() {
+                read = read.max(folds[value.0 as usize]);
+                if let Def::Merge(arms) = &self.values[value.0 as usize].def {
+                    reads.extend(arms.iter().map(|(arm, _)| *arm));
+                }
+            }
             let own = match &node.op {
                 Operation::Gather(
                     Gather::MergeRows { side, .. } | Gather::PoolRows { side, .. },
                 ) => side.saturating_mul(*side).max(1),
                 _ => 1,
             };
-            let fold = read.saturating_mul(own);
-            if fold > 1 {
-                node.op.outputs(&mut writes);
-                for value in &writes {
-                    folded.insert(*value, fold);
-                }
-                most = most.max(fold);
+            node.op.outputs(&mut writes);
+            for value in &writes {
+                let fold = &mut folds[value.0 as usize];
+                *fold = (*fold).max(read.saturating_mul(own));
             }
         }
-        most
+        let most = folds.iter().copied().max().unwrap_or(1);
+        for at in 0..self.values.len() {
+            folds[at] = match &self.values[at].def {
+                Def::Merge(arms) => {
+                    let of = arms.iter().map(|(arm, _)| folds[arm.0 as usize]);
+                    of.max().unwrap_or(1)
+                }
+                Def::Input(crate::RuntimeInput::PatchRoutes) => most,
+                _ => continue,
+            };
+        }
+        folds
     }
 
     /// Approximate decoder depth: the number of distinct sequence-mixer
@@ -768,29 +858,68 @@ impl Trace {
     }
 }
 
+impl Trace {
+    /// The columns a lane that reads voxels `wide` columns wide (a latent)
+    /// reads of its other voxel inputs, the most of any lane.
+    #[must_use]
+    pub fn voxels_beside(&self, wide: u32) -> u32 {
+        use crate::Operands as _;
+        let inputs: Vec<(ValueId, u32)> = (self.values.iter().enumerate())
+            .filter_map(|(at, decl)| match decl.def {
+                Def::Input(RuntimeInput::Guest {
+                    axis: InputAxis::Voxel,
+                    width,
+                    ..
+                }) => Some((ValueId(at as u32), width)),
+                _ => None,
+            })
+            .collect();
+        let readers: Vec<(&Node, Vec<ValueId>)> = (self.nodes.iter())
+            .map(|node| {
+                let mut reads = Vec::new();
+                node.op.inputs(&mut reads);
+                (node, reads)
+            })
+            .collect();
+        let classes = crate::resolve_classes(self).map_or(Vec::new(), |table| table.classes);
+        (classes.iter().flat_map(|class| &class.words))
+            .filter_map(|&word| {
+                let read: Vec<u32> = (inputs.iter())
+                    .filter(|(id, _)| {
+                        (readers.iter())
+                            .any(|(node, reads)| node.guard.holds(word) && reads.contains(id))
+                    })
+                    .map(|&(_, width)| width)
+                    .collect();
+                (read.contains(&wide)).then(|| read.iter().sum::<u32>() - wide)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
-    /// The voxels a lane of it reads at the program's default size (the
-    /// size its meta publishes, which a request naming none is drawn at):
+    /// The voxels or rows a lane of it reads at the program's default size
+    /// (a picture's, the size its meta publishes, which a request naming none is drawn at):
     /// the floor a load seats of it where it can, a deployment seating less
     /// said by name. Stated on the readings an ordinary request passes
     /// through, whatever `rows` states; at most its most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<u32>,
-    /// The lanes of it one pass carries that is never cut (a guided pair:
-    /// the conditional and the unconditional, read together), where the
-    /// program states them: each such input's rows, as `rows` states them,
-    /// that many times over, are what one fire must hold together.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lanes: Option<u32>,
     /// The `[h, w]` every picture of a voxel input is, where the program
     /// reads one size alone (a fixed position table); others are refused
     /// by the input's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<[u32; 2]>,
+    /// Each row's value is a slot of its lane's cache behind the row (the
+    /// last of an encoder's memory): an attention up to it reads no row
+    /// after its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
 
 /// Its `Debug` text leaves out a `default` it does not state, so a trace
@@ -801,15 +930,19 @@ impl std::fmt::Debug for GuestInput {
             name,
             rows,
             default,
-            lanes,
             grid,
+            behind,
         } = self;
         let mut s = f.debug_struct("GuestInput");
         s.field("name", name).field("rows", rows);
         if let Some(default) = default {
             s.field("default", default);
         }
-        s.field("lanes", lanes).field("grid", grid).finish()
+        s.field("grid", grid);
+        if *behind {
+            s.field("behind", behind);
+        }
+        s.finish()
     }
 }
 
@@ -882,22 +1015,24 @@ impl Trace {
 
     /// The voxels of a picture's one token, where a class reads a voxel
     /// input of a stated default (a picture) beside a token grid: that
-    /// grid's patch (a DiT's 2x2 latents, a UNet's one), the widest such;
-    /// and the lanes that input states one pass carries (`lanes = k`: a
-    /// guided pair), 1 where it states none.
+    /// grid's patch (a DiT's 2x2 latents, a UNet's one), the widest such.
     #[must_use]
-    pub fn picture_patch(&self) -> Option<(u64, u32)> {
+    pub fn picture_patch(&self) -> Option<u64> {
         use crate::Operands as _;
         let mut pictures = Vec::new();
         let mut cut = Vec::new();
         for (at, decl) in self.values.iter().enumerate() {
             let id = ValueId(at as u32);
             match decl.def {
-                Def::Input(RuntimeInput::Guest { id: input, .. }) => {
+                Def::Input(RuntimeInput::Guest {
+                    id: input,
+                    axis: InputAxis::Voxel,
+                    ..
+                }) => {
                     if let Some(input) = self.inputs.get(input as usize)
                         && input.default.is_some()
                     {
-                        pictures.push((id, input.lanes.unwrap_or(1).max(1)));
+                        pictures.push(id);
                     }
                 }
                 Def::Input(RuntimeInput::TokenGrid { p }) => {
@@ -923,15 +1058,13 @@ impl Trace {
                     (readers.iter())
                         .any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
                 };
-                let lanes = (pictures.iter())
-                    .filter(|(id, _)| read(*id))
-                    .map(|&(_, lanes)| lanes)
-                    .max()?;
-                let patch = (cut.iter())
+                if !pictures.iter().any(|&id| read(id)) {
+                    return None;
+                }
+                (cut.iter())
                     .filter(|(id, _)| read(*id))
                     .map(|&(_, patch)| patch)
-                    .max()?;
-                Some((patch, lanes))
+                    .max()
             })
             .max()
     }
@@ -1015,7 +1148,7 @@ impl RowCount {
     /// The most a lane may bind, past which it is refused by the input's
     /// name: the input's `most`, but where it is its makers' largest
     /// (`made_for(n)`), which refuses nothing; one run of a clip read in
-    /// runs (`made_for(n, of = whole)`) a pass past which is refused.
+    /// runs a pass past which is refused.
     #[must_use]
     pub fn refused_past(self) -> Option<u32> {
         match self {
@@ -1026,7 +1159,7 @@ impl RowCount {
     }
 
     /// The voxels a run holds, where the input is one run of a clip read
-    /// in runs (`made_for(n, of = whole)`).
+    /// in runs.
     #[must_use]
     pub fn run(self) -> Option<u32> {
         match self {
@@ -1087,6 +1220,21 @@ pub struct LaneClass {
     /// A lane of it carries a recurrent state.
     #[serde(default)]
     pub reads_state: bool,
+    /// It reads no recurrent state and no windowed kv row: a lane of it
+    /// keeps nothing in a record, and names none.
+    #[serde(default)]
+    pub recordless: bool,
+    /// It reads no row of the load's kv list, though it may keep windows or a
+    /// state: a lane of it counts its rows and takes no page of the list for
+    /// them. An engine says so of the classes it lays the null page for
+    /// (`poem_exec::feeds::pageless`).
+    #[serde(default)]
+    pub pageless: bool,
+    /// Which group of a clip's frames it keeps, where the program's readings
+    /// keep several in one place of a record (`poem_compiler::frames`): a
+    /// working set holds one's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
     pub embeds: bool,
     pub wide: bool,
     pub outputs: Vec<OutputDecl>,
@@ -1109,22 +1257,46 @@ pub struct LaneClass {
     /// encoder-decoder's tokens, past its memory's rows).
     #[serde(default)]
     pub positions_less: Option<u32>,
-    /// The token pass of it no fire may cut, where its program states one
-    /// (`Trace::whole_tokens`).
+    /// The rows of the table its program gathers by a lane's tokens: an id at
+    /// or past it is none of its tokens. `None` where they gather none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub whole: Option<WholePass>,
+    pub tokens: Option<u32>,
+    /// The most token rows a lane of it has, where its program states them
+    /// ([`Trace::token_rows`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<u32>,
+    /// One fire holds a lane's tokens: its rows read one another
+    /// ([`Trace::readings`]), or its program states their most.
+    #[serde(default)]
+    pub whole: bool,
+    /// Its rows are read beside the rows it reads out, as the same ones
+    /// ([`crate::pairs_readouts`]): a lane of it reads out every row.
+    #[serde(default)]
+    pub reads_out_whole: bool,
+    /// How far each voxel output of it reads along each voxel input's clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaches: Vec<ClassReach>,
+    /// The most token rows of a fire a lane of it is in, every lane's
+    /// together, where the load lays its widest fires without its class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rows: Option<u32>,
 }
 
-/// A class's token pass no fire may cut: `lanes` lanes of it read whole
-/// together, each at most `positions` rows where the class reads a position
-/// table (plbert's 512) or its program states the pass's length (T5's 512);
-/// `None` where neither bounds it, and then the pass floors nothing past its
-/// lanes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WholePass {
-    pub lanes: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub positions: Option<u32>,
+/// How far a class's output `output` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassReach {
+    pub output: String,
+    pub reach: crate::reach::Reach,
+}
+
+impl LaneClass {
+    /// The most token rows a lane of it has, by its program's statement or
+    /// its position tables.
+    #[must_use]
+    pub fn length(&self) -> Option<u32> {
+        let tabled = self.positions.filter(|_| self.positions_less.is_none());
+        tabled.into_iter().chain(self.most).min()
+    }
 }
 
 /// `mask` covers the word bits that tell the classes apart.
@@ -1202,6 +1374,40 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
             let table = platform.reads_stored(Dtype::E4m3tensor, 2);
             assert_eq!(table, cuda.then_some(Dtype::E4m3tensor));
         }
+    }
+
+    /// Vulkan and WebGPU multiply MXFP4 codes in a routed product alone, XLA
+    /// in a dense one too; none of them block FP8 under exponents.
+    #[test]
+    fn a_release_s_codes_are_read_where_a_product_multiplies_them() {
+        for platform in [Platform::Vulkan, Platform::Wgpu, Platform::Xla] {
+            let reads = |dtype, axes| platform.reads_stored(dtype, axes).is_some();
+            assert_eq!(reads(Dtype::Mxfp4, 2), platform == Platform::Xla);
+            assert!(reads(Dtype::Mxfp4, 3));
+            for fp8 in [Dtype::Fp8b128, Dtype::Fp8b32, Dtype::Mxfp8] {
+                assert!(!reads(fp8, 2) && !reads(fp8, 3), "{platform:?} {fp8:?}");
+                assert!(Platform::Cuda.reads_stored(fp8, 2).is_some());
+            }
+        }
+        // An engine with the routed product alone holds a dense weight widened.
+        let unread = super::Unread {
+            dtype: Dtype::Mxfp4,
+            step: None,
+            dense: true,
+        };
+        assert!(unread.holds(Dtype::Mxfp4, &[128, 256]));
+        assert!(!unread.holds(Dtype::Mxfp4, &[8, 128, 256]));
+    }
+
+    /// Block FP8 whose rows end part way through a block.
+    #[test]
+    fn an_uneven_block_fp8_row_is_read_as_stored_on_cuda_and_metal() {
+        let reads =
+            |platform: Platform, k| platform.reads_extents(Dtype::E4m3tile128, &[8, 100, k]);
+        for platform in [Platform::Cuda, Platform::Metal] {
+            assert!(reads(platform, 1856) && !reads(platform, 1840));
+        }
+        assert!(!reads(Platform::Xla, 1856) && reads(Platform::Xla, 1920));
     }
 
     /// A PTQ1_0 artifact lands as stored on CUDA and Metal, and widened

@@ -10,7 +10,8 @@
 // by the largest logit so far, which `acc` holds between dispatches: a row
 // of it is `hidden` values, then that logit, then the weights' sum. The
 // first dispatch starts the sum and the last lands the row. Rows are bf16
-// and an even width.
+// and an even width; a plane is bound whole, the launch's rows from its
+// element `<plane>_from`.
 
 [[vk::binding(0)]] StructuredBuffer<uint> cand0;
 [[vk::binding(1)]] StructuredBuffer<uint> cand1;
@@ -27,8 +28,13 @@ struct Params {
     float eps;
     int first;
     int last;
+    uint cand0_from;
+    uint cand1_from;
+    uint cand2_from;
+    uint cand3_from;
+    uint y_from;
 };
-PIE_PARAMS(8, Params, params);
+PIE_PARAMS_FIRED(8, Params, params);
 
 groupshared float blend_logit[4];
 
@@ -38,9 +44,14 @@ float2 pair(uint word) {
 
 // Candidate `j`'s pair at element `i` of the plane.
 float2 candidate(uint j, uint i) {
-    uint at = i >> 1;
-    uint word = j == 0u ? cand0[at] : j == 1u ? cand1[at] : j == 2u ? cand2[at] : cand3[at];
-    return pair(word);
+    if (j == 0u) {
+        return pair(cand0[(PIE_FIRE(cand0_from) + i) >> 1]);
+    } else if (j == 1u) {
+        return pair(cand1[(PIE_FIRE(cand1_from) + i) >> 1]);
+    } else if (j == 2u) {
+        return pair(cand2[(PIE_FIRE(cand2_from) + i) >> 1]);
+    }
+    return pair(cand3[(PIE_FIRE(cand3_from) + i) >> 1]);
 }
 
 [shader("compute")]
@@ -91,7 +102,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             v += weight[j] * candidate(j, row + c);
         }
         if (params.last != 0) {
-            y[(row + c) >> 1] = pack_bf16(v.x / sum, v.y / sum);
+            y[(PIE_FIRE(y_from) + row + c) >> 1] = pack_bf16(v.x / sum, v.y / sum);
         } else {
             acc[run + c] = v.x;
             acc[run + c + 1u] = v.y;

@@ -1,4 +1,4 @@
-/** @module Interface pie:inferlet/run@0.3.0 **/
+/** @module Interface pie:inferlet/run@0.7.0 **/
 /**
  * @throws {globalThis.Error & { payload: Error }} The error of the result, as the `payload` of the thrown error.
  */

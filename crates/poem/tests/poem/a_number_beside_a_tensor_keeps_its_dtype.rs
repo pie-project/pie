@@ -24,7 +24,7 @@ fn a_number_beside_a_tensor_keeps_its_dtype() {
                 r#"
 def forward(s, inputs):
     x = s.embed(inputs.tokens()).cast(dtype.{held})
-    output("y", ops.gather.rows(({sum}).cast(dtype.f32), inputs.readout_rows()))
+    output("y", ({sum}).cast(dtype.f32).read())
 
 def model():
     return program(struct(embed = embed(32, 8)), forward)

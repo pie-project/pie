@@ -23,17 +23,9 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "flattened", "notes_leaf", "read_expr", "read_tensor", "squeezed", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_from", "read_tensor", "squeezed")
 load("./lib/mect.poem", "read_mect")
-load("../models/zonos3.poem", "config")
-
-def turned(heads, hd):
-    """The rows of a projection to `heads` heads of `hd` channels, each
-    head's put in halves (its even channels, then its odd): the release
-    turns adjacent pairs, the program halves. Under the per-head norm with
-    no gain the queries and keys take, q.k is the same in either order."""
-    order = list(range(0, hd, 2)) + list(range(1, hd, 2))
-    return [h * hd + i for h in range(heads) for i in order]
+load("./lib/rope.poem", "turned")
 
 def gdn_rows(mx):
     """The rows of the GDN's input projection with its last two blocks, the
@@ -131,7 +123,10 @@ def read_hf(b, s, dims):
     text = s.embed.shape[0]
     small = has(SMALL_TOKENS)
     tokens = SMALL_TOKENS if small else m("embed_tokens.weight")
-    rows(s.embed, tokens, 0, text)
+    if small:
+        t(s.embed, tokens)
+    else:
+        rows(s.embed, tokens, 0, text)
     t(s.final_norm.w, m("norm.weight"))
     t(s.head, "lm_head.weight")
     q = m("depth_queries")
@@ -186,8 +181,9 @@ def read_hf(b, s, dims):
         for n in dims.cond_buckets:
             conds += n
         read_expr(b, ai.table, [audio, tokens], lambda: concat(0, [src(audio), src(tokens).slice(0, text + SPEAKER_ROWS, conds)]), part = "audio")
-        a(ai.speaker_proj.w, m("speaker_proj.weight"))
-        a(ai.speaker_proj.bias, m("speaker_proj.bias"))
+        if ai.speaker_proj != None:
+            a(ai.speaker_proj.w, m("speaker_proj.weight"))
+            a(ai.speaker_proj.bias, m("speaker_proj.bias"))
 
 def read_speech(b, s, dims):
     """The release's own module: the speech model under `lm.`, its codec
@@ -300,10 +296,7 @@ def read_native(b, s, dims):
             continue
         latent, experts = f.latent_down.shape[0], f.router.shape[0]
         ones = f.router_norm.w
-        if b.reads_weights:
-            b.read_expr(ones, constant(ones.name, [1.0] * ones.shape[0], ones.shape, ones.dtype))
-        else:
-            notes_leaf(b, ones, [])
+        b.read_expr(ones, constant(ones.name, [1.0] * ones.shape[0], ones.shape, ones.dtype))
         e(f.latent_down, fused, lambda: src(fused).slice(0, 0, latent))
         e(f.router, fused, lambda: src(fused).slice(0, latent, experts))
         t(f.bias, n("router_bias"))
@@ -399,24 +392,24 @@ def native_nvfp4(b, w, stem, first):
     the `first` (every row, if none), their e4m3 scales a 16, and each expert's one f32 scale, landed
     once a row."""
     packed = stem + ".packed"
-    if not b.reads_weights:
-        notes_leaf(b, w, packed)
-        return
-    if w.dtype != dtype.nvfp4:
-        fail("`{}`: this checkpoint's experts are NVFP4, and this deployment reads them as {}; import the deployment that keeps them NVFP4".format(w.name, w.dtype))
-    count, wide = w.shape[0], w.shape[1]
-    of = lambda e: e if first == None else e.stride(1, first, wide, 2)
-    f32 = raw(dtype.f32)
-    pairs, gains = w.name + ".pairs", stem + ".global_scale"
-    b.extend([
-        tensor(pairs, of(src(packed)), raw(dtype.u8), internal = True),
-        tensor(w.name, out(pairs).transmute(w.shape, grouped(w)), grouped(w)),
-        tensor(scales_name(w.name), of(src(stem + ".block_scale")), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
-        tensor(global_scales_name(w.name), src(gains).transmute([count, 1], f32).gather(1, [0] * wide), f32, shape = [count, wide], tensor_scaling = w),
-        # The release calibrates no activation: the program states none
-        # quantized, so nothing reads the ones its encoding holds a plane for.
-        tensor(input_scales_name(w.name), constant(w.name, [1.0] * count, [count], dtype.f32), f32, shape = [count]),
-    ])
+    def lay():
+        if w.dtype != dtype.nvfp4:
+            fail("`{}`: this checkpoint's experts are NVFP4, and this deployment reads them as {}; import the deployment that keeps them NVFP4".format(w.name, w.dtype))
+        count, wide = w.shape[0], w.shape[1]
+        of = lambda e: e if first == None else e.stride(1, first, wide, 2)
+        f32 = raw(dtype.f32)
+        pairs, gains = w.name + ".pairs", stem + ".global_scale"
+        b.extend([
+            tensor(pairs, of(src(packed)), raw(dtype.u8), internal = True),
+            tensor(w.name, out(pairs).transmute(w.shape, grouped(w)), grouped(w)),
+            tensor(scales_name(w.name), of(src(stem + ".block_scale")), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
+            tensor(global_scales_name(w.name), src(gains).transmute([count, 1], f32).gather(1, [0] * wide), f32, shape = [count, wide], tensor_scaling = w),
+            # The release calibrates no activation: the program states none
+            # quantized, so nothing reads the ones its encoding holds a plane for.
+            tensor(input_scales_name(w.name), constant(w.name, [1.0] * count, [count], dtype.f32), f32, shape = [count]),
+        ])
+
+    read_from(b, [(w, packed)], lay)
 
 def read_host(b, h, dims, mixer):
     """What the host reads of the codec (`codec_host`), its taps `mixer`."""
@@ -424,13 +417,13 @@ def read_host(b, h, dims, mixer):
     if h.voices == None:
         return
     names = [name + ".codes" for name, _ in dims.voices]
-    if not b.reads_weights:
-        read_expr(b, h.voices, names, None, part = "codec")
-        return
-    held = "zonos3.voices"
-    codes = lambda name: src(name).transmute([shape(name)[0], h.voices.shape[1]], raw(dtype.u8))
-    b.push(tensor(held, concat(0, [codes(name) for name in names]), raw(dtype.u8), shape = h.voices.shape, internal = True))
-    b.push(tensor(h.voices.name, out(held).cast(encoding(h.voices.dtype)), encoding(h.voices.dtype), shape = h.voices.shape))
+    def lay():
+        held = "zonos3.voices"
+        codes = lambda name: src(name).transmute([shape(name)[0], h.voices.shape[1]], raw(dtype.u8))
+        b.push(tensor(held, concat(0, [codes(name) for name in names]), raw(dtype.u8), shape = h.voices.shape, internal = True))
+        b.push(tensor(h.voices.name, out(held).cast(encoding(h.voices.dtype)), encoding(h.voices.dtype), shape = h.voices.shape))
+
+    read_from(b, [(h.voices, names)], lay, held = dtype.bf16, part = "codec")
 
 # Where a format holds the codec: a codebook's table, its projection's stem,
 # the semantic head's blocks, a stage, the head, and a stage's MLP.
@@ -490,15 +483,15 @@ def read_codec(b, k, dims, names):
     # Each frame adds every projection's bias: one bias, their sum.
     bias = x.books_proj.bias
     biases = [stem + ".bias" for stem in later]
-    if not b.reads_weights:
-        e(bias, biases, None)
-    else:
+    def summed():
         f32 = encoding(dtype.f32)
         width = bias.shape[0]
         rows, total = "zonos3.codec.biases", "zonos3.codec.bias"
         b.push(tensor(rows, concat(0, [src(name).transmute([1, width], stored(name)) for name in biases]), stored(biases[0]), shape = [len(biases), width], internal = True))
         b.push(tensor(total, out(rows).sum([0]), f32, shape = [1, width], internal = True))
         b.push(tensor(bias.name, out(total).transmute([width], f32), f32, shape = bias.shape))
+
+    read_from(b, [(bias, biases)], summed, part = "codec")
 
     for i, stage in enumerate(k.stages):
         n = lambda leaf: names.stage(i) + leaf
@@ -531,10 +524,10 @@ def read_codec(b, k, dims, names):
     for i, bins in enumerate(k.bins.outs):
         wb(bins, "{}outs.{}".format(names.head, i))
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    dims = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    dims = c
     a = dims.audio
     # The release's own module ships its tokenizer at the model's ids, as
     # ZONOS3-Small does.
@@ -548,29 +541,41 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "gguf",
-            told = told,
             recognizes = lambda ckpt: has("text_embd.weight") and has("attnres_q.weight"),
             extra = lambda b, s: read_gguf(b, s, a),
         ),
         checkpoint(
             "hf",
-            told = told,
             states = states,
             recognizes = lambda ckpt: has("model.depth_queries") and (has("model.embed_audio_tokens.embed_audio_tokens.weight") or has(SMALL_TOKENS)),
             extra = lambda b, s: read_hf(b, s, a),
         ),
         checkpoint(
             "hf",
-            told = told,
             states = states,
-            recognizes = lambda ckpt: has("lm.block_attnres_queries") and has("codec.quantizers.0.codebook"),
+            # (a size that hears its voice's clip is stored otherwise)
+            recognizes = lambda ckpt: dims.speaker != None and has("lm.block_attnres_queries") and has("codec.quantizers.0.codebook"),
             extra = lambda b, s: read_speech(b, s, dims),
         ),
         checkpoint(
             "hf",
-            told = told,
             states = states,
-            recognizes = lambda ckpt: has("queries") and has("l0.gdn_in"),
+            recognizes = lambda ckpt: dims.clip != None and has("queries") and has("l0.gdn_in"),
             extra = lambda b, s: read_native(b, s, dims),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    wide = compute(target) if target == dtype.u4g64 else target
+    return {
+        "embed": wide,
+        "head": wide,
+        "layers.*.mixer.gate": wide,
+        "layers.*.mlp.latent_*": wide,
+        "layers.*.mlp.router": wide,
+        "codec.stages.**": target,
+    }
+
+# The file that answers for it.
+serves = "zonos.wasm"

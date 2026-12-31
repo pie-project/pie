@@ -41,11 +41,6 @@ pub type ServeSink = Sender<ServeEvent>;
 /// How many events a served response holds unsent before its driver waits.
 pub const SERVE_EVENTS_HELD: usize = 16;
 
-/// The most bytes [`HostBody::whole`] gathers: a request's largest.
-///
-/// [`HostBody::whole`]: pie::inferlet::serve::HostBody
-const WHOLE_MAX: usize = 64 << 20;
-
 /// A request's body as the driver is handed it: here already, or to come.
 pub(crate) enum Arriving {
     Whole(Bytes),
@@ -85,7 +80,7 @@ impl Arriving {
     async fn whole(&mut self) -> Result<Bytes, String> {
         match self {
             Arriving::Whole(bytes) => Ok(std::mem::take(bytes)),
-            Arriving::Open(body) => body.whole(WHOLE_MAX).await,
+            Arriving::Open(body) => body.whole(crate::server::max_upload()).await,
         }
     }
 }
@@ -164,25 +159,25 @@ impl pie::inferlet::serve::HostBodyWithStore<ProcessCtx> for HasSelf<ProcessCtx>
         accessor: &Accessor<ProcessCtx, Self>,
         this: Resource<Body>,
     ) -> Result<Option<Message>> {
-        let (pid, left) = accessor.with(|mut access| {
+        let (pid, waits, left) = accessor.with(|mut access| {
             let ctx = access.get();
             let left = ctx.ctx().table.get(&this)?.left.clone();
-            anyhow::Ok((ctx.id(), left))
+            anyhow::Ok((ctx.id(), ctx.guest_waits(), left))
         })?;
-        Ok(idle_while(pid, async { left.lock().await.next().await }).await)
+        Ok(idle_while(pid, &waits, async { left.lock().await.next().await }).await)
     }
 
     async fn whole(
         accessor: &Accessor<ProcessCtx, Self>,
         this: Resource<Body>,
     ) -> Result<Result<Resource<Blob>, String>> {
-        let (pid, left, content_type) = accessor.with(|mut access| {
+        let (pid, waits, left, content_type) = accessor.with(|mut access| {
             let ctx = access.get();
             let body = ctx.ctx().table.get(&this)?;
             let (left, content_type) = (body.left.clone(), body.content_type.clone());
-            anyhow::Ok((ctx.id(), left, content_type))
+            anyhow::Ok((ctx.id(), ctx.guest_waits(), left, content_type))
         })?;
-        match idle_while(pid, async { left.lock().await.whole().await }).await {
+        match idle_while(pid, &waits, async { left.lock().await.whole().await }).await {
             Ok(bytes) => Ok(Ok(accessor.with(|mut access| {
                 (access.get().ctx().table).push(Blob::new(bytes, content_type))
             })?)),
@@ -193,9 +188,12 @@ impl pie::inferlet::serve::HostBodyWithStore<ProcessCtx> for HasSelf<ProcessCtx>
 
 impl pie::inferlet::serve::HostBodyStreamWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
     async fn ready(accessor: &Accessor<ProcessCtx, Self>, _: Resource<BodyStream>) -> Result<()> {
-        let sink = accessor.with(|mut access| access.get().serve_sink().cloned());
+        let (waits, sink) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.guest_waits(), ctx.serve_sink().cloned())
+        });
         if let Some(sink) = sink
-            && sink.reserve().await.is_err()
+            && waits.outside(sink.reserve()).await.is_err()
         {
             anyhow::bail!("the served request's client is gone");
         }
@@ -269,7 +267,8 @@ impl pie::inferlet::serve::HostBodyStream for ProcessCtx {
         };
         if !data.is_empty() {
             let chunk = ServeEvent::Chunk { data, text };
-            send_served(self.serve_sink().cloned(), chunk).await?;
+            let sent = send_served(self.serve_sink().cloned(), chunk);
+            self.guest_waits().outside(sent).await?;
         }
         Ok(())
     }
@@ -283,7 +282,8 @@ impl pie::inferlet::serve::HostBodyStream for ProcessCtx {
         let data = self.ctx().table.get(&chunk)?.data.clone();
         if !data.is_empty() {
             let chunk = ServeEvent::Chunk { data, text: false };
-            send_served(self.serve_sink().cloned(), chunk).await?;
+            let sent = send_served(self.serve_sink().cloned(), chunk);
+            self.guest_waits().outside(sent).await?;
         }
         Ok(())
     }

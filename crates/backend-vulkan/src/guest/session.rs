@@ -137,10 +137,9 @@ impl Library {
         };
         let lowered = lowered_calls();
         let calls = lowered.len();
-        let threads = host_threads(calls);
         let cache = device.pipeline_cache();
         let handle = cache.handle();
-        let pipelines = spread(calls, threads, |call| {
+        let pipelines = backend_gpu::guest::pipelines(calls, |call| {
             lowered[call]
                 .as_ref()
                 .map_err(Clone::clone)
@@ -256,13 +255,6 @@ impl Library {
     }
 }
 
-/// The host threads a build of `items` spreads over.
-fn host_threads(items: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, items.max(1))
-}
-
 /// Every call's SPIR-V, lowered once a process (it names no device), over
 /// the host's cores.
 fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
@@ -270,7 +262,7 @@ fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
         std::sync::OnceLock::new();
     LOWERED.get_or_init(|| {
         let calls = backend_gpu::guest::step_calls();
-        spread(calls, host_threads(calls), |call| {
+        backend_gpu::guest::spread(calls, |call| {
             backend_gpu::guest::step_module(call)
                 .ok_or_else(|| format!("no step call {call}"))
                 .and_then(|source| {
@@ -279,35 +271,6 @@ fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
                 })
         })
     })
-}
-
-/// `work` of every index below `items`, over `threads` host threads, each
-/// taking the next index left: the costly ones (a sort's, a select's) do
-/// not queue behind one another on one thread.
-fn spread<T: Send>(items: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if at >= items {
-                            return mine;
-                        }
-                        mine.push((at, work(at)));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("a build thread panicked"))
-            .collect()
-    });
-    done.sort_unstable_by_key(|(at, _)| *at);
-    done.into_iter().map(|(_, value)| value).collect()
 }
 
 /// Builds the pipeline of a call's SPIR-V on `layout`.
@@ -542,7 +505,7 @@ impl Session {
             .map(|plan| {
                 stage_tables(plan, extents).map_err(|why| Fault::Program {
                     at: "guest::session",
-                    why,
+                    why: why.to_string(),
                 })
             })
             .collect::<Result<Vec<StageTables>>>()?;
@@ -581,7 +544,7 @@ impl Session {
             })?;
             if need > ring.bytes() {
                 return Err(Fault::Ceiling {
-                    what: "bytes a pass of one guest stage may take of the guest ring the load laid",
+                    what: backend_gpu::guest::ring::STAGE_PAST,
                     need,
                     have: ring.bytes(),
                 });
@@ -1101,7 +1064,8 @@ impl Session {
     /// A pass of stage `stage` over its roots `roots` and the values
     /// `wanted` the host may read back (global ids of `package`): a berth of
     /// the guest ring of what its layout ([`backend_gpu::guest::ring::pass_layout`],
-    /// the computation the bind sized the stage's most by) lays, taken now
+    /// the computation the bind sized the stage's most by) lays, those whose
+    /// channels' cells `stays` on the device beside it, taken now
     /// and given back as the pass drops. Where it may not `wait` (passes of
     /// its own unsubmitted frame hold the ring), `None` where it has no room.
     pub fn pass(
@@ -1111,6 +1075,7 @@ impl Session {
         roots: &[u32],
         wanted: &[u32],
         wait: bool,
+        stays: impl Fn(backend_gpu::guest::ring::Cell, u32, u64) -> bool,
     ) -> Result<Option<Pass>> {
         let layout = backend_gpu::guest::ring::pass_layout(
             package,
@@ -1119,6 +1084,7 @@ impl Session {
             wanted,
             STATUS_SPAN,
             |value| self.span(stage, value).map(|(_, bytes)| bytes),
+            stays,
         )?;
         let berth = if wait {
             Some(self.ring.take(layout.bytes())?)
@@ -1379,18 +1345,6 @@ impl Session {
             // binds, and `info` outlives the call.
             unsafe { self.core.device.update_descriptor_sets(&write, &[]) };
         }
-        let groups = stage
-            .groups
-            .iter()
-            .map(|&wanted| {
-                backend_gpu::workgroups(
-                    "guest",
-                    [wanted, 1, 1],
-                    self.core.limits.max_compute_work_group_count,
-                )
-                .map(|[groups, ..]| groups)
-            })
-            .collect::<Result<Vec<u32>>>()?;
         let d = &self.core.device;
         // SAFETY: `cmd` is the open frame's buffer, recorded only on this
         // thread (`Frame` is not `Sync`). The set, layout and pipelines are
@@ -1439,7 +1393,8 @@ impl Session {
                     &[offset],
                 );
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_dispatch(cmd, groups[step], 1, 1);
+                self.core
+                    .dispatch(cmd, "guest", [stage.groups[step], 1, 1], None)?;
             }
 
             let after = vk::MemoryBarrier::default()

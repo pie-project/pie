@@ -162,7 +162,6 @@ impl Toy {
                 logits,
                 bias: None,
                 scale: None,
-                hint: None,
                 experts: EXPERTS as u32,
                 top_k: TOP_K,
                 score: RouteScore::Softmax,

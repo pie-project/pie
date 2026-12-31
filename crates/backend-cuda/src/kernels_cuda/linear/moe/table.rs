@@ -61,6 +61,42 @@ pub struct ExpertTable {
     /// kernel maps (an entry's offset past `base` a whole number of the
     /// plane's rows); `(0, 0)` maps the bank's own extent.
     pub window: (u64, u64),
+    /// Where a fire copies the experts it misses, or [`Stage::NONE`].
+    pub stage: Stage,
+}
+
+/// Where a streamed bank's select has the experts it would read over the bus
+/// more than once copied first ([`super::stage_misses`]): slots of the pool no
+/// expert is held in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stage {
+    /// A device array of u64s: how many slots there are, then each one's
+    /// address. 0 for a bank that stages none.
+    pub slots: u64,
+    /// The table a fire writes and its select reads, the bank's own with the
+    /// staged experts' addresses in it.
+    pub table: u64,
+    /// The stream whose selects stage: they run one after another, and share
+    /// the slots.
+    pub stream: usize,
+    /// `(base, bytes)` of the pool: an entry outside it is a miss.
+    pub pool: (u64, u64),
+    /// Each plane's offset in a slot and an expert's bytes of it, in the
+    /// table's order; no bytes for one the bank lacks.
+    pub planes: [(u32, u32); 4],
+    /// Entries an expert.
+    pub entries: u32,
+}
+
+impl Stage {
+    pub const NONE: Stage = Stage {
+        slots: 0,
+        table: 0,
+        stream: 0,
+        pool: (0, 0),
+        planes: [(0, 0); 4],
+        entries: 0,
+    };
 }
 
 /// Whether this device runs a kernel that maps a located table's window by
@@ -83,6 +119,7 @@ impl ExpertTable {
         hits: 0,
         located: false,
         window: (0, 0),
+        stage: Stage::NONE,
     };
 
     /// A table of device addresses within `window` (`(0, 0)`: no TMA
@@ -94,6 +131,7 @@ impl ExpertTable {
             hits: 0,
             located: true,
             window,
+            stage: Stage::NONE,
         }
     }
 

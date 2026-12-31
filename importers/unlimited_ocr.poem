@@ -4,8 +4,7 @@
 # beside. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("../models/unlimited_ocr.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
 load("./lib/rope.poem", "computes")
 
 def pick(m, f):
@@ -187,19 +186,24 @@ def read_hf(b, s, c):
             read_weight(b, f.shared.down, n("mlp.shared_experts.down_proj.weight"))
     read_tower(b, s.tower, c.vision)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.sam_model.neck.0.weight"),
             # Unlimited-SVG's configuration is still that of the model it was
             # trained from.
-            states = dict(computes(c.theta, c.eps), **{"model_type": telltale("unlimited_ocr" if c.adapter == "residual" else "deepseek_vl_v2")}),
+            states = dict(computes(c.theta, c.eps), **{"model_type": telltale(c.model_type)}),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"layers.*.mlp.shared.**": compute(target)}
+
+# The file that answers for it.
+serves = "turns.wasm"

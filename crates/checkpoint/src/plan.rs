@@ -16,10 +16,7 @@ pub mod pass;
 pub mod passes;
 
 pub use crate::extent::{Dim, Extent};
-pub use passes::tile::{
-    CONVERT_TILE_MAP_MASK, CUDA_TILE_MAP_MASK, HOST_TILE_MAP_MASK, METAL_TILE_MAP_MASK,
-    VULKAN_TILE_MAP_MASK, WGPU_TILE_MAP_MASK,
-};
+pub use passes::tile::{CONVERT_TILE_MAP_MASK, CUDA_TILE_MAP_MASK, HOST_TILE_MAP_MASK};
 
 pub const TILE_MAP_CAST: u32 = 1 << 0;
 pub const TILE_MAP_DECODE: u32 = 1 << 1;
@@ -255,6 +252,10 @@ pub struct TileSpec {
 pub struct TransformSpec {
     pub from: Option<QuantScheme>,
     pub to: Option<QuantScheme>,
+    /// The bits an affine code is stored in and those it lands in, where a
+    /// Transcode widens the codes of one scheme ([`QuantSpec::widens_to`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_bits: Option<(u8, u8)>,
     pub repack: Option<RepackSpec>,
     pub scratch_bytes: u64,
     pub metadata_source: Option<TensorId>,
@@ -373,6 +374,10 @@ pub struct LoadPlan {
     pub attachments: Vec<QuantAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupPlan>,
+    /// The tensors that land the values of plain float8 planes, stored beside
+    /// no factor: what no reader tells from one whose factor was lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float8: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +429,7 @@ impl LoadPlan {
             memory: MemoryPlan::default(),
             attachments: Vec::new(),
             groups: Vec::new(),
+            float8: Vec::new(),
         }
     }
 

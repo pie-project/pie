@@ -661,12 +661,31 @@ pub(crate) fn maps_clip(
 /// class of a trace: what a load's walk, sizing and arming lay every
 /// synthetic fire of the class in, which only the trace decides.
 #[derive(Default)]
-pub(crate) struct Blocks(std::sync::Mutex<std::collections::BTreeMap<usize, [u32; 3]>>);
+pub(crate) struct Blocks {
+    blocks: std::sync::Mutex<std::collections::BTreeMap<usize, [u32; 3]>>,
+    frames: std::sync::Mutex<std::collections::BTreeMap<usize, Frames>>,
+}
+
+/// The frames a class's synthetic clips may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Frames {
+    /// Whether one may hold more than its block ([`ClipRules::longer`]).
+    pub longer: bool,
+    /// The fewest one holds ([`ClipRules::least_frames`]).
+    pub least: u32,
+}
 
 impl Blocks {
     /// `class`'s block, `find` finding it the first time it is asked.
     pub(crate) fn of(&self, class: usize, find: impl FnOnce() -> [u32; 3]) -> [u32; 3] {
-        let mut found = self.0.lock().expect("the voxel blocks' lock poisoned");
+        let mut found = (self.blocks.lock()).expect("the voxel blocks' lock poisoned");
+        *found.entry(class).or_insert_with(find)
+    }
+
+    /// The frames `class`'s clips may hold, `find` finding them the first
+    /// time it is asked.
+    pub(crate) fn frames(&self, class: usize, find: impl FnOnce() -> Frames) -> Frames {
+        let mut found = (self.frames.lock()).expect("the voxel blocks' lock poisoned");
         *found.entry(class).or_insert_with(find)
     }
 }
@@ -697,6 +716,71 @@ enum ClipCheck {
         causal_t: bool,
     },
     Divides([u32; 3]),
+    /// An op reading, row beside row, values of two grids: the box this
+    /// chain reaches is the check's own (a picture's encoder whose shortcut
+    /// folds two frames its convolution keeps reads clips of one).
+    Meets(Vec<poem_ir::GridRule>),
+}
+
+/// The grid each value of `trace` with voxel rows lies on, where the nodes
+/// `runs` keeps tell it: its op's own, or that of what it was made of.
+fn grids_of(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) -> Vec<Option<poem_ir::ValueId>> {
+    use poem_ir::{Conv, Def, Operands, Operation, Ty, ValueId};
+
+    let voxel = |v: ValueId| {
+        matches!(&trace.values[v.0 as usize].ty, Ty::Tensor { shape, .. }
+            if shape.first().and_then(|dim| dim.axis()) == Some(poem_ir::RowAxis::Voxels))
+    };
+    fn of(
+        trace: &poem_ir::Trace,
+        grids: &[Option<ValueId>],
+        v: ValueId,
+    ) -> Option<poem_ir::ValueId> {
+        match &trace.values[v.0 as usize].def {
+            Def::Merge(arms) => arms.iter().find_map(|(arm, _)| of(trace, grids, *arm)),
+            _ => grids[v.0 as usize],
+        }
+    }
+    let mut grids = vec![None; trace.values.len()];
+    let (mut read, mut made) = (Vec::new(), Vec::new());
+    for (_, node) in trace.nodes.iter().enumerate().filter(|&(at, _)| runs(at)) {
+        let laid = match &node.op {
+            Operation::Conv(conv) => match conv {
+                Conv::Conv3d { y_grid, .. }
+                | Conv::Upsample { y_grid, .. }
+                | Conv::ResizeBilinear { y_grid, .. }
+                | Conv::PixelShuffle { y_grid, .. }
+                | Conv::PixelUnshuffle { y_grid, .. }
+                | Conv::AvgDown { y_grid, .. }
+                | Conv::MaxDown { y_grid, .. } => Some(*y_grid),
+                Conv::GroupNorm { grid, .. }
+                | Conv::CacheStore { grid, .. }
+                | Conv::Unpatchify { grid, .. }
+                | Conv::Unwindows { grid, .. } => Some(*grid),
+                // (a window's rows lie by windows, no longer as a clip's)
+                Conv::Windows { .. }
+                | Conv::Grid { .. }
+                | Conv::Patchify { .. }
+                | Conv::Cells { .. } => None,
+            },
+            op => {
+                read.clear();
+                op.inputs(&mut read);
+                (read.iter().filter(|&&v| voxel(v))).find_map(|&v| of(trace, &grids, v))
+            }
+        };
+        made.clear();
+        node.op.outputs(&mut made);
+        for &v in made.iter().filter(|&&v| voxel(v)) {
+            grids[v.0 as usize] = laid;
+        }
+    }
+    for at in 0..grids.len() {
+        if grids[at].is_none() {
+            grids[at] = of(trace, &grids, ValueId(at as u32));
+        }
+    }
+    grids
 }
 
 impl ClipRules {
@@ -753,13 +837,103 @@ impl ClipRules {
                 }
             }
         }
+        let grids = grids_of(trace, runs);
+        for (_, node) in trace.nodes.iter().enumerate().filter(|&(at, _)| runs(at)) {
+            if !matches!(node.op, Operation::Elemwise(_)) {
+                continue;
+            }
+            read.clear();
+            poem_ir::Operands::inputs(&node.op, &mut read);
+            let mut laid = (read.iter())
+                .filter_map(|v| grids[v.0 as usize])
+                .collect::<Vec<_>>();
+            laid.sort_unstable();
+            laid.dedup();
+            let mut chains = laid.iter().filter_map(|&grid| chain(trace, makers, grid));
+            let Some(first) = chains.next() else { continue };
+            for other in chains.filter(|other| *other != first) {
+                let known = checks.iter().any(|(chain, check)| {
+                    *chain == first && matches!(check, ClipCheck::Meets(held) if *held == other)
+                });
+                if !known {
+                    checks.push((first.clone(), ClipCheck::Meets(other)));
+                }
+            }
+        }
         ClipRules { checks }
+    }
+
+    /// Whether the values an op reads beside each other all lie alike of a
+    /// clip of `extent` ([`ClipCheck::Meets`]).
+    pub(crate) fn meets(&self, extent: [u32; 3]) -> bool {
+        self.checks.iter().all(|(chain, check)| match check {
+            ClipCheck::Meets(other) => {
+                let (one, other) = (reached(chain, extent), reached(other, extent));
+                one.zip(other).is_none_or(|(one, other)| one == other)
+            }
+            _ => true,
+        })
+    }
+
+    /// Whether a clip of several of `block`'s frames is one these rules'
+    /// values lie alike of, as one of its own is.
+    pub(crate) fn longer(&self, block: [u32; 3]) -> bool {
+        (2..=LONGER).all(|n| self.meets([block[0].saturating_mul(n), block[1], block[2]]))
     }
 
     /// Whether every rule maps a clip of `extent`, every tiling pads it
     /// within its share and every conv reflecting its pads mirrors it.
     pub(crate) fn maps(&self, extent: [u32; 3]) -> bool {
         self.holds(extent, true)
+    }
+
+    /// The frames a clip holds a whole number of: what divides its time
+    /// where group bounds are read ([`ClipCheck::Divides`]), every one's.
+    pub(crate) fn frames(&self) -> u32 {
+        let divides = self.checks.iter().filter_map(|(_, check)| match check {
+            ClipCheck::Divides(down) => Some(down[0].max(1)),
+            _ => None,
+        });
+        divides.fold(1, |frames, down| {
+            let mut whole = frames;
+            while !whole.is_multiple_of(down) {
+                whole += frames;
+            }
+            whole
+        })
+    }
+
+    /// The fewest frames of which every rule makes one at least: a
+    /// speech encoder's strides over time take 3200 samples to a frame, and
+    /// of fewer a convolution of them lands no row. One where none is found.
+    pub(crate) fn least_frames(&self) -> u32 {
+        let made = |rules: &[poem_ir::GridRule], last: Option<&poem_ir::GridRule>, n: u32| {
+            (rules.iter().chain(last))
+                .try_fold(n, |n, rule| rule.out_along(0, n).filter(|&n| n > 0))
+                .is_some()
+        };
+        (1..=LONGEST_STRIDES)
+            .find(|&n| {
+                self.checks.iter().all(|(chain, check)| match check {
+                    ClipCheck::Rule(rule) => made(chain, Some(rule), n),
+                    _ => made(chain, None, n),
+                })
+            })
+            .unwrap_or(1)
+    }
+
+    /// Whether some rule makes nothing of a clip of `extent`, or refuses it.
+    #[cfg(test)]
+    pub(crate) fn empties(&self, extent: [u32; 3]) -> bool {
+        self.checks.iter().any(|(chain, check)| {
+            let last = match check {
+                ClipCheck::Rule(rule) => Some(rule),
+                _ => None,
+            };
+            (chain.iter().chain(last))
+                .try_fold(extent, |extent, rule| rule.out_extent(extent))
+                .is_none_or(|made| made.contains(&0))
+        })
     }
 
     /// Whether a conv these rules gather reflects its pads.
@@ -819,12 +993,14 @@ impl ClipRules {
     }
 
     fn holds(&self, extent: [u32; 3], time: bool) -> bool {
+        let clip = extent;
         self.checks.iter().all(|(chain, check)| {
             // A box an earlier rule (checked itself) refuses.
-            let Some(extent) = reached(chain, extent) else {
+            let Some(extent) = reached(chain, clip) else {
                 return true;
             };
             match check {
+                ClipCheck::Meets(other) => reached(other, clip).is_none_or(|other| other == extent),
                 ClipCheck::Tiling(tiling) => tiling.admits(extent),
                 ClipCheck::Rule(rule) => rule.out_extent(extent).is_some() && rule.admits(extent),
                 ClipCheck::Mirrors {
@@ -845,6 +1021,13 @@ impl ClipRules {
         })
     }
 }
+
+/// The blocks of frames, laid end to end, a class is asked of whether its
+/// clips may be longer than one: past the strides in time a chain takes.
+const LONGER: u32 = 9;
+
+/// The most frames looked for of which a class's strides make one.
+const LONGEST_STRIDES: u32 = 1 << 14;
 
 /// The box a clip of `extent` is where `chain`'s rules, applied in turn,
 /// take it; none where one refuses it.
@@ -887,6 +1070,13 @@ pub(crate) fn check_grid_rules(
         }
     }
     for (at, node) in trace.nodes.iter().enumerate() {
+        // (ahead of its guard: few nodes hold a rule, and every fire asks)
+        if !matches!(
+            node.op,
+            Operation::Conv(Conv::Windows { .. } | Conv::Unwindows { .. } | Conv::Grid { .. })
+        ) {
+            continue;
+        }
         let meets = |clip: usize| {
             clip_classes
                 .get(clip)
@@ -988,7 +1178,7 @@ pub(crate) fn relabel_conv_weights(
                 ),
             });
         };
-        let bytes = usize::try_from(u64::from(handle.rows) * u64::from(handle.width) * 2)
+        let bytes = usize::try_from(handle.elements() * handle.dtype.bits().div_ceil(8))
             .unwrap_or(usize::MAX);
         let aside = Buffer::zeroed(bytes)?;
         crate::device::alloc::copy_d2d(device.stream(), aside.ptr(), handle.ptr, bytes)?;

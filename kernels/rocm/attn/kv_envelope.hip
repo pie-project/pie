@@ -6,6 +6,7 @@
 // key it summarises.
 
 #include "prim/device.hip"
+#include "include/window.h"
 
 namespace pie::layout {
 
@@ -49,13 +50,12 @@ __device__ __forceinline__ void reduce_page(const T* __restrict__ k_pages, int p
 // kv heads), a slot per touched page, slots numbered request by request in
 // order: request r's appended tokens [total - qo_len, total) touch its pages
 // first..last. A slot past every request's touched pages does nothing.
-__global__ void update_appended(const bf16* __restrict__ k_pages, const u32* __restrict__ qo_indptr,
-                                const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
-                                const u32* __restrict__ last_page_lens, bf16* __restrict__ env_min,
-                                bf16* __restrict__ env_max, int requests, int page_size, int kv_heads,
-                                int head_dim, long long stride, const u32* __restrict__ win) {
-    const Window window{win};
-    requests = window.lanes(requests);
+__device__ __forceinline__ void update_appended_rows(
+    Live live, const bf16* __restrict__ k_pages, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens, bf16* __restrict__ env_min, bf16* __restrict__ env_max,
+    int requests, int page_size, int kv_heads, int head_dim, long long stride) {
+    requests = live.lanes(requests);
     const int slot = blockIdx.x;
     const int kh = blockIdx.y;
 
@@ -74,14 +74,25 @@ __global__ void update_appended(const bf16* __restrict__ k_pages, const u32* __r
         if (slot < seen + touched) {
             const int page = first + (slot - seen);
             if (page >= pages) return;
-            const int live = page == last ? last_len : page_size;
-            if (live <= 0) return;
-            reduce_page(k_pages, static_cast<int>(page_indices[first_at + page]), kh, live, kv_heads, head_dim,
+            const int lands = page == last ? last_len : page_size;
+            if (lands <= 0) return;
+            reduce_page(k_pages, static_cast<int>(page_indices[first_at + page]), kh, lands, kv_heads, head_dim,
                         stride, env_min, env_max);
             return;
         }
         seen += touched;
     }
+}
+
+__global__ void update_appended(
+        const bf16* __restrict__ k_pages, const u32* __restrict__ qo_indptr,
+        const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+        const u32* __restrict__ last_page_lens, bf16* __restrict__ env_min,
+        bf16* __restrict__ env_max, int requests, int page_size, int kv_heads, int head_dim,
+        long long stride, FireWindow win) {
+    windowed<&update_appended_rows>(
+        win, k_pages, qo_indptr, page_indices, page_indptr, last_page_lens, env_min, env_max,
+        requests, page_size, kv_heads, head_dim, stride);
 }
 
 }  // namespace pie::layout

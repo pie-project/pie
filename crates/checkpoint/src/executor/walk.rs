@@ -1078,9 +1078,42 @@ fn par_blocks(
     out
 }
 
+/// `bytes`, codes of `from` bits each in one little-endian bit stream, as the
+/// same codes of `to` bits each.
+fn widened_codes(bytes: &[u8], from: u8, to: u8) -> Result<Vec<u8>, Error> {
+    let (from, to) = (usize::from(from), usize::from(to));
+    // Eight codes fill whole bytes at any width.
+    if from == 0 || from >= to || to > 8 || !bytes.len().is_multiple_of(from) {
+        return Err(invalid(format!(
+            "host Transcode widens no {} bytes of {from}-bit codes to {to} bits",
+            bytes.len()
+        )));
+    }
+    Ok(par_blocks(
+        bytes,
+        from,
+        to,
+        |source: &[u8], chunk: &mut [u8]| {
+            for (eight, out) in source.chunks_exact(from).zip(chunk.chunks_exact_mut(to)) {
+                let read =
+                    |bits: u64, (at, &byte): (usize, &u8)| bits | u64::from(byte) << (8 * at);
+                let held = eight.iter().enumerate().fold(0u64, read);
+                let mask = (1u64 << from) - 1;
+                let wide = (0..8).fold(0u64, |wide, code| {
+                    wide | (held >> (from * code) & mask) << (to * code)
+                });
+                out.copy_from_slice(&wide.to_le_bytes()[..to]);
+            }
+        },
+    ))
+}
+
 /// `bytes`, whole blocks of `transform.from`, landed as the blocks of
 /// `transform.to` holding the same weights.
 fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
+    if let Some((from, to)) = transform.code_bits {
+        return widened_codes(bytes, from, to);
+    }
     let (Some(from), Some(to)) = (transform.from, transform.to) else {
         return Err(invalid("host Transcode names no source and target scheme"));
     };
@@ -1898,27 +1931,7 @@ impl Walk<'_, '_> {
                              and a band's padding is rows and not groups"
                         )));
                     }
-                    const FACTOR: usize = 2;
-                    if bytes.len() < rows * cols * FACTOR {
-                        return Err(invalid(format!(
-                            "TiledAffineFactor Repack reads {rows} rows of {cols} two-byte \
-                             factors from a {}-byte operand",
-                            bytes.len()
-                        )));
-                    }
-                    let band = TILED_BAND as usize;
-                    let mut out = vec![0u8; target_rows * cols * FACTOR];
-                    for (at, slot) in out.as_chunks_mut::<FACTOR>().0.iter_mut().enumerate() {
-                        let j = at % band;
-                        let rest = at / band;
-                        let g = rest % cols;
-                        let row = rest / cols * band + j;
-                        if row < rows {
-                            let from = (row * cols + g) * FACTOR;
-                            slot.copy_from_slice(&bytes[from..from + FACTOR]);
-                        }
-                    }
-                    Ok(out)
+                    crate::recipe::pack_tiled_factor(bytes, rows, cols, target_rows)
                 }
                 RepackLayout::AwqU4Codes
                 | RepackLayout::AwqU4Zeros
@@ -2739,13 +2752,15 @@ impl Walk<'_, '_> {
         }
         let planes = lead.iter().product::<i64>();
         let (true_rows, scale_rows) = (planes * true_rows, planes * scale_rows);
-        // f32 factors, or e8m0 exponents (a factor of 2^(e - 127) each)
-        let factor_bytes = match scale.encoding {
-            Encoding::Raw(DType::F32) => 4,
-            Encoding::Raw(DType::E8m0) => 1,
+        // factors, or e8m0 exponents (a factor of 2^(e - 127) each)
+        let (width, held) = match scale.encoding {
+            Encoding::Raw(DType::F32) => (4u32, DType::F32),
+            Encoding::Raw(DType::Bf16) => (2, DType::Bf16),
+            // (a release may store its exponents as the bytes they are)
+            Encoding::Raw(DType::E8m0 | DType::U8) => (1, DType::E8m0),
             _ => {
                 return Err(invalid(format!(
-                    "FP8 Encode scale '{}' must be F32 factors or E8M0 exponents",
+                    "FP8 Encode scale '{}' must be F32 or BF16 factors or E8M0 exponents",
                     scale.name
                 )));
             }
@@ -2783,7 +2798,6 @@ impl Walk<'_, '_> {
             )));
         }
 
-        let width: u32 = factor_bytes;
         let factor_bytes = self.read_extent(&SourceExtent {
             file_id: scale.file_id,
             tensor_id: scale.id,
@@ -2798,17 +2812,16 @@ impl Walk<'_, '_> {
                     dst_stride: i64::from(width),
                 }],
             },
-            dtype: if width == 4 { DType::F32 } else { DType::E8m0 },
+            dtype: held,
         })?;
-        let factors: Vec<f32> = if width == 4 {
-            factor_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
+        let factors: Vec<f32> = match held {
+            DType::F32 => (factor_bytes.as_chunks::<4>().0.iter())
                 .map(|le| f32::from_le_bytes(*le))
-                .collect()
-        } else {
-            factor_bytes.iter().map(|&e| exp2_e8m0(e)).collect()
+                .collect(),
+            DType::Bf16 => (factor_bytes.as_chunks::<2>().0.iter())
+                .map(|le| f32::from_bits(u32::from(u16::from_le_bytes(*le)) << 16))
+                .collect(),
+            _ => factor_bytes.iter().map(|&e| exp2_e8m0(e)).collect(),
         };
         if factors.len() != scale_rows * scale_cols {
             return Err(invalid(format!(

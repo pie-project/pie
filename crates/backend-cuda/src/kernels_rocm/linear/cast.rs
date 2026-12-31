@@ -1,7 +1,9 @@
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, stated,
+};
 use crate::kernels_cuda::linear::affine::extent;
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -39,7 +41,14 @@ pub fn cast_fp32_to(ctx: &Ctx, src: Tensor, dst: &mut Tensor) -> Result<(), Erro
         OP,
         Fire::at(kernel(FILE, &format!("::pie::linear::cast_f32_to<{t}>")))
             .apply(Launch::flat(lanes, BLOCK)),
-        &[src.arg(), dst.arg(), n.arg()],
+        &[
+            src.arg(),
+            dst.arg(),
+            n.arg(),
+            stated(OP, dst.width)?.arg(),
+            // (its planes are cut to its rows)
+            ArgValue::ABSENT,
+        ],
     )
 }
 

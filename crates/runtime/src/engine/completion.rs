@@ -477,7 +477,6 @@ struct WorkItemCompletionState {
     target_epoch: AtomicU64,
     terminal: OwnedTerminalCell,
     resolution: AtomicU32,
-    cancel_requested: AtomicBool,
     native_retired: AtomicBool,
     message: Mutex<Option<String>>,
     guard: Option<Arc<dyn CompletionLease>>,
@@ -566,7 +565,6 @@ impl WorkItemCompletionState {
             target_epoch: AtomicU64::new(target_epoch),
             terminal: OwnedTerminalCell::new(),
             resolution: AtomicU32::new(WORK_ITEM_RESOLUTION_PENDING),
-            cancel_requested: AtomicBool::new(false),
 
             native_retired: AtomicBool::new(false),
             message: Mutex::new(None),
@@ -614,14 +612,6 @@ impl WorkItemCompletionState {
 
         let _ = WakerTable::global().wake(self.slot);
         self.settled();
-    }
-
-    fn request_cancel(&self) {
-        self.cancel_requested.store(true, Ordering::Release);
-    }
-
-    fn cancel_requested(&self) -> bool {
-        self.cancel_requested.load(Ordering::Acquire)
     }
 
     fn mark_native_retired(&self) {
@@ -756,14 +746,6 @@ impl WorkItemCompletion {
     pub fn reject_unsubmitted(&self, message: impl Into<String>) {
         self.state.mark_native_retired();
         self.state.resolve_failure(message);
-    }
-
-    pub fn request_cancel(&self) {
-        self.state.request_cancel();
-    }
-
-    pub fn cancel_requested(&self) -> bool {
-        self.state.cancel_requested()
     }
 
     pub fn mark_native_retired(&self) {
@@ -1179,7 +1161,15 @@ impl FrameSettlements {
         outcome: &engine::StepOutcome,
         broker: &CompletionBroker,
     ) {
-        let faults = outcome.faulted.clone();
+        let mut faults = outcome.faulted.clone();
+        if matches!(
+            outcome.lost,
+            Some(engine::LostBy::Device | engine::LostBy::Peer)
+        ) {
+            for fault in &mut faults {
+                fault.reason = engine::device_lost(&fault.reason);
+            }
+        }
         let landed = {
             let mut book = self.inner.lock().unwrap();
             let Some(pending) = book.frames.get_mut(&frame) else {

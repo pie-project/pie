@@ -189,4 +189,18 @@ inline bool pie_mask_admits(const device uchar* plane, uint stride, uint origin,
   return column < stride &&
          ((plane[ulong(row) * ulong(stride >> 3) + (column >> 3)] >> (column & 7)) & 1) != 0;
 }
+
+// The last key any of the rows `[from, to)` admits, none past `held`, their
+// lane's last cell: a page's cells past those written, which every row's mask
+// drops, hold anything, and a kernel that scales a dropped key's value by zero
+// must not read them.
+inline int pie_last_admitted(const device uchar* plane, uint stride, const device uint* words,
+                             int from, int to, int held) {
+  for (; held > 0; --held)
+    for (int row = from; row < to; ++row)
+      if ((words[row] & 3u) == 0 ||
+          pie_mask_admits(plane, stride, words[row] >> 2, uint(row), uint(held)))
+        return held;
+  return held;
+}
 #endif

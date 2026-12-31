@@ -3,7 +3,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::rope::{Yarn, partial_last, ramp_bounds};
+use super::rope::{Yarn, partial_last};
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
@@ -157,18 +157,12 @@ fn one_pass(
     }
     let (factor, low_dim, high_dim) = match t.yarn {
         Some(yn) => {
-            let max_position = nonzero(
+            nonzero(
                 op,
                 "the position span this layer's YaRN ramp states",
                 yn.original_max_position,
             )?;
-            let (low, high) = ramp_bounds(
-                stated(op, rotary_dim)?,
-                t.theta,
-                yn.beta_fast,
-                yn.beta_slow,
-                stated(op, max_position)?,
-            );
+            let (low, high) = yn.ramp(rotary_dim, t.theta);
             (yn.factor, low, high)
         }
         None => (UNSCALED, 0.0, 0.0),
@@ -291,18 +285,12 @@ pub fn norm_rope_pair(
     positions_stream(OP, positions, &q.x);
     let (factor, low_dim, high_dim) = match yarn {
         Some(yn) => {
-            let max_position = nonzero(
+            nonzero(
                 OP,
                 "the position span this layer's YaRN ramp states",
                 yn.original_max_position,
             )?;
-            let (low, high) = ramp_bounds(
-                stated(OP, rotary_dim)?,
-                theta,
-                yn.beta_fast,
-                yn.beta_slow,
-                stated(OP, max_position)?,
-            );
+            let (low, high) = yn.ramp(rotary_dim, theta);
             (yn.factor, low, high)
         }
         None => (UNSCALED, 0.0, 0.0),

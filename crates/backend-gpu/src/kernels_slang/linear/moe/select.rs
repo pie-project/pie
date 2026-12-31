@@ -81,6 +81,15 @@ const ROWS: u32 = 8;
 /// The MXFP4 block, codes a scale.
 const MXFP4_BLOCK: u32 = 32;
 
+/// The token row a launch's first is: in the activations and results, bound
+/// whole, and in the routes, whose pass of their own starts at 0. The
+/// tensors a launch is handed count its own rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct First {
+    pub row: u32,
+    pub route: u32,
+}
+
 /// A routed fire's fan-out: tokens, routes a token, and how the activation
 /// strides by token and by route (0: every route of a token reads one row).
 pub(crate) struct Fan {
@@ -149,13 +158,21 @@ fn grid(op: &'static str, fan: &Fan, out_width: u32) -> Result<[u32; 3], Error> 
     Ok([fan.tokens, blocks, fan.top_k])
 }
 
-fn push(op: &'static str, x: Tensor, y: Tensor, fan: &Fan) -> Result<[ArgValue; 5], Error> {
+fn push(
+    op: &'static str,
+    x: Tensor,
+    y: Tensor,
+    fan: &Fan,
+    first: First,
+) -> Result<[ArgValue; 7], Error> {
     Ok([
         stated(op, x.width)?.arg(),
         stated(op, y.width)?.arg(),
         stated(op, fan.x_slot_stride)?.arg(),
         stated(op, fan.x_row_stride)?.arg(),
         stated(op, fan.top_k)?.arg(),
+        first.row.arg(),
+        first.route.arg(),
     ])
 }
 
@@ -184,6 +201,7 @@ pub fn matmul_select(
     bank: Tensor,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "linear_moe_select_dense_bf16" });
@@ -198,7 +216,7 @@ pub fn matmul_select(
             ),
         ));
     }
-    let push = push(OP, x, y, &fan)?;
+    let push = push(OP, x, y, &fan, first)?;
     ctx.fire(
         fire_at(entry, tier_of(ctx, tier), grid(OP, &fan, y.width)?),
         &[
@@ -211,6 +229,8 @@ pub fn matmul_select(
             push[2],
             push[3],
             push[4],
+            push[5],
+            push[6],
         ],
     )
 }
@@ -223,6 +243,7 @@ pub fn matmul_select_tabled(
     table: &ExpertTable,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "linear_moe_select_tabled_dense_bf16" });
@@ -236,7 +257,7 @@ pub fn matmul_select_tabled(
             ),
         ));
     }
-    let push = push(OP, x, y, &fan)?;
+    let push = push(OP, x, y, &fan, first)?;
     let mut args = vec![x.arg(), y.arg_mut(), routes.arg()];
     args.extend(table.buffers());
     args.extend(push);
@@ -259,6 +280,7 @@ pub fn matmul_select_quant_tabled(
     table: &ExpertTable,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
@@ -268,7 +290,7 @@ pub fn matmul_select_quant_tabled(
     )?;
     let fan = fan(OP, x, routes, y)?;
     check_bank(OP, x, bank)?;
-    let push = push(OP, x, y, &fan)?;
+    let push = push(OP, x, y, &fan, first)?;
     let mut args = vec![x.arg(), y.arg_mut(), routes.arg()];
     args.extend(table.buffers());
     args.extend(push);
@@ -355,12 +377,13 @@ fn quantized(
     bias: Option<Tensor>,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     dtype_dispatch!(op, x.dtype, { Bf16 => () });
     let entry = point(op, bank, bias.is_some())?;
     let fan = fan(op, x, routes, y)?;
     check_bank(op, x, bank)?;
-    let push = push(op, x, y, &fan)?;
+    let push = push(op, x, y, &fan, first)?;
     ctx.fire(
         fire_at(entry, tier_of(ctx, tier), grid(op, &fan, y.width)?),
         &[
@@ -379,6 +402,8 @@ fn quantized(
             push[2],
             push[3],
             push[4],
+            push[5],
+            push[6],
         ],
     )
 }
@@ -392,6 +417,7 @@ pub fn matmul_select_bias(
     bias: Tensor,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     debug_assert_eq!(
         bias.dtype, x.dtype,
@@ -406,6 +432,7 @@ pub fn matmul_select_bias(
         Some(bias),
         routes,
         y,
+        first,
     )
 }
 
@@ -417,8 +444,19 @@ pub fn matmul_select_quant(
     bank: Bank,
     routes: Tensor,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
-    quantized(ctx, "linear.indexed_matmul", tier, x, bank, None, routes, y)
+    quantized(
+        ctx,
+        "linear.indexed_matmul",
+        tier,
+        x,
+        bank,
+        None,
+        routes,
+        y,
+        first,
+    )
 }
 
 /// A grouped plane: an expert bank, quantized or dense.
@@ -429,7 +467,7 @@ pub enum GroupedPlane {
 }
 
 /// `linear.matmul_grouped`: each row cut into `groups` slices, slice `g`
-/// projected by the plane `routes[row, g]` names.
+/// projected by the plane `routes[row, g]` names, from row `first` of each.
 pub fn matmul_grouped(
     ctx: &Ctx<'_>,
     tier: Tier,
@@ -438,6 +476,7 @@ pub fn matmul_grouped(
     routes: Tensor,
     groups: u32,
     y: Tensor,
+    first: First,
 ) -> Result<(), Error> {
     const OP: &str = "linear.matmul_grouped";
     let groups_nz = nonzero(OP, "the group count", groups)?;
@@ -463,8 +502,8 @@ pub fn matmul_grouped(
     let x = Tensor::new(x.buf, rows, x.width / groups_nz, x.dtype);
     let y = Tensor::new(y.buf, rows, y.width / groups_nz, y.dtype);
     match plane {
-        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, tier, x, bank, routes, y),
-        GroupedPlane::Dense(dense) => matmul_select(ctx, tier, x, dense, routes, y),
+        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, tier, x, bank, routes, y, first),
+        GroupedPlane::Dense(dense) => matmul_select(ctx, tier, x, dense, routes, y, first),
     }
 }
 
@@ -484,6 +523,8 @@ pub struct RoutedScratch {
     pub row_expert: Tensor,
     pub tile_expert: Tensor,
     pub inv: Tensor,
+    /// The sorted rows. A tile reads them 128 bits a load, and each room of
+    /// the scratch starts on 256 bytes (`crate::scratch`).
     pub x: Tensor,
     pub y: Tensor,
 }
@@ -495,7 +536,8 @@ pub struct Batch {
     pub tile: u32,
     /// The sorted rows, every expert's run padded to whole tiles.
     pub padded: u32,
-    /// `Tier::Coopmat` tiles 64 columns with cooperative matrices (SPIR-V).
+    /// `Tier::Coopmat` tiles 64 columns with cooperative matrices (SPIR-V);
+    /// `Tier::Bf16Matrix` too, an MXFP4 bank's of bf16 values.
     pub tier: Tier,
     /// Invocations the sort runs: 1024, or 256 (WGSL always 256).
     pub sort_lanes: u32,
@@ -514,6 +556,7 @@ pub fn matmul_select_batched(
     experts: u32,
     scratch: RoutedScratch,
     y: Tensor,
+    first: First,
     batch: Batch,
 ) -> Result<bool, Error> {
     batched(
@@ -528,6 +571,7 @@ pub fn matmul_select_batched(
         experts,
         scratch,
         y,
+        first,
         batch,
         false,
     )
@@ -547,6 +591,7 @@ pub fn matmul_select_batched_tabled(
     experts: u32,
     scratch: RoutedScratch,
     y: Tensor,
+    first: First,
     batch: Batch,
     keeps: bool,
 ) -> Result<bool, Error> {
@@ -562,6 +607,7 @@ pub fn matmul_select_batched_tabled(
         experts,
         scratch,
         y,
+        first,
         batch,
         keeps,
     )
@@ -579,6 +625,7 @@ fn batched(
     experts: u32,
     scratch: RoutedScratch,
     y: Tensor,
+    first: First,
     batch: Batch,
     keeps: bool,
 ) -> Result<bool, Error> {
@@ -601,17 +648,17 @@ fn batched(
     if scratch.x.rows < padded || scratch.y.rows < padded {
         return Ok(false);
     }
-    let (gather_fan, pitch) = if fan.x_slot_stride == 0 {
-        (fan.top_k, fan.x_row_stride)
+    let (gather_fan, pitch, gathered) = if fan.x_slot_stride == 0 {
+        (fan.top_k, fan.x_row_stride, first.row)
     } else if fan.x_slot_stride == x.width && fan.x_row_stride == x.width * fan.top_k {
-        (1, x.width)
+        (1, x.width, first.row * fan.top_k)
     } else {
         return Ok(false);
     };
     if wgsl && !pitch.is_multiple_of(2) {
         return Ok(false);
     }
-    let coopmat = !wgsl && batch.tier == Tier::Coopmat;
+    let coopmat = !wgsl && batch.tier.multiplies();
     let bn: u32 = if coopmat { 64 } else { 32 };
     let tiled = instantiated(
         op,
@@ -648,6 +695,7 @@ fn batched(
             padded.arg(),
             x.width.arg(),
             0u32.arg(),
+            (first.route * fan.top_k).arg(),
         ],
     )?;
     ctx.fire(
@@ -665,10 +713,17 @@ fn batched(
             padded.arg(),
             x.width.arg(),
             pitch.arg(),
+            gathered.arg(),
         ],
     )?;
     let (tier, local) = if coopmat {
-        (Tier::Coopmat, [32, 4, 1])
+        // (bf16 holds a block's codes as they are, and rounds an affine
+        // bank's values, which halves hold nearer)
+        let tier = match family {
+            "mxfp4" => batch.tier,
+            _ => Tier::Coopmat,
+        };
+        (tier, [32, 4, 1])
     } else if wgsl {
         (Tier::Baseline, [32, tile / 16, 1])
     } else {
@@ -720,6 +775,7 @@ fn batched(
             pairs.arg(),
             y.width.arg(),
             u32::from(keeps).arg(),
+            (first.row * fan.top_k).arg(),
         ],
     )?;
     Ok(true)

@@ -1,13 +1,106 @@
 # How a release is read onto the program `models/ltx2.poem` makes. Each
 # weight is read under its canonical name, the path of its field in the
-# model's state.
+# model's state. It comes in two layouts: as a diffusers pipeline, whose names
+# this reads by, and as a file a part, under names of their own (`filed`). In
+# the open copies compared, by a sample of their tensors, the two differ in the
+# text encoder's and the connectors' weights, by up to 3 %. A checkpoint is read
+# in the layout it is in.
 
-load("./lib/codec.poem", "told")
-load("../models/ltx2.poem", "config")
 load("./lib/bigvgan.poem", "read_aa_generator")
-load("./lib/staged.poem", staged = "reads")
+load("./lib/staged.poem", "renamed", staged = "reads")
 
-F32 = raw(dtype.f32)
+# The files a part each, by where their release holds them.
+FILES = {
+    "dit": "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+    "te": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+    "vae": "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+    "sound": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+}
+
+# What the release's files hold in the place of `vae` for a clip decoded by
+# diffusion (`-a decoder=diffusion`), and a repository that holds it, the same
+# bytes.
+DIFFUSION_VAE = "vae/ltx-2.5-video-vae-bf16.safetensors"
+DIFFUSION_BESIDE = "comfyicu/LTX-2.5@1026e00f808dbd9601911479b22d65b760737dc8"
+
+# The transformer before its distillation. Its file's name alone tells it from the
+# other, their tensors and what they state of themselves being the same: renamed,
+# it is read as the distilled one, so an import says which file it read.
+DEV = "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors"
+
+# A repository that holds the parts beside the transformer, in the layout of a
+# file a part: each the same file, by its digest, as in other open copies of
+# that layout (of the text encoder's two versions among them, the later).
+BESIDE = "unsloth/LTX-2.5-GGUF@ac3c540c6025903784336e99b2dc179385c4c3b7"
+
+# The text encoder's tokenizer, which no file a part holds: Gemma 4 12B's.
+TOKENIZER = "google/gemma-4-12B-it-qat-w4a16-ct@1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee:tokenizer.json"
+
+def in_files():
+    """Whether the checkpoint is the release's files, a part each."""
+    return has("model.diffusion_model.patchify_proj.weight")
+
+# How each part's names begin and what they hold in the pipeline, then in the
+# files.
+FILED = {
+    "dit": ("model.diffusion_model.", [
+        ("dit.audio_proj_in.", "dit.audio_patchify_proj."),
+        ("dit.proj_in.", "dit.patchify_proj."),
+        ("dit.audio_time_embed.", "dit.audio_adaln_single."),
+        ("dit.time_embed.", "dit.adaln_single."),
+        ("prompt_adaln.", "prompt_adaln_single."),
+        ("av_cross_attn_video_scale_shift.", "av_ca_video_scale_shift_adaln_single."),
+        ("av_cross_attn_audio_scale_shift.", "av_ca_audio_scale_shift_adaln_single."),
+        ("av_cross_attn_video_a2v_gate.", "av_ca_a2v_gate_adaln_single."),
+        ("av_cross_attn_audio_v2a_gate.", "av_ca_v2a_gate_adaln_single."),
+        ("video_a2v_cross_attn_scale_shift_table", "scale_shift_table_a2v_ca_video"),
+        ("audio_a2v_cross_attn_scale_shift_table", "scale_shift_table_a2v_ca_audio"),
+        (".norm_q.", ".q_norm."),
+        (".norm_k.", ".k_norm."),
+    ]),
+    "connectors": ("", [
+        ("connectors.video_text_proj_in.", "connectors.text_embedding_projection.video_aggregate_embed."),
+        ("connectors.audio_text_proj_in.", "connectors.text_embedding_projection.audio_aggregate_embed."),
+        ("connectors.video_connector.", "connectors.model.diffusion_model.video_embeddings_connector."),
+        ("connectors.audio_connector.", "connectors.model.diffusion_model.audio_embeddings_connector."),
+        (".transformer_blocks.", ".transformer_1d_blocks."),
+        (".norm_q.", ".q_norm."),
+        (".norm_k.", ".k_norm."),
+    ]),
+    "te": ("", [("te.model.language_model.", "te.model.")]),
+    # (its first stage and each doubling count as levels of their own)
+    "vae": ("", [
+        ("latents_mean", "per_channel_statistics.mean-of-means"),
+        ("latents_std", "per_channel_statistics.std-of-means"),
+    ] + [
+        ("up_blocks.{}.upsamplers.0.".format(i), "up_blocks.{}.".format(2 * i + 1))
+        for i in range(4)
+    ] + [
+        ("up_blocks.{}.resnets.".format(i), "up_blocks.{}.res_blocks.".format(2 * i + 2))
+        for i in range(4)
+    ] + [("mid_block.resnets.", "up_blocks.0.res_blocks.")]),
+    "avae": ("audio_vae.", [
+        ("latents_mean", "per_channel_statistics.mean-of-means"),
+        ("latents_std", "per_channel_statistics.std-of-means"),
+    ]),
+    "voc": ("vocoder.", []),
+}
+
+def filed(name):
+    """The name the files give the tensor the pipeline names `name`; `name`
+    itself where the checkpoint is no files."""
+    part = name.split(".", 1)[0]
+    if part not in FILED or not in_files():
+        return name
+    lead, spelled = FILED[part]
+    done = []
+    for ours, theirs in spelled:
+        # (a level's number stands for one stage alone: none is counted twice)
+        if ours in name and not (part == "vae" and done):
+            name = name.replace(ours, theirs)
+            done.append(ours)
+    return lead + name[len(part) + 1:]
+
 
 # The release's 16 kHz to 48 kHz resampler's taps (`UpSample1d(ratio = 3,
 # window_type = "hann")`, diffusers pipelines/ltx2/vocoder.py): computed by
@@ -18,16 +111,14 @@ HANN_PHASES = [6.317704838527362e-18, -8.175343282346148e-07, 0.0002445916179567
 
 
 def zero_row(reads, w):
-    if reads.probing:
-        return
     want = encoding(w.dtype)
     if want.raw == None:
         fail("`{}`: declared {}; a stated zero row wants a raw dtype".format(w.name, want))
-    reads.push(tensor(w.name, fill(0.0, w.shape, raw(want.raw)), want, shape = w.shape))
+    reads.push(tensor(w.name, fill(0.0, w.shape, raw(want.raw)), want, shape = w.shape), w, names = [])
 
 def read_vae_conv(reads, cv, stem, rows = None):
     name = stem + ".conv.weight"
-    held = stored(name)
+    held = stored(filed(name))
     bias = stem + ".conv.bias"
     if rows != None:
         reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
@@ -66,15 +157,15 @@ def read_sound(reads, b, d, c):
             read_vae_conv(reads, stage.upsample.conv, at("up.{}.upsample.conv".format(level)))
     read_vae_conv(reads, v.conv_out, at("conv_out"))
 
-    read_aa_generator(reads, b, d.vocoder, "voc.vocoder", a.hidden, a.factors, a.kernels, a.res_kernels)
-    read_aa_generator(reads, b, d.bwe, "voc.bwe_generator", a.bwe_hidden, a.bwe_factors, a.bwe_kernels, a.res_kernels)
+    read_aa_generator(reads, b, d.vocoder, filed("voc.vocoder"), a.hidden, a.factors, a.kernels, a.res_kernels, makers = in_files())
+    read_aa_generator(reads, b, d.bwe, filed("voc.bwe_generator"), a.bwe_hidden, a.bwe_factors, a.bwe_kernels, a.res_kernels, makers = in_files())
 
     # Each channel's DFT basis on its own diagonal block of the STFT's
     # kernel, as stored (bf16 in the release, the kernel's dtype).
     basis = "voc.mel_stft.stft_fn.forward_basis"
     bins2 = a.n_fft + 2
-    held = stored(basis)
-    own = src(basis).transmute([bins2, a.n_fft], held)
+    held = stored(filed(basis))
+    own = src(filed(basis)).transmute([bins2, a.n_fft], held)
     rows = []
     for ch in range(a.wave_channels):
         rows.append(concat(1, [own if k == ch else fill(0.0, [bins2, a.n_fft], raw(held.raw)) for k in range(a.wave_channels)]))
@@ -85,19 +176,175 @@ def read_sound(reads, b, d, c):
     taps = 2 * a.hann_width + 1
     for j, w in enumerate(d.resampler.phases):
         phase = HANN_PHASES[j * taps:(j + 1) * taps]
-        if not reads.probing:
-            # (stated at the weight's dtype, as `UpSample1d.forward` casts it)
-            reads.read_expr(w, constant(w.name, phase * a.wave_channels, [a.wave_channels, taps], w.dtype))
-        else:
-            reads.note(w, [])
+        # (stated at the weight's dtype, as `UpSample1d.forward` casts it)
+        reads.read_expr(w, constant(w.name, phase * a.wave_channels, [a.wave_channels, taps], w.dtype), names = [])
+
+def read_biased(reads, proj, stem):
+    reads.read(proj.w, stem + ".weight")
+    reads.read(proj.bias, stem + ".bias")
+
+def conv_out_rows():
+    """Our rows of a frame's 4 x 4 pixels, of a release that counts them column by
+    column."""
+    p = 4
+    rows = []
+    for ch in range(3):
+        for ph in range(p):
+            for pw in range(p):
+                rows.append(ch * p * p + pw * p + ph)
+    return rows
+
+def cos_sin(x):
+    """The cosine and the sine of `x`, at least 0: its quarter turns taken off,
+    the rest's series."""
+    quarter = 1.5707963267948966
+    turns = int(x / quarter + 0.5)
+    r = x - turns * quarter
+    sums, term = [0.0, 0.0], 1.0
+    for n in range(20):
+        sums[n % 2] += term if n % 4 < 2 else -term
+        term = term * r / (n + 1)
+    c, s = sums
+    return [(c, s), (-s, c), (-c, -s), (s, -c)][turns % 4]
+
+def read_moved(reads, d, stem, makers):
+    """What the diffusion decoder scales and shifts each block's norms by: its
+    time embedding's rows at its one step's time, 1 (1000 to the embedding),
+    which its release computes for every clip (diffusers 0.43.0
+    `LTX2VideoVaeAdaLNZero`, `LTX2VideoVaeDiffusionNABlock.forward`)."""
+    first, second = ["mlp.0", "mlp.2"] if makers else ["timestep_embedder.linear_1", "timestep_embedder.linear_2"]
+    first, second = stem + "t_embedder." + first, stem + "t_embedder." + second
+    proj = stem + "shared_adaln.proj"
+    table = lambda i: stem + "diff_blocks.{}.scale_shift_table".format(i)
+    # Its parts' rows in a block's seven: gates it does not read past these.
+    parts = lambda b: [(b.moved1.scale, 0), (b.moved1.shift, 1), (b.moved2.scale, 3), (b.moved2.shift, 4)]
+
+    def lay():
+        full = raw(dtype.f32)
+        root = d.blocks[0].moved1.scale.name + ".step"
+
+        def declare(name, expr, shape):
+            reads.push(tensor(name, expr, full, shape = shape, internal = True))
+            return out(name)
+
+        def product(name, cols, by, n, m):
+            """`[n, 1]`: `cols` (`[n, m]`) times each row (`[1, m]`) of `by`,
+            element by element, summed."""
+            terms = declare(name + ".cols", cols, [n, m])
+            for i, row in enumerate(by):
+                at = "{}.{}".format(name, i)
+                terms = declare(at + ".terms", terms.scale_by(declare(at + ".row", row, [1, m])), [n, m])
+            return declare(name, terms.sum([1]), [n, 1])
+
+        def beside(name, n, m):
+            """A layer's matrix and its bias, one more column of it."""
+            w, bias = name + ".weight", name + ".bias"
+            return concat(1, [
+                declare(root + "." + w, src(w).cast(full), [n, m]),
+                declare(root + "." + bias, src(bias).transmute([n, 1], stored(bias)).cast(full), [n, 1]),
+            ])
+
+        def silu(name, x, n, ones):
+            """The rows whose product is `x` (`[n, 1]`) through a SiLU, `ones`
+            ones after it."""
+            gate = declare(name + ".sigmoid", x.unary("sigmoid"), [n, 1])
+            one = constant(name + ".ones", [1.0] * ones, [1, ones], dtype.f32)
+            return [concat(1, [y.transmute([1, n], full), one]) for y in [x, gate]]
+
+        dim, inner = d.blocks[0].moved1.scale.shape[0], shape(second + ".weight")[1]
+        half = shape(first + ".weight")[1] // 2
+        ln_period = 9.210340371976184  # ln 10000
+        waves = [cos_sin(1000.0 * exp(-ln_period * i / half)) for i in range(half)]
+        time = constant(root + ".time", [c for c, _ in waves] + [s for _, s in waves] + [1.0], [1, 2 * half + 1], dtype.f32)
+        x = product(root + ".1", beside(first, inner, 2 * half), [time], inner, 2 * half + 1)
+        x = product(root + ".2", beside(second, inner, inner), silu(root + ".1", x, inner, 1), inner, inner + 1)
+        rows = declare(root + ".rows", beside(proj, 7 * dim, inner), [7 * dim, inner + 1])
+        for i, b in enumerate(d.blocks):
+            held = declare(root + ".table.{}".format(i), src(table(i)).cast(full), [7, dim])
+            for w, part in parts(b):
+                # (its own row of the block's table, and the one a scale is past)
+                own = [
+                    rows.slice(0, part * dim, dim),
+                    held.slice(0, part, 1).transmute([dim, 1], full),
+                ]
+                if part in [0, 3]:
+                    own.append(constant(w.name + ".past", [1.0] * dim, [dim, 1], dtype.f32))
+                ones = len(own)
+                y = product(w.name + ".sum", concat(1, own), silu(w.name, x, inner, ones), dim, inner + ones)
+                reads.push(tensor(w.name, y.transmute([dim], full), full, shape = [dim]))
+
+    reads.read_from([(w, table(i)) for i, b in enumerate(d.blocks) for w, _ in parts(b)], lay)
+
+def read_diffusion_decoder(reads, d):
+    """The diffusion decoder, from its pipeline's folder, under the
+    pipeline's names or the makers' own, whose q, k and v are one; or from the
+    makers' file. The program draws in one step at time 1 and answers the
+    picture itself: a release that states another way is refused."""
+    at = lambda tail: ("" if in_files() else "diffusion_decoder.") + tail
+    if in_files():
+        # (the file's own configuration, no folder's)
+        own = json.decode(text_attribute("config", of = at("decoder.conv_in.weight")) or "{}").get("vae", {})
+        inner = own.get("decoder", {})
+        states = {
+            "default_num_inference_steps": inner.get("default_num_inference_steps"),
+            "model_output_type": own.get("model_output_type"),
+            "timestep_scale_multiplier": inner.get("timestep_scale_multiplier"),
+        }
+    else:
+        states = {key: config_value(at(key)) for key in [
+            "decoder_num_inference_steps",
+            "decoder_model_output_type",
+            "decoder_timestep_scale_multiplier",
+        ]}
+    for (key, held), want in zip(states.items(), [1, "x0", 1000]):
+        if held != want:
+            fail("`{}` is {}: this diffusion decoder is read at {} alone".format(key, held, want))
+    makers = has(at("decoder.det_stages.0.0.attn.qkv.weight"))
+    mean, std = ["per_channel_statistics.mean-of-means", "per_channel_statistics.std-of-means"] if makers else ["latents_mean", "latents_std"]
+    reads.read(d.latents_mean, at(mean))
+    reads.read(d.latents_std, at(std))
+    zero_row(reads, d.zero)
+    read_biased(reads, d.conv_in, at("decoder.conv_in"))
+
+    def read_block(b, stem):
+        reads.read(b.norm1.w, stem + ".norm1.weight")
+        reads.read(b.norm2.w, stem + ".norm2.weight")
+        q_norm, k_norm, out = ["q_norm", "k_norm", "proj"] if makers else ["norm_q", "norm_k", "to_out.0"]
+        reads.read(b.attn.q_norm.w, "{}.attn.{}.weight".format(stem, q_norm))
+        reads.read(b.attn.k_norm.w, "{}.attn.{}.weight".format(stem, k_norm))
+        read_biased(reads, b.attn.out, "{}.attn.{}".format(stem, out))
+        for i, (leg, name) in enumerate([(b.attn.q, "to_q"), (b.attn.k, "to_k"), (b.attn.v, "to_v")]):
+            if makers:
+                dim = leg.bias.shape[0]
+                third = lambda e, i = i, dim = dim: e.slice(0, i * dim, dim)
+                reads.read_over(leg.w, stem + ".attn.qkv.weight", third)
+                reads.read_over(leg.bias, stem + ".attn.qkv.bias", third)
+            else:
+                read_biased(reads, leg, "{}.attn.{}".format(stem, name))
+        reads.read(b.mlp.gate, stem + ".mlp.w_gate.weight")
+        reads.read(b.mlp.up, stem + ".mlp.w_up.weight")
+        reads.read(b.mlp.down, stem + ".mlp.w_down.weight")
+
+    for i, stage in enumerate(d.stages):
+        for j, b in enumerate(stage.blocks):
+            read_block(b, at("decoder.det_stages.{}.{}".format(i, j)))
+        read_biased(reads, stage.up, at("decoder.upsamples.{}.proj".format(i)))
+    read_moved(reads, d, at("decoder."), makers)
+    for i, b in enumerate(d.blocks):
+        stem = at("decoder.diff_blocks.{}".format(i))
+        read_biased(reads, b.context, stem + ".context_proj")
+        read_block(b, stem)
+    reads.read(d.norm_out.w, at("decoder.norm_out.weight"))
+    # (a patch's pixels it counts column by column, ours row by row)
+    patch = conv_out_rows()
+    reads.read_over(d.noise_in.w, at("decoder.conv_in_x_t.weight"), lambda e: e.gather(1, patch))
+    reads.read(d.noise_in.bias, at("decoder.conv_in_x_t.bias"))
+    reads.read_over(d.out.w, at("decoder.conv_out.weight"), lambda e: e.gather(0, patch))
+    reads.read_over(d.out.bias, at("decoder.conv_out.bias"), lambda e: e.gather(0, patch))
 
 def checkpoints_of(c):
     dim = c.heads * c.head_dim
     audio_dim = c.audio_heads * c.audio_head_dim
-
-    def read_biased(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
 
     def adaln_order(slices):
         return {
@@ -110,25 +357,16 @@ def checkpoints_of(c):
 
     def ordered(name, order, width):
         if order == list(range(len(order))):
-            return src(name)
-        return reordered(src(name), order, width)
+            return src(filed(name))
+        return reordered(src(filed(name)), order, width)
 
     def table(reads, w, name, order):
-        held = stored(name)
+        held = stored(filed(name))
         reads.read_expr(w, ordered(name, order, 1).transmute(w.shape, held), names = name)
 
     def banded(reads, w, name, start, length):
-        held = stored(name)
-        reads.read_expr(w, src(name).slice(0, start, length).transmute(w.shape, held), names = name)
-
-    def conv_out_rows():
-        p = 4
-        rows = []
-        for ch in range(3):
-            for ph in range(p):
-                for pw in range(p):
-                    rows.append(ch * p * p + pw * p + ph)
-        return rows
+        held = stored(filed(name))
+        reads.read_expr(w, src(filed(name)).slice(0, start, length).transmute(w.shape, held), names = name)
 
     def read_vae_resnet(reads, r, stem):
         read_vae_conv(reads, r.conv1, stem + ".conv1")
@@ -164,7 +402,7 @@ def checkpoints_of(c):
         read_adaln(reads, st.adaln, time_embed, width, adaln_order(9))
         l2 = time_embed + ".emb.timestep_embedder.linear_2"
         rows = list(range(width)) + list(range(width))
-        twice = lambda tail: src(l2 + "." + tail).gather(0, rows)
+        twice = lambda tail: src(filed(l2 + "." + tail)).gather(0, rows)
         reads.read_expr(st.head_proj.w, twice("weight"), names = l2 + ".weight")
         reads.read_expr(st.head_proj.bias, twice("bias"), names = l2 + ".bias")
         table(reads, st.head_table, "dit.{}scale_shift_table".format(prefix), adaln_order(2))
@@ -202,7 +440,7 @@ def checkpoints_of(c):
 
     def read_connector(reads, conn, stem):
         registers = "connectors.{}_connector.learnable_registers".format(stem)
-        reads.read_expr(conn.registers, concat(0, [src(registers)] * (1024 // 128)), names = registers)
+        reads.read_expr(conn.registers, concat(0, [src(filed(registers))] * (1024 // 128)), names = registers)
         for l, b in enumerate(conn.blocks):
             at = "connectors.{}_connector.transformer_blocks.{}".format(stem, l)
             read_attention(reads, b.attn, at + ".attn1")
@@ -236,7 +474,7 @@ def checkpoints_of(c):
             reads.read(w.q, n("self_attn.q_proj.weight"))
             reads.read(w.k, n("self_attn.k_proj.weight"))
             v = n("self_attn.v_proj.weight")
-            reads.read(w.v, v if has(v) else n("self_attn.k_proj.weight"))
+            reads.read(w.v, v if has(filed(v)) else n("self_attn.k_proj.weight"))
             reads.read(w.o, n("self_attn.o_proj.weight"))
             reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
             reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
@@ -252,24 +490,72 @@ def checkpoints_of(c):
         cols = [ch * text_states + st for st in range(text_states) for ch in range(gemma_hidden)]
         for p, stream_name in zip(te.proj, ["video", "audio"]):
             stem = "connectors.{}_text_proj_in".format(stream_name)
-            reads.read_expr(p.w, src(stem + ".weight").gather(1, cols), names = stem + ".weight")
+            reads.read_expr(p.w, src(filed(stem + ".weight")).gather(1, cols), names = stem + ".weight")
             reads.read(p.bias, stem + ".bias")
 
     def read(reads, m, b):
         read_dit(reads, m.dit)
         read_text_encoder(reads, m.te)
-        read_vae(reads, m.vae)
+        if c.decoder == "diffusion":
+            read_diffusion_decoder(reads, m.vae)
+        else:
+            read_vae(reads, m.vae)
         read_sound(reads, b, m.snd, c)
 
     return [
         # Its audio stream's attention to the video's: any pipeline holds
         # tensors under `dit.`.
-        checkpoint("hf", told = told, recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = lambda b, m: read(staged(b), m, b)),
+        checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has(filed("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight")),
+            extra = lambda b, m: read(renamed(staged(b), filed), m, b),
+        ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "tokenizer.json"], elsewhere = TOKENIZER)
+    # Each file as the release lays it, or alone; of a pipeline's folder, which
+    # holds none of them, everything.
+    files, beside = dict(FILES), {part: BESIDE for part in FILES if part != "dit"}
+    if c.decoder == "diffusion":
+        files["vae"], beside["vae"] = DIFFUSION_VAE, DIFFUSION_BESIDE
+    b.read_files(
+        [[path, path.split("/")[-1]] for path in files.values()],
+        elsewhere = {files[part]: repo for part, repo in beside.items()},
+        or_whole = True,
+        refused = {
+            DEV: "the dev transformer needs its own schedule and guidance; the distilled one " +
+                 "is read (`{}`)".format(FILES["dit"]),
+        },
+    )
     return checkpoints_of(c)
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    table = {
+        "dit.*_conn.**": compute(target),
+        "dit.blocks.*.*.gate.w": compute(target),
+        "dit.blocks.*.*.*.gate.w": compute(target),
+        "te.proj.**": compute(target),
+    }
+    if c.decoder == "diffusion":
+        # (its matrices draw the pixels themselves)
+        table["vae.**"] = compute(target)
+    return table
+
+def serves(c):
+    """The file that answers for it, and how it reads its VAE."""
+    if c.decoder == "diffusion":
+        # (whole, as its release's own does where memory holds it)
+        return ("latent.wasm", {})
+    # As its release's single-GPU pipelines decode by default (Lightricks/LTX-2
+    # ltx_pipelines/utils/helpers.py `tiling_config_for_vae`, the conv decoder's
+    # `AUTO_TILING`): tiles of 768 pixels on the long side overlapping 64, runs
+    # of 80 frames overlapping 24, each tile decoded by itself, blended by
+    # linear ramps.
+    return ("latent.wasm", {
+        "decode": {"long_side": 768, "overlap": 64, "always": True},
+        "runs": {"frames": 80, "overlap": 24},
+    })

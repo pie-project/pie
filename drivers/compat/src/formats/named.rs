@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use crate::request::Still;
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::{Encoded, Pieces, Span};
 use inferlet::tokenizer::token_id;
@@ -14,11 +15,14 @@ use serde_json::json;
 use crate::prompt;
 
 use super::{
-    chatml, deepseek, gemma, glm, inkling, inst, invoke, lfm, llama, minimax, nemotron, turns,
+    apertus, chatml, deepseek, gemma, glm, inkling, inst, invoke, lfm, llama, minimax, nemotron,
+    turns,
 };
 
 /// Every chat format, `<driver>/<format>`.
 pub const NAMES: &[&str] = &[
+    "apertus/apertus",
+    "apertus/apertus_v1p1",
     "chatml/nanbeige43",
     "chatml/ornith15",
     "chatml/qwen25",
@@ -29,6 +33,7 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen38",
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
+    "chatml/qwen3_coder_next",
     "chatml/qwen3_instruct",
     "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
@@ -52,6 +57,11 @@ pub const NAMES: &[&str] = &[
     "inkling/inkling",
     "inkling/inkling2",
     "inst/devstral",
+    "inst/devstral2",
+    "inst/ministral3_14b",
+    "inst/ministral3_3b",
+    "inst/ministral3_8b",
+    "inst/ministral3_reasoning",
     "inst/mistral_small_3p1",
     "inst/sys",
     "inst/v1",
@@ -69,6 +79,8 @@ pub const NAMES: &[&str] = &[
     "llama/llama31",
     "llama/llama32",
     "llama/llama4",
+    "minimax/m2",
+    "minimax/m21",
     "minimax/m25",
     "minimax/m27",
     "minimax/m3",
@@ -86,6 +98,7 @@ pub const NAMES: &[&str] = &[
     "turns/phi4_mini_reasoning",
     "turns/phi4_reasoning",
     "turns/unlimited_ocr",
+    "turns/unlimited_svg",
 ];
 
 /// The full name `name` stands for: itself, or the one full name a bare
@@ -138,6 +151,7 @@ enum Family {
     Inst(inst::Variant),
     Invoke(invoke::Format),
     Lfm(lfm::Variant),
+    Apertus(apertus::Variant),
     Llama(llama::Variant),
     Minimax(minimax::Variant),
     Nemotron(nemotron::Variant),
@@ -166,6 +180,7 @@ impl Format {
         let model = json!({ "format": format });
         let args = json!({});
         let family = match driver {
+            "apertus" => Family::Apertus(apertus::Variant::stated(&model, &args)?),
             "chatml" => Family::Chatml(chatml::Variant::stated(&model, &args)?),
             "deepseek" => Family::Deepseek(deepseek::Variant::stated(&model, &args)?),
             "gemma" => Family::Gemma(gemma::Variant::stated(&model, &args)?),
@@ -208,22 +223,6 @@ impl Format {
         }
     }
 
-    /// How the release it names reads a picture, where it reads any: the
-    /// release's own, a miniature's square side not stated.
-    #[must_use]
-    pub fn vision(&self) -> Option<crate::vision::Vision> {
-        match &self.family {
-            Family::Chatml(v) => v.vision.clone(),
-            Family::Gemma(v) => v.vision.clone(),
-            Family::Glm(v) => v.vision.clone(),
-            Family::Inkling(f) => f.vision.clone(),
-            Family::Turns(t) => t.vision.clone(),
-            Family::Inst(v) => v.vision.clone(),
-            Family::Llama(v) => v.vision.clone(),
-            _ => None,
-        }
-    }
-
     /// Its full name, `<driver>/<format>`.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -248,6 +247,7 @@ impl Format {
             Family::Inst(v) => all(v.stops()),
             Family::Invoke(f) => all(f.stops()),
             Family::Lfm(_) => all(&lfm::STOPS),
+            Family::Apertus(v) => all(v.stop_literals()),
             Family::Llama(v) => all(v.stops()),
             Family::Minimax(_) => all(&minimax::STOPS),
             Family::Nemotron(_) => all(&nemotron::STOPS),
@@ -296,7 +296,7 @@ impl Format {
             Family::Llama(_) => Bos::Literal(llama::BOS),
             Family::Deepseek(_) => Bos::Literal(DEEPSEEK_BOS),
             Family::Invoke(f) => f.bos().map_or(Bos::None, Bos::Literal),
-            Family::Chatml(_) | Family::Lfm(_) | Family::Turns(_) => Bos::Role,
+            Family::Apertus(_) | Family::Chatml(_) | Family::Lfm(_) | Family::Turns(_) => Bos::Role,
             Family::Glm(_) | Family::Inkling(_) | Family::Minimax(_) | Family::Nemotron(_) => {
                 Bos::None
             }
@@ -353,7 +353,7 @@ impl Format {
     pub fn render(
         &self,
         req: &ChatRequest,
-        see: impl FnMut(&[u8]) -> Result<Span, String>,
+        see: impl FnMut(&Still) -> Result<Span, String>,
     ) -> Result<Encoded, String> {
         self.rendered(req, see)
             .map_err(|why| format!("`{}`: {why}", self.name))
@@ -362,10 +362,10 @@ impl Format {
     fn rendered(
         &self,
         req: &ChatRequest,
-        see: impl FnMut(&[u8]) -> Result<Span, String>,
+        see: impl FnMut(&Still) -> Result<Span, String>,
     ) -> Result<Encoded, String> {
         let see = RefCell::new(see);
-        let see = |bytes: &[u8]| (see.borrow_mut())(bytes);
+        let see = |bytes: &Still| (see.borrow_mut())(bytes);
         if let Some(tokens) = self.encoded_as_written(req, Tokenizer::model, &see) {
             return tokens;
         }
@@ -377,7 +377,7 @@ impl Format {
             Some((pieces, _)) => pieces,
             None => {
                 let spans = (req.messages.iter())
-                    .map(|m| m.images.iter().map(|b| see(b)).collect())
+                    .map(|m| m.images.iter().map(&see).collect())
                     .collect::<Result<Vec<_>, String>>()?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -452,7 +452,7 @@ impl Format {
                     self.name
                 ));
             }
-            Family::Gemma(v) => v.write(req, spans)?.0,
+            Family::Gemma(v) => v.write(req, spans, &[])?.0,
             Family::Glm(v) => {
                 let mut pictures = spans.iter().flatten().cloned();
                 v.write(req, &mut |_| {
@@ -461,12 +461,13 @@ impl Format {
                         .ok_or_else(|| "a picture past those seen".to_string())
                 })?
             }
-            Family::Inkling(f) => f.write(req, spans)?,
+            Family::Inkling(f) => f.write(req, spans, &[])?,
             Family::Inst(v) => v.write(req, time, spans)?,
-            Family::Invoke(f) => f.write(req)?,
+            Family::Invoke(f) => f.write(req, spans, &[])?,
             Family::Lfm(v) => v.write(req)?,
+            Family::Apertus(v) => v.write_at(req, time)?,
             Family::Llama(v) => v.write(req, time, spans)?,
-            Family::Minimax(v) => v.write(req)?,
+            Family::Minimax(v) => v.write(req, spans)?,
             Family::Nemotron(v) => v.write(req)?,
             Family::Turns(t) => {
                 if let Some(why) = t.refuses(req) {
@@ -490,7 +491,7 @@ impl Format {
 }
 
 /// What reads a picture's bytes: the span it stands as.
-type See<'a> = &'a dyn Fn(&[u8]) -> Result<Span, String>;
+type See<'a> = &'a dyn Fn(&Still) -> Result<Span, String>;
 
 /// The tokenizer a template that encodes as it writes reads: the model's,
 /// or the table's test's recording.
@@ -527,7 +528,7 @@ pub enum Bos {
 mod table;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::Value;
@@ -607,7 +608,7 @@ mod tests {
     }
 
     /// What the program `spelling` publishes of itself (its meta).
-    fn meta(spelling: &str) -> Value {
+    pub(crate) fn meta(spelling: &str) -> Value {
         serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
     }
 
@@ -651,7 +652,8 @@ mod tests {
         let drivers: BTreeSet<&str> = NAMES.iter().filter_map(|n| n.split('/').next()).collect();
         let mut stated = BTreeSet::new();
         for (program, driver) in routes() {
-            let meta = meta(&program);
+            let served = self::program(&program);
+            let meta: Value = serde_json::from_str(&served.meta()).expect("meta is JSON");
             // (a one-step restorer reads no prompt)
             if driver == "latent" && meta.pointer("/latent/restore").is_some() {
                 continue;
@@ -670,6 +672,10 @@ mod tests {
             };
             let name = format!("{driver}/{}", format.as_str().expect("a format is a name"));
             Format::named(&name).unwrap_or_else(|why| panic!("{program}: {why}"));
+            // One with a tower states how its pictures are read.
+            let sees = served.parts().any(|part| part == "vision");
+            let picture = crate::vision::Vision::stated(meta.get("picture"));
+            assert_eq!(picture.map(|p| p.is_some()), Ok(sees), "{program}");
             stated.insert(name);
         }
         let names: BTreeSet<String> = NAMES.iter().map(|n| (*n).to_string()).collect();
@@ -681,7 +687,7 @@ mod tests {
     /// takes its unnamed values from, or none.
     #[test]
     fn every_size_states_a_sampling_a_request_reads() {
-        const OTHERS: [&str; 5] = ["asr", "embed", "latent", "marked", "tts"];
+        const OTHERS: [&str; 6] = ["asr", "embed", "latent", "marked", "tts", "zonos"];
         let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
         let source = poem::star::Source::dir(models);
         let families: BTreeSet<String> = routes()

@@ -62,27 +62,13 @@ fn resolve_artifact_and_deployment(
     arch: Option<&str>,
     args: &[String],
 ) -> Result<(PathBuf, runtime::catalog::Deployment)> {
-    let arch = arch
-        .map(|file| {
-            runtime::arch::parse_args(args)
-                .map(|args| runtime::arch::Arch::new(file, args))
-                .map_err(|why| anyhow!(why))
-        })
-        .transpose()?;
-    anyhow::ensure!(
-        arch.is_some() || args.is_empty(),
-        "`-a` states arguments of no `--arch`"
-    );
+    let stated = runtime::arch::parse_args(args).map_err(|why| anyhow!(why))?;
+    let arch = Some(runtime::arch::Arch::new(arch.unwrap_or_default(), stated));
     let artifact = server::weights::resolve(&weights.to_string_lossy(), arch.as_ref())?
         .path()
         .to_path_buf();
-    let arch = arch.ok_or_else(|| {
-        anyhow!(
-            "{} is served by the architecture that reads it: state it with `--arch` \
-             and its `-a` arguments",
-            artifact.display()
-        )
-    })?;
+    let arch = runtime::arch::Arch::serving(&artifact, arch.as_ref())
+        .map_err(|why| anyhow!("{}", why.0))?;
     let deployment = tune::served(&artifact, &arch, "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }

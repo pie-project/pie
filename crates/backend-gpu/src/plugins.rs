@@ -179,6 +179,7 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
         1 => crate::kernels_slang::encode::Tier::Subgroup,
         2 => crate::kernels_slang::encode::Tier::Fp16,
         3 => crate::kernels_slang::encode::Tier::Coopmat,
+        4 => crate::kernels_slang::encode::Tier::Bf16Matrix,
         _ => crate::kernels_slang::encode::Tier::Baseline,
     };
     crate::kernels_slang::encode::Fire {
@@ -231,6 +232,9 @@ struct Recipe {
     windowed: bool,
     /// Each argument's slot among the call's inputs, outputs and attributes.
     slots: Vec<ArgSlot>,
+    /// Whether each argument binds a slot the launch takes the first element
+    /// of ([`LaunchArg::FirstElement`]): whole, not cut to the window.
+    placed: Vec<bool>,
 }
 
 /// Where an argument's named slot lies among a call's inputs, outputs and
@@ -261,6 +265,7 @@ impl ArgSlot {
             | LaunchArg::KvPages { slot, .. }
             | LaunchArg::RaggedIndptr { slot }
             | LaunchArg::Cols { slot }
+            | LaunchArg::FirstElement { slot }
             | LaunchArg::Stride { slot } => slot.as_str(),
             LaunchArg::Attr { name } => name.as_str(),
             _ => return ArgSlot::default(),
@@ -306,6 +311,15 @@ impl Served {
                         .iter()
                         .any(|a| matches!(a, LaunchArg::DeviceWindowPtr)),
                     slots: pass.args.iter().map(|a| ArgSlot::of(slots, a)).collect(),
+                    placed: (pass.args.iter())
+                        .map(|a| match a {
+                            LaunchArg::InPtr { slot, .. } | LaunchArg::OutPtr { slot, .. } => pass
+                                .args
+                                .iter()
+                                .any(|b| matches!(b, LaunchArg::FirstElement { slot: of } if of == slot)),
+                            _ => false,
+                        })
+                        .collect(),
                 }),
                 _ => None,
             })
@@ -317,7 +331,9 @@ impl Served {
 /// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `backend-vulkan`
 /// and `backend-wgpu` (zero Starlark runtime on `wasm32`).
 pub struct LoadedGpuPacks {
+    #[cfg(not(target_arch = "wasm32"))]
     target: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
     specs: Vec<KernelSpec>,
     #[cfg(not(target_arch = "wasm32"))]
     primitive_specs: rustc_hash::FxHashMap<String, usize>,
@@ -347,6 +363,9 @@ impl LoadedGpuPacks {
     /// Builds a [`LoadedGpuPacks`] for `target` (`"vulkan"` or `"wgpu"`).
     #[must_use]
     pub fn builtin(target: &'static str, max_storage_buffers: u32, max_workgroup_mem: u32) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = target;
+        #[cfg(not(target_arch = "wasm32"))]
         let specs = poem_compiler::kernels::builtin_specs(target).to_vec();
         #[cfg(not(target_arch = "wasm32"))]
         let (slots, primitive_specs) = {
@@ -371,7 +390,9 @@ impl LoadedGpuPacks {
             (m, prim)
         };
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             target,
+            #[cfg(not(target_arch = "wasm32"))]
             specs,
             #[cfg(not(target_arch = "wasm32"))]
             primitive_specs,
@@ -426,12 +447,6 @@ impl LoadedGpuPacks {
             };
             self.dispatch_spec(run, spec_idx, spec, cfg, call, rows)
         }
-    }
-
-    /// Deterministic 32-byte BLAKE3 consensus digest of this GPU kernel catalog.
-    #[must_use]
-    pub fn catalog_digest(&self) -> [u8; 32] {
-        poem_compiler::kernels::catalog_consensus_digest(self.target, &self.specs)
     }
 
     /// Attempts to dispatch a `Binding::Pack` realization through Tier-1 `.poem`
@@ -580,6 +595,28 @@ impl LoadedGpuPacks {
             Ok(Some(plan))
         };
 
+        // The spatial scratch planes a plan asks for (none where it asks for
+        // none); no answer where this call has none to give.
+        let scratch_of = |plan: &poem_ir::ConcreteLaunchPlan| {
+            if plan.scratch_bytes == 0 {
+                return Some(None);
+            }
+            if call.symbol != "conv.group_norm" {
+                return None;
+            }
+            let groups = slots
+                .and_then(|s| s.2.iter().position(|n| n == "groups"))
+                .and_then(|at| call.attrs.get(at))
+                .and_then(|a| match a {
+                    poem_ir::BoundAttr::U32(g) => Some(*g),
+                    poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let clips = run.tensor(find_in("grid")?).rows;
+            run.spatial_moments(clips, groups).map(Some)
+        };
+
         // During load-time arming (`ctx.naming().is_some()`), probe every
         // representative row count up to `names.most_rows()` so every pipeline
         // that any serving rung may launch is pre-compiled at load (`built_in_fire == 0`).
@@ -646,21 +683,31 @@ impl LoadedGpuPacks {
                 Vec::new()
             };
 
+            // (every tactic of the load at every count: a plan may turn on the
+            // rows between a tactic's first row and the next count)
             let dev_tier = run.tier();
+            let widest = probes.last().copied().unwrap_or(most_rows);
+            let tactics = run.tuning().gemm_tactics(dev_tier, widest);
             let mut plans_for_naming: Vec<poem_ir::ConcreteLaunchPlan> = Vec::new();
             let mut any_declined = false;
-            for &r in &probes {
+            for (&r, tactic) in probes
+                .iter()
+                .flat_map(|r| tactics.iter().map(move |tactic| (r, tactic)))
+            {
+                let tier = tactic.tier;
                 let mut probe = call_snap.clone();
                 probe.bucket_rows = r;
                 let scaled_rows = r.saturating_mul(fan);
                 for slot_name in &dynamic_row_slots {
                     probe.rows.insert(slot_name.clone(), scaled_rows);
                 }
-                let coopmat = matches!(dev_tier, Tier::Coopmat)
-                    || matches!(run.tuning().gemm(dev_tier, r).tier, Tier::Coopmat);
-                probe
-                    .tuning
-                    .insert("has_coopmat".into(), poem_ir::BoundAttr::Bool(coopmat));
+                for (has, held) in [
+                    ("has_coopmat", dev_tier.multiplies() || tier.multiplies()),
+                    ("has_bf16_matrix", tier == Tier::Bf16Matrix),
+                ] {
+                    let held = poem_ir::BoundAttr::Bool(held);
+                    probe.tuning.insert(has.into(), held);
+                }
                 match eval_plan(&probe)? {
                     Some(plan) => {
                         if !plans_for_naming.contains(&plan) {
@@ -679,11 +726,34 @@ impl LoadedGpuPacks {
                     if way > 0 {
                         names.or();
                     }
-                    for op in &plan.passes {
+                    let scratch = scratch_of(plan).flatten();
+                    let served = Served::of(plan.clone(), slots);
+                    for (op, recipe) in plan.passes.iter().zip(&served.passes) {
                         match op {
                             poem_ir::PassOp::Launch(pass) => {
-                                let fire = launch_pass_to_gpu_fire(pass);
-                                names.either(&[fire]).map_err(crate::error::kernel)?;
+                                let recipe = recipe.as_ref().expect("a launch pass has its recipe");
+                                let mut args = Vec::with_capacity(pass.args.len() + 4);
+                                for ((arg, &at), &placed) in
+                                    pass.args.iter().zip(&recipe.slots).zip(&recipe.placed)
+                                {
+                                    push_gpu_arg(
+                                        arg,
+                                        at,
+                                        placed,
+                                        run,
+                                        call,
+                                        slots,
+                                        bucket_rows,
+                                        scratch,
+                                        recipe.has_out,
+                                        recipe.has_scratch_offset,
+                                        None,
+                                        &mut args,
+                                    )?;
+                                }
+                                names
+                                    .either(&[recipe.fire], &args)
+                                    .map_err(crate::error::kernel)?;
                             }
                             poem_ir::PassOp::BlasGemm(bg) => {
                                 if let (Some(a_id), Some(b_id), Some(out_id)) =
@@ -734,33 +804,9 @@ impl LoadedGpuPacks {
         };
         let plan = &served.plan;
 
-        // Resolve per-dispatch spatial scratch planes if the plan requests scratch.
-        let scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)> =
-            if plan.scratch_bytes > 0 {
-                if call.symbol == "conv.group_norm" {
-                    let Some(grid_vid) = find_in("grid") else {
-                        return Ok(false);
-                    };
-                    let groups = slots
-                        .and_then(|s| s.2.iter().position(|n| n == "groups"))
-                        .and_then(|at| call.attrs.get(at))
-                        .and_then(|a| match a {
-                            poem_ir::BoundAttr::U32(g) => Some(*g),
-                            poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    let clips = run.tensor(grid_vid).rows;
-                    let Some(pair) = run.spatial_moments(clips, groups) else {
-                        return Ok(false);
-                    };
-                    Some(pair)
-                } else {
-                    return Ok(false);
-                }
-            } else {
-                None
-            };
+        let Some(scratch_planes) = scratch_of(plan) else {
+            return Ok(false);
+        };
 
         for (op, recipe) in plan.passes.iter().zip(&served.passes) {
             match op {
@@ -803,10 +849,13 @@ impl LoadedGpuPacks {
                         None
                     };
                     let mut args = Vec::with_capacity(pass.args.len() + 4);
-                    for (arg, &at) in pass.args.iter().zip(&recipe.slots) {
+                    for ((arg, &at), &placed) in
+                        pass.args.iter().zip(&recipe.slots).zip(&recipe.placed)
+                    {
                         push_gpu_arg(
                             arg,
                             at,
+                            placed,
                             run,
                             call,
                             slots,
@@ -1033,6 +1082,7 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         Tier::Subgroup => "subgroup",
         Tier::Fp16 => "fp16",
         Tier::Coopmat => "coopmat",
+        Tier::Bf16Matrix => "bf16matrix",
     };
     sink.tuning("device_tier", Tune::Str(tier_str));
     sink.tuning(
@@ -1042,7 +1092,15 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
     let gemm_tactic = run.tuning().gemm(dev_tier, bucket_rows);
     sink.tuning(
         "has_coopmat",
-        Tune::Bool(matches!(dev_tier, Tier::Coopmat) || matches!(gemm_tactic.tier, Tier::Coopmat)),
+        Tune::Bool(dev_tier.multiplies() || gemm_tactic.tier.multiplies()),
+    );
+    sink.tuning(
+        "has_bf16_matrix",
+        Tune::Bool(gemm_tactic.tier == Tier::Bf16Matrix),
+    );
+    sink.tuning(
+        "dense_attention_bf16_matrix",
+        Tune::Bool(run.tuning().dense_attention() == Tier::Bf16Matrix),
     );
     sink.tuning("one_segment", Tune::Bool(one_segment));
     sink.tuning("binds_overlap", Tune::Bool(run.ctx.binds_overlap()));
@@ -1131,7 +1189,7 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
                 sink.tuning("bank_has_biases", Tune::Bool(bank.biases.is_some()));
                 sink.tuning(
                     "bank_pieces_empty",
-                    Tune::Bool(run.bank_pieces(*vid).is_empty()),
+                    Tune::Bool(run.row_pieces(*vid).is_empty()),
                 );
                 continue;
             }
@@ -1249,6 +1307,7 @@ fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
 fn push_gpu_arg<B: crate::backend::GpuApi>(
     arg: &LaunchArg,
     at: ArgSlot,
+    placed: bool,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
@@ -1321,7 +1380,9 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                             run.uncut(vid).arg()
                         }
                     } else if *offset_by_window {
-                        if pass_window.is_some() {
+                        if placed {
+                            run.placed(vid).arg()
+                        } else if pass_window.is_some() {
                             run.rowed(vid).0.arg()
                         } else {
                             run.tensor(vid).arg()
@@ -1389,6 +1450,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                 Some(vid) => {
                     if !*offset_by_window {
                         run.uncut(vid).arg_mut()
+                    } else if placed {
+                        run.placed(vid).arg_mut()
                     } else if pass_window.is_some() {
                         run.rowed(vid).0.arg_mut()
                     } else {
@@ -1436,12 +1499,17 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             Ok(())
         }
         LaunchArg::RaggedIndptr { slot } => {
+            // (whole beside values bound whole from the window's first row)
+            let seated = |table| match pass_window {
+                Some(_) => run.attended_rows(table),
+                None => run.cut_rows(table),
+            };
             let v = if slot == "csr" {
                 run.csr().table.arg()
             } else if slot == "request_of_token" {
-                run.cut_rows(run.bindings().tables.request_of_token).arg()
+                seated(run.bindings().tables.request_of_token).arg()
             } else if slot == "positions" {
-                run.cut_rows(run.bindings().positions).arg()
+                seated(run.bindings().positions).arg()
             } else if slot == "qo_indptr" {
                 run.qo_indptr().arg()
             } else if let Some(vid) = at.input(call) {
@@ -1459,10 +1527,12 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         LaunchArg::GridBase { index } => {
             let base = match index {
                 0 => match find_in("grid").or_else(|| find_in("tgrid")) {
-                    Some(g) => find_in("x")
-                        .or_else(|| find_in("q"))
-                        .or_else(|| find_out("y"))
-                        .map_or(0, |d| run.grid_base(g, d)),
+                    Some(g) => {
+                        let rows = (find_in("x").or_else(|| find_in("q")))
+                            .or_else(|| find_out("y"))
+                            .unwrap_or(g);
+                        run.grid_base(g, rows).map_err(crate::error::kernel)?
+                    }
                     // A segment table counts `q`'s rows (the dispatch
                     // refused one it cannot place).
                     None => match (find_in("segments"), find_in("q")) {
@@ -1470,11 +1540,16 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                         _ => 0,
                     },
                 },
-                1 => find_in("y_grid")
-                    .or_else(|| find_out("y_grid"))
-                    .or_else(|| find_in("tgrid"))
-                    .and_then(|g| find_out("y").map(|d| run.grid_base(g, d)))
-                    .unwrap_or(0),
+                1 => {
+                    let grid = (find_in("y_grid").or_else(|| find_out("y_grid")))
+                        .or_else(|| find_in("tgrid"))
+                        // (a grid rule's own table)
+                        .or_else(|| find_out("y").filter(|_| call.symbol == "conv.grid"));
+                    match (grid, find_out("y")) {
+                        (Some(g), Some(d)) => run.grid_base(g, d).map_err(crate::error::kernel)?,
+                        _ => 0,
+                    }
+                }
                 _ => 0,
             };
             out.push(ArgValue::U32(base));
@@ -1511,6 +1586,11 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         }
         LaunchArg::LiveRows | LaunchArg::BucketRows => {
             out.push(ArgValue::U32(live_rows));
+            Ok(())
+        }
+        LaunchArg::FirstElement { .. } => {
+            let vid = at.output(call).or_else(|| at.input(call));
+            out.push(ArgValue::U32(vid.map_or(0, |vid| run.placed(vid).at)));
             Ok(())
         }
         LaunchArg::Cols { .. } | LaunchArg::Stride { .. } => {
@@ -1619,11 +1699,8 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn gpu_poem_configure_lowers_for_vulkan_and_enforces_wgpu_storage_buffer_cap() {
-        let vk = LoadedGpuPacks::builtin("vulkan", 16, 49152);
+    fn gpu_poem_configure_enforces_wgpu_storage_buffer_cap() {
         let wg = LoadedGpuPacks::builtin("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384);
-        assert_ne!(vk.catalog_digest(), [0u8; 32]);
-        assert_ne!(wg.catalog_digest(), [0u8; 32]);
 
         let spec = wg
             .specs
@@ -1716,8 +1793,9 @@ mod tests {
                         pass.args[2]
                     );
                     assert!(matches!(pass.args[3], LaunchArg::ConstU32(n) if n == 8 * 1536));
-                    // A pair of elements a lane, 256 lanes a group.
-                    assert_eq!(pass.grid[0], (8u32 * 1536 / 2).div_ceil(256));
+                    // A pair of elements a lane, 256 lanes a group, and one
+                    // lane more for rows that start at a pair's second.
+                    assert_eq!(pass.grid[0], (8u32 * 1536 / 2 + 1).div_ceil(256));
                     let fire = launch_pass_to_gpu_fire(pass);
                     assert!(
                         crate::kernels_slang::sources::key(
@@ -1732,6 +1810,13 @@ mod tests {
             }
         }
     }
+
+    /// The kernels a catalog declares for their pattern alone, each declining
+    /// every call: the op reads a bank the weight cache streams, which a
+    /// launch would bind as a plane, so the engine's dispatch fires it through
+    /// the expert table.
+    #[cfg(not(target_arch = "wasm32"))]
+    const HOST_FIRED: &[&str] = &["fused.moe_bias_sum"];
 
     /// The entries no made-up call of
     /// [`every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi`]
@@ -1913,6 +1998,87 @@ mod tests {
         calls
     }
 
+    /// What a load states where the device multiplies bf16 matrices.
+    #[cfg(not(target_arch = "wasm32"))]
+    const BF16_MATRICES: [(&str, poem_ir::BoundAttr); 2] = [
+        ("has_coopmat", poem_ir::BoundAttr::Bool(true)),
+        ("has_bf16_matrix", poem_ir::BoundAttr::Bool(true)),
+    ];
+
+    /// A product of bf16 matrices walks its shorter side first, by the
+    /// catalog and by the host's own route alike: the entry and the grid of
+    /// each side of the rule.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_product_of_bf16_matrices_walks_its_shorter_side_first() {
+        use crate::kernels_slang::linear::gemm;
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        let packs = LoadedGpuPacks::builtin("vulkan", u32::MAX, 49152);
+        let spec = (packs.specs.iter()).find(|spec| spec.symbol == "linear.matmul");
+        let KernelImpl::PoemConfigure(plan) = &spec.expect("the catalog's product").impl_ else {
+            panic!("the product states a plan");
+        };
+        let dev = DevSnapshot {
+            target: "vulkan".into(),
+            max_smem: 49152,
+            max_smem_optin: 49152,
+            max_storage_buffers: u32::MAX,
+            ..Default::default()
+        };
+        let tactic = gemm::Tactic {
+            tier: crate::kernels_slang::Tier::Bf16Matrix,
+            vector: 0,
+            wide: false,
+        };
+        let (rows, columns) = (
+            "linear_gemm_tiled_bm_64_rows_bf16",
+            "linear_gemm_tiled_bm_64_bf16",
+        );
+        for (m, n, entry, grid) in [
+            (100, 300, rows, [2, 5, 1]),
+            (300, 100, columns, [2, 5, 1]),
+            (128, 128, columns, [2, 2, 1]),
+            (30, 60, columns, [1, 1, 1]),
+        ] {
+            let mut call = CallSnapshot {
+                symbol: "linear.matmul".into(),
+                bucket_rows: m,
+                ..Default::default()
+            };
+            for (slot, r, c) in [("act", m, 256), ("w", n, 256), ("y", m, n)] {
+                call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
+                call.rows.insert(slot.into(), r);
+                call.cols.insert(slot.into(), c);
+            }
+            let stated = BF16_MATRICES.map(|(name, value)| (name.to_owned(), value));
+            call.tuning.extend(stated);
+            let plan = eval_configure_variants(plan, &call, &dev);
+            let plan = plan.expect("it evaluates").expect("it is taken");
+            let [poem_ir::PassOp::Launch(pass)] = &plan.passes[..] else {
+                panic!("{m} x {n}: one launch");
+            };
+            let fires = [
+                launch_pass_to_gpu_fire(pass),
+                gemm::kernel(
+                    crate::kernels_slang::Target::Spirv,
+                    tactic,
+                    "linear.matmul",
+                    m,
+                    n,
+                    256,
+                )
+                .expect("a kernel"),
+            ];
+            for fire in fires {
+                assert_eq!(
+                    (fire.entrypoint, fire.tier, fire.groups),
+                    (entry, tactic.tier, grid),
+                    "{m} rows by {n} columns"
+                );
+            }
+        }
+    }
+
     /// The calls of `symbol` that reach the entries [`spread`] does not, each
     /// asking more than two things of a call at once: `(slots, attributes,
     /// tunings)` laid over the kernel's own call.
@@ -1973,6 +2139,29 @@ mod tests {
                 bound.attrs.remove("hi");
                 vec![bound]
             }
+            "attn.dense" | "attn.ragged" => {
+                let slots = ["q", "k", "v", "o"].map(|slot| (slot, Bf16, 64, 256));
+                let matrices = [("dense_attention_bf16_matrix", Bool(true))];
+                let at = |head: u32| {
+                    let attrs = [
+                        ("head_dim", U32(head)),
+                        ("kv_heads", U32(256 / head)),
+                        ("fire_rows", U32(64)),
+                    ];
+                    call(&slots, &attrs, &matrices)
+                };
+                // Rows enough for WGSL's block kernel, which folds by subgroups.
+                let long = ["q", "k", "v", "o"].map(|slot| (slot, Bf16, 64, 256));
+                let blocks = [64, 128].into_iter().map(|head: u32| {
+                    let attrs = [
+                        ("head_dim", U32(head)),
+                        ("kv_heads", U32(256 / head)),
+                        ("fire_rows", U32(64)),
+                    ];
+                    call(&long, &attrs, &[("has_subgroup", Bool(true))])
+                });
+                [at(64), at(128)].into_iter().chain(blocks).collect()
+            }
             "gather.embed" => vec![call(
                 &[
                     ("ids", I32, 16, 2),
@@ -2011,6 +2200,8 @@ mod tests {
                 matmul(64, 32, Bf16, &[]),
                 matmul(64, 48, Bf16, &[]),
                 matmul(64, 128, Bf16, &[("has_coopmat", Bool(true))]),
+                matmul(64, 128, Bf16, &BF16_MATRICES),
+                matmul(128, 64, Bf16, &BF16_MATRICES),
                 matmul(16, 8, Float, &[]),
             ],
             "linear.moe_route" => vec![call(
@@ -2082,6 +2273,7 @@ mod tests {
                     | LaunchArg::LiveRows
                     | LaunchArg::BucketRows
                     | LaunchArg::Cols { .. }
+                    | LaunchArg::FirstElement { .. }
                     | LaunchArg::Stride { .. }
                     | LaunchArg::ConstU32(_)
                     | LaunchArg::ConstI32(_)
@@ -2120,6 +2312,7 @@ mod tests {
                 1 => Some("subgroup"),
                 2 => Some("fp16"),
                 3 => Some("coopmat"),
+                4 => Some("bf16matrix"),
                 _ => return None,
             };
             let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
@@ -2157,6 +2350,9 @@ mod tests {
                     Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
                     Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
                     Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
+                    Some("bf16matrix") => {
+                        defines.push(("PIE_BF16_MATRIX".to_owned(), "1".to_owned()))
+                    }
                     _ => {}
                 }
                 return Some(defines);
@@ -2599,13 +2795,6 @@ mod tests {
                     set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
                     set_slot(&mut c, "y", Dtype::F32, 16, 1);
                 }
-                "linear.weighted_sum" => {
-                    c.dtypes.remove("shared");
-                    c.rows.remove("shared");
-                    c.cols.remove("shared");
-                    set_slot(&mut c, "routed", Dtype::Bf16, 64, 128);
-                    set_slot(&mut c, "weights", Dtype::F32, 16, 4);
-                }
                 "linear.group_routes" => {
                     set_slot(&mut c, "routes", Dtype::I32, 16, 4);
                     c.attrs.insert("groups".into(), BoundAttr::U32(4));
@@ -2812,8 +3001,12 @@ mod tests {
                 };
                 let base = make_snapshot(&spec.symbol);
                 let own = eval_configure_variants(cfg, &base, &dev)
-                    .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol))
-                    .unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
+                    .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol));
+                if HOST_FIRED.contains(&spec.symbol.as_str()) {
+                    assert!(own.is_none(), "[{target}] `{}` launches", spec.symbol);
+                    continue;
+                }
+                let own = own.unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
                 assert!(!own.passes.is_empty());
                 // (a call no trace makes may err or be declined: neither
                 // launches)

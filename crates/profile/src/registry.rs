@@ -53,7 +53,7 @@ pub enum Strict {
     /// A user or autotune profile: a constant it leaves out takes its default.
     User,
     /// A committed measured profile (`<device>.measured.toml`, written by
-    /// `pie tune export`): a user's stored measurements checked in, in the
+    /// `pie-tune export`): a user's stored measurements checked in, in the
     /// user file's format. It states `[rates]` alone, every entry keyed
     /// (`rates.measured_on`, `rates.measured_by`, each curve's and the
     /// settle's own key); a decision, a `[target]` or an entry stored

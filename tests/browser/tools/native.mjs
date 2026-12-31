@@ -1,4 +1,4 @@
-// The corner checks against a native `pie serve`, over its websocket, from node (scripts/ci/lavapipe.sh runs them):
+// The corner checks against a native `pie-server`, over its websocket, from node (scripts/ci/lavapipe.sh runs them):
 //   node tests/browser/tools/native.mjs [ws://127.0.0.1:28417/_pie/ws]
 import { createRequire } from "node:module";
 import { PieClient } from "../../../packages/javascript/client/src/index.js";
@@ -26,3 +26,4 @@ const opts = {
 const result = { host: "native", uri, corners: await runCorners(client, program, console.log, opts) };
 await client.close();
 console.log("RESULT " + JSON.stringify(result));
+process.exitCode = result.corners.every((corner) => corner.ok) ? 0 : 1;

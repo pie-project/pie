@@ -170,6 +170,7 @@ impl DeviceProfile {
             dag_streams_until: profile.get::<DagStreamsUntil>().0,
             synth_regions: profile.on::<SynthRegions>(&profile::Anywhere),
             synth_anchors: profile.on::<SynthAnchors>(&profile::Anywhere),
+            overlap: false,
 
             family_us: FamilyCosts {
                 attn: us(profile.get::<AttnUs>().0),

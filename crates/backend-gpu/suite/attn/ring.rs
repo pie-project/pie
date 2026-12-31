@@ -11,8 +11,11 @@
 //! the fire it does not fold in its buffer slots, every other ring row left
 //! as it was; and a lane that folds nothing leaves its ring untouched.
 
+use backend_gpu::kernels_slang::Tier;
 use backend_gpu::kernels_slang::attn::sdpa;
+use backend_gpu::kernels_slang::ssm::RowSpan;
 use backend_gpu::kernels_slang::{KvPool, Ring, Segments, Tensor};
+use backend_gpu::mask::{self, row_table};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -47,6 +50,8 @@ struct Lane {
 struct Laid {
     /// A lane's table: its buffer slots from its base, then its fire slots.
     tables: Vec<Vec<u32>>,
+    /// Its first row of the fire's place in that table, counted in rows.
+    places: Vec<usize>,
     /// Each lane's record units, `PIECES` a lane.
     records: Vec<i32>,
     /// Each lane's keys and values by row, `KVH * hd` elements a row.
@@ -111,7 +116,8 @@ impl Geometry {
 
 /// Lays `lanes` in a pool: every element noise, then each lane's rows where
 /// its ring, buffer and fire slots hold them; slot units handed out
-/// scattered.
+/// scattered. The fire's rows lie one lane's after the other, as a load's do:
+/// lanes share its slots, and one's rows start and end inside them.
 fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
     let mut pool = noise(seed, g.elems);
     // Rounded as the device holds them.
@@ -125,7 +131,11 @@ fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
         next += 1;
         unit
     };
+    let fired: usize = lanes.iter().map(|lane| lane.rows).sum();
+    let fire: Vec<u32> = (0..fired.div_ceil(PAGE)).map(|_| take()).collect();
+    let mut from = 0;
     let mut tables = Vec::new();
+    let mut places = Vec::new();
     let mut records = Vec::new();
     let mut keys = Vec::new();
     let mut values = Vec::new();
@@ -148,8 +158,17 @@ fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
             })
             .collect();
         let buffered = lane.first.saturating_sub(lane.base).div_ceil(PAGE);
-        let fired = lane.rows.div_ceil(PAGE);
-        let table: Vec<u32> = (0..buffered + fired).map(|_| take()).collect();
+        let own = from..from + lane.rows;
+        from = own.end;
+        let table: Vec<u32> = (0..buffered)
+            .map(|_| take())
+            .chain(
+                fire[own.start / PAGE..own.end.div_ceil(PAGE)]
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        let place = buffered * PAGE + own.start % PAGE;
         let mut put = |at: usize, row: &[f64]| {
             for (d, x) in row.iter().enumerate() {
                 pool[at + d] = *x as f32;
@@ -167,11 +186,12 @@ fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
             put(g.slot_at(unit, (r - lane.base) % PAGE, true), &vv[r]);
         }
         for r in lane.first..end {
-            let unit = table[buffered + (r - lane.first) / PAGE];
-            put(g.slot_at(unit, (r - lane.first) % PAGE, false), &kv[r]);
-            put(g.slot_at(unit, (r - lane.first) % PAGE, true), &vv[r]);
+            let at = place + r - lane.first;
+            put(g.slot_at(table[at / PAGE], at % PAGE, false), &kv[r]);
+            put(g.slot_at(table[at / PAGE], at % PAGE, true), &vv[r]);
         }
         tables.push(table);
+        places.push(place);
         for piece in 0..PIECES {
             records.push((g.record0 + l * PIECES + piece) as i32);
         }
@@ -180,6 +200,7 @@ fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
     }
     Laid {
         tables,
+        places,
         records,
         keys,
         values,
@@ -264,6 +285,9 @@ fn pack(b: &[u8]) -> Vec<u32> {
 struct Staged {
     pool: KvPool,
     tables: sdpa::Tables,
+    /// Each row's own key and its lane, as a sink's rows state them.
+    ends: Tensor,
+    owners: Tensor,
 }
 
 /// `to`: each lane's folded index after the fire, which the fold reads.
@@ -290,6 +314,7 @@ fn stage(gpu: &mut Gpu, g: &Geometry, lanes: &[Lane], laid: &Laid, to: &[usize])
                 to as i32,
                 0,
                 lane.folded as i32,
+                laid.places[l] as i32,
             ]
             .into_iter()
             .chain(laid.records[l * PIECES..][..PIECES].iter().copied())
@@ -319,7 +344,12 @@ fn stage(gpu: &mut Gpu, g: &Geometry, lanes: &[Lane], laid: &Laid, to: &[usize])
     let (pi, pp) = (gpu.up_u32(&indices), gpu.up_u32(&indptr));
     let rl = gpu.up_i32(&ring_lanes);
     let (pos, own) = (gpu.up_i32(&positions), gpu.up_i32(&owner));
-    let (mb, eb) = (gpu.up_u32(&pack(&mask)), gpu.up_u32(&words));
+    let staged = mask::Staged {
+        bytes: Vec::new(),
+        words,
+    };
+    let rt = gpu.up_i32(&row_table(&positions, &owner, Some(&staged)));
+    let mb = gpu.up_u32(&pack(&mask));
     let words = u32::try_from(g.elems / 2).expect("the pool's words");
     let cells = |w: usize| t(pool_buf, g.elems / w, w, Dtype::Bf16);
     let pool = KvPool {
@@ -345,15 +375,18 @@ fn stage(gpu: &mut Gpu, g: &Geometry, lanes: &[Lane], laid: &Laid, to: &[usize])
         }),
     };
     let tables = sdpa::Tables {
-        positions: t(pos, rows, 1, Dtype::I32),
-        request_of_token: t(own, rows, 1, Dtype::I32),
+        row_table: t(rt, rows, 4, Dtype::U32),
         mask: t(mb, 1, rows * MASK_STRIDE, Dtype::U8),
-        mask_words: t(eb, rows, 2, Dtype::U32),
         row0: 0,
         table0: 0,
         rows: rows as u32,
     };
-    Staged { pool, tables }
+    Staged {
+        pool,
+        tables,
+        ends: t(pos, rows, 1, Dtype::I32),
+        owners: t(own, rows, 1, Dtype::I32),
+    }
 }
 
 /// `pool` moved past 8 GiB of the pool's words: its one buffer the fourth
@@ -471,14 +504,36 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
         eprintln!("not asked: no device");
         return;
     };
+    answers(&mut gpu, &[64, 256], None);
+}
+
+/// On a device that gives a workgroup 16 KiB, WebGPU's default, the decode a
+/// load takes for a windowed layer's heads 512 wide, whole and split, with
+/// and without its LSE, answers the reference.
+#[test]
+fn a_windowed_decode_of_wide_heads_answers_the_reference_at_16_kib_a_workgroup() {
+    let Some(mut gpu) = Gpu::giving(16 << 10) else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let taken = crate::backend::sdpa(&gpu.device, 512);
+    answers(&mut gpu, &[512], Some(taken));
+}
+
+/// A windowed layer over heads `widths` wide against the reference: decode
+/// and prefill at every tactic, or the decode's forms alone at `taken`.
+fn answers(gpu: &mut Gpu, widths: &[usize], taken: Option<sdpa::Tactic>) {
     let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
     let narrow = gpu.subgroup() < 32;
-    for hd in [64usize, 256] {
+    for &hd in widths {
         for (what, lanes, tiled) in [("decode", decodes(), false), ("prefill", prefills(), true)] {
+            if tiled && taken.is_some() {
+                continue;
+            }
             let g = Geometry::of(hd, 64, lanes.len());
             let laid = lay(&g, &lanes, hd as u64);
             let folded: Vec<usize> = lanes.iter().map(|lane| lane.folded).collect();
-            let staged = stage(&mut gpu, &g, &lanes, &laid, &folded);
+            let staged = stage(gpu, &g, &lanes, &laid, &folded);
             let rows = staged.tables.rows as usize;
             let (q, qr) = gpu.up(&noise(hd as u64 + 3, rows * QH * hd));
             let qr: Vec<f64> = qr.iter().map(|x| f64::from(*x)).collect();
@@ -500,7 +555,16 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
             };
             // (subgroup, tile rows, tile lanes): the walked decode, and the
             // tiled prefill at 16 lanes a row and 32.
-            let tactics: &[(bool, u32, u32)] = if tiled {
+            let own = taken.map(|taken| {
+                [(
+                    taken.tier == backend_gpu::kernels_slang::Tier::Subgroup,
+                    taken.tile_rows,
+                    taken.tile_lanes,
+                )]
+            });
+            let tactics: &[(bool, u32, u32)] = if let Some(own) = &own {
+                own
+            } else if tiled {
                 &[(false, 16, 16), (true, 16, 16), (false, 32, 32)]
             } else {
                 &[(true, 32, 32), (false, 32, 32)]
@@ -523,7 +587,7 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                         backend_gpu::kernels_slang::Tier::Baseline
                     },
                     narrow,
-                    decode_threads: 256,
+                    decode_threads: taken.map_or(256, |taken| taken.decode_threads),
                     tile_rows: tile,
                     tile_lanes: lanes_a_row,
                     split_groups: 1024,
@@ -535,6 +599,8 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                 for (splitting, with_lse, past, ahead) in [
                     (false, false, false, false),
                     (!tiled, true, true, false),
+                    (false, true, false, false),
+                    (!tiled, false, false, false),
                     (false, false, true, true),
                 ] {
                     if ahead && !tiled {
@@ -605,5 +671,72 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                 }
             }
         }
+    }
+}
+
+/// The tile that takes its heads' sinks over the same lanes: a causal row's
+/// attention, less the share its head's sink takes.
+#[test]
+fn a_windowed_layer_s_sinks_take_their_share_of_its_ring_and_buffer() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    let hd = 512usize;
+    let lanes: Vec<Lane> = (prefills().into_iter())
+        .filter(|lane| !lane.masked)
+        .collect();
+    let g = Geometry::of(hd, 64, lanes.len());
+    let laid = lay(&g, &lanes, hd as u64);
+    let folded: Vec<usize> = lanes.iter().map(|lane| lane.folded).collect();
+    let staged = stage(&mut gpu, &g, &lanes, &laid, &folded);
+    let rows = staged.tables.rows as usize;
+    let n = rows * QH * hd;
+    let (q, qr) = gpu.up(&noise(hd as u64 + 3, n));
+    let qr: Vec<f64> = qr.iter().map(|x| f64::from(*x)).collect();
+    let taken: Vec<f32> = (0..QH).map(|h| h as f32 * 1.5).collect();
+    let sinks = gpu.up(&taken).0;
+    let (mut want, lse) = reference(&g, &lanes, &laid, &qr, 0);
+    for (at, head) in want.chunks_mut(hd).enumerate() {
+        let sink = f64::from(taken[at % QH]);
+        let share = 1.0 / (1.0 + (sink - lse[at] * std::f64::consts::LN_2).exp());
+        head.iter_mut().for_each(|value| *value *= share);
+    }
+    for tier in [Tier::Baseline, Tier::Subgroup] {
+        if tier == Tier::Subgroup && !crate::backend::SPIRV {
+            continue;
+        }
+        let tactic = sdpa::Tactic {
+            tier,
+            narrow: gpu.subgroup() < 32,
+            decode_threads: 256,
+            tile_rows: 32,
+            tile_lanes: if gpu.subgroup() >= 16 { 16 } else { 32 },
+            split_groups: 1,
+            split_min_keys: 1,
+            prefill_work: 0,
+        };
+        let o = gpu.zeros(n);
+        gpu.run(|c| {
+            sdpa::window_sink(
+                c,
+                tactic,
+                t(q, rows, QH * hd, Dtype::Bf16),
+                staged.ends,
+                staged.owners,
+                &staged.pool,
+                t(sinks, 1, QH, Dtype::Bf16),
+                g.w as u32,
+                hd as u32,
+                (1.0 / (hd as f64).sqrt()) as f32,
+                t(o, rows, QH * hd, Dtype::Bf16),
+                RowSpan {
+                    row0: 0,
+                    rows: rows as u32,
+                },
+            )
+        });
+        close(&gpu.down(o, n), &want, &format!("ring sinks {tier:?}"));
     }
 }

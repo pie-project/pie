@@ -241,7 +241,9 @@ class ForwardPass:
         part is not the mask's: every row attends it under the model's own
         bounds. A row attends no row of its lane after it, whatever its
         bits say. Where lanes read no kv: per row, its attention group's
-        rows in lane order. Set before `program`.
+        rows in lane order; a lane whose rows no masked attention reads as
+        queries is not narrowed by it, and a model with no such attention
+        refuses the lane. Set before `program`.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
@@ -297,6 +299,18 @@ class ForwardPass:
 
 
 
+def adapter(name: Optional[str]) -> None:
+    """
+    Every working set this program makes from here on, and every pass that
+    binds none, is computed with the served adapter `name`
+    (`model.adapters`); with none, by the model alone, as before the first
+    call. A set keeps the adapter it was made under, and so do its forks:
+    lanes of several may ride one pass. A set shares its rows with those of
+    its own adapter alone. Refused where no adapter of the name is served.
+    
+    Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
 def submit(on: pipeline.Pipeline, slots: List[Optional[ForwardPass]]) -> None:
     """
     Submit ONE FRAME on `on`: exactly `model.frame-size()` ordered slots.

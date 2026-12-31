@@ -92,7 +92,7 @@ fn the_multimax_over_the_logits_is_the_reference_s() {
 load("./ernie5.poem", "multimax")
 
 def forward(s, inputs):
-    x = inputs.input("x", dtype.f32, "row", 96)
+    x = inputs.input("x", "row", 96, dtype.f32)
     output("y", multimax(x, s.ranges, s.ts))
 
 def model():
@@ -147,7 +147,7 @@ fn routes_as_the_reference(hidden: usize, top_k: usize, planes: &BTreeMap<&str, 
 load("./ernie5.poem", "split_route")
 
 def forward(s, inputs):
-    x = inputs.input("x", dtype.bf16, "row", {hidden})
+    x = inputs.input("x", "row", {hidden}, dtype.bf16)
     routes, weights = split_route(x, [s.router, s.router_1], s.bias, s.gain, {experts}, {top_k}, 3.0)
     output("routes", routes.cast(dtype.f32))
     output("weights", weights)
@@ -230,7 +230,7 @@ fn mixes_heads_as_the_reference(heads: usize, dim: usize, planes: &BTreeMap<&str
 load("./ernie5.poem", "vha_mix")
 
 def forward(s, inputs):
-    x = inputs.input("x", dtype.bf16, "row", {width})
+    x = inputs.input("x", "row", {width}, dtype.bf16)
     output("y", vha_mix(x, s.u, s.v, {heads}, {dim}).cast(dtype.f32))
 
 def model():

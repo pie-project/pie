@@ -61,6 +61,7 @@ fn a_fire_reads_two_voxel_inputs_of_two_elements() {
         profile: None,
         page_size: 16,
         context: 64,
+        declared: None,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
         device: &device,

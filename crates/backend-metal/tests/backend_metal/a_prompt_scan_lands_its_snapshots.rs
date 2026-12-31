@@ -190,7 +190,6 @@ fn gated_delta(
                     data: qkv,
                     indptr: indptr(rows),
                 },
-                qkv,
                 gates_t,
                 &pool(slot, rows),
                 K_HEADS,

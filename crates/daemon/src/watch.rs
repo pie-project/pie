@@ -27,6 +27,8 @@ struct Page {
     seq: AtomicU64,
     /// When the note was written, in ms since the Unix epoch; 0 for none.
     at_ms: AtomicU64,
+    /// Not 0 once the process has logged why it ends ([`told`]).
+    told: AtomicU64,
     /// The engine, the fire, its steps, rows and lanes, and its instances'
     /// count.
     fire: [AtomicU64; 6],
@@ -39,6 +41,16 @@ static PAGE: AtomicPtr<Page> = AtomicPtr::new(std::ptr::null_mut());
 #[must_use]
 pub fn watched() -> bool {
     !PAGE.load(Ordering::Relaxed).is_null()
+}
+
+/// This process has logged why it ends, as its last line: its watch adds
+/// none below it. A no-op where no watch forked it.
+pub fn told() {
+    let page = PAGE.load(Ordering::Acquire);
+    if !page.is_null() {
+        // SAFETY: `PAGE` is set once, to a page mapped for the process's life.
+        unsafe { &*page }.told.store(1, Ordering::Release);
+    }
 }
 
 /// A fire an engine is handed: noted, in place of the last, for the watch
@@ -342,9 +354,12 @@ mod fork {
                 mask(libc::SIG_UNBLOCK, &stops);
                 let end = wait(child);
                 // SAFETY: the page mapped above; the child is gone.
-                let last = last_note(unsafe { &*page.cast::<Page>() })
-                    .map(|(state, at)| (state, now_ms().saturating_sub(at)));
-                if let Some(said) = report(name, child, end, before, memory(), last) {
+                let page = unsafe { &*page.cast::<Page>() };
+                let last = last_note(page).map(|(state, at)| (state, now_ms().saturating_sub(at)));
+                let told = page.told.load(Ordering::Acquire) != 0;
+                if !(told && matches!(end, End::Exited(_)))
+                    && let Some(said) = report(name, child, end, before, memory(), last)
+                {
                     let _ = tracing_subscriber::fmt()
                         .with_writer(std::io::stderr)
                         .try_init();

@@ -1,0 +1,120 @@
+# CAM++, a speaker encoder: a clip's log-mel read as a picture of frames by
+# bands through a few residual blocks, then densely joined dilated convolutions
+# along its frames, each gated by the clip's mean and that of its own second,
+# into what the voice is (`embed` channels). Its dimensions `c`: `mels`,
+# `planes`, `first`, `growth`, `bottleneck`, `blocks`, each `(layers,
+# dilation)`, `embed` and `seconds`.
+#
+# Two readings: `clip.speaker` over the clip's frames, each one of every two's
+# channels, of which the host takes the mean and deviation; and those made the
+# voice, a call of its caller's (`voice`).
+
+load("//lib/conformer.poem", "FRAMES_A_SECOND", "relu")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mect.poem", "batch_norm")
+load("//lib/nn.poem", "conv3d")
+load("//lib/pool.poem", "clip_mean")
+
+def picture_conv(c_in, c_out, stride = 1):
+    """A 3x3 convolution of frames (along time) by bands (across), every
+    `stride`th band kept, and its BatchNorm."""
+    s = struct(conv = conv3d(c_in, c_out, 9), norm = batch_norm(c_out))
+    shape = conv([3, 1, 3], [1, 1, stride], [1, 0, 1])
+
+    def forward(s, x, grid):
+        x, grid = s.conv(x, grid, shape)
+        return s.norm(x), grid
+
+    return module(s, forward)
+
+def picture_block(ch, stride):
+    s = struct(
+        conv1 = picture_conv(ch, ch, stride),
+        conv2 = picture_conv(ch, ch),
+        shortcut = conv3d(ch, ch, 1) if stride != 1 else None,
+        shortcut_norm = batch_norm(ch) if stride != 1 else None,
+    )
+
+    def forward(s, x, grid):
+        y, to = s.conv1(x, grid)
+        y, _ = s.conv2(relu(y), to)
+        if s.shortcut != None:
+            x = s.shortcut_norm(s.shortcut(x, grid, conv([1, 1, 1], [1, 1, stride], [0, 0, 0]))[0])
+        return relu(residual_add(y, x)), to
+
+    return module(s, forward)
+
+def dense_layer(c, width, dilation):
+    """What a layer adds to the `width` channels before it: `growth` more,
+    gated by the clip's mean and that of the hundred frames theirs are in."""
+    inner = c.bottleneck * c.growth
+    s = struct(
+        norm1 = batch_norm(width),
+        reduce = linear(width, inner),
+        norm2 = batch_norm(inner),
+        local = conv3d(inner, c.growth, 3),
+        squeeze = linear(inner, inner // 2, bias = dtype.f32),
+        excite = linear(inner // 2, c.growth, bias = dtype.f32),
+    )
+    along = conv([3, 1, 1], [1, 1, 1], [dilation, 0, 0], dilation = dilation)
+
+    def forward(s, x, grid):
+        x = relu(s.norm2(s.reduce(relu(s.norm1(x)))))
+        still = x * 0.0
+        near = ops.attn.voxel_over(still, still, x, grid, segment(frames = 100), 1.0)
+        around = residual_add(clip_mean(x, grid, inner, x.dtype), near)
+        gate = s.excite(relu(s.squeeze(around))).cast(dtype.f32).sigmoid()
+        return (s.local(x, grid, along)[0].cast(dtype.f32) * gate).cast(x.dtype)
+
+    return module(s, forward)
+
+def campplus(c):
+    """The speaker encoder of dimensions `c`."""
+    # (three strides of two over its bands)
+    width = c.planes * (c.mels // 8)
+    blocks, ch = [], c.first
+    for layers, dilation in c.blocks:
+        wide = ch + layers * c.growth
+        blocks.append(struct(
+            layers = [dense_layer(c, ch + i * c.growth, dilation) for i in range(layers)],
+            norm = batch_norm(wide),
+            halve = linear(wide, wide // 2),
+        ))
+        ch = wide // 2
+    s = struct(
+        stem = picture_conv(1, c.planes),
+        pictures = [picture_block(c.planes, stride) for stride in [2, 1, 2, 1]],
+        last = picture_conv(c.planes, c.planes, 2),
+        first = conv3d(width, c.first, 5),
+        first_norm = batch_norm(c.first),
+        blocks = blocks,
+        norm = batch_norm(ch),
+        dense = linear(2 * ch, c.embed),
+        dense_mean = weight([c.embed], dtype.f32),
+        dense_rstd = weight([c.embed], dtype.f32),
+    )
+
+    def forward(s, clip):
+        x = clip.input("bands", "voxel", c.mels, dtype.f32, rows = most([c.seconds * FRAMES_A_SECOND, 1, 1]))
+        x, grid = ops.conv.pixel_shuffle(x.cast(), clip.grid(), [1, 1, c.mels])
+        x, grid = s.stem(x, grid)
+        x = relu(x)
+        for block in s.pictures:
+            x, grid = block(x, grid)
+        x, grid = s.last(x, grid)
+        # A frame a row, a channel's bands side by side.
+        x, grid = ops.conv.pixel_unshuffle(relu(x), grid, [1, 1, c.mels // 8])
+        x, grid = s.first(x, grid, conv([5, 1, 1], [2, 1, 1], [2, 0, 0]))
+        x = relu(s.first_norm(x))
+        for block in s.blocks:
+            for layer in block.layers:
+                x = ops.gather.concat_cols([x, layer(x, grid)])
+            x = block.halve(relu(block.norm(x)))
+        output("hidden", relu(s.norm(x)).cast(dtype.f32), grid = grid)
+
+    return module(s, forward)
+
+def voice_of(s, pooled):
+    """The voice of a clip's `pooled` means and deviations (f32), of the
+    encoder's state `s`."""
+    return (s.dense(pooled.cast()).cast(dtype.f32) - s.dense_mean) * s.dense_rstd

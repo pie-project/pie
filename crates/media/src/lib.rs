@@ -1,13 +1,23 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub mod av1;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod av1_in;
 pub mod clip;
 pub mod color;
+pub mod demux;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ffmpeg;
 pub mod front;
 pub mod g711;
 pub mod gif;
+pub mod h264;
 pub mod mel;
 pub mod mp4;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
+mod sound;
 pub mod still;
+pub mod video;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
 pub mod wav;

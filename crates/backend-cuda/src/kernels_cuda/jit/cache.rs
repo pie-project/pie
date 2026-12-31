@@ -24,8 +24,21 @@ unsafe impl Send for Resolved {}
 // the driver serialises whatever it does with them internally.
 unsafe impl Sync for Resolved {}
 
+/// `call`'s answer on a machine with no card, asked for before it is made:
+/// where the libraries are missing too, the call would panic.
+fn carded(call: &'static str) -> Result<(), Fault> {
+    if crate::device::ctx::present() {
+        return Ok(());
+    }
+    Err(Fault::Device {
+        call,
+        code: rt::cudaError::cudaErrorNoDevice as i32,
+    })
+}
+
 /// The ordinal of the device bound to this thread.
 pub(crate) fn current_device() -> Result<usize, Fault> {
+    carded("cudaGetDevice")?;
     let mut ordinal: i32 = 0;
     // SAFETY: `ordinal` is a local out-pointer.
     let code = unsafe { rt::cudaGetDevice(&raw mut ordinal) };
@@ -623,6 +636,7 @@ pub(crate) fn bind_context() -> Result<(), Fault> {
     if BOUND.with(Cell::get) {
         return Ok(());
     }
+    carded("cuInit")?;
 
     // A context already current (the runtime's, bound by any call that made
     // it, a capture's on the thread that opened one) is the one: a query,

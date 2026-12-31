@@ -90,7 +90,11 @@ pub fn fp8_block_grid(
             })
     };
     if chunks > 0 {
-        return cut(chunks).ok_or_else(|| refused(&format!(" cut into {chunks} shards")));
+        // (MXFP8's factors, one a row over 32 columns, lie alike however the
+        // rows are cut)
+        let a_row = || (scale_rows == rows).then(|| cut(rows)).flatten();
+        return (cut(chunks).or_else(a_row))
+            .ok_or_else(|| refused(&format!(" cut into {chunks} shards")));
     }
     if let Some(grid) = cut(1) {
         return Ok(grid);
@@ -253,6 +257,20 @@ mod tests {
         a_pre_sharded_weight_restarts_its_grid_every_chunk();
         a_chunked_grid_reads_each_row_under_its_own_chunk();
         a_cut_one_grid_also_accounts_for_is_read_as_stated();
+        a_bank_of_a_factor_a_row_is_read_whole_or_cut_by_its_experts();
+    }
+
+    /// Two experts of 256 rows, a factor a row over 32 columns.
+    fn a_bank_of_a_factor_a_row_is_read_whole_or_cut_by_its_experts() {
+        for chunks in [0, 2] {
+            let grid = fp8_block_grid([512, 256], [512, 8], chunks).unwrap();
+            assert_eq!(
+                (grid.group, grid.chunk_rows, grid.chunk_blocks),
+                (32, 1, 1),
+                "cut {chunks}"
+            );
+        }
+        fp8_block_grid([512, 256], [511, 8], 2).unwrap_err();
     }
 
     fn one_grid_covers_a_weight_whose_last_block_is_short() {

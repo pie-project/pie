@@ -18,6 +18,16 @@ pub fn open(config_bytes: &[u8], contract_for: ContractFor) -> Result<Vulkan, St
             #[cfg(feature = "test-limits")]
             max_buffer: None,
             #[cfg(feature = "test-limits")]
+            max_groups: None,
+            #[cfg(feature = "test-limits")]
+            view_align: None,
+            #[cfg(feature = "test-limits")]
+            sets_per_pool: None,
+            #[cfg(feature = "test-limits")]
+            max_workgroup_bytes: None,
+            #[cfg(feature = "test-limits")]
+            cut_matrices: Vec::new(),
+            #[cfg(feature = "test-limits")]
             submit_bound: None,
             #[cfg(feature = "test-limits")]
             fires_stated: false,

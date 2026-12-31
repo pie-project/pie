@@ -6,7 +6,7 @@ use dtype::Dtype;
 use super::{clips_of, even_row, row_grid};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::Placed;
 
 const WINDOWS: &str = "conv/windows.slang";
 
@@ -18,15 +18,16 @@ const GROUP: u32 = 64;
 /// rows; `y`'s rows and `indptr`'s start at the first clip's.
 pub fn windows(
     ctx: &Ctx<'_>,
-    x: Tensor,
-    grid: Tensor,
+    x: impl Into<Placed>,
+    grid: impl Into<Placed>,
     size: [u32; 2],
-    y: Tensor,
-    indptr: Tensor,
+    y: impl Into<Placed>,
+    indptr: impl Into<Placed>,
     base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.windows";
-    let clips = clips_of(OP, grid)?;
+    let [x, grid, y, indptr]: [Placed; 4] = [x.into(), grid.into(), y.into(), indptr.into()];
+    let clips = clips_of(OP, grid.of)?;
     if indptr.dtype != Dtype::I32 || indptr.width != 1 {
         return Err(refuse(
             OP,
@@ -47,6 +48,8 @@ pub fn windows(
                 stated(OP, size[0])?.arg(),
                 stated(OP, size[1])?.arg(),
                 stated(OP, indptr.rows)?.arg(),
+                grid.at.arg(),
+                indptr.at.arg(),
             ],
         )?;
     }
@@ -57,10 +60,10 @@ pub fn windows(
 /// `x`'s rows start at the first clip's.
 pub fn unwindows(
     ctx: &Ctx<'_>,
-    x: Tensor,
-    grid: Tensor,
+    x: impl Into<Placed>,
+    grid: impl Into<Placed>,
     size: [u32; 2],
-    y: Tensor,
+    y: impl Into<Placed>,
     base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.unwindows";
@@ -68,7 +71,7 @@ pub fn unwindows(
         ctx,
         OP,
         "conv_windows_inverse_bf16",
-        [x, grid, y],
+        [x.into(), grid.into(), y.into()],
         size,
         base,
     )
@@ -78,7 +81,7 @@ fn moved(
     ctx: &Ctx<'_>,
     op: &'static str,
     entry: &'static str,
-    [x, grid, y]: [Tensor; 3],
+    [x, grid, y]: [Placed; 3],
     size: [u32; 2],
     base: u32,
 ) -> Result<(), Error> {
@@ -91,7 +94,7 @@ fn moved(
             ),
         ));
     }
-    let clips = clips_of(op, grid)?;
+    let clips = clips_of(op, grid.of)?;
     even_row(op, "row", y.width)?;
     if y.rows == 0 || y.width == 0 {
         return Ok(());
@@ -110,6 +113,9 @@ fn moved(
             y.rows.arg(),
             span.arg(),
             stated(op, base)?.arg(),
+            x.at.arg(),
+            grid.at.arg(),
+            y.at.arg(),
         ],
     )
 }

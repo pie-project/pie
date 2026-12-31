@@ -25,7 +25,7 @@ pub fn embed_weighted(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(
         y.dtype, table.dtype,
         "`{OP}` gathers into the table's element"

@@ -21,7 +21,7 @@ fn a_number_beside_a_channel_s_weight_keeps_its_shape() {
             r#"
 def forward(s, inputs):
     x = s.embed(inputs.tokens()).cast(dtype.f32)
-    output("y", ops.gather.rows(x / ({sum}), inputs.readout_rows()))
+    output("y", (x / ({sum})).read())
 
 def model():
     return program(struct(embed = embed(32, 8), alpha = weight([8], dtype.f32)), forward)

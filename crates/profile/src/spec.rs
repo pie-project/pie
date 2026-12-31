@@ -315,7 +315,7 @@ pub enum Shape {
     Flag,
 }
 
-/// How `pie tune` treats a decision.
+/// How `pie-tune` treats a decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tune {
     /// Its alternatives agree numerically; the fastest over the grid wins.

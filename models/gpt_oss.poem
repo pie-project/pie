@@ -1,25 +1,19 @@
-# The gpt-oss family: `def model(size, drafter, layers, experts, kv_dtype)`
-# is the program its arguments name (`-a size=20b`), `gpt_oss(c)` the model
-# of dimensions `c`. Biased GQA with
-# learned sinks over YaRN rope, windowed on even layers; softmax-routed
-# experts with per-expert biases and a clamped SwiGLU-alpha; and, where
-# `drafter = "dflash"` asks for one, a DFlash block drafter (the part `dflash`, its
-# weights under `aux.`). Its weights state no dtype: the projections (the
-# group `proj`), the table (`table`), the head (`head`), the router
-# (`router`), the routed experts (`experts`) and the drafter (`drafter`)
-# take the deployment's precisions, or its `weights` knob as
-# `precisions(target)` lays them out (the router 8-bit under 4-bit codes,
-# the experts MXFP4 as every release stores them). Its norms, biases and sinks compute in the deployment's compute
-# dtype; its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by importers/gpt_oss.poem.
+# The gpt-oss family: `def model(size, drafter, layers, experts, kv_dtype)` is
+# the program its arguments name (`-a size=20b`), `gpt_oss(c)` the model of
+# dimensions `c`. Biased GQA with learned sinks over YaRN rope, windowed on
+# even layers; softmax-routed experts with per-expert biases and a clamped
+# SwiGLU-alpha; and, where `drafter = "dflash"` asks for one, a DFlash block
+# drafter (the part `dflash`, its weights under `aux.`). Its norms, biases and
+# sinks compute in the deployment's compute dtype; its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is read
+# onto it by importers/gpt_oss.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/drafters.poem", "dflash")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("./lib/nn.poem", "rmsnorm")
-load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # The o200k_harmony tokenizer: byte-level BPE preferring whole tokens,
 # 199998 merges' tokens and the harmony format's added tokens after them, the
@@ -54,33 +48,27 @@ def attention(c, windowed):
             beta_fast = c.yarn_beta_fast,
             beta_slow = c.yarn_beta_slow,
             original_max_position = c.yarn_original_max_position,
+            truncate = False,
         ),
         attention_factor = c.yarn_attention_factor,
     )
     s = struct(
-        q = linear(c.hidden, q_w, bias = True, group = "proj"),
-        k = linear(c.hidden, kv_w, bias = True, group = "proj"),
-        v = linear(c.hidden, kv_w, bias = True, group = "proj"),
-        o_proj = lora(linear(q_w, c.hidden, bias = True, group = "proj")),
+        q = linear(c.hidden, q_w, bias = True),
+        k = linear(c.hidden, kv_w, bias = True),
+        v = linear(c.hidden, kv_w, bias = True),
+        o_proj = linear(q_w, c.hidden, bias = True),
         sinks = weight([c.q_heads]),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
-    def forward(s, x, inputs, trunk_inputs, positions):
-        pages = inputs.kv(s.kv)
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
-
+    def forward(s, x, inputs, positions):
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotation, k = k)
-        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+        k, v = s.kv.append(k, v)
 
         # Each lane by its kind, the sinks folded in; a full layer's scores
         # are read out.
-        a = attend(
-            q, trunk_inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale,
-            window = win, sinks = s.sinks, mask = True, scores = not windowed,
-        )
+        a = attend(q, k, v, hd, sm_scale, window = win, sinks = s.sinks, mask = True, scores = not windowed)
         return s.o_proj(a)
 
     return module(s, forward)
@@ -89,12 +77,12 @@ def moe(c, experts):
     """Softmax-routed experts with per-expert biases and clamped SwiGLU-alpha."""
     iw = c.inter
     s = struct(
-        router = linear(c.hidden, experts, bias = True, group = "router"),
-        gate = expert_bank(experts, iw, c.hidden, dtype.mxfp4, group = "experts"),
+        router = linear(c.hidden, experts, bias = True),
+        gate = expert_bank(experts, iw, c.hidden),
         gate_bias = weight([experts, iw]),
-        up = expert_bank(experts, iw, c.hidden, dtype.mxfp4, group = "experts"),
+        up = expert_bank(experts, iw, c.hidden),
         up_bias = weight([experts, iw]),
-        down = expert_bank(experts, c.hidden, iw, dtype.mxfp4, group = "experts"),
+        down = expert_bank(experts, c.hidden, iw),
         down_bias = weight([experts, c.hidden]),
     )
 
@@ -109,7 +97,7 @@ def moe(c, experts):
     return module(s, forward)
 
 def decoder_layer(l, c, experts):
-    """Pre-norm decoder layer: alternating windowed/full sunk GQA (LoRA-adapted)
+    """Pre-norm decoder layer: alternating windowed/full sunk GQA
     and biased MXFP4 routed experts."""
     s = struct(
         attn = attention(c, l % 2 == 0),
@@ -118,9 +106,9 @@ def decoder_layer(l, c, experts):
         mlp = moe(c, experts),
     )
 
-    def forward(s, y, inputs, trunk_inputs, positions):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.attn(x, inputs, trunk_inputs, positions)
+        o = s.attn(x, inputs, positions)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -131,11 +119,11 @@ def gpt_oss(c):
     `c.dflash` states one."""
     d = getattr(c, "dflash", None)
     s = struct(
-        embed = embed(c.vocab, c.hidden, group = "table"),
-        head = linear(c.hidden, c.vocab, group = "head"),
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
         layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        dflash = dflash(c, d, group = "drafter", bias = True) if d != None else None,
+        dflash = dflash(c, d, bias = True) if d != None else None,
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
 
@@ -144,11 +132,10 @@ def gpt_oss(c):
         if dr != None:
             switch("reading", ["trunk", "draft"])
             block_draft = fact.switch("reading", "draft")
-            trunk_inputs = inputs.on(~block_draft)
+            positions = inputs.on(~block_draft).positions()
         else:
             block_draft = None
-            trunk_inputs = inputs
-        positions = trunk_inputs.positions()
+            positions = inputs.positions()
         y = s.embed(inputs.tokens())
         h_block = None
         if dr != None:
@@ -157,7 +144,7 @@ def gpt_oss(c):
 
         tapped = None
         for l, layer in enumerate(s.layers):
-            y = layer(y, inputs, trunk_inputs, positions)
+            y = layer(y, inputs, positions)
             if dr != None and l in d.taps:
                 part = dr.fc[d.taps.index(l)](y)
                 tapped = part if tapped == None else residual_add(part, tapped)
@@ -166,7 +153,7 @@ def gpt_oss(c):
         if dr != None:
             hb = dr(inputs, tapped, h_block, block_draft)
             x = merge([hb, x])
-        x = ops.gather.rows(x, inputs.readout_rows())
+        x = x.read()
         logits = ops.linear.lm_head(x, s.head)
         if dr != None:
             block_drafter(
@@ -180,18 +167,12 @@ def gpt_oss(c):
             output("mtp.drafts", ops.sampling.argmax([dlogits]))
         output("logits", logits)
 
-    # Imported to `target`: the router 8-bit under 4-bit codes; the experts
-    # MXFP4 whatever the target.
-    def precisions(target):
-        four = target in [dtype.u4g64, dtype.u4g32]
-        return {"router": dtype.u8g64 if four else target, "experts": dtype.mxfp4}
-
     return program(
         s,
         forward,
         drafting = ["dflash"],
         parts = {"dflash": "dflash"} if d != None else {},
-        precisions = precisions,
+        meta = published(c),
     )
 
 # The trunk every size shares but its depth and experts.
@@ -247,10 +228,10 @@ DRAFTERS = {
 
 def config(size = "20b", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, context = 131072, **stated)
     if drafter != None:
         offered = DRAFTERS.get(size, {})
         if drafter not in offered:

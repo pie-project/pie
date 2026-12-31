@@ -475,24 +475,22 @@ __global__ __launch_bounds__(256) void pie_paged_merge_partials(
     u32 qh
 ) {
     (void)max_lanes;
+    (void)max_rows;
     const auto* hdr = reinterpret_cast<const MfmaDecodeHeader*>(step_plan_slab);
     if (hdr->partition == 0) return;
     const i32* o_indptr = reinterpret_cast<const i32*>(hdr + 1) + 2u * padded_batch;
     const float* parts = scratch;
     const float* part_lse = scratch + static_cast<long long>(padded_batch) * static_cast<long long>(qh) * D;
-    const u32* win_u32 = (win != nullptr)
-        ? reinterpret_cast<const u32*>(win)
-        : &hdr->live_rows;
+    const u32 rows = win != nullptr ? min(hdr->live_rows, win->live_rows) : hdr->live_rows;
     merge_partials_body<D>(
         parts,
         part_lse,
         o_indptr,
         out,
         nullptr,
-        static_cast<int>(max_rows),
-        &hdr->live_rows,
-        static_cast<int>(qh),
-        win_u32
+        static_cast<int>(rows),
+        win != nullptr ? win->row_offset : hdr->row_offset,
+        static_cast<int>(qh)
     );
 }
 

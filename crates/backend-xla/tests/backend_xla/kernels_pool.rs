@@ -66,7 +66,7 @@ fn pooled_readers_attend_over_closed_blocks() {
     let pages = kv_pool(&mut b, keys);
     if !b
         // A bound of 4 rows a block: three of the four rows filed, compacted.
-        .run(|ctx| pool::kv_append(ctx, et, bp, br, &pages, Some(4)))
+        .run(|ctx| pool::kv_append(ctx, et, bp, br, &pages, 4))
         .unwrap()
     {
         return;

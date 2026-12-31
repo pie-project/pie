@@ -1,5 +1,5 @@
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, kernel, refuse};
+use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, kernel, refuse};
 use crate::kernels_cuda::tensor::Tensor;
 
 const FILE: &str = "gather/rows.hip";
@@ -45,6 +45,9 @@ pub fn concat_cols(ctx: &Ctx, xs: &[Tensor], y: &mut Tensor) -> Result<(), Error
                     int(stride)?.arg(),
                     int(at)?.arg(),
                     i32::from(wide).arg(),
+                    // (its planes are cut to its rows)
+                    1i32.arg(),
+                    ArgValue::ABSENT,
                 ],
             )?;
         }

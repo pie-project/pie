@@ -7,7 +7,7 @@ use dtype::Dtype;
 use crate::kernels_slang::conv::{clips_of, even_row, row_grid};
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, refuse, stated};
 use crate::kernels_slang::error::Error;
-use crate::kernels_slang::tensor::Tensor;
+use crate::kernels_slang::tensor::{Placed, Tensor};
 
 const CHANNEL: &str = "attn/channel.slang";
 
@@ -23,11 +23,11 @@ const MIX_GROUP: u32 = 64;
 /// `base`: the rectangles' row 0 in `grid`'s fire-wide rows.
 pub fn attention(
     ctx: &Ctx<'_>,
-    [q, k, v]: [Tensor; 3],
-    grid: Tensor,
+    [q, k, v]: [Placed; 3],
+    grid: Placed,
     head_dim: u32,
     weights: Tensor,
-    o: Tensor,
+    o: Placed,
     base: u32,
 ) -> Result<(), Error> {
     if let Some(t) = [q, k, v, o].iter().find(|t| t.dtype != Dtype::Bf16) {
@@ -36,7 +36,7 @@ pub fn attention(
             dtype: t.dtype,
         });
     }
-    let clips = clips_of(OP, grid)?;
+    let clips = clips_of(OP, grid.of)?;
     let (rows, width) = (q.rows, q.width);
     if let Some(t) = [k, v, o]
         .iter()
@@ -74,6 +74,7 @@ pub fn attention(
     };
     let mut args = vec![q.arg(), k.arg(), grid.arg(), weights.arg_mut()];
     args.extend(sizes);
+    args.extend([grid, q, k].map(|plane| plane.at.arg()));
     ctx.fire(
         Fire::at(CHANNEL, scores)
             .groups([width, clips, 1])
@@ -84,6 +85,7 @@ pub fn attention(
     let mut args = vec![weights.arg(), v.arg(), grid.arg(), o.arg_mut()];
     args.extend(sizes);
     args.push(span.arg());
+    args.extend([grid, v, o].map(|plane| plane.at.arg()));
     ctx.fire(
         Fire::at(CHANNEL, "attn_channel_mix_bf16").apply(shape),
         &args,

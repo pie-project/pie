@@ -8,12 +8,21 @@
 // strip with its own running max and sum, folded at the end. A lane holds
 // `PIE_C_MAX / 32` channels of its strip's accumulator; the answer lands a
 // pair of channels (one bf16 word) a lane, so `channels` is even and at most
-// `PIE_C_MAX`. A row no clip holds is another lane's: unwritten.
+// `PIE_C_MAX`, in rounds of the `PIE_FOLD` channels the strips share at once.
+// A row no clip holds is another lane's: unwritten.
 
 #define STRIPS 4
 #define LANES 32
 #define THREADS (STRIPS * LANES)
 #define VPT (PIE_C_MAX / LANES)
+#if PIE_C_MAX > 1024 || (defined(PIE_WGSL) && PIE_C_MAX > 512)
+// WGSL's workgroup memory (16 KiB by default) holds four 1024-wide strips of
+// accumulators but not the query beside them; four of 1536 take near all of
+// the 32 KiB many devices hold.
+#define PIE_FOLD 512
+#else
+#define PIE_FOLD PIE_C_MAX
+#endif
 
 [[vk::binding(0)]] StructuredBuffer<uint> q;
 #if defined(PIE_VOXEL_SELF)
@@ -37,12 +46,18 @@ struct Params {
     uint row_span;
     // The rectangles' row 0 in `grid`'s fire-wide rows (a segmented fire's window starts later).
     int base;
+    // The first element of the window's in each plane, bound whole.
+    uint q0;
+    uint k0;
+    uint v0;
+    uint y0;
+    uint grid0;
 };
 PIE_PARAMS_FIRED(5, Params, params);
 
 groupshared float voxel_q[PIE_C_MAX];
 groupshared float voxel_fold[STRIPS][LANES];
-groupshared float voxel_acc[STRIPS * PIE_C_MAX];
+groupshared float voxel_acc[STRIPS * PIE_FOLD];
 groupshared float voxel_m[STRIPS];
 groupshared float voxel_l[STRIPS];
 groupshared int voxel_begin;
@@ -62,7 +77,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     if (tid == 0) {
         Clip g;
-        int l = clip_of(grid, int(PIE_FIRE(clips)), row + PIE_FIRE(base), g);
+        int l = clip_from(grid, int(PIE_FIRE(grid0) / 4u), int(PIE_FIRE(clips)), row + PIE_FIRE(base), g);
         int begin = 0;
         int end = 0;
         if (l >= 0) {
@@ -83,7 +98,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         return;
     }
     for (uint i = uint(tid); i < c; i += THREADS) {
-        voxel_q[i] = bf16_at(q, out_row + i);
+        voxel_q[i] = bf16_at(q, PIE_FIRE(q0) + out_row + i);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -104,7 +119,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             for (int u = 0; u < VPT; u++) {
                 uint i = uint(lane + u * LANES);
                 if (i < c) {
-                    dot += voxel_q[i] * bf16_at(k, kv_row + i);
+                    dot += voxel_q[i] * bf16_at(k, PIE_FIRE(k0) + kv_row + i);
                 }
             }
         }
@@ -126,7 +141,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             for (int u = 0; u < VPT; u++) {
                 uint i = uint(lane + u * LANES);
                 if (i < c) {
-                    acc[u] = acc[u] * rescale + weight * bf16_at(v, kv_row + i);
+                    acc[u] = acc[u] * rescale + weight * bf16_at(v, PIE_FIRE(v0) + kv_row + i);
                 }
             }
             running_sum = running_sum * rescale + weight;
@@ -138,38 +153,47 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         voxel_m[strip] = running_max;
         voxel_l[strip] = running_sum;
     }
-    for (int u = 0; u < VPT; u++) {
-        uint i = uint(lane + u * LANES);
-        if (i < c) {
-            voxel_acc[strip * PIE_C_MAX + int(i)] = acc[u];
+    for (int from = 0; from < PIE_C_MAX; from += PIE_FOLD) {
+        for (int u = 0; u < PIE_FOLD / LANES; u++) {
+            uint i = uint(from + lane + u * LANES);
+            if (i < c) {
+                voxel_acc[strip * PIE_FOLD + lane + u * LANES] = acc[from / LANES + u];
+            }
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
+        GroupMemoryBarrierWithGroupSync();
 
-    float folded_max = -3.0e38;
-    for (int s = 0; s < STRIPS; s++) {
-        folded_max = max(folded_max, voxel_m[s]);
-    }
-    float denominator = 0.0;
-    for (int s = 0; s < STRIPS; s++) {
-        denominator += voxel_l[s] * exp(voxel_m[s] - folded_max);
-    }
-    float inv = denominator > 0.0 ? 1.0 / denominator : 0.0;
-    for (uint i = 2u * uint(tid); i < c; i += 2u * THREADS) {
-        float2 sum = float2(0.0);
+        float folded_max = -3.0e38;
         for (int s = 0; s < STRIPS; s++) {
-            float scale = exp(voxel_m[s] - folded_max);
-            sum += float2(voxel_acc[s * PIE_C_MAX + int(i)], voxel_acc[s * PIE_C_MAX + int(i) + 1]) * scale;
+            folded_max = max(folded_max, voxel_m[s]);
         }
-        y[(out_row + i) >> 1] = pack_bf16(sum.x * inv, sum.y * inv);
+        float denominator = 0.0;
+        for (int s = 0; s < STRIPS; s++) {
+            denominator += voxel_l[s] * exp(voxel_m[s] - folded_max);
+        }
+        float inv = denominator > 0.0 ? 1.0 / denominator : 0.0;
+        uint end_ = min(c, uint(from + PIE_FOLD));
+        for (uint i = uint(from) + 2u * uint(tid); i < end_; i += 2u * THREADS) {
+            float2 sum = float2(0.0);
+            int at = int(i) - from;
+            for (int s = 0; s < STRIPS; s++) {
+                float scale = exp(voxel_m[s] - folded_max);
+                sum += float2(voxel_acc[s * PIE_FOLD + at], voxel_acc[s * PIE_FOLD + at + 1]) * scale;
+            }
+            y[(PIE_FIRE(y0) + out_row + i) >> 1] = pack_bf16(sum.x * inv, sum.y * inv);
+        }
+#if PIE_FOLD < PIE_C_MAX
+        // The next round writes what this one reads.
+        GroupMemoryBarrierWithGroupSync();
+#endif
     }
 }
 
 // pie:instantiate attn_voxel_bf16_c_256 PIE_C_MAX=256
 // pie:instantiate attn_voxel_bf16_c_512 PIE_C_MAX=512
-// WGSL's workgroup memory (16 KiB by default) holds four 1024-wide strips
-// of accumulators but not the query beside them.
-// pie:instantiate attn_voxel_bf16_c_1024 PIE_C_MAX=1024 PIE_TARGET=spirv
+// pie:instantiate attn_voxel_bf16_c_1024 PIE_C_MAX=1024
+// pie:instantiate attn_voxel_bf16_c_1536 PIE_C_MAX=1536
 // The self forms, for the tab (`Encode::binds_overlap` false there).
 // pie:instantiate attn_voxel_self_bf16_c_256 PIE_C_MAX=256 PIE_VOXEL_SELF=1 PIE_TARGET=wgsl
 // pie:instantiate attn_voxel_self_bf16_c_512 PIE_C_MAX=512 PIE_VOXEL_SELF=1 PIE_TARGET=wgsl
+// pie:instantiate attn_voxel_self_bf16_c_1024 PIE_C_MAX=1024 PIE_VOXEL_SELF=1 PIE_TARGET=wgsl
+// pie:instantiate attn_voxel_self_bf16_c_1536 PIE_C_MAX=1536 PIE_VOXEL_SELF=1 PIE_TARGET=wgsl
