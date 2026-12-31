@@ -20,6 +20,9 @@ pub(super) struct Inner {
     /// residents.
     pub(super) bind_restoring: Option<ProcessId>,
     pub(super) last_landing: Option<crate::rt::Instant>,
+    /// The evictions and restores ended so far, however they ended: counted
+    /// with the state each leaves.
+    pub(super) moves_ended: u64,
     front_allocation: std::cell::Cell<Option<EntryKey>>,
     pub(super) next_seq: u64,
     next_id: u64,

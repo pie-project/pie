@@ -17,6 +17,7 @@ impl ResidencyPlanner {
                 return;
             };
             inner.evicting.remove(&pid);
+            inner.moves_ended += 1;
             debug_assert_eq!(proc.state, Residency::Evicting);
             proc.state = Residency::Evicted;
             #[cfg(test)]
@@ -62,6 +63,7 @@ impl ResidencyPlanner {
             }
             // One that left meanwhile is settled by its departure.
             if inner.procs.contains_key(&pid) {
+                inner.moves_ended += 1;
                 inner.settle_eviction(pid);
             }
             if found_nothing {
@@ -102,6 +104,7 @@ impl ResidencyPlanner {
             #[cfg(test)]
             inner.moves.push((pid, None));
             inner.arrived(pid);
+            inner.moves_ended += 1;
             let proc = inner.procs.get_mut(&pid)?;
             debug_assert_eq!(proc.state, Residency::Restoring);
             proc.state = Residency::Resident;
@@ -153,6 +156,7 @@ impl ResidencyPlanner {
                 return false;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             true
         });
         if live {
@@ -183,6 +187,7 @@ impl ResidencyPlanner {
                 return;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }
@@ -209,6 +214,7 @@ impl ResidencyPlanner {
                 return;
             }
             proc.state = Residency::Evicted;
+            inner.moves_ended += 1;
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }

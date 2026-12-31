@@ -1988,4 +1988,51 @@ async fn a_neighbour_makes_room_for_a_returning_chats_record() {
     assert_ne!(state, Residency::Resident, "{}", head_end(&planner));
     let forced = &planner.stats.forced_passes;
     assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 0);
+/// A head's wait on something in flight is said as a planner bug only where
+/// nothing was: not where the restore or the eviction it waited on ended
+/// while the pass ran, whichever way it ended.
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_that_ends_under_a_pass_was_in_flight() {
+    use crate::planner::proc::Residency;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    tracker.on_capacity(stated(8));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    // (a poke is the drain task's to answer, which gets no turn here)
+    planner.arm_drain_task();
+    let (moves, _moves) = kv_holder(&planner, model, u64::from(LIST));
+    let (head, _head) = process(&planner);
+    let key = planner.with_inner(|inner| {
+        let demand = pages(1);
+        inner.enqueue(head, crate::planner::wait::WaitKind::Restore { demand })
+    });
+    let put = |state| {
+        planner.with_inner(|inner| inner.procs.get_mut(&moves).unwrap().state = state);
+    };
+    let said = |ends: &dyn Fn()| {
+        let before = planner
+            .stats
+            .quiet_waits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        planner.pass_began();
+        ends();
+        planner.plan_ended(key, "something in flight, not funded", false, &[]);
+        planner
+            .stats
+            .quiet_waits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before
+    };
+    put(Residency::Restoring);
+    assert_eq!(said(&|| planner.report_restored(moves)), 0);
+    put(Residency::Restoring);
+    assert_eq!(said(&|| planner.requeue_restore(moves)), 0);
+    put(Residency::Evicting);
+    let freed = RsUnits::default();
+    assert_eq!(said(&|| planner.report_evicted(moves, LIST, freed)), 0);
+    put(Residency::Evicting);
+    assert_eq!(said(&|| planner.eviction_failed(moves)), 0);
+    assert_eq!(said(&|| {}), 1, "nothing was in flight at all");
 }

@@ -50,6 +50,9 @@ pub struct ResidencyPlanner {
     /// Fires landed as the running pass began: a wait it chose on
     /// something in flight is no quiet wait where one landed meanwhile.
     pub(super) pass_landed: AtomicU64,
+    /// The same of the evictions and restores ended
+    /// ([`Inner::moves_ended`]).
+    pub(super) pass_moved: AtomicU64,
     /// The generation the last pass ended on where it took no step (it
     /// ended where it began): a wake on that generation plans nothing new,
     /// and is skipped, counted ([`super::stats::PlannerStats::skipped_wakes`]).
@@ -144,6 +147,7 @@ impl ResidencyPlanner {
             events: AtomicU64::new(0),
             force_moves: AtomicBool::new(false),
             pass_landed: AtomicU64::new(0),
+            pass_moved: AtomicU64::new(0),
             settled_at: parking_lot::Mutex::new(None),
             map_cache: parking_lot::Mutex::new(None),
             restricted_cache: parking_lot::Mutex::new(None),

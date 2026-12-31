@@ -790,6 +790,15 @@ impl ResidencyPlanner {
         }
     }
 
+    /// A plan pass begins: what ends from here on ended under it
+    /// ([`Self::plan_ended`]).
+    pub(super) fn pass_began(&self) {
+        let landed = self.stats.fires_landed.load(Ordering::Acquire);
+        self.pass_landed.store(landed, Ordering::Release);
+        let moved = self.with_inner(|inner| inner.moves_ended);
+        self.pass_moved.store(moved, Ordering::Release);
+    }
+
     /// Records where a plan pass stopped for the queue's head short of the
     /// eviction plan (something in flight): every stall line then says where
     /// its head's plan stopped, with the same fields an eviction plan's end
@@ -815,13 +824,17 @@ impl ResidencyPlanner {
         // chosen with nothing in flight is a planner bug, said as one.
         // A fire that landed while the pass ran was in flight when the
         // wait was chosen: its landing plans again, and the wait is no
-        // bug (the restored one's bind fired under the pass).
+        // bug (the restored one's bind fired under the pass). So was an
+        // eviction or a restore that ended under it.
         tracing::debug!("plan ended head={head:?} ended={ended}");
         let landed_since = self.stats.fires_landed.load(Ordering::Acquire)
             != self.pass_landed.load(Ordering::Acquire);
         if WAITS_ON_FLIGHT.iter().any(|wait| ended.contains(wait))
             && !landed_since
-            && self.with_inner(|inner| inner.nothing_in_flight())
+            && self.with_inner(|inner| {
+                inner.moves_ended == self.pass_moved.load(Ordering::Acquire)
+                    && inner.nothing_in_flight()
+            })
         {
             self.stats.quiet_waits.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
