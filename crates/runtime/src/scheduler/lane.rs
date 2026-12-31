@@ -1104,7 +1104,7 @@ impl Lane {
         // fire (the stores are registered before any process runs).
         let mut landed_instances: HashMap<::engine::FrameId, Vec<Landed>> = HashMap::new();
         let broker = crate::engine::CompletionBroker::new();
-        let settlements = crate::engine::completion::FrameSettlements::new();
+        let settlements = crate::engine::completion::FrameSettlements::new(engine_idx);
         let inline_faults: InlineFaults = Arc::default();
         if let Some(engine) = engine.as_mut() {
             if let Err(error) = engine.bind_thread() {

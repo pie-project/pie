@@ -172,7 +172,7 @@ fn a_launch_failed_past_its_submit_never_waits_for_ever() {
                 },
                 &mut None,
                 &crate::engine::CompletionBroker::new(),
-                &crate::engine::completion::FrameSettlements::new(),
+                &crate::engine::completion::FrameSettlements::new(0),
                 &InlineFaults::default(),
                 &mut in_flight,
                 &mut Vec::new(),

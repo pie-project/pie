@@ -400,7 +400,8 @@ struct WorkItemCompletionState {
     terminal: OwnedTerminalCell,
     resolution: AtomicU32,
     native_retired: AtomicBool,
-    message: Mutex<Option<String>>,
+    /// Why it failed, and when.
+    message: Mutex<Option<(String, crate::rt::Instant)>>,
     guard: Option<Arc<dyn CompletionLease>>,
     /// Run once the completion resolves (or, never resolved, as the last
     /// handle on it goes): see [`WorkItemCompletion::on_settled`].
@@ -528,7 +529,7 @@ impl WorkItemCompletionState {
     }
 
     fn resolve_failure(&self, message: impl Into<String>) {
-        *self.message.lock().unwrap() = Some(message.into());
+        *self.message.lock().unwrap() = Some((message.into(), crate::rt::Instant::now()));
         self.resolution
             .store(WORK_ITEM_RESOLUTION_FAILED, Ordering::Release);
 
@@ -553,8 +554,9 @@ impl WorkItemCompletionState {
                 self.message
                     .lock()
                     .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| "work item completion failed".to_string())
+                    .as_ref()
+                    .map_or("work item completion failed", |(why, _)| why)
+                    .to_string()
             ))),
             other => Some(Err(anyhow!("invalid work item resolution state {other}"))),
         }
@@ -716,6 +718,27 @@ impl WorkItemCompletion {
         };
         drop(hooks);
         hook(result.is_ok());
+    }
+
+    /// Whether it had failed already as step `step` of `frame` lands: its
+    /// pages, records and slots went back while the device still used them,
+    /// which no road does. Told as an error, always. Only a booked step is
+    /// seen ([`FrameSettlements::expect`]): not one of a launch that failed at
+    /// its submit, nor a step its engine tells landed too soon.
+    fn landed_late(&self, engine: usize, frame: engine::FrameId, step: usize) -> bool {
+        let Some(Err(why)) = self.state.result() else {
+            return false;
+        };
+        let since = self
+            .state
+            .message
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, at)| at.elapsed());
+        tracing::error!(engine, frame = frame.0, step, fire = self.wait_id(), %why, ?since,
+            "a step landed of a fire that had failed: what it uses went back too soon (a runtime bug)");
+        true
     }
 
     pub fn same_request(&self, other: &Self) -> bool {
@@ -940,6 +963,7 @@ pub struct FrameSettlements {
 
 #[derive(Default)]
 struct Book {
+    engine: usize,
     frames: std::collections::HashMap<engine::FrameId, PendingFrame>,
     /// Steps that landed before their frame was booked, and the lanes of
     /// each that faulted.
@@ -969,6 +993,9 @@ impl Book {
                 continue;
             }
             let landing = pending.land(step, Landing::Lanes(faults));
+            for fire in landing.steps.iter().flat_map(|step| &step.completions) {
+                fire.landed_late(self.engine, frame, step);
+            }
             let done = landing.done;
             landed.push(landing);
             if !done {
@@ -996,8 +1023,12 @@ impl Book {
 
 impl FrameSettlements {
     #[must_use]
-    pub fn new() -> Arc<FrameSettlements> {
-        Arc::new(FrameSettlements::default())
+    pub fn new(engine: usize) -> Arc<FrameSettlements> {
+        let inner = Mutex::new(Book {
+            engine,
+            ..Book::default()
+        });
+        Arc::new(FrameSettlements { inner })
     }
 
     /// Books frame `frame`: each step's fires and the waiters on its puts,
@@ -1098,12 +1129,22 @@ impl FrameSettlements {
 mod tests {
     use super::*;
 
+    /// A fire is told late only where it had failed as its step landed.
+    #[test]
+    fn a_fire_that_failed_before_its_step_landed_is_told() {
+        let fire = WorkItemCompletion::new(5, 0);
+        let lands = || fire.landed_late(0, engine::FrameId(1), 0);
+        assert!(!lands(), "it runs");
+        fire.reject("its room went back");
+        assert!(lands(), "it had failed");
+    }
+
     /// A launch that went as two engine frames, the second landing first (an
     /// engine tells a narrow step ahead of the wide one before it): nothing
     /// of it settles while the first runs, and then every fire commits.
     #[test]
     fn a_split_launch_told_out_of_order_settles_whole_and_in_order() {
-        let (book, broker) = (FrameSettlements::new(), CompletionBroker::new());
+        let (book, broker) = (FrameSettlements::new(0), CompletionBroker::new());
         let whole = broker.submission_completion(FIRST_COMPLETION_EPOCH);
         let split = Arc::new(SplitLaunch::default());
         let fires: Vec<_> = (1..=4).map(|id| WorkItemCompletion::new(id, 0)).collect();
