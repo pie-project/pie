@@ -280,6 +280,7 @@ impl Shell {
     /// refused). Metal records no bodies: every shape is walked, none eager.
     pub fn warm_pipelines_over(&mut self, steps: &engine::StepShapes) -> Result<(u32, u64)> {
         use engine::frame::Shell as FrameShell;
+        self.device.says_compiling();
         let before = self.pipelines.compiled();
         // As few lanes as hold a fire's rows, from seat 0: a fire's matmul
         // tiles follow its rows, its attention one row a lane (a one-row

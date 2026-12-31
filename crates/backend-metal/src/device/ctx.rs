@@ -326,6 +326,12 @@ impl Context {
         &self.name
     }
 
+    /// Tells whoever waits for the start that it compiles, no earlier one's
+    /// pipelines or timings standing.
+    pub(crate) fn says_compiling(&self) {
+        engine::starting::compiling_over(&self.name, "some seconds to a minute");
+    }
+
     /// What this process may place on the GPU now: the GPU's wired-memory
     /// limit where the operator set one (`iogpu.wired_limit_mb`), else the
     /// working set Metal recommends less what the process holds on the host

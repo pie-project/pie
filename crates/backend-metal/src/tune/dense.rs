@@ -990,6 +990,7 @@ pub(crate) fn at_load(
         }
         chip = chip.with_tuned(tuned);
     } else if !lacking.is_empty() {
+        device.says_compiling();
         let began = std::time::Instant::now();
         tracing::info!(
             "kernel.dense: timing {} of the model's bf16 shapes",
