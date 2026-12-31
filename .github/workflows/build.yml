@@ -42,15 +42,17 @@ jobs:
           # device code is NVRTC-compiled at run time, so one build per
           # architecture serves every compute capability.
           cuda = "nvidia/cuda:13.0.0-devel-rockylinux8"
+          # The other Linux archives build on the oldest hosted image (glibc
+          # 2.35, as the wheels do): a binary needs the glibc it was built on.
           rows = [
             dict(label="aarch64-macos-metal",    runner="macos-15",           triple="aarch64-apple-darwin",       features="metal"),
             dict(label="aarch64-macos-wgpu",     runner="macos-15",           triple="aarch64-apple-darwin",       features="wgpu"),
             dict(label="x86_64-windows-cuda",    runner="windows-large-x64",  triple="x86_64-pc-windows-msvc",     features="cuda"),
             dict(label="x86_64-windows-vulkan",  runner="windows-latest",     triple="x86_64-pc-windows-msvc",     features="vulkan"),
             dict(label="aarch64-windows-vulkan", runner="windows-11-arm",     triple="aarch64-pc-windows-msvc",    features="vulkan"),
-            dict(label="x86_64-linux-vulkan",    runner="ubuntu-latest",      triple="x86_64-unknown-linux-gnu",   features="vulkan"),
-            dict(label="x86_64-linux-wgpu",      runner="ubuntu-latest",      triple="x86_64-unknown-linux-gnu",   features="wgpu"),
-            dict(label="aarch64-linux-vulkan",   runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="vulkan"),
+            dict(label="x86_64-linux-vulkan",    runner="ubuntu-22.04",       triple="x86_64-unknown-linux-gnu",   features="vulkan"),
+            dict(label="x86_64-linux-wgpu",      runner="ubuntu-22.04",       triple="x86_64-unknown-linux-gnu",   features="wgpu"),
+            dict(label="aarch64-linux-vulkan",   runner="ubuntu-22.04-arm",   triple="aarch64-unknown-linux-gnu",  features="vulkan"),
             dict(label="x86_64-linux-cuda13.0",  runner="ubuntu-large-x64",   triple="x86_64-unknown-linux-gnu",   features="cuda", container=cuda),
             dict(label="aarch64-linux-cuda13.0", runner="ubuntu-large-arm64", triple="aarch64-unknown-linux-gnu",  features="cuda", container=cuda),
           ]
@@ -83,6 +85,9 @@ jobs:
           features: ${{ matrix.target.features }}
           manylinux: ${{ matrix.target.container && 'true' || 'false' }}
           cache-key: build-${{ matrix.target.label }}
+      # Four binaries under fat LTO at once pass a hosted runner's 16 GB.
+      - if: startsWith(matrix.target.runner, 'ubuntu-22.04')
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
       - shell: bash
         run: |
           cargo build --profile dist --config "$(python3 scripts/build-path-audit.py --cargo-config)" --target ${{ matrix.target.triple }} -p pie-server -p pie-worker -p pie-tune -p pie-doctor --features ${{ matrix.target.features }}
