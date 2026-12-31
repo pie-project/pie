@@ -22,7 +22,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-worker",
     version,
-    about = "Cluster model worker daemon for Pie (`--rendezvous` / `--join` for TP, PP, and EP meshes)"
+    about = "Serve a model in a cluster, beside pie-controller and pie-gateway (one machine alone: pie-server)"
 )]
 struct Cli {
     #[command(flatten)]

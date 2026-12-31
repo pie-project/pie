@@ -12,7 +12,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-controller",
     version,
-    about = "Cluster control-plane and policy daemon for Pie"
+    about = "Direct a cluster: its workers and their policies (one machine alone: pie-server)"
 )]
 struct Cli {
     #[command(flatten)]

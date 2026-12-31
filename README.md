@@ -56,6 +56,9 @@ ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
 pie-server --weights qwen3.5-0.8b.zt
 ```
 
+`pie-server` runs all of pie on one machine. A cluster runs the same parts
+apart, as `pie-controller`, `pie-gateway` and `pie-worker`.
+
 `--arch` names an architecture and `-a` its arguments (`ztensor families`
 lists them with their sizes). Left out, the import tells them by the release,
 and names the choices where it cannot. A GGUF is imported by its file's path.
